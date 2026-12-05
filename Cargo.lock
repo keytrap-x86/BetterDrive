@@ -151,6 +151,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "bd-ffi"
+version = "0.0.1"
+dependencies = [
+ "bd-auth",
+ "bd-graph",
+ "bd-model",
+ "bd-provider",
+ "bd-store",
+ "bd-sync",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "bd-graph"
 version = "0.0.1"
 dependencies = [

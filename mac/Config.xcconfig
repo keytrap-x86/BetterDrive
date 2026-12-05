@@ -1,0 +1,12 @@
+// Réglages propres à la personne qui construit l'app. À adapter avant le premier build.
+
+// Équipe Apple Developer (identifiant à 10 caractères).
+DEVELOPMENT_TEAM = 5547MCNU8G
+
+// Identifiant de l'app, de la forme domaine-inversé.betterdrive. Difficile à
+// changer ensuite : c'est lui que macOS retient pour le dossier dans le Finder.
+BD_BUNDLE_ID = CHOISIR.betterdrive
+
+// Groupe d'apps partagé entre l'app et son extension (base d'état, jeton).
+// Préfixé par l'équipe : sous macOS cette forme ne demande pas de profil.
+BD_APP_GROUP = $(DEVELOPMENT_TEAM).betterdrive

@@ -1,0 +1,54 @@
+# Projet Xcode généré par XcodeGen : `xcodegen generate` dans ce dossier.
+name: BetterDrive
+options:
+  bundleIdPrefix: ""
+  deploymentTarget:
+    macOS: "13.0"
+  createIntermediateGroups: true
+configFiles:
+  Debug: Config.xcconfig
+  Release: Config.xcconfig
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    MARKETING_VERSION: "0.0.1"
+    CURRENT_PROJECT_VERSION: "1"
+    ENABLE_HARDENED_RUNTIME: YES
+    # Le moteur Rust, compilé en bibliothèque statique par build-rust.sh.
+    SWIFT_OBJC_BRIDGING_HEADER: Shared/Bridging.h
+    HEADER_SEARCH_PATHS: $(SRCROOT)/../crates/bd-ffi/include
+    LIBRARY_SEARCH_PATHS: $(SRCROOT)/../target/$(BD_RUST_TARGET)/release
+    BD_RUST_TARGET: aarch64-apple-darwin
+    OTHER_LDFLAGS: -lbd_ffi -framework Security -framework CoreFoundation -framework SystemConfiguration
+targets:
+  BetterDrive:
+    type: application
+    platform: macOS
+    sources: [App, Shared]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: $(BD_BUNDLE_ID)
+        CODE_SIGN_ENTITLEMENTS: App/App.entitlements
+        GENERATE_INFOPLIST_FILE: YES
+        INFOPLIST_KEY_LSApplicationCategoryType: public.app-category.productivity
+        INFOPLIST_FILE: App/Info.plist
+    preBuildScripts:
+      - name: Moteur Rust
+        script: '"$SRCROOT/build-rust.sh"'
+        basedOnDependencyAnalysis: false
+    dependencies:
+      - target: BetterDriveFileProvider
+        embed: true
+  BetterDriveFileProvider:
+    type: app-extension
+    platform: macOS
+    sources: [FileProvider, Shared]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: $(BD_BUNDLE_ID).fileprovider
+        CODE_SIGN_ENTITLEMENTS: FileProvider/FileProvider.entitlements
+        INFOPLIST_FILE: FileProvider/Info.plist
+    preBuildScripts:
+      - name: Moteur Rust
+        script: '"$SRCROOT/build-rust.sh"'
+        basedOnDependencyAnalysis: false

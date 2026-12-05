@@ -76,6 +76,11 @@ impl Provider {
         &self.store
     }
 
+    /// Pour mettre l'arbre distant à jour (flux delta).
+    pub fn store_mut(&mut self) -> &mut Store {
+        &mut self.store
+    }
+
     pub fn root(&self) -> Result<Item> {
         let id = self.store.remote_root(self.drive)?.ok_or(ProviderError::NotEnumerated)?;
         let row = self.store.remote_get(self.drive, &id)?.ok_or(ProviderError::NotEnumerated)?;
