@@ -10,3 +10,7 @@ BD_BUNDLE_ID = io.github.keytrap-x86.betterdrive
 // Groupe d'apps partagé entre l'app et son extension (base d'état, jeton).
 // Préfixé par l'équipe : sous macOS cette forme ne demande pas de profil.
 BD_APP_GROUP = $(DEVELOPMENT_TEAM).betterdrive
+
+// Identifiant (public, non secret) de l'app enregistrée dans Microsoft Entra,
+// utilisé pour la connexion à OneDrive.
+BD_CLIENT_ID = d44c265c-4977-4f6f-8a7f-c953f443fa88

@@ -4,5 +4,7 @@
 <dict>
     <key>BDAppGroup</key>
     <string>$(BD_APP_GROUP)</string>
+    <key>BDClientID</key>
+    <string>$(BD_CLIENT_ID)</string>
 </dict>
 </plist>

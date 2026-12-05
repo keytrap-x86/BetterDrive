@@ -9,7 +9,8 @@ struct EngineError: Error, LocalizedError {
 
 /// Le moteur BetterDrive (Rust), appelé par son pont C en JSON.
 /// Les appels peuvent bloquer sur le réseau : jamais depuis le fil principal.
-final class Engine {
+/// Le pont protège son état par des verrous : une instance peut servir plusieurs fils.
+final class Engine: @unchecked Sendable {
     private let handle: OpaquePointer
 
     /// Dossier partagé entre l'app et l'extension : base d'état et jeton.

@@ -1,4 +1,5 @@
 import FileProvider
+import AppKit
 import SwiftUI
 
 /// App hôte minimale : elle enregistre le dossier BetterDrive auprès de macOS
@@ -7,7 +8,7 @@ import SwiftUI
 struct BetterDriveApp: App {
     var body: some Scene {
         WindowGroup("BetterDrive") {
-            ContentView().frame(minWidth: 460, minHeight: 320)
+            ContentView().frame(minWidth: 640, minHeight: 340)
         }
     }
 }
@@ -16,13 +17,67 @@ struct BetterDriveApp: App {
 final class Model: ObservableObject {
     @Published var status = "Prêt."
     @Published var busy = false
+    @Published var signedIn = false
+    /// Code à saisir sur la page Microsoft pendant une connexion.
+    @Published var loginCode: String?
 
     private let domain = NSFileProviderDomain(
         identifier: NSFileProviderDomainIdentifier("onedrive"),
         displayName: "OneDrive"
     )
+    private var engine: Engine?
 
     var dataPath: String { (try? Engine.dataDirectory().path) ?? "(groupe d'apps introuvable)" }
+
+    /// Une seule instance du moteur pour toute l'app.
+    private func shared() throws -> Engine {
+        if let engine { return engine }
+        let opened = try Engine(dataDirectory: try Engine.dataDirectory())
+        engine = opened
+        return opened
+    }
+
+    func loadStatus() {
+        do {
+            let reply = try shared().call("status") as? [String: Any] ?? [:]
+            signedIn = (reply["signedIn"] as? Bool ?? false) && (reply["ready"] as? Bool ?? false)
+            status = signedIn ? "Connecté à OneDrive." : "Pas encore connecté à OneDrive."
+        } catch {
+            status = "Erreur : \(error.localizedDescription)"
+        }
+    }
+
+    /// Connexion par code : la page Microsoft s'ouvre, on y saisit le code affiché.
+    func signIn() {
+        guard let clientID = Bundle.main.object(forInfoDictionaryKey: "BDClientID") as? String, !clientID.isEmpty else {
+            status = "Erreur : identifiant d'application manquant (BD_CLIENT_ID)."
+            return
+        }
+        run("Demande d'un code de connexion…") {
+            let engine = try self.shared()
+            let begin: [String: String] = try await Task.detached {
+                let reply = try engine.call("login_begin", ["client_id": clientID]) as? [String: Any] ?? [:]
+                return ["uri": reply["uri"] as? String ?? "", "code": reply["code"] as? String ?? ""]
+            }.value
+            let code = begin["code"] ?? ""
+            self.loginCode = code
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(code, forType: .string)
+            if let url = URL(string: begin["uri"] ?? "") { NSWorkspace.shared.open(url) }
+            self.status = "Saisis le code \(code) sur la page Microsoft qui vient de s'ouvrir (il est déjà copié)."
+
+            let owner: String = try await Task.detached {
+                let reply = try engine.call("login_finish") as? [String: Any] ?? [:]
+                return reply["owner"] as? String ?? ""
+            }.value
+            self.loginCode = nil
+            self.signedIn = true
+
+            self.status = "Connecté\(owner.isEmpty ? "" : " (\(owner))"). Première lecture du OneDrive…"
+            let summary = try await self.readRemote(engine)
+            return "Connecté. \(summary) Tu peux activer le dossier dans le Finder."
+        }
+    }
 
     func enable() {
         run("Activation du dossier…") {
@@ -40,24 +95,30 @@ final class Model: ObservableObject {
 
     func refresh() {
         run("Lecture du OneDrive…") {
-            let summary: String = try await Task.detached {
-                let engine = try Engine(dataDirectory: try Engine.dataDirectory())
-                let reply = try engine.call("refresh") as? [String: Any] ?? [:]
-                return "Lu : \(reply["upserted"] ?? 0) éléments, \(reply["deleted"] ?? 0) suppressions."
-            }.value
-            // Prévient le Finder qu'il y a du nouveau.
-            if let manager = NSFileProviderManager(for: self.domain) {
-                try await manager.signalEnumerator(for: .workingSet)
-            }
-            return summary
+            try await self.readRemote(try self.shared())
         }
     }
 
-    private func run(_ label: String, _ work: @escaping () async throws -> String) {
+    private func readRemote(_ engine: Engine) async throws -> String {
+        let summary: String = try await Task.detached {
+            let reply = try engine.call("refresh") as? [String: Any] ?? [:]
+            return "Lu : \(reply["upserted"] ?? 0) éléments, \(reply["deleted"] ?? 0) suppressions."
+        }.value
+        // Prévient le Finder qu'il y a du nouveau (sans effet si le dossier n'est pas activé).
+        if let manager = NSFileProviderManager(for: domain) {
+            try? await manager.signalEnumerator(for: .workingSet)
+        }
+        return summary
+    }
+
+    private func run(_ label: String, _ work: @escaping @MainActor () async throws -> String) {
         busy = true
         status = label
         Task {
-            do { status = try await work() } catch { status = "Erreur : \(error.localizedDescription)" }
+            do { status = try await work() } catch {
+                loginCode = nil
+                status = "Erreur : \(error.localizedDescription)"
+            }
             busy = false
         }
     }
@@ -72,17 +133,22 @@ struct ContentView: View {
             Text("Prototype en lecture seule : le dossier liste ton OneDrive et télécharge un fichier quand tu l'ouvres. Il ne peut rien modifier sur OneDrive.")
                 .fixedSize(horizontal: false, vertical: true)
             HStack {
-                Button("Activer le dossier dans le Finder") { model.enable() }
-                Button("Actualiser depuis OneDrive") { model.refresh() }
+                Button(model.signedIn ? "Se reconnecter" : "Se connecter à OneDrive") { model.signIn() }
+                Button("Activer le dossier dans le Finder") { model.enable() }.disabled(!model.signedIn)
+                Button("Actualiser depuis OneDrive") { model.refresh() }.disabled(!model.signedIn)
                 Button("Retirer le dossier") { model.disable() }
             }
             .disabled(model.busy)
-            Text(model.status).foregroundStyle(.secondary)
+            if let code = model.loginCode {
+                Text(code).font(.system(.title, design: .monospaced)).bold().textSelection(.enabled)
+            }
+            Text(model.status).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             Divider()
             Text("Données (base d'état et jeton) :").font(.caption)
             Text(model.dataPath).font(.caption.monospaced()).textSelection(.enabled)
             Spacer()
         }
         .padding(20)
+        .onAppear { model.loadStatus() }
     }
 }

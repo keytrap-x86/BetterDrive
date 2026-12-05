@@ -9,6 +9,9 @@
 //! - `children` {parent, cursor?, limit?} → {items, next}
 //! - `anchor`                        → numéro du dernier changement connu
 //! - `changes`  {anchor, limit?}     → {updated, deleted, anchor, more}
+//! - `status`                        → {signedIn, ready}
+//! - `login_begin` {client_id}       → {uri, code, expiresIn} : code à saisir dans le navigateur
+//! - `login_finish`                  → attend la validation (réseau, jusqu'à 15 min) ; {owner, kind}
 //! - `refresh`                       → lit le flux delta (réseau) ; {pages, upserted, deleted, anchor}
 //! - `fetch`    {id, dest}           → télécharge le contenu dans le fichier `dest` (réseau)
 //!
@@ -19,7 +22,7 @@ use std::ffi::{c_char, CStr, CString};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use bd_auth::Authenticator;
+use bd_auth::{Authenticator, DeviceCode, DEFAULT_SCOPES};
 use bd_graph::{GraphClient, RemoteDrive};
 use bd_provider::{Item, Provider, ProviderError};
 use bd_store::Store;
@@ -30,11 +33,34 @@ pub struct Bridge {
     inner: Mutex<Inner>,
     runtime: tokio::runtime::Runtime,
     token_path: PathBuf,
+    /// Connexion en cours : identifiant de l'application et code émis par Microsoft.
+    pending_login: Mutex<Option<(String, DeviceCode)>>,
 }
 
-struct Inner {
-    provider: Provider,
-    drive: i64,
+/// La base est ouverte ; le compte, lui, peut ne pas encore être connu.
+enum Inner {
+    NoAccount(Store),
+    Ready { provider: Provider, drive: i64 },
+    /// État de passage pendant qu'on change d'état ; jamais observé.
+    Moving,
+}
+
+impl Inner {
+    fn provider(&self) -> Result<&Provider, Failure> {
+        match self {
+            Inner::Ready { provider, .. } => Ok(provider),
+            _ => Err(Failure::new("not_signed_in", "aucun compte connecté")),
+        }
+    }
+
+    /// Un autre processus (l'app) a pu enregistrer le compte depuis l'ouverture.
+    fn adopt_account(&mut self) {
+        let Inner::NoAccount(store) = self else { return };
+        let Some(drive) = store.list_drives().ok().and_then(|d| d.first().map(|d| d.drive_id)) else { return };
+        if let Inner::NoAccount(store) = std::mem::replace(self, Inner::Moving) {
+            *self = Inner::Ready { provider: Provider::new(store, drive), drive };
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -45,6 +71,11 @@ enum Request {
     Children { parent: String, cursor: Option<i64>, limit: Option<u32> },
     Anchor,
     Changes { anchor: i64, limit: Option<u32> },
+    Status,
+    #[serde(rename = "login_begin")]
+    LoginBegin { client_id: String },
+    #[serde(rename = "login_finish")]
+    LoginFinish,
     Refresh,
     Fetch { id: String, dest: PathBuf },
 }
@@ -66,20 +97,22 @@ impl Bridge {
     /// `data_dir` contient `state.db` et `token.json`, comme pour la ligne de commande.
     pub fn open(data_dir: &Path) -> Result<Self, String> {
         let store = Store::open(&data_dir.join("state.db")).map_err(|e| e.to_string())?;
-        let drive = store
-            .list_drives()
-            .map_err(|e| e.to_string())?
-            .first()
-            .map(|d| d.drive_id)
-            .ok_or("aucun compte dans la base d'état : lancer d'abord `betterdrive login`")?;
-        let runtime = tokio::runtime::Builder::new_current_thread()
+        let drive = store.list_drives().map_err(|e| e.to_string())?.first().map(|d| d.drive_id);
+        // Plusieurs fils appellent le pont (dont une connexion qui attend longtemps).
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
             .enable_all()
             .build()
             .map_err(|e| e.to_string())?;
+        let inner = match drive {
+            Some(drive) => Inner::Ready { provider: Provider::new(store, drive), drive },
+            None => Inner::NoAccount(store),
+        };
         Ok(Self {
-            inner: Mutex::new(Inner { provider: Provider::new(store, drive), drive }),
+            inner: Mutex::new(inner),
             runtime,
             token_path: data_dir.join("token.json"),
+            pending_login: Mutex::new(None),
         })
     }
 
@@ -96,20 +129,33 @@ impl Bridge {
     }
 
     fn dispatch(&self, req: Request) -> Reply {
-        let mut inner = self.inner.lock().map_err(|_| Failure::new("internal", "verrou empoisonné"))?;
+        // Les deux étapes de la connexion ne tiennent pas le verrou de la base :
+        // la seconde peut attendre plusieurs minutes.
         match req {
-            Request::Root => Ok(item_json(&inner.provider.root().map_err(provider_failure)?)),
+            Request::LoginBegin { client_id } => return self.login_begin(client_id),
+            Request::LoginFinish => return self.login_finish(),
+            _ => {}
+        }
+        let mut inner = self.inner.lock().map_err(|_| Failure::new("internal", "verrou empoisonné"))?;
+        inner.adopt_account();
+        match req {
+            Request::LoginBegin { .. } | Request::LoginFinish => unreachable!("traité plus haut"),
+            Request::Status => Ok(json!({
+                "signedIn": Authenticator::new(&self.token_path).is_logged_in(),
+                "ready": matches!(*inner, Inner::Ready { .. }),
+            })),
+            Request::Root => Ok(item_json(&inner.provider()?.root().map_err(provider_failure)?)),
             Request::Item { id } => {
-                Ok(inner.provider.item(&id).map_err(provider_failure)?.as_ref().map(item_json).unwrap_or(Value::Null))
+                Ok(inner.provider()?.item(&id).map_err(provider_failure)?.as_ref().map(item_json).unwrap_or(Value::Null))
             }
             Request::Children { parent, cursor, limit } => {
                 let page =
-                    inner.provider.children(&parent, cursor, limit.unwrap_or(500)).map_err(provider_failure)?;
+                    inner.provider()?.children(&parent, cursor, limit.unwrap_or(500)).map_err(provider_failure)?;
                 Ok(json!({ "items": page.items.iter().map(item_json).collect::<Vec<_>>(), "next": page.next }))
             }
-            Request::Anchor => Ok(json!(inner.provider.anchor().map_err(provider_failure)?)),
+            Request::Anchor => Ok(json!(inner.provider()?.anchor().map_err(provider_failure)?)),
             Request::Changes { anchor, limit } => {
-                let c = inner.provider.changes_since(anchor, limit.unwrap_or(500)).map_err(provider_failure)?;
+                let c = inner.provider()?.changes_since(anchor, limit.unwrap_or(500)).map_err(provider_failure)?;
                 Ok(json!({
                     "updated": c.updated.iter().map(item_json).collect::<Vec<_>>(),
                     "deleted": c.deleted,
@@ -119,16 +165,19 @@ impl Bridge {
             }
             Request::Refresh => {
                 let mut graph = self.graph()?;
-                let drive = inner.drive;
+                self.attach_account(&mut inner, &graph)?;
+                let Inner::Ready { provider, drive } = &mut *inner else {
+                    return Err(Failure::new("not_signed_in", "aucun compte connecté"));
+                };
                 let scan = self
                     .runtime
-                    .block_on(bd_sync::observe_remote(&mut graph, inner.provider.store_mut(), drive, |_| {}))
+                    .block_on(bd_sync::observe_remote(&mut graph, provider.store_mut(), *drive, |_| {}))
                     .map_err(|e| Failure::new("network", e))?;
-                let anchor = inner.provider.anchor().map_err(provider_failure)?;
+                let anchor = provider.anchor().map_err(provider_failure)?;
                 Ok(json!({ "pages": scan.pages, "upserted": scan.upserted, "deleted": scan.deleted, "anchor": anchor }))
             }
             Request::Fetch { id, dest } => {
-                if inner.provider.item(&id).map_err(provider_failure)?.is_none() {
+                if inner.provider()?.item(&id).map_err(provider_failure)?.is_none() {
                     return Err(Failure::new("not_found", format!("élément inconnu : {id}")));
                 }
                 // Le téléchargement ne touche pas la base : on rend le verrou pendant le réseau.
@@ -139,6 +188,58 @@ impl Bridge {
                     other => Failure::new("network", other),
                 })?;
                 Ok(json!({ "dest": dest }))
+            }
+        }
+    }
+
+    fn login_begin(&self, client_id: String) -> Reply {
+        let auth = Authenticator::new(&self.token_path);
+        let code = self
+            .runtime
+            .block_on(auth.begin_device_login(&client_id, DEFAULT_SCOPES))
+            .map_err(|e| Failure::new("network", e))?;
+        let reply = json!({ "uri": code.verification_uri, "code": code.user_code, "expiresIn": code.expires_in });
+        *self.pending_login.lock().map_err(|_| Failure::new("internal", "verrou empoisonné"))? =
+            Some((client_id, code));
+        Ok(reply)
+    }
+
+    fn login_finish(&self) -> Reply {
+        let pending = self.pending_login.lock().map_err(|_| Failure::new("internal", "verrou empoisonné"))?.take();
+        let Some((client_id, code)) = pending else {
+            return Err(Failure::new("bad_request", "aucune connexion en cours : appeler login_begin d'abord"));
+        };
+        let auth = Authenticator::new(&self.token_path);
+        self.runtime
+            .block_on(auth.finish_device_login(&client_id, &code))
+            .map_err(|e| Failure::new("sign_in_failed", e))?;
+        let graph = self.graph()?;
+        let mut inner = self.inner.lock().map_err(|_| Failure::new("internal", "verrou empoisonné"))?;
+        let (owner, kind) = self.attach_account(&mut inner, &graph)?;
+        Ok(json!({ "owner": owner, "kind": kind }))
+    }
+
+    /// Enregistre le compte et son drive dans la base s'ils n'y sont pas encore.
+    /// Renvoie le propriétaire et le type de compte quand il vient de les lire.
+    fn attach_account(&self, inner: &mut Inner, graph: &GraphClient) -> Result<(Option<String>, Option<&'static str>), Failure> {
+        if matches!(inner, Inner::Ready { .. }) {
+            return Ok((None, None));
+        }
+        let info = self.runtime.block_on(graph.drive_info()).map_err(|e| Failure::new("network", e))?;
+        let Inner::NoAccount(store) = std::mem::replace(inner, Inner::Moving) else {
+            return Err(Failure::new("internal", "état inattendu"));
+        };
+        let attached = store
+            .upsert_account(info.kind, None, &info.owner)
+            .and_then(|acc| store.upsert_drive(acc, &info.id));
+        match attached {
+            Ok(drive) => {
+                *inner = Inner::Ready { provider: Provider::new(store, drive), drive };
+                Ok((Some(info.owner), Some(info.kind.as_str())))
+            }
+            Err(e) => {
+                *inner = Inner::NoAccount(store);
+                Err(Failure::new("internal", e))
             }
         }
     }
@@ -304,8 +405,12 @@ mod tests {
         assert_eq!(ask(&b, json!({"op": "inexistant"}))["code"], "bad_request");
         assert_eq!(ask(&b, json!({"op": "refresh"}))["code"], "not_signed_in");
         assert_eq!(ask(&b, json!({"op": "fetch", "id": "nope", "dest": "/tmp/x"}))["code"], "not_found");
+        // Sans compte : le pont s'ouvre quand même, pour pouvoir se connecter.
         let empty = tempfile::tempdir().unwrap();
-        assert!(Bridge::open(empty.path()).is_err(), "pas de compte : ouverture refusée");
+        let b = Bridge::open(empty.path()).unwrap();
+        assert_eq!(ask(&b, json!({"op": "status"}))["ok"], json!({"signedIn": false, "ready": false}));
+        assert_eq!(ask(&b, json!({"op": "root"}))["code"], "not_signed_in");
+        assert_eq!(ask(&b, json!({"op": "login_finish"}))["code"], "bad_request");
     }
 
     #[test]
