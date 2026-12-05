@@ -1,5 +1,7 @@
 //! Types partagés par toutes les crates du cœur. Aucune dépendance d'OS ni de réseau.
 
+pub mod names;
+
 use serde::{Deserialize, Serialize};
 
 /// Type de compte Microsoft : les deux n'ont pas le même comportement Graph.

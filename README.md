@@ -68,6 +68,10 @@ En cas de doute, on garde les deux versions ; rien n'est supprimé définitiveme
 | Fichier ou dossier renommé ou déplacé localement | Un seul « déplacer » sur le serveur : même élément (historique, partages), aucun envoi ni suppression |
 | Renommé des deux côtés | Le serveur l'emporte |
 | Renommé localement vers un nom déjà pris sur le serveur | Les deux sont gardés, l'élément local prend un nom de conflit |
+| Nom refusé par OneDrive (`" * : < > ? / \ \|`, espace ou point en bord de nom, `CON`, `.lock`, `_vti_`, plus de 255 caractères, chemin de plus de 400) | Signalé avec la raison, laissé en place, jamais renommé ; le reste continue |
+| Renommé localement vers un nom refusé | Signalé ; le serveur garde l'ancien nom |
+| Deux noms qui ne diffèrent que par les majuscules | Le second est signalé, aucun n'est écrasé |
+| `desktop.ini`, `.DS_Store`, `Thumbs.db`, `*.tmp`, `~$*` | Ignorés, comme le client officiel |
 | Fichier identique déjà présent des deux côtés | Adopté sans transfert (reprise d'un dossier existant) |
 
 Un test aléatoire (`crates/bd-sync/tests/engine.rs`) applique des modifications
@@ -84,8 +88,9 @@ l'ancien élément va dans la corbeille OneDrive (récupérable).
 
 Limites connues : l'identifiant de fichier n'est lu que sous Unix pour
 l'instant (identifiant NTFS à brancher pour Windows) ; le disque est parcouru
-en entier à chaque passe ; pas encore de gestion de la casse ni des noms
-interdits par OneDrive.
+en entier à chaque passe ; les noms que seul le serveur refuse (`forms` à la
+racine d'une bibliothèque SharePoint, `#` et `%` sur d'anciens réglages) ne
+sont pas encore signalés proprement.
 
 ## Licence
 

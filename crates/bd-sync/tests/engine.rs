@@ -98,6 +98,7 @@ impl Harness {
             total.conflicts += r.conflicts;
             total.folders_created_local += r.folders_created_local;
             total.folders_created_remote += r.folders_created_remote;
+            total.blocked = r.blocked;
             if r.actions() == 0 && r.deferred == 0 {
                 return total;
             }
@@ -380,6 +381,78 @@ async fn unrecognised_rename_uploads_the_new_copy_before_deleting_the_old_one() 
     assert_eq!((r.uploaded, r.deleted_remote), (1, 1));
     assert_eq!(h.remote().log, vec!["upload z.txt", "delete a.txt"], "envoyer d'abord, supprimer ensuite");
     h.assert_same();
+}
+
+#[tokio::test]
+async fn names_refused_by_onedrive_are_reported_and_left_alone() {
+    let mut h = Harness::new();
+    h.remote().put_file(ROOT, "ok.txt", b"ok").unwrap();
+    h.sync().await;
+
+    std::fs::write(h.root.join("quoi?.txt"), b"point d'interrogation").unwrap();
+    std::fs::write(h.root.join("fin."), b"point final").unwrap();
+    std::fs::create_dir(h.root.join("CON")).unwrap();
+    std::fs::write(h.root.join("CON/dedans.txt"), b"dans un dossier refuse").unwrap();
+    std::fs::write(h.root.join("~$verrou.docx"), b"verrou Office").unwrap();
+    std::fs::write(h.root.join("bon.txt"), b"celui-ci part").unwrap();
+    let r = h.sync().await;
+
+    assert_eq!((r.uploaded, r.folders_created_remote, r.deleted_local, r.conflicts), (1, 0, 0, 0));
+    let blocked: Vec<String> = h.engine.blocked().iter().map(|(p, why)| format!("{p} : {why}")).collect();
+    assert_eq!(
+        blocked,
+        vec!["CON : nom réservé", "fin. : point à la fin du nom", "quoi?.txt : caractère interdit « ? »"]
+    );
+    assert_eq!(keys(&h.engine.remote.snapshot()), vec!["bon.txt", "ok.txt"]);
+    // Rien n'a été renommé ni déplacé sur le disque.
+    for kept in ["quoi?.txt", "fin.", "CON/dedans.txt", "~$verrou.docx"] {
+        assert!(h.root.join(kept).exists(), "{kept}");
+    }
+
+    // L'utilisateur corrige le nom : l'élément part normalement.
+    std::fs::rename(h.root.join("quoi?.txt"), h.root.join("quoi.txt")).unwrap();
+    std::fs::rename(h.root.join("CON"), h.root.join("Console")).unwrap();
+    let r = h.sync().await;
+    assert_eq!((r.uploaded, r.folders_created_remote, r.blocked), (2, 1, 1));
+    assert_eq!(keys(&h.engine.remote.snapshot()), vec!["Console", "Console/dedans.txt", "bon.txt", "ok.txt", "quoi.txt"]);
+}
+
+#[tokio::test]
+async fn renaming_to_a_refused_name_keeps_the_server_copy() {
+    let mut h = Harness::new();
+    let a = h.remote().put_file(ROOT, "a.txt", b"alpha").unwrap();
+    h.sync().await;
+
+    std::fs::rename(h.root.join("a.txt"), h.root.join("a:b.txt")).unwrap();
+    let r = h.sync().await;
+    assert_eq!((r.moved_remote, r.deleted_remote, r.uploaded, r.blocked), (0, 0, 0, 1));
+    assert_eq!(h.remote().id_at("a.txt").as_deref(), Some(a.as_str()), "le serveur garde l'ancien nom");
+    assert!(h.root.join("a:b.txt").exists());
+
+    std::fs::rename(h.root.join("a:b.txt"), h.root.join("b.txt")).unwrap();
+    let r = h.sync().await;
+    assert_eq!((r.moved_remote, r.blocked), (1, 0));
+    assert_eq!(h.remote().id_at("b.txt").as_deref(), Some(a.as_str()));
+    h.assert_same();
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn names_differing_only_by_case_are_reported() {
+    let mut h = Harness::new();
+    h.remote().put_file(ROOT, "rapport.txt", b"minuscules").unwrap();
+    h.sync().await;
+
+    std::fs::write(h.root.join("Rapport.txt"), b"majuscule").unwrap();
+    let r = h.sync().await;
+    assert_eq!((r.uploaded, r.conflicts, r.blocked), (0, 0, 1));
+    assert_eq!(
+        h.engine.blocked().get("Rapport.txt").map(|p| p.to_string()).as_deref(),
+        Some("un autre élément du dossier porte le même nom, aux majuscules près")
+    );
+    assert_eq!(std::fs::read(h.root.join("rapport.txt")).unwrap(), b"minuscules");
+    assert_eq!(std::fs::read(h.root.join("Rapport.txt")).unwrap(), b"majuscule");
+    assert_eq!(keys(&h.engine.remote.snapshot()), vec!["rapport.txt"]);
 }
 
 #[tokio::test]

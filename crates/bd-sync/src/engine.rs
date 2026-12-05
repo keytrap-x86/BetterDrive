@@ -18,6 +18,8 @@ use bd_graph::{GraphError, RemoteDrive};
 use bd_model::RemoteItem;
 use bd_store::{LocalRow, RemoteRow, Store, SyncedRow};
 
+use bd_model::names::{self, NameProblem};
+
 use crate::{observe_remote, SyncError};
 
 type Result<T> = std::result::Result<T, SyncError>;
@@ -41,6 +43,8 @@ pub struct SyncReport {
     pub conflicts: u64,
     /// Éléments laissés pour la prochaine passe (changement concurrent, dépendance non résolue).
     pub deferred: u64,
+    /// Éléments locaux non envoyés parce que OneDrive refuse leur nom (voir `Engine::blocked`).
+    pub blocked: u64,
 }
 
 impl SyncReport {
@@ -66,6 +70,8 @@ enum Outcome {
     Deferred,
     /// Suppression côté serveur remise à la seconde moitié de la passe, après les envois.
     Postponed,
+    /// Nom refusé par OneDrive : signalé, laissé en place, jamais renommé.
+    Blocked,
 }
 
 pub struct Engine<R: RemoteDrive> {
@@ -81,6 +87,8 @@ pub struct Engine<R: RemoteDrive> {
     /// déplacements de la même passe : un renommage non reconnu ne laisse ainsi
     /// jamais le serveur sans aucune copie du fichier.
     deletes_open: bool,
+    /// Éléments signalés pendant la dernière synchronisation : chemin relatif et raison.
+    blocked: std::collections::BTreeMap<String, NameProblem>,
 }
 
 struct Stat {
@@ -133,12 +141,14 @@ impl<R: RemoteDrive> Engine<R> {
             trash_seq: 0,
             report: SyncReport::default(),
             deletes_open: true,
+            blocked: Default::default(),
         }
     }
 
     /// Une passe complète : lire les changements des deux côtés, puis réconcilier.
     pub async fn sync_once(&mut self) -> Result<SyncReport> {
         self.report = SyncReport::default();
+        self.blocked.clear();
         std::fs::create_dir_all(&self.root)?;
         std::fs::create_dir_all(&self.trash)?;
         self.store.local_root(self.drive)?;
@@ -165,7 +175,7 @@ impl<R: RemoteDrive> Engine<R> {
                             Outcome::Done => progress = true,
                             Outcome::Requeued => requeued = true,
                             Outcome::Deferred => deferred += 1,
-                            Outcome::Postponed => {}
+                            Outcome::Postponed | Outcome::Blocked => {}
                         }
                     }
                 }
@@ -180,7 +190,7 @@ impl<R: RemoteDrive> Engine<R> {
                             Outcome::Done => progress = true,
                             Outcome::Requeued => requeued = true,
                             Outcome::Deferred => deferred += 1,
-                            Outcome::Postponed => {}
+                            Outcome::Postponed | Outcome::Blocked => {}
                         }
                     }
                 }
@@ -191,10 +201,56 @@ impl<R: RemoteDrive> Engine<R> {
             }
             if deferred == 0 || !progress {
                 self.report.deferred = deferred;
+                self.report.blocked = self.blocked.len() as u64;
                 return Ok(self.report);
             }
         }
         Err(SyncError::NoConvergence(MAX_PASSES))
+    }
+
+    /// Éléments locaux que OneDrive refuserait, relevés à la dernière
+    /// synchronisation : chemin relatif et raison. Ils restent sur le disque,
+    /// tels quels, et ne sont pas envoyés.
+    pub fn blocked(&self) -> &std::collections::BTreeMap<String, NameProblem> {
+        &self.blocked
+    }
+
+    /// Cet élément, ou un dossier non encore envoyé qui le contient, porte-t-il
+    /// un nom que OneDrive refuse ? Si oui, on le note et rien n'est envoyé.
+    fn name_block(&mut self, l: &LocalRow) -> Result<bool> {
+        let mut cur = Some(l.clone());
+        let mut guard = 0;
+        while let Some(n) = cur {
+            if n.parent_node.is_none() {
+                break;
+            }
+            // Un ancêtre déjà synchronisé sous ce nom a été accepté par le serveur.
+            if n.node_id != l.node_id {
+                if let Some(s) = self.store.synced_by_node(n.node_id)? {
+                    if s.name == n.name {
+                        break;
+                    }
+                }
+            }
+            if let Some(problem) = names::check_name(&n.name) {
+                self.blocked.insert(self.store.local_path(n.node_id)?.join("/"), problem);
+                return Ok(true);
+            }
+            guard += 1;
+            if guard > 4096 {
+                break;
+            }
+            cur = match n.parent_node {
+                Some(p) => self.store.local_get(p)?,
+                None => None,
+            };
+        }
+        let path = self.store.local_path(l.node_id)?;
+        if let Some(problem) = names::check_path(&path) {
+            self.blocked.insert(path.join("/"), problem);
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     /// Ce qui reste à réconcilier, pour le diagnostic.
@@ -241,6 +297,11 @@ impl<R: RemoteDrive> Engine<R> {
                     let entry = entry?;
                     let Ok(name) = entry.file_name().into_string() else { continue };
                     if name.starts_with(TMP_PREFIX) {
+                        continue;
+                    }
+                    // Temporaires et fichiers système : jamais envoyés, sauf s'ils
+                    // viennent du serveur (alors ils sont déjà connus à cette place).
+                    if names::is_ignored(&name) && self.store.local_child(self.drive, node, &name)?.is_none() {
                         continue;
                     }
                     let Ok(st) = stat(&entry.path()) else { continue };
@@ -366,6 +427,16 @@ impl<R: RemoteDrive> Engine<R> {
                         self.store.local_set_dirty(l.node_id, true)?;
                         self.store.remote_set_dirty(self.drive, &r.id, true)?;
                         return Ok(Outcome::Requeued);
+                    }
+                    if l.present && r.name != l.name {
+                        // OneDrive ne distingue pas les majuscules : « A.txt » ne peut pas
+                        // coexister avec « a.txt » déjà synchronisé dans le même dossier.
+                        let twin = self.store.local_get(os.node_id)?;
+                        if twin.is_some_and(|o| o.present && o.parent_node == l.parent_node && o.name == r.name) {
+                            self.blocked
+                                .insert(self.store.local_path(l.node_id)?.join("/"), NameProblem::CaseCollision);
+                            return Ok(Outcome::Blocked);
+                        }
                     }
                     return if l.present && self.holds_name_of_own_container(&r, &os, &l)? {
                         self.park_remote(&r, os).await
@@ -734,6 +805,10 @@ impl<R: RemoteDrive> Engine<R> {
     }
 
     async fn push_move(&mut self, r: &RemoteRow, mut s: SyncedRow, l: &LocalRow) -> Result<Outcome> {
+        if self.name_block(l)? {
+            // Renommé vers un nom refusé : le serveur garde l'ancien nom.
+            return Ok(Outcome::Blocked);
+        }
         let parent = l.parent_node.expect("la racine ne se déplace pas");
         let Some(ps) = self.store.synced_by_node(parent)? else {
             // Déplacé dans un dossier pas encore créé côté serveur.
@@ -844,6 +919,9 @@ impl<R: RemoteDrive> Engine<R> {
 
     /// Élément présent seulement localement : on l'envoie.
     async fn push_new(&mut self, l: &LocalRow) -> Result<Outcome> {
+        if self.name_block(l)? {
+            return Ok(Outcome::Blocked);
+        }
         let parent = l.parent_node.expect("la racine n'est jamais envoyée");
         let Some(ps) = self.store.synced_by_node(parent)? else {
             return Ok(Outcome::Deferred);
