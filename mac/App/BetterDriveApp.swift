@@ -60,7 +60,9 @@ final class Updates: ObservableObject {
         let info = Bundle.main.infoDictionary ?? [:]
         let key = info["SUPublicEDKey"] as? String ?? ""
         let feed = info["SUFeedURL"] as? String ?? ""
-        if key.isEmpty || feed.isEmpty {
+        // La version de développement (.dev) ne doit pas se remplacer par une version publiée.
+        let isDev = (Bundle.main.bundleIdentifier ?? "").hasSuffix(".dev")
+        if key.isEmpty || feed.isEmpty || isDev {
             controller = nil
         } else {
             controller = SPUStandardUpdaterController(startingUpdater: true, updaterDelegate: nil, userDriverDelegate: nil)
