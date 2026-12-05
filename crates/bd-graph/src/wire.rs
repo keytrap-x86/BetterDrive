@@ -1,0 +1,121 @@
+//! Format JSON de `driveItem: delta`. On ne désérialise que les champs utiles.
+
+use bd_model::{DeltaPage, RemoteChange, RemoteItem};
+use serde::Deserialize;
+
+#[derive(Deserialize)]
+struct WirePage {
+    #[serde(default)]
+    value: Vec<WireItem>,
+    #[serde(rename = "@odata.nextLink")]
+    next_link: Option<String>,
+    #[serde(rename = "@odata.deltaLink")]
+    delta_link: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct WireItem {
+    id: String,
+    // Absent pour une suppression sur OneDrive Entreprise.
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    size: Option<u64>,
+    #[serde(rename = "eTag")]
+    etag: Option<String>,
+    #[serde(rename = "cTag")]
+    ctag: Option<String>,
+    #[serde(rename = "lastModifiedDateTime")]
+    modified: Option<String>,
+    #[serde(rename = "parentReference")]
+    parent: Option<WireParent>,
+    folder: Option<serde::de::IgnoredAny>,
+    file: Option<WireFile>,
+    deleted: Option<serde::de::IgnoredAny>,
+    root: Option<serde::de::IgnoredAny>,
+}
+
+#[derive(Deserialize)]
+struct WireParent {
+    id: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct WireFile {
+    hashes: Option<WireHashes>,
+}
+
+#[derive(Deserialize)]
+struct WireHashes {
+    #[serde(rename = "quickXorHash")]
+    quick_xor: Option<String>,
+}
+
+pub fn parse_delta_page(body: &[u8]) -> Result<DeltaPage, serde_json::Error> {
+    let page: WirePage = serde_json::from_slice(body)?;
+    let mut changes = Vec::with_capacity(page.value.len());
+    for it in page.value {
+        if it.deleted.is_some() {
+            changes.push(RemoteChange::Deleted { id: it.id });
+            continue;
+        }
+        let is_root = it.root.is_some();
+        changes.push(RemoteChange::Upsert(RemoteItem {
+            // La racine n'a pas de parent dans notre arbre, même si Graph en indique un.
+            parent_id: if is_root { None } else { it.parent.and_then(|p| p.id) },
+            name: it.name.unwrap_or_default(),
+            is_folder: it.folder.is_some() || is_root,
+            size: it.size.unwrap_or(0),
+            etag: it.etag,
+            ctag: it.ctag,
+            quick_xor_hash: it.file.and_then(|f| f.hashes).and_then(|h| h.quick_xor),
+            modified: it.modified,
+            id: it.id,
+        }));
+    }
+    Ok(DeltaPage { changes, next_link: page.next_link, delta_link: page.delta_link })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_files_folders_root_and_deletions() {
+        let body = br#"{
+          "value": [
+            {"id":"R","name":"root","root":{},"folder":{"childCount":2},
+             "parentReference":{"driveId":"d","id":"X"}},
+            {"id":"F","name":"Docs","folder":{"childCount":1},"parentReference":{"id":"R"},"eTag":"e1"},
+            {"id":"A","name":"a.txt","size":42,"cTag":"c1","lastModifiedDateTime":"2026-01-02T03:04:05Z",
+             "file":{"mimeType":"text/plain","hashes":{"quickXorHash":"AAAA"}},"parentReference":{"id":"F"}},
+            {"id":"Z","deleted":{"state":"deleted"}}
+          ],
+          "@odata.nextLink":"https://graph.microsoft.com/next"
+        }"#;
+        let page = parse_delta_page(body).unwrap();
+        assert_eq!(page.changes.len(), 4);
+        assert_eq!(page.next_link.as_deref(), Some("https://graph.microsoft.com/next"));
+        assert!(page.delta_link.is_none());
+        match &page.changes[0] {
+            RemoteChange::Upsert(r) => assert!(r.is_folder && r.parent_id.is_none()),
+            _ => panic!(),
+        }
+        match &page.changes[2] {
+            RemoteChange::Upsert(a) => {
+                assert_eq!(a.size, 42);
+                assert_eq!(a.quick_xor_hash.as_deref(), Some("AAAA"));
+                assert_eq!(a.parent_id.as_deref(), Some("F"));
+                assert!(!a.is_folder);
+            }
+            _ => panic!(),
+        }
+        assert_eq!(page.changes[3], RemoteChange::Deleted { id: "Z".into() });
+    }
+
+    #[test]
+    fn last_page_carries_delta_link() {
+        let page = parse_delta_page(br#"{"value":[],"@odata.deltaLink":"dl"}"#).unwrap();
+        assert_eq!(page.delta_link.as_deref(), Some("dl"));
+    }
+}

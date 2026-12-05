@@ -1,0 +1,16 @@
+[package]
+name = "bd-graph"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+bd-model.workspace = true
+bd-auth.workspace = true
+async-trait.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true

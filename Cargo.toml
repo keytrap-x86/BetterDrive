@@ -1,0 +1,33 @@
+[workspace]
+resolver = "2"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.0.1"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+rust-version = "1.80"
+
+[workspace.dependencies]
+anyhow = "1"
+thiserror = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "fs", "signal"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "gzip"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+async-trait = "0.1"
+tracing = "0.1"
+tracing-subscriber = "0.3"
+clap = { version = "4", features = ["derive", "env"] }
+
+bd-model = { path = "crates/bd-model" }
+bd-store = { path = "crates/bd-store" }
+bd-graph = { path = "crates/bd-graph" }
+bd-auth = { path = "crates/bd-auth" }
+bd-sync = { path = "crates/bd-sync" }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true

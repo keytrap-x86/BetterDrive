@@ -1,0 +1,400 @@
+//! Base d'état SQLite. C'est la seule source de vérité locale : aucune structure
+//! en mémoire ne contient l'arbre complet.
+
+use std::path::Path;
+
+use bd_model::{AccountKind, RemoteChange};
+use rusqlite::{params, Connection, OptionalExtension};
+
+#[derive(Debug, thiserror::Error)]
+pub enum StoreError {
+    #[error("sqlite: {0}")]
+    Sqlite(#[from] rusqlite::Error),
+    #[error("schéma de base inconnu (version {0}), plus récent que ce binaire")]
+    SchemaTooNew(i64),
+}
+
+pub type Result<T> = std::result::Result<T, StoreError>;
+
+const SCHEMA_VERSION: i64 = 1;
+
+/// Colonnes distantes seulement pour l'instant ; les jeux « local » et
+/// « synchronisé » du modèle à trois arbres arrivent avec `bd-sync`.
+const SCHEMA_V1: &str = r#"
+CREATE TABLE accounts (
+    account_id  INTEGER PRIMARY KEY,
+    kind        TEXT NOT NULL CHECK (kind IN ('personal', 'business')),
+    tenant_id   TEXT,
+    username    TEXT NOT NULL,
+    UNIQUE (kind, username)
+);
+
+CREATE TABLE drives (
+    drive_id     INTEGER PRIMARY KEY,
+    account_id   INTEGER NOT NULL REFERENCES accounts(account_id) ON DELETE CASCADE,
+    remote_id    TEXT NOT NULL,
+    local_root   TEXT,
+    delta_link   TEXT,
+    -- Lien de reprise d'une énumération interrompue (nextLink de la dernière page écrite).
+    resume_link  TEXT,
+    UNIQUE (account_id, remote_id)
+);
+
+CREATE TABLE items (
+    local_id          INTEGER PRIMARY KEY,
+    drive_id          INTEGER NOT NULL REFERENCES drives(drive_id) ON DELETE CASCADE,
+    remote_id         TEXT NOT NULL,
+    remote_parent_id  TEXT,
+    name              TEXT NOT NULL,
+    is_folder         INTEGER NOT NULL,
+    remote_size       INTEGER NOT NULL DEFAULT 0,
+    remote_etag       TEXT,
+    remote_ctag       TEXT,
+    remote_hash       TEXT,
+    remote_modified   TEXT,
+    remote_deleted    INTEGER NOT NULL DEFAULT 0,
+    dirty             INTEGER NOT NULL DEFAULT 1,
+    UNIQUE (drive_id, remote_id)
+);
+
+CREATE INDEX items_parent ON items (drive_id, remote_parent_id);
+CREATE INDEX items_dirty  ON items (drive_id) WHERE dirty = 1;
+"#;
+
+pub struct Store {
+    conn: Connection,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct ApplyStats {
+    pub upserted: u64,
+    pub deleted: u64,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct DriveCounts {
+    pub files: u64,
+    pub folders: u64,
+    pub bytes: u64,
+    pub dirty: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct DriveSummary {
+    pub drive_id: i64,
+    pub username: String,
+    pub kind: String,
+    pub has_delta_link: bool,
+}
+
+impl Store {
+    pub fn open(path: &Path) -> Result<Self> {
+        Self::init(Connection::open(path)?)
+    }
+
+    pub fn open_in_memory() -> Result<Self> {
+        Self::init(Connection::open_in_memory()?)
+    }
+
+    fn init(conn: Connection) -> Result<Self> {
+        // WAL : lecteurs concurrents (UI, extension File Provider) pendant l'écriture.
+        conn.pragma_update(None, "journal_mode", "WAL")?;
+        conn.pragma_update(None, "synchronous", "NORMAL")?;
+        conn.pragma_update(None, "foreign_keys", true)?;
+        // Plafond du cache de pages : 16 Mio (valeur négative = Kio).
+        conn.pragma_update(None, "cache_size", -16 * 1024)?;
+        let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        match version {
+            0 => {
+                conn.execute_batch(&format!(
+                    "BEGIN; {SCHEMA_V1} PRAGMA user_version = {SCHEMA_VERSION}; COMMIT;"
+                ))?;
+            }
+            SCHEMA_VERSION => {}
+            other => return Err(StoreError::SchemaTooNew(other)),
+        }
+        Ok(Self { conn })
+    }
+
+    pub fn upsert_account(
+        &self,
+        kind: AccountKind,
+        tenant_id: Option<&str>,
+        username: &str,
+    ) -> Result<i64> {
+        self.conn.execute(
+            "INSERT INTO accounts (kind, tenant_id, username) VALUES (?1, ?2, ?3)
+             ON CONFLICT (kind, username) DO UPDATE SET tenant_id = excluded.tenant_id",
+            params![kind.as_str(), tenant_id, username],
+        )?;
+        Ok(self.conn.query_row(
+            "SELECT account_id FROM accounts WHERE kind = ?1 AND username = ?2",
+            params![kind.as_str(), username],
+            |r| r.get(0),
+        )?)
+    }
+
+    pub fn upsert_drive(&self, account_id: i64, remote_id: &str) -> Result<i64> {
+        self.conn.execute(
+            "INSERT INTO drives (account_id, remote_id) VALUES (?1, ?2)
+             ON CONFLICT (account_id, remote_id) DO NOTHING",
+            params![account_id, remote_id],
+        )?;
+        Ok(self.conn.query_row(
+            "SELECT drive_id FROM drives WHERE account_id = ?1 AND remote_id = ?2",
+            params![account_id, remote_id],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// Lien à utiliser pour la prochaine requête delta : reprise d'une énumération
+    /// interrompue d'abord, sinon le dernier `deltaLink`, sinon `None` (départ à zéro).
+    pub fn next_delta_request(&self, drive_id: i64) -> Result<Option<String>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT COALESCE(resume_link, delta_link) FROM drives WHERE drive_id = ?1",
+                [drive_id],
+                |r| r.get::<_, Option<String>>(0),
+            )
+            .optional()?
+            .flatten())
+    }
+
+    /// Écrit une page delta et son curseur dans une seule transaction : après un
+    /// arrêt brutal on reprend exactement à la page suivante, sans trou ni doublon.
+    pub fn apply_delta_page(
+        &mut self,
+        drive_id: i64,
+        changes: &[RemoteChange],
+        next_link: Option<&str>,
+        delta_link: Option<&str>,
+    ) -> Result<ApplyStats> {
+        let tx = self.conn.transaction()?;
+        let mut stats = ApplyStats::default();
+        {
+            let mut upsert = tx.prepare_cached(
+                "INSERT INTO items (drive_id, remote_id, remote_parent_id, name, is_folder,
+                                    remote_size, remote_etag, remote_ctag, remote_hash,
+                                    remote_modified, remote_deleted, dirty)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 0, 1)
+                 ON CONFLICT (drive_id, remote_id) DO UPDATE SET
+                    remote_parent_id = excluded.remote_parent_id,
+                    name             = excluded.name,
+                    is_folder        = excluded.is_folder,
+                    remote_size      = excluded.remote_size,
+                    remote_etag      = excluded.remote_etag,
+                    remote_ctag      = excluded.remote_ctag,
+                    remote_hash      = excluded.remote_hash,
+                    remote_modified  = excluded.remote_modified,
+                    remote_deleted   = 0,
+                    dirty            = 1",
+            )?;
+            let mut delete = tx.prepare_cached(
+                "UPDATE items SET remote_deleted = 1, dirty = 1
+                 WHERE drive_id = ?1 AND remote_id = ?2",
+            )?;
+            // Un élément peut apparaître plusieurs fois dans le flux : l'ordre
+            // d'application garantit que la dernière occurrence gagne.
+            for change in changes {
+                match change {
+                    RemoteChange::Upsert(it) => {
+                        upsert.execute(params![
+                            drive_id,
+                            it.id,
+                            it.parent_id,
+                            it.name,
+                            it.is_folder,
+                            it.size as i64,
+                            it.etag,
+                            it.ctag,
+                            it.quick_xor_hash,
+                            it.modified,
+                        ])?;
+                        stats.upserted += 1;
+                    }
+                    RemoteChange::Deleted { id } => {
+                        stats.deleted += delete.execute(params![drive_id, id])? as u64;
+                    }
+                }
+            }
+        }
+        match delta_link {
+            Some(link) => tx.execute(
+                "UPDATE drives SET delta_link = ?2, resume_link = NULL WHERE drive_id = ?1",
+                params![drive_id, link],
+            )?,
+            None => tx.execute(
+                "UPDATE drives SET resume_link = ?2 WHERE drive_id = ?1",
+                params![drive_id, next_link],
+            )?,
+        };
+        tx.commit()?;
+        Ok(stats)
+    }
+
+    /// Oublie le curseur delta (après un 410 Gone) : la prochaine requête repart de zéro.
+    /// Les éléments restent en base ; la réconciliation décidera quoi en faire.
+    pub fn reset_delta(&self, drive_id: i64) -> Result<()> {
+        self.conn.execute(
+            "UPDATE drives SET delta_link = NULL, resume_link = NULL WHERE drive_id = ?1",
+            [drive_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn counts(&self, drive_id: i64) -> Result<DriveCounts> {
+        Ok(self.conn.query_row(
+            "SELECT COALESCE(SUM(is_folder = 0), 0), COALESCE(SUM(is_folder = 1), 0),
+                    COALESCE(SUM(remote_size), 0), COALESCE(SUM(dirty), 0)
+             FROM items WHERE drive_id = ?1 AND remote_deleted = 0",
+            [drive_id],
+            |r| {
+                Ok(DriveCounts {
+                    files: r.get::<_, i64>(0)? as u64,
+                    folders: r.get::<_, i64>(1)? as u64,
+                    bytes: r.get::<_, i64>(2)? as u64,
+                    dirty: r.get::<_, i64>(3)? as u64,
+                })
+            },
+        )?)
+    }
+
+    pub fn list_drives(&self) -> Result<Vec<DriveSummary>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT d.drive_id, a.username, a.kind, d.delta_link IS NOT NULL
+             FROM drives d JOIN accounts a USING (account_id) ORDER BY d.drive_id",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(DriveSummary {
+                drive_id: r.get(0)?,
+                username: r.get(1)?,
+                kind: r.get(2)?,
+                has_delta_link: r.get(3)?,
+            })
+        })?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
+    /// Chemin relatif d'un élément, reconstruit par la chaîne des parents.
+    pub fn path_of(&self, drive_id: i64, remote_id: &str) -> Result<Option<String>> {
+        let mut parts: Vec<String> = Vec::new();
+        let mut current = remote_id.to_owned();
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT name, remote_parent_id FROM items WHERE drive_id = ?1 AND remote_id = ?2",
+        )?;
+        // Borne contre un cycle en base corrompue.
+        for _ in 0..4096 {
+            let row: Option<(String, Option<String>)> = stmt
+                .query_row(params![drive_id, current], |r| Ok((r.get(0)?, r.get(1)?)))
+                .optional()?;
+            match row {
+                None if parts.is_empty() => return Ok(None),
+                // Parent inconnu : c'est la racine du drive, qui n'a pas de ligne ou pas de parent.
+                None => break,
+                Some((name, parent)) => match parent {
+                    Some(p) => {
+                        parts.push(name);
+                        current = p;
+                    }
+                    None => break, // racine : son nom (« root ») ne fait pas partie du chemin
+                },
+            }
+        }
+        parts.reverse();
+        Ok(Some(parts.join("/")))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bd_model::RemoteItem;
+
+    fn item(id: &str, parent: Option<&str>, name: &str, folder: bool) -> RemoteChange {
+        RemoteChange::Upsert(RemoteItem {
+            id: id.into(),
+            parent_id: parent.map(Into::into),
+            name: name.into(),
+            is_folder: folder,
+            size: if folder { 0 } else { 10 },
+            etag: None,
+            ctag: None,
+            quick_xor_hash: None,
+            modified: None,
+        })
+    }
+
+    fn drive(store: &Store) -> i64 {
+        let acc = store.upsert_account(AccountKind::Personal, None, "a@example.com").unwrap();
+        store.upsert_drive(acc, "drive1").unwrap()
+    }
+
+    #[test]
+    fn last_occurrence_wins_and_cursor_follows() {
+        let mut s = Store::open_in_memory().unwrap();
+        let d = drive(&s);
+        assert_eq!(s.next_delta_request(d).unwrap(), None);
+
+        let page = vec![
+            item("root", None, "root", true),
+            item("f1", Some("root"), "Docs", true),
+            item("a", Some("f1"), "old.txt", false),
+            item("a", Some("f1"), "new.txt", false),
+        ];
+        s.apply_delta_page(d, &page, Some("next1"), None).unwrap();
+        assert_eq!(s.next_delta_request(d).unwrap().as_deref(), Some("next1"));
+        assert_eq!(s.path_of(d, "a").unwrap().as_deref(), Some("Docs/new.txt"));
+
+        s.apply_delta_page(d, &[], None, Some("delta1")).unwrap();
+        assert_eq!(s.next_delta_request(d).unwrap().as_deref(), Some("delta1"));
+        let c = s.counts(d).unwrap();
+        assert_eq!((c.files, c.folders, c.bytes), (1, 2, 10));
+    }
+
+    #[test]
+    fn rename_of_folder_moves_descendants_without_touching_them() {
+        let mut s = Store::open_in_memory().unwrap();
+        let d = drive(&s);
+        s.apply_delta_page(
+            d,
+            &[
+                item("root", None, "root", true),
+                item("f1", Some("root"), "Docs", true),
+                item("a", Some("f1"), "a.txt", false),
+            ],
+            None,
+            Some("d1"),
+        )
+        .unwrap();
+        // Delta ne renvoie que le dossier renommé, pas ses enfants.
+        s.apply_delta_page(d, &[item("f1", Some("root"), "Papiers", true)], None, Some("d2"))
+            .unwrap();
+        assert_eq!(s.path_of(d, "a").unwrap().as_deref(), Some("Papiers/a.txt"));
+    }
+
+    #[test]
+    fn delete_marks_tombstone_and_resurrect_clears_it() {
+        let mut s = Store::open_in_memory().unwrap();
+        let d = drive(&s);
+        s.apply_delta_page(d, &[item("a", Some("root"), "a.txt", false)], None, Some("d1"))
+            .unwrap();
+        let st = s
+            .apply_delta_page(d, &[RemoteChange::Deleted { id: "a".into() }], None, Some("d2"))
+            .unwrap();
+        assert_eq!(st.deleted, 1);
+        assert_eq!(s.counts(d).unwrap().files, 0);
+        s.apply_delta_page(d, &[item("a", Some("root"), "a.txt", false)], None, Some("d3"))
+            .unwrap();
+        assert_eq!(s.counts(d).unwrap().files, 1);
+    }
+
+    #[test]
+    fn reset_delta_restarts_from_scratch() {
+        let mut s = Store::open_in_memory().unwrap();
+        let d = drive(&s);
+        s.apply_delta_page(d, &[], None, Some("d1")).unwrap();
+        s.reset_delta(d).unwrap();
+        assert_eq!(s.next_delta_request(d).unwrap(), None);
+    }
+}
