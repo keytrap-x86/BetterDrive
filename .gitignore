@@ -2,3 +2,9 @@
 *.db
 *.db-wal
 *.db-shm
+
+# Projet Xcode généré par XcodeGen et produits de build
+mac/*.xcodeproj
+mac/build/
+mac/DerivedData/
+.bd-data*/

@@ -5,7 +5,7 @@ DEVELOPMENT_TEAM = 5547MCNU8G
 
 // Identifiant de l'app, de la forme domaine-inversé.betterdrive. Difficile à
 // changer ensuite : c'est lui que macOS retient pour le dossier dans le Finder.
-BD_BUNDLE_ID = CHOISIR.betterdrive
+BD_BUNDLE_ID = io.github.keytrap-x86.betterdrive
 
 // Groupe d'apps partagé entre l'app et son extension (base d'état, jeton).
 // Préfixé par l'équipe : sous macOS cette forme ne demande pas de profil.
