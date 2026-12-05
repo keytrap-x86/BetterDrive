@@ -562,6 +562,46 @@ async fn a_folder_that_cannot_be_read_is_never_taken_for_a_deletion() {
     h.assert_same();
 }
 
+// Les noms décomposés (NFD) ne restent tels quels sur le disque que sous Unix ;
+// l'aperçu ne fait que lire, donc le cas macOS se vérifie aussi sous Linux.
+#[cfg(unix)]
+#[tokio::test]
+async fn accented_names_match_whatever_their_unicode_form() {
+    use bd_sync::Kind;
+    let mut h = Harness::new();
+    h.engine.normalize_names = true;
+    // Serveur : forme composée (un seul caractère pour « é »).
+    let videos = h.remote().put_folder(ROOT, "Vid\u{e9}os").unwrap();
+    h.remote().put_file(&videos, "\u{e9}t\u{e9}.mp4", b"film").unwrap();
+    // Disque : forme décomposée, comme la rend macOS (« e » + accent combinant).
+    std::fs::create_dir(h.root.join("Vide\u{301}os")).unwrap();
+    std::fs::write(h.root.join("Vide\u{301}os/e\u{301}te\u{301}.mp4"), b"film").unwrap();
+    std::fs::write(h.root.join("Vide\u{301}os/nouveau cliche\u{301}.jpg"), b"photo").unwrap();
+
+    let plan = h.engine.preview().await.unwrap();
+    assert_eq!(plan.count(Kind::Compare), 1, "{:?}", plan.totals);
+    assert_eq!(plan.count(Kind::Upload), 1);
+    assert_eq!(plan.samples[&Kind::Upload], vec!["Vid\u{e9}os/nouveau clich\u{e9}.jpg"], "envoyé sous la forme du serveur");
+    assert_eq!(plan.totals.len(), 2, "ni dossier à créer ni téléchargement : {:?}", plan.totals);
+}
+
+#[tokio::test]
+async fn ignored_files_already_recorded_are_dropped_too() {
+    use bd_sync::Kind;
+    let mut h = Harness::new();
+    h.remote().put_file(ROOT, "a.txt", b"alpha").unwrap();
+    // Un fichier enregistré par une version qui ne l'ignorait pas encore…
+    std::fs::write(h.root.join("marqueur"), b"interne").unwrap();
+    h.engine.preview().await.unwrap();
+    // … puis reconnu comme fichier à ignorer.
+    std::fs::rename(h.root.join("marqueur"), h.root.join(".849C9593-D756-4E56-8D6E-42412F2A707B")).unwrap();
+    let plan = h.engine.preview().await.unwrap();
+    assert_eq!(plan.count(Kind::Upload), 0, "{:?}", plan.samples);
+    let r = h.sync().await;
+    assert_eq!((r.uploaded, r.deleted_remote), (0, 0));
+    assert!(h.root.join(".849C9593-D756-4E56-8D6E-42412F2A707B").exists());
+}
+
 #[tokio::test]
 async fn rename_on_both_sides_follows_the_server() {
     let mut h = Harness::new();

@@ -19,6 +19,7 @@ use bd_model::RemoteItem;
 use bd_store::{LocalRow, RemoteRow, Store, SyncedRow};
 
 use bd_model::names::{self, NameProblem};
+use unicode_normalization::UnicodeNormalization;
 
 use crate::{observe_remote, SyncError};
 
@@ -159,6 +160,12 @@ pub struct Engine<R: RemoteDrive> {
     unreadable: std::collections::BTreeMap<String, String>,
     #[doc(hidden)]
     pub simulate_unreadable: Vec<PathBuf>,
+    /// Ramener les noms locaux à la forme Unicode composée (NFC), celle du
+    /// serveur. macOS rend souvent les noms décomposés (« e » + accent) : sans
+    /// cela, « Vidéos » local et « Vidéos » distant passent pour deux noms.
+    /// Activé par défaut sous macOS seulement, dont le système de fichiers
+    /// retrouve un fichier quelle que soit la forme du nom demandé.
+    pub normalize_names: bool,
 }
 
 struct Stat {
@@ -225,6 +232,7 @@ impl<R: RemoteDrive> Engine<R> {
             blocked: Default::default(),
             unreadable: Default::default(),
             simulate_unreadable: Vec::new(),
+            normalize_names: cfg!(target_os = "macos"),
         }
     }
 
@@ -577,14 +585,23 @@ impl<R: RemoteDrive> Engine<R> {
                             break;
                         }
                     };
-                    let Ok(name) = entry.file_name().into_string() else { continue };
+                    let Ok(mut name) = entry.file_name().into_string() else { continue };
+                    if self.normalize_names && !unicode_normalization::is_nfc(&name) {
+                        name = name.nfc().collect();
+                    }
                     if name.starts_with(TMP_PREFIX) {
                         continue;
                     }
-                    // Temporaires et fichiers système : jamais envoyés, sauf s'ils
-                    // viennent du serveur (alors ils sont déjà connus à cette place).
-                    if names::is_ignored(&name) && self.store.local_child(self.drive, node, &name)?.is_none() {
-                        continue;
+                    // Temporaires et fichiers système : jamais envoyés. Seule exception,
+                    // ceux qui viennent du serveur et sont déjà synchronisés à cette place.
+                    if names::is_ignored(&name) {
+                        let synced = match self.store.local_child(self.drive, node, &name)? {
+                            Some(known) => self.store.synced_by_node(known.node_id)?.is_some(),
+                            None => false,
+                        };
+                        if !synced {
+                            continue;
+                        }
                     }
                     let st = match stat(&entry.path()) {
                         Ok(st) => st,
