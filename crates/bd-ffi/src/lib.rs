@@ -45,7 +45,9 @@ use serde_json::{json, Value};
 pub struct Bridge {
     inner: Mutex<Inner>,
     runtime: tokio::runtime::Runtime,
-    token_path: PathBuf,
+    /// Un seul pour tout le pont : le jeton d'accès est gardé en mémoire et
+    /// partagé entre les transferts, au lieu d'être redemandé à chaque appel.
+    auth: Arc<Authenticator>,
     /// Fichier qui retient l'identifiant du dossier d'écriture ; absent = lecture seule.
     scope_path: PathBuf,
     /// Journal des écritures refusées, que l'app montre à la personne.
@@ -150,7 +152,7 @@ impl Bridge {
         Ok(Self {
             inner: Mutex::new(inner),
             runtime,
-            token_path: data_dir.join("token.json"),
+            auth: Arc::new(Authenticator::new(&data_dir.join("token.json"))),
             scope_path: data_dir.join("write-scope"),
             refusals_path: data_dir.join("refusals.jsonl"),
             pending_login: Mutex::new(None),
@@ -199,7 +201,7 @@ impl Bridge {
                 unreachable!("traité plus haut")
             }
             Request::Status => Ok(json!({
-                "signedIn": Authenticator::new(&self.token_path).is_logged_in(),
+                "signedIn": self.auth.is_logged_in(),
                 "ready": matches!(*inner, Inner::Ready { .. }),
             })),
             Request::Root => Ok(self.rights(&inner)?.json(&inner.provider()?.root().map_err(provider_failure)?)),
@@ -398,7 +400,7 @@ impl Bridge {
     }
 
     fn login_begin(&self, client_id: String) -> Reply {
-        let auth = Authenticator::new(&self.token_path);
+        let auth = &self.auth;
         let code = self
             .runtime
             .block_on(auth.begin_device_login(&client_id, DEFAULT_SCOPES))
@@ -414,10 +416,12 @@ impl Bridge {
         let Some((client_id, code)) = pending else {
             return Err(Failure::new("bad_request", "aucune connexion en cours : appeler login_begin d'abord"));
         };
-        let auth = Authenticator::new(&self.token_path);
+        let auth = &self.auth;
         self.runtime
             .block_on(auth.finish_device_login(&client_id, &code))
             .map_err(|e| Failure::new("sign_in_failed", e))?;
+        // Le jeton d'accès gardé en mémoire appartenait peut-être à un autre compte.
+        self.runtime.block_on(bd_auth::TokenSource::invalidate(&*self.auth));
         let graph = self.graph()?;
         let mut inner = self.inner.lock().map_err(|_| Failure::new("internal", "verrou empoisonné"))?;
         let (owner, kind) = self.attach_account(&mut inner, &graph)?;
@@ -450,11 +454,10 @@ impl Bridge {
     }
 
     fn graph(&self) -> Result<GraphClient, Failure> {
-        let auth = Authenticator::new(&self.token_path);
-        if !auth.is_logged_in() {
+        if !self.auth.is_logged_in() {
             return Err(Failure::new("not_signed_in", "aucun jeton : lancer `betterdrive login`"));
         }
-        GraphClient::new(Arc::new(auth)).map_err(|e| Failure::new("internal", e))
+        GraphClient::new(self.auth.clone()).map_err(|e| Failure::new("internal", e))
     }
 }
 
