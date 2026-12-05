@@ -44,6 +44,7 @@ impl FakeDrive {
                 ctag: None,
                 quick_xor_hash: None,
                 modified: None,
+                package: false,
             };
         }
         let group = self.files_per_folder + 1;
@@ -68,6 +69,7 @@ impl FakeDrive {
                 ctag: Some(format!("\"c:{{{n:032X}}},0\"")),
                 quick_xor_hash: None,
                 modified: Some("2026-11-30T08:15:00Z".into()),
+                package: false,
             }
         } else {
             RemoteItem {
@@ -80,6 +82,7 @@ impl FakeDrive {
                 ctag: Some(format!("\"c:{{{n:032X}}},2\"")),
                 quick_xor_hash: Some(format!("{:027X}=", n.wrapping_mul(0x9E37_79B9_7F4A_7C15))),
                 modified: Some("2026-11-30T08:15:00Z".into()),
+                package: false,
             }
         }
     }

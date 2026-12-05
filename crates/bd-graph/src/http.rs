@@ -29,7 +29,7 @@ const MAX_ATTEMPTS: u32 = 8;
 const MAX_BACKOFF: Duration = Duration::from_secs(300);
 
 const DELTA_SELECT: &str =
-    "id,name,size,eTag,cTag,lastModifiedDateTime,parentReference,folder,file,deleted,root";
+    "id,name,size,eTag,cTag,lastModifiedDateTime,parentReference,folder,file,package,deleted,root";
 
 #[derive(Debug, Clone)]
 pub struct DriveInfo {

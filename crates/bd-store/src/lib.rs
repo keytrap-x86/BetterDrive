@@ -16,7 +16,7 @@ pub enum StoreError {
 
 pub type Result<T> = std::result::Result<T, StoreError>;
 
-const SCHEMA_VERSION: i64 = 4;
+const SCHEMA_VERSION: i64 = 5;
 
 mod trees;
 pub use trees::{clean_name, LocalRow, RemoteRow, SyncedRow};
@@ -108,7 +108,7 @@ impl Store {
         conn.pragma_update(None, "cache_size", -16 * 1024)?;
         let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         // Migrations dans l'ordre : la base à la version N reçoit les étapes N.. .
-        let steps: [&str; 4] = [SCHEMA_V1, trees::SCHEMA_V2, trees::SCHEMA_V3, trees::SCHEMA_V4];
+        let steps: [&str; 5] = [SCHEMA_V1, trees::SCHEMA_V2, trees::SCHEMA_V3, trees::SCHEMA_V4, trees::SCHEMA_V5];
         if version > SCHEMA_VERSION {
             return Err(StoreError::SchemaTooNew(version));
         }
@@ -179,8 +179,8 @@ impl Store {
             let mut upsert = tx.prepare_cached(
                 "INSERT INTO items (drive_id, remote_id, remote_parent_id, name, is_folder,
                                     remote_size, remote_etag, remote_ctag, remote_hash,
-                                    remote_modified, remote_deleted, dirty)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 0, 1)
+                                    remote_modified, package, remote_deleted, dirty)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 0, 1)
                  ON CONFLICT (drive_id, remote_id) DO UPDATE SET
                     remote_parent_id = excluded.remote_parent_id,
                     name             = excluded.name,
@@ -190,6 +190,7 @@ impl Store {
                     remote_ctag      = excluded.remote_ctag,
                     remote_hash      = excluded.remote_hash,
                     remote_modified  = excluded.remote_modified,
+                    package          = excluded.package,
                     remote_deleted   = 0,
                     dirty            = 1",
             )?;
@@ -213,6 +214,7 @@ impl Store {
                             it.ctag,
                             it.quick_xor_hash,
                             it.modified,
+                            it.package,
                         ])?;
                         stats.upserted += 1;
                     }
@@ -325,6 +327,7 @@ mod tests {
             ctag: None,
             quick_xor_hash: None,
             modified: None,
+            package: false,
         })
     }
 

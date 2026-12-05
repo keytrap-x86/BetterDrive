@@ -39,6 +39,9 @@ pub struct RemoteItem {
     pub quick_xor_hash: Option<String>,
     /// Date de modification, ISO 8601 telle que renvoyée par Graph.
     pub modified: Option<String>,
+    /// Paquet (carnet OneNote) : un dossier côté serveur que les clients ne
+    /// synchronisent pas comme un dossier. Son contenu ne doit pas être touché.
+    pub package: bool,
 }
 
 /// Un changement dans le flux delta.

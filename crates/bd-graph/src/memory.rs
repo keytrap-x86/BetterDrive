@@ -21,6 +21,7 @@ struct Node {
     deleted: bool,
     /// Numéro de séquence du dernier changement, pour le flux delta.
     changed_at: u64,
+    package: bool,
 }
 
 pub struct MemoryDrive {
@@ -45,7 +46,7 @@ impl MemoryDrive {
         let mut nodes = BTreeMap::new();
         nodes.insert(
             ROOT_ID.to_owned(),
-            Node { parent: None, name: "root".into(), content: None, version: 1, deleted: false, changed_at: 1 },
+            Node { parent: None, name: "root".into(), content: None, version: 1, deleted: false, changed_at: 1, package: false },
         );
         Self { nodes, seq: 1, next_id: 1, page_size: 50, log: Vec::new() }
     }
@@ -70,6 +71,7 @@ impl MemoryDrive {
             ctag: Some(format!("c{}", n.version)),
             quick_xor_hash: n.content.as_ref().map(|c| bd_hash::hash_bytes(c)),
             modified: None,
+            package: n.package,
         }
     }
 
@@ -113,7 +115,7 @@ impl MemoryDrive {
                 content,
                 version: 1,
                 deleted: false,
-                changed_at: self.seq,
+                changed_at: self.seq, package: false,
             },
         );
         Ok(id)
@@ -127,6 +129,13 @@ impl MemoryDrive {
 
     pub fn put_folder(&mut self, parent: &str, name: &str) -> Result<String> {
         self.insert(parent, name, None)
+    }
+
+    /// Un carnet OneNote : un dossier marqué comme paquet.
+    pub fn put_package(&mut self, parent: &str, name: &str) -> Result<String> {
+        let id = self.insert(parent, name, None)?;
+        self.nodes.get_mut(&id).unwrap().package = true;
+        Ok(id)
     }
 
     pub fn write(&mut self, id: &str, content: &[u8]) -> Result<()> {

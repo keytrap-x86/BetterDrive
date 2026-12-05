@@ -54,6 +54,14 @@ DROP INDEX items_parent;
 CREATE INDEX items_child ON items (drive_id, remote_parent_id, name COLLATE NOCASE);
 "#;
 
+pub(crate) const SCHEMA_V5: &str = r#"
+-- Carnets OneNote : dossiers marqués « package » par Graph, à ne pas synchroniser
+-- comme des dossiers. Les lignes déjà en base n'ont pas l'information : on
+-- oublie le curseur delta pour que la prochaine lecture réénumère le drive.
+ALTER TABLE items ADD COLUMN package INTEGER NOT NULL DEFAULT 0;
+UPDATE drives SET delta_link = NULL, resume_link = NULL;
+"#;
+
 pub(crate) const SCHEMA_V3: &str = r#"
 -- Nœud garé par le moteur sous un nom provisoire : ce n'est pas un renommage de l'utilisateur.
 ALTER TABLE local_nodes ADD COLUMN parked INTEGER NOT NULL DEFAULT 0;
@@ -71,6 +79,8 @@ pub struct RemoteRow {
     pub hash: Option<String>,
     pub etag: Option<String>,
     pub deleted: bool,
+    /// Carnet OneNote (paquet) : voir `RemoteItem::package`.
+    pub package: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -110,7 +120,7 @@ pub fn clean_name(name: &str) -> &str {
     name.split('/').next().unwrap_or(name)
 }
 
-const REMOTE_COLS: &str = "local_id, remote_id, remote_parent_id, name, is_folder, remote_size, remote_hash, remote_etag, remote_deleted";
+const REMOTE_COLS: &str = "local_id, remote_id, remote_parent_id, name, is_folder, remote_size, remote_hash, remote_etag, remote_deleted, package";
 const LOCAL_COLS: &str = "node_id, parent_node, name, is_folder, size, mtime_ns, hash, present, file_id, parked";
 const SYNCED_COLS: &str = "remote_id, node_id, parent_remote_id, name, is_folder, hash, etag, local_size, local_mtime_ns";
 
@@ -125,6 +135,7 @@ fn remote_row(r: &Row<'_>) -> rusqlite::Result<RemoteRow> {
         hash: r.get(6)?,
         etag: r.get(7)?,
         deleted: r.get(8)?,
+        package: r.get(9)?,
     })
 }
 
@@ -236,15 +247,16 @@ impl Store {
     pub fn remote_put(&self, drive: i64, it: &RemoteItem) -> Result<()> {
         self.conn.execute(
             "INSERT INTO items (drive_id, remote_id, remote_parent_id, name, is_folder, remote_size,
-                                remote_etag, remote_ctag, remote_hash, remote_modified, remote_deleted, dirty)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 0, 0)
+                                remote_etag, remote_ctag, remote_hash, remote_modified, package, remote_deleted, dirty)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 0, 0)
              ON CONFLICT (drive_id, remote_id) DO UPDATE SET
                 remote_parent_id = excluded.remote_parent_id, name = excluded.name,
                 is_folder = excluded.is_folder, remote_size = excluded.remote_size,
                 remote_etag = excluded.remote_etag, remote_ctag = excluded.remote_ctag,
                 remote_hash = excluded.remote_hash, remote_modified = excluded.remote_modified,
+                package = excluded.package,
                 remote_deleted = 0, dirty = 0",
-            params![drive, it.id, it.parent_id, it.name, it.is_folder, it.size as i64, it.etag, it.ctag, it.quick_xor_hash, it.modified],
+            params![drive, it.id, it.parent_id, it.name, it.is_folder, it.size as i64, it.etag, it.ctag, it.quick_xor_hash, it.modified, it.package],
         )?;
         Ok(())
     }

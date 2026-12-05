@@ -166,6 +166,9 @@ pub struct Engine<R: RemoteDrive> {
     /// Activé par défaut sous macOS seulement, dont le système de fichiers
     /// retrouve un fichier quelle que soit la forme du nom demandé.
     pub normalize_names: bool,
+    /// Mémoire, le temps d'une synchronisation : ce dossier distant est-il un
+    /// carnet OneNote ou dans un carnet ?
+    package_cache: std::collections::HashMap<String, bool>,
 }
 
 struct Stat {
@@ -233,6 +236,7 @@ impl<R: RemoteDrive> Engine<R> {
             unreadable: Default::default(),
             simulate_unreadable: Vec::new(),
             normalize_names: cfg!(target_os = "macos"),
+            package_cache: Default::default(),
         }
     }
 
@@ -240,6 +244,7 @@ impl<R: RemoteDrive> Engine<R> {
     pub async fn sync_once(&mut self) -> Result<SyncReport> {
         self.report = SyncReport::default();
         self.blocked.clear();
+        self.package_cache.clear();
         std::fs::create_dir_all(&self.root)?;
         std::fs::create_dir_all(&self.trash)?;
         self.store.local_root(self.drive)?;
@@ -312,6 +317,7 @@ impl<R: RemoteDrive> Engine<R> {
     /// recréé parce qu'un fichier y arrive, par exemple) ne sont pas simulés.
     pub async fn preview(&mut self) -> Result<Plan> {
         self.blocked.clear();
+        self.package_cache.clear();
         self.store.local_root(self.drive)?;
         observe_remote(&mut self.remote, &mut self.store, self.drive, |_| {}).await?;
         self.scan_local()?;
@@ -331,6 +337,9 @@ impl<R: RemoteDrive> Engine<R> {
                     Some(s) => self.store.local_get(s.node_id)?.filter(|l| l.present),
                     None => None,
                 };
+                if s.is_none() && !r.deleted && self.in_package(&r)? {
+                    continue;
+                }
                 let path = || self.store.path_of(self.drive, &r.id).map(|p| p.unwrap_or_else(|| r.name.clone()));
                 match (s, l) {
                     (None, _) if r.deleted => {}
@@ -393,6 +402,11 @@ impl<R: RemoteDrive> Engine<R> {
                         if self.name_block(&l)? {
                             continue;
                         }
+                        if let Some(pr) = self.preview_remote_at(parent)? {
+                            if self.is_package_shortcut(&l, &pr.id)? {
+                                continue;
+                            }
+                        }
                         match self.preview_remote_twin(&l, parent)? {
                             // Compté côté serveur (comparaison), ou collision de casse.
                             Some(t) if self.store.synced_by_remote(self.drive, &t.id)?.is_none() => {}
@@ -430,12 +444,21 @@ impl<R: RemoteDrive> Engine<R> {
 
     /// L'élément distant qui se trouve à la place d'un élément local pas encore lié.
     fn preview_remote_twin(&self, l: &LocalRow, parent: i64) -> Result<Option<RemoteRow>> {
-        if let Some(ps) = self.store.synced_by_node(parent)? {
-            return Ok(self.store.remote_child(self.drive, &ps.remote_id, &l.name)?);
+        match self.preview_remote_at(parent)? {
+            Some(pr) => Ok(self.store.remote_child(self.drive, &pr.id, &l.name)?),
+            None => Ok(None),
+        }
+    }
+
+    /// L'élément distant qui correspond à un nœud local : par son lien s'il en
+    /// a un, sinon par le même chemin depuis la racine.
+    fn preview_remote_at(&self, node: i64) -> Result<Option<RemoteRow>> {
+        if let Some(s) = self.store.synced_by_node(node)? {
+            return Ok(self.store.remote_get(self.drive, &s.remote_id)?);
         }
         let Some(root) = self.store.remote_root(self.drive)? else { return Ok(None) };
         let mut cur = self.store.remote_get(self.drive, &root)?;
-        for part in self.store.local_path(l.node_id)? {
+        for part in self.store.local_path(node)? {
             let Some(r) = cur else { return Ok(None) };
             cur = self.store.remote_child(self.drive, &r.id, &part)?;
         }
@@ -680,6 +703,10 @@ impl<R: RemoteDrive> Engine<R> {
             } else {
                 self.store.remote_set_dirty(self.drive, &r.id, false)?;
             }
+            return Ok(Outcome::Done);
+        }
+        if s.is_none() && !r.deleted && self.in_package(&r)? {
+            self.store.remote_set_dirty(self.drive, &r.id, false)?;
             return Ok(Outcome::Done);
         }
         let l = match &s {
@@ -1091,6 +1118,52 @@ impl<R: RemoteDrive> Engine<R> {
         Ok(Outcome::Deferred)
     }
 
+    /// L'élément distant est-il un carnet OneNote, ou rangé dans un carnet ?
+    /// Comme le client officiel, on ne synchronise pas ces éléments : OneNote
+    /// les gère lui-même, et les copier fichier par fichier corromprait le carnet.
+    fn in_package(&mut self, r: &RemoteRow) -> Result<bool> {
+        if r.package {
+            return Ok(true);
+        }
+        let mut chain: Vec<String> = Vec::new();
+        let mut cur = r.parent_id.clone();
+        let mut found = false;
+        while let Some(id) = cur {
+            if let Some(&known) = self.package_cache.get(&id) {
+                found = known;
+                break;
+            }
+            let Some(p) = self.store.remote_get(self.drive, &id)? else { break };
+            chain.push(id);
+            if p.package {
+                found = true;
+                break;
+            }
+            if chain.len() > 4096 {
+                break;
+            }
+            cur = p.parent_id;
+        }
+        for id in chain {
+            self.package_cache.insert(id, found);
+        }
+        Ok(found)
+    }
+
+    /// Le raccourci « Carnet.url » que le client officiel pose à la place d'un
+    /// carnet OneNote : il ne doit jamais être envoyé. `parent_remote` est le
+    /// dossier distant qui correspond au dossier local du fichier.
+    fn is_package_shortcut(&self, l: &LocalRow, parent_remote: &str) -> Result<bool> {
+        if l.is_folder || l.name.len() <= 4 || !l.name.is_char_boundary(l.name.len() - 4) {
+            return Ok(false);
+        }
+        let (stem, ext) = l.name.split_at(l.name.len() - 4);
+        if !ext.eq_ignore_ascii_case(".url") {
+            return Ok(false);
+        }
+        Ok(self.store.remote_child(self.drive, parent_remote, stem)?.is_some_and(|r| r.package))
+    }
+
     /// Vrai si envoyer ce déplacement mettrait un dossier dans sa propre
     /// descendance côté serveur (l'autre côté a fait le déplacement inverse).
     /// Dans ce cas le serveur l'emporte et le déplacement local est annulé.
@@ -1240,6 +1313,10 @@ impl<R: RemoteDrive> Engine<R> {
         if !ps.is_folder {
             // Un fichier remplacé localement par un dossier : à régler d'abord sur le parent.
             return Ok(Outcome::Deferred);
+        }
+        if self.is_package_shortcut(l, &ps.remote_id)? {
+            self.store.local_set_dirty(l.node_id, false)?;
+            return Ok(Outcome::Done);
         }
         match self.store.remote_get(self.drive, &ps.remote_id)? {
             Some(p) if !p.deleted => {}

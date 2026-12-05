@@ -33,6 +33,8 @@ struct WireItem {
     file: Option<WireFile>,
     deleted: Option<serde::de::IgnoredAny>,
     root: Option<serde::de::IgnoredAny>,
+    /// Présent sur un carnet OneNote (`{"type": "oneNote"}`), en plus de `folder`.
+    package: Option<serde::de::IgnoredAny>,
 }
 
 #[derive(Deserialize)]
@@ -63,6 +65,7 @@ fn to_item(it: WireItem) -> RemoteItem {
         ctag: it.ctag,
         quick_xor_hash: it.file.and_then(|f| f.hashes).and_then(|h| h.quick_xor),
         modified: it.modified,
+        package: it.package.is_some(),
         id: it.id,
     }
 }
@@ -98,12 +101,18 @@ mod tests {
             {"id":"F","name":"Docs","folder":{"childCount":1},"parentReference":{"id":"R"},"eTag":"e1"},
             {"id":"A","name":"a.txt","size":42,"cTag":"c1","lastModifiedDateTime":"2026-01-02T03:04:05Z",
              "file":{"mimeType":"text/plain","hashes":{"quickXorHash":"AAAA"}},"parentReference":{"id":"F"}},
+            {"id":"N","name":"Carnet","size":72374,"folder":{"childCount":3},"package":{"type":"oneNote"},
+             "parentReference":{"id":"F"}},
             {"id":"Z","deleted":{"state":"deleted"}}
           ],
           "@odata.nextLink":"https://graph.microsoft.com/next"
         }"#;
         let page = parse_delta_page(body).unwrap();
-        assert_eq!(page.changes.len(), 4);
+        assert_eq!(page.changes.len(), 5);
+        match &page.changes[3] {
+            RemoteChange::Upsert(n) => assert!(n.package && n.is_folder, "carnet OneNote : dossier et paquet"),
+            _ => panic!(),
+        }
         assert_eq!(page.next_link.as_deref(), Some("https://graph.microsoft.com/next"));
         assert!(page.delta_link.is_none());
         match &page.changes[0] {
@@ -119,7 +128,7 @@ mod tests {
             }
             _ => panic!(),
         }
-        assert_eq!(page.changes[3], RemoteChange::Deleted { id: "Z".into() });
+        assert_eq!(page.changes[4], RemoteChange::Deleted { id: "Z".into() });
     }
 
     #[test]

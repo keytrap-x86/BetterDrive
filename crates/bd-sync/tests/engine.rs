@@ -603,6 +603,43 @@ async fn ignored_files_already_recorded_are_dropped_too() {
 }
 
 #[tokio::test]
+async fn onenote_notebooks_are_left_to_onenote() {
+    let mut h = Harness::new();
+    let docs = h.remote().put_folder(ROOT, "Documents").unwrap();
+    h.remote().put_file(&docs, "lettre.txt", b"une lettre").unwrap();
+    let carnet = h.remote().put_package(&docs, "Mon carnet").unwrap();
+    h.remote().put_file(&carnet, "Notes rapides.one", b"section").unwrap();
+    let bin = h.remote().put_folder(&carnet, "OneNote_RecycleBin").unwrap();
+    h.remote().put_file(&bin, "Pages.one", b"corbeille").unwrap();
+    // Le client officiel a laissé un raccourci à la place du carnet.
+    std::fs::create_dir(h.root.join("Documents")).unwrap();
+    std::fs::write(h.root.join("Documents/Mon carnet.url"), b"[InternetShortcut]").unwrap();
+    std::fs::write(h.root.join("Documents/autre.url"), b"[InternetShortcut] un vrai raccourci").unwrap();
+    let remote_before = h.engine.remote.snapshot();
+
+    // Aperçu d'un dossier déjà en place : seuls les vrais écarts sont annoncés.
+    let plan = h.engine.preview().await.unwrap();
+    assert_eq!(plan.count(bd_sync::Kind::Download), 1, "lettre.txt seulement : {:?}", plan.samples);
+    assert_eq!(plan.samples[&bd_sync::Kind::Upload], vec!["Documents/autre.url"]);
+    assert_eq!(plan.count(bd_sync::Kind::FolderLocal), 0, "{:?}", plan.samples);
+
+    let r = h.sync().await;
+    assert_eq!((r.downloaded, r.uploaded, r.folders_created_local, r.deleted_remote), (1, 1, 0, 0));
+    assert!(!h.root.join("Documents/Mon carnet").exists(), "le carnet n'est pas recopié en dossier");
+    assert!(h.root.join("Documents/Mon carnet.url").exists());
+    // Côté serveur : le carnet est intact, et son raccourci n'a pas été envoyé.
+    let mut expected = remote_before;
+    expected.insert("Documents/autre.url".into(), Some(b"[InternetShortcut] un vrai raccourci".to_vec()));
+    assert_eq!(h.engine.remote.snapshot(), expected);
+
+    // Stable : une nouvelle section dans le carnet ne déclenche rien non plus.
+    h.remote().put_file(&carnet, "Nouvelle section.one", b"plus").unwrap();
+    let r = h.sync().await;
+    assert_eq!(r.actions(), 0);
+    assert!(h.engine.preview().await.unwrap().totals.is_empty());
+}
+
+#[tokio::test]
 async fn rename_on_both_sides_follows_the_server() {
     let mut h = Harness::new();
     let a = h.remote().put_file(ROOT, "a.txt", b"alpha").unwrap();
