@@ -114,3 +114,22 @@ final class Enumerator: NSObject, NSFileProviderEnumerator, @unchecked Sendable 
         }
     }
 }
+
+/// Conteneur toujours vide et sans changement (la corbeille, dans ce prototype).
+final class EmptyEnumerator: NSObject, NSFileProviderEnumerator, @unchecked Sendable {
+    private static let anchor = NSFileProviderSyncAnchor(Data([0]))
+
+    func invalidate() {}
+
+    func enumerateItems(for observer: NSFileProviderEnumerationObserver, startingAt page: NSFileProviderPage) {
+        observer.finishEnumerating(upTo: nil)
+    }
+
+    func enumerateChanges(for observer: NSFileProviderChangeObserver, from anchor: NSFileProviderSyncAnchor) {
+        observer.finishEnumeratingChanges(upTo: EmptyEnumerator.anchor, moreComing: false)
+    }
+
+    func currentSyncAnchor(completionHandler: @escaping (NSFileProviderSyncAnchor?) -> Void) {
+        completionHandler(EmptyEnumerator.anchor)
+    }
+}

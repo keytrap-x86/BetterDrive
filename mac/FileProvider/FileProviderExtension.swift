@@ -88,7 +88,8 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
     func enumerator(for containerItemIdentifier: NSFileProviderItemIdentifier,
                     request: NSFileProviderRequest) throws -> NSFileProviderEnumerator {
         if containerItemIdentifier == .trashContainer {
-            throw NSFileProviderError(.noSuchItem)
+            // Pas de corbeille dans ce prototype : macOS la demande quand même à l'activation.
+            return EmptyEnumerator()
         }
         let (engine, rootID) = try queue.sync { try self.ready() }
         let container: String? =

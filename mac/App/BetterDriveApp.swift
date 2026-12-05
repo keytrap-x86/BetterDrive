@@ -82,7 +82,7 @@ final class Model: ObservableObject {
     func enable() {
         run("Activation du dossier…") {
             try await NSFileProviderManager.add(self.domain)
-            return "Dossier activé : BetterDrive apparaît dans le Finder, sous Emplacements."
+            return "Dossier activé. S'il reste vide dans le Finder, autorise BetterDrive dans Réglages Système > Général > Ouverture et extensions > Fournisseurs de fichiers."
         }
     }
 
