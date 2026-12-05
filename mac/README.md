@@ -43,3 +43,16 @@ encore été construite, signée ni lancée.
 
 Pour inspecter la bibliothèque statique : `nm -gU --no-llvm-bc libbd_ffi.a`
 (le `nm` d'Apple ne lit pas le bitcode que rustc y joint).
+
+## Distribuer
+
+`./package.sh` fabrique `dist/BetterDrive-<version>.zip` : version optimisée,
+universelle (Apple silicon + Intel), signée « Developer ID ». Avec
+`NOTARY_PROFILE=<nom>`, l'app est aussi notarisée par Apple, ce qui permet de
+l'ouvrir sur n'importe quel Mac sans avertissement. Le profil se crée une fois :
+`xcrun notarytool store-credentials <nom> --apple-id <e-mail> --team-id <équipe>`.
+La cible Intel de Rust doit être installée : `rustup target add x86_64-apple-darwin`.
+
+Sur le poste de développement, construire avec `xcodebuild` sans
+`-derivedDataPath` : macOS lie le dossier du Finder à l'emplacement de
+l'extension qui l'a créé, et supprimer cette copie le rend inutilisable.

@@ -17,8 +17,7 @@ settings:
     # Le moteur Rust, compilé en bibliothèque statique par build-rust.sh.
     SWIFT_OBJC_BRIDGING_HEADER: Shared/Bridging.h
     HEADER_SEARCH_PATHS: $(SRCROOT)/../crates/bd-ffi/include
-    LIBRARY_SEARCH_PATHS: $(SRCROOT)/../target/$(BD_RUST_TARGET)/release
-    BD_RUST_TARGET: aarch64-apple-darwin
+    LIBRARY_SEARCH_PATHS: $(SRCROOT)/../target/xcode
     OTHER_LDFLAGS: -lbd_ffi -framework Security -framework CoreFoundation -framework SystemConfiguration
 targets:
   BetterDrive:

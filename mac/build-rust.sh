@@ -20,4 +20,29 @@ else
     echo "error: cargo introuvable. Installer Rust (https://rustup.rs) puis relancer." >&2
     exit 1
 fi
-"$CARGO" build --release -p bd-ffi --target "${BD_RUST_TARGET:-aarch64-apple-darwin}"
+# La bibliothèque est déposée dans target/xcode, où l'éditeur de liens la cherche.
+# Debug : seulement l'architecture de la machine. Release : Apple silicon et Intel,
+# réunies en une bibliothèque universelle.
+OUT=target/xcode
+mkdir -p "$OUT"
+if [ "${CONFIGURATION:-Debug}" = "Release" ]; then
+    for target in aarch64-apple-darwin x86_64-apple-darwin; do
+        if ! "$CARGO" build --release -p bd-ffi --target "$target"; then
+            echo "error: compilation pour $target impossible. S'il manque la cible : rustup target add $target" >&2
+            exit 1
+        fi
+    done
+    lipo -create \
+        target/aarch64-apple-darwin/release/libbd_ffi.a \
+        target/x86_64-apple-darwin/release/libbd_ffi.a \
+        -output "$OUT/libbd_ffi.a.tmp"
+    mv "$OUT/libbd_ffi.a.tmp" "$OUT/libbd_ffi.a"
+else
+    case "$(uname -m)" in
+        arm64) target=aarch64-apple-darwin ;;
+        *) target=x86_64-apple-darwin ;;
+    esac
+    "$CARGO" build --release -p bd-ffi --target "$target"
+    cp "target/$target/release/libbd_ffi.a" "$OUT/libbd_ffi.a.tmp"
+    mv "$OUT/libbd_ffi.a.tmp" "$OUT/libbd_ffi.a"
+fi

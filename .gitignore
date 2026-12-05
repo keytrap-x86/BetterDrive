@@ -8,3 +8,4 @@ mac/*.xcodeproj
 mac/build/
 mac/DerivedData/
 .bd-data*/
+mac/dist/
