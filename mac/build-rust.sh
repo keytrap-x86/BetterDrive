@@ -12,8 +12,10 @@ cd "$(dirname "$0")/.."
 if command -v cargo >/dev/null 2>&1; then
     CARGO=cargo
 elif command -v rustup >/dev/null 2>&1; then
-    # Rust installé par le rustup de Homebrew : pas de cargo dans le PATH.
+    # Rust installé par le rustup de Homebrew : ni cargo ni rustc dans le PATH.
+    # cargo lance rustc par son nom, donc on ajoute le dossier de la chaîne d'outils.
     CARGO="$(rustup which cargo)"
+    export PATH="$(dirname "$CARGO"):$PATH"
 else
     echo "error: cargo introuvable. Installer Rust (https://rustup.rs) puis relancer." >&2
     exit 1
