@@ -196,6 +196,25 @@ impl GraphClient {
         Err(GraphError::Throttled { attempts: MAX_ATTEMPTS })
     }
 
+    /// Diagnostic en lecture seule : la description brute d'un élément désigné
+    /// par son chemin, et celle de ses premiers enfants, limitées aux champs qui
+    /// disent ce qu'il est (dossier, fichier, paquet OneNote, raccourci…).
+    pub async fn inspect_path(&self, path: &str) -> Result<(serde_json::Value, serde_json::Value)> {
+        const FIELDS: &str = "id,name,size,folder,file,package,bundle,remoteItem,specialFolder";
+        let encoded: Vec<String> = path.split('/').filter(|p| !p.is_empty()).map(encode).collect();
+        let base = if encoded.is_empty() {
+            format!("{}/root", self.drive_path())
+        } else {
+            format!("{}/root:/{}:", self.drive_path(), encoded.join("/"))
+        };
+        let item = serde_json::from_slice(&self.get(&format!("{base}?$select={FIELDS}")).await?)?;
+        let children = match self.get(&format!("{base}/children?$select={FIELDS}&$top=10")).await {
+            Ok(body) => serde_json::from_slice(&body)?,
+            Err(e) => serde_json::json!({ "erreur": e.to_string() }),
+        };
+        Ok((item, children))
+    }
+
     fn item_url(&self, id: &str) -> String {
         format!("{}/items/{}", self.drive_path(), encode(id))
     }

@@ -101,6 +101,8 @@ pub struct Plan {
     pub samples: std::collections::BTreeMap<Kind, Vec<String>>,
     /// Éléments que OneDrive refuserait : chemin et raison.
     pub blocked: std::collections::BTreeMap<String, NameProblem>,
+    /// Dossiers locaux qui n'ont pas répondu : leur contenu n'est pas compté dans l'aperçu.
+    pub unreadable: std::collections::BTreeMap<String, String>,
 }
 
 impl Plan {
@@ -121,7 +123,7 @@ impl Plan {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.totals.is_empty() && self.blocked.is_empty()
+        self.totals.is_empty() && self.blocked.is_empty() && self.unreadable.is_empty()
     }
 }
 
@@ -153,6 +155,10 @@ pub struct Engine<R: RemoteDrive> {
     deletes_open: bool,
     /// Éléments signalés pendant la dernière synchronisation : chemin relatif et raison.
     blocked: std::collections::BTreeMap<String, NameProblem>,
+    /// Dossiers ou fichiers locaux que le dernier parcours n'a pas pu lire : chemin et erreur.
+    unreadable: std::collections::BTreeMap<String, String>,
+    #[doc(hidden)]
+    pub simulate_unreadable: Vec<PathBuf>,
 }
 
 struct Stat {
@@ -217,6 +223,8 @@ impl<R: RemoteDrive> Engine<R> {
             report: SyncReport::default(),
             deletes_open: true,
             blocked: Default::default(),
+            unreadable: Default::default(),
+            simulate_unreadable: Vec::new(),
         }
     }
 
@@ -229,6 +237,11 @@ impl<R: RemoteDrive> Engine<R> {
         self.store.local_root(self.drive)?;
         observe_remote(&mut self.remote, &mut self.store, self.drive, |_| {}).await?;
         self.scan_local()?;
+        if let Some((path, why)) = self.unreadable.iter().next() {
+            // Synchroniser sans voir tout le dossier ferait courir un risque aux
+            // fichiers qu'on n'a pas vus : on s'arrête avant toute action.
+            return Err(SyncError::Unreadable { path: path.clone(), why: why.clone(), count: self.unreadable.len() });
+        }
 
         for _ in 0..MAX_PASSES {
             let mut progress = false;
@@ -387,6 +400,7 @@ impl<R: RemoteDrive> Engine<R> {
             }
         }
         plan.blocked = self.blocked.clone();
+        plan.unreadable = self.unreadable.clone();
         Ok(plan)
     }
 
@@ -521,7 +535,14 @@ impl<R: RemoteDrive> Engine<R> {
 
     // ----- Parcours du disque -----
 
+    /// Chemin relatif au dossier synchronisé, pour les messages.
+    fn rel(&self, path: &Path) -> String {
+        let rel = path.strip_prefix(&self.root).unwrap_or(path);
+        if rel.as_os_str().is_empty() { ".".into() } else { rel.to_string_lossy().replace('\\', "/") }
+    }
+
     fn scan_local(&mut self) -> Result<()> {
+        self.unreadable.clear();
         let scan = self.store.next_scan_id(self.drive)?;
         let root = self.store.local_root(self.drive)?;
         let mut stack = vec![(self.root.clone(), root)];
@@ -529,14 +550,33 @@ impl<R: RemoteDrive> Engine<R> {
         self.store.begin()?;
         let result = (|| -> Result<()> {
             while let Some((dir, node)) = stack.pop() {
-                let entries = match std::fs::read_dir(&dir) {
+                let listing = if self.simulate_unreadable.contains(&dir) {
+                    Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "simulé"))
+                } else {
+                    std::fs::read_dir(&dir)
+                };
+                let entries = match listing {
                     Ok(e) => e,
                     // Dossier disparu pendant le parcours : il sera vu comme supprimé.
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-                    Err(e) => return Err(e.into()),
+                    Err(e) => {
+                        // Le dossier existe mais ne répond pas (droits, délai dépassé d'un
+                        // disque réseau ou d'un File Provider). Ne rien conclure : tout ce
+                        // qu'on y connaissait est gardé tel quel, et le dossier est signalé.
+                        self.unreadable.insert(self.rel(&dir), e.to_string());
+                        self.store.local_keep_subtree(self.drive, node, scan)?;
+                        continue;
+                    }
                 };
                 for entry in entries {
-                    let entry = entry?;
+                    let entry = match entry {
+                        Ok(e) => e,
+                        Err(e) => {
+                            self.unreadable.insert(self.rel(&dir), e.to_string());
+                            self.store.local_keep_subtree(self.drive, node, scan)?;
+                            break;
+                        }
+                    };
                     let Ok(name) = entry.file_name().into_string() else { continue };
                     if name.starts_with(TMP_PREFIX) {
                         continue;
@@ -546,7 +586,19 @@ impl<R: RemoteDrive> Engine<R> {
                     if names::is_ignored(&name) && self.store.local_child(self.drive, node, &name)?.is_none() {
                         continue;
                     }
-                    let Ok(st) = stat(&entry.path()) else { continue };
+                    let st = match stat(&entry.path()) {
+                        Ok(st) => st,
+                        // Disparu entre la liste et la lecture : sera vu comme supprimé.
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                        Err(e) => {
+                            // Illisible n'est pas supprimé : on garde ce qu'on en savait.
+                            self.unreadable.insert(self.rel(&entry.path()), e.to_string());
+                            if let Some(known) = self.store.local_child(self.drive, node, &name)? {
+                                self.store.local_keep_subtree(self.drive, known.node_id, scan)?;
+                            }
+                            continue;
+                        }
+                    };
                     let ft = entry.file_type()?;
                     if ft.is_symlink() || !(ft.is_dir() || ft.is_file()) {
                         continue;

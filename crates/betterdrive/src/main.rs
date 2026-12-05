@@ -41,6 +41,13 @@ enum Command {
         #[arg(long)]
         folder: PathBuf,
     },
+    /// Diagnostic en lecture seule : montre comment OneDrive décrit un élément
+    /// (dossier, fichier, carnet OneNote…) et ses premiers enfants.
+    Inspect {
+        /// Chemin dans le OneDrive, par exemple "Documents/Mon carnet".
+        #[arg(long)]
+        path: String,
+    },
     /// Affiche ce que contient la base d'état.
     Status,
     /// Mesure le pic de mémoire sur un faux drive, sans réseau.
@@ -199,6 +206,13 @@ async fn main() -> Result<()> {
             // Hors Linux c'est la mémoire en fin de traitement, pas le pic exact.
             println!("Durée : {:.1} s, mémoire : {:.0} Mo", start.elapsed().as_secs_f64(), PeakRss::new().peak_mb());
         }
+        Command::Inspect { path } => {
+            let graph = GraphClient::new(Arc::new(Authenticator::new(&token_path)))?;
+            let (item, children) = graph.inspect_path(path).await?;
+            println!("{}", serde_json::to_string_pretty(&item)?);
+            println!("Premiers enfants :");
+            println!("{}", serde_json::to_string_pretty(&children)?);
+        }
         Command::Status => {
             let store = Store::open(&db_path)?;
             let drives = store.list_drives()?;
@@ -273,6 +287,15 @@ fn print_plan(plan: &Plan) {
         }
         if t.count as usize > samples.len() {
             println!("    … et {} autres", t.count as usize - samples.len());
+        }
+    }
+    if !plan.unreadable.is_empty() {
+        println!(
+            "Dossiers qui n'ont pas répondu, non comptés ci-dessus (une vraie synchro refuserait de partir) : {}",
+            plan.unreadable.len()
+        );
+        for (path, why) in plan.unreadable.iter().take(50) {
+            println!("    {path} : {why}");
         }
     }
     if !plan.blocked.is_empty() {

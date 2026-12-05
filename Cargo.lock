@@ -222,6 +222,7 @@ dependencies = [
  "clap",
  "dirs",
  "memory-stats",
+ "serde_json",
  "tokio",
  "tracing",
  "tracing-subscriber",

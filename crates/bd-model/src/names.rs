@@ -92,7 +92,23 @@ pub fn check_path<S: AsRef<str>>(components: &[S]) -> Option<NameProblem> {
 /// en place sans rien signaler (temporaires, fichiers système, verrous Office).
 pub fn is_ignored(name: &str) -> bool {
     let lower = name.to_lowercase();
-    lower == "desktop.ini" || lower == ".ds_store" || lower == "thumbs.db" || lower.ends_with(".tmp") || name.starts_with("~$")
+    lower == "desktop.ini"
+        || lower == ".ds_store"
+        || lower == "thumbs.db"
+        || lower.ends_with(".tmp")
+        || name.starts_with("~$")
+        || is_dot_uuid(name)
+}
+
+/// Marqueur interne que le client OneDrive officiel pose à la racine du dossier
+/// sous macOS : un point suivi d'un UUID (vu sur un vrai compte le 2026-12-05).
+fn is_dot_uuid(name: &str) -> bool {
+    let Some(rest) = name.strip_prefix('.') else { return false };
+    rest.len() == 36
+        && rest.char_indices().all(|(i, c)| match i {
+            8 | 13 | 18 | 23 => c == '-',
+            _ => c.is_ascii_hexdigit(),
+        })
 }
 
 fn is_numbered_device(lower: &str) -> bool {
@@ -137,9 +153,10 @@ mod tests {
 
     #[test]
     fn system_and_temporary_files_are_ignored() {
-        for name in ["desktop.ini", ".DS_Store", "Thumbs.db", "x.TMP", "~$rapport.docx"] {
+        for name in ["desktop.ini", ".DS_Store", "Thumbs.db", "x.TMP", "~$rapport.docx", ".849C9593-D756-4E56-8D6E-42412F2A707B"] {
             assert!(is_ignored(name), "{name}");
         }
         assert!(!is_ignored("rapport.docx"));
+        assert!(!is_ignored(".gitignore"));
     }
 }

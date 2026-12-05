@@ -16,7 +16,7 @@ pub enum StoreError {
 
 pub type Result<T> = std::result::Result<T, StoreError>;
 
-const SCHEMA_VERSION: i64 = 3;
+const SCHEMA_VERSION: i64 = 4;
 
 mod trees;
 pub use trees::{clean_name, LocalRow, RemoteRow, SyncedRow};
@@ -107,23 +107,14 @@ impl Store {
         // Plafond du cache de pages : 16 Mio (valeur négative = Kio).
         conn.pragma_update(None, "cache_size", -16 * 1024)?;
         let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-        match version {
-            0 => conn.execute_batch(&format!(
-                "BEGIN; {SCHEMA_V1} {} {} PRAGMA user_version = {SCHEMA_VERSION}; COMMIT;",
-                trees::SCHEMA_V2,
-                trees::SCHEMA_V3
-            ))?,
-            1 => conn.execute_batch(&format!(
-                "BEGIN; {} {} PRAGMA user_version = {SCHEMA_VERSION}; COMMIT;",
-                trees::SCHEMA_V2,
-                trees::SCHEMA_V3
-            ))?,
-            2 => conn.execute_batch(&format!(
-                "BEGIN; {} PRAGMA user_version = {SCHEMA_VERSION}; COMMIT;",
-                trees::SCHEMA_V3
-            ))?,
-            SCHEMA_VERSION => {}
-            other => return Err(StoreError::SchemaTooNew(other)),
+        // Migrations dans l'ordre : la base à la version N reçoit les étapes N.. .
+        let steps: [&str; 4] = [SCHEMA_V1, trees::SCHEMA_V2, trees::SCHEMA_V3, trees::SCHEMA_V4];
+        if version > SCHEMA_VERSION {
+            return Err(StoreError::SchemaTooNew(version));
+        }
+        if version < SCHEMA_VERSION {
+            let pending = steps[version as usize..].join("\n");
+            conn.execute_batch(&format!("BEGIN; {pending} PRAGMA user_version = {SCHEMA_VERSION}; COMMIT;"))?;
         }
         Ok(Self { conn })
     }
@@ -258,7 +249,7 @@ impl Store {
     pub fn counts(&self, drive_id: i64) -> Result<DriveCounts> {
         Ok(self.conn.query_row(
             "SELECT COALESCE(SUM(is_folder = 0), 0), COALESCE(SUM(is_folder = 1), 0),
-                    COALESCE(SUM(remote_size), 0), COALESCE(SUM(dirty), 0)
+                    COALESCE(SUM(CASE WHEN is_folder = 0 THEN remote_size END), 0), COALESCE(SUM(dirty), 0)
              FROM items WHERE drive_id = ?1 AND remote_deleted = 0",
             [drive_id],
             |r| {

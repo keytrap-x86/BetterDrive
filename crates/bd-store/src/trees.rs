@@ -46,6 +46,14 @@ CREATE TABLE synced (
 CREATE INDEX synced_parent ON synced (drive_id, parent_remote_id);
 "#;
 
+pub(crate) const SCHEMA_V4: &str = r#"
+-- Recherche d'un enfant par nom, insensible à la casse comme OneDrive. Sans cet
+-- index, chaque recherche relisait tous les enfants du dossier : quadratique
+-- sur un dossier de 20 000 photos (mesuré sur un vrai compte, 2026-12-05).
+DROP INDEX items_parent;
+CREATE INDEX items_child ON items (drive_id, remote_parent_id, name COLLATE NOCASE);
+"#;
+
 pub(crate) const SCHEMA_V3: &str = r#"
 -- Nœud garé par le moteur sous un nom provisoire : ce n'est pas un renommage de l'utilisateur.
 ALTER TABLE local_nodes ADD COLUMN parked INTEGER NOT NULL DEFAULT 0;
@@ -335,6 +343,20 @@ impl Store {
         }
     }
 
+    /// Le parcours n'a pas pu lire ce dossier : ce nœud et tous ses descendants
+    /// sont tenus pour vus, donc gardés tels qu'on les connaissait.
+    pub fn local_keep_subtree(&self, drive: i64, node: i64, scan: i64) -> Result<usize> {
+        Ok(self.conn.execute(
+            "WITH RECURSIVE sub(id) AS (
+                 SELECT ?2
+                 UNION ALL
+                 SELECT n.node_id FROM local_nodes n JOIN sub ON n.drive_id = ?1 AND n.parent_node = sub.id
+             )
+             UPDATE local_nodes SET seen_scan = ?3 WHERE present = 1 AND node_id IN (SELECT id FROM sub)",
+            params![drive, node, scan],
+        )?)
+    }
+
     /// Fin de parcours : tout ce qui n'a pas été vu a disparu du disque.
     pub fn local_finish_scan(&self, drive: i64, scan: i64) -> Result<usize> {
         Ok(self.conn.execute(
@@ -429,13 +451,15 @@ impl Store {
 
     /// Nœuds présents portant cet identifiant de fichier et pas encore revus par
     /// le parcours en cours : les candidats à « c'est le même, renommé ».
+    // « file_id <> 0 » est répété dans la requête pour que SQLite puisse utiliser
+    // l'index partiel local_nodes_file ; sans lui, chaque appel relisait toute la table.
     pub fn local_rename_candidates(&self, drive: i64, file_id: u64, is_folder: bool, scan: i64) -> Result<Vec<LocalRow>> {
         if file_id == 0 {
             return Ok(Vec::new());
         }
         let mut st = self.conn.prepare_cached(&format!(
             "SELECT {LOCAL_COLS} FROM local_nodes
-             WHERE drive_id = ?1 AND file_id = ?2 AND is_folder = ?3 AND present = 1
+             WHERE drive_id = ?1 AND file_id = ?2 AND file_id <> 0 AND is_folder = ?3 AND present = 1
                AND seen_scan <> ?4 AND parent_node IS NOT NULL"
         ))?;
         let rows = st.query_map(params![drive, file_id as i64, is_folder, scan], local_row)?;

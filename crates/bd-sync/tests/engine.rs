@@ -529,6 +529,40 @@ async fn preview_of_a_folder_already_in_place_only_compares() {
 }
 
 #[tokio::test]
+async fn a_folder_that_cannot_be_read_is_never_taken_for_a_deletion() {
+    use bd_sync::Kind;
+    let mut h = Harness::new();
+    let docs = h.remote().put_folder(ROOT, "Docs").unwrap();
+    h.remote().put_file(&docs, "a.txt", b"alpha").unwrap();
+    let sub = h.remote().put_folder(&docs, "Sous").unwrap();
+    h.remote().put_file(&sub, "b.txt", b"beta").unwrap();
+    h.remote().put_file(ROOT, "ailleurs.txt", b"lisible").unwrap();
+    h.sync().await;
+    let remote_before = h.engine.remote.snapshot();
+
+    // « Docs » ne répond plus (délai dépassé d'un File Provider, droits…).
+    h.engine.simulate_unreadable = vec![h.root.join("Docs")];
+    h.remote().log.clear();
+
+    let plan = h.engine.preview().await.unwrap();
+    assert_eq!(plan.unreadable.keys().collect::<Vec<_>>(), vec!["Docs"]);
+    assert_eq!(plan.count(Kind::DeleteRemote), 0, "rien n'est annoncé comme supprimé");
+    assert!(plan.totals.is_empty(), "{:?}", plan.totals);
+
+    // La vraie synchronisation refuse de partir, sans avoir rien fait.
+    let err = h.engine.sync_once().await.unwrap_err();
+    assert!(err.to_string().contains("Docs"), "{err}");
+    assert!(h.remote().log.is_empty());
+    assert_eq!(h.engine.remote.snapshot(), remote_before);
+
+    // Le dossier répond de nouveau : tout est en ordre, rien à faire.
+    h.engine.simulate_unreadable.clear();
+    let r = h.sync().await;
+    assert_eq!(r.actions(), 0);
+    h.assert_same();
+}
+
+#[tokio::test]
 async fn rename_on_both_sides_follows_the_server() {
     let mut h = Harness::new();
     let a = h.remote().put_file(ROOT, "a.txt", b"alpha").unwrap();
@@ -768,4 +802,26 @@ fn describe(t: &Tree) -> Vec<String> {
             Some(c) => format!("{k}={}", String::from_utf8_lossy(c).chars().take(22).collect::<String>()),
         })
         .collect()
+}
+
+/// Mesure, pas un test de non-régression : `cargo test --release -p bd-sync --test engine big_flat -- --ignored --nocapture`.
+#[ignore]
+#[tokio::test]
+async fn big_flat_folder_preview_timing() {
+    let n: usize = std::env::var("BD_FLAT").ok().and_then(|s| s.parse().ok()).unwrap_or(20_000);
+    let mut h = Harness::new();
+    let photos = h.remote().put_folder(ROOT, "Pellicule").unwrap();
+    std::fs::create_dir(h.root.join("Pellicule")).unwrap();
+    for i in 0..n {
+        let name = format!("IMG_{i:06}.jpg");
+        h.remote().put_file(&photos, &name, b"x").unwrap();
+        std::fs::write(h.root.join("Pellicule").join(&name), b"x").unwrap();
+    }
+    let t = std::time::Instant::now();
+    let plan = h.engine.preview().await.unwrap();
+    eprintln!("aperçu de {n} fichiers dans un seul dossier : {:.2} s", t.elapsed().as_secs_f64());
+    assert_eq!(plan.count(bd_sync::Kind::Compare), n as u64);
+    let t = std::time::Instant::now();
+    h.sync().await;
+    eprintln!("synchro (adoption) : {:.2} s", t.elapsed().as_secs_f64());
 }

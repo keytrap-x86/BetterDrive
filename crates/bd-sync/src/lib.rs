@@ -15,6 +15,8 @@ pub enum SyncError {
     Store(#[from] bd_store::StoreError),
     #[error("io : {0}")]
     Io(#[from] std::io::Error),
+    #[error("« {path} » est illisible ({why}) ; {count} emplacement(s) illisible(s), synchronisation annulée avant toute action")]
+    Unreadable { path: String, why: String, count: usize },
     #[error("la réconciliation ne converge pas après {0} passes")]
     NoConvergence(u32),
 }
