@@ -25,6 +25,8 @@
 //! - `replace`       {id, src, base?}    → nouveau contenu, si la version `base` est toujours la bonne
 //! - `move`          {id, parent, name}  → renomme ou déplace
 //! - `delete`        {id}                → supprime (corbeille OneDrive)
+//! - `refusals`                      → les 50 dernières écritures refusées [{when, action, what, reason}]
+//! - `clear_refusals`                → vide ce journal
 
 mod write;
 
@@ -46,6 +48,8 @@ pub struct Bridge {
     token_path: PathBuf,
     /// Fichier qui retient l'identifiant du dossier d'écriture ; absent = lecture seule.
     scope_path: PathBuf,
+    /// Journal des écritures refusées, que l'app montre à la personne.
+    refusals_path: PathBuf,
     /// Connexion en cours : identifiant de l'application et code émis par Microsoft.
     pending_login: Mutex<Option<(String, DeviceCode)>>,
 }
@@ -109,6 +113,9 @@ enum Request {
     Replace { id: String, src: PathBuf, base: Option<String> },
     Move { id: String, parent: String, name: String },
     Delete { id: String },
+    Refusals,
+    #[serde(rename = "clear_refusals")]
+    ClearRefusals,
 }
 
 enum WriteOp {
@@ -152,6 +159,7 @@ impl Bridge {
             runtime,
             token_path: data_dir.join("token.json"),
             scope_path: data_dir.join("write-scope"),
+            refusals_path: data_dir.join("refusals.jsonl"),
             pending_login: Mutex::new(None),
         })
     }
@@ -172,6 +180,11 @@ impl Bridge {
         // Les deux étapes de la connexion ne tiennent pas le verrou de la base :
         // la seconde peut attendre plusieurs minutes.
         match req {
+            Request::Refusals => return Ok(self.refusals()),
+            Request::ClearRefusals => {
+                let _ = std::fs::remove_file(&self.refusals_path);
+                return Ok(Value::Null);
+            }
             Request::LoginBegin { client_id } => return self.login_begin(client_id),
             Request::LoginFinish => return self.login_finish(),
             _ => {}
@@ -179,7 +192,9 @@ impl Bridge {
         let mut inner = self.inner.lock().map_err(|_| Failure::new("internal", "verrou empoisonné"))?;
         inner.adopt_account();
         match req {
-            Request::LoginBegin { .. } | Request::LoginFinish => unreachable!("traité plus haut"),
+            Request::LoginBegin { .. } | Request::LoginFinish | Request::Refusals | Request::ClearRefusals => {
+                unreachable!("traité plus haut")
+            }
             Request::Status => Ok(json!({
                 "signedIn": Authenticator::new(&self.token_path).is_logged_in(),
                 "ready": matches!(*inner, Inner::Ready { .. }),
@@ -303,21 +318,24 @@ impl Bridge {
         let provider = inner.provider()?;
         let drive = inner.drive()?;
         let scope = self.scope();
-        // Refus hors périmètre avant même de préparer le réseau.
-        if scope.is_none() {
-            return Err(write_failure(write::WriteError::ReadOnly));
-        }
-        let mut graph = self.graph()?;
-        let mut w = write::Writer { store: provider.store(), drive, scope: scope.as_deref(), remote: &mut graph };
-        let done = self.runtime.block_on(async {
-            match op {
-                WriteOp::CreateFolder { parent, name } => w.create_folder(&parent, &name).await.map(Some),
-                WriteOp::CreateFile { parent, name, src } => w.create_file(&parent, &name, &src).await.map(Some),
-                WriteOp::Replace { id, src, base } => w.replace(&id, base.as_deref(), &src).await.map(Some),
-                WriteOp::Move { id, parent, name } => w.move_item(&id, &parent, &name).await.map(Some),
-                WriteOp::Delete { id } => w.delete(&id).await.map(|()| None),
+        // Ce que la personne a tenté, pour le lui dire si c'est refusé.
+        let named = |id: &str| {
+            provider.store().remote_get(drive, id).ok().flatten().map(|r| r.name).unwrap_or_else(|| id.to_owned())
+        };
+        let (action, what) = match &op {
+            WriteOp::CreateFolder { name, .. } => ("créer le dossier", name.clone()),
+            WriteOp::CreateFile { name, .. } => ("envoyer le fichier", name.clone()),
+            WriteOp::Replace { id, .. } => ("modifier", named(id)),
+            WriteOp::Move { id, name, .. } => ("renommer ou déplacer", format!("{} → {name}", named(id))),
+            WriteOp::Delete { id } => ("supprimer", named(id)),
+        };
+        let done = self.write_inner(provider, drive, scope.as_deref(), op);
+        if let Err(e) = &done {
+            // Les fichiers ignorés (.DS_Store…) ne méritent pas d'alerte.
+            if !matches!(e, write::WriteError::Ignored(_)) {
+                self.note_refusal(action, &what, &e.to_string());
             }
-        });
+        }
         match done.map_err(write_failure)? {
             Some(item) => {
                 let rights = self.rights(inner)?;
@@ -325,6 +343,50 @@ impl Bridge {
             }
             None => Ok(Value::Null),
         }
+    }
+
+    fn write_inner(
+        &self,
+        provider: &Provider,
+        drive: i64,
+        scope: Option<&str>,
+        op: WriteOp,
+    ) -> Result<Option<bd_model::RemoteItem>, write::WriteError> {
+        if scope.is_none() {
+            // Refus avant même de préparer le réseau.
+            return Err(write::WriteError::ReadOnly);
+        }
+        let mut graph = self.graph().map_err(|f| write::WriteError::NotSignedIn(f.message))?;
+        let mut w = write::Writer { store: provider.store(), drive, scope, remote: &mut graph };
+        self.runtime.block_on(async {
+            match op {
+                WriteOp::CreateFolder { parent, name } => w.create_folder(&parent, &name).await.map(Some),
+                WriteOp::CreateFile { parent, name, src } => w.create_file(&parent, &name, &src).await.map(Some),
+                WriteOp::Replace { id, src, base } => w.replace(&id, base.as_deref(), &src).await.map(Some),
+                WriteOp::Move { id, parent, name } => w.move_item(&id, &parent, &name).await.map(Some),
+                WriteOp::Delete { id } => w.delete(&id).await.map(|()| None),
+            }
+        })
+    }
+
+    /// Ajoute un refus au journal que l'app affiche. Ne doit jamais faire échouer l'appel.
+    fn note_refusal(&self, action: &str, what: &str, reason: &str) {
+        use std::io::Write;
+        let when = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let line = json!({ "when": when, "action": action, "what": what, "reason": reason }).to_string();
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&self.refusals_path) {
+            let _ = writeln!(f, "{line}");
+        }
+    }
+
+    /// Les derniers refus, du plus récent au plus ancien.
+    fn refusals(&self) -> Value {
+        let text = std::fs::read_to_string(&self.refusals_path).unwrap_or_default();
+        let lines: Vec<Value> = text.lines().rev().take(50).filter_map(|l| serde_json::from_str(l).ok()).collect();
+        json!(lines)
     }
 
     fn login_begin(&self, client_id: String) -> Reply {
@@ -403,6 +465,7 @@ fn write_failure(e: write::WriteError) -> Failure {
         W::Changed => "changed",
         W::NotAFolder(_) | W::Cycle => "bad_request",
         W::Ignored(_) => "ignored",
+        W::NotSignedIn(_) => "not_signed_in",
         // Injoignable : réessayer plus tard a un sens. Refus du serveur : non.
         W::Remote(bd_graph::GraphError::Http(_) | bd_graph::GraphError::Throttled { .. }) => "network",
         W::Remote(bd_graph::GraphError::Auth(_)) => "not_signed_in",
@@ -635,6 +698,12 @@ mod tests {
         assert_eq!(ask(&other, json!({"op": "write_scope"}))["ok"]["id"], "D");
         assert!(ask(&b, json!({"op": "set_write_scope"}))["ok"].is_null());
         assert_eq!(ask(&other, json!({"op": "delete", "id": "F"}))["code"], "read_only");
+        // Les refus sont notés pour être montrés à la personne.
+        let refused = ask(&b, json!({"op": "refusals"}))["ok"].clone();
+        assert_eq!(refused.as_array().unwrap().len(), 3);
+        assert_eq!(refused[2]["action"], "supprimer");
+        ask(&b, json!({"op": "clear_refusals"}));
+        assert_eq!(ask(&other, json!({"op": "refusals"}))["ok"], json!([]));
     }
 
     #[test]

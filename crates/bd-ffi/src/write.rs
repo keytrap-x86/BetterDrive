@@ -23,6 +23,8 @@ pub enum WriteError {
     BadName(NameProblem),
     #[error("« {0} » fait partie des fichiers qu'on ne synchronise pas")]
     Ignored(String),
+    #[error("{0}")]
+    NotSignedIn(String),
     #[error("élément inconnu : {0}")]
     NotFound(String),
     #[error("un élément de ce nom existe déjà")]

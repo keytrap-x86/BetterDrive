@@ -19,6 +19,10 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
     required init(domain: NSFileProviderDomain) {
         self.domain = domain
         super.init()
+        // Les droits ont pu changer pendant que l'extension était arrêtée
+        // (dossier d'écriture choisi dans l'app) : on demande au système de
+        // relire les changements dès le démarrage.
+        NSFileProviderManager(for: domain)?.signalEnumerator(for: .workingSet) { _ in }
     }
 
     func invalidate() {}

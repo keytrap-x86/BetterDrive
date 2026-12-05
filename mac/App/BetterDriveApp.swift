@@ -8,13 +8,21 @@ import SwiftUI
 struct BetterDriveApp: App {
     var body: some Scene {
         WindowGroup("BetterDrive") {
-            ContentView().frame(minWidth: 680, minHeight: 440)
+            ContentView().frame(minWidth: 680, minHeight: 560)
         }
     }
 }
 
+/// Une écriture que le moteur a refusée, à montrer telle quelle.
+struct Refusal: Identifiable {
+    let id: Int
+    let text: String
+}
+
 @MainActor
 final class Model: ObservableObject {
+    @Published var refusals: [Refusal] = []
+
     @Published var status = "Prêt."
     @Published var busy = false
     @Published var signedIn = false
@@ -97,6 +105,25 @@ final class Model: ObservableObject {
             try await NSFileProviderManager.remove(self.domain)
             return "Dossier retiré du Finder. Rien n'a été supprimé sur OneDrive."
         }
+    }
+
+    /// Relit le journal des écritures refusées (lecture d'un petit fichier, sans réseau).
+    func loadRefusals() {
+        guard let list = try? shared().call("refusals") as? [[String: Any]] else { return }
+        let formatter = DateFormatter()
+        formatter.dateFormat = "HH:mm:ss"
+        refusals = list.enumerated().map { index, entry in
+            let when = Date(timeIntervalSince1970: (entry["when"] as? NSNumber)?.doubleValue ?? 0)
+            let action = entry["action"] as? String ?? ""
+            let what = entry["what"] as? String ?? ""
+            let reason = entry["reason"] as? String ?? ""
+            return Refusal(id: list.count - index, text: "\(formatter.string(from: when))  Impossible de \(action) « \(what) » : \(reason)")
+        }
+    }
+
+    func clearRefusals() {
+        _ = try? shared().call("clear_refusals")
+        refusals = []
     }
 
     /// Autorise les écritures dans un seul dossier du OneDrive ; partout ailleurs, lecture seule.
@@ -194,6 +221,21 @@ struct ContentView: View {
                 Button("Lecture seule") { model.forbidWrites() }.disabled(model.writeScope == nil)
             }
             .disabled(model.busy || !model.signedIn)
+            if !model.refusals.isEmpty {
+                HStack {
+                    Text("Non envoyé sur OneDrive (\(model.refusals.count))").font(.headline).foregroundStyle(.red)
+                    Button("Effacer la liste") { model.clearRefusals() }
+                }
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 4) {
+                        ForEach(model.refusals) { refusal in
+                            Text(refusal.text).font(.callout).textSelection(.enabled)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                    }
+                }
+                .frame(maxHeight: 120)
+            }
             Divider()
             Text("Données (base d'état et jeton) :").font(.caption)
             Text(model.dataPath).font(.caption.monospaced()).textSelection(.enabled)
@@ -201,5 +243,12 @@ struct ContentView: View {
         }
         .padding(20)
         .onAppear { model.loadStatus() }
+        .task {
+            // L'extension note ses refus dans un fichier partagé : on le relit régulièrement.
+            while !Task.isCancelled {
+                model.loadRefusals()
+                try? await Task.sleep(nanoseconds: 4_000_000_000)
+            }
+        }
     }
 }
