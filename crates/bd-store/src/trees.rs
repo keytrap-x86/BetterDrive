@@ -319,6 +319,60 @@ impl Store {
         Ok(())
     }
 
+    fn next_change_seq(&self, drive: i64) -> Result<i64> {
+        Ok(self.conn.query_row(
+            "UPDATE drives SET change_seq = change_seq + 1 WHERE drive_id = ?1 RETURNING change_seq",
+            [drive],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// Comme `remote_put`, et l'inscrit en plus parmi les changements : les
+    /// intégrations système (Finder) le verront au prochain « quoi de neuf ? ».
+    pub fn remote_record_write(&self, drive: i64, it: &RemoteItem) -> Result<()> {
+        let seq = self.next_change_seq(drive)?;
+        self.remote_put(drive, it)?;
+        self.conn.execute(
+            "UPDATE items SET change_seq = ?3 WHERE drive_id = ?1 AND remote_id = ?2",
+            params![drive, it.id, seq],
+        )?;
+        Ok(())
+    }
+
+    /// Marque supprimés un élément que nous venons de supprimer côté serveur et
+    /// toute sa descendance, et les inscrit parmi les changements.
+    pub fn remote_record_delete(&self, drive: i64, id: &str) -> Result<usize> {
+        let seq = self.next_change_seq(drive)?;
+        Ok(self.conn.execute(
+            "WITH RECURSIVE sub(rid) AS (
+                 SELECT ?2
+                 UNION ALL
+                 SELECT i.remote_id FROM items i JOIN sub ON i.remote_parent_id = sub.rid
+                 WHERE i.drive_id = ?1 AND i.remote_deleted = 0
+             )
+             UPDATE items SET remote_deleted = 1, dirty = 0, change_seq = ?3
+             WHERE drive_id = ?1 AND remote_deleted = 0 AND remote_id IN (SELECT rid FROM sub)",
+            params![drive, id, seq],
+        )?)
+    }
+
+    /// Inscrit un dossier et toute sa descendance parmi les changements, sans rien
+    /// modifier d'autre : pour que le système relise leurs droits.
+    pub fn remote_touch_subtree(&self, drive: i64, id: &str) -> Result<usize> {
+        let seq = self.next_change_seq(drive)?;
+        Ok(self.conn.execute(
+            "WITH RECURSIVE sub(rid) AS (
+                 SELECT ?2
+                 UNION ALL
+                 SELECT i.remote_id FROM items i JOIN sub ON i.remote_parent_id = sub.rid
+                 WHERE i.drive_id = ?1 AND i.remote_deleted = 0
+             )
+             UPDATE items SET change_seq = ?3
+             WHERE drive_id = ?1 AND remote_deleted = 0 AND remote_id IN (SELECT rid FROM sub)",
+            params![drive, id, seq],
+        )?)
+    }
+
     pub fn remote_set_dirty(&self, drive: i64, id: &str, dirty: bool) -> Result<()> {
         self.conn.execute(
             "UPDATE items SET dirty = ?3 WHERE drive_id = ?1 AND remote_id = ?2",

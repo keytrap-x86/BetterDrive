@@ -109,6 +109,11 @@ final class Enumerator: NSObject, NSFileProviderEnumerator, @unchecked Sendable 
         case "not_found": return NSFileProviderError(.noSuchItem)
         case "not_signed_in": return NSFileProviderError(.notAuthenticated)
         case "network": return NSFileProviderError(.serverUnreachable)
+        case "ignored": return NSFileProviderError(.excludedFromSync)
+        case "read_only", "out_of_scope", "bad_name", "name_taken", "changed", "rejected", "bad_request":
+            // Refus définitif : réessayer ne servirait à rien.
+            return NSError(domain: NSFileProviderErrorDomain, code: NSFileProviderError.Code.cannotSynchronize.rawValue,
+                           userInfo: [NSLocalizedDescriptionKey: e.message])
         default: return NSError(domain: NSCocoaErrorDomain, code: NSFileReadUnknownError,
                                 userInfo: [NSLocalizedDescriptionKey: e.message])
         }

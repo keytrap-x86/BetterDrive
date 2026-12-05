@@ -2,9 +2,20 @@
 
 Une app hôte minimale et une extension File Provider : BetterDrive apparaît
 dans le Finder sous « Emplacements », liste le OneDrive sans rien télécharger,
-et récupère un fichier quand on l'ouvre. **Lecture seule** : l'extension refuse
-toute création, modification ou suppression, et le moteur n'expose aucune
-écriture vers OneDrive par ce pont.
+et récupère un fichier quand on l'ouvre.
+
+**Lecture seule par défaut.** Les écritures (créer, modifier, renommer,
+déplacer, supprimer depuis le Finder) ne sont possibles que dans un seul
+dossier, le « dossier d'écriture », que l'on autorise dans l'app par son chemin
+dans OneDrive. Le moteur (`crates/bd-ffi/src/write.rs`) refuse tout le reste
+avant le moindre appel réseau, et le dossier d'écriture lui-même ne peut être
+ni renommé, ni déplacé, ni supprimé. Garde-fous : jamais d'écrasement d'une
+version non vue (eTag), noms refusés par OneDrive signalés, `.DS_Store` et
+fichiers `._*` jamais envoyés. Une suppression va dans la corbeille de OneDrive.
+
+Limite connue : le périmètre est jugé d'après l'arbre connu en base. Un dossier
+sorti du dossier d'écriture depuis un autre appareil, et pas encore relu, peut
+encore être supprimé ou déplacé depuis le Finder.
 
 ## Construire
 

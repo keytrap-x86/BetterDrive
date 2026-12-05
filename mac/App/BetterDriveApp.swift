@@ -8,7 +8,7 @@ import SwiftUI
 struct BetterDriveApp: App {
     var body: some Scene {
         WindowGroup("BetterDrive") {
-            ContentView().frame(minWidth: 640, minHeight: 340)
+            ContentView().frame(minWidth: 680, minHeight: 440)
         }
     }
 }
@@ -20,6 +20,9 @@ final class Model: ObservableObject {
     @Published var signedIn = false
     /// Code à saisir sur la page Microsoft pendant une connexion.
     @Published var loginCode: String?
+    /// Chemin saisi pour le dossier d'écriture, et celui qui est en vigueur (nil = lecture seule).
+    @Published var writeFolder = "BetterDrive-Test"
+    @Published var writeScope: String?
 
     private let domain = NSFileProviderDomain(
         identifier: NSFileProviderDomainIdentifier("onedrive"),
@@ -42,6 +45,9 @@ final class Model: ObservableObject {
             let reply = try shared().call("status") as? [String: Any] ?? [:]
             signedIn = (reply["signedIn"] as? Bool ?? false) && (reply["ready"] as? Bool ?? false)
             status = signedIn ? "Connecté à OneDrive." : "Pas encore connecté à OneDrive."
+            if signedIn {
+                writeScope = (try shared().call("write_scope") as? [String: Any])?["path"] as? String
+            }
         } catch {
             status = "Erreur : \(error.localizedDescription)"
         }
@@ -93,6 +99,44 @@ final class Model: ObservableObject {
         }
     }
 
+    /// Autorise les écritures dans un seul dossier du OneDrive ; partout ailleurs, lecture seule.
+    func allowWrites() {
+        let path = writeFolder.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
+        guard !path.isEmpty else {
+            status = "Indique le chemin du dossier de test dans OneDrive."
+            return
+        }
+        run("Recherche du dossier…") {
+            let engine = try self.shared()
+            let found: String = try await Task.detached {
+                // Relit d'abord OneDrive : le dossier vient peut-être d'être créé.
+                try engine.call("refresh")
+                let reply = try engine.call("set_write_scope", ["path": path]) as? [String: Any] ?? [:]
+                return reply["path"] as? String ?? path
+            }.value
+            self.writeScope = found
+            await self.signal()
+            return "Écriture autorisée dans « \(found) » seulement. Le reste du OneDrive reste en lecture seule."
+        }
+    }
+
+    func forbidWrites() {
+        run("Retour en lecture seule…") {
+            let engine = try self.shared()
+            try await Task.detached { _ = try engine.call("set_write_scope") }.value
+            self.writeScope = nil
+            await self.signal()
+            return "Lecture seule partout."
+        }
+    }
+
+    /// Prévient le Finder qu'il y a du nouveau (sans effet si le dossier n'est pas activé).
+    private func signal() async {
+        if let manager = NSFileProviderManager(for: domain) {
+            try? await manager.signalEnumerator(for: .workingSet)
+        }
+    }
+
     func refresh() {
         run("Lecture du OneDrive…") {
             try await self.readRemote(try self.shared())
@@ -104,10 +148,7 @@ final class Model: ObservableObject {
             let reply = try engine.call("refresh") as? [String: Any] ?? [:]
             return "Lu : \(reply["upserted"] ?? 0) éléments, \(reply["deleted"] ?? 0) suppressions."
         }.value
-        // Prévient le Finder qu'il y a du nouveau (sans effet si le dossier n'est pas activé).
-        if let manager = NSFileProviderManager(for: domain) {
-            try? await manager.signalEnumerator(for: .workingSet)
-        }
+        await signal()
         return summary
     }
 
@@ -130,7 +171,7 @@ struct ContentView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             Text("BetterDrive").font(.title2).bold()
-            Text("Prototype en lecture seule : le dossier liste ton OneDrive et télécharge un fichier quand tu l'ouvres. Il ne peut rien modifier sur OneDrive.")
+            Text("Le dossier liste ton OneDrive et télécharge un fichier quand tu l'ouvres. Il ne peut rien modifier sur OneDrive, sauf dans le dossier de test que tu autorises ci-dessous.")
                 .fixedSize(horizontal: false, vertical: true)
             HStack {
                 Button(model.signedIn ? "Se reconnecter" : "Se connecter à OneDrive") { model.signIn() }
@@ -143,6 +184,16 @@ struct ContentView: View {
                 Text(code).font(.system(.title, design: .monospaced)).bold().textSelection(.enabled)
             }
             Text(model.status).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            Divider()
+            Text("Écriture (essai)").font(.headline)
+            Text(model.writeScope.map { "Autorisée dans « \($0) » seulement." } ?? "Désactivée : lecture seule partout.")
+                .foregroundStyle(model.writeScope == nil ? Color.secondary : Color.orange)
+            HStack {
+                TextField("Dossier de test dans OneDrive", text: $model.writeFolder).frame(maxWidth: 260)
+                Button("Autoriser l'écriture dans ce dossier") { model.allowWrites() }
+                Button("Lecture seule") { model.forbidWrites() }.disabled(model.writeScope == nil)
+            }
+            .disabled(model.busy || !model.signedIn)
             Divider()
             Text("Données (base d'état et jeton) :").font(.caption)
             Text(model.dataPath).font(.caption.monospaced()).textSelection(.enabled)

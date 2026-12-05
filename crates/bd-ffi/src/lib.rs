@@ -15,7 +15,18 @@
 //! - `refresh`                       → lit le flux delta (réseau) ; {pages, upserted, deleted, anchor}
 //! - `fetch`    {id, dest}           → télécharge le contenu dans le fichier `dest` (réseau)
 //!
-//! Aucune opération n'écrit sur OneDrive.
+//!
+//! Écritures (voir `write.rs`) : refusées hors du dossier d'écriture, et
+//! refusées partout tant qu'aucun dossier d'écriture n'est choisi.
+//! - `write_scope`                   → {id, path} ou null
+//! - `set_write_scope` {path?}       → choisit le dossier d'écriture par son chemin ; sans chemin, lecture seule
+//! - `create_folder` {parent, name}  → élément créé
+//! - `create_file`   {parent, name, src} → élément créé (n'écrase jamais)
+//! - `replace`       {id, src, base?}    → nouveau contenu, si la version `base` est toujours la bonne
+//! - `move`          {id, parent, name}  → renomme ou déplace
+//! - `delete`        {id}                → supprime (corbeille OneDrive)
+
+mod write;
 
 use std::cell::RefCell;
 use std::ffi::{c_char, CStr, CString};
@@ -33,6 +44,8 @@ pub struct Bridge {
     inner: Mutex<Inner>,
     runtime: tokio::runtime::Runtime,
     token_path: PathBuf,
+    /// Fichier qui retient l'identifiant du dossier d'écriture ; absent = lecture seule.
+    scope_path: PathBuf,
     /// Connexion en cours : identifiant de l'application et code émis par Microsoft.
     pending_login: Mutex<Option<(String, DeviceCode)>>,
 }
@@ -49,6 +62,13 @@ impl Inner {
     fn provider(&self) -> Result<&Provider, Failure> {
         match self {
             Inner::Ready { provider, .. } => Ok(provider),
+            _ => Err(Failure::new("not_signed_in", "aucun compte connecté")),
+        }
+    }
+
+    fn drive(&self) -> Result<i64, Failure> {
+        match self {
+            Inner::Ready { drive, .. } => Ok(*drive),
             _ => Err(Failure::new("not_signed_in", "aucun compte connecté")),
         }
     }
@@ -78,6 +98,25 @@ enum Request {
     LoginFinish,
     Refresh,
     Fetch { id: String, dest: PathBuf },
+    #[serde(rename = "write_scope")]
+    WriteScope,
+    #[serde(rename = "set_write_scope")]
+    SetWriteScope { path: Option<String> },
+    #[serde(rename = "create_folder")]
+    CreateFolder { parent: String, name: String },
+    #[serde(rename = "create_file")]
+    CreateFile { parent: String, name: String, src: PathBuf },
+    Replace { id: String, src: PathBuf, base: Option<String> },
+    Move { id: String, parent: String, name: String },
+    Delete { id: String },
+}
+
+enum WriteOp {
+    CreateFolder { parent: String, name: String },
+    CreateFile { parent: String, name: String, src: PathBuf },
+    Replace { id: String, src: PathBuf, base: Option<String> },
+    Move { id: String, parent: String, name: String },
+    Delete { id: String },
 }
 
 struct Failure {
@@ -112,6 +151,7 @@ impl Bridge {
             inner: Mutex::new(inner),
             runtime,
             token_path: data_dir.join("token.json"),
+            scope_path: data_dir.join("write-scope"),
             pending_login: Mutex::new(None),
         })
     }
@@ -144,20 +184,23 @@ impl Bridge {
                 "signedIn": Authenticator::new(&self.token_path).is_logged_in(),
                 "ready": matches!(*inner, Inner::Ready { .. }),
             })),
-            Request::Root => Ok(item_json(&inner.provider()?.root().map_err(provider_failure)?)),
+            Request::Root => Ok(self.rights(&inner)?.json(&inner.provider()?.root().map_err(provider_failure)?)),
             Request::Item { id } => {
-                Ok(inner.provider()?.item(&id).map_err(provider_failure)?.as_ref().map(item_json).unwrap_or(Value::Null))
+                let rights = self.rights(&inner)?;
+                Ok(inner.provider()?.item(&id).map_err(provider_failure)?.as_ref().map(|i| rights.json(i)).unwrap_or(Value::Null))
             }
             Request::Children { parent, cursor, limit } => {
                 let page =
                     inner.provider()?.children(&parent, cursor, limit.unwrap_or(500)).map_err(provider_failure)?;
-                Ok(json!({ "items": page.items.iter().map(item_json).collect::<Vec<_>>(), "next": page.next }))
+                let rights = self.rights(&inner)?;
+                Ok(json!({ "items": page.items.iter().map(|i| rights.json(i)).collect::<Vec<_>>(), "next": page.next }))
             }
             Request::Anchor => Ok(json!(inner.provider()?.anchor().map_err(provider_failure)?)),
             Request::Changes { anchor, limit } => {
                 let c = inner.provider()?.changes_since(anchor, limit.unwrap_or(500)).map_err(provider_failure)?;
+                let rights = self.rights(&inner)?;
                 Ok(json!({
-                    "updated": c.updated.iter().map(item_json).collect::<Vec<_>>(),
+                    "updated": c.updated.iter().map(|i| rights.json(i)).collect::<Vec<_>>(),
                     "deleted": c.deleted,
                     "anchor": c.anchor,
                     "more": c.more,
@@ -176,6 +219,53 @@ impl Bridge {
                 let anchor = provider.anchor().map_err(provider_failure)?;
                 Ok(json!({ "pages": scan.pages, "upserted": scan.upserted, "deleted": scan.deleted, "anchor": anchor }))
             }
+            Request::WriteScope => {
+                let provider = inner.provider()?;
+                Ok(match self.scope() {
+                    Some(id) => match provider.store().remote_get(inner.drive()?, &id).map_err(internal)? {
+                        Some(r) if !r.deleted => {
+                            let path = provider.store().path_of(inner.drive()?, &id).map_err(internal)?;
+                            json!({ "id": id, "path": path })
+                        }
+                        _ => Value::Null,
+                    },
+                    None => Value::Null,
+                })
+            }
+            Request::SetWriteScope { path } => {
+                let path = path.unwrap_or_default();
+                let parts: Vec<&str> = path.split('/').filter(|p| !p.is_empty()).collect();
+                let previous = self.scope();
+                if let (Some(old), Ok(provider), Ok(drive)) = (&previous, inner.provider(), inner.drive()) {
+                    // Les droits de l'ancien dossier changent : le système doit les relire.
+                    provider.store().remote_touch_subtree(drive, old).map_err(internal)?;
+                }
+                if parts.is_empty() {
+                    // La racine entière n'est jamais un dossier d'écriture : on repasse en lecture seule.
+                    match std::fs::remove_file(&self.scope_path) {
+                        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(internal(e)),
+                        _ => return Ok(Value::Null),
+                    }
+                }
+                let provider = inner.provider()?;
+                let drive = inner.drive()?;
+                let mut cur = provider.root().map_err(provider_failure)?.id;
+                for part in &parts {
+                    let child = provider.store().remote_child(drive, &cur, part).map_err(internal)?;
+                    match child {
+                        Some(c) if c.is_folder && !c.package => cur = c.id,
+                        _ => return Err(Failure::new("not_found", format!("dossier introuvable sur OneDrive : {path}"))),
+                    }
+                }
+                std::fs::write(&self.scope_path, &cur).map_err(internal)?;
+                provider.store().remote_touch_subtree(drive, &cur).map_err(internal)?;
+                Ok(json!({ "id": cur, "path": parts.join("/") }))
+            }
+            Request::CreateFolder { parent, name } => self.write(&inner, WriteOp::CreateFolder { parent, name }),
+            Request::CreateFile { parent, name, src } => self.write(&inner, WriteOp::CreateFile { parent, name, src }),
+            Request::Replace { id, src, base } => self.write(&inner, WriteOp::Replace { id, src, base }),
+            Request::Move { id, parent, name } => self.write(&inner, WriteOp::Move { id, parent, name }),
+            Request::Delete { id } => self.write(&inner, WriteOp::Delete { id }),
             Request::Fetch { id, dest } => {
                 if inner.provider()?.item(&id).map_err(provider_failure)?.is_none() {
                     return Err(Failure::new("not_found", format!("élément inconnu : {id}")));
@@ -189,6 +279,51 @@ impl Bridge {
                 })?;
                 Ok(json!({ "dest": dest }))
             }
+        }
+    }
+
+    /// Identifiant du dossier d'écriture, relu à chaque fois : l'app et
+    /// l'extension sont deux processus et partagent ce réglage par ce fichier.
+    fn scope(&self) -> Option<String> {
+        let id = std::fs::read_to_string(&self.scope_path).ok()?;
+        let id = id.trim();
+        (!id.is_empty()).then(|| id.to_owned())
+    }
+
+    fn rights<'a>(&self, inner: &'a Inner) -> Result<Rights<'a>, Failure> {
+        Ok(Rights {
+            store: inner.provider()?.store(),
+            drive: inner.drive()?,
+            scope: self.scope(),
+            seen: RefCell::new(std::collections::HashMap::new()),
+        })
+    }
+
+    fn write(&self, inner: &Inner, op: WriteOp) -> Reply {
+        let provider = inner.provider()?;
+        let drive = inner.drive()?;
+        let scope = self.scope();
+        // Refus hors périmètre avant même de préparer le réseau.
+        if scope.is_none() {
+            return Err(write_failure(write::WriteError::ReadOnly));
+        }
+        let mut graph = self.graph()?;
+        let mut w = write::Writer { store: provider.store(), drive, scope: scope.as_deref(), remote: &mut graph };
+        let done = self.runtime.block_on(async {
+            match op {
+                WriteOp::CreateFolder { parent, name } => w.create_folder(&parent, &name).await.map(Some),
+                WriteOp::CreateFile { parent, name, src } => w.create_file(&parent, &name, &src).await.map(Some),
+                WriteOp::Replace { id, src, base } => w.replace(&id, base.as_deref(), &src).await.map(Some),
+                WriteOp::Move { id, parent, name } => w.move_item(&id, &parent, &name).await.map(Some),
+                WriteOp::Delete { id } => w.delete(&id).await.map(|()| None),
+            }
+        });
+        match done.map_err(write_failure)? {
+            Some(item) => {
+                let rights = self.rights(inner)?;
+                Ok(provider.item(&item.id).map_err(provider_failure)?.as_ref().map(|i| rights.json(i)).unwrap_or(Value::Null))
+            }
+            None => Ok(Value::Null),
         }
     }
 
@@ -253,6 +388,30 @@ impl Bridge {
     }
 }
 
+fn internal(e: impl std::fmt::Display) -> Failure {
+    Failure::new("internal", e)
+}
+
+fn write_failure(e: write::WriteError) -> Failure {
+    use write::WriteError as W;
+    let code = match &e {
+        W::ReadOnly => "read_only",
+        W::OutOfScope(_) => "out_of_scope",
+        W::BadName(_) => "bad_name",
+        W::NotFound(_) => "not_found",
+        W::NameTaken => "name_taken",
+        W::Changed => "changed",
+        W::NotAFolder(_) | W::Cycle => "bad_request",
+        W::Ignored(_) => "ignored",
+        // Injoignable : réessayer plus tard a un sens. Refus du serveur : non.
+        W::Remote(bd_graph::GraphError::Http(_) | bd_graph::GraphError::Throttled { .. }) => "network",
+        W::Remote(bd_graph::GraphError::Auth(_)) => "not_signed_in",
+        W::Remote(_) => "rejected",
+        W::Store(_) => "internal",
+    };
+    Failure::new(code, e)
+}
+
 fn provider_failure(e: ProviderError) -> Failure {
     match e {
         ProviderError::NotEnumerated => Failure::new("not_enumerated", e),
@@ -260,17 +419,56 @@ fn provider_failure(e: ProviderError) -> Failure {
     }
 }
 
-fn item_json(i: &Item) -> Value {
-    json!({
-        "id": i.id,
-        "parent": i.parent_id,
-        "name": i.name,
-        "folder": i.is_folder,
-        "size": i.size,
-        "modified": i.modified,
-        "version": i.version,
-        "contentVersion": i.content_version,
-    })
+/// Droits d'écriture d'un élément : `can_write` (le renommer, le déplacer, le
+/// supprimer, changer son contenu) et `can_add` (y créer des éléments).
+struct Rights<'a> {
+    store: &'a Store,
+    drive: i64,
+    scope: Option<String>,
+    /// Ce dossier est-il le dossier d'écriture ou dedans ?
+    seen: RefCell<std::collections::HashMap<String, bool>>,
+}
+
+impl Rights<'_> {
+    fn within(&self, id: &str) -> bool {
+        let Some(scope) = self.scope.as_deref() else { return false };
+        let mut chain = Vec::new();
+        let mut cur = Some(id.to_owned());
+        let mut found = false;
+        while let Some(c) = cur {
+            if c == scope {
+                found = true;
+                break;
+            }
+            if let Some(&known) = self.seen.borrow().get(&c) {
+                found = known;
+                break;
+            }
+            if chain.len() > 4096 {
+                break;
+            }
+            cur = self.store.remote_get(self.drive, &c).ok().flatten().filter(|r| !r.deleted).and_then(|r| r.parent_id);
+            chain.push(c);
+        }
+        self.seen.borrow_mut().extend(chain.into_iter().map(|c| (c, found)));
+        found
+    }
+
+    fn json(&self, i: &Item) -> Value {
+        let parent_in = i.parent_id.as_deref().is_some_and(|p| self.within(p));
+        json!({
+            "id": i.id,
+            "parent": i.parent_id,
+            "name": i.name,
+            "folder": i.is_folder,
+            "size": i.size,
+            "modified": i.modified,
+            "version": i.version,
+            "contentVersion": i.content_version,
+            "canWrite": parent_in,
+            "canAdd": i.is_folder && (parent_in || self.scope.as_deref() == Some(i.id.as_str())),
+        })
+    }
 }
 
 // ----- Surface C -----
@@ -411,6 +609,32 @@ mod tests {
         assert_eq!(ask(&b, json!({"op": "status"}))["ok"], json!({"signedIn": false, "ready": false}));
         assert_eq!(ask(&b, json!({"op": "root"}))["code"], "not_signed_in");
         assert_eq!(ask(&b, json!({"op": "login_finish"}))["code"], "bad_request");
+    }
+
+    #[test]
+    fn writes_are_refused_before_any_network_without_a_write_folder() {
+        let dir = data_dir();
+        let b = Bridge::open(dir.path()).unwrap();
+        assert!(ask(&b, json!({"op": "write_scope"}))["ok"].is_null());
+        // Pas de jeton dans ce dossier : un refus "read_only" prouve qu'on n'a rien tenté.
+        assert_eq!(ask(&b, json!({"op": "delete", "id": "F"}))["code"], "read_only");
+        assert_eq!(ask(&b, json!({"op": "create_folder", "parent": "D", "name": "x"}))["code"], "read_only");
+        assert_eq!(ask(&b, json!({"op": "set_write_scope", "path": "Inconnu"}))["code"], "not_found");
+        assert_eq!(ask(&b, json!({"op": "set_write_scope", "path": "Docs"}))["ok"]["id"], "D");
+        assert_eq!(ask(&b, json!({"op": "write_scope"}))["ok"]["id"], "D");
+        // Droits : on peut créer dans le dossier d'écriture, pas le renommer ; son contenu est modifiable.
+        let docs = ask(&b, json!({"op": "item", "id": "D"}))["ok"].clone();
+        assert_eq!((docs["canAdd"].clone(), docs["canWrite"].clone()), (json!(true), json!(false)));
+        assert_eq!(ask(&b, json!({"op": "item", "id": "A"}))["ok"]["canWrite"], true);
+        assert_eq!(ask(&b, json!({"op": "root"}))["ok"]["canAdd"], false);
+        // Le changement de droits est annoncé au système.
+        let changes = ask(&b, json!({"op": "changes", "anchor": 3}));
+        assert_eq!(changes["ok"]["updated"].as_array().unwrap().len(), 2);
+        // Le réglage est partagé par le fichier : un autre pont (l'extension) le voit.
+        let other = Bridge::open(dir.path()).unwrap();
+        assert_eq!(ask(&other, json!({"op": "write_scope"}))["ok"]["id"], "D");
+        assert!(ask(&b, json!({"op": "set_write_scope"}))["ok"].is_null());
+        assert_eq!(ask(&other, json!({"op": "delete", "id": "F"}))["code"], "read_only");
     }
 
     #[test]

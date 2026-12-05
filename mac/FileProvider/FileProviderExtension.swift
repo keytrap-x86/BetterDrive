@@ -1,11 +1,12 @@
 @preconcurrency import FileProvider
 import os.log
+import UniformTypeIdentifiers
 
 /// L'extension que macOS charge pour montrer BetterDrive dans le Finder.
 ///
-/// Prototype en lecture seule : on liste le OneDrive et on télécharge un
-/// fichier quand il est ouvert. Créer, modifier et supprimer sont refusés,
-/// donc rien de ce que fait le Finder ne peut modifier le OneDrive.
+/// On liste le OneDrive et on télécharge un fichier quand il est ouvert.
+/// Créer, modifier et supprimer ne sont possibles que dans le dossier
+/// d'écriture choisi dans l'app ; sans lui, tout reste en lecture seule.
 final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, @unchecked Sendable {
     // @unchecked Sendable : tout l'état mutable n'est touché que sur `queue`.
     private let domain: NSFileProviderDomain
@@ -97,32 +98,122 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
         return Enumerator(engine: engine, rootID: rootID, containerID: container, queue: queue)
     }
 
-    // ----- Écritures : refusées dans ce prototype -----
+    // ----- Écritures -----
+    //
+    // Le moteur refuse tout ce qui sort du dossier d'écriture choisi dans l'app,
+    // et tout tant qu'aucun n'est choisi : l'extension ne décide de rien ici.
 
-    private var readOnly: Error {
-        NSError(domain: NSCocoaErrorDomain, code: NSFeatureUnsupportedError,
-                userInfo: [NSLocalizedDescriptionKey: "BetterDrive est en lecture seule dans ce prototype."])
+    private func refused(_ message: String) -> Error {
+        NSError(domain: NSFileProviderErrorDomain, code: NSFileProviderError.Code.cannotSynchronize.rawValue,
+                userInfo: [NSLocalizedDescriptionKey: message])
     }
 
     func createItem(basedOn itemTemplate: NSFileProviderItem, fields: NSFileProviderItemFields, contents url: URL?,
                     options: NSFileProviderCreateItemOptions = [], request: NSFileProviderRequest,
                     completionHandler: @escaping (NSFileProviderItem?, NSFileProviderItemFields, Bool, Error?) -> Void) -> Progress {
-        completionHandler(nil, [], false, readOnly)
-        return Progress()
+        let progress = Progress(totalUnitCount: 1)
+        let name = itemTemplate.filename
+        let parent = itemTemplate.parentItemIdentifier
+        let type = itemTemplate.contentType ?? .data
+        queue.async {
+            do {
+                let (engine, rootID) = try self.ready()
+                let parentID = self.engineID(parent, rootID: rootID)
+                let reply: Any
+                if type == .folder || type.conforms(to: .directory) && !type.conforms(to: .package) {
+                    reply = try engine.call("create_folder", ["parent": parentID, "name": name])
+                } else if type == .symbolicLink || type == .aliasFile || type.conforms(to: .package) {
+                    // Liens et paquets (apps, bibliothèques…) : pas dans ce prototype.
+                    completionHandler(nil, [], false, NSFileProviderError(.excludedFromSync))
+                    return
+                } else {
+                    var source = url
+                    if source == nil {
+                        // Fichier vide : le système ne fournit pas de contenu.
+                        guard let manager = NSFileProviderManager(for: self.domain) else {
+                            throw EngineError(code: "internal", message: "domaine introuvable")
+                        }
+                        let empty = try manager.temporaryDirectoryURL().appendingPathComponent(UUID().uuidString)
+                        try Data().write(to: empty)
+                        source = empty
+                    }
+                    reply = try engine.call("create_file", ["parent": parentID, "name": name, "src": source!.path])
+                }
+                guard let item = Item(json: reply, rootID: rootID) else {
+                    throw EngineError(code: "internal", message: "élément créé mais illisible")
+                }
+                progress.completedUnitCount = 1
+                completionHandler(item, [], false, nil)
+            } catch {
+                self.log.error("create \(name, privacy: .public): \(error.localizedDescription, privacy: .public)")
+                completionHandler(nil, [], false, Enumerator.providerError(error))
+            }
+        }
+        return progress
     }
 
     func modifyItem(_ item: NSFileProviderItem, baseVersion version: NSFileProviderItemVersion,
                     changedFields: NSFileProviderItemFields, contents newContents: URL?,
                     options: NSFileProviderModifyItemOptions = [], request: NSFileProviderRequest,
                     completionHandler: @escaping (NSFileProviderItem?, NSFileProviderItemFields, Bool, Error?) -> Void) -> Progress {
-        completionHandler(nil, [], false, readOnly)
-        return Progress()
+        let progress = Progress(totalUnitCount: 1)
+        let identifier = item.itemIdentifier
+        let name = item.filename
+        let parent = item.parentItemIdentifier
+        queue.async {
+            do {
+                let (engine, rootID) = try self.ready()
+                let id = self.engineID(identifier, rootID: rootID)
+                var reply: Any?
+                var moved = false
+                if changedFields.contains(.parentItemIdentifier) || changedFields.contains(.filename) {
+                    if parent == .trashContainer {
+                        completionHandler(nil, [], false, self.refused("BetterDrive n'a pas de corbeille locale."))
+                        return
+                    }
+                    reply = try engine.call("move", ["id": id, "parent": self.engineID(parent, rootID: rootID), "name": name])
+                    moved = true
+                }
+                if changedFields.contains(.contents), let newContents {
+                    var params: [String: Any] = ["id": id, "src": newContents.path]
+                    // Après un déplacement, la version a changé par notre fait : on ne la compare plus.
+                    if !moved, let base = Item.engineVersion(of: version) { params["base"] = base }
+                    reply = try engine.call("replace", params)
+                }
+                // Les autres champs (étiquettes, date d'ouverture…) ne vont pas sur OneDrive.
+                let current = try reply ?? engine.call("item", ["id": id])
+                guard let result = Item(json: current, rootID: rootID) else {
+                    completionHandler(nil, [], false, NSFileProviderError(.noSuchItem))
+                    return
+                }
+                progress.completedUnitCount = 1
+                completionHandler(result, [], false, nil)
+            } catch {
+                self.log.error("modify \(name, privacy: .public): \(error.localizedDescription, privacy: .public)")
+                completionHandler(nil, [], false, Enumerator.providerError(error))
+            }
+        }
+        return progress
     }
 
     func deleteItem(identifier: NSFileProviderItemIdentifier, baseVersion version: NSFileProviderItemVersion,
                     options: NSFileProviderDeleteItemOptions = [], request: NSFileProviderRequest,
                     completionHandler: @escaping (Error?) -> Void) -> Progress {
-        completionHandler(readOnly)
-        return Progress()
+        let progress = Progress(totalUnitCount: 1)
+        queue.async {
+            do {
+                let (engine, rootID) = try self.ready()
+                try engine.call("delete", ["id": self.engineID(identifier, rootID: rootID)])
+                progress.completedUnitCount = 1
+                completionHandler(nil)
+            } catch let error as EngineError where error.code == "not_found" {
+                // Déjà supprimé ailleurs : le résultat voulu est atteint.
+                completionHandler(nil)
+            } catch {
+                self.log.error("delete: \(error.localizedDescription, privacy: .public)")
+                completionHandler(Enumerator.providerError(error))
+            }
+        }
+        return progress
     }
 }
