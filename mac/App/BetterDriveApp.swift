@@ -13,8 +13,13 @@ struct BetterDriveApp: App {
         Window("BetterDrive", id: "main") {
             ContentView(model: model).frame(minWidth: 680, minHeight: 560)
         }
-        MenuBarExtra("BetterDrive", systemImage: model.refusals.isEmpty ? "cloud" : "exclamationmark.icloud") {
+        MenuBarExtra {
             MenuContent(model: model)
+        } label: {
+            // Icône propre à BetterDrive (nuage plein et double chevron), en image
+            // modèle : macOS la teinte selon la barre des menus claire ou sombre.
+            Image(model.refusals.isEmpty ? "MenuIcon" : "MenuIconAlert")
+                .accessibilityLabel("BetterDrive")
         }
     }
 }
