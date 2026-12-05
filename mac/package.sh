@@ -25,6 +25,7 @@ xcodebuild -project BetterDrive.xcodeproj -scheme BetterDrive -configuration Rel
     ARCHS="arm64 x86_64" ONLY_ACTIVE_ARCH=NO \
     CODE_SIGN_STYLE=Manual CODE_SIGN_IDENTITY="$IDENTITY" PROVISIONING_PROFILE_SPECIFIER= \
     OTHER_CODE_SIGN_FLAGS="--timestamp" \
+    CODE_SIGN_INJECT_BASE_ENTITLEMENTS=NO \
     build
 
 APP="$WORK/Build/Products/Release/BetterDrive.app"
@@ -36,6 +37,11 @@ lipo -archs "$APP/Contents/MacOS/BetterDrive"
 lipo -archs "$APP/Contents/PlugIns/BetterDriveFileProvider.appex/Contents/MacOS/BetterDriveFileProvider"
 codesign --verify --deep --strict --verbose=2 "$APP"
 codesign -dv "$APP" 2>&1 | grep -E "Authority|TeamIdentifier|flags" || true
+# Xcode ajoute ce droit de débogage par défaut ; Apple refuse de notariser avec.
+if codesign -d --entitlements - "$APP" 2>/dev/null | grep -q get-task-allow; then
+    echo "error: le droit get-task-allow est encore présent dans la signature." >&2
+    exit 1
+fi
 
 rm -f "$ZIP"
 ditto -c -k --keepParent "$APP" "$ZIP"
