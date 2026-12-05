@@ -22,4 +22,4 @@ BD_UPDATE_REPO = keytrap-x86/betterdrive
 BD_UPDATE_FEED = https:/$()/github.com/$(BD_UPDATE_REPO)/releases/latest/download/appcast.xml
 // Clé publique EdDSA affichée par `generate_keys` (la clé privée reste dans le
 // trousseau de la personne qui publie). Vide : pas de mises à jour.
-BD_UPDATE_PUBLIC_KEY =
+BD_UPDATE_PUBLIC_KEY = N2bFewekB853ARNVnQiN/5sEsWAwAnf1cAeUNrByFhU=
