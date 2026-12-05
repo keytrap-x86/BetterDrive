@@ -12,7 +12,8 @@
 //! - `status`                        → {signedIn, ready}
 //! - `login_begin` {client_id}       → {uri, code, expiresIn} : code à saisir dans le navigateur
 //! - `login_finish`                  → attend la validation (réseau, jusqu'à 15 min) ; {owner, kind}
-//! - `refresh`                       → lit le flux delta (réseau) ; {pages, upserted, deleted, anchor}
+//! - `refresh`  {min_interval?}      → lit le flux delta (réseau) ; {pages, upserted, deleted, anchor},
+//!   ou {skipped: true} si une relecture date de moins de `min_interval` secondes
 //! - `fetch`    {id, dest}           → télécharge le contenu dans le fichier `dest` (réseau)
 //!
 //!
@@ -102,7 +103,10 @@ enum Request {
     LoginBegin { client_id: String },
     #[serde(rename = "login_finish")]
     LoginFinish,
-    Refresh,
+    Refresh {
+        /// Ne rien faire si une relecture (de ce processus ou d'un autre) date de moins de tant de secondes.
+        min_interval: Option<u64>,
+    },
     Fetch { id: String, dest: PathBuf },
     #[serde(rename = "write_scope")]
     WriteScope,
@@ -226,7 +230,21 @@ impl Bridge {
                     "more": c.more,
                 }))
             }
-            Request::Refresh => {
+            Request::Refresh { min_interval } => {
+                // L'app et l'extension relisent toutes deux OneDrive : un témoin
+                // partagé évite qu'elles le fassent coup sur coup.
+                let stamp = self.scope_path.with_file_name("refresh.stamp");
+                if let Some(min) = min_interval {
+                    let recent = std::fs::metadata(&stamp)
+                        .and_then(|m| m.modified())
+                        .ok()
+                        .and_then(|t| t.elapsed().ok())
+                        .is_some_and(|age| age.as_secs() < min);
+                    if recent {
+                        return Ok(json!({ "skipped": true, "pages": 0, "upserted": 0, "deleted": 0 }));
+                    }
+                }
+                let _ = std::fs::write(&stamp, b"");
                 let mut graph = self.graph()?;
                 self.attach_account(&mut inner, &graph)?;
                 let Inner::Ready { provider, drive } = &mut *inner else {
@@ -676,6 +694,8 @@ mod tests {
         let b = Bridge::open(dir.path()).unwrap();
         assert_eq!(ask(&b, json!({"op": "inexistant"}))["code"], "bad_request");
         assert_eq!(ask(&b, json!({"op": "refresh"}))["code"], "not_signed_in");
+        // Une relecture toute récente (même ratée) : la suivante est sautée si on le demande.
+        assert_eq!(ask(&b, json!({"op": "refresh", "min_interval": 60}))["ok"]["skipped"], true);
         assert_eq!(ask(&b, json!({"op": "fetch", "id": "nope", "dest": "/tmp/x"}))["code"], "not_found");
         // Sans compte : le pont s'ouvre quand même, pour pouvoir se connecter.
         let empty = tempfile::tempdir().unwrap();

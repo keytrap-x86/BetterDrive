@@ -19,6 +19,7 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
     private let slots = DispatchSemaphore(value: 4)
     private var engine: Engine?
     private var rootID: String?
+    private var watcher: DispatchSourceTimer?
 
     required init(domain: NSFileProviderDomain) {
         self.domain = domain
@@ -27,9 +28,32 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
         // (dossier d'écriture choisi dans l'app) : on demande au système de
         // relire les changements dès le démarrage.
         NSFileProviderManager(for: domain)?.signalEnumerator(for: .workingSet) { _ in }
+        startWatching()
     }
 
-    func invalidate() {}
+    func invalidate() {
+        watcher?.cancel()
+        watcher = nil
+    }
+
+    /// Tant que l'extension tourne, elle relit OneDrive toutes les 10 secondes
+    /// et prévient le système s'il y a du nouveau. Une relecture sans changement
+    /// est une seule petite requête. L'app fait de même : le moteur évite les doublons.
+    private func startWatching() {
+        let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
+        timer.schedule(deadline: .now() + 5, repeating: 10, leeway: .seconds(2))
+        timer.setEventHandler { [weak self] in
+            guard let self, let (engine, _) = try? self.queue.sync(execute: { try self.ready() }) else { return }
+            guard let reply = try? engine.call("refresh", ["min_interval": 8]) as? [String: Any] else { return }
+            let upserted = (reply["upserted"] as? NSNumber)?.intValue ?? 0
+            let deleted = (reply["deleted"] as? NSNumber)?.intValue ?? 0
+            if upserted + deleted > 0 {
+                NSFileProviderManager(for: self.domain)?.signalEnumerator(for: .workingSet) { _ in }
+            }
+        }
+        timer.resume()
+        watcher = timer
+    }
 
     /// Ouvre le moteur à la première demande. À appeler sur `queue`.
     private func ready() throws -> (Engine, String) {

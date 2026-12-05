@@ -1,5 +1,6 @@
 import FileProvider
 import AppKit
+import ServiceManagement
 import SwiftUI
 
 /// App hôte minimale : elle enregistre le dossier BetterDrive auprès de macOS
@@ -11,7 +12,7 @@ struct BetterDriveApp: App {
 
     var body: some Scene {
         Window("BetterDrive", id: "main") {
-            ContentView(model: model).frame(minWidth: 680, minHeight: 560)
+            ContentView(model: model).frame(minWidth: 680, minHeight: 600)
         }
         MenuBarExtra {
             MenuContent(model: model)
@@ -74,11 +75,11 @@ final class Model: ObservableObject {
 
     init() {
         loadStatus()
-        // Relecture automatique de OneDrive : toutes les 30 secondes tant que l'app tourne,
+        // Relecture automatique de OneDrive : toutes les 10 secondes tant que l'app tourne,
         // fenêtre ouverte ou non.
         background.append(Task { [weak self] in
             while !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: 30_000_000_000)
+                try? await Task.sleep(nanoseconds: 10_000_000_000)
                 await self?.autoRefresh()
             }
         })
@@ -89,6 +90,19 @@ final class Model: ObservableObject {
                 try? await Task.sleep(nanoseconds: 4_000_000_000)
             }
         })
+    }
+
+    /// BetterDrive se lance-t-il à l'ouverture de session ? (Réglage de macOS, modifiable
+    /// aussi dans Réglages Système > Général > Ouverture.)
+    @Published var launchAtLogin = SMAppService.mainApp.status == .enabled
+
+    func setLaunchAtLogin(_ wanted: Bool) {
+        do {
+            if wanted { try SMAppService.mainApp.register() } else { try SMAppService.mainApp.unregister() }
+        } catch {
+            status = "Erreur : \(error.localizedDescription)"
+        }
+        launchAtLogin = SMAppService.mainApp.status == .enabled
     }
 
     var menuSummary: String {
@@ -228,7 +242,7 @@ final class Model: ObservableObject {
     func autoRefresh() async {
         guard signedIn, !busy, let engine = try? shared() else { return }
         let changed: Bool = await Task.detached {
-            guard let reply = try? engine.call("refresh") as? [String: Any] else { return false }
+            guard let reply = try? engine.call("refresh", ["min_interval": 8]) as? [String: Any] else { return false }
             let upserted = (reply["upserted"] as? NSNumber)?.intValue ?? 0
             let deleted = (reply["deleted"] as? NSNumber)?.intValue ?? 0
             return upserted + deleted > 0
@@ -285,9 +299,13 @@ struct ContentView: View {
             }
             Text(model.status).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             if let last = model.lastSync {
-                Text("Relecture automatique de OneDrive toutes les 30 s, même fenêtre fermée (icône dans la barre des menus). Dernière : \(last.formatted(date: .omitted, time: .standard)).")
+                Text("Relecture automatique de OneDrive toutes les 10 s, même fenêtre fermée (icône dans la barre des menus). Dernière : \(last.formatted(date: .omitted, time: .standard)).")
                     .font(.caption).foregroundStyle(.secondary)
             }
+            Toggle("Lancer BetterDrive à l'ouverture de session", isOn: Binding(
+                get: { model.launchAtLogin },
+                set: { model.setLaunchAtLogin($0) }
+            ))
             Divider()
             Text("Écriture (essai)").font(.headline)
             Text(model.writeScope.map { "Autorisée dans « \($0) » seulement." } ?? "Désactivée : lecture seule partout.")
