@@ -196,7 +196,8 @@ async fn main() -> Result<()> {
             let mut engine = Engine::new(store, ReadOnly(graph), drive, folder, dir.join("corbeille"), "aperçu");
             let plan = engine.preview().await?;
             print_plan(&plan);
-            println!("Durée : {:.1} s, pic de mémoire : {:.0} Mo", start.elapsed().as_secs_f64(), PeakRss::new().peak_mb());
+            // Hors Linux c'est la mémoire en fin de traitement, pas le pic exact.
+            println!("Durée : {:.1} s, mémoire : {:.0} Mo", start.elapsed().as_secs_f64(), PeakRss::new().peak_mb());
         }
         Command::Status => {
             let store = Store::open(&db_path)?;

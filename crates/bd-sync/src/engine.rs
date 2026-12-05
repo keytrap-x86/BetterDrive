@@ -162,14 +162,25 @@ struct Stat {
     file_id: u64,
 }
 
+/// Identifiant stable du fichier sur son volume : il survit aux renommages et
+/// aux déplacements, ce qui permet de les reconnaître. 0 s'il est inconnu.
 #[cfg(unix)]
-fn file_id(m: &std::fs::Metadata) -> u64 {
+fn file_id(_: &Path, m: &std::fs::Metadata) -> u64 {
     std::os::unix::fs::MetadataExt::ino(m)
 }
 
-// TODO(windows) : identifiant de fichier NTFS (FILE_ID_INFO), une fois l'adaptateur Windows en place.
-#[cfg(not(unix))]
-fn file_id(_: &std::fs::Metadata) -> u64 {
+/// Sous Windows : l'index de fichier NTFS. Il faut ouvrir l'élément (sans lire
+/// son contenu, donc sans rapatrier un fichier « en ligne uniquement »).
+#[cfg(windows)]
+fn file_id(path: &Path, _: &std::fs::Metadata) -> u64 {
+    winapi_util::Handle::from_path_any(path)
+        .and_then(|h| winapi_util::file::information(&h))
+        .map(|info| info.file_index())
+        .unwrap_or(0)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn file_id(_: &Path, _: &std::fs::Metadata) -> u64 {
     0
 }
 
@@ -181,7 +192,7 @@ fn stat(path: &Path) -> std::io::Result<Stat> {
         .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
         .map(|d| d.as_nanos() as i64)
         .unwrap_or(0);
-    Ok(Stat { is_folder: m.is_dir(), size: if m.is_dir() { 0 } else { m.len() }, mtime_ns, file_id: file_id(&m) })
+    Ok(Stat { is_folder: m.is_dir(), size: if m.is_dir() { 0 } else { m.len() }, mtime_ns, file_id: file_id(path, &m) })
 }
 
 impl<R: RemoteDrive> Engine<R> {

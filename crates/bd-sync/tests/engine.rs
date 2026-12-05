@@ -383,6 +383,8 @@ async fn unrecognised_rename_uploads_the_new_copy_before_deleting_the_old_one() 
     h.assert_same();
 }
 
+// Windows refuse lui-même de créer ces noms : le cas ne se présente que sous Unix.
+#[cfg(unix)]
 #[tokio::test]
 async fn names_refused_by_onedrive_are_reported_and_left_alone() {
     let mut h = Harness::new();
@@ -417,6 +419,8 @@ async fn names_refused_by_onedrive_are_reported_and_left_alone() {
     assert_eq!(keys(&h.engine.remote.snapshot()), vec!["Console", "Console/dedans.txt", "bon.txt", "ok.txt", "quoi.txt"]);
 }
 
+// Windows refuse lui-même de créer ces noms : le cas ne se présente que sous Unix.
+#[cfg(unix)]
 #[tokio::test]
 async fn renaming_to_a_refused_name_keeps_the_server_copy() {
     let mut h = Harness::new();
@@ -476,7 +480,7 @@ async fn preview_describes_the_sync_and_changes_nothing() {
     std::fs::write(h.root.join("nouveau-local.txt"), b"1234567").unwrap();
     std::fs::rename(h.root.join("renomme.txt"), h.root.join("nouveau-nom.txt")).unwrap();
     std::fs::remove_file(h.root.join("efface.txt")).unwrap();
-    std::fs::write(h.root.join("a:b"), b"nom refuse").unwrap();
+    std::fs::write(h.root.join("mon_vti_fichier"), b"nom refuse").unwrap();
 
     let local_before = h.local_tree();
     let remote_before = h.engine.remote.snapshot();
@@ -495,7 +499,7 @@ async fn preview_describes_the_sync_and_changes_nothing() {
     assert_eq!(plan.samples[&Kind::TrashLocal], vec!["Docs/part.txt"]);
     assert_eq!(plan.count(Kind::DeleteRemote), 1);
     assert_eq!(plan.count(Kind::Conflict), 0);
-    assert_eq!(plan.blocked.keys().collect::<Vec<_>>(), vec!["a:b"]);
+    assert_eq!(plan.blocked.keys().collect::<Vec<_>>(), vec!["mon_vti_fichier"]);
 
     // La vraie synchronisation fait ensuite ce que l'aperçu annonçait.
     let r = h.sync().await;
