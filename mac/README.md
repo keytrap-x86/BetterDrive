@@ -56,3 +56,17 @@ La cible Intel de Rust doit être installée : `rustup target add x86_64-apple-d
 Sur le poste de développement, construire avec `xcodebuild` sans
 `-derivedDataPath` : macOS lie le dossier du Finder à l'emplacement de
 l'extension qui l'a créé, et supprimer cette copie le rend inutilisable.
+
+## Mises à jour
+
+L'app se met à jour avec [Sparkle](https://sparkle-project.org) : elle lit
+`appcast.xml` dans la dernière « release » du dépôt `BD_UPDATE_REPO`, vérifie la
+signature EdDSA de l'archive, puis se remplace (l'extension du Finder est dans
+l'app, elle suit). Ce dépôt doit être public.
+
+Une seule fois : `./package.sh` (pour récupérer les outils dans `dist/tools`),
+puis `dist/tools/generate_keys`, et reporter la clé publique affichée dans
+`BD_UPDATE_PUBLIC_KEY` (`Config.xcconfig`). La clé privée reste dans le trousseau.
+
+Chaque version : `VERSION=0.0.2 BUILD=2 NOTARY_PROFILE=<profil> PUBLISH=1 ./release.sh`.
+Sans `PUBLISH=1`, les deux fichiers à publier sont préparés dans `dist/feed`.

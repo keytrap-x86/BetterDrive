@@ -5,6 +5,11 @@ options:
   deploymentTarget:
     macOS: "13.0"
   createIntermediateGroups: true
+packages:
+  # Mises à jour automatiques (licence MIT).
+  Sparkle:
+    url: https://github.com/sparkle-project/Sparkle
+    from: "2.6.0"
 configFiles:
   Debug: Config.xcconfig
   Release: Config.xcconfig
@@ -39,6 +44,7 @@ targets:
     dependencies:
       - target: BetterDriveFileProvider
         embed: true
+      - package: Sparkle
   BetterDriveFileProvider:
     type: app-extension
     platform: macOS

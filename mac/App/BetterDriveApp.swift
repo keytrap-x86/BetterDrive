@@ -1,6 +1,7 @@
 import FileProvider
 import AppKit
 import ServiceManagement
+import Sparkle
 import SwiftUI
 
 /// App hôte minimale : elle enregistre le dossier BetterDrive auprès de macOS
@@ -9,13 +10,14 @@ import SwiftUI
 @main
 struct BetterDriveApp: App {
     @StateObject private var model = Model()
+    @StateObject private var updates = Updates()
 
     var body: some Scene {
         Window("BetterDrive", id: "main") {
-            ContentView(model: model).frame(minWidth: 680, minHeight: 600)
+            ContentView(model: model, updates: updates).frame(minWidth: 680, minHeight: 620)
         }
         MenuBarExtra {
-            MenuContent(model: model)
+            MenuContent(model: model, updates: updates)
         } label: {
             // Icône propre à BetterDrive (nuage plein et double chevron), en image
             // modèle : macOS la teinte selon la barre des menus claire ou sombre.
@@ -27,6 +29,7 @@ struct BetterDriveApp: App {
 
 struct MenuContent: View {
     @ObservedObject var model: Model
+    @ObservedObject var updates: Updates
     @Environment(\.openWindow) private var openWindow
 
     var body: some View {
@@ -40,9 +43,38 @@ struct MenuContent: View {
             NSApp.activate(ignoringOtherApps: true)
         }
         Button("Actualiser maintenant") { model.refresh() }.disabled(model.busy || !model.signedIn)
+        Button("Rechercher des mises à jour…") { updates.check() }.disabled(!updates.available)
         Divider()
         Button("Quitter BetterDrive") { NSApp.terminate(nil) }
     }
+}
+
+/// Mises à jour par Sparkle : l'app consulte le flux publié avec chaque version,
+/// vérifie la signature de la mise à jour, puis se remplace elle-même.
+@MainActor
+final class Updates: ObservableObject {
+    private let controller: SPUStandardUpdaterController?
+
+    init() {
+        // Sans clé publique ni flux (build de développement), pas de mises à jour.
+        let info = Bundle.main.infoDictionary ?? [:]
+        let key = info["SUPublicEDKey"] as? String ?? ""
+        let feed = info["SUFeedURL"] as? String ?? ""
+        if key.isEmpty || feed.isEmpty {
+            controller = nil
+        } else {
+            controller = SPUStandardUpdaterController(startingUpdater: true, updaterDelegate: nil, userDriverDelegate: nil)
+        }
+    }
+
+    var available: Bool { controller != nil }
+
+    var version: String {
+        let info = Bundle.main.infoDictionary ?? [:]
+        return "\(info["CFBundleShortVersionString"] as? String ?? "?") (\(info["CFBundleVersion"] as? String ?? "?"))"
+    }
+
+    func check() { controller?.checkForUpdates(nil) }
 }
 
 /// Une écriture que le moteur a refusée, à montrer telle quelle.
@@ -281,6 +313,7 @@ final class Model: ObservableObject {
 
 struct ContentView: View {
     @ObservedObject var model: Model
+    @ObservedObject var updates: Updates
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -332,6 +365,13 @@ struct ContentView: View {
                 .frame(maxHeight: 120)
             }
             Divider()
+            HStack {
+                Text("Version \(updates.version)").font(.caption)
+                Button("Rechercher des mises à jour…") { updates.check() }.disabled(!updates.available)
+                if !updates.available {
+                    Text("(désactivées dans cette version de développement)").font(.caption).foregroundStyle(.secondary)
+                }
+            }
             Text("Données (base d'état et jeton) :").font(.caption)
             Text(model.dataPath).font(.caption.monospaced()).textSelection(.enabled)
             Spacer()

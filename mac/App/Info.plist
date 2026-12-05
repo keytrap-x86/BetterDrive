@@ -4,6 +4,14 @@
 <dict>
     <key>BDAppGroup</key>
     <string>$(BD_APP_GROUP)</string>
+    <key>SUFeedURL</key>
+    <string>$(BD_UPDATE_FEED)</string>
+    <key>SUPublicEDKey</key>
+    <string>$(BD_UPDATE_PUBLIC_KEY)</string>
+    <key>SUEnableAutomaticChecks</key>
+    <true/>
+    <key>SUEnableInstallerLauncherService</key>
+    <true/>
     <key>BDClientID</key>
     <string>$(BD_CLIENT_ID)</string>
 </dict>

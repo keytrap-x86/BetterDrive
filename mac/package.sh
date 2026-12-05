@@ -26,10 +26,34 @@ xcodebuild -project BetterDrive.xcodeproj -scheme BetterDrive -configuration Rel
     CODE_SIGN_STYLE=Manual CODE_SIGN_IDENTITY="$IDENTITY" PROVISIONING_PROFILE_SPECIFIER= \
     OTHER_CODE_SIGN_FLAGS="--timestamp" \
     CODE_SIGN_INJECT_BASE_ENTITLEMENTS=NO \
+    ${VERSION:+MARKETING_VERSION="$VERSION"} ${BUILD:+CURRENT_PROJECT_VERSION="$BUILD"} \
+    ${UPDATE_PUBLIC_KEY:+BD_UPDATE_PUBLIC_KEY="$UPDATE_PUBLIC_KEY"} \
     build
 
 APP="$WORK/Build/Products/Release/BetterDrive.app"
 VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP/Contents/Info.plist")"
+
+# Sparkle : ses services internes doivent porter notre signature, l'exécution
+# renforcée et un horodatage, sinon Apple refuse la notarisation. Jamais --deep
+# (source connue d'erreurs de bac à sable) : chaque pièce, de l'intérieur vers l'extérieur.
+SPARKLE="$APP/Contents/Frameworks/Sparkle.framework"
+if [ -d "$SPARKLE" ]; then
+    sign() { codesign -f -s "$IDENTITY" -o runtime --timestamp "$@"; }
+    sign "$SPARKLE/Versions/B/XPCServices/Installer.xpc"
+    sign --preserve-metadata=entitlements "$SPARKLE/Versions/B/XPCServices/Downloader.xpc"
+    sign "$SPARKLE/Versions/B/Autoupdate"
+    sign "$SPARKLE/Versions/B/Updater.app"
+    sign "$SPARKLE"
+    # Le contenu de l'app a changé : on la resigne avec ses propres droits.
+    codesign -d --entitlements "$WORK/app.entitlements" --xml "$APP"
+    sign --entitlements "$WORK/app.entitlements" "$APP"
+    # Les outils de Sparkle (clés, flux) servent à publier : on les garde.
+    TOOLS="$WORK/SourcePackages/artifacts/sparkle/Sparkle/bin"
+    if [ -d "$TOOLS" ]; then
+        rm -rf dist/tools
+        cp -R "$TOOLS" dist/tools
+    fi
+fi
 ZIP="dist/BetterDrive-$VERSION.zip"
 
 echo "--- Vérifications"
