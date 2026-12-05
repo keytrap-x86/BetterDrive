@@ -7,7 +7,7 @@ import SwiftUI
 /// la fenêtre n'arrête pas la relecture. L'interface finale sera en GPUI.
 @main
 struct BetterDriveApp: App {
-    @ObservedObject var model: Model
+    @StateObject private var model = Model()
 
     var body: some Scene {
         Window("BetterDrive", id: "main") {
@@ -261,7 +261,7 @@ final class Model: ObservableObject {
 }
 
 struct ContentView: View {
-    @StateObject private var model = Model()
+    @ObservedObject var model: Model
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
