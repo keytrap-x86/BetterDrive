@@ -68,7 +68,10 @@ impl GraphClient {
             drive_id: None,
             simple_upload_max: SIMPLE_UPLOAD_MAX,
             chunk_size: CHUNK_SIZE,
-            delta_top: None,
+            // Mesuré sur un compte personnel de 67 000 fichiers : 1 000 par page
+            // divise par deux la première lecture (177 s -> 80 s) ; au-delà, Graph
+            // plafonne à 1 000 sans erreur.
+            delta_top: Some(1000),
         })
     }
 

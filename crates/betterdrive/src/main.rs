@@ -34,7 +34,7 @@ enum Command {
     Logout,
     /// Met à jour l'arbre distant du OneDrive connecté et affiche la mémoire utilisée.
     Scan {
-        /// Expérimental : nombre d'éléments demandés par page du flux delta.
+        /// Nombre d'éléments demandés par page du flux delta (1000 par défaut, le maximum servi).
         #[arg(long)]
         page_size: Option<u32>,
     },
@@ -184,7 +184,10 @@ async fn main() -> Result<()> {
         }
         Command::Scan { page_size } => {
             let auth = Authenticator::new(&token_path);
-            let mut graph = GraphClient::new(Arc::new(auth))?.with_delta_page_size(*page_size);
+            let mut graph = GraphClient::new(Arc::new(auth))?;
+            if page_size.is_some() {
+                graph = graph.with_delta_page_size(*page_size);
+            }
             let info = graph.drive_info().await?;
             let mut store = Store::open(&db_path)?;
             let acc = store.upsert_account(info.kind, None, &info.owner)?;
