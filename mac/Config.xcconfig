@@ -16,9 +16,9 @@ BD_APP_GROUP = $(DEVELOPMENT_TEAM).betterdrive
 BD_CLIENT_ID = d44c265c-4977-4f6f-8a7f-c953f443fa88
 
 // Mises à jour (Sparkle). Le flux est le fichier appcast.xml de la dernière
-// « release » du dépôt public des versions. `$()` évite que `//` soit pris
+// « release » du dépôt (public). `$()` évite que `//` soit pris
 // pour un commentaire.
-BD_UPDATE_REPO = keytrap-x86/betterdrive-releases
+BD_UPDATE_REPO = keytrap-x86/betterdrive
 BD_UPDATE_FEED = https:/$()/github.com/$(BD_UPDATE_REPO)/releases/latest/download/appcast.xml
 // Clé publique EdDSA affichée par `generate_keys` (la clé privée reste dans le
 // trousseau de la personne qui publie). Vide : pas de mises à jour.
