@@ -35,7 +35,7 @@ dist/tools/generate_appcast \
 echo "--- Prêt : $FEED/$ZIP et $FEED/appcast.xml"
 if [ "${PUBLISH:-0}" = "1" ]; then
     gh release create "v$VERSION" "$FEED/$ZIP" "$FEED/appcast.xml" \
-        --repo "$REPO" --title "BetterDrive $VERSION" --notes "${NOTES:-Version $VERSION}"
+        --repo "$REPO" --target "$(git rev-parse HEAD)" --title "BetterDrive $VERSION" --notes "${NOTES:-Version $VERSION}"
     echo "Publié : https://github.com/$REPO/releases/tag/v$VERSION"
 else
     echo "Non publié (PUBLISH=1 pour créer la release GitHub dans $REPO)."

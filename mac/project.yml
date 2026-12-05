@@ -14,6 +14,16 @@ configFiles:
   Debug: Config.xcconfig
   Release: Config.xcconfig
 settings:
+  configs:
+    # La version de développement a son propre identifiant, son propre groupe
+    # de données et son propre dossier dans le Finder : elle cohabite avec la
+    # version installée au lieu de lui disputer le même dossier.
+    Debug:
+      BD_ID_SUFFIX: .dev
+      BD_DISPLAY_NAME: BetterDrive Dev
+    Release:
+      BD_ID_SUFFIX: ""
+      BD_DISPLAY_NAME: BetterDrive
   base:
     SWIFT_VERSION: "5.0"
     MARKETING_VERSION: "0.0.1"
@@ -31,7 +41,8 @@ targets:
     sources: [App, Shared]
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: $(BD_BUNDLE_ID)
+        PRODUCT_BUNDLE_IDENTIFIER: $(BD_BUNDLE_ID)$(BD_ID_SUFFIX)
+        INFOPLIST_KEY_CFBundleDisplayName: $(BD_DISPLAY_NAME)
         CODE_SIGN_ENTITLEMENTS: App/App.entitlements
         GENERATE_INFOPLIST_FILE: YES
         INFOPLIST_KEY_LSApplicationCategoryType: public.app-category.productivity
@@ -51,7 +62,7 @@ targets:
     sources: [FileProvider, Shared]
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: $(BD_BUNDLE_ID).fileprovider
+        PRODUCT_BUNDLE_IDENTIFIER: $(BD_BUNDLE_ID)$(BD_ID_SUFFIX).fileprovider
         CODE_SIGN_ENTITLEMENTS: FileProvider/FileProvider.entitlements
         INFOPLIST_FILE: FileProvider/Info.plist
     preBuildScripts:
