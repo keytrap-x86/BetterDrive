@@ -1,7 +1,7 @@
-import FileProvider
+@preconcurrency import FileProvider
 
 /// Répond au Finder : « que contient ce dossier ? » et « quoi de neuf ? ».
-final class Enumerator: NSObject, NSFileProviderEnumerator {
+final class Enumerator: NSObject, NSFileProviderEnumerator, @unchecked Sendable {
     private let engine: Engine
     private let rootID: String
     /// Identifiant OneDrive du dossier énuméré ; `nil` pour l'ensemble de travail.

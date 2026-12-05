@@ -1,4 +1,4 @@
-import FileProvider
+@preconcurrency import FileProvider
 import os.log
 
 /// L'extension que macOS charge pour montrer BetterDrive dans le Finder.
@@ -6,7 +6,8 @@ import os.log
 /// Prototype en lecture seule : on liste le OneDrive et on télécharge un
 /// fichier quand il est ouvert. Créer, modifier et supprimer sont refusés,
 /// donc rien de ce que fait le Finder ne peut modifier le OneDrive.
-final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
+final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, @unchecked Sendable {
+    // @unchecked Sendable : tout l'état mutable n'est touché que sur `queue`.
     private let domain: NSFileProviderDomain
     private let log = Logger(subsystem: "betterdrive", category: "fileprovider")
     /// Le moteur n'est pas réentrant côté base : un seul appel à la fois.

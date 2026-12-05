@@ -24,8 +24,11 @@ groupe d'apps (son chemin s'affiche dans la fenêtre). Il doit contenir
 Puis : « Activer le dossier dans le Finder ». « Actualiser depuis OneDrive »
 relit les changements et prévient le Finder.
 
-## Non vérifié
+## État
 
-Ce code a été écrit sans pouvoir être compilé (pas de macOS dans
-l'environnement de développement). Le premier build sur un Mac dira ce qu'il
-faut corriger.
+Le moteur se compile et ses tests passent sur macOS (Apple silicon). Les
+sources Swift passent la vérification de types avec Xcode 27.2. L'app n'a pas
+encore été construite, signée ni lancée.
+
+Pour inspecter la bibliothèque statique : `nm -gU --no-llvm-bc libbd_ffi.a`
+(le `nm` d'Apple ne lit pas le bitcode que rustc y joint).
