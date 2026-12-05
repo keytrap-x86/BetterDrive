@@ -102,6 +102,8 @@ impl Store {
     fn init(conn: Connection) -> Result<Self> {
         // WAL : lecteurs concurrents (UI, extension File Provider) pendant l'écriture.
         conn.pragma_update(None, "journal_mode", "WAL")?;
+        // L'app et l'extension système ouvrent la même base : on attend l'autre plutôt que d'échouer.
+        conn.busy_timeout(std::time::Duration::from_secs(15))?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
         conn.pragma_update(None, "foreign_keys", true)?;
         // Plafond du cache de pages : 16 Mio (valeur négative = Kio).

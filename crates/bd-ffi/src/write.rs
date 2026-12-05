@@ -6,7 +6,7 @@
 //! réseau. Le dossier d'écriture lui-même ne peut être ni renommé, ni déplacé,
 //! ni supprimé.
 
-use std::path::Path;
+use std::path::PathBuf;
 
 use bd_graph::{GraphError, RemoteDrive};
 use bd_model::names::{check_name, is_ignored, NameProblem};
@@ -53,15 +53,69 @@ impl From<GraphError> for WriteError {
 
 type Result<T> = std::result::Result<T, WriteError>;
 
-pub struct Writer<'a, R> {
+/// Une écriture demandée.
+#[derive(Debug, Clone)]
+pub enum Op {
+    CreateFolder { parent: String, name: String },
+    /// N'écrase jamais : si le nom est pris, c'est une erreur.
+    CreateFile { parent: String, name: String, src: PathBuf },
+    /// Nouveau contenu, seulement si `base` (la version que le système avait
+    /// sous les yeux) est encore celle du serveur.
+    Replace { id: String, src: PathBuf, base: Option<String> },
+    /// Renomme ou déplace, en un seul appel : l'élément garde son identité.
+    Move { id: String, parent: String, name: String },
+    /// Supprime (OneDrive met l'élément dans sa corbeille). Un fichier n'est
+    /// supprimé que s'il porte encore la version connue.
+    Delete { id: String },
+}
+
+/// Une écriture vérifiée, prête à partir. La vérification et l'enregistrement
+/// touchent la base ; l'envoi, lui, n'en a pas besoin : plusieurs envois
+/// peuvent donc avoir lieu en même temps.
+#[derive(Debug)]
+pub struct Plan {
+    op: Op,
+    /// Version (eTag) exigée côté serveur, pour remplacer ou supprimer un fichier.
+    if_match: Option<String>,
+}
+
+/// Ce que le serveur a fait.
+#[derive(Debug)]
+pub enum Done {
+    Wrote(RemoteItem),
+    Deleted(String),
+}
+
+impl Plan {
+    pub async fn run<R: RemoteDrive>(self, remote: &mut R) -> Result<Done> {
+        Ok(match self.op {
+            Op::CreateFolder { parent, name } => Done::Wrote(remote.create_folder(&parent, &name).await?),
+            Op::CreateFile { parent, name, src } => Done::Wrote(remote.upload_new(&parent, &name, &src).await?),
+            Op::Replace { id, src, .. } => {
+                let etag = self.if_match.ok_or(WriteError::Changed)?;
+                Done::Wrote(remote.upload_replace(&id, &etag, &src).await?)
+            }
+            Op::Move { id, parent, name } => Done::Wrote(remote.move_item(&id, &parent, &name).await?),
+            Op::Delete { id } => {
+                match remote.delete(&id, self.if_match.as_deref()).await {
+                    Ok(()) | Err(GraphError::NotFound) => {}
+                    Err(e) => return Err(e.into()),
+                }
+                Done::Deleted(id)
+            }
+        })
+    }
+}
+
+/// Le garde-fou : vérifie une écriture contre l'arbre connu et le dossier d'écriture.
+pub struct Guard<'a> {
     pub store: &'a Store,
     pub drive: i64,
     /// Identifiant OneDrive du dossier d'écriture ; `None` = lecture seule.
     pub scope: Option<&'a str>,
-    pub remote: &'a mut R,
 }
 
-impl<R: RemoteDrive> Writer<'_, R> {
+impl Guard<'_> {
     /// L'élément, vivant, et dans le dossier d'écriture. Avec `strict`, le
     /// dossier d'écriture lui-même ne convient pas. Rien dans un carnet OneNote.
     fn inside(&self, id: &str, strict: bool) -> Result<RemoteRow> {
@@ -109,78 +163,100 @@ impl<R: RemoteDrive> Writer<'_, R> {
         }
     }
 
-    fn record(&self, item: RemoteItem) -> Result<RemoteItem> {
-        self.store.remote_record_write(self.drive, &item)?;
-        Ok(item)
-    }
-
-    pub async fn create_folder(&mut self, parent: &str, name: &str) -> Result<RemoteItem> {
-        self.folder(parent)?;
-        self.free_name(parent, name, None)?;
-        let item = self.remote.create_folder(parent, name).await?;
-        self.record(item)
-    }
-
-    /// Crée un fichier. N'écrase jamais : si le nom est pris, c'est une erreur.
-    pub async fn create_file(&mut self, parent: &str, name: &str, src: &Path) -> Result<RemoteItem> {
-        self.folder(parent)?;
-        self.free_name(parent, name, None)?;
-        let item = self.remote.upload_new(parent, name, src).await?;
-        self.record(item)
-    }
-
-    /// Remplace le contenu d'un fichier, seulement si `base` (la version que le
-    /// système avait sous les yeux) est encore celle du serveur.
-    pub async fn replace(&mut self, id: &str, base: Option<&str>, src: &Path) -> Result<RemoteItem> {
-        let row = self.inside(id, true)?;
-        if row.is_folder {
-            return Err(WriteError::OutOfScope(row.name));
-        }
-        let etag = row.etag.ok_or(WriteError::Changed)?;
-        if base.is_some_and(|b| b != etag) {
-            return Err(WriteError::Changed);
-        }
-        let item = self.remote.upload_replace(id, &etag, src).await?;
-        self.record(item)
-    }
-
-    /// Renomme ou déplace, en un seul appel : l'élément garde son identité.
-    pub async fn move_item(&mut self, id: &str, new_parent: &str, new_name: &str) -> Result<RemoteItem> {
-        let row = self.inside(id, true)?;
-        self.folder(new_parent)?;
-        self.free_name(new_parent, new_name, Some(id))?;
-        if row.is_folder {
-            let mut cur = Some(new_parent.to_owned());
-            while let Some(c) = cur {
-                if c == id {
-                    return Err(WriteError::Cycle);
+    /// Vérifie l'écriture. Aucun appel réseau n'a lieu avant que ceci réussisse.
+    pub fn check(&self, op: Op) -> Result<Plan> {
+        let mut if_match = None;
+        match &op {
+            Op::CreateFolder { parent, name } | Op::CreateFile { parent, name, .. } => {
+                self.folder(parent)?;
+                self.free_name(parent, name, None)?;
+            }
+            Op::Replace { id, base, .. } => {
+                let row = self.inside(id, true)?;
+                if row.is_folder {
+                    return Err(WriteError::OutOfScope(row.name));
                 }
-                cur = self.store.remote_get(self.drive, &c)?.and_then(|r| r.parent_id);
+                let etag = row.etag.ok_or(WriteError::Changed)?;
+                if base.as_deref().is_some_and(|b| b != etag) {
+                    return Err(WriteError::Changed);
+                }
+                if_match = Some(etag);
+            }
+            Op::Move { id, parent, name } => {
+                let row = self.inside(id, true)?;
+                self.folder(parent)?;
+                self.free_name(parent, name, Some(id))?;
+                if row.is_folder {
+                    let mut cur = Some(parent.clone());
+                    while let Some(c) = cur {
+                        if &c == id {
+                            return Err(WriteError::Cycle);
+                        }
+                        cur = self.store.remote_get(self.drive, &c)?.and_then(|r| r.parent_id);
+                    }
+                }
+            }
+            Op::Delete { id } => {
+                let row = self.inside(id, true)?;
+                if !row.is_folder {
+                    if_match = row.etag;
+                }
             }
         }
-        let item = self.remote.move_item(id, new_parent, new_name).await?;
-        self.record(item)
+        Ok(Plan { op, if_match })
     }
 
-    /// Supprime (OneDrive met l'élément dans sa corbeille). Un fichier n'est
-    /// supprimé que s'il porte encore la version connue.
-    pub async fn delete(&mut self, id: &str) -> Result<()> {
-        let row = self.inside(id, true)?;
-        let if_match = if row.is_folder { None } else { row.etag.as_deref() };
-        match self.remote.delete(id, if_match).await {
-            Ok(()) | Err(GraphError::NotFound) => {}
-            Err(e) => return Err(e.into()),
+    /// Enregistre en base ce que le serveur vient de faire.
+    pub fn record(&self, done: Done) -> Result<Option<RemoteItem>> {
+        match done {
+            Done::Wrote(item) => {
+                self.store.remote_record_write(self.drive, &item)?;
+                Ok(Some(item))
+            }
+            Done::Deleted(id) => {
+                self.store.remote_record_delete(self.drive, &id)?;
+                Ok(None)
+            }
         }
-        self.store.remote_record_delete(self.drive, id)?;
-        Ok(())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::Path;
     use bd_graph::{MemoryDrive, MEMORY_ROOT_ID as ROOT_ID};
     use bd_model::AccountKind;
+
+
+    /// Les trois temps d'une écriture, à la suite, comme le fait le pont.
+    struct Writer<'a> {
+        guard: Guard<'a>,
+        remote: &'a mut MemoryDrive,
+    }
+
+    impl Writer<'_> {
+        async fn apply(&mut self, op: Op) -> Result<Option<RemoteItem>> {
+            let plan = self.guard.check(op)?;
+            let done = plan.run(self.remote).await?;
+            self.guard.record(done)
+        }
+        async fn create_folder(&mut self, parent: &str, name: &str) -> Result<RemoteItem> {
+            Ok(self.apply(Op::CreateFolder { parent: parent.into(), name: name.into() }).await?.unwrap())
+        }
+        async fn create_file(&mut self, parent: &str, name: &str, src: &Path) -> Result<RemoteItem> {
+            Ok(self.apply(Op::CreateFile { parent: parent.into(), name: name.into(), src: src.into() }).await?.unwrap())
+        }
+        async fn replace(&mut self, id: &str, base: Option<&str>, src: &Path) -> Result<RemoteItem> {
+            Ok(self.apply(Op::Replace { id: id.into(), src: src.into(), base: base.map(Into::into) }).await?.unwrap())
+        }
+        async fn move_item(&mut self, id: &str, parent: &str, name: &str) -> Result<RemoteItem> {
+            Ok(self.apply(Op::Move { id: id.into(), parent: parent.into(), name: name.into() }).await?.unwrap())
+        }
+        async fn delete(&mut self, id: &str) -> Result<()> {
+            self.apply(Op::Delete { id: id.into() }).await.map(|_| ())
+        }
+    }
 
     struct World {
         store: Store,
@@ -206,8 +282,8 @@ mod tests {
     }
 
     impl World {
-        fn writer(&mut self) -> Writer<'_, MemoryDrive> {
-            Writer { store: &self.store, drive: self.drive, scope: Some(&self.test), remote: &mut self.remote }
+        fn writer(&mut self) -> Writer<'_> {
+            Writer { guard: Guard { store: &self.store, drive: self.drive, scope: Some(&self.test) }, remote: &mut self.remote }
         }
         fn file(&self, content: &[u8]) -> std::path::PathBuf {
             let p = self.dir.path().join("src");
@@ -270,7 +346,7 @@ mod tests {
         let mut w = world().await;
         let test = w.test.clone();
         let src = w.file(b"x");
-        let mut writer = Writer { store: &w.store, drive: w.drive, scope: None, remote: &mut w.remote };
+        let mut writer = Writer { guard: Guard { store: &w.store, drive: w.drive, scope: None }, remote: &mut w.remote };
         assert!(matches!(writer.create_file(&test, "a.txt", &src).await, Err(WriteError::ReadOnly)));
         assert!(matches!(writer.delete(&test).await, Err(WriteError::ReadOnly)));
     }

@@ -13,6 +13,10 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
     private let log = Logger(subsystem: "betterdrive", category: "fileprovider")
     /// Le moteur n'est pas réentrant côté base : un seul appel à la fois.
     private let queue = DispatchQueue(label: "betterdrive.engine")
+    /// Envois et téléchargements : plusieurs à la fois, le moteur ne tient sa
+    /// base que le temps de vérifier puis d'enregistrer.
+    private let transfers = DispatchQueue(label: "betterdrive.transfers", attributes: .concurrent)
+    private let slots = DispatchSemaphore(value: 4)
     private var engine: Engine?
     private var rootID: String?
 
@@ -67,9 +71,11 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
                        request: NSFileProviderRequest,
                        completionHandler: @escaping (URL?, NSFileProviderItem?, Error?) -> Void) -> Progress {
         let progress = Progress(totalUnitCount: 1)
-        queue.async {
+        transfers.async {
+            self.slots.wait()
+            defer { self.slots.signal() }
             do {
-                let (engine, rootID) = try self.ready()
+                let (engine, rootID) = try self.queue.sync { try self.ready() }
                 guard let manager = NSFileProviderManager(for: self.domain) else {
                     throw EngineError(code: "internal", message: "domaine introuvable")
                 }
@@ -119,9 +125,11 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
         let name = itemTemplate.filename
         let parent = itemTemplate.parentItemIdentifier
         let type = itemTemplate.contentType ?? .data
-        queue.async {
+        transfers.async {
+            self.slots.wait()
+            defer { self.slots.signal() }
             do {
-                let (engine, rootID) = try self.ready()
+                let (engine, rootID) = try self.queue.sync { try self.ready() }
                 let parentID = self.engineID(parent, rootID: rootID)
                 let reply: Any
                 if type == .folder || type.conforms(to: .directory) && !type.conforms(to: .package) {
@@ -164,9 +172,11 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
         let identifier = item.itemIdentifier
         let name = item.filename
         let parent = item.parentItemIdentifier
-        queue.async {
+        transfers.async {
+            self.slots.wait()
+            defer { self.slots.signal() }
             do {
-                let (engine, rootID) = try self.ready()
+                let (engine, rootID) = try self.queue.sync { try self.ready() }
                 let id = self.engineID(identifier, rootID: rootID)
                 var reply: Any?
                 var moved = false
@@ -204,9 +214,11 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
                     options: NSFileProviderDeleteItemOptions = [], request: NSFileProviderRequest,
                     completionHandler: @escaping (Error?) -> Void) -> Progress {
         let progress = Progress(totalUnitCount: 1)
-        queue.async {
+        transfers.async {
+            self.slots.wait()
+            defer { self.slots.signal() }
             do {
-                let (engine, rootID) = try self.ready()
+                let (engine, rootID) = try self.queue.sync { try self.ready() }
                 try engine.call("delete", ["id": self.engineID(identifier, rootID: rootID)])
                 progress.completedUnitCount = 1
                 completionHandler(nil)

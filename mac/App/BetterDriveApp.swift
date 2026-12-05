@@ -28,6 +28,8 @@ final class Model: ObservableObject {
     @Published var signedIn = false
     /// Code à saisir sur la page Microsoft pendant une connexion.
     @Published var loginCode: String?
+    /// Dernière relecture automatique de OneDrive.
+    @Published var lastSync: Date?
     /// Chemin saisi pour le dossier d'écriture, et celui qui est en vigueur (nil = lecture seule).
     @Published var writeFolder = "BetterDrive-Test"
     @Published var writeScope: String?
@@ -164,6 +166,20 @@ final class Model: ObservableObject {
         }
     }
 
+    /// Relit OneDrive en arrière-plan, sans toucher à la ligne d'état : c'est ce
+    /// qui fait arriver dans le Finder les changements faits ailleurs.
+    func autoRefresh() async {
+        guard signedIn, !busy, let engine = try? shared() else { return }
+        let changed: Bool = await Task.detached {
+            guard let reply = try? engine.call("refresh") as? [String: Any] else { return false }
+            let upserted = (reply["upserted"] as? NSNumber)?.intValue ?? 0
+            let deleted = (reply["deleted"] as? NSNumber)?.intValue ?? 0
+            return upserted + deleted > 0
+        }.value
+        if changed { await signal() }
+        lastSync = Date()
+    }
+
     func refresh() {
         run("Lecture du OneDrive…") {
             try await self.readRemote(try self.shared())
@@ -211,6 +227,10 @@ struct ContentView: View {
                 Text(code).font(.system(.title, design: .monospaced)).bold().textSelection(.enabled)
             }
             Text(model.status).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            if let last = model.lastSync {
+                Text("Relecture automatique de OneDrive toutes les 30 s. Dernière : \(last.formatted(date: .omitted, time: .standard)).")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
             Divider()
             Text("Écriture (essai)").font(.headline)
             Text(model.writeScope.map { "Autorisée dans « \($0) » seulement." } ?? "Désactivée : lecture seule partout.")
@@ -243,6 +263,13 @@ struct ContentView: View {
         }
         .padding(20)
         .onAppear { model.loadStatus() }
+        .task {
+            // Relecture automatique : toutes les 30 secondes tant que l'app est ouverte.
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 30_000_000_000)
+                await model.autoRefresh()
+            }
+        }
         .task {
             // L'extension note ses refus dans un fichier partagé : on le relit régulièrement.
             while !Task.isCancelled {

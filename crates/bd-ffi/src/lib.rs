@@ -118,13 +118,6 @@ enum Request {
     ClearRefusals,
 }
 
-enum WriteOp {
-    CreateFolder { parent: String, name: String },
-    CreateFile { parent: String, name: String, src: PathBuf },
-    Replace { id: String, src: PathBuf, base: Option<String> },
-    Move { id: String, parent: String, name: String },
-    Delete { id: String },
-}
 
 struct Failure {
     code: &'static str,
@@ -179,6 +172,16 @@ impl Bridge {
     fn dispatch(&self, req: Request) -> Reply {
         // Les deux étapes de la connexion ne tiennent pas le verrou de la base :
         // la seconde peut attendre plusieurs minutes.
+        // Les écritures ne tiennent le verrou de la base que pour vérifier puis
+        // enregistrer : pendant l'envoi lui-même, d'autres appels passent.
+        let req = match req {
+            Request::CreateFolder { parent, name } => return self.write(write::Op::CreateFolder { parent, name }),
+            Request::CreateFile { parent, name, src } => return self.write(write::Op::CreateFile { parent, name, src }),
+            Request::Replace { id, src, base } => return self.write(write::Op::Replace { id, src, base }),
+            Request::Move { id, parent, name } => return self.write(write::Op::Move { id, parent, name }),
+            Request::Delete { id } => return self.write(write::Op::Delete { id }),
+            other => other,
+        };
         match req {
             Request::Refusals => return Ok(self.refusals()),
             Request::ClearRefusals => {
@@ -276,11 +279,11 @@ impl Bridge {
                 provider.store().remote_touch_subtree(drive, &cur).map_err(internal)?;
                 Ok(json!({ "id": cur, "path": parts.join("/") }))
             }
-            Request::CreateFolder { parent, name } => self.write(&inner, WriteOp::CreateFolder { parent, name }),
-            Request::CreateFile { parent, name, src } => self.write(&inner, WriteOp::CreateFile { parent, name, src }),
-            Request::Replace { id, src, base } => self.write(&inner, WriteOp::Replace { id, src, base }),
-            Request::Move { id, parent, name } => self.write(&inner, WriteOp::Move { id, parent, name }),
-            Request::Delete { id } => self.write(&inner, WriteOp::Delete { id }),
+            Request::CreateFolder { .. }
+            | Request::CreateFile { .. }
+            | Request::Replace { .. }
+            | Request::Move { .. }
+            | Request::Delete { .. } => unreachable!("traité plus haut"),
             Request::Fetch { id, dest } => {
                 if inner.provider()?.item(&id).map_err(provider_failure)?.is_none() {
                     return Err(Failure::new("not_found", format!("élément inconnu : {id}")));
@@ -314,22 +317,30 @@ impl Bridge {
         })
     }
 
-    fn write(&self, inner: &Inner, op: WriteOp) -> Reply {
-        let provider = inner.provider()?;
-        let drive = inner.drive()?;
+    fn locked(&self) -> Result<std::sync::MutexGuard<'_, Inner>, Failure> {
+        let mut inner = self.inner.lock().map_err(|_| Failure::new("internal", "verrou empoisonné"))?;
+        inner.adopt_account();
+        Ok(inner)
+    }
+
+    fn write(&self, op: write::Op) -> Reply {
         let scope = self.scope();
         // Ce que la personne a tenté, pour le lui dire si c'est refusé.
-        let named = |id: &str| {
-            provider.store().remote_get(drive, id).ok().flatten().map(|r| r.name).unwrap_or_else(|| id.to_owned())
+        let (action, what) = {
+            let inner = self.locked()?;
+            let (provider, drive) = (inner.provider()?, inner.drive()?);
+            let named = |id: &str| {
+                provider.store().remote_get(drive, id).ok().flatten().map(|r| r.name).unwrap_or_else(|| id.to_owned())
+            };
+            match &op {
+                write::Op::CreateFolder { name, .. } => ("créer le dossier", name.clone()),
+                write::Op::CreateFile { name, .. } => ("envoyer le fichier", name.clone()),
+                write::Op::Replace { id, .. } => ("modifier", named(id)),
+                write::Op::Move { id, name, .. } => ("renommer ou déplacer", format!("{} → {name}", named(id))),
+                write::Op::Delete { id } => ("supprimer", named(id)),
+            }
         };
-        let (action, what) = match &op {
-            WriteOp::CreateFolder { name, .. } => ("créer le dossier", name.clone()),
-            WriteOp::CreateFile { name, .. } => ("envoyer le fichier", name.clone()),
-            WriteOp::Replace { id, .. } => ("modifier", named(id)),
-            WriteOp::Move { id, name, .. } => ("renommer ou déplacer", format!("{} → {name}", named(id))),
-            WriteOp::Delete { id } => ("supprimer", named(id)),
-        };
-        let done = self.write_inner(provider, drive, scope.as_deref(), op);
+        let done = self.write_inner(scope.as_deref(), op);
         if let Err(e) = &done {
             // Les fichiers ignorés (.DS_Store…) ne méritent pas d'alerte.
             if !matches!(e, write::WriteError::Ignored(_)) {
@@ -338,35 +349,32 @@ impl Bridge {
         }
         match done.map_err(write_failure)? {
             Some(item) => {
-                let rights = self.rights(inner)?;
-                Ok(provider.item(&item.id).map_err(provider_failure)?.as_ref().map(|i| rights.json(i)).unwrap_or(Value::Null))
+                let inner = self.locked()?;
+                let rights = self.rights(&inner)?;
+                let fresh = inner.provider()?.item(&item.id).map_err(provider_failure)?;
+                Ok(fresh.as_ref().map(|i| rights.json(i)).unwrap_or(Value::Null))
             }
             None => Ok(Value::Null),
         }
     }
 
-    fn write_inner(
-        &self,
-        provider: &Provider,
-        drive: i64,
-        scope: Option<&str>,
-        op: WriteOp,
-    ) -> Result<Option<bd_model::RemoteItem>, write::WriteError> {
-        if scope.is_none() {
-            // Refus avant même de préparer le réseau.
-            return Err(write::WriteError::ReadOnly);
-        }
-        let mut graph = self.graph().map_err(|f| write::WriteError::NotSignedIn(f.message))?;
-        let mut w = write::Writer { store: provider.store(), drive, scope, remote: &mut graph };
-        self.runtime.block_on(async {
-            match op {
-                WriteOp::CreateFolder { parent, name } => w.create_folder(&parent, &name).await.map(Some),
-                WriteOp::CreateFile { parent, name, src } => w.create_file(&parent, &name, &src).await.map(Some),
-                WriteOp::Replace { id, src, base } => w.replace(&id, base.as_deref(), &src).await.map(Some),
-                WriteOp::Move { id, parent, name } => w.move_item(&id, &parent, &name).await.map(Some),
-                WriteOp::Delete { id } => w.delete(&id).await.map(|()| None),
-            }
-        })
+    fn write_inner(&self, scope: Option<&str>, op: write::Op) -> Result<Option<bd_model::RemoteItem>, write::WriteError> {
+        use write::WriteError as W;
+        let lock = || self.locked().map_err(|f| W::NotSignedIn(f.message));
+        // 1. Vérifier, verrou tenu. Aucun appel réseau avant que cela réussisse.
+        let (plan, drive) = {
+            let inner = lock()?;
+            let provider = inner.provider().map_err(|f| W::NotSignedIn(f.message))?;
+            let drive = inner.drive().map_err(|f| W::NotSignedIn(f.message))?;
+            (write::Guard { store: provider.store(), drive, scope }.check(op)?, drive)
+        };
+        // 2. Envoyer, sans verrou.
+        let mut graph = self.graph().map_err(|f| W::NotSignedIn(f.message))?;
+        let done = self.runtime.block_on(plan.run(&mut graph))?;
+        // 3. Enregistrer, verrou tenu.
+        let inner = lock()?;
+        let provider = inner.provider().map_err(|f| W::NotSignedIn(f.message))?;
+        write::Guard { store: provider.store(), drive, scope }.record(done)
     }
 
     /// Ajoute un refus au journal que l'app affiche. Ne doit jamais faire échouer l'appel.
