@@ -65,6 +65,9 @@ En cas de doute, on garde les deux versions ; rien n'est supprimé définitiveme
 | Modifié d'un côté, supprimé de l'autre | La version modifiée survit |
 | Nouveau fichier dans un dossier supprimé de l'autre côté | Le dossier est recréé avec ce fichier |
 | Dossier renommé ou déplacé sur le serveur | Renommé localement, sans retéléchargement |
+| Fichier ou dossier renommé ou déplacé localement | Un seul « déplacer » sur le serveur : même élément (historique, partages), aucun envoi ni suppression |
+| Renommé des deux côtés | Le serveur l'emporte |
+| Renommé localement vers un nom déjà pris sur le serveur | Les deux sont gardés, l'élément local prend un nom de conflit |
 | Fichier identique déjà présent des deux côtés | Adopté sans transfert (reprise d'un dossier existant) |
 
 Un test aléatoire (`crates/bd-sync/tests/engine.rs`) applique des modifications
@@ -72,9 +75,17 @@ au hasard des deux côtés, synchronise, puis vérifie que les deux arbres sont
 identiques et qu'aucun contenu nouveau n'a disparu. `BD_SEEDS=50000` pour une
 longue campagne.
 
-Limites connues : un renommage local est traité comme une suppression suivie
-d'une création ; le disque est parcouru en entier à chaque passe ; pas encore
-de gestion de la casse ni des noms interdits par OneDrive.
+Un renommage local est reconnu par l'identifiant de fichier du système (inode).
+S'il ne peut pas l'être (identifiant indisponible, fichier modifié et renommé
+entre deux parcours), on retombe sur une suppression suivie d'une création :
+l'ancien élément part dans la corbeille OneDrive (récupérable) et le fichier
+local, qui n'est jamais touché, est renvoyé. À faire : envoyer d'abord,
+supprimer ensuite.
+
+Limites connues : l'identifiant de fichier n'est lu que sous Unix pour
+l'instant (identifiant NTFS à brancher pour Windows) ; le disque est parcouru
+en entier à chaque passe ; pas encore de gestion de la casse ni des noms
+interdits par OneDrive.
 
 ## Licence
 

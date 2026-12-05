@@ -92,6 +92,7 @@ impl Harness {
             total.downloaded += r.downloaded;
             total.uploaded += r.uploaded;
             total.moved_local += r.moved_local;
+            total.moved_remote += r.moved_remote;
             total.deleted_local += r.deleted_local;
             total.deleted_remote += r.deleted_remote;
             total.conflicts += r.conflicts;
@@ -301,6 +302,111 @@ async fn file_replaced_by_folder_keeps_both() {
     assert!(contents(&h.local_tree()).contains(&b"fichier modifie".to_vec()));
 }
 
+#[tokio::test]
+async fn local_rename_is_one_move_and_keeps_the_remote_identity() {
+    let mut h = Harness::new();
+    let docs = h.remote().put_folder(ROOT, "Docs").unwrap();
+    let a = h.remote().put_file(&docs, "a.txt", b"alpha").unwrap();
+    h.remote().put_folder(ROOT, "Archives").unwrap();
+    h.sync().await;
+
+    std::fs::rename(h.root.join("Docs/a.txt"), h.root.join("Archives/b.txt")).unwrap();
+    let r = h.sync().await;
+    assert_eq!((r.moved_remote, r.uploaded, r.deleted_remote, r.downloaded), (1, 0, 0, 0));
+    h.assert_same();
+    assert_eq!(h.remote().id_at("Archives/b.txt").as_deref(), Some(a.as_str()), "même élément côté serveur");
+}
+
+#[tokio::test]
+async fn local_folder_rename_moves_the_whole_tree_without_transfer() {
+    let mut h = Harness::new();
+    let docs = h.remote().put_folder(ROOT, "Docs").unwrap();
+    let sub = h.remote().put_folder(&docs, "Sous").unwrap();
+    let big = h.remote().put_file(&sub, "gros.bin", &vec![3u8; 50_000]).unwrap();
+    h.sync().await;
+
+    std::fs::rename(h.root.join("Docs"), h.root.join("Papiers")).unwrap();
+    let r = h.sync().await;
+    assert_eq!(r.moved_remote, 1, "un seul déplacement pour tout le dossier");
+    assert_eq!((r.uploaded, r.downloaded, r.deleted_remote, r.folders_created_remote), (0, 0, 0, 0));
+    h.assert_same();
+    assert_eq!(h.remote().id_at("Papiers").as_deref(), Some(docs.as_str()));
+    assert_eq!(h.remote().id_at("Papiers/Sous/gros.bin").as_deref(), Some(big.as_str()));
+}
+
+#[tokio::test]
+async fn file_moved_into_a_new_folder_of_the_same_name_keeps_its_identity() {
+    let mut h = Harness::new();
+    let projet = h.remote().put_file(ROOT, "Projet", b"le contenu").unwrap();
+    h.sync().await;
+
+    // « Projet » devient « Projet/Projet ».
+    std::fs::rename(h.root.join("Projet"), h.root.join("tmp")).unwrap();
+    std::fs::create_dir(h.root.join("Projet")).unwrap();
+    std::fs::rename(h.root.join("tmp"), h.root.join("Projet/Projet")).unwrap();
+    let r = h.sync().await;
+    assert_eq!((r.uploaded, r.deleted_remote, r.downloaded, r.conflicts), (0, 0, 0, 0));
+    h.assert_same();
+    assert_eq!(h.remote().id_at("Projet/Projet").as_deref(), Some(projet.as_str()), "même élément côté serveur");
+}
+
+#[tokio::test]
+async fn folder_renamed_then_replaced_by_a_file_is_still_one_move() {
+    let mut h = Harness::new();
+    let docs = h.remote().put_folder(ROOT, "Docs").unwrap();
+    let big = h.remote().put_file(&docs, "gros.bin", &vec![7u8; 20_000]).unwrap();
+    h.sync().await;
+
+    std::fs::rename(h.root.join("Docs"), h.root.join("Papiers")).unwrap();
+    std::fs::write(h.root.join("Docs"), b"un fichier a pris le nom").unwrap();
+    let r = h.sync().await;
+    assert_eq!((r.moved_remote, r.uploaded, r.deleted_remote, r.downloaded), (1, 1, 0, 0));
+    h.assert_same();
+    assert_eq!(h.remote().id_at("Papiers").as_deref(), Some(docs.as_str()));
+    assert_eq!(h.remote().id_at("Papiers/gros.bin").as_deref(), Some(big.as_str()));
+}
+
+#[tokio::test]
+async fn rename_on_both_sides_follows_the_server() {
+    let mut h = Harness::new();
+    let a = h.remote().put_file(ROOT, "a.txt", b"alpha").unwrap();
+    h.sync().await;
+    std::fs::rename(h.root.join("a.txt"), h.root.join("local.txt")).unwrap();
+    h.remote().rename(&a, ROOT, "serveur.txt").unwrap();
+    let r = h.sync().await;
+    assert_eq!((r.uploaded, r.downloaded), (0, 0));
+    h.assert_same();
+    assert!(h.root.join("serveur.txt").exists());
+}
+
+#[tokio::test]
+async fn local_rename_onto_a_name_taken_on_the_server_keeps_both() {
+    let mut h = Harness::new();
+    let a = h.remote().put_file(ROOT, "a.txt", b"alpha").unwrap();
+    h.sync().await;
+    std::fs::rename(h.root.join("a.txt"), h.root.join("b.txt")).unwrap();
+    h.remote().put_file(ROOT, "b.txt", b"autre fichier").unwrap();
+    h.sync().await;
+    h.assert_same();
+    let tree = h.local_tree();
+    assert_eq!(tree["b.txt"].as_deref(), Some(&b"autre fichier"[..]));
+    assert_eq!(tree["b (conflit PC).txt"].as_deref(), Some(&b"alpha"[..]));
+    assert_eq!(h.remote().id_at("b (conflit PC).txt").as_deref(), Some(a.as_str()));
+}
+
+#[tokio::test]
+async fn rename_then_edit_on_the_server_brings_the_new_content() {
+    let mut h = Harness::new();
+    let a = h.remote().put_file(ROOT, "a.txt", b"v1").unwrap();
+    h.sync().await;
+    std::fs::rename(h.root.join("a.txt"), h.root.join("b.txt")).unwrap();
+    h.remote().write(&a, b"v2 du serveur").unwrap();
+    let r = h.sync().await;
+    assert_eq!((r.moved_remote, r.downloaded, r.conflicts), (1, 1, 0));
+    h.assert_same();
+    assert_eq!(h.local_tree()["b.txt"].as_deref(), Some(&b"v2 du serveur"[..]));
+}
+
 // ----- Test aléatoire de convergence -----
 
 struct Rng(u64);
@@ -349,7 +455,7 @@ fn mutate_local(h: &mut Harness, rng: &mut Rng, counter: &mut u64) {
     let tree = h.local_tree();
     *counter += 1;
     let fresh = format!("contenu local {counter} {}", "x".repeat(rng.below(40))).into_bytes();
-    match rng.below(10) {
+    match rng.below(11) {
         0..=2 => {
             let dir = rng.pick(&dirs_of(&tree)).unwrap().clone();
             let path = join(&dir, rng.pick(NAMES).unwrap());
@@ -381,12 +487,14 @@ fn mutate_local(h: &mut Harness, rng: &mut Rng, counter: &mut u64) {
             }
         }
         _ => {
-            // Renommage local d'un fichier.
-            if let Some(f) = rng.pick(&files_of(&tree)) {
+            // Renommage ou déplacement local d'un fichier ou d'un dossier.
+            let all: Vec<String> = tree.keys().cloned().collect();
+            if let Some(f) = rng.pick(&all) {
                 let dir = rng.pick(&dirs_of(&tree)).unwrap().clone();
                 let to = h.root.join(join(&dir, rng.pick(NAMES).unwrap()));
-                if !to.exists() {
-                    std::fs::rename(h.root.join(f), to).unwrap();
+                let from = h.root.join(f);
+                if !to.exists() && !to.starts_with(&from) {
+                    std::fs::rename(from, to).unwrap();
                 }
             }
         }

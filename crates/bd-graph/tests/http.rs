@@ -6,7 +6,7 @@ use std::sync::Arc;
 use bd_auth::StaticToken;
 use bd_graph::{DeltaSource, GraphClient, GraphError, RemoteDrive};
 use bd_model::RemoteChange;
-use wiremock::matchers::{body_bytes, header, method, path, query_param};
+use wiremock::matchers::{body_bytes, body_json, header, method, path, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 fn client(server: &MockServer) -> GraphClient {
@@ -226,4 +226,28 @@ async fn large_upload_goes_through_a_session_in_ordered_chunks() {
         .iter()
         .any(|r| r.url.path() == "/session/1" && r.headers.contains_key("authorization"));
     assert!(!leaked, "le jeton a été envoyé à l'URL de session");
+}
+
+#[tokio::test]
+async fn move_is_a_single_patch_and_reports_name_conflicts() {
+    let server = MockServer::start().await;
+    Mock::given(method("PATCH"))
+        .and(path("/me/drive/items/F1"))
+        .and(body_json(serde_json::json!({"name": "b.txt", "parentReference": {"id": "DEST"}})))
+        .respond_with(ResponseTemplate::new(200).set_body_json(item_json("F1", "b.txt", "e2")))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("PATCH"))
+        .and(path("/me/drive/items/F2"))
+        .respond_with(ResponseTemplate::new(409).set_body_json(serde_json::json!({
+            "error": {"code": "nameAlreadyExists", "message": "pris"}
+        })))
+        .mount(&server)
+        .await;
+
+    let mut c = client(&server);
+    let moved = c.move_item("F1", "DEST", "b.txt").await.unwrap();
+    assert_eq!((moved.id.as_str(), moved.name.as_str(), moved.etag.as_deref()), ("F1", "b.txt", Some("e2")));
+    assert!(matches!(c.move_item("F2", "DEST", "b.txt").await, Err(GraphError::NameConflict)));
 }

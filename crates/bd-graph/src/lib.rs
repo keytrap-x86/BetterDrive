@@ -76,6 +76,10 @@ pub trait RemoteDrive: DeltaSource {
 
     async fn create_folder(&mut self, parent_id: &str, name: &str) -> Result<bd_model::RemoteItem>;
 
+    /// Renomme ou déplace un élément en gardant son identité (historique, partages).
+    /// Échoue avec `NameConflict` si le nom est déjà pris à destination.
+    async fn move_item(&mut self, id: &str, new_parent_id: &str, new_name: &str) -> Result<bd_model::RemoteItem>;
+
     /// Supprime un élément. Avec `if_match`, seulement s'il porte encore cet eTag.
     /// Les dossiers se suppriment sans eTag : le leur change dès qu'un enfant change.
     async fn delete(&mut self, id: &str, if_match: Option<&str>) -> Result<()>;

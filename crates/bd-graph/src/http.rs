@@ -336,6 +336,18 @@ impl RemoteDrive for GraphClient {
         Self::item_from(resp).await
     }
 
+    async fn move_item(&mut self, id: &str, new_parent_id: &str, new_name: &str) -> Result<RemoteItem> {
+        let url = self.item_url(id);
+        let body = serde_json::json!({
+            "name": new_name,
+            "parentReference": { "id": new_parent_id },
+        });
+        // Pas de conflictBehavior ici : pour un déplacement, Graph refuse déjà par
+        // défaut (409 nameAlreadyExists) si le nom est pris à la destination.
+        let resp = self.send(true, || self.http.patch(&url).json(&body)).await?;
+        Self::item_from(resp).await
+    }
+
     async fn delete(&mut self, id: &str, if_match: Option<&str>) -> Result<()> {
         let url = self.item_url(id);
         self.send(true, || {

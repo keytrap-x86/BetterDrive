@@ -6,7 +6,8 @@
 //! détruire de contenu : en cas de doute on garde les deux versions.
 //!
 //! Limites connues du prototype :
-//! - un renommage local est vu comme une suppression suivie d'une création ;
+//! - un renommage local n'est reconnu que si le système fournit un identifiant
+//!   de fichier stable (fait sous Unix, à faire sous Windows) ;
 //! - les noms sont comparés tels quels côté local (pas de gestion de la casse) ;
 //! - le disque est parcouru en entier à chaque passe (pas encore d'événements).
 
@@ -33,6 +34,8 @@ pub struct SyncReport {
     pub folders_created_local: u64,
     pub folders_created_remote: u64,
     pub moved_local: u64,
+    /// Renommages et déplacements locaux envoyés au serveur.
+    pub moved_remote: u64,
     pub deleted_local: u64,
     pub deleted_remote: u64,
     pub conflicts: u64,
@@ -47,6 +50,7 @@ impl SyncReport {
             + self.folders_created_local
             + self.folders_created_remote
             + self.moved_local
+            + self.moved_remote
             + self.deleted_local
             + self.deleted_remote
             + self.conflicts
@@ -229,8 +233,12 @@ impl<R: RemoteDrive> Engine<R> {
                     if ft.is_symlink() || !(ft.is_dir() || ft.is_file()) {
                         continue;
                     }
-                    let child =
-                        self.store.local_seen(self.drive, node, &name, st.is_folder, st.size, st.mtime_ns, st.file_id, scan)?;
+                    let child = match self.renamed_from(node, &name, &st, scan)? {
+                        Some(moved) => moved,
+                        None => self.store.local_seen(
+                            self.drive, node, &name, st.is_folder, st.size, st.mtime_ns, st.file_id, scan,
+                        )?,
+                    };
                     if st.is_folder {
                         stack.push((entry.path(), child));
                     }
@@ -247,6 +255,29 @@ impl<R: RemoteDrive> Engine<R> {
         })();
         self.store.commit()?;
         result
+    }
+
+    /// Une entrée inconnue à cette place est-elle un élément connu, renommé ou
+    /// déplacé ? Oui si elle porte l'identifiant de fichier d'un nœud qui n'est
+    /// plus à son ancienne place. Pour un fichier on exige aussi la même taille
+    /// et la même date : un identifiant réutilisé par un fichier neuf ne passe pas.
+    fn renamed_from(&mut self, parent: i64, name: &str, st: &Stat, scan: i64) -> Result<Option<i64>> {
+        if st.file_id == 0 || self.store.local_child(self.drive, parent, name)?.is_some() {
+            return Ok(None);
+        }
+        for cand in self.store.local_rename_candidates(self.drive, st.file_id, st.is_folder, scan)? {
+            if !st.is_folder && (cand.size != st.size || cand.mtime_ns != st.mtime_ns) {
+                continue;
+            }
+            // L'ancienne place existe encore avec le même identifiant : lien physique, pas un renommage.
+            let still_there = stat(&self.path_of(cand.node_id)?).is_ok_and(|old| old.file_id == st.file_id);
+            if still_there {
+                continue;
+            }
+            self.store.local_renamed(cand.node_id, parent, name, st.mtime_ns, scan)?;
+            return Ok(Some(cand.node_id));
+        }
+        Ok(None)
     }
 
     // ----- Points d'entrée de la réconciliation -----
@@ -300,9 +331,35 @@ impl<R: RemoteDrive> Engine<R> {
             },
         };
         let r = match (r, &s) {
-            (Some(r), None) if self.store.synced_by_remote(self.drive, &r.id)?.is_some() => {
-                return Ok(Outcome::Deferred)
-            }
+            (Some(r), None) => match self.store.synced_by_remote(self.drive, &r.id)? {
+                Some(mut os) => {
+                    let gone = self.store.local_get(os.node_id)?.filter(|o| o.present).is_none();
+                    if gone && l.present && l.is_folder && r.is_folder && !r.deleted {
+                        // Le dossier lié a disparu du disque et un dossier inconnu se
+                        // trouve exactement là où le serveur place le sien : c'est le
+                        // même dossier (renommage non reconnu au parcours). Il reprend le lien.
+                        let old = os.node_id;
+                        os.node_id = l.node_id;
+                        os.parent_remote_id = r.parent_id.clone();
+                        os.name = r.name.clone();
+                        self.store.synced_put(self.drive, &os)?;
+                        if !self.store.local_has_children(old)? {
+                            self.store.local_forget(old)?;
+                        } else {
+                            self.store.local_set_dirty(old, true)?;
+                        }
+                        self.store.local_set_dirty(l.node_id, true)?;
+                        self.store.remote_set_dirty(self.drive, &r.id, true)?;
+                        return Ok(Outcome::Requeued);
+                    }
+                    return if l.present && self.holds_name_of_own_container(&r, &os, &l)? {
+                        self.park_remote(&r, os).await
+                    } else {
+                        Ok(Outcome::Deferred)
+                    };
+                }
+                None => Some(r),
+            },
             (r, _) => r,
         };
         self.resolve(r, s, Some(l)).await
@@ -458,17 +515,19 @@ impl<R: RemoteDrive> Engine<R> {
     async fn resolve_both_present(&mut self, r: &RemoteRow, mut s: SyncedRow, l: &LocalRow) -> Result<Outcome> {
         let mut l = l.clone();
 
-        // 1. Renommage ou déplacement distant : on le rejoue localement.
-        //    On compare aussi la place réelle du nœud local : il a pu être garé
-        //    sous un nom provisoire par `make_room` ou `revive_local_folder`.
+        // 1. Renommages et déplacements. Côté serveur : on le rejoue localement
+        //    (y compris pour un nœud garé sous un nom provisoire). Côté local
+        //    seulement : on envoie un déplacement, qui garde l'identité de
+        //    l'élément sur le serveur. Des deux côtés : le serveur l'emporte.
         let Some(new_parent) = self.node_of_remote(r.parent_id.as_deref())? else {
             return Ok(Outcome::Deferred);
         };
-        if r.parent_id != s.parent_remote_id
-            || r.name != s.name
-            || l.parent_node != Some(new_parent.node_id)
-            || l.name != r.name
-        {
+        let remote_moved = r.parent_id != s.parent_remote_id || r.name != s.name;
+        let misplaced = l.parent_node != Some(new_parent.node_id) || l.name != r.name;
+        if misplaced && !remote_moved && !l.parked && !self.move_would_cycle(r, &l)? {
+            return self.push_move(r, s, &l).await;
+        }
+        if remote_moved || misplaced {
             if !new_parent.is_folder {
                 return Ok(Outcome::Deferred);
             }
@@ -502,7 +561,7 @@ impl<R: RemoteDrive> Engine<R> {
                 return Ok(Outcome::Deferred);
             }
             std::fs::rename(&from, &to)?;
-            self.store.local_move(l.node_id, new_parent.node_id, &r.name)?;
+            self.store.local_move(l.node_id, new_parent.node_id, &r.name, false)?;
             s.parent_remote_id = r.parent_id.clone();
             s.name = r.name.clone();
             self.store.synced_put(self.drive, &s)?;
@@ -578,6 +637,128 @@ impl<R: RemoteDrive> Engine<R> {
                 self.store.remote_set_dirty(self.drive, &r.id, true)?;
                 Ok(Outcome::Requeued)
             }
+        }
+    }
+
+    /// Renommé ou déplacé localement : un seul déplacement côté serveur.
+    /// Cas « Projet » devient « Projet/Projet » : un élément synchronisé a été
+    /// déplacé localement dans un nouveau dossier qui porte son ancien nom. Le
+    /// dossier ne peut pas être créé tant que l'élément garde ce nom sur le
+    /// serveur, et l'élément ne peut pas y entrer tant que le dossier n'existe pas.
+    fn holds_name_of_own_container(&self, r: &RemoteRow, os: &SyncedRow, container: &LocalRow) -> Result<bool> {
+        if r.deleted || r.parent_id != os.parent_remote_id || r.name != os.name {
+            return Ok(false);
+        }
+        let Some(o) = self.store.local_get(os.node_id)? else { return Ok(false) };
+        if !o.present || o.parked {
+            return Ok(false);
+        }
+        let mut cur = o.parent_node;
+        let mut guard = 0;
+        while let Some(id) = cur {
+            if id == container.node_id {
+                return Ok(true);
+            }
+            guard += 1;
+            if guard > 4096 {
+                break;
+            }
+            cur = self.store.local_get(id)?.and_then(|p| p.parent_node);
+        }
+        Ok(false)
+    }
+
+    /// Libère un nom sur le serveur en donnant à l'élément un nom provisoire, sans
+    /// le changer de dossier. Son vrai déplacement (déjà fait localement) suivra.
+    async fn park_remote(&mut self, r: &RemoteRow, mut s: SyncedRow) -> Result<Outcome> {
+        let Some(parent) = r.parent_id.clone() else { return Ok(Outcome::Deferred) };
+        for n in 1..=20 {
+            let name = format!("{} (déplacement en cours {n})", r.name);
+            match self.remote.move_item(&r.id, &parent, &name).await {
+                Ok(item) => {
+                    self.store.remote_put(self.drive, &item)?;
+                    s.name = item.name.clone();
+                    s.etag = item.etag.clone();
+                    self.store.synced_put(self.drive, &s)?;
+                    self.store.local_set_dirty(s.node_id, true)?;
+                    return Ok(Outcome::Requeued);
+                }
+                Err(GraphError::NameConflict) => continue,
+                Err(GraphError::NotFound) => return Ok(Outcome::Deferred),
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Ok(Outcome::Deferred)
+    }
+
+    /// Vrai si envoyer ce déplacement mettrait un dossier dans sa propre
+    /// descendance côté serveur (l'autre côté a fait le déplacement inverse).
+    /// Dans ce cas le serveur l'emporte et le déplacement local est annulé.
+    fn move_would_cycle(&self, r: &RemoteRow, l: &LocalRow) -> Result<bool> {
+        if !r.is_folder {
+            return Ok(false);
+        }
+        let Some(parent) = l.parent_node else { return Ok(false) };
+        let Some(ps) = self.store.synced_by_node(parent)? else { return Ok(false) };
+        let mut cur = Some(ps.remote_id);
+        let mut guard = 0;
+        while let Some(id) = cur {
+            if id == r.id {
+                return Ok(true);
+            }
+            guard += 1;
+            if guard > 4096 {
+                return Ok(true);
+            }
+            cur = self.store.remote_get(self.drive, &id)?.and_then(|p| p.parent_id);
+        }
+        Ok(false)
+    }
+
+    async fn push_move(&mut self, r: &RemoteRow, mut s: SyncedRow, l: &LocalRow) -> Result<Outcome> {
+        let parent = l.parent_node.expect("la racine ne se déplace pas");
+        let Some(ps) = self.store.synced_by_node(parent)? else {
+            // Déplacé dans un dossier pas encore créé côté serveur.
+            return Ok(Outcome::Deferred);
+        };
+        match self.store.remote_get(self.drive, &ps.remote_id)? {
+            Some(p) if !p.deleted && p.is_folder => {}
+            Some(p) if !p.deleted => return Ok(Outcome::Deferred),
+            _ => {
+                // Déplacé dans un dossier supprimé côté serveur : comme pour un
+                // nouvel élément, le dossier redevient purement local et sera
+                // recréé là-bas, puis le déplacement suivra.
+                self.store.synced_forget(self.drive, &ps.remote_id)?;
+                self.store.remote_forget(self.drive, &ps.remote_id)?;
+                self.store.local_set_dirty(parent, true)?;
+                return Ok(Outcome::Requeued);
+            }
+        }
+        match self.remote.move_item(&r.id, &ps.remote_id, &l.name).await {
+            Ok(item) => {
+                self.store.remote_put(self.drive, &item)?;
+                s.parent_remote_id = item.parent_id.clone();
+                s.name = item.name.clone();
+                s.etag = item.etag.clone();
+                self.store.synced_put(self.drive, &s)?;
+                // Le contenu a pu changer d'un côté en même temps : on réévalue.
+                self.store.local_set_dirty(l.node_id, true)?;
+                self.report.moved_remote += 1;
+                Ok(Outcome::Requeued)
+            }
+            Err(GraphError::NameConflict) => {
+                // Le nom est pris côté serveur. Si c'est par un élément que nous
+                // connaissons, les deux doivent coexister : le nôtre change de nom.
+                match self.store.remote_child(self.drive, &ps.remote_id, &l.name)? {
+                    Some(other) if other.id != r.id => {
+                        self.set_aside(l)?;
+                        Ok(Outcome::Requeued)
+                    }
+                    _ => Ok(Outcome::Deferred),
+                }
+            }
+            Err(GraphError::NotFound) => Ok(Outcome::Deferred),
+            Err(e) => Err(e.into()),
         }
     }
 
@@ -864,7 +1045,7 @@ impl<R: RemoteDrive> Engine<R> {
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Ok(false),
                 Err(e) => return Err(e.into()),
             }
-            self.store.local_move(node.node_id, parent, &name)?;
+            self.store.local_move(node.node_id, parent, &name, n > 0)?;
             self.store.local_revive(node.node_id)?;
             self.store.local_set_dirty(node.node_id, true)?;
             self.report.folders_created_local += 1;
@@ -901,7 +1082,7 @@ impl<R: RemoteDrive> Engine<R> {
             n += 1;
         };
         std::fs::rename(dir.join(&occupant.name), dir.join(&parked))?;
-        self.store.local_move(occupant.node_id, parent, &parked)?;
+        self.store.local_move(occupant.node_id, parent, &parked, true)?;
         Ok(Outcome::Requeued)
     }
 
@@ -929,7 +1110,7 @@ impl<R: RemoteDrive> Engine<R> {
             n += 1;
         };
         std::fs::rename(dir.join(&l.name), dir.join(&new_name))?;
-        self.store.local_move(l.node_id, parent, &new_name)?;
+        self.store.local_move(l.node_id, parent, &new_name, false)?;
         self.store.local_set_dirty(l.node_id, true)?;
         self.report.conflicts += 1;
         Ok(())

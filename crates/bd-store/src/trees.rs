@@ -46,6 +46,12 @@ CREATE TABLE synced (
 CREATE INDEX synced_parent ON synced (drive_id, parent_remote_id);
 "#;
 
+pub(crate) const SCHEMA_V3: &str = r#"
+-- Nœud garé par le moteur sous un nom provisoire : ce n'est pas un renommage de l'utilisateur.
+ALTER TABLE local_nodes ADD COLUMN parked INTEGER NOT NULL DEFAULT 0;
+CREATE INDEX local_nodes_file ON local_nodes (drive_id, file_id) WHERE file_id <> 0;
+"#;
+
 #[derive(Debug, Clone)]
 pub struct RemoteRow {
     pub local_id: i64,
@@ -70,6 +76,8 @@ pub struct LocalRow {
     pub file_id: u64,
     pub hash: Option<String>,
     pub present: bool,
+    /// Garé sous un nom provisoire par le moteur.
+    pub parked: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -95,7 +103,7 @@ pub fn clean_name(name: &str) -> &str {
 }
 
 const REMOTE_COLS: &str = "local_id, remote_id, remote_parent_id, name, is_folder, remote_size, remote_hash, remote_etag, remote_deleted";
-const LOCAL_COLS: &str = "node_id, parent_node, name, is_folder, size, mtime_ns, hash, present, file_id";
+const LOCAL_COLS: &str = "node_id, parent_node, name, is_folder, size, mtime_ns, hash, present, file_id, parked";
 const SYNCED_COLS: &str = "remote_id, node_id, parent_remote_id, name, is_folder, hash, etag, local_size, local_mtime_ns";
 
 fn remote_row(r: &Row<'_>) -> rusqlite::Result<RemoteRow> {
@@ -123,6 +131,7 @@ fn local_row(r: &Row<'_>) -> rusqlite::Result<LocalRow> {
         hash: r.get(6)?,
         present: r.get(7)?,
         file_id: r.get::<_, i64>(8)? as u64,
+        parked: r.get(9)?,
     })
 }
 
@@ -274,9 +283,11 @@ impl Store {
             Some(l) if l.is_folder != is_folder => {
                 // Un fichier remplacé par un dossier du même nom (ou l'inverse) est un
                 // autre élément : l'ancien devient une pierre tombale, rangée sous un
-                // nom impossible sur disque pour libérer la place.
+                // nom impossible sur disque pour libérer la place. Il reste « présent »
+                // jusqu'à la fin du parcours : s'il a seulement été renommé, le parcours
+                // le retrouvera ailleurs grâce à son identifiant de fichier.
                 self.conn.execute(
-                    "UPDATE local_nodes SET name = name || ?2 || node_id, present = 0, dirty = 1 WHERE node_id = ?1",
+                    "UPDATE local_nodes SET name = name || ?2 || node_id, dirty = 1 WHERE node_id = ?1",
                     params![l.node_id, TOMBSTONE_MARK],
                 )?;
                 self.local_seen(drive, parent, name, is_folder, size, mtime_ns, file_id, scan)
@@ -391,10 +402,36 @@ impl Store {
         Ok(())
     }
 
-    pub fn local_move(&self, node: i64, new_parent: i64, new_name: &str) -> Result<()> {
+    /// Change la place d'un nœud. `parked` indique un nom provisoire choisi par le moteur.
+    pub fn local_move(&self, node: i64, new_parent: i64, new_name: &str, parked: bool) -> Result<()> {
         self.conn.execute(
-            "UPDATE local_nodes SET parent_node = ?2, name = ?3 WHERE node_id = ?1",
-            params![node, new_parent, new_name],
+            "UPDATE local_nodes SET parent_node = ?2, name = ?3, parked = ?4 WHERE node_id = ?1",
+            params![node, new_parent, new_name, parked],
+        )?;
+        Ok(())
+    }
+
+    /// Nœuds présents portant cet identifiant de fichier et pas encore revus par
+    /// le parcours en cours : les candidats à « c'est le même, renommé ».
+    pub fn local_rename_candidates(&self, drive: i64, file_id: u64, is_folder: bool, scan: i64) -> Result<Vec<LocalRow>> {
+        if file_id == 0 {
+            return Ok(Vec::new());
+        }
+        let mut st = self.conn.prepare_cached(&format!(
+            "SELECT {LOCAL_COLS} FROM local_nodes
+             WHERE drive_id = ?1 AND file_id = ?2 AND is_folder = ?3 AND present = 1
+               AND seen_scan <> ?4 AND parent_node IS NOT NULL"
+        ))?;
+        let rows = st.query_map(params![drive, file_id as i64, is_folder, scan], local_row)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Le parcours a reconnu ce nœud à une nouvelle place : même élément, renommé ou déplacé.
+    pub fn local_renamed(&self, node: i64, new_parent: i64, new_name: &str, mtime_ns: i64, scan: i64) -> Result<()> {
+        self.conn.execute(
+            "UPDATE local_nodes SET parent_node = ?2, name = ?3, mtime_ns = ?4, parked = 0, dirty = 1, seen_scan = ?5
+             WHERE node_id = ?1",
+            params![node, new_parent, new_name, mtime_ns, scan],
         )?;
         Ok(())
     }

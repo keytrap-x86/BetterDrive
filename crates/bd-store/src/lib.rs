@@ -16,7 +16,7 @@ pub enum StoreError {
 
 pub type Result<T> = std::result::Result<T, StoreError>;
 
-const SCHEMA_VERSION: i64 = 2;
+const SCHEMA_VERSION: i64 = 3;
 
 mod trees;
 pub use trees::{clean_name, LocalRow, RemoteRow, SyncedRow};
@@ -109,12 +109,18 @@ impl Store {
         let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         match version {
             0 => conn.execute_batch(&format!(
-                "BEGIN; {SCHEMA_V1} {} PRAGMA user_version = {SCHEMA_VERSION}; COMMIT;",
-                trees::SCHEMA_V2
+                "BEGIN; {SCHEMA_V1} {} {} PRAGMA user_version = {SCHEMA_VERSION}; COMMIT;",
+                trees::SCHEMA_V2,
+                trees::SCHEMA_V3
             ))?,
             1 => conn.execute_batch(&format!(
+                "BEGIN; {} {} PRAGMA user_version = {SCHEMA_VERSION}; COMMIT;",
+                trees::SCHEMA_V2,
+                trees::SCHEMA_V3
+            ))?,
+            2 => conn.execute_batch(&format!(
                 "BEGIN; {} PRAGMA user_version = {SCHEMA_VERSION}; COMMIT;",
-                trees::SCHEMA_V2
+                trees::SCHEMA_V3
             ))?,
             SCHEMA_VERSION => {}
             other => return Err(StoreError::SchemaTooNew(other)),
