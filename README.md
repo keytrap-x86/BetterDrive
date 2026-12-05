@@ -3,10 +3,13 @@
 Client de synchronisation OneDrive léger, écrit en Rust : comptes personnels et
 professionnels (SharePoint), fichiers à la demande, Windows et macOS d'abord.
 
-État : **prototype du cœur**, en ligne de commande. Il lit l'arbre distant d'un
-OneDrive par le flux delta de Microsoft Graph et le range dans SQLite, sans
-jamais tenir l'arbre en mémoire. Rien n'est encore écrit sur le disque de
-l'utilisateur ni envoyé vers OneDrive.
+État : **prototype du cœur**, en ligne de commande.
+
+- Lecture de l'arbre distant d'un vrai OneDrive par le flux delta de Microsoft
+  Graph, rangé dans SQLite sans jamais tenir l'arbre en mémoire (`betterdrive scan`).
+- Moteur de synchro bidirectionnel à trois arbres (distant, local, synchronisé),
+  testé contre un OneDrive simulé. Il n'est pas encore branché sur le vrai
+  Graph : aucune écriture n'est envoyée à OneDrive.
 
 ## Crates
 
@@ -15,8 +18,9 @@ l'utilisateur ni envoyé vers OneDrive.
 | `bd-model` | Types partagés |
 | `bd-store` | Base d'état SQLite |
 | `bd-auth` | Connexion Microsoft (flux device code pour l'instant) |
-| `bd-graph` | Client Graph : delta, `Retry-After`, faux drive de test |
-| `bd-sync` | Observateur distant (le reste du moteur à venir) |
+| `bd-graph` | Client Graph : delta, `Retry-After`, OneDrive simulé pour les tests |
+| `bd-hash` | `quickXorHash`, le hash de contenu de OneDrive |
+| `bd-sync` | Observateur distant et moteur de réconciliation |
 | `betterdrive` | Ligne de commande |
 
 ## Essayer
@@ -44,6 +48,30 @@ Faux drive, sans réseau, Linux x86_64, binaire `--release` :
 | --- | --- | --- | --- |
 | 100 000 | 25 Mo | 31 Mo | 0,9 s |
 | 1 000 000 | 25 Mo | 291 Mo | 7,3 s |
+
+## Règles du moteur
+
+En cas de doute, on garde les deux versions ; rien n'est supprimé définitivement
+(les fichiers retirés du dossier vont dans une corbeille BetterDrive).
+
+| Situation | Résultat |
+| --- | --- |
+| Modifié d'un seul côté | Propagé à l'autre |
+| Modifié des deux côtés, contenu identique | Rien à faire |
+| Modifié des deux côtés, contenu différent | La version du serveur garde le nom, la version locale devient `nom (conflit PC).ext` |
+| Modifié d'un côté, supprimé de l'autre | La version modifiée survit |
+| Nouveau fichier dans un dossier supprimé de l'autre côté | Le dossier est recréé avec ce fichier |
+| Dossier renommé ou déplacé sur le serveur | Renommé localement, sans retéléchargement |
+| Fichier identique déjà présent des deux côtés | Adopté sans transfert (reprise d'un dossier existant) |
+
+Un test aléatoire (`crates/bd-sync/tests/engine.rs`) applique des modifications
+au hasard des deux côtés, synchronise, puis vérifie que les deux arbres sont
+identiques et qu'aucun contenu nouveau n'a disparu. `BD_SEEDS=50000` pour une
+longue campagne.
+
+Limites connues : un renommage local est traité comme une suppression suivie
+d'une création ; le disque est parcouru en entier à chaque passe ; pas encore
+de gestion de la casse ni des noms interdits par OneDrive.
 
 ## Licence
 

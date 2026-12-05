@@ -1,6 +1,9 @@
 //! Moteur de synchro. Pour l'instant : l'observateur distant seulement, qui
 //! tient l'arbre distant à jour dans SQLite à partir du flux delta.
 
+mod engine;
+pub use engine::{Engine, SyncReport};
+
 use bd_graph::{DeltaSource, GraphError};
 use bd_store::Store;
 
@@ -10,6 +13,10 @@ pub enum SyncError {
     Graph(#[from] GraphError),
     #[error(transparent)]
     Store(#[from] bd_store::StoreError),
+    #[error("io : {0}")]
+    Io(#[from] std::io::Error),
+    #[error("la réconciliation ne converge pas après {0} passes")]
+    NoConvergence(u32),
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]

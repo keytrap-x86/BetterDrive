@@ -16,7 +16,10 @@ pub enum StoreError {
 
 pub type Result<T> = std::result::Result<T, StoreError>;
 
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 2;
+
+mod trees;
+pub use trees::{clean_name, LocalRow, RemoteRow, SyncedRow};
 
 /// Colonnes distantes seulement pour l'instant ; les jeux « local » et
 /// « synchronisé » du modèle à trois arbres arrivent avec `bd-sync`.
@@ -62,7 +65,7 @@ CREATE INDEX items_dirty  ON items (drive_id) WHERE dirty = 1;
 "#;
 
 pub struct Store {
-    conn: Connection,
+    pub(crate) conn: Connection,
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -105,11 +108,14 @@ impl Store {
         conn.pragma_update(None, "cache_size", -16 * 1024)?;
         let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         match version {
-            0 => {
-                conn.execute_batch(&format!(
-                    "BEGIN; {SCHEMA_V1} PRAGMA user_version = {SCHEMA_VERSION}; COMMIT;"
-                ))?;
-            }
+            0 => conn.execute_batch(&format!(
+                "BEGIN; {SCHEMA_V1} {} PRAGMA user_version = {SCHEMA_VERSION}; COMMIT;",
+                trees::SCHEMA_V2
+            ))?,
+            1 => conn.execute_batch(&format!(
+                "BEGIN; {} PRAGMA user_version = {SCHEMA_VERSION}; COMMIT;",
+                trees::SCHEMA_V2
+            ))?,
             SCHEMA_VERSION => {}
             other => return Err(StoreError::SchemaTooNew(other)),
         }

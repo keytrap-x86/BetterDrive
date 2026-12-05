@@ -1,0 +1,501 @@
+//! Tests du moteur contre un OneDrive simulé et un vrai dossier temporaire.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
+
+use bd_graph::MemoryDrive;
+use bd_model::AccountKind;
+use bd_store::Store;
+use bd_sync::{Engine, SyncReport};
+
+const ROOT: &str = "ROOT";
+
+type Tree = BTreeMap<String, Option<Vec<u8>>>;
+
+struct Harness {
+    _tmp: tempfile::TempDir,
+    root: PathBuf,
+    trash: PathBuf,
+    engine: Engine<MemoryDrive>,
+    clock: u64,
+}
+
+impl Harness {
+    fn new() -> Self {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("OneDrive");
+        let trash = tmp.path().join("corbeille");
+        std::fs::create_dir_all(&root).unwrap();
+        let store = Store::open_in_memory().unwrap();
+        let acc = store.upsert_account(AccountKind::Personal, None, "test@example.invalid").unwrap();
+        let drive = store.upsert_drive(acc, "drive").unwrap();
+        let engine = Engine::new(store, MemoryDrive::new().page_size(7), drive, &root, &trash, "PC");
+        Self { _tmp: tmp, root, trash, engine, clock: 0 }
+    }
+
+    fn remote(&mut self) -> &mut MemoryDrive {
+        &mut self.engine.remote
+    }
+
+    /// Écrit un fichier local avec une date de modification toujours différente.
+    fn write_local(&mut self, rel: &str, content: &[u8]) {
+        let path = self.root.join(rel);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, content).unwrap();
+        self.clock += 1;
+        let t = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000 + self.clock * 10);
+        std::fs::File::options().write(true).open(&path).unwrap().set_modified(t).unwrap();
+    }
+
+    fn local_tree(&self) -> Tree {
+        fn walk(dir: &Path, prefix: &str, out: &mut Tree) {
+            for e in std::fs::read_dir(dir).unwrap() {
+                let e = e.unwrap();
+                let name = e.file_name().into_string().unwrap();
+                let rel = if prefix.is_empty() { name.clone() } else { format!("{prefix}/{name}") };
+                if e.file_type().unwrap().is_dir() {
+                    out.insert(rel.clone(), None);
+                    walk(&e.path(), &rel, out);
+                } else {
+                    out.insert(rel, Some(std::fs::read(e.path()).unwrap()));
+                }
+            }
+        }
+        let mut out = Tree::new();
+        walk(&self.root, "", &mut out);
+        out
+    }
+
+    fn trash_contents(&self) -> BTreeSet<Vec<u8>> {
+        match std::fs::read_dir(&self.trash) {
+            Ok(rd) => rd.map(|e| std::fs::read(e.unwrap().path()).unwrap()).collect(),
+            Err(_) => BTreeSet::new(),
+        }
+    }
+
+    async fn sync_once(&mut self) -> SyncReport {
+        match self.engine.sync_once().await {
+            Ok(r) => r,
+            Err(e) => panic!("erreur du moteur : {e}\nen attente :\n  {}", self.engine.pending().unwrap().join("\n  ")),
+        }
+    }
+
+    /// Synchronise jusqu'à ce qu'il n'y ait plus rien à faire ; renvoie le cumul.
+    async fn sync(&mut self) -> SyncReport {
+        let mut total = SyncReport::default();
+        for _ in 0..12 {
+            let r = self.sync_once().await;
+            if std::env::var("BD_TRACE").is_ok() {
+                eprintln!("    passe : {r:?}");
+            }
+            total.downloaded += r.downloaded;
+            total.uploaded += r.uploaded;
+            total.moved_local += r.moved_local;
+            total.deleted_local += r.deleted_local;
+            total.deleted_remote += r.deleted_remote;
+            total.conflicts += r.conflicts;
+            total.folders_created_local += r.folders_created_local;
+            total.folders_created_remote += r.folders_created_remote;
+            if r.actions() == 0 && r.deferred == 0 {
+                return total;
+            }
+        }
+        panic!(
+            "pas de point fixe après 12 passes\nlocal  : {:?}\ndistant : {:?}\nen attente :\n  {}",
+            keys(&self.local_tree()),
+            keys(&self.engine.remote.snapshot()),
+            self.engine.pending().unwrap().join("\n  ")
+        );
+    }
+
+    fn assert_same(&self) {
+        let local = self.local_tree();
+        let remote = self.engine.remote.snapshot();
+        assert_eq!(keys(&local), keys(&remote), "les deux arbres n'ont pas les mêmes chemins");
+        assert_eq!(local, remote, "les contenus diffèrent");
+    }
+}
+
+fn keys(t: &Tree) -> Vec<&String> {
+    t.keys().collect()
+}
+
+fn contents(t: &Tree) -> BTreeSet<Vec<u8>> {
+    t.values().flatten().cloned().collect()
+}
+
+#[tokio::test]
+async fn first_sync_downloads_then_nothing_to_do() {
+    let mut h = Harness::new();
+    let docs = h.remote().put_folder(ROOT, "Docs").unwrap();
+    h.remote().put_file(&docs, "a.txt", b"alpha").unwrap();
+    h.remote().put_file(ROOT, "b.txt", b"beta").unwrap();
+    let r = h.sync().await;
+    assert_eq!((r.downloaded, r.folders_created_local), (2, 1));
+    h.assert_same();
+    let again = h.sync_once().await;
+    assert_eq!(again, SyncReport::default(), "une seconde passe ne fait rien");
+}
+
+#[tokio::test]
+async fn local_changes_go_up() {
+    let mut h = Harness::new();
+    h.sync().await;
+    h.write_local("Projets/2026/plan.md", b"v1");
+    let r = h.sync().await;
+    assert_eq!((r.uploaded, r.folders_created_remote), (1, 2));
+    h.assert_same();
+
+    h.write_local("Projets/2026/plan.md", b"v2 plus long");
+    let r = h.sync().await;
+    assert_eq!((r.uploaded, r.downloaded, r.conflicts), (1, 0, 0));
+    h.assert_same();
+
+    std::fs::remove_dir_all(h.root.join("Projets/2026")).unwrap();
+    let r = h.sync().await;
+    assert_eq!(r.deleted_remote, 2);
+    h.assert_same();
+}
+
+#[tokio::test]
+async fn remote_changes_come_down_and_deletions_go_to_trash() {
+    let mut h = Harness::new();
+    let a = h.remote().put_file(ROOT, "a.txt", b"v1").unwrap();
+    h.sync().await;
+    h.remote().write(&a, b"v2").unwrap();
+    let r = h.sync().await;
+    assert_eq!((r.downloaded, r.uploaded), (1, 0));
+    h.assert_same();
+
+    h.remote().remove(&a).unwrap();
+    let r = h.sync().await;
+    assert_eq!(r.deleted_local, 1);
+    h.assert_same();
+    assert!(h.trash_contents().contains(&b"v2".to_vec()), "le fichier retiré est dans la corbeille");
+}
+
+#[tokio::test]
+async fn touching_a_file_without_changing_it_uploads_nothing() {
+    let mut h = Harness::new();
+    h.remote().put_file(ROOT, "a.txt", b"same").unwrap();
+    h.sync().await;
+    h.write_local("a.txt", b"same");
+    let r = h.sync().await;
+    assert_eq!(r.actions(), 0);
+}
+
+#[tokio::test]
+async fn edits_on_both_sides_keep_both_versions() {
+    let mut h = Harness::new();
+    let a = h.remote().put_file(ROOT, "rapport.docx", b"base").unwrap();
+    h.sync().await;
+    h.remote().write(&a, b"version du serveur").unwrap();
+    h.write_local("rapport.docx", b"version locale");
+    let r = h.sync().await;
+    assert_eq!(r.conflicts, 1);
+    h.assert_same();
+    let tree = h.local_tree();
+    assert_eq!(tree["rapport.docx"].as_deref(), Some(&b"version du serveur"[..]));
+    assert_eq!(tree["rapport (conflit PC).docx"].as_deref(), Some(&b"version locale"[..]));
+}
+
+#[tokio::test]
+async fn same_edit_on_both_sides_is_not_a_conflict() {
+    let mut h = Harness::new();
+    let a = h.remote().put_file(ROOT, "a.txt", b"base").unwrap();
+    h.sync().await;
+    h.remote().write(&a, b"identique").unwrap();
+    h.write_local("a.txt", b"identique");
+    let r = h.sync().await;
+    assert_eq!(r.actions(), 0);
+    h.assert_same();
+}
+
+#[tokio::test]
+async fn edit_beats_delete_in_both_directions() {
+    let mut h = Harness::new();
+    let a = h.remote().put_file(ROOT, "a.txt", b"a0").unwrap();
+    let b = h.remote().put_file(ROOT, "b.txt", b"b0").unwrap();
+    h.sync().await;
+
+    // a : modifié ici, supprimé là-bas. b : supprimé ici, modifié là-bas.
+    h.write_local("a.txt", b"a1 local");
+    h.remote().remove(&a).unwrap();
+    std::fs::remove_file(h.root.join("b.txt")).unwrap();
+    h.remote().write(&b, b"b1 distant").unwrap();
+
+    h.sync().await;
+    h.assert_same();
+    let tree = h.local_tree();
+    assert_eq!(tree["a.txt"].as_deref(), Some(&b"a1 local"[..]));
+    assert_eq!(tree["b.txt"].as_deref(), Some(&b"b1 distant"[..]));
+}
+
+#[tokio::test]
+async fn remote_folder_rename_moves_files_without_downloading() {
+    let mut h = Harness::new();
+    let docs = h.remote().put_folder(ROOT, "Docs").unwrap();
+    let sub = h.remote().put_folder(&docs, "Sous").unwrap();
+    h.remote().put_file(&sub, "gros.bin", &vec![7u8; 100_000]).unwrap();
+    h.sync().await;
+
+    h.remote().rename(&docs, ROOT, "Papiers").unwrap();
+    let r = h.sync().await;
+    assert_eq!((r.moved_local, r.downloaded, r.uploaded), (1, 0, 0));
+    h.assert_same();
+    assert!(h.root.join("Papiers/Sous/gros.bin").exists());
+}
+
+#[tokio::test]
+async fn existing_identical_files_are_adopted_without_transfer() {
+    // Reprise d'un dossier déjà synchronisé par un autre client.
+    let mut h = Harness::new();
+    let docs = h.remote().put_folder(ROOT, "Docs").unwrap();
+    h.remote().put_file(&docs, "a.txt", b"alpha").unwrap();
+    h.remote().put_file(&docs, "b.txt", b"beta").unwrap();
+    h.write_local("Docs/a.txt", b"alpha");
+    h.write_local("Docs/b.txt", b"beta modifiee hors ligne");
+    let r = h.sync().await;
+    assert_eq!(r.downloaded, 1, "seule la version distante de b est téléchargée");
+    assert_eq!(r.conflicts, 1, "la version locale de b est gardée à côté");
+    h.assert_same();
+    assert_eq!(contents(&h.local_tree()).len(), 3);
+}
+
+#[tokio::test]
+async fn new_file_in_a_folder_deleted_on_the_other_side_survives() {
+    let mut h = Harness::new();
+    let f = h.remote().put_folder(ROOT, "F").unwrap();
+    h.remote().put_file(&f, "ancien.txt", b"ancien").unwrap();
+    let g = h.remote().put_folder(ROOT, "G").unwrap();
+    h.remote().put_file(&g, "ancien.txt", b"ancien g").unwrap();
+    h.sync().await;
+
+    // F supprimé côté serveur pendant qu'un fichier y est créé localement.
+    h.remote().remove(&f).unwrap();
+    h.write_local("F/nouveau.txt", b"nouveau local");
+    // G supprimé localement pendant qu'un fichier y est créé côté serveur.
+    std::fs::remove_dir_all(h.root.join("G")).unwrap();
+    h.remote().put_file(&g, "nouveau.txt", b"nouveau distant").unwrap();
+
+    h.sync().await;
+    h.assert_same();
+    let tree = h.local_tree();
+    assert_eq!(tree["F/nouveau.txt"].as_deref(), Some(&b"nouveau local"[..]));
+    assert_eq!(tree["G/nouveau.txt"].as_deref(), Some(&b"nouveau distant"[..]));
+    assert!(!tree.contains_key("F/ancien.txt") && !tree.contains_key("G/ancien.txt"));
+}
+
+#[tokio::test]
+async fn file_replaced_by_folder_keeps_both() {
+    let mut h = Harness::new();
+    let x = h.remote().put_file(ROOT, "x", b"fichier").unwrap();
+    h.sync().await;
+    h.remote().remove(&x).unwrap();
+    let d = h.remote().put_folder(ROOT, "x").unwrap();
+    h.remote().put_file(&d, "dedans", b"dedans").unwrap();
+    h.write_local("x", b"fichier modifie");
+    h.sync().await;
+    h.assert_same();
+    assert!(contents(&h.local_tree()).contains(&b"fichier modifie".to_vec()));
+}
+
+// ----- Test aléatoire de convergence -----
+
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        // xorshift64*
+        self.0 ^= self.0 >> 12;
+        self.0 ^= self.0 << 25;
+        self.0 ^= self.0 >> 27;
+        self.0.wrapping_mul(0x2545_F491_4F6C_DD1D)
+    }
+    fn below(&mut self, n: usize) -> usize {
+        (self.next() % n as u64) as usize
+    }
+    fn pick<'a, T>(&mut self, xs: &'a [T]) -> Option<&'a T> {
+        if xs.is_empty() {
+            None
+        } else {
+            Some(&xs[self.below(xs.len())])
+        }
+    }
+}
+
+const NAMES: &[&str] = &["a", "b", "c", "notes.txt", "plan.md", "photo.jpg"];
+
+fn dirs_of(t: &Tree) -> Vec<String> {
+    let mut d: Vec<String> = t.iter().filter(|(_, v)| v.is_none()).map(|(k, _)| k.clone()).collect();
+    d.push(String::new());
+    d
+}
+
+fn files_of(t: &Tree) -> Vec<String> {
+    t.iter().filter(|(_, v)| v.is_some()).map(|(k, _)| k.clone()).collect()
+}
+
+fn join(dir: &str, name: &str) -> String {
+    if dir.is_empty() {
+        name.to_owned()
+    } else {
+        format!("{dir}/{name}")
+    }
+}
+
+fn mutate_local(h: &mut Harness, rng: &mut Rng, counter: &mut u64) {
+    let tree = h.local_tree();
+    *counter += 1;
+    let fresh = format!("contenu local {counter} {}", "x".repeat(rng.below(40))).into_bytes();
+    match rng.below(10) {
+        0..=2 => {
+            let dir = rng.pick(&dirs_of(&tree)).unwrap().clone();
+            let path = join(&dir, rng.pick(NAMES).unwrap());
+            if !h.root.join(&path).is_dir() {
+                h.write_local(&path, &fresh);
+            }
+        }
+        3..=4 => {
+            if let Some(f) = rng.pick(&files_of(&tree)) {
+                h.write_local(f, &fresh);
+            }
+        }
+        5 => {
+            let dir = rng.pick(&dirs_of(&tree)).unwrap().clone();
+            let path = h.root.join(join(&dir, rng.pick(NAMES).unwrap()));
+            if !path.exists() {
+                std::fs::create_dir(path).unwrap();
+            }
+        }
+        6..=7 => {
+            if let Some(f) = rng.pick(&files_of(&tree)) {
+                std::fs::remove_file(h.root.join(f)).unwrap();
+            }
+        }
+        8 => {
+            let dirs = dirs_of(&tree);
+            if let Some(d) = rng.pick(&dirs).filter(|d| !d.is_empty()) {
+                std::fs::remove_dir_all(h.root.join(d)).unwrap();
+            }
+        }
+        _ => {
+            // Renommage local d'un fichier.
+            if let Some(f) = rng.pick(&files_of(&tree)) {
+                let dir = rng.pick(&dirs_of(&tree)).unwrap().clone();
+                let to = h.root.join(join(&dir, rng.pick(NAMES).unwrap()));
+                if !to.exists() {
+                    std::fs::rename(h.root.join(f), to).unwrap();
+                }
+            }
+        }
+    }
+}
+
+fn mutate_remote(h: &mut Harness, rng: &mut Rng, counter: &mut u64) {
+    let tree = h.engine.remote.snapshot();
+    *counter += 1;
+    let fresh = format!("contenu distant {counter} {}", "y".repeat(rng.below(40))).into_bytes();
+    let id = |h: &Harness, p: &str| h.engine.remote.id_at(p).unwrap();
+    match rng.below(10) {
+        0..=2 => {
+            let dir = id(h, rng.pick(&dirs_of(&tree)).unwrap());
+            let _ = h.remote().put_file(&dir, rng.pick(NAMES).unwrap(), &fresh);
+        }
+        3..=4 => {
+            if let Some(f) = rng.pick(&files_of(&tree)) {
+                let f = id(h, f);
+                h.remote().write(&f, &fresh).unwrap();
+            }
+        }
+        5 => {
+            let dir = id(h, rng.pick(&dirs_of(&tree)).unwrap());
+            let _ = h.remote().put_folder(&dir, rng.pick(NAMES).unwrap());
+        }
+        6 => {
+            if let Some(f) = rng.pick(&files_of(&tree)) {
+                let f = id(h, f);
+                h.remote().remove(&f).unwrap();
+            }
+        }
+        7 => {
+            let dirs = dirs_of(&tree);
+            if let Some(d) = rng.pick(&dirs).filter(|d| !d.is_empty()) {
+                let d = id(h, d);
+                h.remote().remove(&d).unwrap();
+            }
+        }
+        _ => {
+            // Renommage ou déplacement distant d'un fichier ou d'un dossier.
+            let all: Vec<String> = tree.keys().cloned().collect();
+            if let Some(p) = rng.pick(&all) {
+                let item = id(h, p);
+                let dest = id(h, rng.pick(&dirs_of(&tree)).unwrap());
+                let _ = h.remote().rename(&item, &dest, rng.pick(NAMES).unwrap());
+            }
+        }
+    }
+}
+
+async fn run_seed(seed: u64) {
+    let mut h = Harness::new();
+    let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+    let mut counter = 0u64;
+    let mut known = BTreeSet::<Vec<u8>>::new();
+    for round in 0..6 {
+        let ops = 1 + rng.below(8);
+        for _ in 0..ops {
+            if std::env::var("BD_TRACE").is_ok() {
+                eprintln!("  tour {round}\n    local   {:?}\n    distant {:?}", describe(&h.local_tree()), describe(&h.engine.remote.snapshot()));
+            }
+            if rng.below(2) == 0 {
+                mutate_local(&mut h, &mut rng, &mut counter);
+            } else {
+                mutate_remote(&mut h, &mut rng, &mut counter);
+            }
+        }
+        // Tout contenu nouveau depuis la dernière convergence doit survivre à la synchro.
+        let mut fresh = contents(&h.local_tree());
+        fresh.extend(contents(&h.engine.remote.snapshot()));
+        let fresh: BTreeSet<_> = fresh.difference(&known).cloned().collect();
+
+        h.sync().await;
+
+        let local = h.local_tree();
+        let remote = h.engine.remote.snapshot();
+        if std::env::var("BD_TRACE").is_ok() {
+            eprintln!("  après synchro\n    local   {:?}\n    distant {:?}", describe(&local), describe(&remote));
+        }
+        assert_eq!(describe(&local), describe(&remote), "graine {seed}, tour {round} : les arbres divergent");
+        let after = contents(&remote);
+        for c in &fresh {
+            assert!(
+                after.contains(c),
+                "graine {seed}, tour {round} : contenu perdu : {:?}",
+                String::from_utf8_lossy(c)
+            );
+        }
+        known = after;
+    }
+}
+
+#[tokio::test]
+async fn random_edits_on_both_sides_always_converge_without_losing_content() {
+    let seeds: u64 = std::env::var("BD_SEEDS").ok().and_then(|s| s.parse().ok()).unwrap_or(300);
+    let first: u64 = std::env::var("BD_SEED").ok().and_then(|s| s.parse().ok()).unwrap_or(0);
+    for seed in first..first + seeds {
+        eprintln!("graine {seed}");
+        run_seed(seed).await;
+    }
+}
+
+#[allow(dead_code)]
+fn describe(t: &Tree) -> Vec<String> {
+    t.iter()
+        .map(|(k, v)| match v {
+            None => format!("{k}/"),
+            Some(c) => format!("{k}={}", String::from_utf8_lossy(c).chars().take(22).collect::<String>()),
+        })
+        .collect()
+}

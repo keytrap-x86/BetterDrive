@@ -25,6 +25,7 @@ bd-model = { path = "crates/bd-model" }
 bd-store = { path = "crates/bd-store" }
 bd-graph = { path = "crates/bd-graph" }
 bd-auth = { path = "crates/bd-auth" }
+bd-hash = { path = "crates/bd-hash" }
 bd-sync = { path = "crates/bd-sync" }
 
 [profile.release]
