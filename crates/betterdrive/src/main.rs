@@ -33,7 +33,11 @@ enum Command {
     /// Oublie le compte connecté.
     Logout,
     /// Met à jour l'arbre distant du OneDrive connecté et affiche la mémoire utilisée.
-    Scan,
+    Scan {
+        /// Expérimental : nombre d'éléments demandés par page du flux delta.
+        #[arg(long)]
+        page_size: Option<u32>,
+    },
     /// Aperçu « à blanc » : compare le OneDrive connecté à un dossier local et
     /// affiche ce qu'une synchronisation ferait. Ne modifie ni le OneDrive ni le dossier.
     Preview {
@@ -178,9 +182,9 @@ async fn main() -> Result<()> {
             Authenticator::new(&token_path).logout()?;
             println!("Compte oublié. La base d'état est conservée dans {}", dir.display());
         }
-        Command::Scan => {
+        Command::Scan { page_size } => {
             let auth = Authenticator::new(&token_path);
-            let mut graph = GraphClient::new(Arc::new(auth))?;
+            let mut graph = GraphClient::new(Arc::new(auth))?.with_delta_page_size(*page_size);
             let info = graph.drive_info().await?;
             let mut store = Store::open(&db_path)?;
             let acc = store.upsert_account(info.kind, None, &info.owner)?;

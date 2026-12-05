@@ -46,6 +46,7 @@ pub struct GraphClient {
     drive_id: Option<String>,
     simple_upload_max: u64,
     chunk_size: usize,
+    delta_top: Option<u32>,
 }
 
 impl GraphClient {
@@ -67,12 +68,21 @@ impl GraphClient {
             drive_id: None,
             simple_upload_max: SIMPLE_UPLOAD_MAX,
             chunk_size: CHUNK_SIZE,
+            delta_top: None,
         })
     }
 
     /// Cible un drive précis (bibliothèque SharePoint) au lieu de `/me/drive`.
     pub fn for_drive(mut self, drive_id: impl Into<String>) -> Self {
         self.drive_id = Some(drive_id.into());
+        self
+    }
+
+    /// Taille de page demandée au flux delta (`$top`). Graph l'accepte sans
+    /// documenter de maximum ; sans elle, un compte personnel sert environ
+    /// 200 éléments par page.
+    pub fn with_delta_page_size(mut self, top: Option<u32>) -> Self {
+        self.delta_top = top;
         self
     }
 
@@ -384,11 +394,14 @@ impl RemoteDrive for GraphClient {
 #[async_trait]
 impl DeltaSource for GraphClient {
     async fn delta_page(&mut self, link: Option<&str>) -> Result<DeltaPage> {
-        let first;
+        let mut first;
         let url = match link {
             Some(l) => l,
             None => {
                 first = format!("{}/root/delta?$select={}", self.drive_path(), DELTA_SELECT);
+                if let Some(top) = self.delta_top {
+                    first.push_str(&format!("&$top={top}"));
+                }
                 &first
             }
         };
