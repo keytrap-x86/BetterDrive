@@ -3,13 +3,39 @@ import AppKit
 import SwiftUI
 
 /// App hôte minimale : elle enregistre le dossier BetterDrive auprès de macOS
-/// et relit le OneDrive à la demande. L'interface finale sera en GPUI.
+/// et relit OneDrive en arrière-plan. Elle vit dans la barre des menus : fermer
+/// la fenêtre n'arrête pas la relecture. L'interface finale sera en GPUI.
 @main
 struct BetterDriveApp: App {
+    @ObservedObject var model: Model
+
     var body: some Scene {
-        WindowGroup("BetterDrive") {
-            ContentView().frame(minWidth: 680, minHeight: 560)
+        Window("BetterDrive", id: "main") {
+            ContentView(model: model).frame(minWidth: 680, minHeight: 560)
         }
+        MenuBarExtra("BetterDrive", systemImage: model.refusals.isEmpty ? "cloud" : "exclamationmark.icloud") {
+            MenuContent(model: model)
+        }
+    }
+}
+
+struct MenuContent: View {
+    @ObservedObject var model: Model
+    @Environment(\.openWindow) private var openWindow
+
+    var body: some View {
+        Text(model.menuSummary)
+        if !model.refusals.isEmpty {
+            Text("\(model.refusals.count) élément(s) non envoyé(s)")
+        }
+        Divider()
+        Button("Ouvrir BetterDrive") {
+            openWindow(id: "main")
+            NSApp.activate(ignoringOtherApps: true)
+        }
+        Button("Actualiser maintenant") { model.refresh() }.disabled(model.busy || !model.signedIn)
+        Divider()
+        Button("Quitter BetterDrive") { NSApp.terminate(nil) }
     }
 }
 
@@ -39,6 +65,32 @@ final class Model: ObservableObject {
         displayName: "OneDrive"
     )
     private var engine: Engine?
+    private var background: [Task<Void, Never>] = []
+
+    init() {
+        loadStatus()
+        // Relecture automatique de OneDrive : toutes les 30 secondes tant que l'app tourne,
+        // fenêtre ouverte ou non.
+        background.append(Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 30_000_000_000)
+                await self?.autoRefresh()
+            }
+        })
+        // L'extension note ses refus dans un fichier partagé : on le relit régulièrement.
+        background.append(Task { [weak self] in
+            while !Task.isCancelled {
+                self?.loadRefusals()
+                try? await Task.sleep(nanoseconds: 4_000_000_000)
+            }
+        })
+    }
+
+    var menuSummary: String {
+        guard signedIn else { return "Pas connecté à OneDrive" }
+        guard let lastSync else { return "Connecté à OneDrive" }
+        return "À jour à \(lastSync.formatted(date: .omitted, time: .shortened))"
+    }
 
     var dataPath: String { (try? Engine.dataDirectory().path) ?? "(groupe d'apps introuvable)" }
 
@@ -228,7 +280,7 @@ struct ContentView: View {
             }
             Text(model.status).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             if let last = model.lastSync {
-                Text("Relecture automatique de OneDrive toutes les 30 s. Dernière : \(last.formatted(date: .omitted, time: .standard)).")
+                Text("Relecture automatique de OneDrive toutes les 30 s, même fenêtre fermée (icône dans la barre des menus). Dernière : \(last.formatted(date: .omitted, time: .standard)).")
                     .font(.caption).foregroundStyle(.secondary)
             }
             Divider()
@@ -262,20 +314,5 @@ struct ContentView: View {
             Spacer()
         }
         .padding(20)
-        .onAppear { model.loadStatus() }
-        .task {
-            // Relecture automatique : toutes les 30 secondes tant que l'app est ouverte.
-            while !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: 30_000_000_000)
-                await model.autoRefresh()
-            }
-        }
-        .task {
-            // L'extension note ses refus dans un fichier partagé : on le relit régulièrement.
-            while !Task.isCancelled {
-                model.loadRefusals()
-                try? await Task.sleep(nanoseconds: 4_000_000_000)
-            }
-        }
     }
 }
