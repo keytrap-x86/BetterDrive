@@ -64,6 +64,8 @@ enum Outcome {
     Requeued,
     /// Rien n'a pu être fait pour l'instant.
     Deferred,
+    /// Suppression côté serveur remise à la seconde moitié de la passe, après les envois.
+    Postponed,
 }
 
 pub struct Engine<R: RemoteDrive> {
@@ -75,6 +77,10 @@ pub struct Engine<R: RemoteDrive> {
     conflict_label: String,
     trash_seq: u64,
     report: SyncReport,
+    /// Les suppressions côté serveur ne partent qu'après les envois et les
+    /// déplacements de la même passe : un renommage non reconnu ne laisse ainsi
+    /// jamais le serveur sans aucune copie du fichier.
+    deletes_open: bool,
 }
 
 struct Stat {
@@ -126,6 +132,7 @@ impl<R: RemoteDrive> Engine<R> {
             conflict_label: conflict_label.into(),
             trash_seq: 0,
             report: SyncReport::default(),
+            deletes_open: true,
         }
     }
 
@@ -143,30 +150,38 @@ impl<R: RemoteDrive> Engine<R> {
             let mut requeued = false;
             let mut deferred = 0u64;
 
-            let mut after = 0;
-            loop {
-                let batch = self.store.dirty_remote(self.drive, after, BATCH)?;
-                let Some(last) = batch.last() else { break };
-                after = last.local_id;
-                for r in batch {
-                    match self.reconcile_remote(r).await? {
-                        Outcome::Done => progress = true,
-                        Outcome::Requeued => requeued = true,
-                        Outcome::Deferred => deferred += 1,
+            // Deux moitiés : d'abord tout sauf les suppressions côté serveur, puis elles.
+            for deletes_open in [false, true] {
+                self.deletes_open = deletes_open;
+                deferred = 0;
+
+                let mut after = 0;
+                loop {
+                    let batch = self.store.dirty_remote(self.drive, after, BATCH)?;
+                    let Some(last) = batch.last() else { break };
+                    after = last.local_id;
+                    for r in batch {
+                        match self.reconcile_remote(r).await? {
+                            Outcome::Done => progress = true,
+                            Outcome::Requeued => requeued = true,
+                            Outcome::Deferred => deferred += 1,
+                            Outcome::Postponed => {}
+                        }
                     }
                 }
-            }
 
-            let mut after = 0;
-            loop {
-                let batch = self.store.dirty_local(self.drive, after, BATCH)?;
-                let Some(last) = batch.last() else { break };
-                after = last.node_id;
-                for l in batch {
-                    match self.reconcile_local(l).await? {
-                        Outcome::Done => progress = true,
-                        Outcome::Requeued => requeued = true,
-                        Outcome::Deferred => deferred += 1,
+                let mut after = 0;
+                loop {
+                    let batch = self.store.dirty_local(self.drive, after, BATCH)?;
+                    let Some(last) = batch.last() else { break };
+                    after = last.node_id;
+                    for l in batch {
+                        match self.reconcile_local(l).await? {
+                            Outcome::Done => progress = true,
+                            Outcome::Requeued => requeued = true,
+                            Outcome::Deferred => deferred += 1,
+                            Outcome::Postponed => {}
+                        }
                     }
                 }
             }
@@ -475,6 +490,9 @@ impl<R: RemoteDrive> Engine<R> {
 
             // Supprimé localement.
             (Some(r), None) => {
+                if !self.deletes_open && (r.is_folder || !self.remote_changed(r, &s)) {
+                    return Ok(Outcome::Postponed);
+                }
                 if r.is_folder {
                     if self.store.remote_has_live_children(self.drive, &r.id)? {
                         return Ok(Outcome::Deferred);

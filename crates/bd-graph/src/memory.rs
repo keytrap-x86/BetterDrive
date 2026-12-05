@@ -28,6 +28,8 @@ pub struct MemoryDrive {
     seq: u64,
     next_id: u64,
     page_size: usize,
+    /// Journal des écritures reçues par l'interface RemoteDrive, pour les tests d'ordre.
+    pub log: Vec<String>,
 }
 
 pub const ROOT_ID: &str = "ROOT";
@@ -45,7 +47,7 @@ impl MemoryDrive {
             ROOT_ID.to_owned(),
             Node { parent: None, name: "root".into(), content: None, version: 1, deleted: false, changed_at: 1 },
         );
-        Self { nodes, seq: 1, next_id: 1, page_size: 50 }
+        Self { nodes, seq: 1, next_id: 1, page_size: 50, log: Vec::new() }
     }
 
     pub fn page_size(mut self, n: usize) -> Self {
@@ -278,6 +280,7 @@ impl RemoteDrive for MemoryDrive {
     async fn upload_new(&mut self, parent_id: &str, name: &str, src: &Path) -> Result<RemoteItem> {
         let content = std::fs::read(src)?;
         let id = self.insert(parent_id, name, Some(content))?;
+        self.log.push(format!("upload {name}"));
         Ok(self.to_item(&id, &self.nodes[&id]))
     }
 
@@ -298,6 +301,7 @@ impl RemoteDrive for MemoryDrive {
 
     async fn move_item(&mut self, id: &str, new_parent_id: &str, new_name: &str) -> Result<RemoteItem> {
         self.rename(id, new_parent_id, new_name)?;
+        self.log.push(format!("move {new_name}"));
         Ok(self.to_item(id, &self.nodes[id]))
     }
 
@@ -306,6 +310,7 @@ impl RemoteDrive for MemoryDrive {
         if if_match.is_some_and(|m| Self::etag(id, n.version) != m) {
             return Err(GraphError::PreconditionFailed);
         }
+        self.log.push(format!("delete {}", n.name));
         self.remove(id)
     }
 }

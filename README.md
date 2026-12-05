@@ -77,10 +77,10 @@ longue campagne.
 
 Un renommage local est reconnu par l'identifiant de fichier du système (inode).
 S'il ne peut pas l'être (identifiant indisponible, fichier modifié et renommé
-entre deux parcours), on retombe sur une suppression suivie d'une création :
-l'ancien élément part dans la corbeille OneDrive (récupérable) et le fichier
-local, qui n'est jamais touché, est renvoyé. À faire : envoyer d'abord,
-supprimer ensuite.
+entre deux parcours), on retombe sur une création suivie d'une suppression.
+Dans une même passe, les envois et déplacements partent toujours avant les
+suppressions côté serveur : le serveur n'est jamais sans copie du fichier, et
+l'ancien élément va dans la corbeille OneDrive (récupérable).
 
 Limites connues : l'identifiant de fichier n'est lu que sous Unix pour
 l'instant (identifiant NTFS à brancher pour Windows) ; le disque est parcouru

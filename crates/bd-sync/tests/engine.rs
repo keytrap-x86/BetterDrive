@@ -367,6 +367,22 @@ async fn folder_renamed_then_replaced_by_a_file_is_still_one_move() {
 }
 
 #[tokio::test]
+async fn unrecognised_rename_uploads_the_new_copy_before_deleting_the_old_one() {
+    let mut h = Harness::new();
+    h.remote().put_file(ROOT, "a.txt", b"alpha").unwrap();
+    h.sync().await;
+
+    // Modifié et renommé entre deux parcours : ce n'est plus reconnu comme un renommage.
+    std::fs::remove_file(h.root.join("a.txt")).unwrap();
+    std::fs::write(h.root.join("z.txt"), b"alpha, version longue").unwrap();
+    h.remote().log.clear();
+    let r = h.sync().await;
+    assert_eq!((r.uploaded, r.deleted_remote), (1, 1));
+    assert_eq!(h.remote().log, vec!["upload z.txt", "delete a.txt"], "envoyer d'abord, supprimer ensuite");
+    h.assert_same();
+}
+
+#[tokio::test]
 async fn rename_on_both_sides_follows_the_server() {
     let mut h = Harness::new();
     let a = h.remote().put_file(ROOT, "a.txt", b"alpha").unwrap();
