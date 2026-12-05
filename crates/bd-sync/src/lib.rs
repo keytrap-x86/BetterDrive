@@ -2,7 +2,7 @@
 //! tient l'arbre distant à jour dans SQLite à partir du flux delta.
 
 mod engine;
-pub use engine::{Engine, SyncReport};
+pub use engine::{Engine, Kind, Plan, SyncReport, Tally};
 
 use bd_graph::{DeltaSource, GraphError};
 use bd_store::Store;

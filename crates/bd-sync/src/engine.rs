@@ -61,6 +61,70 @@ impl SyncReport {
     }
 }
 
+/// Ce qu'une synchronisation ferait, par catégorie.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Kind {
+    /// Fichier à télécharger.
+    Download,
+    /// Fichier à envoyer.
+    Upload,
+    /// Présent des deux côtés sans lien connu : comparé par hash, adopté sans
+    /// transfert si identique, sinon les deux versions sont gardées.
+    Compare,
+    /// Dossier à créer localement.
+    FolderLocal,
+    /// Dossier à créer sur le serveur.
+    FolderRemote,
+    /// Renommage ou déplacement à rejouer localement.
+    MoveLocal,
+    /// Renommage ou déplacement à envoyer au serveur.
+    MoveRemote,
+    /// Supprimé sur le serveur : ira dans la corbeille BetterDrive locale.
+    TrashLocal,
+    /// Supprimé localement : ira dans la corbeille OneDrive.
+    DeleteRemote,
+    /// Modifié des deux côtés : les deux versions seront gardées.
+    Conflict,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Tally {
+    pub count: u64,
+    pub bytes: u64,
+}
+
+/// Résultat d'un aperçu « à blanc ».
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Plan {
+    pub totals: std::collections::BTreeMap<Kind, Tally>,
+    /// Quelques chemins par catégorie, pour illustrer.
+    pub samples: std::collections::BTreeMap<Kind, Vec<String>>,
+    /// Éléments que OneDrive refuserait : chemin et raison.
+    pub blocked: std::collections::BTreeMap<String, NameProblem>,
+}
+
+impl Plan {
+    pub const SAMPLES: usize = 10;
+
+    fn note(&mut self, kind: Kind, path: String, bytes: u64) {
+        let t = self.totals.entry(kind).or_default();
+        t.count += 1;
+        t.bytes += bytes;
+        let s = self.samples.entry(kind).or_default();
+        if s.len() < Self::SAMPLES {
+            s.push(path);
+        }
+    }
+
+    pub fn count(&self, kind: Kind) -> u64 {
+        self.totals.get(&kind).map_or(0, |t| t.count)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.totals.is_empty() && self.blocked.is_empty()
+    }
+}
+
 enum Outcome {
     /// L'élément est réglé.
     Done,
@@ -206,6 +270,173 @@ impl<R: RemoteDrive> Engine<R> {
             }
         }
         Err(SyncError::NoConvergence(MAX_PASSES))
+    }
+
+    /// Aperçu « à blanc » : lit le serveur (delta) et le dossier local, puis
+    /// décrit ce qu'une synchronisation ferait. Rien n'est écrit sur le serveur
+    /// ni dans le dossier ; seule la base d'état de BetterDrive est mise à jour.
+    ///
+    /// C'est une estimation de premier ordre : les effets en cascade (un dossier
+    /// recréé parce qu'un fichier y arrive, par exemple) ne sont pas simulés.
+    pub async fn preview(&mut self) -> Result<Plan> {
+        self.blocked.clear();
+        self.store.local_root(self.drive)?;
+        observe_remote(&mut self.remote, &mut self.store, self.drive, |_| {}).await?;
+        self.scan_local()?;
+        let mut plan = Plan::default();
+
+        let mut after = 0;
+        loop {
+            let batch = self.store.dirty_remote(self.drive, after, BATCH)?;
+            let Some(last) = batch.last() else { break };
+            after = last.local_id;
+            for r in batch {
+                if r.parent_id.is_none() {
+                    continue;
+                }
+                let s = self.store.synced_by_remote(self.drive, &r.id)?;
+                let l = match &s {
+                    Some(s) => self.store.local_get(s.node_id)?.filter(|l| l.present),
+                    None => None,
+                };
+                let path = || self.store.path_of(self.drive, &r.id).map(|p| p.unwrap_or_else(|| r.name.clone()));
+                match (s, l) {
+                    (None, _) if r.deleted => {}
+                    (None, _) => {
+                        match self.preview_local_twin(&r)? {
+                            Some(t) if t.is_folder && r.is_folder => {}
+                            Some(t) if t.is_folder != r.is_folder => plan.note(Kind::Conflict, path()?, 0),
+                            Some(_) => plan.note(Kind::Compare, path()?, r.size),
+                            None if r.is_folder => plan.note(Kind::FolderLocal, path()?, 0),
+                            None => plan.note(Kind::Download, path()?, r.size),
+                        }
+                    }
+                    (Some(s), None) if r.deleted => drop(s),
+                    (Some(s), None) => {
+                        if !r.is_folder && self.remote_changed(&r, &s) {
+                            plan.note(Kind::Download, path()?, r.size);
+                        } else {
+                            plan.note(Kind::DeleteRemote, path()?, r.size);
+                        }
+                    }
+                    (Some(s), Some(l)) if r.deleted => {
+                        let edited = !l.is_folder && (l.size != s.local_size || l.mtime_ns != s.local_mtime_ns);
+                        let p = self.store.local_path(l.node_id)?.join("/");
+                        if edited {
+                            plan.note(Kind::Upload, p, l.size);
+                        } else if !l.is_folder {
+                            plan.note(Kind::TrashLocal, p, l.size);
+                        } else {
+                            plan.note(Kind::TrashLocal, p, 0);
+                        }
+                    }
+                    (Some(s), Some(l)) => self.preview_pair(&mut plan, &r, &s, &l)?,
+                }
+            }
+        }
+
+        let mut after = 0;
+        loop {
+            let batch = self.store.dirty_local(self.drive, after, BATCH)?;
+            let Some(last) = batch.last() else { break };
+            after = last.node_id;
+            for l in batch {
+                let Some(parent) = l.parent_node else { continue };
+                let path = self.store.local_path(l.node_id)?.join("/");
+                match self.store.synced_by_node(l.node_id)? {
+                    Some(s) => {
+                        // Déjà compté dans la boucle précédente si le serveur a bougé aussi.
+                        if self.store.remote_is_dirty(self.drive, &s.remote_id)? {
+                            continue;
+                        }
+                        let Some(r) = self.store.remote_get(self.drive, &s.remote_id)? else { continue };
+                        if !l.present {
+                            plan.note(Kind::DeleteRemote, path, r.size);
+                        } else {
+                            self.preview_pair(&mut plan, &r, &s, &l)?;
+                        }
+                    }
+                    None if !l.present => {}
+                    None => {
+                        if self.name_block(&l)? {
+                            continue;
+                        }
+                        match self.preview_remote_twin(&l, parent)? {
+                            // Compté côté serveur (comparaison), ou collision de casse.
+                            Some(t) if self.store.synced_by_remote(self.drive, &t.id)?.is_none() => {}
+                            Some(t) if t.name != l.name => {
+                                self.blocked.insert(path, NameProblem::CaseCollision);
+                            }
+                            Some(_) => {}
+                            None if l.is_folder => plan.note(Kind::FolderRemote, path, 0),
+                            None => plan.note(Kind::Upload, path, l.size),
+                        }
+                    }
+                }
+            }
+        }
+        plan.blocked = self.blocked.clone();
+        Ok(plan)
+    }
+
+    /// L'élément local présent à la place d'un élément distant pas encore lié.
+    /// Tant que le dossier parent n'est pas lié non plus (première
+    /// synchronisation d'un dossier déjà rempli), on se repère par le chemin.
+    fn preview_local_twin(&self, r: &RemoteRow) -> Result<Option<LocalRow>> {
+        if let Some(p) = self.node_of_remote(r.parent_id.as_deref())? {
+            return Ok(self.store.local_child(self.drive, p.node_id, &r.name)?.filter(|l| l.present));
+        }
+        let Some(path) = self.store.path_of(self.drive, &r.id)? else { return Ok(None) };
+        let mut node = self.store.local_get(self.store.local_root(self.drive)?)?;
+        for part in path.split('/') {
+            let Some(n) = node else { return Ok(None) };
+            node = self.store.local_child(self.drive, n.node_id, part)?.filter(|l| l.present);
+        }
+        Ok(node)
+    }
+
+    /// L'élément distant qui se trouve à la place d'un élément local pas encore lié.
+    fn preview_remote_twin(&self, l: &LocalRow, parent: i64) -> Result<Option<RemoteRow>> {
+        if let Some(ps) = self.store.synced_by_node(parent)? {
+            return Ok(self.store.remote_child(self.drive, &ps.remote_id, &l.name)?);
+        }
+        let Some(root) = self.store.remote_root(self.drive)? else { return Ok(None) };
+        let mut cur = self.store.remote_get(self.drive, &root)?;
+        for part in self.store.local_path(l.node_id)? {
+            let Some(r) = cur else { return Ok(None) };
+            cur = self.store.remote_child(self.drive, &r.id, &part)?;
+        }
+        Ok(cur)
+    }
+
+    fn preview_pair(&mut self, plan: &mut Plan, r: &RemoteRow, s: &SyncedRow, l: &LocalRow) -> Result<()> {
+        let path = self.store.local_path(l.node_id)?.join("/");
+        let remote_moved = r.parent_id != s.parent_remote_id || r.name != s.name;
+        let local_parent = self.node_of_remote(r.parent_id.as_deref())?.map(|p| p.node_id);
+        let misplaced = l.parent_node != local_parent || l.name != r.name;
+        if remote_moved {
+            plan.note(Kind::MoveLocal, path.clone(), 0);
+        } else if misplaced {
+            if self.name_block(l)? {
+                return Ok(());
+            }
+            plan.note(Kind::MoveRemote, path.clone(), 0);
+        }
+        if r.is_folder || l.is_folder {
+            if r.is_folder != l.is_folder {
+                plan.note(Kind::Conflict, path, 0);
+            }
+            return Ok(());
+        }
+        let remote_changed = self.remote_changed(r, s);
+        let local_changed = l.size != s.local_size || l.mtime_ns != s.local_mtime_ns;
+        match (remote_changed, local_changed) {
+            (true, true) => plan.note(Kind::Conflict, path, l.size),
+            (true, false) => plan.note(Kind::Download, path, r.size),
+            (false, true) => plan.note(Kind::Upload, path, l.size),
+            (false, false) => {}
+        }
+        Ok(())
     }
 
     /// Éléments locaux que OneDrive refuserait, relevés à la dernière

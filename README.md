@@ -40,6 +40,7 @@ permissions déléguées `Files.ReadWrite.All`, `User.Read`, `offline_access`) :
 ```sh
 betterdrive login --client-id <identifiant de l'application>
 betterdrive scan      # affiche le pic de mémoire et la taille de la base
+betterdrive preview --folder <dossier>   # aperçu à blanc : ce qu'une synchro ferait, sans rien modifier
 betterdrive status
 ```
 

@@ -173,6 +173,22 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
+    /// Identifiant de la racine du drive (l'élément sans parent), si elle est connue.
+    pub fn remote_root(&self, drive: i64) -> Result<Option<String>> {
+        let mut st = self.conn.prepare_cached(
+            "SELECT remote_id FROM items
+             WHERE drive_id = ?1 AND remote_parent_id IS NULL AND remote_deleted = 0 LIMIT 1",
+        )?;
+        Ok(st.query_row([drive], |r| r.get(0)).optional()?)
+    }
+
+    pub fn remote_is_dirty(&self, drive: i64, id: &str) -> Result<bool> {
+        let mut st = self.conn.prepare_cached(
+            "SELECT EXISTS (SELECT 1 FROM items WHERE drive_id = ?1 AND remote_id = ?2 AND dirty = 1)",
+        )?;
+        Ok(st.query_row(params![drive, id], |r| r.get(0))?)
+    }
+
     pub fn remote_get(&self, drive: i64, id: &str) -> Result<Option<RemoteRow>> {
         let mut st = self.conn.prepare_cached(&format!(
             "SELECT {REMOTE_COLS} FROM items WHERE drive_id = ?1 AND remote_id = ?2"

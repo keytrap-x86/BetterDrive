@@ -6,10 +6,10 @@ use std::time::Instant;
 
 use anyhow::{Context, Result};
 use bd_auth::{Authenticator, DEFAULT_SCOPES};
-use bd_graph::{DeltaSource, FakeDrive, GraphClient};
+use bd_graph::{DeltaSource, FakeDrive, GraphClient, ReadOnly};
 use bd_model::AccountKind;
 use bd_store::Store;
-use bd_sync::observe_remote;
+use bd_sync::{observe_remote, Engine, Kind, Plan};
 use clap::{Parser, Subcommand};
 
 #[derive(Parser)]
@@ -34,6 +34,13 @@ enum Command {
     Logout,
     /// Met à jour l'arbre distant du OneDrive connecté et affiche la mémoire utilisée.
     Scan,
+    /// Aperçu « à blanc » : compare le OneDrive connecté à un dossier local et
+    /// affiche ce qu'une synchronisation ferait. Ne modifie ni le OneDrive ni le dossier.
+    Preview {
+        /// Dossier local à comparer (par exemple le dossier OneDrive existant).
+        #[arg(long)]
+        folder: PathBuf,
+    },
     /// Affiche ce que contient la base d'état.
     Status,
     /// Mesure le pic de mémoire sur un faux drive, sans réseau.
@@ -174,6 +181,23 @@ async fn main() -> Result<()> {
             eprintln!("Lecture du OneDrive de {}…", info.owner);
             run_scan(&mut graph, &mut store, drive, &db_path).await?;
         }
+        Command::Preview { folder } => {
+            anyhow::ensure!(folder.is_dir(), "{} n'est pas un dossier", folder.display());
+            let auth = Authenticator::new(&token_path);
+            let graph = GraphClient::new(Arc::new(auth))?;
+            let info = graph.drive_info().await?;
+            let store = Store::open(&db_path)?;
+            let acc = store.upsert_account(info.kind, None, &info.owner)?;
+            let drive = store.upsert_drive(acc, &info.id)?;
+            eprintln!("Lecture du OneDrive de {} et de {}…", info.owner, folder.display());
+            eprintln!("Aperçu seulement : rien ne sera modifié, ni sur OneDrive ni dans le dossier.");
+            let start = Instant::now();
+            // ReadOnly refuse toute écriture vers Graph, quoi que fasse le moteur.
+            let mut engine = Engine::new(store, ReadOnly(graph), drive, folder, dir.join("corbeille"), "aperçu");
+            let plan = engine.preview().await?;
+            print_plan(&plan);
+            println!("Durée : {:.1} s, pic de mémoire : {:.0} Mo", start.elapsed().as_secs_f64(), PeakRss::new().peak_mb());
+        }
         Command::Status => {
             let store = Store::open(&db_path)?;
             let drives = store.list_drives()?;
@@ -216,6 +240,49 @@ async fn main() -> Result<()> {
         }
     }
     Ok(())
+}
+
+fn print_plan(plan: &Plan) {
+    if plan.is_empty() {
+        println!("Tout est à jour : une synchronisation ne ferait rien.");
+        return;
+    }
+    let labels = [
+        (Kind::Compare, "Présents des deux côtés, à comparer (aucun transfert si identiques)"),
+        (Kind::Download, "À télécharger"),
+        (Kind::Upload, "À envoyer"),
+        (Kind::FolderLocal, "Dossiers à créer ici"),
+        (Kind::FolderRemote, "Dossiers à créer sur OneDrive"),
+        (Kind::MoveLocal, "Renommages ou déplacements à rejouer ici"),
+        (Kind::MoveRemote, "Renommages ou déplacements à envoyer"),
+        (Kind::TrashLocal, "Supprimés sur OneDrive, iraient dans la corbeille BetterDrive"),
+        (Kind::DeleteRemote, "Supprimés ici, iraient dans la corbeille OneDrive"),
+        (Kind::Conflict, "Modifiés des deux côtés, les deux versions seraient gardées"),
+    ];
+    for (kind, label) in labels {
+        let Some(t) = plan.totals.get(&kind) else { continue };
+        if t.bytes > 0 {
+            println!("{label} : {} ({:.1} Mo)", t.count, t.bytes as f64 / 1e6);
+        } else {
+            println!("{label} : {}", t.count);
+        }
+        let samples = &plan.samples[&kind];
+        for path in samples {
+            println!("    {path}");
+        }
+        if t.count as usize > samples.len() {
+            println!("    … et {} autres", t.count as usize - samples.len());
+        }
+    }
+    if !plan.blocked.is_empty() {
+        println!("Noms refusés par OneDrive, laissés tels quels : {}", plan.blocked.len());
+        for (path, why) in plan.blocked.iter().take(50) {
+            println!("    {path} : {why}");
+        }
+        if plan.blocked.len() > 50 {
+            println!("    … et {} autres", plan.blocked.len() - 50);
+        }
+    }
 }
 
 fn kind_label(kind: AccountKind) -> &'static str {

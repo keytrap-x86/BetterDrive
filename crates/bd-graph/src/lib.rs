@@ -4,11 +4,13 @@
 mod fake;
 mod http;
 mod memory;
+mod readonly;
 mod wire;
 
 pub use fake::FakeDrive;
 pub use http::{DriveInfo, GraphClient, GRAPH_BASE};
 pub use memory::MemoryDrive;
+pub use readonly::ReadOnly;
 pub use wire::parse_delta_page;
 
 use async_trait::async_trait;

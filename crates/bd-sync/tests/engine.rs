@@ -456,6 +456,75 @@ async fn names_differing_only_by_case_are_reported() {
 }
 
 #[tokio::test]
+async fn preview_describes_the_sync_and_changes_nothing() {
+    use bd_sync::Kind;
+    let mut h = Harness::new();
+    let docs = h.remote().put_folder(ROOT, "Docs").unwrap();
+    let keep = h.remote().put_file(&docs, "garde.txt", b"inchange").unwrap();
+    let gone = h.remote().put_file(&docs, "part.txt", b"sera supprime la-bas").unwrap();
+    let edited = h.remote().put_file(&docs, "modif.txt", b"v1").unwrap();
+    h.remote().put_file(ROOT, "renomme.txt", b"change de nom ici").unwrap();
+    h.remote().put_file(ROOT, "efface.txt", b"efface ici").unwrap();
+    h.sync().await;
+    let _ = keep;
+
+    // Côté serveur.
+    h.remote().remove(&gone).unwrap();
+    h.remote().write(&edited, b"v2 plus longue").unwrap();
+    h.remote().put_file(ROOT, "nouveau-distant.txt", b"12345").unwrap();
+    // Côté local.
+    std::fs::write(h.root.join("nouveau-local.txt"), b"1234567").unwrap();
+    std::fs::rename(h.root.join("renomme.txt"), h.root.join("nouveau-nom.txt")).unwrap();
+    std::fs::remove_file(h.root.join("efface.txt")).unwrap();
+    std::fs::write(h.root.join("a:b"), b"nom refuse").unwrap();
+
+    let local_before = h.local_tree();
+    let remote_before = h.engine.remote.snapshot();
+    h.remote().log.clear();
+    let plan = h.engine.preview().await.unwrap();
+
+    assert_eq!(h.local_tree(), local_before, "le dossier local n'a pas bougé");
+    assert_eq!(h.engine.remote.snapshot(), remote_before, "le serveur n'a pas bougé");
+    assert!(h.remote().log.is_empty());
+    assert_eq!(plan.count(Kind::Download), 2, "modif.txt et nouveau-distant.txt");
+    assert_eq!(plan.totals[&Kind::Download].bytes, 14 + 5);
+    assert_eq!(plan.count(Kind::Upload), 1);
+    assert_eq!(plan.samples[&Kind::Upload], vec!["nouveau-local.txt"]);
+    assert_eq!(plan.count(Kind::MoveRemote), 1);
+    assert_eq!(plan.count(Kind::TrashLocal), 1);
+    assert_eq!(plan.samples[&Kind::TrashLocal], vec!["Docs/part.txt"]);
+    assert_eq!(plan.count(Kind::DeleteRemote), 1);
+    assert_eq!(plan.count(Kind::Conflict), 0);
+    assert_eq!(plan.blocked.keys().collect::<Vec<_>>(), vec!["a:b"]);
+
+    // La vraie synchronisation fait ensuite ce que l'aperçu annonçait.
+    let r = h.sync().await;
+    assert_eq!(
+        (r.downloaded, r.uploaded, r.moved_remote, r.deleted_local, r.deleted_remote, r.conflicts, r.blocked),
+        (2, 1, 1, 1, 1, 0, 1)
+    );
+    let again = h.engine.preview().await.unwrap();
+    assert!(again.totals.is_empty(), "plus rien à faire : {:?}", again.totals);
+}
+
+#[tokio::test]
+async fn preview_of_a_folder_already_in_place_only_compares() {
+    use bd_sync::Kind;
+    let mut h = Harness::new();
+    let docs = h.remote().put_folder(ROOT, "Docs").unwrap();
+    h.remote().put_file(&docs, "a.txt", b"alpha").unwrap();
+    h.remote().put_file(&docs, "b.txt", b"beta").unwrap();
+    // Le dossier a déjà été synchronisé par le client officiel.
+    std::fs::create_dir_all(h.root.join("Docs")).unwrap();
+    std::fs::write(h.root.join("Docs/a.txt"), b"alpha").unwrap();
+    std::fs::write(h.root.join("Docs/b.txt"), b"beta").unwrap();
+
+    let plan = h.engine.preview().await.unwrap();
+    assert_eq!(plan.count(Kind::Compare), 2);
+    assert_eq!(plan.totals.len(), 1, "aucun transfert annoncé : {:?}", plan.totals);
+}
+
+#[tokio::test]
 async fn rename_on_both_sides_follows_the_server() {
     let mut h = Harness::new();
     let a = h.remote().put_file(ROOT, "a.txt", b"alpha").unwrap();
