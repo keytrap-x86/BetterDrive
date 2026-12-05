@@ -8,8 +8,11 @@ professionnels (SharePoint), fichiers à la demande, Windows et macOS d'abord.
 - Lecture de l'arbre distant d'un vrai OneDrive par le flux delta de Microsoft
   Graph, rangé dans SQLite sans jamais tenir l'arbre en mémoire (`betterdrive scan`).
 - Moteur de synchro bidirectionnel à trois arbres (distant, local, synchronisé),
-  testé contre un OneDrive simulé. Il n'est pas encore branché sur le vrai
-  Graph : aucune écriture n'est envoyée à OneDrive.
+  testé contre un OneDrive simulé.
+- Client Graph complet pour le moteur (téléchargement en flux, envois simples
+  et par session, dossiers, suppressions gardées par eTag), testé contre un
+  faux serveur HTTP. Aucune commande ne lance encore le moteur sur un vrai
+  compte : aucune écriture n'est envoyée à OneDrive.
 
 ## Crates
 

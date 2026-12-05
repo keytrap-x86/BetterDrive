@@ -51,6 +51,27 @@ struct WireHashes {
     quick_xor: Option<String>,
 }
 
+fn to_item(it: WireItem) -> RemoteItem {
+    let is_root = it.root.is_some();
+    RemoteItem {
+        // La racine n'a pas de parent dans notre arbre, même si Graph en indique un.
+        parent_id: if is_root { None } else { it.parent.and_then(|p| p.id) },
+        name: it.name.unwrap_or_default(),
+        is_folder: it.folder.is_some() || is_root,
+        size: it.size.unwrap_or(0),
+        etag: it.etag,
+        ctag: it.ctag,
+        quick_xor_hash: it.file.and_then(|f| f.hashes).and_then(|h| h.quick_xor),
+        modified: it.modified,
+        id: it.id,
+    }
+}
+
+/// Un `driveItem` seul, tel que renvoyé après un envoi ou une création.
+pub fn parse_item(body: &[u8]) -> Result<RemoteItem, serde_json::Error> {
+    Ok(to_item(serde_json::from_slice(body)?))
+}
+
 pub fn parse_delta_page(body: &[u8]) -> Result<DeltaPage, serde_json::Error> {
     let page: WirePage = serde_json::from_slice(body)?;
     let mut changes = Vec::with_capacity(page.value.len());
@@ -59,19 +80,7 @@ pub fn parse_delta_page(body: &[u8]) -> Result<DeltaPage, serde_json::Error> {
             changes.push(RemoteChange::Deleted { id: it.id });
             continue;
         }
-        let is_root = it.root.is_some();
-        changes.push(RemoteChange::Upsert(RemoteItem {
-            // La racine n'a pas de parent dans notre arbre, même si Graph en indique un.
-            parent_id: if is_root { None } else { it.parent.and_then(|p| p.id) },
-            name: it.name.unwrap_or_default(),
-            is_folder: it.folder.is_some() || is_root,
-            size: it.size.unwrap_or(0),
-            etag: it.etag,
-            ctag: it.ctag,
-            quick_xor_hash: it.file.and_then(|f| f.hashes).and_then(|h| h.quick_xor),
-            modified: it.modified,
-            id: it.id,
-        }));
+        changes.push(RemoteChange::Upsert(to_item(it)));
     }
     Ok(DeltaPage { changes, next_link: page.next_link, delta_link: page.delta_link })
 }
