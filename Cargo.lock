@@ -185,6 +185,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "bd-provider"
+version = "0.0.1"
+dependencies = [
+ "bd-model",
+ "bd-store",
+ "tempfile",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "bd-store"
 version = "0.0.1"
 dependencies = [

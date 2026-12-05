@@ -62,6 +62,15 @@ ALTER TABLE items ADD COLUMN package INTEGER NOT NULL DEFAULT 0;
 UPDATE drives SET delta_link = NULL, resume_link = NULL;
 "#;
 
+pub(crate) const SCHEMA_V6: &str = r#"
+-- Numéro d'ordre du dernier changement distant de chaque élément. Les
+-- intégrations système (File Provider, Cloud Files) demandent « quoi de neuf
+-- depuis tel point ? » : le point est ce numéro.
+ALTER TABLE items ADD COLUMN change_seq INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE drives ADD COLUMN change_seq INTEGER NOT NULL DEFAULT 0;
+CREATE INDEX items_seq ON items (drive_id, change_seq);
+"#;
+
 pub(crate) const SCHEMA_V3: &str = r#"
 -- Nœud garé par le moteur sous un nom provisoire : ce n'est pas un renommage de l'utilisateur.
 ALTER TABLE local_nodes ADD COLUMN parked INTEGER NOT NULL DEFAULT 0;
@@ -81,6 +90,8 @@ pub struct RemoteRow {
     pub deleted: bool,
     /// Carnet OneNote (paquet) : voir `RemoteItem::package`.
     pub package: bool,
+    /// Date de modification, ISO 8601 telle que renvoyée par Graph.
+    pub modified: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -120,7 +131,7 @@ pub fn clean_name(name: &str) -> &str {
     name.split('/').next().unwrap_or(name)
 }
 
-const REMOTE_COLS: &str = "local_id, remote_id, remote_parent_id, name, is_folder, remote_size, remote_hash, remote_etag, remote_deleted, package";
+const REMOTE_COLS: &str = "local_id, remote_id, remote_parent_id, name, is_folder, remote_size, remote_hash, remote_etag, remote_deleted, package, remote_modified";
 const LOCAL_COLS: &str = "node_id, parent_node, name, is_folder, size, mtime_ns, hash, present, file_id, parked";
 const SYNCED_COLS: &str = "remote_id, node_id, parent_remote_id, name, is_folder, hash, etag, local_size, local_mtime_ns";
 
@@ -136,6 +147,7 @@ fn remote_row(r: &Row<'_>) -> rusqlite::Result<RemoteRow> {
         etag: r.get(7)?,
         deleted: r.get(8)?,
         package: r.get(9)?,
+        modified: r.get(10)?,
     })
 }
 
@@ -199,6 +211,52 @@ impl Store {
              WHERE drive_id = ?1 AND remote_parent_id IS NULL AND remote_deleted = 0 LIMIT 1",
         )?;
         Ok(st.query_row([drive], |r| r.get(0)).optional()?)
+    }
+
+    // ----- Vues pour les intégrations système -----
+
+    /// Numéro du dernier changement distant enregistré pour ce drive.
+    pub fn change_anchor(&self, drive: i64) -> Result<i64> {
+        Ok(self.conn.query_row("SELECT change_seq FROM drives WHERE drive_id = ?1", [drive], |r| r.get(0))?)
+    }
+
+    /// Une page des enfants vivants d'un dossier distant, dans un ordre stable.
+    pub fn remote_children_page(&self, drive: i64, parent_id: &str, after: i64, limit: u32) -> Result<Vec<RemoteRow>> {
+        let mut st = self.conn.prepare_cached(&format!(
+            "SELECT {REMOTE_COLS} FROM items
+             WHERE drive_id = ?1 AND remote_parent_id = ?2 AND remote_deleted = 0 AND local_id > ?3
+             ORDER BY local_id LIMIT ?4"
+        ))?;
+        let rows = st.query_map(params![drive, parent_id, after, limit], remote_row)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Les éléments changés après `anchor`, du plus ancien au plus récent, avec
+    /// le numéro de chacun. Un élément supprimé y figure avec `deleted`.
+    pub fn remote_changes_since(&self, drive: i64, anchor: i64, limit: u32) -> Result<Vec<(i64, RemoteRow)>> {
+        let mut st = self.conn.prepare_cached(&format!(
+            "SELECT change_seq, {REMOTE_COLS} FROM items
+             WHERE drive_id = ?1 AND change_seq > ?2 ORDER BY change_seq LIMIT ?3"
+        ))?;
+        let rows = st.query_map(params![drive, anchor, limit], |r| {
+            Ok((
+                r.get(0)?,
+                RemoteRow {
+                    local_id: r.get(1)?,
+                    id: r.get(2)?,
+                    parent_id: r.get(3)?,
+                    name: r.get(4)?,
+                    is_folder: r.get(5)?,
+                    size: r.get::<_, i64>(6)? as u64,
+                    hash: r.get(7)?,
+                    etag: r.get(8)?,
+                    deleted: r.get(9)?,
+                    package: r.get(10)?,
+                    modified: r.get(11)?,
+                },
+            ))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     pub fn remote_is_dirty(&self, drive: i64, id: &str) -> Result<bool> {

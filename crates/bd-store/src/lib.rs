@@ -16,7 +16,7 @@ pub enum StoreError {
 
 pub type Result<T> = std::result::Result<T, StoreError>;
 
-const SCHEMA_VERSION: i64 = 5;
+const SCHEMA_VERSION: i64 = 6;
 
 mod trees;
 pub use trees::{clean_name, LocalRow, RemoteRow, SyncedRow};
@@ -108,7 +108,8 @@ impl Store {
         conn.pragma_update(None, "cache_size", -16 * 1024)?;
         let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         // Migrations dans l'ordre : la base à la version N reçoit les étapes N.. .
-        let steps: [&str; 5] = [SCHEMA_V1, trees::SCHEMA_V2, trees::SCHEMA_V3, trees::SCHEMA_V4, trees::SCHEMA_V5];
+        let steps: [&str; 6] =
+            [SCHEMA_V1, trees::SCHEMA_V2, trees::SCHEMA_V3, trees::SCHEMA_V4, trees::SCHEMA_V5, trees::SCHEMA_V6];
         if version > SCHEMA_VERSION {
             return Err(StoreError::SchemaTooNew(version));
         }
@@ -175,12 +176,14 @@ impl Store {
     ) -> Result<ApplyStats> {
         let tx = self.conn.transaction()?;
         let mut stats = ApplyStats::default();
+        let mut seq: i64 =
+            tx.query_row("SELECT change_seq FROM drives WHERE drive_id = ?1", [drive_id], |r| r.get(0))?;
         {
             let mut upsert = tx.prepare_cached(
                 "INSERT INTO items (drive_id, remote_id, remote_parent_id, name, is_folder,
                                     remote_size, remote_etag, remote_ctag, remote_hash,
-                                    remote_modified, package, remote_deleted, dirty)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 0, 1)
+                                    remote_modified, package, remote_deleted, dirty, change_seq)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 0, 1, ?12)
                  ON CONFLICT (drive_id, remote_id) DO UPDATE SET
                     remote_parent_id = excluded.remote_parent_id,
                     name             = excluded.name,
@@ -192,10 +195,11 @@ impl Store {
                     remote_modified  = excluded.remote_modified,
                     package          = excluded.package,
                     remote_deleted   = 0,
-                    dirty            = 1",
+                    dirty            = 1,
+                    change_seq       = excluded.change_seq",
             )?;
             let mut delete = tx.prepare_cached(
-                "UPDATE items SET remote_deleted = 1, dirty = 1
+                "UPDATE items SET remote_deleted = 1, dirty = 1, change_seq = ?3
                  WHERE drive_id = ?1 AND remote_id = ?2",
             )?;
             // Un élément peut apparaître plusieurs fois dans le flux : l'ordre
@@ -203,6 +207,7 @@ impl Store {
             for change in changes {
                 match change {
                     RemoteChange::Upsert(it) => {
+                        seq += 1;
                         upsert.execute(params![
                             drive_id,
                             it.id,
@@ -215,15 +220,18 @@ impl Store {
                             it.quick_xor_hash,
                             it.modified,
                             it.package,
+                            seq,
                         ])?;
                         stats.upserted += 1;
                     }
                     RemoteChange::Deleted { id } => {
-                        stats.deleted += delete.execute(params![drive_id, id])? as u64;
+                        seq += 1;
+                        stats.deleted += delete.execute(params![drive_id, id, seq])? as u64;
                     }
                 }
             }
         }
+        tx.execute("UPDATE drives SET change_seq = ?2 WHERE drive_id = ?1", params![drive_id, seq])?;
         match delta_link {
             Some(link) => tx.execute(
                 "UPDATE drives SET delta_link = ?2, resume_link = NULL WHERE drive_id = ?1",

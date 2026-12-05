@@ -28,6 +28,7 @@ bd-graph = { path = "crates/bd-graph" }
 bd-auth = { path = "crates/bd-auth" }
 bd-hash = { path = "crates/bd-hash" }
 bd-sync = { path = "crates/bd-sync" }
+bd-provider = { path = "crates/bd-provider" }
 
 [profile.release]
 lto = "thin"
