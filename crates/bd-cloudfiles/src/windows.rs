@@ -75,8 +75,11 @@ type Unfilled = Arc<Mutex<VecDeque<(PathBuf, Entry)>>>;
 fn fill_ahead(root: PathBuf, root_id: String, source: Arc<dyn Source>, unfilled: Unfilled, stop: Arc<AtomicBool>) {
     let fill = |dir: &Path, id: &str, own: Option<&Entry>, queue: &mut VecDeque<(PathBuf, Entry)>| {
         let Ok(entries) = source.children(id) else { return };
-        // The root never says whether Windows listed it: its missing items are created.
-        if own.is_none() || !listed(dir) {
+        // An empty folder is one nobody opened yet. (This process serves the
+        // folder: to it, a folder never tells whether Windows listed it, and
+        // looking inside does not ask for its content.)
+        let empty = std::fs::read_dir(dir).is_ok_and(|mut items| items.next().is_none());
+        if empty && !entries.is_empty() {
             let mut batch: Vec<_> = entries.iter().map(placeholder).collect();
             let made = batch.create(dir);
             if std::env::var_os("BD_TRACE").is_some() {
