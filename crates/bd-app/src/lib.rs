@@ -6,6 +6,10 @@ mod i18n;
 #[cfg(all(target_os = "macos", feature = "mac-host"))]
 mod mac;
 mod migrate;
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(target_os = "linux")]
+mod onedrive_linux;
 #[cfg(windows)]
 mod onedrive_win;
 mod settings;
@@ -58,6 +62,17 @@ pub fn system_host() -> Result<Arc<dyn Host>, bool> {
         return Err(true);
     }
     match windows::WindowsHost::new() {
+        Ok(host) => Ok(host),
+        Err(_) => Err(false),
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub fn system_host() -> Result<Arc<dyn Host>, bool> {
+    if !linux::claim_single_instance() {
+        return Err(true);
+    }
+    match linux::LinuxHost::new() {
         Ok(host) => Ok(host),
         Err(_) => Err(false),
     }
@@ -234,14 +249,20 @@ pub fn run(host: Arc<dyn Host>, demo: bool) {
             MenuItem::action(t!("menu.quit").into_owned(), Quit),
         ])]);
 
-        if host.quit_on_close() {
-            cx.on_window_closed(|cx, _| {
-                if cx.windows().is_empty() {
-                    cx.quit();
-                }
-            })
-            .detach();
-        }
+        let closing = host.clone();
+        cx.on_window_closed(move |cx, _| {
+            // Asked each time: on Linux it depends on the desktop having a tray.
+            if closing.quit_on_close() && cx.windows().is_empty() {
+                cx.quit();
+            }
+        })
+        .detach();
+        let leaving = host.clone();
+        cx.on_app_quit(move |_| {
+            leaving.stop();
+            async {}
+        })
+        .detach();
         host.clone().ready();
         if !started_in_background() {
             show_window(cx);

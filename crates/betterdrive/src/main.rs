@@ -12,7 +12,7 @@ use bd_store::Store;
 use bd_sync::{observe_remote, Engine, Kind, Plan};
 use clap::{Parser, Subcommand};
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 mod mount;
 
 #[derive(Parser)]
@@ -55,8 +55,8 @@ enum Command {
         #[arg(long)]
         path: String,
     },
-    /// Windows: shows the signed-in OneDrive in File Explorer as on-demand
-    /// files, read-only, until Ctrl-C. Run `scan` first.
+    /// Windows and Linux: shows the signed-in OneDrive as a folder of
+    /// on-demand files, read-only, until Ctrl-C. Run `scan` first.
     Mount {
         /// Folder to use (empty the first time). Default: BetterDrive in the user's folder.
         #[arg(long)]
@@ -67,7 +67,8 @@ enum Command {
         #[arg(long)]
         write_folder: Option<String>,
     },
-    /// Windows: removes the registration made by `mount`. Changes nothing on OneDrive.
+    /// Windows: removes the registration made by `mount`. Linux: takes away
+    /// a folder that a stopped `mount` left behind. Changes nothing on OneDrive.
     Unmount,
     /// Prints what the state database contains.
     Status,
@@ -248,7 +249,7 @@ async fn main() -> Result<()> {
             println!("First children:");
             println!("{}", serde_json::to_string_pretty(&children)?);
         }
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         Command::Mount { folder, write_folder } => {
             let folder = match folder {
                 Some(folder) => folder.clone(),
@@ -258,11 +259,11 @@ async fn main() -> Result<()> {
             };
             mount::run(&dir, &folder, write_folder.as_deref()).await?;
         }
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         Command::Unmount => mount::unmount(&dir)?,
-        #[cfg(not(windows))]
+        #[cfg(not(any(windows, target_os = "linux")))]
         Command::Mount { .. } | Command::Unmount => {
-            anyhow::bail!("this command exists on Windows only (on macOS, use the BetterDrive app)");
+            anyhow::bail!("this command exists on Windows and Linux only (on macOS, use the BetterDrive app)");
         }
         Command::Status => {
             let store = Store::open(&db_path)?;

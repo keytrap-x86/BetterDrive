@@ -3,13 +3,32 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bd_auth::Authenticator;
-use bd_cloudfiles::{Entry, Presentation, Source};
+#[cfg(windows)]
+use bd_cloudfiles::Presentation;
+use bd_cloudfiles::{Entry, Source};
 use bd_ffi::write::{Guard, Op, Plan, WriteError};
 use bd_graph::GraphClient;
 use bd_provider::Provider;
 use bd_store::Store;
 use bd_sync::observe_remote;
 use tokio::sync::Notify;
+
+/// The adapter of this system, serving the folder.
+#[cfg(windows)]
+type Mounted = bd_cloudfiles::Mount;
+#[cfg(target_os = "linux")]
+type Mounted = Arc<bd_fuse::Mount>;
+
+/// What the thread hands back once the folder is served.
+#[cfg(windows)]
+type Started = ();
+#[cfg(target_os = "linux")]
+type Started = Arc<bd_fuse::Mount>;
+
+thread_local! {
+    /// Code of the last refusal met on this thread.
+    static LAST: std::cell::Cell<&'static str> = const { std::cell::Cell::new("") };
+}
 
 /// Children are read from the database this many at a time.
 const PAGE: u32 = 500;
@@ -50,12 +69,14 @@ pub enum Event {
 pub struct Config {
     /// Holds `state.db` and `token.json`.
     pub data_dir: PathBuf,
-    /// The folder shown in File Explorer (empty the first time).
+    /// The folder shown in the file manager (empty the first time; on Linux
+    /// it is a mount point and stays empty on disk).
     pub folder: PathBuf,
     pub write_folder: WriteFolder,
     /// Read OneDrive's changes every 10 s. `false` when someone else keeps
     /// the database up to date and calls [`Engine::signal`] after each read.
     pub poll: bool,
+    /// Windows: the icon of the folder, for example `C:\\path\\app.exe,0`.
     pub icon: String,
     pub on_event: Arc<dyn Fn(Event) + Send + Sync>,
 }
@@ -67,6 +88,8 @@ pub struct Engine {
     nudge: Arc<Notify>,
     thread: Option<std::thread::JoinHandle<()>>,
     folder: PathBuf,
+    #[cfg_attr(windows, allow(dead_code))]
+    started: Started,
 }
 
 impl Engine {
@@ -96,11 +119,12 @@ impl Engine {
             })
             .map_err(|e| e.to_string())?;
         match started.recv() {
-            Ok(Ok(())) => Ok(Self {
+            Ok(Ok(started)) => Ok(Self {
                 stop,
                 nudge,
                 thread: Some(thread),
                 folder,
+                started,
             }),
             Ok(Err(e)) => Err(e),
             Err(_) => Err("the folder service stopped while starting".into()),
@@ -114,6 +138,13 @@ impl Engine {
     /// The database has news from OneDrive: bring the folder in line now.
     pub fn signal(&self) {
         self.nudge.notify_one();
+    }
+
+    /// Linux: frees the disk space of the contents that are safely on
+    /// OneDrive. Returns files and bytes freed.
+    #[cfg(target_os = "linux")]
+    pub fn free_space(&self) -> (u64, u64) {
+        self.started.free_space()
     }
 
     pub fn stop(mut self) {
@@ -168,6 +199,7 @@ impl Drive {
     }
 
     fn fail(&self, e: WriteError) -> String {
+        LAST.set(bd_ffi::write_code(&e));
         *self.last_code.lock().unwrap() = bd_ffi::write_code(&e);
         e.to_string()
     }
@@ -316,6 +348,32 @@ impl Source for Drive {
         )
     }
 
+    fn check_create(&self, parent_id: &str, name: &str) -> Result<(), String> {
+        self.check(Op::CreateFolder {
+            parent: parent_id.to_owned(),
+            name: name.to_owned(),
+        })
+        .map(|_| ())
+    }
+
+    fn check_replace(&self, id: &str) -> Result<(), String> {
+        let op = Op::Replace {
+            id: id.to_owned(),
+            src: PathBuf::new(),
+            base: None,
+        };
+        self.check(op).map(|_| ())
+    }
+
+    fn stays_local(&self, name: &str) -> bool {
+        bd_ffi::write::stays_local(name)
+    }
+
+    fn passing(&self) -> bool {
+        // No network, expired sign-in, busy database: the change waits.
+        matches!(LAST.get(), "network" | "not_signed_in" | "internal")
+    }
+
     fn refused(&self, action: &str, what: &str, reason: &str) {
         let code = std::mem::replace(&mut *self.last_code.lock().unwrap(), "internal");
         // System and temporary files do not deserve an alert.
@@ -346,6 +404,7 @@ fn unix_seconds(iso: &str) -> Option<i64> {
 }
 
 /// How the folder is registered: one registration per signed-in account.
+#[cfg(windows)]
 fn presentation(account: &str, icon: &str) -> Presentation {
     Presentation {
         provider: "BetterDrive".into(),
@@ -384,10 +443,12 @@ fn signed_in(store: &Store) -> Result<(i64, String), String> {
 }
 
 /// Everything that can fail before the folder is served.
-fn prepare(config: &Config) -> Result<(Arc<Drive>, bd_cloudfiles::Mount, Store, GraphClient, i64), String> {
+fn prepare(config: &Config) -> Result<(Arc<Drive>, Mounted, Store, GraphClient, i64), String> {
     let db = config.data_dir.join("state.db");
     let store = Store::open(&db).map_err(|e| e.to_string())?;
     let (drive_id, account) = signed_in(&store)?;
+    #[cfg(not(windows))]
+    let _ = account;
     let provider = Provider::new(store, drive_id);
     let root = provider
         .root()
@@ -411,6 +472,7 @@ fn prepare(config: &Config) -> Result<(Arc<Drive>, bd_cloudfiles::Mount, Store, 
         on_event: config.on_event.clone(),
         last_code: Mutex::new("internal"),
     });
+    #[cfg(windows)]
     let mounted = bd_cloudfiles::mount(
         &config.folder,
         &presentation(&account, &config.icon),
@@ -418,6 +480,17 @@ fn prepare(config: &Config) -> Result<(Arc<Drive>, bd_cloudfiles::Mount, Store, 
         drive.clone(),
     )
     .map_err(|e| e.to_string())?;
+    #[cfg(target_os = "linux")]
+    let mounted = {
+        let options = bd_fuse::Options {
+            folder: config.folder.clone(),
+            data: config.data_dir.join("folder"),
+            root_id: root.id.clone(),
+        };
+        // Remembered so that `unregister` finds the folder again.
+        let _ = std::fs::write(config.data_dir.join(FOLDER_FILE), config.folder.to_string_lossy().as_bytes());
+        Arc::new(bd_fuse::mount(&options, drive.clone())?)
+    };
     // A second connection records OneDrive's changes while the first answers Windows.
     let updates = Store::open(&db).map_err(|e| e.to_string())?;
     Ok((drive, mounted, updates, graph, drive_id))
@@ -425,7 +498,7 @@ fn prepare(config: &Config) -> Result<(Arc<Drive>, bd_cloudfiles::Mount, Store, 
 
 async fn serve(
     config: Config,
-    ready: std::sync::mpsc::Sender<Result<(), String>>,
+    ready: std::sync::mpsc::Sender<Result<Started, String>>,
     stop: Arc<Notify>,
     nudge: Arc<Notify>,
 ) {
@@ -436,7 +509,10 @@ async fn serve(
             return;
         }
     };
+    #[cfg(windows)]
     let _ = ready.send(Ok(()));
+    #[cfg(target_os = "linux")]
+    let _ = ready.send(Ok(mounted.clone()));
     let report = config.on_event.clone();
 
     // The folder may be behind if OneDrive changed while nothing was serving it.
@@ -467,21 +543,30 @@ async fn serve(
                 Err(e) => report(Event::Trouble(format!("OneDrive could not be read: {e}"))),
             }
         }
-        if !refresh && !mounted.is_stale() {
-            continue;
+        #[cfg(windows)]
+        {
+            if !refresh && !mounted.is_stale() {
+                continue;
+            }
+            refresh = false;
+            // The refresh walks the folder: keep it off the async threads.
+            match tokio::task::block_in_place(|| mounted.refresh()) {
+                Ok(done) if done != Default::default() => report(Event::Refreshed(done)),
+                Ok(_) => {}
+                Err(e) => report(Event::Trouble(format!("the folder could not be refreshed: {e}"))),
+            }
         }
-        refresh = false;
-        // The refresh walks the folder: keep it off the async threads.
-        match tokio::task::block_in_place(|| mounted.refresh()) {
-            Ok(done) if done != Default::default() => report(Event::Refreshed(done)),
-            Ok(_) => {}
-            Err(e) => report(Event::Trouble(format!("the folder could not be refreshed: {e}"))),
+        #[cfg(target_os = "linux")]
+        if std::mem::take(&mut refresh) {
+            // Folders are listed from the database: forgetting what was listed is enough.
+            mounted.refresh();
         }
     }
     drop(mounted);
 }
 
 /// Is a folder registered with Windows for the signed-in account?
+#[cfg(windows)]
 pub fn is_registered(data_dir: &Path) -> bool {
     let Ok(store) = Store::open(&data_dir.join("state.db")) else {
         return false;
@@ -494,10 +579,32 @@ pub fn is_registered(data_dir: &Path) -> bool {
 
 /// Removes the folder's registration with Windows. Files already downloaded
 /// become ordinary files, the others leave the folder. Nothing changes on OneDrive.
+#[cfg(windows)]
 pub fn unregister(data_dir: &Path) -> Result<(), String> {
     let store = Store::open(&data_dir.join("state.db")).map_err(|e| e.to_string())?;
     let (_, account) = signed_in(&store)?;
     bd_cloudfiles::unregister(&presentation(&account, "")).map_err(|e| e.to_string())
+}
+
+/// Holds the path of the folder last served.
+#[cfg(target_os = "linux")]
+const FOLDER_FILE: &str = "folder-path";
+
+/// Was a folder served from this data folder?
+#[cfg(target_os = "linux")]
+pub fn is_registered(data_dir: &Path) -> bool {
+    data_dir.join(FOLDER_FILE).exists()
+}
+
+/// Takes the folder away if a stopped program left it mounted, and forgets
+/// it. What was read and what waits to be sent stay in the data folder.
+/// Nothing changes on OneDrive.
+#[cfg(target_os = "linux")]
+pub fn unregister(data_dir: &Path) -> Result<(), String> {
+    let note = data_dir.join(FOLDER_FILE);
+    let folder = std::fs::read_to_string(&note).map_err(|_| "no folder is served from here".to_string())?;
+    bd_fuse::release(Path::new(folder.trim()));
+    std::fs::remove_file(note).map_err(|e| e.to_string())
 }
 
 #[cfg(test)]

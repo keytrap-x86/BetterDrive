@@ -19,5 +19,5 @@ tracing-subscriber.workspace = true
 dirs = "5"
 memory-stats = "1"
 
-[target.'cfg(windows)'.dependencies]
+[target.'cfg(any(windows, target_os = "linux"))'.dependencies]
 bd-mount = { path = "../bd-mount" }

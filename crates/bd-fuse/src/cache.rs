@@ -210,10 +210,6 @@ impl Content {
         let _ = std::fs::remove_file(self.note());
         Ok(())
     }
-
-    pub fn modified(&self) -> Option<std::time::SystemTime> {
-        self.file.metadata().ok()?.modified().ok()
-    }
 }
 
 fn open(path: &Path) -> std::io::Result<File> {
@@ -321,11 +317,6 @@ impl Cache {
         let content = Arc::new(Mutex::new(content));
         live.insert(entry.id.clone(), content.clone());
         Ok(content)
-    }
-
-    /// The content of this file if it is open or modified here.
-    pub fn live(&self, id: &str) -> Option<Arc<Mutex<Content>>> {
-        self.live.lock().ok()?.get(id).cloned()
     }
 
     /// Size and date of this file if it is modified here. Never waits for

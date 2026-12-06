@@ -3,9 +3,9 @@ name = "bd-mount"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Windows: serves the signed-in OneDrive in File Explorer from the engine's database (used by the app and the command-line tool)"
+description = "Windows and Linux: serves the signed-in OneDrive as a folder from the engine's database (used by the app and the command-line tool)"
 
-[target.'cfg(windows)'.dependencies]
+[target.'cfg(any(windows, target_os = "linux"))'.dependencies]
 bd-cloudfiles = { path = "../bd-cloudfiles" }
 bd-ffi = { path = "../bd-ffi" }
 bd-provider.workspace = true
@@ -16,3 +16,6 @@ bd-sync.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 chrono = { version = "0.4", default-features = false, features = ["std"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+bd-fuse = { path = "../bd-fuse" }

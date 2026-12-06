@@ -1,4 +1,5 @@
-//! `mount`: the signed-in OneDrive as on-demand files in File Explorer.
+//! `mount`: the signed-in OneDrive as a folder of on-demand files (File
+//! Explorer on Windows, a FUSE mount on Linux).
 //! The work is done by `bd-mount`, as in the app; this prints what happens.
 
 use std::path::Path;
@@ -29,7 +30,7 @@ pub async fn run(data_dir: &Path, folder: &Path, write_folder: Option<&str>) -> 
         icon: r"%SystemRoot%\system32\imageres.dll,-1043".into(),
         on_event: Arc::new(print),
     };
-    // Starting waits for Windows: keep it off the async threads.
+    // Starting waits for the system: keep it off the async threads.
     let engine = tokio::task::block_in_place(|| Engine::start(config)).map_err(|e| anyhow!(e))?;
     println!("OneDrive is available in {}.", engine.folder().display());
     match write_folder {
@@ -39,13 +40,19 @@ pub async fn run(data_dir: &Path, folder: &Path, write_folder: Option<&str>) -> 
     println!("Files are downloaded when opened. Press Ctrl-C to stop.");
     tokio::signal::ctrl_c().await?;
     tokio::task::block_in_place(|| engine.stop());
+    #[cfg(windows)]
     println!("Stopped. The folder stays; files not yet downloaded open again after the next `mount`.");
+    #[cfg(not(windows))]
+    println!("Stopped. The folder is empty until the next `mount`; what was downloaded is kept.");
     Ok(())
 }
 
-/// Removes the folder's registration with Windows. Nothing changes on OneDrive.
+/// Removes the folder's registration with the system. Nothing changes on OneDrive.
 pub fn unmount(data_dir: &Path) -> Result<()> {
     bd_mount::unregister(data_dir).map_err(|e| anyhow!(e))?;
+    #[cfg(windows)]
     println!("Registration removed. Downloaded files stay as ordinary files; the others are gone from the folder.");
+    #[cfg(not(windows))]
+    println!("The folder is no longer served.");
     Ok(())
 }

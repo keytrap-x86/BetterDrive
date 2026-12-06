@@ -1,5 +1,5 @@
-//! BetterDrive for Windows, and on other systems the window alone, for
-//! development (no system services behind it).
+//! BetterDrive for Windows and Linux, and on other systems the window
+//! alone, for development (no system services behind it).
 //!
 //!   betterdrive-app --demo            sample state, no engine
 //!   BD_DATA=folder betterdrive-app    data folder of the command-line tool
@@ -16,7 +16,7 @@ fn main() {
     if bd_app::run_helper() {
         return;
     }
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     if !demo && std::env::var_os("BD_DATA").is_none() {
         match bd_app::system_host() {
             Ok(host) => bd_app::run(host, false),

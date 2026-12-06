@@ -85,6 +85,12 @@ pub enum Op {
     },
 }
 
+/// Is this the name of a file that is never sent: system and temporary
+/// files (.DS_Store, ._x, ~$x…) and the person's exclusions?
+pub fn stays_local(name: &str) -> bool {
+    is_ignored(name) || name.starts_with("._") || crate::prefs::current().excludes(name)
+}
+
 /// A checked write, ready to go. Checking and recording touch the
 /// database; sending does not need it: several uploads can therefore
 /// happen at the same time.
@@ -169,7 +175,7 @@ impl Guard<'_> {
 
     fn free_name(&self, parent: &str, name: &str, except: Option<&str>) -> Result<()> {
         // System and temporary files (.DS_Store, ._x, ~$x…): never sent.
-        if is_ignored(name) || name.starts_with("._") || crate::prefs::current().excludes(name) {
+        if stays_local(name) {
             return Err(WriteError::Ignored(name.to_owned()));
         }
         if let Some(p) = check_name(name) {

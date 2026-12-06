@@ -114,6 +114,8 @@ pub trait Host: Send + Sync + 'static {
     fn set_menu_labels(&self, _labels: &MenuLabels) {}
     /// The app has launched: the system can install its menu bar icon.
     fn ready(self: std::sync::Arc<Self>) {}
+    /// The app is quitting: stop serving what must not outlive it.
+    fn stop(&self) {}
     /// Quit when the window closes? Not where the app lives in the menu bar.
     fn quit_on_close(&self) -> bool {
         false
