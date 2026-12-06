@@ -772,7 +772,6 @@ name = "bd-cloudfiles"
 version = "0.1.6"
 dependencies = [
  "cloud-filter",
- "windows-sys 0.61.2",
 ]
 
 [[package]]

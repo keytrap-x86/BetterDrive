@@ -1,6 +1,6 @@
 //! The Cloud Files side: registration, placeholders, downloads.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::os::windows::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -10,7 +10,7 @@ use cloud_filter::error::{CResult, CloudErrorKind};
 use cloud_filter::filter::{info, ticket, Request, StateWatchEvent, SyncFilter};
 use cloud_filter::metadata::Metadata;
 use cloud_filter::placeholder::{ConvertOptions, Placeholder, UpdateOptions};
-use cloud_filter::placeholder_create_info::PlaceholderCreateInfo;
+use cloud_filter::placeholder_create_info::{BatchCreate as _, PlaceholderCreateInfo};
 use cloud_filter::root::{
     Connection, HydrationType, PopulationType, SecurityId, Session, SyncRootId, SyncRootIdBuilder, SyncRootInfo,
 };
@@ -53,6 +53,68 @@ fn system<E: std::fmt::Display>(step: &'static str) -> impl FnOnce(E) -> Error {
 pub struct Mount {
     connection: Connection<Filter>,
     path: PathBuf,
+    /// Tells the thread that fills folders ahead to stop.
+    stop: Arc<AtomicBool>,
+}
+
+impl Drop for Mount {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+    }
+}
+
+/// Folders created by a refresh, waiting to be filled ahead.
+type Unfilled = Arc<Mutex<VecDeque<(PathBuf, Entry)>>>;
+
+/// Fills the folders before anyone opens them, as OneDrive does: File
+/// Explorer decides when it opens a folder whether to show the cloud status
+/// of its items, and shows none for a folder whose content only arrives
+/// while it is being opened. Only names, sizes and dates are written, never
+/// a file's content. Folders Windows asks for in the meantime are answered
+/// as before. Runs on its own thread until the folder stops being served.
+fn fill_ahead(root: PathBuf, root_id: String, source: Arc<dyn Source>, unfilled: Unfilled, stop: Arc<AtomicBool>) {
+    let fill = |dir: &Path, id: &str, own: Option<&Entry>, queue: &mut VecDeque<(PathBuf, Entry)>| {
+        let Ok(entries) = source.children(id) else { return };
+        if !listed(dir) {
+            let mut batch: Vec<_> = entries.iter().map(placeholder).collect();
+            if batch.create(dir).is_err() {
+                // Some were there already: the others one by one.
+                for entry in &entries {
+                    if std::fs::symlink_metadata(dir.join(&entry.name)).is_err() {
+                        let _ = placeholder(entry).create(dir);
+                    }
+                }
+            }
+            // The folder is complete: Windows need not ask for its content.
+            if let Some(own) = own {
+                let _ = Placeholder::open(dir).and_then(|mut folder| {
+                    let blob = mark(own);
+                    let options = UpdateOptions::default().blob(&blob).mark_in_sync().has_no_children();
+                    folder.update(options, None).map(|_| ())
+                });
+            }
+        }
+        for entry in entries.into_iter().filter(|entry| entry.is_folder) {
+            queue.push_back((dir.join(&entry.name), entry));
+        }
+    };
+    let mut queue = VecDeque::new();
+    fill(&root, &root_id, None, &mut queue);
+    loop {
+        if stop.load(Ordering::SeqCst) {
+            return;
+        }
+        let next = queue.pop_front().or_else(|| unfilled.lock().unwrap().pop_front());
+        match next {
+            Some((dir, entry)) => {
+                fill(&dir, &entry.id, Some(&entry), &mut queue);
+                // Leaves the disk and the processor to whoever is working.
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            // Everything is filled: wait for folders a refresh brings.
+            None => std::thread::sleep(std::time::Duration::from_secs(2)),
+        }
+    }
 }
 
 impl Mount {
@@ -135,10 +197,20 @@ pub fn mount(path: &Path, presentation: &Presentation, root_id: &str, source: Ar
         )
         .map_err(system("registering the folder"))?;
     }
+    let unfilled = Unfilled::default();
+    let stop = Arc::new(AtomicBool::new(false));
+    let ahead = (
+        path.to_owned(),
+        root_id.to_owned(),
+        source.clone(),
+        unfilled.clone(),
+        stop.clone(),
+    );
     let filter = Filter {
         source,
         root_id: root_id.to_owned(),
         root: path.to_owned(),
+        unfilled,
         own: Mutex::new(HashSet::new()),
         pending: Mutex::new(HashMap::new()),
         stale: AtomicBool::new(false),
@@ -149,34 +221,12 @@ pub fn mount(path: &Path, presentation: &Presentation, root_id: &str, source: Ar
     let connection = Session::new()
         .connect(path, filter)
         .map_err(system("connecting to the folder"))?;
+    std::thread::spawn(move || fill_ahead(ahead.0, ahead.1, ahead.2, ahead.3, ahead.4));
     Ok(Mount {
         connection,
         path: path.to_owned(),
+        stop,
     })
-}
-
-/// Asks File Explorer to read a folder again, shortly after Windows has
-/// taken what was just given for it. Off the calling thread: Windows waits
-/// for the answer to its request.
-fn tell_shell(folder: PathBuf) {
-    use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::UI::Shell::{SHChangeNotify, SHCNE_UPDATEDIR, SHCNF_PATHW};
-    std::thread::spawn(move || {
-        let wide: Vec<u16> = folder.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
-        // Twice: a large folder takes Windows a moment to finish.
-        for wait in [300, 1500] {
-            std::thread::sleep(std::time::Duration::from_millis(wait));
-            // SAFETY: a NUL-terminated path that lives through the call.
-            unsafe {
-                SHChangeNotify(
-                    SHCNE_UPDATEDIR as _,
-                    SHCNF_PATHW,
-                    wide.as_ptr().cast(),
-                    std::ptr::null(),
-                )
-            };
-        }
-    });
 }
 
 /// Is the folder of this presentation registered with Windows?
@@ -464,7 +514,16 @@ fn reconcile(dir: &Path, folder_id: &str, filter: &Filter, done: &mut Refreshed)
             }
         }
         match placeholder(entry).create(dir) {
-            Ok(_) => done.created += 1,
+            Ok(_) => {
+                done.created += 1;
+                if entry.is_folder {
+                    filter
+                        .unfilled
+                        .lock()
+                        .unwrap()
+                        .push_back((dir.join(&entry.name), entry.clone()));
+                }
+            }
             Err(e) => {
                 filter.note(format!("creating {} in {}: {e}", entry.name, dir.display()));
                 done.skipped += 1
@@ -491,6 +550,8 @@ struct Filter {
     source: Arc<dyn Source>,
     root_id: String,
     root: PathBuf,
+    /// Folders a refresh created, for the thread that fills folders ahead.
+    unfilled: Unfilled,
     /// Items a refresh is changing right now: those changes come from the
     /// source and must never be sent back to it.
     own: Mutex<HashSet<String>>,
@@ -805,10 +866,6 @@ impl SyncFilter for Filter {
                 return Err(CloudErrorKind::Unsuccessful);
             }
         }
-        // Explorer listed the folder before its content had its cloud
-        // state: without this it shows no status until the folder is
-        // opened again.
-        tell_shell(request.path());
         Ok(())
     }
 

@@ -223,6 +223,21 @@ fn apply_brand(cx: &mut App) {
     });
 }
 
+/// Quits now: the windows close first, and a folder service that is busy
+/// (a long pass over a large folder, a slow answer from OneDrive) cannot keep
+/// the app on screen. What it was doing is picked up at the next start.
+fn quit(cx: &mut App) {
+    for window in cx.windows() {
+        let _ = window.update(cx, |_, window, _| window.remove_window());
+    }
+    std::thread::spawn(|| {
+        std::thread::sleep(std::time::Duration::from_secs(3));
+        std::process::exit(0);
+    });
+    cx.global::<Shell>().accounts.read(cx).stop(cx);
+    cx.quit();
+}
+
 fn show_window(cx: &mut App) {
     let shell = cx.global::<Shell>();
     let accounts = shell.accounts.clone();
@@ -288,14 +303,14 @@ pub fn run(host: Arc<dyn Host>, demo: bool) {
                         let state = cx.global::<Shell>().accounts.read(cx).shown();
                         state.update(cx, |state, cx| state.open_folder(cx));
                     }
-                    Command::Quit => cx.quit(),
+                    Command::Quit => quit(cx),
                 });
             }
         })
         .detach();
 
         // App menu and the usual shortcuts.
-        cx.on_action(|_: &Quit, cx| cx.quit());
+        cx.on_action(|_: &Quit, cx| quit(cx));
         cx.on_action(|_: &ShowMain, cx| show_window(cx));
         cx.bind_keys([
             KeyBinding::new("cmd-q", Quit, None),
@@ -311,7 +326,7 @@ pub fn run(host: Arc<dyn Host>, demo: bool) {
         cx.on_window_closed(move |cx, _| {
             // Asked each time: on Linux it depends on the desktop having a tray.
             if closing.quit_on_close() && cx.windows().is_empty() {
-                cx.quit();
+                quit(cx);
             }
         })
         .detach();

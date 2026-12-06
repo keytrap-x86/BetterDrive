@@ -7,4 +7,3 @@ description = "Windows adapter: the OneDrive tree as on-demand files in File Exp
 
 [target.'cfg(windows)'.dependencies]
 cloud-filter = "0.1"
-windows-sys = { version = "0.61", features = ["Win32_UI_Shell"] }

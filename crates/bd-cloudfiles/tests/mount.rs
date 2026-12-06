@@ -298,6 +298,23 @@ fn a_folder_is_listed_downloaded_on_read_and_follows_the_source() {
     let mounted = mount(&root, &presentation, "root", source.clone()).expect("mount");
     assert_eq!(mounted.path(), root);
 
+    // Folders are filled ahead, before anyone opens them: File Explorer only
+    // shows the cloud status in a folder that already had its content.
+    // (This process is the provider: its own look does not ask for anything.)
+    let ahead = root.join("Docs").join("note é.md");
+    for _ in 0..100 {
+        if std::fs::symlink_metadata(&ahead).is_ok() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    assert!(std::fs::symlink_metadata(&ahead).is_ok(), "Docs was not filled ahead");
+    let docs = std::fs::symlink_metadata(root.join("Docs")).unwrap();
+    println!(
+        "Docs after filling ahead: attributes {:#x} (0x40000 = still to be listed)",
+        std::os::windows::fs::MetadataExt::file_attributes(&docs)
+    );
+
     // Listing creates the placeholders, without reading any content.
     assert_eq!(names(&root, &out, ""), ["big.bin", "Docs", "hello.txt"]);
     assert_eq!(

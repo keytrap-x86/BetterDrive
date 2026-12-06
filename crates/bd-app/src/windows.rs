@@ -198,6 +198,12 @@ impl Host for WindowsHost {
         }
     }
 
+    fn stop(&self) {
+        // The icon goes at once: left to the end of the process it would stay
+        // in the notification area until the pointer passes over it.
+        TRAY.with_borrow_mut(|tray| *tray = None);
+    }
+
     fn folder_enabled(&self) -> Option<bool> {
         Some(self.enabled.load(Ordering::Relaxed))
     }
