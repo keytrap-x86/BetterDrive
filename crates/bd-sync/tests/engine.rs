@@ -1,4 +1,4 @@
-//! Tests du moteur contre un OneDrive simulé et un vrai dossier temporaire.
+//! Engine tests against a simulated OneDrive and a real temporary folder.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -25,7 +25,7 @@ impl Harness {
     fn new() -> Self {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().join("OneDrive");
-        let trash = tmp.path().join("corbeille");
+        let trash = tmp.path().join("trash");
         std::fs::create_dir_all(&root).unwrap();
         let store = Store::open_in_memory().unwrap();
         let acc = store.upsert_account(AccountKind::Personal, None, "test@example.invalid").unwrap();
@@ -38,7 +38,7 @@ impl Harness {
         &mut self.engine.remote
     }
 
-    /// Écrit un fichier local avec une date de modification toujours différente.
+    /// Writes a local file with a modification date that always differs.
     fn write_local(&mut self, rel: &str, content: &[u8]) {
         let path = self.root.join(rel);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -77,11 +77,11 @@ impl Harness {
     async fn sync_once(&mut self) -> SyncReport {
         match self.engine.sync_once().await {
             Ok(r) => r,
-            Err(e) => panic!("erreur du moteur : {e}\nen attente :\n  {}", self.engine.pending().unwrap().join("\n  ")),
+            Err(e) => panic!("engine error: {e}\npending:\n  {}", self.engine.pending().unwrap().join("\n  ")),
         }
     }
 
-    /// Synchronise jusqu'à ce qu'il n'y ait plus rien à faire ; renvoie le cumul.
+    /// Syncs until there is nothing left to do; returns the running total.
     async fn sync(&mut self) -> SyncReport {
         let mut total = SyncReport::default();
         for _ in 0..12 {
@@ -104,7 +104,7 @@ impl Harness {
             }
         }
         panic!(
-            "pas de point fixe après 12 passes\nlocal  : {:?}\ndistant : {:?}\nen attente :\n  {}",
+            "no fixed point after 12 passes\nlocal : {:?}\nremote: {:?}\npending:\n  {}",
             keys(&self.local_tree()),
             keys(&self.engine.remote.snapshot()),
             self.engine.pending().unwrap().join("\n  ")
@@ -114,8 +114,8 @@ impl Harness {
     fn assert_same(&self) {
         let local = self.local_tree();
         let remote = self.engine.remote.snapshot();
-        assert_eq!(keys(&local), keys(&remote), "les deux arbres n'ont pas les mêmes chemins");
-        assert_eq!(local, remote, "les contenus diffèrent");
+        assert_eq!(keys(&local), keys(&remote), "the two trees do not have the same paths");
+        assert_eq!(local, remote, "contents differ");
     }
 }
 
@@ -137,7 +137,7 @@ async fn first_sync_downloads_then_nothing_to_do() {
     assert_eq!((r.downloaded, r.folders_created_local), (2, 1));
     h.assert_same();
     let again = h.sync_once().await;
-    assert_eq!(again, SyncReport::default(), "une seconde passe ne fait rien");
+    assert_eq!(again, SyncReport::default(), "a second pass does nothing");
 }
 
 #[tokio::test]
@@ -174,7 +174,7 @@ async fn remote_changes_come_down_and_deletions_go_to_trash() {
     let r = h.sync().await;
     assert_eq!(r.deleted_local, 1);
     h.assert_same();
-    assert!(h.trash_contents().contains(&b"v2".to_vec()), "le fichier retiré est dans la corbeille");
+    assert!(h.trash_contents().contains(&b"v2".to_vec()), "the removed file is in the trash");
 }
 
 #[tokio::test]
@@ -192,14 +192,14 @@ async fn edits_on_both_sides_keep_both_versions() {
     let mut h = Harness::new();
     let a = h.remote().put_file(ROOT, "rapport.docx", b"base").unwrap();
     h.sync().await;
-    h.remote().write(&a, b"version du serveur").unwrap();
+    h.remote().write(&a, b"server version").unwrap();
     h.write_local("rapport.docx", b"version locale");
     let r = h.sync().await;
     assert_eq!(r.conflicts, 1);
     h.assert_same();
     let tree = h.local_tree();
-    assert_eq!(tree["rapport.docx"].as_deref(), Some(&b"version du serveur"[..]));
-    assert_eq!(tree["rapport (conflit PC).docx"].as_deref(), Some(&b"version locale"[..]));
+    assert_eq!(tree["rapport.docx"].as_deref(), Some(&b"server version"[..]));
+    assert_eq!(tree["rapport (conflict PC).docx"].as_deref(), Some(&b"version locale"[..]));
 }
 
 #[tokio::test]
@@ -221,7 +221,7 @@ async fn edit_beats_delete_in_both_directions() {
     let b = h.remote().put_file(ROOT, "b.txt", b"b0").unwrap();
     h.sync().await;
 
-    // a : modifié ici, supprimé là-bas. b : supprimé ici, modifié là-bas.
+    // a: modified here, deleted there. b: deleted here, modified there.
     h.write_local("a.txt", b"a1 local");
     h.remote().remove(&a).unwrap();
     std::fs::remove_file(h.root.join("b.txt")).unwrap();
@@ -251,7 +251,7 @@ async fn remote_folder_rename_moves_files_without_downloading() {
 
 #[tokio::test]
 async fn existing_identical_files_are_adopted_without_transfer() {
-    // Reprise d'un dossier déjà synchronisé par un autre client.
+    // Taking over a folder already synced by another client.
     let mut h = Harness::new();
     let docs = h.remote().put_folder(ROOT, "Docs").unwrap();
     h.remote().put_file(&docs, "a.txt", b"alpha").unwrap();
@@ -259,8 +259,8 @@ async fn existing_identical_files_are_adopted_without_transfer() {
     h.write_local("Docs/a.txt", b"alpha");
     h.write_local("Docs/b.txt", b"beta modifiee hors ligne");
     let r = h.sync().await;
-    assert_eq!(r.downloaded, 1, "seule la version distante de b est téléchargée");
-    assert_eq!(r.conflicts, 1, "la version locale de b est gardée à côté");
+    assert_eq!(r.downloaded, 1, "only the remote version of b is downloaded");
+    assert_eq!(r.conflicts, 1, "the local version of b is kept next to it");
     h.assert_same();
     assert_eq!(contents(&h.local_tree()).len(), 3);
 }
@@ -274,10 +274,10 @@ async fn new_file_in_a_folder_deleted_on_the_other_side_survives() {
     h.remote().put_file(&g, "ancien.txt", b"ancien g").unwrap();
     h.sync().await;
 
-    // F supprimé côté serveur pendant qu'un fichier y est créé localement.
+    // F deleted on the server while a file is created in it locally.
     h.remote().remove(&f).unwrap();
     h.write_local("F/nouveau.txt", b"nouveau local");
-    // G supprimé localement pendant qu'un fichier y est créé côté serveur.
+    // G deleted locally while a file is created in it on the server.
     std::fs::remove_dir_all(h.root.join("G")).unwrap();
     h.remote().put_file(&g, "nouveau.txt", b"nouveau distant").unwrap();
 
@@ -315,7 +315,7 @@ async fn local_rename_is_one_move_and_keeps_the_remote_identity() {
     let r = h.sync().await;
     assert_eq!((r.moved_remote, r.uploaded, r.deleted_remote, r.downloaded), (1, 0, 0, 0));
     h.assert_same();
-    assert_eq!(h.remote().id_at("Archives/b.txt").as_deref(), Some(a.as_str()), "même élément côté serveur");
+    assert_eq!(h.remote().id_at("Archives/b.txt").as_deref(), Some(a.as_str()), "same item on the server");
 }
 
 #[tokio::test]
@@ -328,7 +328,7 @@ async fn local_folder_rename_moves_the_whole_tree_without_transfer() {
 
     std::fs::rename(h.root.join("Docs"), h.root.join("Papiers")).unwrap();
     let r = h.sync().await;
-    assert_eq!(r.moved_remote, 1, "un seul déplacement pour tout le dossier");
+    assert_eq!(r.moved_remote, 1, "a single move for the whole folder");
     assert_eq!((r.uploaded, r.downloaded, r.deleted_remote, r.folders_created_remote), (0, 0, 0, 0));
     h.assert_same();
     assert_eq!(h.remote().id_at("Papiers").as_deref(), Some(docs.as_str()));
@@ -341,14 +341,14 @@ async fn file_moved_into_a_new_folder_of_the_same_name_keeps_its_identity() {
     let projet = h.remote().put_file(ROOT, "Projet", b"le contenu").unwrap();
     h.sync().await;
 
-    // « Projet » devient « Projet/Projet ».
+    // “Projet” becomes “Projet/Projet”.
     std::fs::rename(h.root.join("Projet"), h.root.join("tmp")).unwrap();
     std::fs::create_dir(h.root.join("Projet")).unwrap();
     std::fs::rename(h.root.join("tmp"), h.root.join("Projet/Projet")).unwrap();
     let r = h.sync().await;
     assert_eq!((r.uploaded, r.deleted_remote, r.downloaded, r.conflicts), (0, 0, 0, 0));
     h.assert_same();
-    assert_eq!(h.remote().id_at("Projet/Projet").as_deref(), Some(projet.as_str()), "même élément côté serveur");
+    assert_eq!(h.remote().id_at("Projet/Projet").as_deref(), Some(projet.as_str()), "same item on the server");
 }
 
 #[tokio::test]
@@ -373,7 +373,7 @@ async fn unrecognised_rename_uploads_the_new_copy_before_deleting_the_old_one() 
     h.remote().put_file(ROOT, "a.txt", b"alpha").unwrap();
     h.sync().await;
 
-    // Modifié et renommé entre deux parcours : ce n'est plus reconnu comme un renommage.
+    // Modified and renamed between two scans: no longer recognised as a rename.
     std::fs::remove_file(h.root.join("a.txt")).unwrap();
     std::fs::write(h.root.join("z.txt"), b"alpha, version longue").unwrap();
     h.remote().log.clear();
@@ -383,7 +383,7 @@ async fn unrecognised_rename_uploads_the_new_copy_before_deleting_the_old_one() 
     h.assert_same();
 }
 
-// Windows refuse lui-même de créer ces noms : le cas ne se présente que sous Unix.
+// Windows itself refuses to create these names: the case only arises on Unix.
 #[cfg(unix)]
 #[tokio::test]
 async fn names_refused_by_onedrive_are_reported_and_left_alone() {
@@ -403,15 +403,15 @@ async fn names_refused_by_onedrive_are_reported_and_left_alone() {
     let blocked: Vec<String> = h.engine.blocked().iter().map(|(p, why)| format!("{p} : {why}")).collect();
     assert_eq!(
         blocked,
-        vec!["CON : nom réservé", "fin. : point à la fin du nom", "quoi?.txt : caractère interdit « ? »"]
+        vec!["CON : reserved name", "fin. : trailing dot in the name", "quoi?.txt : character “?” not allowed"]
     );
     assert_eq!(keys(&h.engine.remote.snapshot()), vec!["bon.txt", "ok.txt"]);
-    // Rien n'a été renommé ni déplacé sur le disque.
+    // Nothing was renamed or moved on disk.
     for kept in ["quoi?.txt", "fin.", "CON/dedans.txt", "~$verrou.docx"] {
         assert!(h.root.join(kept).exists(), "{kept}");
     }
 
-    // L'utilisateur corrige le nom : l'élément part normalement.
+    // The user fixes the name: the item goes out normally.
     std::fs::rename(h.root.join("quoi?.txt"), h.root.join("quoi.txt")).unwrap();
     std::fs::rename(h.root.join("CON"), h.root.join("Console")).unwrap();
     let r = h.sync().await;
@@ -419,7 +419,7 @@ async fn names_refused_by_onedrive_are_reported_and_left_alone() {
     assert_eq!(keys(&h.engine.remote.snapshot()), vec!["Console", "Console/dedans.txt", "bon.txt", "ok.txt", "quoi.txt"]);
 }
 
-// Windows refuse lui-même de créer ces noms : le cas ne se présente que sous Unix.
+// Windows itself refuses to create these names: the case only arises on Unix.
 #[cfg(unix)]
 #[tokio::test]
 async fn renaming_to_a_refused_name_keeps_the_server_copy() {
@@ -430,7 +430,7 @@ async fn renaming_to_a_refused_name_keeps_the_server_copy() {
     std::fs::rename(h.root.join("a.txt"), h.root.join("a:b.txt")).unwrap();
     let r = h.sync().await;
     assert_eq!((r.moved_remote, r.deleted_remote, r.uploaded, r.blocked), (0, 0, 0, 1));
-    assert_eq!(h.remote().id_at("a.txt").as_deref(), Some(a.as_str()), "le serveur garde l'ancien nom");
+    assert_eq!(h.remote().id_at("a.txt").as_deref(), Some(a.as_str()), "the server keeps the old name");
     assert!(h.root.join("a:b.txt").exists());
 
     std::fs::rename(h.root.join("a:b.txt"), h.root.join("b.txt")).unwrap();
@@ -452,7 +452,7 @@ async fn names_differing_only_by_case_are_reported() {
     assert_eq!((r.uploaded, r.conflicts, r.blocked), (0, 0, 1));
     assert_eq!(
         h.engine.blocked().get("Rapport.txt").map(|p| p.to_string()).as_deref(),
-        Some("un autre élément du dossier porte le même nom, aux majuscules près")
+        Some("another item of the folder has the same name, ignoring case")
     );
     assert_eq!(std::fs::read(h.root.join("rapport.txt")).unwrap(), b"minuscules");
     assert_eq!(std::fs::read(h.root.join("Rapport.txt")).unwrap(), b"majuscule");
@@ -472,11 +472,11 @@ async fn preview_describes_the_sync_and_changes_nothing() {
     h.sync().await;
     let _ = keep;
 
-    // Côté serveur.
+    // Server side.
     h.remote().remove(&gone).unwrap();
     h.remote().write(&edited, b"v2 plus longue").unwrap();
     h.remote().put_file(ROOT, "nouveau-distant.txt", b"12345").unwrap();
-    // Côté local.
+    // Local side.
     std::fs::write(h.root.join("nouveau-local.txt"), b"1234567").unwrap();
     std::fs::rename(h.root.join("renomme.txt"), h.root.join("nouveau-nom.txt")).unwrap();
     std::fs::remove_file(h.root.join("efface.txt")).unwrap();
@@ -487,10 +487,10 @@ async fn preview_describes_the_sync_and_changes_nothing() {
     h.remote().log.clear();
     let plan = h.engine.preview().await.unwrap();
 
-    assert_eq!(h.local_tree(), local_before, "le dossier local n'a pas bougé");
-    assert_eq!(h.engine.remote.snapshot(), remote_before, "le serveur n'a pas bougé");
+    assert_eq!(h.local_tree(), local_before, "the local folder did not change");
+    assert_eq!(h.engine.remote.snapshot(), remote_before, "the server did not change");
     assert!(h.remote().log.is_empty());
-    assert_eq!(plan.count(Kind::Download), 2, "modif.txt et nouveau-distant.txt");
+    assert_eq!(plan.count(Kind::Download), 2, "modif.txt and nouveau-distant.txt");
     assert_eq!(plan.totals[&Kind::Download].bytes, 14 + 5);
     assert_eq!(plan.count(Kind::Upload), 1);
     assert_eq!(plan.samples[&Kind::Upload], vec!["nouveau-local.txt"]);
@@ -501,14 +501,14 @@ async fn preview_describes_the_sync_and_changes_nothing() {
     assert_eq!(plan.count(Kind::Conflict), 0);
     assert_eq!(plan.blocked.keys().collect::<Vec<_>>(), vec!["mon_vti_fichier"]);
 
-    // La vraie synchronisation fait ensuite ce que l'aperçu annonçait.
+    // The real sync then does what the preview announced.
     let r = h.sync().await;
     assert_eq!(
         (r.downloaded, r.uploaded, r.moved_remote, r.deleted_local, r.deleted_remote, r.conflicts, r.blocked),
         (2, 1, 1, 1, 1, 0, 1)
     );
     let again = h.engine.preview().await.unwrap();
-    assert!(again.totals.is_empty(), "plus rien à faire : {:?}", again.totals);
+    assert!(again.totals.is_empty(), "nothing left to do: {:?}", again.totals);
 }
 
 #[tokio::test]
@@ -518,14 +518,14 @@ async fn preview_of_a_folder_already_in_place_only_compares() {
     let docs = h.remote().put_folder(ROOT, "Docs").unwrap();
     h.remote().put_file(&docs, "a.txt", b"alpha").unwrap();
     h.remote().put_file(&docs, "b.txt", b"beta").unwrap();
-    // Le dossier a déjà été synchronisé par le client officiel.
+    // The folder was already synced by the official client.
     std::fs::create_dir_all(h.root.join("Docs")).unwrap();
     std::fs::write(h.root.join("Docs/a.txt"), b"alpha").unwrap();
     std::fs::write(h.root.join("Docs/b.txt"), b"beta").unwrap();
 
     let plan = h.engine.preview().await.unwrap();
     assert_eq!(plan.count(Kind::Compare), 2);
-    assert_eq!(plan.totals.len(), 1, "aucun transfert annoncé : {:?}", plan.totals);
+    assert_eq!(plan.totals.len(), 1, "no transfer announced: {:?}", plan.totals);
 }
 
 #[tokio::test]
@@ -540,40 +540,40 @@ async fn a_folder_that_cannot_be_read_is_never_taken_for_a_deletion() {
     h.sync().await;
     let remote_before = h.engine.remote.snapshot();
 
-    // « Docs » ne répond plus (délai dépassé d'un File Provider, droits…).
+    // “Docs” no longer answers (File Provider timeout, permissions…).
     h.engine.simulate_unreadable = vec![h.root.join("Docs")];
     h.remote().log.clear();
 
     let plan = h.engine.preview().await.unwrap();
     assert_eq!(plan.unreadable.keys().collect::<Vec<_>>(), vec!["Docs"]);
-    assert_eq!(plan.count(Kind::DeleteRemote), 0, "rien n'est annoncé comme supprimé");
+    assert_eq!(plan.count(Kind::DeleteRemote), 0, "nothing is announced as deleted");
     assert!(plan.totals.is_empty(), "{:?}", plan.totals);
 
-    // La vraie synchronisation refuse de partir, sans avoir rien fait.
+    // The real sync refuses to start, having done nothing.
     let err = h.engine.sync_once().await.unwrap_err();
     assert!(err.to_string().contains("Docs"), "{err}");
     assert!(h.remote().log.is_empty());
     assert_eq!(h.engine.remote.snapshot(), remote_before);
 
-    // Le dossier répond de nouveau : tout est en ordre, rien à faire.
+    // The folder answers again: everything is in order, nothing to do.
     h.engine.simulate_unreadable.clear();
     let r = h.sync().await;
     assert_eq!(r.actions(), 0);
     h.assert_same();
 }
 
-// Les noms décomposés (NFD) ne restent tels quels sur le disque que sous Unix ;
-// l'aperçu ne fait que lire, donc le cas macOS se vérifie aussi sous Linux.
+// Decomposed names (NFD) only stay as they are on disk on Unix; the
+// preview only reads, so the macOS case is checked on Linux too.
 #[cfg(unix)]
 #[tokio::test]
 async fn accented_names_match_whatever_their_unicode_form() {
     use bd_sync::Kind;
     let mut h = Harness::new();
     h.engine.normalize_names = true;
-    // Serveur : forme composée (un seul caractère pour « é »).
+    // Server: composed form (a single character for “é”).
     let videos = h.remote().put_folder(ROOT, "Vid\u{e9}os").unwrap();
     h.remote().put_file(&videos, "\u{e9}t\u{e9}.mp4", b"film").unwrap();
-    // Disque : forme décomposée, comme la rend macOS (« e » + accent combinant).
+    // Disk: decomposed form, as macOS returns it (“e” + combining accent).
     std::fs::create_dir(h.root.join("Vide\u{301}os")).unwrap();
     std::fs::write(h.root.join("Vide\u{301}os/e\u{301}te\u{301}.mp4"), b"film").unwrap();
     std::fs::write(h.root.join("Vide\u{301}os/nouveau cliche\u{301}.jpg"), b"photo").unwrap();
@@ -581,8 +581,8 @@ async fn accented_names_match_whatever_their_unicode_form() {
     let plan = h.engine.preview().await.unwrap();
     assert_eq!(plan.count(Kind::Compare), 1, "{:?}", plan.totals);
     assert_eq!(plan.count(Kind::Upload), 1);
-    assert_eq!(plan.samples[&Kind::Upload], vec!["Vid\u{e9}os/nouveau clich\u{e9}.jpg"], "envoyé sous la forme du serveur");
-    assert_eq!(plan.totals.len(), 2, "ni dossier à créer ni téléchargement : {:?}", plan.totals);
+    assert_eq!(plan.samples[&Kind::Upload], vec!["Vid\u{e9}os/nouveau clich\u{e9}.jpg"], "sent in the server's form");
+    assert_eq!(plan.totals.len(), 2, "no folder to create and no download: {:?}", plan.totals);
 }
 
 #[tokio::test]
@@ -590,10 +590,10 @@ async fn ignored_files_already_recorded_are_dropped_too() {
     use bd_sync::Kind;
     let mut h = Harness::new();
     h.remote().put_file(ROOT, "a.txt", b"alpha").unwrap();
-    // Un fichier enregistré par une version qui ne l'ignorait pas encore…
+    // A file recorded by a version that did not ignore it yet…
     std::fs::write(h.root.join("marqueur"), b"interne").unwrap();
     h.engine.preview().await.unwrap();
-    // … puis reconnu comme fichier à ignorer.
+    // … then recognised as a file to ignore.
     std::fs::rename(h.root.join("marqueur"), h.root.join(".849C9593-D756-4E56-8D6E-42412F2A707B")).unwrap();
     let plan = h.engine.preview().await.unwrap();
     assert_eq!(plan.count(Kind::Upload), 0, "{:?}", plan.samples);
@@ -611,13 +611,13 @@ async fn onenote_notebooks_are_left_to_onenote() {
     h.remote().put_file(&carnet, "Notes rapides.one", b"section").unwrap();
     let bin = h.remote().put_folder(&carnet, "OneNote_RecycleBin").unwrap();
     h.remote().put_file(&bin, "Pages.one", b"corbeille").unwrap();
-    // Le client officiel a laissé un raccourci à la place du carnet.
+    // The official client left a shortcut in place of the notebook.
     std::fs::create_dir(h.root.join("Documents")).unwrap();
     std::fs::write(h.root.join("Documents/Mon carnet.url"), b"[InternetShortcut]").unwrap();
     std::fs::write(h.root.join("Documents/autre.url"), b"[InternetShortcut] un vrai raccourci").unwrap();
     let remote_before = h.engine.remote.snapshot();
 
-    // Aperçu d'un dossier déjà en place : seuls les vrais écarts sont annoncés.
+    // Preview of a folder already in place: only real differences are announced.
     let plan = h.engine.preview().await.unwrap();
     assert_eq!(plan.count(bd_sync::Kind::Download), 1, "lettre.txt seulement : {:?}", plan.samples);
     assert_eq!(plan.samples[&bd_sync::Kind::Upload], vec!["Documents/autre.url"]);
@@ -625,14 +625,14 @@ async fn onenote_notebooks_are_left_to_onenote() {
 
     let r = h.sync().await;
     assert_eq!((r.downloaded, r.uploaded, r.folders_created_local, r.deleted_remote), (1, 1, 0, 0));
-    assert!(!h.root.join("Documents/Mon carnet").exists(), "le carnet n'est pas recopié en dossier");
+    assert!(!h.root.join("Documents/Mon carnet").exists(), "the notebook is not copied as a folder");
     assert!(h.root.join("Documents/Mon carnet.url").exists());
-    // Côté serveur : le carnet est intact, et son raccourci n'a pas été envoyé.
+    // Server side: the notebook is intact, and its shortcut was not sent.
     let mut expected = remote_before;
     expected.insert("Documents/autre.url".into(), Some(b"[InternetShortcut] un vrai raccourci".to_vec()));
     assert_eq!(h.engine.remote.snapshot(), expected);
 
-    // Stable : une nouvelle section dans le carnet ne déclenche rien non plus.
+    // Stable: a new section in the notebook triggers nothing either.
     h.remote().put_file(&carnet, "Nouvelle section.one", b"plus").unwrap();
     let r = h.sync().await;
     assert_eq!(r.actions(), 0);
@@ -663,8 +663,8 @@ async fn local_rename_onto_a_name_taken_on_the_server_keeps_both() {
     h.assert_same();
     let tree = h.local_tree();
     assert_eq!(tree["b.txt"].as_deref(), Some(&b"autre fichier"[..]));
-    assert_eq!(tree["b (conflit PC).txt"].as_deref(), Some(&b"alpha"[..]));
-    assert_eq!(h.remote().id_at("b (conflit PC).txt").as_deref(), Some(a.as_str()));
+    assert_eq!(tree["b (conflict PC).txt"].as_deref(), Some(&b"alpha"[..]));
+    assert_eq!(h.remote().id_at("b (conflict PC).txt").as_deref(), Some(a.as_str()));
 }
 
 #[tokio::test]
@@ -680,7 +680,7 @@ async fn rename_then_edit_on_the_server_brings_the_new_content() {
     assert_eq!(h.local_tree()["b.txt"].as_deref(), Some(&b"v2 du serveur"[..]));
 }
 
-// ----- Test aléatoire de convergence -----
+// ----- Random convergence test -----
 
 struct Rng(u64);
 
@@ -760,7 +760,7 @@ fn mutate_local(h: &mut Harness, rng: &mut Rng, counter: &mut u64) {
             }
         }
         _ => {
-            // Renommage ou déplacement local d'un fichier ou d'un dossier.
+            // Local rename or move of a file or a folder.
             let all: Vec<String> = tree.keys().cloned().collect();
             if let Some(f) = rng.pick(&all) {
                 let dir = rng.pick(&dirs_of(&tree)).unwrap().clone();
@@ -808,7 +808,7 @@ fn mutate_remote(h: &mut Harness, rng: &mut Rng, counter: &mut u64) {
             }
         }
         _ => {
-            // Renommage ou déplacement distant d'un fichier ou d'un dossier.
+            // Remote rename or move of a file or a folder.
             let all: Vec<String> = tree.keys().cloned().collect();
             if let Some(p) = rng.pick(&all) {
                 let item = id(h, p);
@@ -836,7 +836,7 @@ async fn run_seed(seed: u64) {
                 mutate_remote(&mut h, &mut rng, &mut counter);
             }
         }
-        // Tout contenu nouveau depuis la dernière convergence doit survivre à la synchro.
+        // Any content new since the last convergence must survive the sync.
         let mut fresh = contents(&h.local_tree());
         fresh.extend(contents(&h.engine.remote.snapshot()));
         let fresh: BTreeSet<_> = fresh.difference(&known).cloned().collect();
@@ -846,9 +846,9 @@ async fn run_seed(seed: u64) {
         let local = h.local_tree();
         let remote = h.engine.remote.snapshot();
         if std::env::var("BD_TRACE").is_ok() {
-            eprintln!("  après synchro\n    local   {:?}\n    distant {:?}", describe(&local), describe(&remote));
+            eprintln!("  after sync\n    local  {:?}\n    remote {:?}", describe(&local), describe(&remote));
         }
-        assert_eq!(describe(&local), describe(&remote), "graine {seed}, tour {round} : les arbres divergent");
+        assert_eq!(describe(&local), describe(&remote), "seed {seed}, round {round}: the trees diverge");
         let after = contents(&remote);
         for c in &fresh {
             assert!(
@@ -881,7 +881,7 @@ fn describe(t: &Tree) -> Vec<String> {
         .collect()
 }
 
-/// Mesure, pas un test de non-régression : `cargo test --release -p bd-sync --test engine big_flat -- --ignored --nocapture`.
+/// A measurement, not a regression test: `cargo test --release -p bd-sync --test engine big_flat -- --ignored --nocapture`.
 #[ignore]
 #[tokio::test]
 async fn big_flat_folder_preview_timing() {
@@ -896,7 +896,7 @@ async fn big_flat_folder_preview_timing() {
     }
     let t = std::time::Instant::now();
     let plan = h.engine.preview().await.unwrap();
-    eprintln!("aperçu de {n} fichiers dans un seul dossier : {:.2} s", t.elapsed().as_secs_f64());
+    eprintln!("preview of {n} files in a single folder: {:.2} s", t.elapsed().as_secs_f64());
     assert_eq!(plan.count(bd_sync::Kind::Compare), n as u64);
     let t = std::time::Instant::now();
     h.sync().await;

@@ -1,5 +1,5 @@
-//! Le client Graph contre un faux serveur HTTP local : on vérifie les requêtes
-//! émises (chemins, en-têtes, fragments) et la traduction des réponses.
+//! The Graph client against a local fake HTTP server: checks the requests
+//! sent (paths, headers, chunks) and how responses are mapped.
 
 use std::sync::Arc;
 
@@ -218,14 +218,14 @@ async fn large_upload_goes_through_a_session_in_ordered_chunks() {
     let item = c.upload_new("PARENT", "gros.bin", &src).await.unwrap();
     assert_eq!(item.id, "BIG");
 
-    // L'URL de session est pré-authentifiée : le jeton ne doit pas y être envoyé.
+    // The session URL is pre-authenticated: the token must not be sent to it.
     let leaked = server
         .received_requests()
         .await
         .unwrap()
         .iter()
         .any(|r| r.url.path() == "/session/1" && r.headers.contains_key("authorization"));
-    assert!(!leaked, "le jeton a été envoyé à l'URL de session");
+    assert!(!leaked, "the token was sent to the session URL");
 }
 
 #[tokio::test]

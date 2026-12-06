@@ -1,9 +1,9 @@
-//! `quickXorHash`, le hash de contenu de OneDrive (comptes personnels et
-//! professionnels). Calcul en flux : la mémoire utilisée est constante.
+//! `quickXorHash`, OneDrive's content hash (personal and work accounts).
+//! Computed as a stream: memory use is constant.
 //!
-//! Le hash est un registre circulaire de 160 bits. Chaque octet y est combiné
-//! par XOR à une position qui avance de 11 bits, puis la longueur totale est
-//! combinée aux 8 derniers octets.
+//! The hash is a 160-bit circular register. Each byte is XORed into it at a
+//! position that advances by 11 bits, then the total length is combined
+//! into the last 8 bytes.
 
 use std::io::Read;
 use std::path::Path;
@@ -34,8 +34,8 @@ impl QuickXor {
             let off = self.pos % 8;
             self.reg[idx] ^= b << off;
             if off != 0 {
-                // Les bits qui débordent de l'octet passent au suivant ; après
-                // le dernier octet le registre reboucle sur le premier.
+                // Bits that overflow the byte go to the next one; after the last
+                // byte the register wraps around to the first.
                 self.reg[(idx + 1) % 20] ^= b >> (8 - off);
             }
             self.pos = (self.pos + SHIFT) % WIDTH_BITS;
@@ -50,7 +50,7 @@ impl QuickXor {
         self.reg
     }
 
-    /// Hash au format de Graph (`file.hashes.quickXorHash`) : base64 standard.
+    /// Hash in Graph's format (`file.hashes.quickXorHash`): standard base64.
     pub fn finalize_base64(self) -> String {
         base64::engine::general_purpose::STANDARD.encode(self.finalize())
     }
@@ -88,7 +88,7 @@ mod tests {
         assert!(vectors::VECTORS.len() >= 70);
         for (input, expected) in vectors::VECTORS {
             let data = b64.decode(input).unwrap();
-            assert_eq!(&hash_bytes(&data), expected, "entrée de {} octets", data.len());
+            assert_eq!(&hash_bytes(&data), expected, "input of {} bytes", data.len());
         }
     }
 

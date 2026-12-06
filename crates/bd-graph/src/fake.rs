@@ -3,16 +3,16 @@ use bd_model::{DeltaPage, RemoteChange, RemoteItem};
 
 use crate::{DeltaSource, GraphError, Result};
 
-/// Faux drive déterministe : `total` éléments servis par pages, sans jamais
-/// tenir l'arbre en mémoire. Sert aux tests et à la mesure du pic de RAM.
+/// Deterministic fake drive: `total` items served in pages, without ever
+/// holding the tree in memory. Used by tests and to measure peak RAM.
 ///
-/// Arborescence : un dossier tous les `files_per_folder + 1` éléments, les
-/// dossiers étant eux-mêmes imbriqués par groupes de 50.
+/// Tree shape: one folder every `files_per_folder + 1` items, folders
+/// themselves being nested in groups of 50.
 pub struct FakeDrive {
     total: u64,
     page_size: u64,
     files_per_folder: u64,
-    /// Si défini, la requête portant ce lien échoue une fois avec 410 Gone.
+    /// If set, the request carrying this link fails once with 410 Gone.
     gone_once_at: Option<String>,
     pub requests: u64,
 }
@@ -53,7 +53,7 @@ impl FakeDrive {
         let folder_n = folder_index * group + 1;
         let id = format!("01FAKE{n:012X}");
         if is_folder {
-            // Un dossier sur 50 est à la racine, les autres sous le précédent « chef de groupe ».
+            // One folder in 50 is at the root, the others under the previous “group head”.
             let parent = if folder_index % 50 == 0 {
                 "root".to_owned()
             } else {
@@ -62,7 +62,7 @@ impl FakeDrive {
             RemoteItem {
                 id,
                 parent_id: Some(parent),
-                name: format!("Dossier {folder_index:06}"),
+                name: format!("Folder {folder_index:06}"),
                 is_folder: true,
                 size: 0,
                 etag: Some(format!("\"{{{n:032X}}},1\"")),
@@ -101,7 +101,7 @@ impl DeltaSource for FakeDrive {
         let start = match link {
             None => 0,
             Some(l) if l.starts_with("fake:delta") => {
-                // Rien de neuf depuis la dernière énumération.
+                // Nothing new since the last enumeration.
                 return Ok(DeltaPage { delta_link: Some(l.to_owned()), ..Default::default() });
             }
             Some(l) => l

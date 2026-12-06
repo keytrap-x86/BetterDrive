@@ -1,5 +1,5 @@
-//! Moteur de synchro. Pour l'instant : l'observateur distant seulement, qui
-//! tient l'arbre distant à jour dans SQLite à partir du flux delta.
+//! Sync engine. For now: the remote observer only, which keeps the remote
+//! tree up to date in SQLite from the delta feed.
 
 mod engine;
 pub use engine::{Engine, Kind, Plan, SyncReport, Tally};
@@ -15,9 +15,9 @@ pub enum SyncError {
     Store(#[from] bd_store::StoreError),
     #[error("io : {0}")]
     Io(#[from] std::io::Error),
-    #[error("« {path} » est illisible ({why}) ; {count} emplacement(s) illisible(s), synchronisation annulée avant toute action")]
+    #[error("“{path}” is unreadable ({why}); {count} unreadable location(s), sync cancelled before any action")]
     Unreadable { path: String, why: String, count: usize },
-    #[error("la réconciliation ne converge pas après {0} passes")]
+    #[error("reconciliation does not converge after {0} passes")]
     NoConvergence(u32),
 }
 
@@ -26,15 +26,15 @@ pub struct RemoteScan {
     pub pages: u64,
     pub upserted: u64,
     pub deleted: u64,
-    /// Vrai si un 410 Gone a forcé une réénumération complète.
+    /// True if a 410 Gone forced a full re-enumeration.
     pub resynced: bool,
 }
 
-/// Rejoue le flux delta d'un drive jusqu'au prochain `deltaLink`.
+/// Replays a drive's delta feed up to the next `deltaLink`.
 ///
-/// Chaque page est écrite avec son curseur dans une transaction, puis libérée :
-/// la mémoire utilisée ne dépend pas de la taille du drive, et un arrêt brutal
-/// reprend à la page suivante. `on_page` est appelé après chaque page écrite.
+/// Each page is written with its cursor in one transaction, then released:
+/// memory use does not depend on the size of the drive, and a hard stop
+/// resumes at the next page. `on_page` is called after each page written.
 pub async fn observe_remote(
     source: &mut dyn DeltaSource,
     store: &mut Store,
@@ -47,11 +47,11 @@ pub async fn observe_remote(
         let page = match source.delta_page(link.as_deref()).await {
             Ok(p) => p,
             Err(GraphError::DeltaTokenExpired) if !scan.resynced => {
-                // Le curseur est perdu. On repart de zéro ; les lignes existantes
-                // restent en base et seront réécrites par la réénumération.
-                // TODO(bd-sync) : détecter les éléments disparus pendant la coupure
-                // (arbre fantôme), sans rien supprimer localement entre-temps.
-                tracing::warn!(drive_id, "jeton delta expiré, réénumération complète");
+                // The cursor is lost. Start from scratch; existing rows stay in the
+                // database and will be rewritten by the re-enumeration.
+                // TODO(bd-sync): detect items that disappeared during the gap
+                // (phantom tree), without deleting anything locally in the meantime.
+                tracing::warn!(drive_id, "delta token expired, full re-enumeration");
                 store.reset_delta(drive_id)?;
                 scan.resynced = true;
                 link = None;
@@ -75,7 +75,7 @@ pub async fn observe_remote(
             (None, None) => {
                 return Err(GraphError::Status {
                     status: 200,
-                    body: "page delta sans nextLink ni deltaLink".into(),
+                    body: "delta page with neither nextLink nor deltaLink".into(),
                 }
                 .into())
             }
@@ -106,7 +106,7 @@ mod tests {
         let c = store.counts(d).unwrap();
         assert_eq!(c.files + c.folders, 1_000);
 
-        // Rejouer le deltaLink : une seule requête, rien de neuf.
+        // Replay the deltaLink: a single request, nothing new.
         let before = fake.requests;
         let scan = observe_remote(&mut fake, &mut store, d, |_| {}).await.unwrap();
         assert_eq!((scan.pages, scan.upserted), (1, 0));
@@ -116,8 +116,8 @@ mod tests {
     #[tokio::test]
     async fn interrupted_enumeration_resumes_at_next_page() {
         let (mut store, d) = setup();
-        // Première exécution interrompue après 3 pages (simulée par un 410 non repris :
-        // on arrête en renvoyant une erreur depuis une source qui tombe).
+        // First run interrupted after 3 pages (simulated by a 410 that is not
+        // retried: we stop by returning an error from a failing source).
         struct Failing(FakeDrive, u64);
         #[async_trait::async_trait]
         impl DeltaSource for Failing {
@@ -134,7 +134,7 @@ mod tests {
 
         let mut fake = FakeDrive::new(1_000).page_size(100);
         let scan = observe_remote(&mut fake, &mut store, d, |_| {}).await.unwrap();
-        assert_eq!(scan.pages, 7, "seules les 7 pages restantes sont demandées");
+        assert_eq!(scan.pages, 7, "only the 7 remaining pages are requested");
         let c = store.counts(d).unwrap();
         assert_eq!(c.files + c.folders, 1_000);
     }
@@ -150,6 +150,6 @@ mod tests {
         assert!(scan.resynced);
         assert_eq!(scan.upserted, 500);
         let c = store.counts(d).unwrap();
-        assert_eq!(c.files + c.folders, 500, "pas de doublon après réénumération");
+        assert_eq!(c.files + c.folders, 500, "no duplicate after re-enumeration");
     }
 }

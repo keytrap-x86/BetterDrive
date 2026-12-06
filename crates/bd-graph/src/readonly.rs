@@ -1,6 +1,6 @@
-//! Enveloppe en lecture seule : laisse passer le flux delta et refuse toute
-//! écriture ou téléchargement. Sert à l'aperçu « à blanc », pour qu'aucun
-//! chemin de code ne puisse modifier le compte, même par erreur.
+//! Read-only wrapper: lets the delta feed through and refuses every write
+//! or download. Used by the dry-run preview, so that no code path can
+//! change the account, even by mistake.
 
 use std::path::Path;
 
@@ -12,7 +12,7 @@ use crate::{DeltaSource, GraphError, RemoteDrive, Result};
 pub struct ReadOnly<R>(pub R);
 
 fn refused<T>(what: &str) -> Result<T> {
-    Err(GraphError::Status { status: 0, body: format!("lecture seule : {what} refusé") })
+    Err(GraphError::Status { status: 0, body: format!("read-only: {what} refused") })
 }
 
 #[async_trait]
@@ -25,21 +25,21 @@ impl<R: DeltaSource> DeltaSource for ReadOnly<R> {
 #[async_trait]
 impl<R: DeltaSource> RemoteDrive for ReadOnly<R> {
     async fn download(&mut self, _: &str, _: &Path) -> Result<()> {
-        refused("téléchargement")
+        refused("download")
     }
     async fn upload_new(&mut self, _: &str, _: &str, _: &Path) -> Result<RemoteItem> {
-        refused("envoi")
+        refused("upload")
     }
     async fn upload_replace(&mut self, _: &str, _: &str, _: &Path) -> Result<RemoteItem> {
-        refused("remplacement")
+        refused("replace")
     }
     async fn create_folder(&mut self, _: &str, _: &str) -> Result<RemoteItem> {
-        refused("création de dossier")
+        refused("folder creation")
     }
     async fn move_item(&mut self, _: &str, _: &str, _: &str) -> Result<RemoteItem> {
-        refused("déplacement")
+        refused("move")
     }
     async fn delete(&mut self, _: &str, _: Option<&str>) -> Result<()> {
-        refused("suppression")
+        refused("delete")
     }
 }

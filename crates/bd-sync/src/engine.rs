@@ -1,15 +1,15 @@
-//! Réconciliation à trois arbres.
+//! Three-tree reconciliation.
 //!
-//! Pour chaque élément on compare l'état distant (R), l'état local (L) et le
-//! dernier état synchronisé (S). Une différence d'un seul côté se propage à
-//! l'autre ; une différence des deux côtés est un conflit, résolu sans jamais
-//! détruire de contenu : en cas de doute on garde les deux versions.
+//! For each item we compare the remote state (R), the local state (L) and
+//! the last synced state (S). A difference on one side propagates to the
+//! other; a difference on both sides is a conflict, resolved without ever
+//! destroying content: when in doubt, both versions are kept.
 //!
-//! Limites connues du prototype :
-//! - un renommage local n'est reconnu que si le système fournit un identifiant
-//!   de fichier stable (fait sous Unix, à faire sous Windows) ;
-//! - les noms sont comparés tels quels côté local (pas de gestion de la casse) ;
-//! - le disque est parcouru en entier à chaque passe (pas encore d'événements).
+//! Known limits of the prototype:
+//! - a local rename is only recognised if the system provides a stable
+//!   file identifier (done on Unix, to do on Windows);
+//! - names are compared as they are on the local side (no case handling);
+//! - the disk is scanned in full on each pass (no events yet).
 
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
@@ -25,7 +25,7 @@ use crate::{observe_remote, SyncError};
 
 type Result<T> = std::result::Result<T, SyncError>;
 
-/// Préfixe des fichiers temporaires du moteur, ignorés par le parcours.
+/// Prefix of the engine's temporary files, ignored by the scan.
 const TMP_PREFIX: &str = ".~bd-";
 const BATCH: u32 = 500;
 const MAX_PASSES: u32 = 10_000;
@@ -37,14 +37,14 @@ pub struct SyncReport {
     pub folders_created_local: u64,
     pub folders_created_remote: u64,
     pub moved_local: u64,
-    /// Renommages et déplacements locaux envoyés au serveur.
+    /// Local renames and moves sent to the server.
     pub moved_remote: u64,
     pub deleted_local: u64,
     pub deleted_remote: u64,
     pub conflicts: u64,
-    /// Éléments laissés pour la prochaine passe (changement concurrent, dépendance non résolue).
+    /// Items left for the next pass (concurrent change, unresolved dependency).
     pub deferred: u64,
-    /// Éléments locaux non envoyés parce que OneDrive refuse leur nom (voir `Engine::blocked`).
+    /// Local items not sent because OneDrive refuses their name (see `Engine::blocked`).
     pub blocked: u64,
 }
 
@@ -62,29 +62,29 @@ impl SyncReport {
     }
 }
 
-/// Ce qu'une synchronisation ferait, par catégorie.
+/// What a sync would do, by category.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Kind {
-    /// Fichier à télécharger.
+    /// File to download.
     Download,
-    /// Fichier à envoyer.
+    /// File to upload.
     Upload,
-    /// Présent des deux côtés sans lien connu : comparé par hash, adopté sans
-    /// transfert si identique, sinon les deux versions sont gardées.
+    /// Present on both sides with no known link: compared by hash, adopted
+    /// without a transfer if identical, otherwise both versions are kept.
     Compare,
-    /// Dossier à créer localement.
+    /// Folder to create locally.
     FolderLocal,
-    /// Dossier à créer sur le serveur.
+    /// Folder to create on the server.
     FolderRemote,
-    /// Renommage ou déplacement à rejouer localement.
+    /// Rename or move to replay locally.
     MoveLocal,
-    /// Renommage ou déplacement à envoyer au serveur.
+    /// Rename or move to send to the server.
     MoveRemote,
-    /// Supprimé sur le serveur : ira dans la corbeille BetterDrive locale.
+    /// Deleted on the server: will go to BetterDrive's local trash.
     TrashLocal,
-    /// Supprimé localement : ira dans la corbeille OneDrive.
+    /// Deleted locally: will go to the OneDrive recycle bin.
     DeleteRemote,
-    /// Modifié des deux côtés : les deux versions seront gardées.
+    /// Modified on both sides: both versions will be kept.
     Conflict,
 }
 
@@ -94,15 +94,15 @@ pub struct Tally {
     pub bytes: u64,
 }
 
-/// Résultat d'un aperçu « à blanc ».
+/// Result of a dry-run preview.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Plan {
     pub totals: std::collections::BTreeMap<Kind, Tally>,
-    /// Quelques chemins par catégorie, pour illustrer.
+    /// A few paths per category, as examples.
     pub samples: std::collections::BTreeMap<Kind, Vec<String>>,
-    /// Éléments que OneDrive refuserait : chemin et raison.
+    /// Items OneDrive would refuse: path and reason.
     pub blocked: std::collections::BTreeMap<String, NameProblem>,
-    /// Dossiers locaux qui n'ont pas répondu : leur contenu n'est pas compté dans l'aperçu.
+    /// Local folders that did not answer: their content is not counted in the preview.
     pub unreadable: std::collections::BTreeMap<String, String>,
 }
 
@@ -129,15 +129,15 @@ impl Plan {
 }
 
 enum Outcome {
-    /// L'élément est réglé.
+    /// The item is settled.
     Done,
-    /// L'état a changé mais il reste du travail : compte comme un progrès.
+    /// The state changed but work remains: counts as progress.
     Requeued,
-    /// Rien n'a pu être fait pour l'instant.
+    /// Nothing could be done for now.
     Deferred,
-    /// Suppression côté serveur remise à la seconde moitié de la passe, après les envois.
+    /// Server-side deletion postponed to the second half of the pass, after uploads.
     Postponed,
-    /// Nom refusé par OneDrive : signalé, laissé en place, jamais renommé.
+    /// Name refused by OneDrive: reported, left in place, never renamed.
     Blocked,
 }
 
@@ -150,24 +150,24 @@ pub struct Engine<R: RemoteDrive> {
     conflict_label: String,
     trash_seq: u64,
     report: SyncReport,
-    /// Les suppressions côté serveur ne partent qu'après les envois et les
-    /// déplacements de la même passe : un renommage non reconnu ne laisse ainsi
-    /// jamais le serveur sans aucune copie du fichier.
+    /// Server-side deletions only go out after the uploads and moves of the
+    /// same pass: an unrecognised rename thus never leaves the server without
+    /// any copy of the file.
     deletes_open: bool,
-    /// Éléments signalés pendant la dernière synchronisation : chemin relatif et raison.
+    /// Items reported during the last sync: relative path and reason.
     blocked: std::collections::BTreeMap<String, NameProblem>,
-    /// Dossiers ou fichiers locaux que le dernier parcours n'a pas pu lire : chemin et erreur.
+    /// Local folders or files the last scan could not read: path and error.
     unreadable: std::collections::BTreeMap<String, String>,
     #[doc(hidden)]
     pub simulate_unreadable: Vec<PathBuf>,
-    /// Ramener les noms locaux à la forme Unicode composée (NFC), celle du
-    /// serveur. macOS rend souvent les noms décomposés (« e » + accent) : sans
-    /// cela, « Vidéos » local et « Vidéos » distant passent pour deux noms.
-    /// Activé par défaut sous macOS seulement, dont le système de fichiers
-    /// retrouve un fichier quelle que soit la forme du nom demandé.
+    /// Bring local names to the composed Unicode form (NFC), the server's.
+    /// macOS often returns decomposed names (“e” + accent): without this,
+    /// a local “Vidéos” and a remote “Vidéos” pass for two different names.
+    /// On by default on macOS only, whose file system finds a file whatever
+    /// form of the name is requested.
     pub normalize_names: bool,
-    /// Mémoire, le temps d'une synchronisation : ce dossier distant est-il un
-    /// carnet OneNote ou dans un carnet ?
+    /// Memo, for the duration of one sync: is this remote folder a OneNote
+    /// notebook, or inside one?
     package_cache: std::collections::HashMap<String, bool>,
 }
 
@@ -178,15 +178,15 @@ struct Stat {
     file_id: u64,
 }
 
-/// Identifiant stable du fichier sur son volume : il survit aux renommages et
-/// aux déplacements, ce qui permet de les reconnaître. 0 s'il est inconnu.
+/// Stable identifier of the file on its volume: it survives renames and
+/// moves, which lets us recognise them. 0 if unknown.
 #[cfg(unix)]
 fn file_id(_: &Path, m: &std::fs::Metadata) -> u64 {
     std::os::unix::fs::MetadataExt::ino(m)
 }
 
-/// Sous Windows : l'index de fichier NTFS. Il faut ouvrir l'élément (sans lire
-/// son contenu, donc sans rapatrier un fichier « en ligne uniquement »).
+/// On Windows: the NTFS file index. The item has to be opened (without
+/// reading its content, so without recalling an “online-only” file).
 #[cfg(windows)]
 fn file_id(path: &Path, _: &std::fs::Metadata) -> u64 {
     winapi_util::Handle::from_path_any(path)
@@ -212,8 +212,8 @@ fn stat(path: &Path) -> std::io::Result<Stat> {
 }
 
 impl<R: RemoteDrive> Engine<R> {
-    /// `root` est le dossier synchronisé ; `trash` reçoit les fichiers que le
-    /// moteur retire du disque (jamais de suppression définitive).
+    /// `root` is the synced folder; `trash` receives the files the engine
+    /// removes from disk (never a permanent deletion).
     pub fn new(
         store: Store,
         remote: R,
@@ -240,7 +240,7 @@ impl<R: RemoteDrive> Engine<R> {
         }
     }
 
-    /// Une passe complète : lire les changements des deux côtés, puis réconcilier.
+    /// One full pass: read the changes on both sides, then reconcile.
     pub async fn sync_once(&mut self) -> Result<SyncReport> {
         self.report = SyncReport::default();
         self.blocked.clear();
@@ -251,8 +251,8 @@ impl<R: RemoteDrive> Engine<R> {
         observe_remote(&mut self.remote, &mut self.store, self.drive, |_| {}).await?;
         self.scan_local()?;
         if let Some((path, why)) = self.unreadable.iter().next() {
-            // Synchroniser sans voir tout le dossier ferait courir un risque aux
-            // fichiers qu'on n'a pas vus : on s'arrête avant toute action.
+            // Syncing without seeing the whole folder would put the files we did
+            // not see at risk: stop before any action.
             return Err(SyncError::Unreadable { path: path.clone(), why: why.clone(), count: self.unreadable.len() });
         }
 
@@ -261,7 +261,7 @@ impl<R: RemoteDrive> Engine<R> {
             let mut requeued = false;
             let mut deferred = 0u64;
 
-            // Deux moitiés : d'abord tout sauf les suppressions côté serveur, puis elles.
+            // Two halves: first everything except server-side deletions, then those.
             for deletes_open in [false, true] {
                 self.deletes_open = deletes_open;
                 deferred = 0;
@@ -309,12 +309,12 @@ impl<R: RemoteDrive> Engine<R> {
         Err(SyncError::NoConvergence(MAX_PASSES))
     }
 
-    /// Aperçu « à blanc » : lit le serveur (delta) et le dossier local, puis
-    /// décrit ce qu'une synchronisation ferait. Rien n'est écrit sur le serveur
-    /// ni dans le dossier ; seule la base d'état de BetterDrive est mise à jour.
+    /// Dry-run preview: reads the server (delta) and the local folder, then
+    /// describes what a sync would do. Nothing is written on the server or in
+    /// the folder; only BetterDrive's state database is updated.
     ///
-    /// C'est une estimation de premier ordre : les effets en cascade (un dossier
-    /// recréé parce qu'un fichier y arrive, par exemple) ne sont pas simulés.
+    /// It is a first-order estimate: cascading effects (a folder recreated
+    /// because a file arrives in it, for example) are not simulated.
     pub async fn preview(&mut self) -> Result<Plan> {
         self.blocked.clear();
         self.package_cache.clear();
@@ -386,7 +386,7 @@ impl<R: RemoteDrive> Engine<R> {
                 let path = self.store.local_path(l.node_id)?.join("/");
                 match self.store.synced_by_node(l.node_id)? {
                     Some(s) => {
-                        // Déjà compté dans la boucle précédente si le serveur a bougé aussi.
+                        // Already counted in the previous loop if the server moved too.
                         if self.store.remote_is_dirty(self.drive, &s.remote_id)? {
                             continue;
                         }
@@ -408,7 +408,7 @@ impl<R: RemoteDrive> Engine<R> {
                             }
                         }
                         match self.preview_remote_twin(&l, parent)? {
-                            // Compté côté serveur (comparaison), ou collision de casse.
+                            // Counted on the server side (comparison), or a case collision.
                             Some(t) if self.store.synced_by_remote(self.drive, &t.id)?.is_none() => {}
                             Some(t) if t.name != l.name => {
                                 self.blocked.insert(path, NameProblem::CaseCollision);
@@ -426,9 +426,9 @@ impl<R: RemoteDrive> Engine<R> {
         Ok(plan)
     }
 
-    /// L'élément local présent à la place d'un élément distant pas encore lié.
-    /// Tant que le dossier parent n'est pas lié non plus (première
-    /// synchronisation d'un dossier déjà rempli), on se repère par le chemin.
+    /// The local item present at the place of a remote item not linked yet.
+    /// As long as the parent folder is not linked either (first sync of an
+    /// already filled folder), we go by the path.
     fn preview_local_twin(&self, r: &RemoteRow) -> Result<Option<LocalRow>> {
         if let Some(p) = self.node_of_remote(r.parent_id.as_deref())? {
             return Ok(self.store.local_child(self.drive, p.node_id, &r.name)?.filter(|l| l.present));
@@ -442,7 +442,7 @@ impl<R: RemoteDrive> Engine<R> {
         Ok(node)
     }
 
-    /// L'élément distant qui se trouve à la place d'un élément local pas encore lié.
+    /// The remote item at the place of a local item not linked yet.
     fn preview_remote_twin(&self, l: &LocalRow, parent: i64) -> Result<Option<RemoteRow>> {
         match self.preview_remote_at(parent)? {
             Some(pr) => Ok(self.store.remote_child(self.drive, &pr.id, &l.name)?),
@@ -450,8 +450,8 @@ impl<R: RemoteDrive> Engine<R> {
         }
     }
 
-    /// L'élément distant qui correspond à un nœud local : par son lien s'il en
-    /// a un, sinon par le même chemin depuis la racine.
+    /// The remote item matching a local node: through its link if it has
+    /// one, otherwise through the same path from the root.
     fn preview_remote_at(&self, node: i64) -> Result<Option<RemoteRow>> {
         if let Some(s) = self.store.synced_by_node(node)? {
             return Ok(self.store.remote_get(self.drive, &s.remote_id)?);
@@ -495,15 +495,15 @@ impl<R: RemoteDrive> Engine<R> {
         Ok(())
     }
 
-    /// Éléments locaux que OneDrive refuserait, relevés à la dernière
-    /// synchronisation : chemin relatif et raison. Ils restent sur le disque,
-    /// tels quels, et ne sont pas envoyés.
+    /// Local items OneDrive would refuse, noted during the last sync:
+    /// relative path and reason. They stay on disk, as they are, and are
+    /// not sent.
     pub fn blocked(&self) -> &std::collections::BTreeMap<String, NameProblem> {
         &self.blocked
     }
 
-    /// Cet élément, ou un dossier non encore envoyé qui le contient, porte-t-il
-    /// un nom que OneDrive refuse ? Si oui, on le note et rien n'est envoyé.
+    /// Does this item, or a not-yet-sent folder containing it, carry a name
+    /// OneDrive refuses? If so, it is noted and nothing is sent.
     fn name_block(&mut self, l: &LocalRow) -> Result<bool> {
         let mut cur = Some(l.clone());
         let mut guard = 0;
@@ -511,7 +511,7 @@ impl<R: RemoteDrive> Engine<R> {
             if n.parent_node.is_none() {
                 break;
             }
-            // Un ancêtre déjà synchronisé sous ce nom a été accepté par le serveur.
+            // An ancestor already synced under this name was accepted by the server.
             if n.node_id != l.node_id {
                 if let Some(s) = self.store.synced_by_node(n.node_id)? {
                     if s.name == n.name {
@@ -540,20 +540,20 @@ impl<R: RemoteDrive> Engine<R> {
         Ok(false)
     }
 
-    /// Ce qui reste à réconcilier, pour le diagnostic.
+    /// What remains to reconcile, for diagnostics.
     pub fn pending(&self) -> Result<Vec<String>> {
         let mut out = Vec::new();
         for r in self.store.dirty_remote(self.drive, 0, 200)? {
             let linked = self.store.synced_by_remote(self.drive, &r.id)?.is_some();
             out.push(format!(
-                "distant {} « {} » parent={:?} dossier={} supprimé={} lié={}",
+                "remote {} “{}” parent={:?} folder={} deleted={} linked={}",
                 r.id, r.name, r.parent_id, r.is_folder, r.deleted, linked
             ));
         }
         for l in self.store.dirty_local(self.drive, 0, 200)? {
             let linked = self.store.synced_by_node(l.node_id)?.map(|s| s.remote_id);
             out.push(format!(
-                "local #{} « {} » dossier={} présent={} lié={:?}",
+                "local #{} “{}” folder={} present={} linked={:?}",
                 l.node_id,
                 self.store.local_path(l.node_id)?.join("/"),
                 l.is_folder,
@@ -564,9 +564,9 @@ impl<R: RemoteDrive> Engine<R> {
         Ok(out)
     }
 
-    // ----- Parcours du disque -----
+    // ----- Disk scan -----
 
-    /// Chemin relatif au dossier synchronisé, pour les messages.
+    /// Path relative to the synced folder, for messages.
     fn rel(&self, path: &Path) -> String {
         let rel = path.strip_prefix(&self.root).unwrap_or(path);
         if rel.as_os_str().is_empty() { ".".into() } else { rel.to_string_lossy().replace('\\', "/") }
@@ -582,18 +582,18 @@ impl<R: RemoteDrive> Engine<R> {
         let result = (|| -> Result<()> {
             while let Some((dir, node)) = stack.pop() {
                 let listing = if self.simulate_unreadable.contains(&dir) {
-                    Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "simulé"))
+                    Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "simulated"))
                 } else {
                     std::fs::read_dir(&dir)
                 };
                 let entries = match listing {
                     Ok(e) => e,
-                    // Dossier disparu pendant le parcours : il sera vu comme supprimé.
+                    // Folder gone during the scan: it will be seen as deleted.
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
                     Err(e) => {
-                        // Le dossier existe mais ne répond pas (droits, délai dépassé d'un
-                        // disque réseau ou d'un File Provider). Ne rien conclure : tout ce
-                        // qu'on y connaissait est gardé tel quel, et le dossier est signalé.
+                        // The folder exists but does not answer (permissions, timeout of a
+                        // network disk or a File Provider). Conclude nothing: everything we
+                        // knew in it is kept as is, and the folder is reported.
                         self.unreadable.insert(self.rel(&dir), e.to_string());
                         self.store.local_keep_subtree(self.drive, node, scan)?;
                         continue;
@@ -615,8 +615,8 @@ impl<R: RemoteDrive> Engine<R> {
                     if name.starts_with(TMP_PREFIX) {
                         continue;
                     }
-                    // Temporaires et fichiers système : jamais envoyés. Seule exception,
-                    // ceux qui viennent du serveur et sont déjà synchronisés à cette place.
+                    // Temporary and system files: never sent. Only exception, those
+                    // that come from the server and are already synced at this place.
                     if names::is_ignored(&name) {
                         let synced = match self.store.local_child(self.drive, node, &name)? {
                             Some(known) => self.store.synced_by_node(known.node_id)?.is_some(),
@@ -628,10 +628,10 @@ impl<R: RemoteDrive> Engine<R> {
                     }
                     let st = match stat(&entry.path()) {
                         Ok(st) => st,
-                        // Disparu entre la liste et la lecture : sera vu comme supprimé.
+                        // Gone between the listing and the read: will be seen as deleted.
                         Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
                         Err(e) => {
-                            // Illisible n'est pas supprimé : on garde ce qu'on en savait.
+                            // Unreadable is not deleted: keep what we knew about it.
                             self.unreadable.insert(self.rel(&entry.path()), e.to_string());
                             if let Some(known) = self.store.local_child(self.drive, node, &name)? {
                                 self.store.local_keep_subtree(self.drive, known.node_id, scan)?;
@@ -667,10 +667,10 @@ impl<R: RemoteDrive> Engine<R> {
         result
     }
 
-    /// Une entrée inconnue à cette place est-elle un élément connu, renommé ou
-    /// déplacé ? Oui si elle porte l'identifiant de fichier d'un nœud qui n'est
-    /// plus à son ancienne place. Pour un fichier on exige aussi la même taille
-    /// et la même date : un identifiant réutilisé par un fichier neuf ne passe pas.
+    /// Is an unknown entry at this place a known item, renamed or moved?
+    /// Yes if it carries the file identifier of a node that is no longer at
+    /// its old place. For a file we also require the same size and date: an
+    /// identifier reused by a brand-new file does not pass.
     fn renamed_from(&mut self, parent: i64, name: &str, st: &Stat, scan: i64) -> Result<Option<i64>> {
         if st.file_id == 0 || self.store.local_child(self.drive, parent, name)?.is_some() {
             return Ok(None);
@@ -679,7 +679,7 @@ impl<R: RemoteDrive> Engine<R> {
             if !st.is_folder && (cand.size != st.size || cand.mtime_ns != st.mtime_ns) {
                 continue;
             }
-            // L'ancienne place existe encore avec le même identifiant : lien physique, pas un renommage.
+            // The old place still exists with the same identifier: a hard link, not a rename.
             let still_there = stat(&self.path_of(cand.node_id)?).is_ok_and(|old| old.file_id == st.file_id);
             if still_there {
                 continue;
@@ -690,12 +690,12 @@ impl<R: RemoteDrive> Engine<R> {
         Ok(None)
     }
 
-    // ----- Points d'entrée de la réconciliation -----
+    // ----- Reconciliation entry points -----
 
     async fn reconcile_remote(&mut self, r: RemoteRow) -> Result<Outcome> {
         let s = self.store.synced_by_remote(self.drive, &r.id)?;
         if r.parent_id.is_none() && !r.deleted {
-            // La racine du drive correspond à la racine du dossier local.
+            // The drive root matches the root of the local folder.
             if s.is_none() {
                 let root = self.store.local_root(self.drive)?;
                 let l = self.store.local_get(root)?.expect("racine locale");
@@ -720,7 +720,7 @@ impl<R: RemoteDrive> Engine<R> {
                 None => None,
             },
         };
-        // Un homonyme local déjà lié à un autre élément distant n'est pas « le même ».
+        // A local namesake already linked to another remote item is not “the same”.
         let l = match (l, &s) {
             (Some(l), None) if self.store.synced_by_node(l.node_id)?.is_some() => {
                 return self.make_room(&l);
@@ -749,9 +749,9 @@ impl<R: RemoteDrive> Engine<R> {
                 Some(mut os) => {
                     let gone = self.store.local_get(os.node_id)?.filter(|o| o.present).is_none();
                     if gone && l.present && l.is_folder && r.is_folder && !r.deleted {
-                        // Le dossier lié a disparu du disque et un dossier inconnu se
-                        // trouve exactement là où le serveur place le sien : c'est le
-                        // même dossier (renommage non reconnu au parcours). Il reprend le lien.
+                        // The linked folder is gone from disk and an unknown folder sits
+                        // exactly where the server puts its own: it is the same folder
+                        // (rename not recognised by the scan). It takes the link over.
                         let old = os.node_id;
                         os.node_id = l.node_id;
                         os.parent_remote_id = r.parent_id.clone();
@@ -767,8 +767,8 @@ impl<R: RemoteDrive> Engine<R> {
                         return Ok(Outcome::Requeued);
                     }
                     if l.present && r.name != l.name {
-                        // OneDrive ne distingue pas les majuscules : « A.txt » ne peut pas
-                        // coexister avec « a.txt » déjà synchronisé dans le même dossier.
+                        // OneDrive ignores case: “A.txt” cannot coexist with “a.txt”
+                        // already synced in the same folder.
                         let twin = self.store.local_get(os.node_id)?;
                         if twin.is_some_and(|o| o.present && o.parent_node == l.parent_node && o.name == r.name) {
                             self.blocked
@@ -797,7 +797,7 @@ impl<R: RemoteDrive> Engine<R> {
         }
     }
 
-    // ----- La table de décision -----
+    // ----- The decision table -----
 
     async fn resolve(
         &mut self,
@@ -824,11 +824,11 @@ impl<R: RemoteDrive> Engine<R> {
                         _ => false,
                     };
                     if same {
-                        // Même contenu des deux côtés, apparu indépendamment : on adopte.
+                        // Same content on both sides, appeared independently: adopt it.
                         self.link(r, l)?;
                         Ok(Outcome::Done)
                     } else {
-                        // Deux éléments différents au même nom : on garde les deux.
+                        // Two different items with the same name: keep both.
                         self.set_aside(l)?;
                         self.store.remote_set_dirty(self.drive, &r.id, true)?;
                         Ok(Outcome::Requeued)
@@ -855,10 +855,10 @@ impl<R: RemoteDrive> Engine<R> {
                 Ok(Outcome::Done)
             }
 
-            // Supprimé côté serveur.
+            // Deleted on the server.
             (None, Some(l)) => {
                 if l.is_folder != s.is_folder {
-                    // Remplacé localement par un élément d'un autre type : c'est un nouvel élément local.
+                    // Replaced locally by an item of another type: it is a new local item.
                     self.store.synced_forget(self.drive, &s.remote_id)?;
                     self.store.remote_forget(self.drive, &s.remote_id)?;
                     self.store.local_set_dirty(l.node_id, true)?;
@@ -874,14 +874,14 @@ impl<R: RemoteDrive> Engine<R> {
                     match std::fs::remove_dir(self.path_of(l.node_id)?) {
                         Ok(()) => {}
                         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                        // Pas vide : des fichiers sont apparus depuis le parcours.
+                        // Not empty: files appeared since the scan.
                         Err(_) => return Ok(Outcome::Deferred),
                     }
                     self.forget(r_row.as_ref(), Some(&s), Some(l))?;
                     self.report.deleted_local += 1;
                     Ok(Outcome::Done)
                 } else if self.local_changed(l, &s)? {
-                    // Modifié ici, supprimé là-bas : le contenu local survit, comme nouveau fichier.
+                    // Modified here, deleted there: the local content survives, as a new file.
                     self.store.synced_forget(self.drive, &s.remote_id)?;
                     self.store.remote_forget(self.drive, &s.remote_id)?;
                     self.store.local_set_dirty(l.node_id, true)?;
@@ -897,7 +897,7 @@ impl<R: RemoteDrive> Engine<R> {
                 }
             }
 
-            // Supprimé localement.
+            // Deleted locally.
             (Some(r), None) => {
                 if !self.deletes_open && (r.is_folder || !self.remote_changed(r, &s)) {
                     return Ok(Outcome::Postponed);
@@ -915,7 +915,7 @@ impl<R: RemoteDrive> Engine<R> {
                     self.report.deleted_remote += 1;
                     Ok(Outcome::Done)
                 } else if self.remote_changed(r, &s) {
-                    // Supprimé ici, modifié là-bas : la nouvelle version distante revient.
+                    // Deleted here, modified there: the new remote version comes back.
                     self.store.synced_forget(self.drive, &s.remote_id)?;
                     if let Some(tomb) = l_row.as_ref() {
                         self.store.local_forget(tomb.node_id)?;
@@ -925,7 +925,7 @@ impl<R: RemoteDrive> Engine<R> {
                 } else {
                     match self.remote.delete(&r.id, r.etag.as_deref()).await {
                         Ok(()) | Err(GraphError::NotFound) => {}
-                        // Modifié entre-temps : le prochain delta nous le dira.
+                        // Modified in the meantime: the next delta will tell us.
                         Err(GraphError::PreconditionFailed) => return Ok(Outcome::Deferred),
                         Err(e) => return Err(e.into()),
                     }
@@ -942,10 +942,10 @@ impl<R: RemoteDrive> Engine<R> {
     async fn resolve_both_present(&mut self, r: &RemoteRow, mut s: SyncedRow, l: &LocalRow) -> Result<Outcome> {
         let mut l = l.clone();
 
-        // 1. Renommages et déplacements. Côté serveur : on le rejoue localement
-        //    (y compris pour un nœud garé sous un nom provisoire). Côté local
-        //    seulement : on envoie un déplacement, qui garde l'identité de
-        //    l'élément sur le serveur. Des deux côtés : le serveur l'emporte.
+        // 1. Renames and moves. On the server side: replay it locally
+        //    (including for a node parked under a temporary name). On the local
+        //    side only: send a move, which keeps the item's identity on the
+        //    server. On both sides: the server wins.
         let Some(new_parent) = self.node_of_remote(r.parent_id.as_deref())? else {
             return Ok(Outcome::Deferred);
         };
@@ -965,7 +965,7 @@ impl<R: RemoteDrive> Engine<R> {
                 if occupant.node_id != l.node_id {
                     let linked = self.store.synced_by_node(occupant.node_id)?.is_some();
                     match (occupant.present, linked) {
-                        // Un autre élément synchronisé occupe la place : il doit bouger d'abord.
+                        // Another synced item holds the place: it has to move first.
                         (true, true) => return self.make_room(&occupant),
                         (false, true) => return Ok(Outcome::Deferred),
                         (true, false) => self.set_aside(&occupant)?,
@@ -979,12 +979,12 @@ impl<R: RemoteDrive> Engine<R> {
             let from = self.path_of(l.node_id)?;
             let to = self.path_of(new_parent.node_id)?.join(&r.name);
             if to != from && to.starts_with(&from) {
-                // La destination est encore sous l'élément à déplacer : son nouveau
-                // parent doit d'abord sortir de là (son propre déplacement est en attente).
+                // The destination is still under the item to move: its new parent
+                // has to get out of there first (its own move is pending).
                 return Ok(Outcome::Deferred);
             }
             if to.exists() && from != to {
-                // Apparu sur le disque depuis le parcours.
+                // Appeared on disk since the scan.
                 return Ok(Outcome::Deferred);
             }
             std::fs::rename(&from, &to)?;
@@ -998,7 +998,7 @@ impl<R: RemoteDrive> Engine<R> {
         }
 
         if r.is_folder != l.is_folder {
-            // Un fichier remplacé par un dossier (ou l'inverse) d'un côté : on sépare les deux.
+            // A file replaced by a folder (or the reverse) on one side: split the two.
             self.store.synced_forget(self.drive, &s.remote_id)?;
             self.set_aside(&l)?;
             self.store.remote_set_dirty(self.drive, &r.id, true)?;
@@ -1009,7 +1009,7 @@ impl<R: RemoteDrive> Engine<R> {
             return Ok(Outcome::Done);
         }
 
-        // 2. Contenu.
+        // 2. Content.
         let remote_changed = self.remote_changed(r, &s);
         let local_changed = self.local_changed(&l, &s)?;
         match (remote_changed, local_changed) {
@@ -1045,7 +1045,7 @@ impl<R: RemoteDrive> Engine<R> {
                         self.after_upload(&item, &l)?;
                         Ok(Outcome::Done)
                     }
-                    // Le serveur a une version que nous n'avons pas vue : au prochain delta.
+                    // The server has a version we have not seen: at the next delta.
                     Err(GraphError::PreconditionFailed | GraphError::NotFound) => Ok(Outcome::Deferred),
                     Err(GraphError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => Ok(Outcome::Deferred),
                     Err(e) => Err(e.into()),
@@ -1053,12 +1053,12 @@ impl<R: RemoteDrive> Engine<R> {
             }
             (true, true) => {
                 if self.local_hash(&l)?.is_some_and(|h| Some(h) == r.hash) {
-                    // Même modification des deux côtés.
+                    // Same modification on both sides.
                     self.link(r, &l)?;
                     return Ok(Outcome::Done);
                 }
-                // Vrai conflit : la version locale est mise de côté sous un autre nom
-                // (elle sera envoyée comme nouveau fichier), la version distante prend la place.
+                // Real conflict: the local version is set aside under another name
+                // (it will be sent as a new file), the remote version takes the place.
                 self.store.synced_forget(self.drive, &s.remote_id)?;
                 self.set_aside(&l)?;
                 self.store.remote_set_dirty(self.drive, &r.id, true)?;
@@ -1067,11 +1067,11 @@ impl<R: RemoteDrive> Engine<R> {
         }
     }
 
-    /// Renommé ou déplacé localement : un seul déplacement côté serveur.
-    /// Cas « Projet » devient « Projet/Projet » : un élément synchronisé a été
-    /// déplacé localement dans un nouveau dossier qui porte son ancien nom. Le
-    /// dossier ne peut pas être créé tant que l'élément garde ce nom sur le
-    /// serveur, et l'élément ne peut pas y entrer tant que le dossier n'existe pas.
+    /// Renamed or moved locally: a single move on the server.
+    /// Case “Project” becomes “Project/Project”: a synced item was moved
+    /// locally into a new folder that carries its old name. The folder cannot
+    /// be created while the item keeps that name on the server, and the item
+    /// cannot go into it while the folder does not exist.
     fn holds_name_of_own_container(&self, r: &RemoteRow, os: &SyncedRow, container: &LocalRow) -> Result<bool> {
         if r.deleted || r.parent_id != os.parent_remote_id || r.name != os.name {
             return Ok(false);
@@ -1095,12 +1095,12 @@ impl<R: RemoteDrive> Engine<R> {
         Ok(false)
     }
 
-    /// Libère un nom sur le serveur en donnant à l'élément un nom provisoire, sans
-    /// le changer de dossier. Son vrai déplacement (déjà fait localement) suivra.
+    /// Frees a name on the server by giving the item a temporary name, without
+    /// changing its folder. Its real move (already done locally) will follow.
     async fn park_remote(&mut self, r: &RemoteRow, mut s: SyncedRow) -> Result<Outcome> {
         let Some(parent) = r.parent_id.clone() else { return Ok(Outcome::Deferred) };
         for n in 1..=20 {
-            let name = format!("{} (déplacement en cours {n})", r.name);
+            let name = format!("{} (move in progress {n})", r.name);
             match self.remote.move_item(&r.id, &parent, &name).await {
                 Ok(item) => {
                     self.store.remote_put(self.drive, &item)?;
@@ -1118,9 +1118,9 @@ impl<R: RemoteDrive> Engine<R> {
         Ok(Outcome::Deferred)
     }
 
-    /// L'élément distant est-il un carnet OneNote, ou rangé dans un carnet ?
-    /// Comme le client officiel, on ne synchronise pas ces éléments : OneNote
-    /// les gère lui-même, et les copier fichier par fichier corromprait le carnet.
+    /// Is the remote item a OneNote notebook, or stored inside one?
+    /// Like the official client, we do not sync these items: OneNote handles
+    /// them itself, and copying them file by file would corrupt the notebook.
     fn in_package(&mut self, r: &RemoteRow) -> Result<bool> {
         if r.package {
             return Ok(true);
@@ -1150,9 +1150,9 @@ impl<R: RemoteDrive> Engine<R> {
         Ok(found)
     }
 
-    /// Le raccourci « Carnet.url » que le client officiel pose à la place d'un
-    /// carnet OneNote : il ne doit jamais être envoyé. `parent_remote` est le
-    /// dossier distant qui correspond au dossier local du fichier.
+    /// The “Notebook.url” shortcut the official client puts in place of a
+    /// OneNote notebook: it must never be sent. `parent_remote` is the remote
+    /// folder matching the file's local folder.
     fn is_package_shortcut(&self, l: &LocalRow, parent_remote: &str) -> Result<bool> {
         if l.is_folder || l.name.len() <= 4 || !l.name.is_char_boundary(l.name.len() - 4) {
             return Ok(false);
@@ -1164,9 +1164,9 @@ impl<R: RemoteDrive> Engine<R> {
         Ok(self.store.remote_child(self.drive, parent_remote, stem)?.is_some_and(|r| r.package))
     }
 
-    /// Vrai si envoyer ce déplacement mettrait un dossier dans sa propre
-    /// descendance côté serveur (l'autre côté a fait le déplacement inverse).
-    /// Dans ce cas le serveur l'emporte et le déplacement local est annulé.
+    /// True if sending this move would put a folder into its own descendants
+    /// on the server (the other side made the reverse move).
+    /// In that case the server wins and the local move is undone.
     fn move_would_cycle(&self, r: &RemoteRow, l: &LocalRow) -> Result<bool> {
         if !r.is_folder {
             return Ok(false);
@@ -1190,21 +1190,21 @@ impl<R: RemoteDrive> Engine<R> {
 
     async fn push_move(&mut self, r: &RemoteRow, mut s: SyncedRow, l: &LocalRow) -> Result<Outcome> {
         if self.name_block(l)? {
-            // Renommé vers un nom refusé : le serveur garde l'ancien nom.
+            // Renamed to a refused name: the server keeps the old name.
             return Ok(Outcome::Blocked);
         }
-        let parent = l.parent_node.expect("la racine ne se déplace pas");
+        let parent = l.parent_node.expect("the root does not move");
         let Some(ps) = self.store.synced_by_node(parent)? else {
-            // Déplacé dans un dossier pas encore créé côté serveur.
+            // Moved into a folder not created on the server yet.
             return Ok(Outcome::Deferred);
         };
         match self.store.remote_get(self.drive, &ps.remote_id)? {
             Some(p) if !p.deleted && p.is_folder => {}
             Some(p) if !p.deleted => return Ok(Outcome::Deferred),
             _ => {
-                // Déplacé dans un dossier supprimé côté serveur : comme pour un
-                // nouvel élément, le dossier redevient purement local et sera
-                // recréé là-bas, puis le déplacement suivra.
+                // Moved into a folder deleted on the server: as for a new item,
+                // the folder becomes purely local again and will be recreated
+                // there, then the move will follow.
                 self.store.synced_forget(self.drive, &ps.remote_id)?;
                 self.store.remote_forget(self.drive, &ps.remote_id)?;
                 self.store.local_set_dirty(parent, true)?;
@@ -1218,14 +1218,14 @@ impl<R: RemoteDrive> Engine<R> {
                 s.name = item.name.clone();
                 s.etag = item.etag.clone();
                 self.store.synced_put(self.drive, &s)?;
-                // Le contenu a pu changer d'un côté en même temps : on réévalue.
+                // The content may have changed on one side at the same time: re-evaluate.
                 self.store.local_set_dirty(l.node_id, true)?;
                 self.report.moved_remote += 1;
                 Ok(Outcome::Requeued)
             }
             Err(GraphError::NameConflict) => {
-                // Le nom est pris côté serveur. Si c'est par un élément que nous
-                // connaissons, les deux doivent coexister : le nôtre change de nom.
+                // The name is taken on the server. If it is by an item we know,
+                // both must coexist: ours changes its name.
                 match self.store.remote_child(self.drive, &ps.remote_id, &l.name)? {
                     Some(other) if other.id != r.id => {
                         self.set_aside(l)?;
@@ -1239,18 +1239,18 @@ impl<R: RemoteDrive> Engine<R> {
         }
     }
 
-    /// Élément présent seulement côté serveur : on le crée localement.
+    /// Item present on the server only: create it locally.
     async fn materialize(&mut self, r: &RemoteRow) -> Result<Outcome> {
         let Some(parent) = self.node_of_remote(r.parent_id.as_deref())? else {
             return Ok(Outcome::Deferred);
         };
         if !parent.is_folder {
-            // Le dossier parent a été remplacé localement par un fichier : ce
-            // conflit de type se règle d'abord sur le parent.
+            // The parent folder was replaced locally by a file: this type
+            // conflict is settled on the parent first.
             return Ok(Outcome::Deferred);
         }
         if !parent.present {
-            // Nouveau contenu distant dans un dossier supprimé localement : le dossier revient.
+            // New remote content in a locally deleted folder: the folder comes back.
             return Ok(if self.revive_local_folder(&parent)? { Outcome::Requeued } else { Outcome::Deferred });
         }
         if let Some(occupant) = self.store.local_child(self.drive, parent.node_id, &r.name)? {
@@ -1273,7 +1273,7 @@ impl<R: RemoteDrive> Engine<R> {
             self.report.folders_created_local += 1;
         } else {
             if dest.exists() {
-                // Apparu sur le disque depuis le parcours : la prochaine passe comparera.
+                // Appeared on disk since the scan: the next pass will compare.
                 return Ok(Outcome::Deferred);
             }
             let tmp = self.tmp_beside(&dest, &r.id);
@@ -1296,22 +1296,22 @@ impl<R: RemoteDrive> Engine<R> {
             st.file_id,
             r.hash.as_deref(),
         )?;
-        let l = self.store.local_get(node)?.expect("nœud inséré");
+        let l = self.store.local_get(node)?.expect("inserted node");
         self.link(r, &l)?;
         Ok(Outcome::Done)
     }
 
-    /// Élément présent seulement localement : on l'envoie.
+    /// Item present locally only: send it.
     async fn push_new(&mut self, l: &LocalRow) -> Result<Outcome> {
         if self.name_block(l)? {
             return Ok(Outcome::Blocked);
         }
-        let parent = l.parent_node.expect("la racine n'est jamais envoyée");
+        let parent = l.parent_node.expect("the root is never sent");
         let Some(ps) = self.store.synced_by_node(parent)? else {
             return Ok(Outcome::Deferred);
         };
         if !ps.is_folder {
-            // Un fichier remplacé localement par un dossier : à régler d'abord sur le parent.
+            // A file replaced locally by a folder: settle it on the parent first.
             return Ok(Outcome::Deferred);
         }
         if self.is_package_shortcut(l, &ps.remote_id)? {
@@ -1321,8 +1321,8 @@ impl<R: RemoteDrive> Engine<R> {
         match self.store.remote_get(self.drive, &ps.remote_id)? {
             Some(p) if !p.deleted => {}
             _ => {
-                // Nouveau contenu local dans un dossier supprimé côté serveur : le
-                // dossier redevient un dossier purement local et sera recréé là-bas.
+                // New local content in a folder deleted on the server: the folder
+                // becomes a purely local folder again and will be recreated there.
                 self.store.synced_forget(self.drive, &ps.remote_id)?;
                 self.store.remote_forget(self.drive, &ps.remote_id)?;
                 self.store.local_set_dirty(parent, true)?;
@@ -1346,14 +1346,14 @@ impl<R: RemoteDrive> Engine<R> {
                 }
                 Ok(Outcome::Done)
             }
-            // Nom déjà pris ou parent disparu côté serveur, pas encore vu : au prochain delta.
+            // Name already taken or parent gone on the server, not seen yet: at the next delta.
             Err(GraphError::NameConflict | GraphError::NotFound) => Ok(Outcome::Deferred),
             Err(GraphError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => Ok(Outcome::Deferred),
             Err(e) => Err(e.into()),
         }
     }
 
-    // ----- Briques -----
+    // ----- Building blocks -----
 
     fn path_of(&self, node: i64) -> Result<PathBuf> {
         let mut p = self.root.clone();
@@ -1373,12 +1373,12 @@ impl<R: RemoteDrive> Engine<R> {
         }
     }
 
-    /// Vrai si le contenu local diffère du dernier état synchronisé.
+    /// True if the local content differs from the last synced state.
     ///
-    /// On compare les hashes, pas la taille et la date : deux fichiers de même
-    /// taille écrits au même instant sont indiscernables autrement. Le hash est
-    /// gardé en base et n'est recalculé que si le parcours a vu un changement,
-    /// donc un fichier seulement « touché » n'est relu qu'une fois.
+    /// Hashes are compared, not size and date: two files of the same size
+    /// written at the same instant cannot be told apart otherwise. The hash
+    /// is kept in the database and only recomputed if the scan saw a change,
+    /// so a file that was merely “touched” is read only once.
     fn local_changed(&mut self, l: &LocalRow, s: &SyncedRow) -> Result<bool> {
         if l.is_folder {
             return Ok(false);
@@ -1403,7 +1403,7 @@ impl<R: RemoteDrive> Engine<R> {
         }
     }
 
-    /// Le fichier est-il encore tel que le parcours l'a vu ? Sinon on n'y touche pas.
+    /// Is the file still as the scan saw it? If not, we do not touch it.
     fn unchanged_on_disk(&self, l: &LocalRow) -> Result<bool> {
         match stat(&self.path_of(l.node_id)?) {
             Ok(st) => Ok(st.is_folder == l.is_folder
@@ -1467,10 +1467,10 @@ impl<R: RemoteDrive> Engine<R> {
         Ok(())
     }
 
-    /// Oublie les lignes d'un élément réglé. Une pierre tombale locale qui a
-    /// encore des descendants est gardée (renvoie alors `false`) : ils portent
-    /// des liens (un enfant a pu être déplacé ailleurs côté serveur) et les
-    /// effacer avec elle laisserait des orphelins. Elle s'oubliera après eux.
+    /// Forgets the rows of a settled item. A local tombstone that still has
+    /// descendants is kept (returns `false` then): they carry links (a child
+    /// may have been moved elsewhere on the server) and erasing them with it
+    /// would leave orphans. It will be forgotten after them.
     fn forget(&mut self, r: Option<&RemoteRow>, s: Option<&SyncedRow>, l: Option<&LocalRow>) -> Result<bool> {
         if let Some(s) = s {
             self.store.synced_forget(self.drive, &s.remote_id)?;
@@ -1488,10 +1488,10 @@ impl<R: RemoteDrive> Engine<R> {
         Ok(true)
     }
 
-    /// Recrée sur le disque un dossier supprimé localement dont le serveur a
-    /// encore besoin. Renvoie `false` si ce n'est pas possible pour l'instant.
+    /// Recreates on disk a locally deleted folder that the server still
+    /// needs. Returns `false` if that is not possible for now.
     fn revive_local_folder(&mut self, folder: &LocalRow) -> Result<bool> {
-        // Les ancêtres d'abord.
+        // Ancestors first.
         let mut chain = vec![folder.clone()];
         while let Some(parent) = chain.last().and_then(|n| n.parent_node) {
             match self.store.local_get(parent)? {
@@ -1501,12 +1501,12 @@ impl<R: RemoteDrive> Engine<R> {
             }
         }
         for node in chain.iter().rev() {
-            let parent = node.parent_node.expect("la racine est toujours présente");
+            let parent = node.parent_node.expect("the root is always present");
             let name = bd_store::clean_name(&node.name).to_owned();
             let path = self.path_of(parent)?.join(&name);
-            // Si un autre élément a pris ce nom depuis la suppression, le dossier
-            // revient sous un nom provisoire ; sa propre réconciliation (il est
-            // marqué « sale ») le remettra au nom que lui donne le serveur.
+            // If another item took this name since the deletion, the folder comes
+            // back under a temporary name; its own reconciliation (it is marked
+            // “dirty”) will give it the name the server has for it.
             let mut name = name;
             let mut path = path;
             let mut n = 0;
@@ -1520,7 +1520,7 @@ impl<R: RemoteDrive> Engine<R> {
                     break;
                 }
                 n += 1;
-                name = format!("{} (déplacement en cours {n})", bd_store::clean_name(&node.name));
+                name = format!("{} (move in progress {n})", bd_store::clean_name(&node.name));
                 path = self.path_of(parent)?.join(&name);
             }
             match std::fs::create_dir(&path) {
@@ -1537,18 +1537,18 @@ impl<R: RemoteDrive> Engine<R> {
         Ok(true)
     }
 
-    /// Un élément synchronisé occupe un nom dont un autre a besoin. S'il doit
-    /// lui-même partir (renommé, déplacé ou supprimé côté serveur), on le gare sous un nom
-    /// provisoire pour casser le cycle (échange de noms, dossier qui prend le
-    /// nom du fichier qu'il va contenir). Son propre déplacement le remettra à
-    /// sa place ; il reste lié, donc rien n'est renvoyé ni retéléchargé.
+    /// A synced item holds a name another one needs. If it has to leave
+    /// itself (renamed, moved or deleted on the server), it is parked under a
+    /// temporary name to break the cycle (name swap, folder taking the name
+    /// of the file it is about to contain). Its own move will put it back in
+    /// place; it stays linked, so nothing is sent or downloaded again.
     fn make_room(&mut self, occupant: &LocalRow) -> Result<Outcome> {
         let Some(os) = self.store.synced_by_node(occupant.node_id)? else {
             return Ok(Outcome::Deferred);
         };
         let leaving = match self.store.remote_get(self.drive, &os.remote_id)? {
-            // Supprimé côté serveur compte aussi : il peut être retenu par l'élément
-            // même qui attend sa place (un fichier qui sort d'un dossier supprimé et en prend le nom).
+            // Deleted on the server counts too: it can be held back by the very item
+            // waiting for its place (a file leaving a deleted folder and taking its name).
             Some(o) => o.deleted || o.parent_id != os.parent_remote_id || o.name != os.name,
             None => false,
         };
@@ -1559,7 +1559,7 @@ impl<R: RemoteDrive> Engine<R> {
         let dir = self.path_of(parent)?;
         let mut n = 1;
         let parked = loop {
-            let candidate = format!("{} (déplacement en cours {n})", occupant.name);
+            let candidate = format!("{} (move in progress {n})", occupant.name);
             if !dir.join(&candidate).exists() && self.store.local_child(self.drive, parent, &candidate)?.is_none() {
                 break candidate;
             }
@@ -1570,10 +1570,10 @@ impl<R: RemoteDrive> Engine<R> {
         Ok(Outcome::Requeued)
     }
 
-    /// Met de côté un élément local sous un nom de conflit. Il devient un
-    /// nouvel élément local, envoyé au serveur à la passe suivante.
+    /// Sets a local item aside under a conflict name. It becomes a new local
+    /// item, sent to the server on the next pass.
     fn set_aside(&mut self, l: &LocalRow) -> Result<()> {
-        let parent = l.parent_node.expect("la racine ne se met pas de côté");
+        let parent = l.parent_node.expect("the root is not set aside");
         let dir = self.path_of(parent)?;
         let (stem, ext) = match l.name.rfind('.') {
             Some(i) if i > 0 && !l.is_folder => (&l.name[..i], &l.name[i..]),
@@ -1582,9 +1582,9 @@ impl<R: RemoteDrive> Engine<R> {
         let mut n = 1;
         let new_name = loop {
             let candidate = if n == 1 {
-                format!("{stem} (conflit {}){ext}", self.conflict_label)
+                format!("{stem} (conflict {}){ext}", self.conflict_label)
             } else {
-                format!("{stem} (conflit {} {n}){ext}", self.conflict_label)
+                format!("{stem} (conflict {} {n}){ext}", self.conflict_label)
             };
             let taken = dir.join(&candidate).exists()
                 || self.store.local_child(self.drive, parent, &candidate)?.is_some();
@@ -1600,7 +1600,7 @@ impl<R: RemoteDrive> Engine<R> {
         Ok(())
     }
 
-    /// Retire un fichier du dossier synchronisé sans le détruire.
+    /// Removes a file from the synced folder without destroying it.
     fn move_to_trash(&mut self, l: &LocalRow) -> Result<()> {
         let from = self.path_of(l.node_id)?;
         loop {

@@ -1,10 +1,9 @@
-//! Écritures demandées par l'intégration système (Finder, Explorateur).
+//! Writes requested by the system integration (Finder, Explorer).
 //!
-//! Garde-fou : tout se passe à l'intérieur d'un seul dossier, le « dossier
-//! d'écriture », choisi explicitement par la personne. Hors de ce dossier, ou
-//! tant qu'aucun n'est choisi, chaque écriture est refusée avant tout appel
-//! réseau. Le dossier d'écriture lui-même ne peut être ni renommé, ni déplacé,
-//! ni supprimé.
+//! Guard rail: everything happens inside a single folder, the “write
+//! folder”, chosen explicitly by the person. Outside that folder, or as long
+//! as none is chosen, every write is refused before any network call. The
+//! write folder itself can be neither renamed, nor moved, nor deleted.
 
 use std::path::PathBuf;
 
@@ -15,25 +14,25 @@ use bd_store::{RemoteRow, Store};
 
 #[derive(Debug, thiserror::Error)]
 pub enum WriteError {
-    #[error("écriture refusée : aucun dossier d'écriture n'est choisi (lecture seule)")]
+    #[error("write refused: no write folder is chosen (read-only)")]
     ReadOnly,
-    #[error("écriture refusée : « {0} » est hors du dossier d'écriture")]
+    #[error("write refused: “{0}” is outside the write folder")]
     OutOfScope(String),
-    #[error("nom refusé par OneDrive : {0}")]
+    #[error("name not allowed by OneDrive: {0}")]
     BadName(NameProblem),
-    #[error("« {0} » fait partie des fichiers qu'on ne synchronise pas")]
+    #[error("“{0}” is one of the files that are not synced")]
     Ignored(String),
     #[error("{0}")]
     NotSignedIn(String),
-    #[error("élément inconnu : {0}")]
+    #[error("unknown item: {0}")]
     NotFound(String),
-    #[error("un élément de ce nom existe déjà")]
+    #[error("an item with this name already exists")]
     NameTaken,
-    #[error("l'élément a changé sur OneDrive depuis la version connue")]
+    #[error("the item changed on OneDrive since the known version")]
     Changed,
-    #[error("« {0} » n'est pas un dossier")]
+    #[error("“{0}” is not a folder")]
     NotAFolder(String),
-    #[error("déplacement d'un dossier dans lui-même")]
+    #[error("a folder cannot be moved into itself")]
     Cycle,
     #[error(transparent)]
     Remote(GraphError),
@@ -53,33 +52,33 @@ impl From<GraphError> for WriteError {
 
 type Result<T> = std::result::Result<T, WriteError>;
 
-/// Une écriture demandée.
+/// A requested write.
 #[derive(Debug, Clone)]
 pub enum Op {
     CreateFolder { parent: String, name: String },
-    /// N'écrase jamais : si le nom est pris, c'est une erreur.
+    /// Never overwrites: if the name is taken, it is an error.
     CreateFile { parent: String, name: String, src: PathBuf },
-    /// Nouveau contenu, seulement si `base` (la version que le système avait
-    /// sous les yeux) est encore celle du serveur.
+    /// New content, only if `base` (the version the system was looking at)
+    /// is still the server's.
     Replace { id: String, src: PathBuf, base: Option<String> },
-    /// Renomme ou déplace, en un seul appel : l'élément garde son identité.
+    /// Renames or moves, in a single call: the item keeps its identity.
     Move { id: String, parent: String, name: String },
-    /// Supprime (OneDrive met l'élément dans sa corbeille). Un fichier n'est
-    /// supprimé que s'il porte encore la version connue.
+    /// Deletes (OneDrive puts the item in its recycle bin). A file is only
+    /// deleted if it still carries the known version.
     Delete { id: String },
 }
 
-/// Une écriture vérifiée, prête à partir. La vérification et l'enregistrement
-/// touchent la base ; l'envoi, lui, n'en a pas besoin : plusieurs envois
-/// peuvent donc avoir lieu en même temps.
+/// A checked write, ready to go. Checking and recording touch the
+/// database; sending does not need it: several uploads can therefore
+/// happen at the same time.
 #[derive(Debug)]
 pub struct Plan {
     op: Op,
-    /// Version (eTag) exigée côté serveur, pour remplacer ou supprimer un fichier.
+    /// Version (eTag) required on the server, to replace or delete a file.
     if_match: Option<String>,
 }
 
-/// Ce que le serveur a fait.
+/// What the server did.
 #[derive(Debug)]
 pub enum Done {
     Wrote(RemoteItem),
@@ -107,17 +106,17 @@ impl Plan {
     }
 }
 
-/// Le garde-fou : vérifie une écriture contre l'arbre connu et le dossier d'écriture.
+/// The guard rail: checks a write against the known tree and the write folder.
 pub struct Guard<'a> {
     pub store: &'a Store,
     pub drive: i64,
-    /// Identifiant OneDrive du dossier d'écriture ; `None` = lecture seule.
+    /// OneDrive identifier of the write folder; `None` = read-only.
     pub scope: Option<&'a str>,
 }
 
 impl Guard<'_> {
-    /// L'élément, vivant, et dans le dossier d'écriture. Avec `strict`, le
-    /// dossier d'écriture lui-même ne convient pas. Rien dans un carnet OneNote.
+    /// The item, alive, and inside the write folder. With `strict`, the
+    /// write folder itself does not qualify. Nothing inside a OneNote notebook.
     fn inside(&self, id: &str, strict: bool) -> Result<RemoteRow> {
         let scope = self.scope.ok_or(WriteError::ReadOnly)?;
         let row = self.store.remote_get(self.drive, id)?.filter(|r| !r.deleted);
@@ -127,7 +126,7 @@ impl Guard<'_> {
             return Err(out());
         }
         let mut cur = row.clone();
-        // Borne large : un arbre plus profond que cela serait une boucle en base.
+        // Wide bound: a tree deeper than this would be a loop in the database.
         for _ in 0..4096 {
             if cur.id == scope {
                 return Ok(row);
@@ -150,7 +149,7 @@ impl Guard<'_> {
     }
 
     fn free_name(&self, parent: &str, name: &str, except: Option<&str>) -> Result<()> {
-        // Fichiers système et temporaires (.DS_Store, ._x, ~$x…) : jamais envoyés.
+        // System and temporary files (.DS_Store, ._x, ~$x…): never sent.
         if is_ignored(name) || name.starts_with("._") {
             return Err(WriteError::Ignored(name.to_owned()));
         }
@@ -163,7 +162,7 @@ impl Guard<'_> {
         }
     }
 
-    /// Vérifie l'écriture. Aucun appel réseau n'a lieu avant que ceci réussisse.
+    /// Checks the write. No network call happens before this succeeds.
     pub fn check(&self, op: Op) -> Result<Plan> {
         let mut if_match = None;
         match &op {
@@ -206,7 +205,7 @@ impl Guard<'_> {
         Ok(Plan { op, if_match })
     }
 
-    /// Enregistre en base ce que le serveur vient de faire.
+    /// Records in the database what the server just did.
     pub fn record(&self, done: Done) -> Result<Option<RemoteItem>> {
         match done {
             Done::Wrote(item) => {
@@ -229,7 +228,7 @@ mod tests {
     use bd_model::AccountKind;
 
 
-    /// Les trois temps d'une écriture, à la suite, comme le fait le pont.
+    /// The three steps of a write, in sequence, as the bridge does.
     struct Writer<'a> {
         guard: Guard<'a>,
         remote: &'a mut MemoryDrive,
@@ -337,7 +336,7 @@ mod tests {
         assert!(matches!(w.writer().delete(&test).await, Err(WriteError::OutOfScope(_))));
         assert!(matches!(w.writer().delete(ROOT_ID).await, Err(WriteError::OutOfScope(_))));
 
-        assert!(w.remote.log.is_empty(), "aucun appel d'écriture ne doit partir : {:?}", w.remote.log);
+        assert!(w.remote.log.is_empty(), "no write call may go out: {:?}", w.remote.log);
         assert_eq!(w.remote.snapshot(), before);
     }
 
@@ -362,14 +361,14 @@ mod tests {
         assert!(matches!(w.writer().create_file(&test, ".DS_Store", &src).await, Err(WriteError::Ignored(_))));
         assert!(matches!(w.writer().create_file(&test, "._a.txt", &src).await, Err(WriteError::Ignored(_))));
         assert!(matches!(w.writer().move_item(&f.id, &test, "fin.").await, Err(WriteError::BadName(_))));
-        // Version périmée sous les yeux du système : on n'écrase pas.
+        // Stale version in front of the system: do not overwrite.
         assert!(matches!(w.writer().replace(&f.id, Some("vieux"), &src).await, Err(WriteError::Changed)));
-        // Changé ailleurs sans que la base le sache : le serveur refuse (eTag).
+        // Changed elsewhere without the database knowing: the server refuses (eTag).
         w.remote.write(&f.id, b"autre appareil").unwrap();
         assert!(matches!(w.writer().replace(&f.id, f.etag.as_deref(), &src).await, Err(WriteError::Changed)));
         assert!(matches!(w.writer().delete(&f.id).await, Err(WriteError::Changed)));
         assert_eq!(w.remote.snapshot()["BetterDrive-Test/a.txt"].as_deref(), Some(&b"autre appareil"[..]));
-        // Un dossier ne se déplace pas dans lui-même.
+        // A folder cannot be moved into itself.
         let d = w.writer().create_folder(&test, "D").await.unwrap();
         let e = w.writer().create_folder(&d.id, "E").await.unwrap();
         assert!(matches!(w.writer().move_item(&d.id, &e.id, "D").await, Err(WriteError::Cycle)));

@@ -1,33 +1,33 @@
-//! Pont C du moteur, pour les intégrations système. Voir `include/betterdrive.h`.
+//! C bridge of the engine, for system integrations. See `include/betterdrive.h`.
 //!
-//! Tout passe par [`Bridge::call`], en JSON : la surface C reste minuscule et
-//! le même pont servira à Swift (File Provider) et à Windows (Cloud Files).
+//! Everything goes through [`Bridge::call`], in JSON: the C surface stays tiny
+//! and the same bridge serves Swift (File Provider) and Windows (Cloud Files).
 //!
-//! Opérations :
-//! - `root`                          → élément racine
-//! - `item`     {id}                 → élément ou null
+//! Operations:
+//! - `root`                          → root item
+//! - `item`     {id}                 → item or null
 //! - `children` {parent, cursor?, limit?} → {items, next}
-//! - `anchor`                        → numéro du dernier changement connu
+//! - `anchor`                        → number of the last known change
 //! - `changes`  {anchor, limit?}     → {updated, deleted, anchor, more}
 //! - `status`                        → {signedIn, ready}
-//! - `login_begin` {client_id}       → {uri, code, expiresIn} : code à saisir dans le navigateur
-//! - `login_finish`                  → attend la validation (réseau, jusqu'à 15 min) ; {owner, kind}
-//! - `refresh`  {min_interval?}      → lit le flux delta (réseau) ; {pages, upserted, deleted, anchor},
-//!   ou {skipped: true} si une relecture date de moins de `min_interval` secondes
-//! - `fetch`    {id, dest}           → télécharge le contenu dans le fichier `dest` (réseau)
+//! - `login_begin` {client_id}       → {uri, code, expiresIn}: code to type in the browser
+//! - `login_finish`                  → waits for the confirmation (network, up to 15 min); {owner, kind}
+//! - `refresh`  {min_interval?}      → reads the delta feed (network); {pages, upserted, deleted, anchor},
+//!   or {skipped: true} if a read happened less than `min_interval` seconds ago
+//! - `fetch`    {id, dest}           → downloads the content into the file `dest` (network)
 //!
 //!
-//! Écritures (voir `write.rs`) : refusées hors du dossier d'écriture, et
-//! refusées partout tant qu'aucun dossier d'écriture n'est choisi.
-//! - `write_scope`                   → {id, path} ou null
-//! - `set_write_scope` {path?}       → choisit le dossier d'écriture par son chemin ; sans chemin, lecture seule
-//! - `create_folder` {parent, name}  → élément créé
-//! - `create_file`   {parent, name, src} → élément créé (n'écrase jamais)
-//! - `replace`       {id, src, base?}    → nouveau contenu, si la version `base` est toujours la bonne
-//! - `move`          {id, parent, name}  → renomme ou déplace
-//! - `delete`        {id}                → supprime (corbeille OneDrive)
-//! - `refusals`                      → les 50 dernières écritures refusées [{when, action, what, code, reason}]
-//! - `clear_refusals`                → vide ce journal
+//! Writes (see `write.rs`): refused outside the write folder, and refused
+//! everywhere as long as no write folder is chosen.
+//! - `write_scope`                   → {id, path} or null
+//! - `set_write_scope` {path?}       → chooses the write folder by its path; without a path, read-only
+//! - `create_folder` {parent, name}  → created item
+//! - `create_file`   {parent, name, src} → created item (never overwrites)
+//! - `replace`       {id, src, base?}    → new content, if version `base` is still the current one
+//! - `move`          {id, parent, name}  → renames or moves
+//! - `delete`        {id}                → deletes (OneDrive recycle bin)
+//! - `refusals`                      → the last 50 refused writes [{when, action, what, code, reason}]
+//! - `clear_refusals`                → empties that journal
 
 mod write;
 
@@ -46,22 +46,22 @@ use serde_json::{json, Value};
 pub struct Bridge {
     inner: Mutex<Inner>,
     runtime: tokio::runtime::Runtime,
-    /// Un seul pour tout le pont : le jeton d'accès est gardé en mémoire et
-    /// partagé entre les transferts, au lieu d'être redemandé à chaque appel.
+    /// One for the whole bridge: the access token is kept in memory and shared
+    /// between transfers, instead of being requested again on every call.
     auth: Arc<Authenticator>,
-    /// Fichier qui retient l'identifiant du dossier d'écriture ; absent = lecture seule.
+    /// File holding the identifier of the write folder; absent = read-only.
     scope_path: PathBuf,
-    /// Journal des écritures refusées, que l'app montre à la personne.
+    /// Journal of refused writes, which the app shows to the person.
     refusals_path: PathBuf,
-    /// Connexion en cours : identifiant de l'application et code émis par Microsoft.
+    /// Sign-in in progress: application ID and code issued by Microsoft.
     pending_login: Mutex<Option<(String, DeviceCode)>>,
 }
 
-/// La base est ouverte ; le compte, lui, peut ne pas encore être connu.
+/// The database is open; the account may not be known yet.
 enum Inner {
     NoAccount(Store),
     Ready { provider: Provider, drive: i64 },
-    /// État de passage pendant qu'on change d'état ; jamais observé.
+    /// Transient state while switching states; never observed.
     Moving,
 }
 
@@ -69,18 +69,18 @@ impl Inner {
     fn provider(&self) -> Result<&Provider, Failure> {
         match self {
             Inner::Ready { provider, .. } => Ok(provider),
-            _ => Err(Failure::new("not_signed_in", "aucun compte connecté")),
+            _ => Err(Failure::new("not_signed_in", "no account signed in")),
         }
     }
 
     fn drive(&self) -> Result<i64, Failure> {
         match self {
             Inner::Ready { drive, .. } => Ok(*drive),
-            _ => Err(Failure::new("not_signed_in", "aucun compte connecté")),
+            _ => Err(Failure::new("not_signed_in", "no account signed in")),
         }
     }
 
-    /// Un autre processus (l'app) a pu enregistrer le compte depuis l'ouverture.
+    /// Another process (the app) may have recorded the account since we opened.
     fn adopt_account(&mut self) {
         let Inner::NoAccount(store) = self else { return };
         let Some(drive) = store.list_drives().ok().and_then(|d| d.first().map(|d| d.drive_id)) else { return };
@@ -104,7 +104,7 @@ enum Request {
     #[serde(rename = "login_finish")]
     LoginFinish,
     Refresh {
-        /// Ne rien faire si une relecture (de ce processus ou d'un autre) date de moins de tant de secondes.
+        /// Do nothing if a read (by this process or another) happened less than this many seconds ago.
         min_interval: Option<u64>,
     },
     Fetch { id: String, dest: PathBuf },
@@ -139,11 +139,11 @@ impl Failure {
 type Reply = Result<Value, Failure>;
 
 impl Bridge {
-    /// `data_dir` contient `state.db` et `token.json`, comme pour la ligne de commande.
+    /// `data_dir` holds `state.db` and `token.json`, as for the command-line tool.
     pub fn open(data_dir: &Path) -> Result<Self, String> {
         let store = Store::open(&data_dir.join("state.db")).map_err(|e| e.to_string())?;
         let drive = store.list_drives().map_err(|e| e.to_string())?.first().map(|d| d.drive_id);
-        // Plusieurs fils appellent le pont (dont une connexion qui attend longtemps).
+        // Several threads call the bridge (including a sign-in that waits a long time).
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)
             .enable_all()
@@ -176,10 +176,10 @@ impl Bridge {
     }
 
     fn dispatch(&self, req: Request) -> Reply {
-        // Les deux étapes de la connexion ne tiennent pas le verrou de la base :
-        // la seconde peut attendre plusieurs minutes.
-        // Les écritures ne tiennent le verrou de la base que pour vérifier puis
-        // enregistrer : pendant l'envoi lui-même, d'autres appels passent.
+        // The two sign-in steps do not hold the database lock: the second
+        // can wait several minutes.
+        // Writes hold the database lock only to check and then to record:
+        // during the upload itself, other calls go through.
         let req = match req {
             Request::CreateFolder { parent, name } => return self.write(write::Op::CreateFolder { parent, name }),
             Request::CreateFile { parent, name, src } => return self.write(write::Op::CreateFile { parent, name, src }),
@@ -198,11 +198,11 @@ impl Bridge {
             Request::LoginFinish => return self.login_finish(),
             _ => {}
         }
-        let mut inner = self.inner.lock().map_err(|_| Failure::new("internal", "verrou empoisonné"))?;
+        let mut inner = self.inner.lock().map_err(|_| Failure::new("internal", "poisoned lock"))?;
         inner.adopt_account();
         match req {
             Request::LoginBegin { .. } | Request::LoginFinish | Request::Refusals | Request::ClearRefusals => {
-                unreachable!("traité plus haut")
+                unreachable!("handled above")
             }
             Request::Status => Ok(json!({
                 "signedIn": self.auth.is_logged_in(),
@@ -231,8 +231,8 @@ impl Bridge {
                 }))
             }
             Request::Refresh { min_interval } => {
-                // L'app et l'extension relisent toutes deux OneDrive : un témoin
-                // partagé évite qu'elles le fassent coup sur coup.
+                // The app and the extension both read OneDrive again: a shared
+                // stamp keeps them from doing it back to back.
                 let stamp = self.scope_path.with_file_name("refresh.stamp");
                 if let Some(min) = min_interval {
                     let recent = std::fs::metadata(&stamp)
@@ -248,7 +248,7 @@ impl Bridge {
                 let mut graph = self.graph()?;
                 self.attach_account(&mut inner, &graph)?;
                 let Inner::Ready { provider, drive } = &mut *inner else {
-                    return Err(Failure::new("not_signed_in", "aucun compte connecté"));
+                    return Err(Failure::new("not_signed_in", "no account signed in"));
                 };
                 let scan = self
                     .runtime
@@ -275,11 +275,11 @@ impl Bridge {
                 let parts: Vec<&str> = path.split('/').filter(|p| !p.is_empty()).collect();
                 let previous = self.scope();
                 if let (Some(old), Ok(provider), Ok(drive)) = (&previous, inner.provider(), inner.drive()) {
-                    // Les droits de l'ancien dossier changent : le système doit les relire.
+                    // The rights of the previous folder change: the system must read them again.
                     provider.store().remote_touch_subtree(drive, old).map_err(internal)?;
                 }
                 if parts.is_empty() {
-                    // La racine entière n'est jamais un dossier d'écriture : on repasse en lecture seule.
+                    // The whole root is never a write folder: go back to read-only.
                     match std::fs::remove_file(&self.scope_path) {
                         Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(internal(e)),
                         _ => return Ok(Value::Null),
@@ -303,12 +303,12 @@ impl Bridge {
             | Request::CreateFile { .. }
             | Request::Replace { .. }
             | Request::Move { .. }
-            | Request::Delete { .. } => unreachable!("traité plus haut"),
+            | Request::Delete { .. } => unreachable!("handled above"),
             Request::Fetch { id, dest } => {
                 if inner.provider()?.item(&id).map_err(provider_failure)?.is_none() {
-                    return Err(Failure::new("not_found", format!("élément inconnu : {id}")));
+                    return Err(Failure::new("not_found", format!("unknown item: {id}")));
                 }
-                // Le téléchargement ne touche pas la base : on rend le verrou pendant le réseau.
+                // The download does not touch the database: release the lock during the network call.
                 drop(inner);
                 let mut graph = self.graph()?;
                 self.runtime.block_on(graph.download(&id, &dest)).map_err(|e| match e {
@@ -320,8 +320,8 @@ impl Bridge {
         }
     }
 
-    /// Identifiant du dossier d'écriture, relu à chaque fois : l'app et
-    /// l'extension sont deux processus et partagent ce réglage par ce fichier.
+    /// Identifier of the write folder, read again every time: the app and the
+    /// extension are two processes and share this setting through this file.
     fn scope(&self) -> Option<String> {
         let id = std::fs::read_to_string(&self.scope_path).ok()?;
         let id = id.trim();
@@ -338,14 +338,14 @@ impl Bridge {
     }
 
     fn locked(&self) -> Result<std::sync::MutexGuard<'_, Inner>, Failure> {
-        let mut inner = self.inner.lock().map_err(|_| Failure::new("internal", "verrou empoisonné"))?;
+        let mut inner = self.inner.lock().map_err(|_| Failure::new("internal", "poisoned lock"))?;
         inner.adopt_account();
         Ok(inner)
     }
 
     fn write(&self, op: write::Op) -> Reply {
         let scope = self.scope();
-        // Ce que la personne a tenté, pour le lui dire si c'est refusé.
+        // What the person attempted, to tell them if it is refused.
         let (action, what) = {
             let inner = self.locked()?;
             let (provider, drive) = (inner.provider()?, inner.drive()?);
@@ -362,7 +362,7 @@ impl Bridge {
         };
         let done = self.write_inner(scope.as_deref(), op);
         if let Err(e) = &done {
-            // Les fichiers ignorés (.DS_Store…) ne méritent pas d'alerte.
+            // Ignored files (.DS_Store…) do not deserve an alert.
             if !matches!(e, write::WriteError::Ignored(_)) {
                 self.note_refusal(action, &what, write_code(e), &e.to_string());
             }
@@ -381,23 +381,23 @@ impl Bridge {
     fn write_inner(&self, scope: Option<&str>, op: write::Op) -> Result<Option<bd_model::RemoteItem>, write::WriteError> {
         use write::WriteError as W;
         let lock = || self.locked().map_err(|f| W::NotSignedIn(f.message));
-        // 1. Vérifier, verrou tenu. Aucun appel réseau avant que cela réussisse.
+        // 1. Check, lock held. No network call before this succeeds.
         let (plan, drive) = {
             let inner = lock()?;
             let provider = inner.provider().map_err(|f| W::NotSignedIn(f.message))?;
             let drive = inner.drive().map_err(|f| W::NotSignedIn(f.message))?;
             (write::Guard { store: provider.store(), drive, scope }.check(op)?, drive)
         };
-        // 2. Envoyer, sans verrou.
+        // 2. Send, without the lock.
         let mut graph = self.graph().map_err(|f| W::NotSignedIn(f.message))?;
         let done = self.runtime.block_on(plan.run(&mut graph))?;
-        // 3. Enregistrer, verrou tenu.
+        // 3. Record, lock held.
         let inner = lock()?;
         let provider = inner.provider().map_err(|f| W::NotSignedIn(f.message))?;
         write::Guard { store: provider.store(), drive, scope }.record(done)
     }
 
-    /// Ajoute un refus au journal que l'app affiche. Ne doit jamais faire échouer l'appel.
+    /// Adds a refusal to the journal the app shows. Must never make the call fail.
     /// `action` and `code` are stable identifiers the app translates; `reason` is the
     /// engine's own message, kept as a fallback.
     fn note_refusal(&self, action: &str, what: &str, code: &str, reason: &str) {
@@ -412,7 +412,7 @@ impl Bridge {
         }
     }
 
-    /// Les derniers refus, du plus récent au plus ancien.
+    /// The latest refusals, most recent first.
     fn refusals(&self) -> Value {
         let text = std::fs::read_to_string(&self.refusals_path).unwrap_or_default();
         let lines: Vec<Value> = text.lines().rev().take(50).filter_map(|l| serde_json::from_str(l).ok()).collect();
@@ -426,13 +426,13 @@ impl Bridge {
             .block_on(auth.begin_device_login(&client_id, DEFAULT_SCOPES))
             .map_err(|e| Failure::new("network", e))?;
         let reply = json!({ "uri": code.verification_uri, "code": code.user_code, "expiresIn": code.expires_in });
-        *self.pending_login.lock().map_err(|_| Failure::new("internal", "verrou empoisonné"))? =
+        *self.pending_login.lock().map_err(|_| Failure::new("internal", "poisoned lock"))? =
             Some((client_id, code));
         Ok(reply)
     }
 
     fn login_finish(&self) -> Reply {
-        let pending = self.pending_login.lock().map_err(|_| Failure::new("internal", "verrou empoisonné"))?.take();
+        let pending = self.pending_login.lock().map_err(|_| Failure::new("internal", "poisoned lock"))?.take();
         let Some((client_id, code)) = pending else {
             return Err(Failure::new("bad_request", "aucune connexion en cours : appeler login_begin d'abord"));
         };
@@ -440,23 +440,23 @@ impl Bridge {
         self.runtime
             .block_on(auth.finish_device_login(&client_id, &code))
             .map_err(|e| Failure::new("sign_in_failed", e))?;
-        // Le jeton d'accès gardé en mémoire appartenait peut-être à un autre compte.
+        // The access token kept in memory may have belonged to another account.
         self.runtime.block_on(bd_auth::TokenSource::invalidate(&*self.auth));
         let graph = self.graph()?;
-        let mut inner = self.inner.lock().map_err(|_| Failure::new("internal", "verrou empoisonné"))?;
+        let mut inner = self.inner.lock().map_err(|_| Failure::new("internal", "poisoned lock"))?;
         let (owner, kind) = self.attach_account(&mut inner, &graph)?;
         Ok(json!({ "owner": owner, "kind": kind }))
     }
 
-    /// Enregistre le compte et son drive dans la base s'ils n'y sont pas encore.
-    /// Renvoie le propriétaire et le type de compte quand il vient de les lire.
+    /// Records the account and its drive in the database if they are not there yet.
+    /// Returns the owner and the account kind when it has just read them.
     fn attach_account(&self, inner: &mut Inner, graph: &GraphClient) -> Result<(Option<String>, Option<&'static str>), Failure> {
         if matches!(inner, Inner::Ready { .. }) {
             return Ok((None, None));
         }
         let info = self.runtime.block_on(graph.drive_info()).map_err(|e| Failure::new("network", e))?;
         let Inner::NoAccount(store) = std::mem::replace(inner, Inner::Moving) else {
-            return Err(Failure::new("internal", "état inattendu"));
+            return Err(Failure::new("internal", "unexpected state"));
         };
         let attached = store
             .upsert_account(info.kind, None, &info.owner)
@@ -502,7 +502,7 @@ fn write_code(e: &write::WriteError) -> &'static str {
         W::NotAFolder(_) | W::Cycle => "bad_request",
         W::Ignored(_) => "ignored",
         W::NotSignedIn(_) => "not_signed_in",
-        // Injoignable : réessayer plus tard a un sens. Refus du serveur : non.
+        // Unreachable: retrying later makes sense. Refused by the server: it does not.
         W::Remote(bd_graph::GraphError::Http(_) | bd_graph::GraphError::Throttled { .. }) => "network",
         W::Remote(bd_graph::GraphError::Auth(_)) => "not_signed_in",
         W::Remote(_) => "rejected",
@@ -517,13 +517,13 @@ fn provider_failure(e: ProviderError) -> Failure {
     }
 }
 
-/// Droits d'écriture d'un élément : `can_write` (le renommer, le déplacer, le
-/// supprimer, changer son contenu) et `can_add` (y créer des éléments).
+/// Write rights of an item: `can_write` (rename, move or delete it, change
+/// its content) and `can_add` (create items in it).
 struct Rights<'a> {
     store: &'a Store,
     drive: i64,
     scope: Option<String>,
-    /// Ce dossier est-il le dossier d'écriture ou dedans ?
+    /// Is this folder the write folder, or inside it?
     seen: RefCell<std::collections::HashMap<String, bool>>,
 }
 
@@ -569,7 +569,7 @@ impl Rights<'_> {
     }
 }
 
-// ----- Surface C -----
+// ----- C surface -----
 
 pub struct BdHandle(Bridge);
 
@@ -578,12 +578,12 @@ thread_local! {
 }
 
 fn to_c(s: String) -> *mut c_char {
-    // Un octet nul au milieu est impossible dans notre JSON ; par prudence on le retire.
+    // A NUL byte in the middle is impossible in our JSON; remove it to be safe.
     CString::new(s.replace('\0', "")).map(CString::into_raw).unwrap_or(std::ptr::null_mut())
 }
 
 /// # Safety
-/// `data_dir` doit être une chaîne C valide, terminée par un octet nul.
+/// `data_dir` must be a valid, NUL-terminated C string.
 #[no_mangle]
 pub unsafe extern "C" fn bd_open(data_dir: *const c_char) -> *mut BdHandle {
     if data_dir.is_null() {
@@ -601,7 +601,7 @@ pub unsafe extern "C" fn bd_open(data_dir: *const c_char) -> *mut BdHandle {
 }
 
 /// # Safety
-/// `handle` doit venir de `bd_open` et ne plus être utilisé ensuite.
+/// `handle` must come from `bd_open` and not be used afterwards.
 #[no_mangle]
 pub unsafe extern "C" fn bd_close(handle: *mut BdHandle) {
     if !handle.is_null() {
@@ -610,14 +610,14 @@ pub unsafe extern "C" fn bd_close(handle: *mut BdHandle) {
 }
 
 /// # Safety
-/// `handle` doit venir de `bd_open` ; `request_json` doit être une chaîne C valide.
+/// `handle` must come from `bd_open`; `request_json` must be a valid C string.
 #[no_mangle]
 pub unsafe extern "C" fn bd_call(handle: *mut BdHandle, request_json: *const c_char) -> *mut c_char {
     if handle.is_null() || request_json.is_null() {
         return to_c(json!({ "error": "argument nul", "code": "bad_request" }).to_string());
     }
     let request = CStr::from_ptr(request_json).to_string_lossy();
-    // Une panique ne doit jamais traverser la frontière C.
+    // A panic must never cross the C boundary.
     let bridge = &(*handle).0;
     let reply = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| bridge.call(&request)))
         .unwrap_or_else(|_| json!({ "error": "panique dans le moteur", "code": "internal" }).to_string());
@@ -625,7 +625,7 @@ pub unsafe extern "C" fn bd_call(handle: *mut BdHandle, request_json: *const c_c
 }
 
 /// # Safety
-/// `s` doit venir de `bd_call` ou `bd_last_error`, et n'être rendu qu'une fois.
+/// `s` must come from `bd_call` or `bd_last_error`, and be released only once.
 #[no_mangle]
 pub unsafe extern "C" fn bd_string_free(s: *mut c_char) {
     if !s.is_null() {
@@ -700,10 +700,10 @@ mod tests {
         let b = Bridge::open(dir.path()).unwrap();
         assert_eq!(ask(&b, json!({"op": "inexistant"}))["code"], "bad_request");
         assert_eq!(ask(&b, json!({"op": "refresh"}))["code"], "not_signed_in");
-        // Une relecture toute récente (même ratée) : la suivante est sautée si on le demande.
+        // A very recent read (even a failed one): the next is skipped if asked.
         assert_eq!(ask(&b, json!({"op": "refresh", "min_interval": 60}))["ok"]["skipped"], true);
         assert_eq!(ask(&b, json!({"op": "fetch", "id": "nope", "dest": "/tmp/x"}))["code"], "not_found");
-        // Sans compte : le pont s'ouvre quand même, pour pouvoir se connecter.
+        // Without an account: the bridge still opens, so that one can sign in.
         let empty = tempfile::tempdir().unwrap();
         let b = Bridge::open(empty.path()).unwrap();
         assert_eq!(ask(&b, json!({"op": "status"}))["ok"], json!({"signedIn": false, "ready": false}));
@@ -716,26 +716,26 @@ mod tests {
         let dir = data_dir();
         let b = Bridge::open(dir.path()).unwrap();
         assert!(ask(&b, json!({"op": "write_scope"}))["ok"].is_null());
-        // Pas de jeton dans ce dossier : un refus "read_only" prouve qu'on n'a rien tenté.
+        // No token in this folder: a "read_only" refusal proves nothing was attempted.
         assert_eq!(ask(&b, json!({"op": "delete", "id": "F"}))["code"], "read_only");
         assert_eq!(ask(&b, json!({"op": "create_folder", "parent": "D", "name": "x"}))["code"], "read_only");
         assert_eq!(ask(&b, json!({"op": "set_write_scope", "path": "Inconnu"}))["code"], "not_found");
         assert_eq!(ask(&b, json!({"op": "set_write_scope", "path": "Docs"}))["ok"]["id"], "D");
         assert_eq!(ask(&b, json!({"op": "write_scope"}))["ok"]["id"], "D");
-        // Droits : on peut créer dans le dossier d'écriture, pas le renommer ; son contenu est modifiable.
+        // Rights: one can create in the write folder, not rename it; its content can be modified.
         let docs = ask(&b, json!({"op": "item", "id": "D"}))["ok"].clone();
         assert_eq!((docs["canAdd"].clone(), docs["canWrite"].clone()), (json!(true), json!(false)));
         assert_eq!(ask(&b, json!({"op": "item", "id": "A"}))["ok"]["canWrite"], true);
         assert_eq!(ask(&b, json!({"op": "root"}))["ok"]["canAdd"], false);
-        // Le changement de droits est annoncé au système.
+        // The change of rights is announced to the system.
         let changes = ask(&b, json!({"op": "changes", "anchor": 3}));
         assert_eq!(changes["ok"]["updated"].as_array().unwrap().len(), 2);
-        // Le réglage est partagé par le fichier : un autre pont (l'extension) le voit.
+        // The setting is shared through the file: another bridge (the extension) sees it.
         let other = Bridge::open(dir.path()).unwrap();
         assert_eq!(ask(&other, json!({"op": "write_scope"}))["ok"]["id"], "D");
         assert!(ask(&b, json!({"op": "set_write_scope"}))["ok"].is_null());
         assert_eq!(ask(&other, json!({"op": "delete", "id": "F"}))["code"], "read_only");
-        // Les refus sont notés pour être montrés à la personne.
+        // Refusals are noted to be shown to the person.
         let refused = ask(&b, json!({"op": "refusals"}))["ok"].clone();
         assert_eq!(refused.as_array().unwrap().len(), 3);
         assert_eq!(refused[2]["action"], "delete");

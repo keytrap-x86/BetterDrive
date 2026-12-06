@@ -15,14 +15,14 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use crate::wire::{parse_delta_page, parse_item};
 use crate::{DeltaSource, GraphError, RemoteDrive, Result};
 
-/// Au-delà, on passe par une session d'envoi (recommandation Microsoft : 10 Mio par fragment).
+/// Above this, an upload session is used (Microsoft recommends 10 MiB per chunk).
 const SIMPLE_UPLOAD_MAX: u64 = 4 * 1024 * 1024;
-/// Taille des fragments : 10 Mio, multiple de 320 Kio comme l'exige Graph.
+/// Chunk size: 10 MiB, a multiple of 320 KiB as Graph requires.
 const CHUNK_SIZE: usize = 10 * 1024 * 1024;
 
 pub const GRAPH_BASE: &str = "https://graph.microsoft.com/v1.0";
 
-/// Trafic « décoré » : Microsoft traite en priorité basse le trafic sans User-Agent ISV.
+/// “Decorated” traffic: Microsoft gives low priority to traffic without an ISV User-Agent.
 const USER_AGENT: &str = concat!("ISV|BetterDrive|BetterDrive/", env!("CARGO_PKG_VERSION"));
 
 const MAX_ATTEMPTS: u32 = 8;
@@ -68,29 +68,29 @@ impl GraphClient {
             drive_id: None,
             simple_upload_max: SIMPLE_UPLOAD_MAX,
             chunk_size: CHUNK_SIZE,
-            // Mesuré sur un compte personnel de 67 000 fichiers : 1 000 par page
-            // divise par deux la première lecture (177 s -> 80 s) ; au-delà, Graph
-            // plafonne à 1 000 sans erreur.
+            // Measured on a personal account of 67,000 files: 1,000 per page
+            // halves the first read (177 s -> 80 s); above that, Graph caps
+            // at 1,000 without an error.
             delta_top: Some(1000),
         })
     }
 
-    /// Cible un drive précis (bibliothèque SharePoint) au lieu de `/me/drive`.
+    /// Targets a specific drive (SharePoint library) instead of `/me/drive`.
     pub fn for_drive(mut self, drive_id: impl Into<String>) -> Self {
         self.drive_id = Some(drive_id.into());
         self
     }
 
-    /// Taille de page demandée au flux delta (`$top`). Graph l'accepte sans
-    /// documenter de maximum ; sans elle, un compte personnel sert environ
-    /// 200 éléments par page.
+    /// Page size requested from the delta feed (`$top`). Graph accepts it
+    /// without documenting a maximum; without it, a personal account serves
+    /// about 200 items per page.
     pub fn with_delta_page_size(mut self, top: Option<u32>) -> Self {
         self.delta_top = top;
         self
     }
 
-    /// Seuils d'envoi réduits, pour tester les sessions sans gros fichiers.
-    /// `chunk_size` doit rester un multiple de 320 Kio contre le vrai Graph.
+    /// Lower upload thresholds, to test sessions without large files.
+    /// `chunk_size` must stay a multiple of 320 KiB against the real Graph.
     pub fn with_upload_limits(mut self, simple_upload_max: u64, chunk_size: usize) -> Self {
         self.simple_upload_max = simple_upload_max;
         self.chunk_size = chunk_size.max(1);
@@ -140,10 +140,10 @@ impl GraphClient {
         Ok(resp.bytes().await?.to_vec())
     }
 
-    /// Envoie une requête, avec reprise sur 401 (une fois), 429 et 5xx (en
-    /// respectant `Retry-After`), et traduit les statuts d'erreur utiles au moteur.
-    /// `build` est rappelé à chaque tentative ; `auth` vaut `false` pour les URL
-    /// pré-authentifiées (sessions d'envoi), qui ne doivent pas recevoir le jeton.
+    /// Sends a request, retrying on 401 (once), 429 and 5xx (honouring
+    /// `Retry-After`), and maps the error statuses the engine cares about.
+    /// `build` is called again for each attempt; `auth` is `false` for
+    /// pre-authenticated URLs (upload sessions), which must not get the token.
     async fn send(&self, auth: bool, build: impl Fn() -> reqwest::RequestBuilder) -> Result<reqwest::Response> {
         let mut refreshed = false;
         let mut backoff = Duration::from_secs(2);
@@ -155,7 +155,7 @@ impl GraphClient {
             let resp = match req.send().await {
                 Ok(r) => r,
                 Err(e) if attempt < MAX_ATTEMPTS && (e.is_timeout() || e.is_connect()) => {
-                    tracing::warn!(attempt, error = %e, "erreur réseau, nouvelle tentative");
+                    tracing::warn!(attempt, error = %e, "network error, retrying");
                     tokio::time::sleep(backoff).await;
                     backoff = (backoff * 2).min(MAX_BACKOFF);
                     continue;
@@ -186,8 +186,8 @@ impl GraphClient {
                     | StatusCode::GATEWAY_TIMEOUT
             );
             if retryable && attempt < MAX_ATTEMPTS {
-                // Retry-After est respecté à la lettre : les requêtes refusées
-                // comptent quand même dans le quota.
+                // Retry-After is honoured to the letter: refused requests still
+                // count against the quota.
                 let wait = resp
                     .headers()
                     .get(header::RETRY_AFTER)
@@ -209,9 +209,9 @@ impl GraphClient {
         Err(GraphError::Throttled { attempts: MAX_ATTEMPTS })
     }
 
-    /// Diagnostic en lecture seule : la description brute d'un élément désigné
-    /// par son chemin, et celle de ses premiers enfants, limitées aux champs qui
-    /// disent ce qu'il est (dossier, fichier, paquet OneNote, raccourci…).
+    /// Read-only diagnostic: the raw description of an item given by its
+    /// path, and of its first children, limited to the fields that say
+    /// what it is (folder, file, OneNote package, shortcut…).
     pub async fn inspect_path(&self, path: &str) -> Result<(serde_json::Value, serde_json::Value)> {
         const FIELDS: &str = "id,name,size,folder,file,package,bundle,remoteItem,specialFolder";
         let encoded: Vec<String> = path.split('/').filter(|p| !p.is_empty()).map(encode).collect();
@@ -232,7 +232,7 @@ impl GraphClient {
         format!("{}/items/{}", self.drive_path(), encode(id))
     }
 
-    /// Adresse d'un enfant par son nom : `/items/{parent}:/{nom}:`.
+    /// Address of a child by its name: `/items/{parent}:/{name}:`.
     fn child_url(&self, parent_id: &str, name: &str) -> String {
         format!("{}/items/{}:/{}:", self.drive_path(), encode(parent_id), encode(name))
     }
@@ -241,7 +241,7 @@ impl GraphClient {
         Ok(parse_item(&resp.bytes().await?)?)
     }
 
-    /// Envoi par session, en fragments : reprise possible et mémoire bornée à un fragment.
+    /// Upload by session, in chunks: resumable, and memory bounded to one chunk.
     async fn upload_session(
         &self,
         create_url: String,
@@ -287,7 +287,7 @@ impl GraphClient {
             let resp = match resp {
                 Ok(r) => r,
                 Err(e) => {
-                    // On libère la session côté serveur ; l'envoi sera repris de zéro.
+                    // Release the session on the server; the upload will restart from scratch.
                     let _ = self.http.delete(&session.upload_url).send().await;
                     return Err(e);
                 }
@@ -307,8 +307,8 @@ fn encode(segment: &str) -> String {
 #[async_trait]
 impl RemoteDrive for GraphClient {
     async fn download(&mut self, id: &str, dest: &Path) -> Result<()> {
-        // Graph répond par une redirection vers une URL pré-authentifiée ; reqwest
-        // la suit sans y renvoyer le jeton. Le contenu va au disque bloc par bloc.
+        // Graph answers with a redirect to a pre-authenticated URL; reqwest
+        // follows it without sending the token there. Content goes to disk block by block.
         let url = format!("{}/content", self.item_url(id));
         let mut resp = self.send(true, || self.http.get(&url)).await?;
         let mut file = tokio::fs::File::create(dest).await?;
@@ -374,8 +374,8 @@ impl RemoteDrive for GraphClient {
             "name": new_name,
             "parentReference": { "id": new_parent_id },
         });
-        // Pas de conflictBehavior ici : pour un déplacement, Graph refuse déjà par
-        // défaut (409 nameAlreadyExists) si le nom est pris à la destination.
+        // No conflictBehavior here: for a move, Graph already refuses by
+        // default (409 nameAlreadyExists) if the name is taken at the destination.
         let resp = self.send(true, || self.http.patch(&url).json(&body)).await?;
         Self::item_from(resp).await
     }

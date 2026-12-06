@@ -1,19 +1,19 @@
-//! Noms que OneDrive et SharePoint refusent ou ne synchronisent pas.
+//! Names that OneDrive and SharePoint refuse or do not sync.
 //!
-//! Source : « Restrictions and limitations in OneDrive and SharePoint »
-//! (support.microsoft.com, relu le 2026-12-05). BetterDrive ne renomme jamais
-//! un élément à la place de l'utilisateur : un nom refusé est signalé et
-//! l'élément reste où il est, non synchronisé.
+//! Source: “Restrictions and limitations in OneDrive and SharePoint”
+//! (support.microsoft.com, read on 2026-12-05). BetterDrive never renames
+//! an item on the user's behalf: a refused name is reported and the item
+//! stays where it is, not synced.
 //!
-//! Volontairement absent : `forms` à la racine d'une bibliothèque (ne vaut que
-//! pour SharePoint) et `#` / `%` (acceptés sauf réglage ancien du tenant). Pour
-//! ceux-là, c'est la réponse du serveur qui décide.
+//! Left out on purpose: `forms` at the root of a library (SharePoint only)
+//! and `#` / `%` (accepted unless an old tenant setting says otherwise). For
+//! those, the server's answer decides.
 
 use std::fmt;
 
-/// Longueur maximale d'un nom, en unités UTF-16 comme les compte Windows.
+/// Maximum length of a name, in UTF-16 units as Windows counts them.
 pub const MAX_NAME_UNITS: usize = 255;
-/// Longueur maximale du chemin relatif à la racine du drive (limite SharePoint).
+/// Maximum length of the path relative to the drive root (SharePoint limit).
 pub const MAX_PATH_UNITS: usize = 400;
 
 const FORBIDDEN: &[char] = &['"', '*', ':', '<', '>', '?', '/', '\\', '|'];
@@ -21,43 +21,43 @@ const RESERVED: &[&str] = &[".lock", "con", "prn", "aux", "nul"];
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub enum NameProblem {
-    /// Caractère interdit : `" * : < > ? / \ |` ou caractère de contrôle.
+    /// Forbidden character: `" * : < > ? / \ |` or a control character.
     ForbiddenChar(char),
-    /// Espace au début ou à la fin.
+    /// Leading or trailing space.
     EdgeSpace,
-    /// Point à la fin (refusé par Windows et SharePoint).
+    /// Trailing dot (refused by Windows and SharePoint).
     TrailingDot,
-    /// Nom réservé : `.lock`, `CON`, `PRN`, `AUX`, `NUL`, `COM0`–`COM9`, `LPT0`–`LPT9`.
+    /// Reserved name: `.lock`, `CON`, `PRN`, `AUX`, `NUL`, `COM0`–`COM9`, `LPT0`–`LPT9`.
     Reserved,
     /// Contient `_vti_`.
     ContainsVti,
-    /// Nom de plus de 255 caractères.
+    /// Name longer than 255 characters.
     NameTooLong,
-    /// Chemin de plus de 400 caractères.
+    /// Path longer than 400 characters.
     PathTooLong,
-    /// Un autre élément du même dossier porte ce nom à la casse près.
+    /// Another item of the same folder has this name, ignoring case.
     CaseCollision,
 }
 
 impl fmt::Display for NameProblem {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            NameProblem::ForbiddenChar(c) if c.is_control() => write!(f, "caractère de contrôle interdit"),
-            NameProblem::ForbiddenChar(c) => write!(f, "caractère interdit « {c} »"),
-            NameProblem::EdgeSpace => write!(f, "espace au début ou à la fin du nom"),
-            NameProblem::TrailingDot => write!(f, "point à la fin du nom"),
-            NameProblem::Reserved => write!(f, "nom réservé"),
-            NameProblem::ContainsVti => write!(f, "le nom contient « _vti_ »"),
-            NameProblem::NameTooLong => write!(f, "nom de plus de {MAX_NAME_UNITS} caractères"),
-            NameProblem::PathTooLong => write!(f, "chemin de plus de {MAX_PATH_UNITS} caractères"),
+            NameProblem::ForbiddenChar(c) if c.is_control() => write!(f, "control character not allowed"),
+            NameProblem::ForbiddenChar(c) => write!(f, "character “{c}” not allowed"),
+            NameProblem::EdgeSpace => write!(f, "leading or trailing space in the name"),
+            NameProblem::TrailingDot => write!(f, "trailing dot in the name"),
+            NameProblem::Reserved => write!(f, "reserved name"),
+            NameProblem::ContainsVti => write!(f, "the name contains “_vti_”"),
+            NameProblem::NameTooLong => write!(f, "name longer than {MAX_NAME_UNITS} characters"),
+            NameProblem::PathTooLong => write!(f, "path longer than {MAX_PATH_UNITS} characters"),
             NameProblem::CaseCollision => {
-                write!(f, "un autre élément du dossier porte le même nom, aux majuscules près")
+                write!(f, "another item of the folder has the same name, ignoring case")
             }
         }
     }
 }
 
-/// Le nom est-il refusé par OneDrive ? `None` s'il est acceptable.
+/// Does OneDrive refuse this name? `None` if it is acceptable.
 pub fn check_name(name: &str) -> Option<NameProblem> {
     if let Some(c) = name.chars().find(|c| FORBIDDEN.contains(c) || c.is_control()) {
         return Some(NameProblem::ForbiddenChar(c));
@@ -81,15 +81,15 @@ pub fn check_name(name: &str) -> Option<NameProblem> {
     None
 }
 
-/// Le chemin relatif (composants joints par `/`) dépasse-t-il la limite ?
+/// Does the relative path (components joined by `/`) exceed the limit?
 pub fn check_path<S: AsRef<str>>(components: &[S]) -> Option<NameProblem> {
     let units: usize = components.iter().map(|c| c.as_ref().encode_utf16().count()).sum::<usize>()
         + components.len().saturating_sub(1);
     (units > MAX_PATH_UNITS).then_some(NameProblem::PathTooLong)
 }
 
-/// Fichiers que le client officiel ne synchronise pas non plus : on les laisse
-/// en place sans rien signaler (temporaires, fichiers système, verrous Office).
+/// Files the official client does not sync either: they are left in place
+/// without any report (temporary files, system files, Office locks).
 pub fn is_ignored(name: &str) -> bool {
     let lower = name.to_lowercase();
     lower == "desktop.ini"
@@ -100,8 +100,8 @@ pub fn is_ignored(name: &str) -> bool {
         || is_dot_uuid(name)
 }
 
-/// Marqueur interne que le client OneDrive officiel pose à la racine du dossier
-/// sous macOS : un point suivi d'un UUID (vu sur un vrai compte le 2026-12-05).
+/// Internal marker the official OneDrive client puts at the root of the folder
+/// on macOS: a dot followed by a UUID (seen on a real account on 2026-12-05).
 fn is_dot_uuid(name: &str) -> bool {
     let Some(rest) = name.strip_prefix('.') else { return false };
     rest.len() == 36

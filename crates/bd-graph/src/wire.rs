@@ -1,4 +1,4 @@
-//! Format JSON de `driveItem: delta`. On ne désérialise que les champs utiles.
+//! JSON format of `driveItem: delta`. Only the useful fields are deserialized.
 
 use bd_model::{DeltaPage, RemoteChange, RemoteItem};
 use serde::Deserialize;
@@ -16,7 +16,7 @@ struct WirePage {
 #[derive(Deserialize)]
 struct WireItem {
     id: String,
-    // Absent pour une suppression sur OneDrive Entreprise.
+    // Absent for a deletion on OneDrive for Business.
     #[serde(default)]
     name: Option<String>,
     #[serde(default)]
@@ -33,7 +33,7 @@ struct WireItem {
     file: Option<WireFile>,
     deleted: Option<serde::de::IgnoredAny>,
     root: Option<serde::de::IgnoredAny>,
-    /// Présent sur un carnet OneNote (`{"type": "oneNote"}`), en plus de `folder`.
+    /// Present on a OneNote notebook (`{"type": "oneNote"}`), in addition to `folder`.
     package: Option<serde::de::IgnoredAny>,
 }
 
@@ -56,7 +56,7 @@ struct WireHashes {
 fn to_item(it: WireItem) -> RemoteItem {
     let is_root = it.root.is_some();
     RemoteItem {
-        // La racine n'a pas de parent dans notre arbre, même si Graph en indique un.
+        // The root has no parent in our tree, even if Graph gives one.
         parent_id: if is_root { None } else { it.parent.and_then(|p| p.id) },
         name: it.name.unwrap_or_default(),
         is_folder: it.folder.is_some() || is_root,
@@ -70,7 +70,7 @@ fn to_item(it: WireItem) -> RemoteItem {
     }
 }
 
-/// Un `driveItem` seul, tel que renvoyé après un envoi ou une création.
+/// A single `driveItem`, as returned after an upload or a creation.
 pub fn parse_item(body: &[u8]) -> Result<RemoteItem, serde_json::Error> {
     Ok(to_item(serde_json::from_slice(body)?))
 }
@@ -110,7 +110,7 @@ mod tests {
         let page = parse_delta_page(body).unwrap();
         assert_eq!(page.changes.len(), 5);
         match &page.changes[3] {
-            RemoteChange::Upsert(n) => assert!(n.package && n.is_folder, "carnet OneNote : dossier et paquet"),
+            RemoteChange::Upsert(n) => assert!(n.package && n.is_folder, "OneNote notebook: folder and package"),
             _ => panic!(),
         }
         assert_eq!(page.next_link.as_deref(), Some("https://graph.microsoft.com/next"));

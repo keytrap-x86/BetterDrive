@@ -1,7 +1,7 @@
-//! OneDrive simulé en mémoire, pour tester le moteur sans réseau : identifiants
-//! stables, eTags, unicité des noms par dossier, et flux delta fidèle aux
-//! particularités de Graph (dernière occurrence seulement, suppressions sans
-//! métadonnées, descendants d'un dossier renommé non renvoyés).
+//! OneDrive simulated in memory, to test the engine without a network: stable
+//! identifiers, eTags, unique names per folder, and a delta feed faithful to
+//! Graph's quirks (last occurrence only, deletions without metadata,
+//! descendants of a renamed folder not returned).
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -15,11 +15,11 @@ use crate::{DeltaSource, GraphError, RemoteDrive, Result};
 struct Node {
     parent: Option<String>,
     name: String,
-    /// `None` pour un dossier.
+    /// `None` for a folder.
     content: Option<Vec<u8>>,
     version: u64,
     deleted: bool,
-    /// Numéro de séquence du dernier changement, pour le flux delta.
+    /// Sequence number of the last change, for the delta feed.
     changed_at: u64,
     package: bool,
 }
@@ -29,7 +29,7 @@ pub struct MemoryDrive {
     seq: u64,
     next_id: u64,
     page_size: usize,
-    /// Journal des écritures reçues par l'interface RemoteDrive, pour les tests d'ordre.
+    /// Journal of the writes received through the RemoteDrive interface, for ordering tests.
     pub log: Vec<String>,
 }
 
@@ -82,13 +82,13 @@ impl MemoryDrive {
     fn bump(&mut self, id: &str) {
         self.seq += 1;
         let seq = self.seq;
-        let n = self.nodes.get_mut(id).expect("nœud existant");
+        let n = self.nodes.get_mut(id).expect("existing node");
         n.version += 1;
         n.changed_at = seq;
     }
 
     fn child_named(&self, parent: &str, name: &str) -> Option<&str> {
-        // OneDrive est insensible à la casse.
+        // OneDrive is case-insensitive.
         let wanted = name.to_lowercase();
         self.nodes
             .iter()
@@ -99,7 +99,7 @@ impl MemoryDrive {
     fn insert(&mut self, parent: &str, name: &str, content: Option<Vec<u8>>) -> Result<String> {
         let p = self.live(parent)?;
         if p.content.is_some() {
-            return Err(GraphError::Status { status: 400, body: "le parent n'est pas un dossier".into() });
+            return Err(GraphError::Status { status: 400, body: "the parent is not a folder".into() });
         }
         if self.child_named(parent, name).is_some() {
             return Err(GraphError::NameConflict);
@@ -121,7 +121,7 @@ impl MemoryDrive {
         Ok(id)
     }
 
-    // --- Opérations « utilisateur » : ce que ferait un autre appareil ou le site web. ---
+    // --- “User” operations: what another device or the website would do. ---
 
     pub fn put_file(&mut self, parent: &str, name: &str, content: &[u8]) -> Result<String> {
         self.insert(parent, name, Some(content.to_vec()))
@@ -131,7 +131,7 @@ impl MemoryDrive {
         self.insert(parent, name, None)
     }
 
-    /// Un carnet OneNote : un dossier marqué comme paquet.
+    /// A OneNote notebook: a folder marked as a package.
     pub fn put_package(&mut self, parent: &str, name: &str) -> Result<String> {
         let id = self.insert(parent, name, None)?;
         self.nodes.get_mut(&id).unwrap().package = true;
@@ -140,7 +140,7 @@ impl MemoryDrive {
 
     pub fn write(&mut self, id: &str, content: &[u8]) -> Result<()> {
         if self.live(id)?.content.is_none() {
-            return Err(GraphError::Status { status: 400, body: "c'est un dossier".into() });
+            return Err(GraphError::Status { status: 400, body: "this is a folder".into() });
         }
         self.nodes.get_mut(id).unwrap().content = Some(content.to_vec());
         self.bump(id);
@@ -150,11 +150,11 @@ impl MemoryDrive {
     pub fn rename(&mut self, id: &str, new_parent: &str, new_name: &str) -> Result<()> {
         self.live(id)?;
         self.live(new_parent)?;
-        // Interdit de déplacer un dossier dans lui-même.
+        // A folder cannot be moved into itself.
         let mut cursor = Some(new_parent.to_owned());
         while let Some(c) = cursor {
             if c == id {
-                return Err(GraphError::Status { status: 400, body: "déplacement dans soi-même".into() });
+                return Err(GraphError::Status { status: 400, body: "move into itself".into() });
             }
             cursor = self.nodes.get(&c).and_then(|n| n.parent.clone());
         }
@@ -172,7 +172,7 @@ impl MemoryDrive {
 
     pub fn remove(&mut self, id: &str) -> Result<()> {
         if id == ROOT_ID {
-            return Err(GraphError::Status { status: 400, body: "la racine ne se supprime pas".into() });
+            return Err(GraphError::Status { status: 400, body: "the root cannot be deleted".into() });
         }
         self.live(id)?;
         let mut stack = vec![id.to_owned()];
@@ -190,7 +190,7 @@ impl MemoryDrive {
         Ok(())
     }
 
-    // --- Inspection, pour les tests. ---
+    // --- Inspection, for tests. ---
 
     pub fn etag_of(&self, id: &str) -> Option<String> {
         self.nodes.get(id).filter(|n| !n.deleted).map(|n| Self::etag(id, n.version))
@@ -204,7 +204,7 @@ impl MemoryDrive {
         Some(cur)
     }
 
-    /// Tous les éléments vivants : chemin → contenu (`None` pour un dossier).
+    /// Every live item: path → content (`None` for a folder).
     pub fn snapshot(&self) -> BTreeMap<String, Option<Vec<u8>>> {
         let mut out = BTreeMap::new();
         for (id, n) in &self.nodes {
@@ -231,8 +231,8 @@ impl MemoryDrive {
 #[async_trait]
 impl DeltaSource for MemoryDrive {
     async fn delta_page(&mut self, link: Option<&str>) -> Result<DeltaPage> {
-        // Lien : « mem:<depuis>:<jusqu'à>:<décalage> ». L'instantané est figé à
-        // « jusqu'à » pour que la pagination reste cohérente.
+        // Link: “mem:<from>:<to>:<offset>”. The snapshot is frozen at “to”
+        // so that pagination stays consistent.
         let (since, until, offset) = match link {
             None => (0, self.seq, 0),
             Some(l) => {
@@ -251,10 +251,10 @@ impl DeltaSource for MemoryDrive {
             .nodes
             .iter()
             .filter(|(_, n)| n.changed_at > since && n.changed_at <= until)
-            // Un élément créé puis supprimé entre deux deltas n'apparaît pas lors d'une première énumération.
+            // An item created then deleted between two deltas does not appear in a first enumeration.
             .filter(|(_, n)| !(since == 0 && n.deleted))
             .collect();
-        // Parents avant enfants lors d'une énumération, comme Graph ; sinon par ordre de changement.
+        // Parents before children in an enumeration, like Graph; otherwise in order of change.
         changed.sort_by_key(|(id, n)| (n.changed_at, (*id).clone()));
         let total = changed.len();
         let changes = changed
@@ -347,13 +347,13 @@ mod tests {
         let a = d.put_file(&docs, "a.txt", b"1").unwrap();
         d.put_file(&docs, "b.txt", b"2").unwrap();
         let (first, link) = drain(&mut d, None).await;
-        assert_eq!(first.len(), 4, "racine, dossier, deux fichiers");
+        assert_eq!(first.len(), 4, "root, folder, two files");
 
         d.write(&a, b"11").unwrap();
         d.write(&a, b"111").unwrap();
         d.rename(&docs, ROOT_ID, "Papiers").unwrap();
         let (second, link2) = drain(&mut d, Some(link)).await;
-        assert_eq!(second.len(), 2, "a.txt une seule fois, et le dossier sans ses enfants");
+        assert_eq!(second.len(), 2, "a.txt only once, and the folder without its children");
 
         let (third, _) = drain(&mut d, Some(link2)).await;
         assert!(third.is_empty());

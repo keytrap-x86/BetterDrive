@@ -1,5 +1,5 @@
-//! Base d'état SQLite. C'est la seule source de vérité locale : aucune structure
-//! en mémoire ne contient l'arbre complet.
+//! SQLite state database. It is the only local source of truth: no in-memory
+//! structure holds the whole tree.
 
 use std::path::Path;
 
@@ -10,7 +10,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 pub enum StoreError {
     #[error("sqlite: {0}")]
     Sqlite(#[from] rusqlite::Error),
-    #[error("schéma de base inconnu (version {0}), plus récent que ce binaire")]
+    #[error("unknown database schema (version {0}), newer than this binary")]
     SchemaTooNew(i64),
 }
 
@@ -21,8 +21,8 @@ const SCHEMA_VERSION: i64 = 6;
 mod trees;
 pub use trees::{clean_name, LocalRow, RemoteRow, SyncedRow};
 
-/// Colonnes distantes seulement pour l'instant ; les jeux « local » et
-/// « synchronisé » du modèle à trois arbres arrivent avec `bd-sync`.
+/// Remote columns only for now; the “local” and “synced” sets of the
+/// three-tree model come with `bd-sync`.
 const SCHEMA_V1: &str = r#"
 CREATE TABLE accounts (
     account_id  INTEGER PRIMARY KEY,
@@ -38,7 +38,7 @@ CREATE TABLE drives (
     remote_id    TEXT NOT NULL,
     local_root   TEXT,
     delta_link   TEXT,
-    -- Lien de reprise d'une énumération interrompue (nextLink de la dernière page écrite).
+    -- Link to resume an interrupted enumeration (nextLink of the last page written).
     resume_link  TEXT,
     UNIQUE (account_id, remote_id)
 );
@@ -100,16 +100,16 @@ impl Store {
     }
 
     fn init(conn: Connection) -> Result<Self> {
-        // WAL : lecteurs concurrents (UI, extension File Provider) pendant l'écriture.
+        // WAL: concurrent readers (UI, File Provider extension) while writing.
         conn.pragma_update(None, "journal_mode", "WAL")?;
-        // L'app et l'extension système ouvrent la même base : on attend l'autre plutôt que d'échouer.
+        // The app and the system extension open the same database: wait for the other rather than fail.
         conn.busy_timeout(std::time::Duration::from_secs(15))?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
         conn.pragma_update(None, "foreign_keys", true)?;
-        // Plafond du cache de pages : 16 Mio (valeur négative = Kio).
+        // Page cache cap: 16 MiB (a negative value means KiB).
         conn.pragma_update(None, "cache_size", -16 * 1024)?;
         let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-        // Migrations dans l'ordre : la base à la version N reçoit les étapes N.. .
+        // Migrations in order: a database at version N gets steps N.. .
         let steps: [&str; 6] =
             [SCHEMA_V1, trees::SCHEMA_V2, trees::SCHEMA_V3, trees::SCHEMA_V4, trees::SCHEMA_V5, trees::SCHEMA_V6];
         if version > SCHEMA_VERSION {
@@ -153,8 +153,8 @@ impl Store {
         )?)
     }
 
-    /// Lien à utiliser pour la prochaine requête delta : reprise d'une énumération
-    /// interrompue d'abord, sinon le dernier `deltaLink`, sinon `None` (départ à zéro).
+    /// Link to use for the next delta request: resume an interrupted enumeration
+    /// first, otherwise the last `deltaLink`, otherwise `None` (start from scratch).
     pub fn next_delta_request(&self, drive_id: i64) -> Result<Option<String>> {
         Ok(self
             .conn
@@ -167,8 +167,8 @@ impl Store {
             .flatten())
     }
 
-    /// Écrit une page delta et son curseur dans une seule transaction : après un
-    /// arrêt brutal on reprend exactement à la page suivante, sans trou ni doublon.
+    /// Writes a delta page and its cursor in a single transaction: after a hard
+    /// stop we resume exactly at the next page, with no gap and no duplicate.
     pub fn apply_delta_page(
         &mut self,
         drive_id: i64,
@@ -204,8 +204,8 @@ impl Store {
                 "UPDATE items SET remote_deleted = 1, dirty = 1, change_seq = ?3
                  WHERE drive_id = ?1 AND remote_id = ?2",
             )?;
-            // Un élément peut apparaître plusieurs fois dans le flux : l'ordre
-            // d'application garantit que la dernière occurrence gagne.
+            // An item can appear several times in the feed: applying in order
+            // guarantees that the last occurrence wins.
             for change in changes {
                 match change {
                     RemoteChange::Upsert(it) => {
@@ -248,8 +248,8 @@ impl Store {
         Ok(stats)
     }
 
-    /// Oublie le curseur delta (après un 410 Gone) : la prochaine requête repart de zéro.
-    /// Les éléments restent en base ; la réconciliation décidera quoi en faire.
+    /// Forgets the delta cursor (after a 410 Gone): the next request starts from scratch.
+    /// Items stay in the database; reconciliation decides what to do with them.
     pub fn reset_delta(&self, drive_id: i64) -> Result<()> {
         self.conn.execute(
             "UPDATE drives SET delta_link = NULL, resume_link = NULL WHERE drive_id = ?1",
@@ -291,28 +291,28 @@ impl Store {
         Ok(rows.collect::<std::result::Result<_, _>>()?)
     }
 
-    /// Chemin relatif d'un élément, reconstruit par la chaîne des parents.
+    /// Relative path of an item, rebuilt from its chain of parents.
     pub fn path_of(&self, drive_id: i64, remote_id: &str) -> Result<Option<String>> {
         let mut parts: Vec<String> = Vec::new();
         let mut current = remote_id.to_owned();
         let mut stmt = self.conn.prepare_cached(
             "SELECT name, remote_parent_id FROM items WHERE drive_id = ?1 AND remote_id = ?2",
         )?;
-        // Borne contre un cycle en base corrompue.
+        // Bound against a cycle in a corrupted database.
         for _ in 0..4096 {
             let row: Option<(String, Option<String>)> = stmt
                 .query_row(params![drive_id, current], |r| Ok((r.get(0)?, r.get(1)?)))
                 .optional()?;
             match row {
                 None if parts.is_empty() => return Ok(None),
-                // Parent inconnu : c'est la racine du drive, qui n'a pas de ligne ou pas de parent.
+                // Unknown parent: it is the drive root, which has no row or no parent.
                 None => break,
                 Some((name, parent)) => match parent {
                     Some(p) => {
                         parts.push(name);
                         current = p;
                     }
-                    None => break, // racine : son nom (« root ») ne fait pas partie du chemin
+                    None => break, // root: its name (“root”) is not part of the path
                 },
             }
         }
@@ -383,7 +383,7 @@ mod tests {
             Some("d1"),
         )
         .unwrap();
-        // Delta ne renvoie que le dossier renommé, pas ses enfants.
+        // Delta only returns the renamed folder, not its children.
         s.apply_delta_page(d, &[item("f1", Some("root"), "Papiers", true)], None, Some("d2"))
             .unwrap();
         assert_eq!(s.path_of(d, "a").unwrap().as_deref(), Some("Papiers/a.txt"));

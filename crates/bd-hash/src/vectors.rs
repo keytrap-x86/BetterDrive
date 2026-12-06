@@ -1,4 +1,4 @@
-// Vecteurs de test (entrée base64, hash base64) repris des tests de rclone
+// Test vectors (base64 input, base64 hash) taken from rclone's tests
 // (backend/onedrive/quickxorhash, licence MIT).
 pub const VECTORS: &[(&str, &str)] = &[
     ("", "AAAAAAAAAAAAAAAAAAAAAAAAAAA="),

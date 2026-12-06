@@ -1,5 +1,5 @@
-//! Client Microsoft Graph : énumération delta page par page, respect de
-//! `Retry-After`, et un faux drive déterministe pour les tests et les mesures.
+//! Microsoft Graph client: delta enumeration page by page, honouring
+//! `Retry-After`, and a deterministic fake drive for tests and measurements.
 
 mod fake;
 mod http;
@@ -18,48 +18,48 @@ use bd_model::DeltaPage;
 
 #[derive(Debug, thiserror::Error)]
 pub enum GraphError {
-    /// 410 Gone : le jeton delta n'est plus valable, il faut réénumérer.
-    #[error("jeton delta expiré (410 Gone), réénumération complète nécessaire")]
+    /// 410 Gone: the delta token is no longer valid, enumerate again.
+    #[error("delta token expired (410 Gone), full re-enumeration needed")]
     DeltaTokenExpired,
-    #[error("limitation de débit persistante après {attempts} tentatives")]
+    #[error("still throttled after {attempts} attempts")]
     Throttled { attempts: u32 },
     #[error("authentification : {0}")]
     Auth(#[from] bd_auth::AuthError),
     #[error("http : {0}")]
     Http(#[from] reqwest::Error),
-    /// 412 : l'élément a changé côté serveur depuis l'eTag connu.
-    #[error("l'élément a changé côté serveur (412 Precondition Failed)")]
+    /// 412: the item changed on the server since the known eTag.
+    #[error("the item changed on the server (412 Precondition Failed)")]
     PreconditionFailed,
-    /// 409 : un élément de ce nom existe déjà dans le dossier.
-    #[error("un élément de ce nom existe déjà (409 Conflict)")]
+    /// 409: an item with this name already exists in the folder.
+    #[error("an item with this name already exists (409 Conflict)")]
     NameConflict,
-    #[error("élément introuvable (404)")]
+    #[error("item not found (404)")]
     NotFound,
     #[error("io : {0}")]
     Io(#[from] std::io::Error),
-    #[error("réponse Graph {status} : {body}")]
+    #[error("Graph response {status}: {body}")]
     Status { status: u16, body: String },
-    #[error("réponse Graph illisible : {0}")]
+    #[error("unreadable Graph response: {0}")]
     Decode(#[from] serde_json::Error),
 }
 
 pub type Result<T> = std::result::Result<T, GraphError>;
 
-/// Source de pages delta. `link` vaut `None` pour une première énumération,
-/// sinon le `nextLink` ou `deltaLink` enregistré.
+/// Source of delta pages. `link` is `None` for a first enumeration,
+/// otherwise the stored `nextLink` or `deltaLink`.
 #[async_trait]
 pub trait DeltaSource: Send {
     async fn delta_page(&mut self, link: Option<&str>) -> Result<DeltaPage>;
 }
 
-/// Un drive complet : flux delta plus lectures et écritures de contenu.
+/// A whole drive: delta feed plus content reads and writes.
 ///
-/// Le contenu passe toujours par un fichier, jamais par un tampon en mémoire.
+/// Content always goes through a file, never through an in-memory buffer.
 #[async_trait]
 pub trait RemoteDrive: DeltaSource {
     async fn download(&mut self, id: &str, dest: &std::path::Path) -> Result<()>;
 
-    /// Crée un fichier. Échoue avec `NameConflict` si le nom est déjà pris.
+    /// Creates a file. Fails with `NameConflict` if the name is already taken.
     async fn upload_new(
         &mut self,
         parent_id: &str,
@@ -67,8 +67,8 @@ pub trait RemoteDrive: DeltaSource {
         src: &std::path::Path,
     ) -> Result<bd_model::RemoteItem>;
 
-    /// Remplace le contenu d'un fichier, seulement s'il porte encore `if_match`
-    /// (sinon `PreconditionFailed`) : on n'écrase jamais une version non vue.
+    /// Replaces a file's content, only if it still carries `if_match`
+    /// (otherwise `PreconditionFailed`): an unseen version is never overwritten.
     async fn upload_replace(
         &mut self,
         id: &str,
@@ -78,11 +78,11 @@ pub trait RemoteDrive: DeltaSource {
 
     async fn create_folder(&mut self, parent_id: &str, name: &str) -> Result<bd_model::RemoteItem>;
 
-    /// Renomme ou déplace un élément en gardant son identité (historique, partages).
-    /// Échoue avec `NameConflict` si le nom est déjà pris à destination.
+    /// Renames or moves an item, keeping its identity (history, shares).
+    /// Fails with `NameConflict` if the name is taken at the destination.
     async fn move_item(&mut self, id: &str, new_parent_id: &str, new_name: &str) -> Result<bd_model::RemoteItem>;
 
-    /// Supprime un élément. Avec `if_match`, seulement s'il porte encore cet eTag.
-    /// Les dossiers se suppriment sans eTag : le leur change dès qu'un enfant change.
+    /// Deletes an item. With `if_match`, only if it still carries that eTag.
+    /// Folders are deleted without an eTag: theirs changes whenever a child changes.
     async fn delete(&mut self, id: &str, if_match: Option<&str>) -> Result<()>;
 }

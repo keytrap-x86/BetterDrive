@@ -1,5 +1,5 @@
-//! Les trois arbres du moteur : distant (`items`), local (`local_nodes`) et
-//! synchronisé (`synced`, le dernier état sur lequel les deux côtés étaient d'accord).
+//! The engine's three trees: remote (`items`), local (`local_nodes`) and
+//! synced (`synced`, the last state both sides agreed on).
 
 use bd_model::RemoteItem;
 use rusqlite::{params, OptionalExtension, Row};
@@ -12,16 +12,16 @@ ALTER TABLE drives ADD COLUMN scan_id INTEGER NOT NULL DEFAULT 0;
 CREATE TABLE local_nodes (
     node_id      INTEGER PRIMARY KEY,
     drive_id     INTEGER NOT NULL REFERENCES drives(drive_id) ON DELETE CASCADE,
-    -- NULL pour la racine du dossier synchronisé.
+    -- NULL for the root of the synced folder.
     parent_node  INTEGER REFERENCES local_nodes(node_id) ON DELETE CASCADE,
     name         TEXT NOT NULL,
     is_folder    INTEGER NOT NULL,
     size         INTEGER NOT NULL DEFAULT 0,
     mtime_ns     INTEGER NOT NULL DEFAULT 0,
-    -- Identifiant du fichier sur le volume (inode), 0 si inconnu : détecte un
-    -- fichier remplacé par un autre de même taille et de même date.
+    -- Identifier of the file on the volume (inode), 0 if unknown: detects a
+    -- file replaced by another of the same size and date.
     file_id      INTEGER NOT NULL DEFAULT 0,
-    -- Hash du contenu, effacé dès que le parcours voit un changement.
+    -- Content hash, cleared as soon as the scan sees a change.
     hash         TEXT,
     present      INTEGER NOT NULL DEFAULT 1,
     dirty        INTEGER NOT NULL DEFAULT 1,
@@ -47,32 +47,32 @@ CREATE INDEX synced_parent ON synced (drive_id, parent_remote_id);
 "#;
 
 pub(crate) const SCHEMA_V4: &str = r#"
--- Recherche d'un enfant par nom, insensible à la casse comme OneDrive. Sans cet
--- index, chaque recherche relisait tous les enfants du dossier : quadratique
--- sur un dossier de 20 000 photos (mesuré sur un vrai compte, 2026-12-05).
+-- Lookup of a child by name, case-insensitive like OneDrive. Without this
+-- index, every lookup read all the children of the folder: quadratic
+-- on a folder of 20,000 photos (measured on a real account, 2026-12-05).
 DROP INDEX items_parent;
 CREATE INDEX items_child ON items (drive_id, remote_parent_id, name COLLATE NOCASE);
 "#;
 
 pub(crate) const SCHEMA_V5: &str = r#"
--- Carnets OneNote : dossiers marqués « package » par Graph, à ne pas synchroniser
--- comme des dossiers. Les lignes déjà en base n'ont pas l'information : on
--- oublie le curseur delta pour que la prochaine lecture réénumère le drive.
+-- OneNote notebooks: folders Graph marks as “package”, not to be synced
+-- as folders. Rows already stored lack the information: the delta cursor
+-- is forgotten so that the next read enumerates the drive again.
 ALTER TABLE items ADD COLUMN package INTEGER NOT NULL DEFAULT 0;
 UPDATE drives SET delta_link = NULL, resume_link = NULL;
 "#;
 
 pub(crate) const SCHEMA_V6: &str = r#"
--- Numéro d'ordre du dernier changement distant de chaque élément. Les
--- intégrations système (File Provider, Cloud Files) demandent « quoi de neuf
--- depuis tel point ? » : le point est ce numéro.
+-- Sequence number of the last remote change of each item. System
+-- integrations (File Provider, Cloud Files) ask “what is new since this
+-- point?”: the point is this number.
 ALTER TABLE items ADD COLUMN change_seq INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE drives ADD COLUMN change_seq INTEGER NOT NULL DEFAULT 0;
 CREATE INDEX items_seq ON items (drive_id, change_seq);
 "#;
 
 pub(crate) const SCHEMA_V3: &str = r#"
--- Nœud garé par le moteur sous un nom provisoire : ce n'est pas un renommage de l'utilisateur.
+-- Node parked by the engine under a temporary name: not a rename by the user.
 ALTER TABLE local_nodes ADD COLUMN parked INTEGER NOT NULL DEFAULT 0;
 CREATE INDEX local_nodes_file ON local_nodes (drive_id, file_id) WHERE file_id <> 0;
 "#;
@@ -90,7 +90,7 @@ pub struct RemoteRow {
     pub deleted: bool,
     /// Carnet OneNote (paquet) : voir `RemoteItem::package`.
     pub package: bool,
-    /// Date de modification, ISO 8601 telle que renvoyée par Graph.
+    /// Modification date, ISO 8601 as Graph returns it.
     pub modified: Option<String>,
 }
 
@@ -105,7 +105,7 @@ pub struct LocalRow {
     pub file_id: u64,
     pub hash: Option<String>,
     pub present: bool,
-    /// Garé sous un nom provisoire par le moteur.
+    /// Parked under a temporary name by the engine.
     pub parked: bool,
 }
 
@@ -122,11 +122,11 @@ pub struct SyncedRow {
     pub local_mtime_ns: i64,
 }
 
-/// Sépare le nom d'origine du suffixe d'une pierre tombale déplacée. Contient
-/// « / », qu'aucun nom de fichier ne peut contenir.
+/// Separates the original name from the suffix of a moved tombstone. Contains
+/// “/”, which no file name can contain. Stored in databases: do not change it.
 const TOMBSTONE_MARK: &str = "/remplacé/";
 
-/// Nom d'origine d'un nœud, sans l'éventuel suffixe de pierre tombale.
+/// Original name of a node, without the tombstone suffix if any.
 pub fn clean_name(name: &str) -> &str {
     name.split('/').next().unwrap_or(name)
 }
@@ -181,7 +181,7 @@ fn synced_row(r: &Row<'_>) -> rusqlite::Result<SyncedRow> {
 }
 
 impl Store {
-    /// Regroupe de nombreuses écritures dans une transaction (parcours du disque).
+    /// Groups many writes in one transaction (disk scan).
     pub fn begin(&self) -> Result<()> {
         self.conn.execute_batch("BEGIN IMMEDIATE")?;
         Ok(())
@@ -194,7 +194,7 @@ impl Store {
 
     // ----- Arbre distant -----
 
-    /// Éléments distants à réconcilier, par pages : `after` est le `local_id` du dernier reçu.
+    /// Remote items to reconcile, in pages: `after` is the `local_id` of the last one received.
     pub fn dirty_remote(&self, drive: i64, after: i64, limit: u32) -> Result<Vec<RemoteRow>> {
         let mut st = self.conn.prepare_cached(&format!(
             "SELECT {REMOTE_COLS} FROM items
@@ -204,7 +204,7 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
-    /// Identifiant de la racine du drive (l'élément sans parent), si elle est connue.
+    /// Identifier of the drive root (the item with no parent), if known.
     pub fn remote_root(&self, drive: i64) -> Result<Option<String>> {
         let mut st = self.conn.prepare_cached(
             "SELECT remote_id FROM items
@@ -213,14 +213,14 @@ impl Store {
         Ok(st.query_row([drive], |r| r.get(0)).optional()?)
     }
 
-    // ----- Vues pour les intégrations système -----
+    // ----- Views for system integrations -----
 
-    /// Numéro du dernier changement distant enregistré pour ce drive.
+    /// Number of the last remote change recorded for this drive.
     pub fn change_anchor(&self, drive: i64) -> Result<i64> {
         Ok(self.conn.query_row("SELECT change_seq FROM drives WHERE drive_id = ?1", [drive], |r| r.get(0))?)
     }
 
-    /// Une page des enfants vivants d'un dossier distant, dans un ordre stable.
+    /// One page of the live children of a remote folder, in a stable order.
     pub fn remote_children_page(&self, drive: i64, parent_id: &str, after: i64, limit: u32) -> Result<Vec<RemoteRow>> {
         let mut st = self.conn.prepare_cached(&format!(
             "SELECT {REMOTE_COLS} FROM items
@@ -231,8 +231,8 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
-    /// Les éléments changés après `anchor`, du plus ancien au plus récent, avec
-    /// le numéro de chacun. Un élément supprimé y figure avec `deleted`.
+    /// Items changed after `anchor`, oldest first, each with its number.
+    /// A deleted item appears with `deleted`.
     pub fn remote_changes_since(&self, drive: i64, anchor: i64, limit: u32) -> Result<Vec<(i64, RemoteRow)>> {
         let mut st = self.conn.prepare_cached(&format!(
             "SELECT change_seq, {REMOTE_COLS} FROM items
@@ -273,7 +273,7 @@ impl Store {
         Ok(st.query_row(params![drive, id], remote_row).optional()?)
     }
 
-    /// Enfant vivant d'un dossier distant, par nom (insensible à la casse ASCII, comme OneDrive).
+    /// Live child of a remote folder, by name (ASCII case-insensitive, like OneDrive).
     pub fn remote_child(&self, drive: i64, parent_id: &str, name: &str) -> Result<Option<RemoteRow>> {
         let mut st = self.conn.prepare_cached(&format!(
             "SELECT {REMOTE_COLS} FROM items
@@ -291,8 +291,8 @@ impl Store {
         Ok(st.query_row(params![drive, parent_id], |r| r.get(0))?)
     }
 
-    /// Marque supprimés les enfants directs encore vivants d'un dossier supprimé :
-    /// selon le type de compte, delta ne signale pas toujours chaque descendant.
+    /// Marks as deleted the direct children still alive of a deleted folder:
+    /// depending on the account type, delta does not always report every descendant.
     pub fn remote_cascade_delete(&self, drive: i64, parent_id: &str) -> Result<usize> {
         Ok(self.conn.execute(
             "UPDATE items SET remote_deleted = 1, dirty = 1
@@ -301,7 +301,7 @@ impl Store {
         )?)
     }
 
-    /// Enregistre l'état d'un élément que nous venons nous-mêmes d'écrire côté serveur.
+    /// Records the state of an item we just wrote on the server ourselves.
     pub fn remote_put(&self, drive: i64, it: &RemoteItem) -> Result<()> {
         self.conn.execute(
             "INSERT INTO items (drive_id, remote_id, remote_parent_id, name, is_folder, remote_size,
@@ -327,8 +327,8 @@ impl Store {
         )?)
     }
 
-    /// Comme `remote_put`, et l'inscrit en plus parmi les changements : les
-    /// intégrations système (Finder) le verront au prochain « quoi de neuf ? ».
+    /// Like `remote_put`, and also lists it among the changes: system
+    /// integrations (Finder) will see it at the next “what is new?”.
     pub fn remote_record_write(&self, drive: i64, it: &RemoteItem) -> Result<()> {
         let seq = self.next_change_seq(drive)?;
         self.remote_put(drive, it)?;
@@ -339,8 +339,8 @@ impl Store {
         Ok(())
     }
 
-    /// Marque supprimés un élément que nous venons de supprimer côté serveur et
-    /// toute sa descendance, et les inscrit parmi les changements.
+    /// Marks as deleted an item we just deleted on the server, with all its
+    /// descendants, and lists them among the changes.
     pub fn remote_record_delete(&self, drive: i64, id: &str) -> Result<usize> {
         let seq = self.next_change_seq(drive)?;
         Ok(self.conn.execute(
@@ -356,8 +356,8 @@ impl Store {
         )?)
     }
 
-    /// Inscrit un dossier et toute sa descendance parmi les changements, sans rien
-    /// modifier d'autre : pour que le système relise leurs droits.
+    /// Lists a folder and all its descendants among the changes, modifying
+    /// nothing else: so that the system reads their rights again.
     pub fn remote_touch_subtree(&self, drive: i64, id: &str) -> Result<usize> {
         let seq = self.next_change_seq(drive)?;
         Ok(self.conn.execute(
@@ -412,8 +412,8 @@ impl Store {
         Ok(self.conn.query_row("SELECT scan_id FROM drives WHERE drive_id = ?1", [drive], |r| r.get(0))?)
     }
 
-    /// Note ce que le parcours du disque a vu. Un élément nouveau, réapparu ou
-    /// dont la taille ou la date a changé devient « sale » et perd son hash.
+    /// Notes what the disk scan saw. An item that is new, back, or whose size
+    /// or date changed becomes “dirty” and loses its hash.
     #[allow(clippy::too_many_arguments)]
     pub fn local_seen(
         &self,
@@ -429,11 +429,11 @@ impl Store {
         let existing = self.local_child(drive, parent, name)?;
         match existing {
             Some(l) if l.is_folder != is_folder => {
-                // Un fichier remplacé par un dossier du même nom (ou l'inverse) est un
-                // autre élément : l'ancien devient une pierre tombale, rangée sous un
-                // nom impossible sur disque pour libérer la place. Il reste « présent »
-                // jusqu'à la fin du parcours : s'il a seulement été renommé, le parcours
-                // le retrouvera ailleurs grâce à son identifiant de fichier.
+                // A file replaced by a folder of the same name (or the reverse) is a
+                // different item: the old one becomes a tombstone, stored under a name
+                // impossible on disk to free the place. It stays “present” until the
+                // end of the scan: if it was only renamed, the scan will find it
+                // elsewhere through its file identifier.
                 self.conn.execute(
                     "UPDATE local_nodes SET name = name || ?2 || node_id, dirty = 1 WHERE node_id = ?1",
                     params![l.node_id, TOMBSTONE_MARK],
@@ -467,8 +467,8 @@ impl Store {
         }
     }
 
-    /// Le parcours n'a pas pu lire ce dossier : ce nœud et tous ses descendants
-    /// sont tenus pour vus, donc gardés tels qu'on les connaissait.
+    /// The scan could not read this folder: this node and all its descendants
+    /// count as seen, so they are kept as we knew them.
     pub fn local_keep_subtree(&self, drive: i64, node: i64, scan: i64) -> Result<usize> {
         Ok(self.conn.execute(
             "WITH RECURSIVE sub(id) AS (
@@ -481,7 +481,7 @@ impl Store {
         )?)
     }
 
-    /// Fin de parcours : tout ce qui n'a pas été vu a disparu du disque.
+    /// End of scan: everything not seen has disappeared from the disk.
     pub fn local_finish_scan(&self, drive: i64, scan: i64) -> Result<usize> {
         Ok(self.conn.execute(
             "UPDATE local_nodes SET present = 0, dirty = 1
@@ -506,7 +506,7 @@ impl Store {
         Ok(st.query_row([node], local_row).optional()?)
     }
 
-    /// Enfant d'un dossier local par nom exact, pierres tombales comprises.
+    /// Child of a local folder by exact name, tombstones included.
     pub fn local_child(&self, drive: i64, parent: i64, name: &str) -> Result<Option<LocalRow>> {
         let mut st = self.conn.prepare_cached(&format!(
             "SELECT {LOCAL_COLS} FROM local_nodes WHERE drive_id = ?1 AND parent_node = ?2 AND name = ?3"
@@ -521,7 +521,7 @@ impl Store {
         Ok(st.query_row([node], |r| r.get(0))?)
     }
 
-    /// Vrai s'il reste des nœuds sous celui-ci, pierres tombales comprises.
+    /// True if nodes remain under this one, tombstones included.
     pub fn local_has_children(&self, node: i64) -> Result<bool> {
         let mut st = self
             .conn
@@ -529,7 +529,7 @@ impl Store {
         Ok(st.query_row([node], |r| r.get(0))?)
     }
 
-    /// Enregistre un élément que nous venons nous-mêmes d'écrire sur le disque.
+    /// Records an item we just wrote to disk ourselves.
     #[allow(clippy::too_many_arguments)]
     pub fn local_insert(
         &self,
@@ -564,7 +564,7 @@ impl Store {
         Ok(())
     }
 
-    /// Change la place d'un nœud. `parked` indique un nom provisoire choisi par le moteur.
+    /// Changes a node's place. `parked` means a temporary name chosen by the engine.
     pub fn local_move(&self, node: i64, new_parent: i64, new_name: &str, parked: bool) -> Result<()> {
         self.conn.execute(
             "UPDATE local_nodes SET parent_node = ?2, name = ?3, parked = ?4 WHERE node_id = ?1",
@@ -573,10 +573,10 @@ impl Store {
         Ok(())
     }
 
-    /// Nœuds présents portant cet identifiant de fichier et pas encore revus par
-    /// le parcours en cours : les candidats à « c'est le même, renommé ».
-    // « file_id <> 0 » est répété dans la requête pour que SQLite puisse utiliser
-    // l'index partiel local_nodes_file ; sans lui, chaque appel relisait toute la table.
+    /// Present nodes carrying this file identifier and not yet seen again by
+    /// the current scan: candidates for “it is the same one, renamed”.
+    // “file_id <> 0” is repeated in the query so SQLite can use the partial
+    // index local_nodes_file; without it, every call read the whole table.
     pub fn local_rename_candidates(&self, drive: i64, file_id: u64, is_folder: bool, scan: i64) -> Result<Vec<LocalRow>> {
         if file_id == 0 {
             return Ok(Vec::new());
@@ -590,7 +590,7 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
-    /// Le parcours a reconnu ce nœud à une nouvelle place : même élément, renommé ou déplacé.
+    /// The scan recognised this node at a new place: same item, renamed or moved.
     pub fn local_renamed(&self, node: i64, new_parent: i64, new_name: &str, mtime_ns: i64, scan: i64) -> Result<()> {
         self.conn.execute(
             "UPDATE local_nodes SET parent_node = ?2, name = ?3, mtime_ns = ?4, parked = 0, dirty = 1, seen_scan = ?5
@@ -600,13 +600,13 @@ impl Store {
         Ok(())
     }
 
-    /// Un dossier supprimé localement que nous venons de recréer sur le disque.
+    /// A locally deleted folder that we just recreated on disk.
     pub fn local_revive(&self, node: i64) -> Result<()> {
         self.conn.execute("UPDATE local_nodes SET present = 1 WHERE node_id = ?1", [node])?;
         Ok(())
     }
 
-    /// Un élément que nous venons nous-mêmes de retirer du disque.
+    /// An item we just removed from disk ourselves.
     pub fn local_mark_absent(&self, node: i64) -> Result<()> {
         self.conn.execute("UPDATE local_nodes SET present = 0, dirty = 1 WHERE node_id = ?1", [node])?;
         Ok(())
@@ -617,13 +617,13 @@ impl Store {
         Ok(())
     }
 
-    /// Oublie un nœud local (et, par cascade, ses descendants et leurs liens).
+    /// Forgets a local node (and, by cascade, its descendants and their links).
     pub fn local_forget(&self, node: i64) -> Result<()> {
         self.conn.execute("DELETE FROM local_nodes WHERE node_id = ?1", [node])?;
         Ok(())
     }
 
-    /// Composants du chemin relatif d'un nœud, de la racine vers lui.
+    /// Components of a node's relative path, from the root down to it.
     pub fn local_path(&self, node: i64) -> Result<Vec<String>> {
         let mut parts = Vec::new();
         let mut cur = Some(node);
@@ -637,14 +637,14 @@ impl Store {
                     parts.push(clean_name(&name).to_owned());
                     cur = Some(parent);
                 }
-                _ => break, // racine ou nœud inconnu
+                _ => break, // root or unknown node
             }
         }
         parts.reverse();
         Ok(parts)
     }
 
-    // ----- Arbre synchronisé -----
+    // ----- Synced tree -----
 
     pub fn synced_by_remote(&self, drive: i64, remote_id: &str) -> Result<Option<SyncedRow>> {
         let mut st = self.conn.prepare_cached(&format!(

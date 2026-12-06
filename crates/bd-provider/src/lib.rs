@@ -1,13 +1,13 @@
-//! Ce que les intégrations système demandent au moteur.
+//! What system integrations ask of the engine.
 //!
-//! File Provider (macOS) et Cloud Files (Windows) fonctionnent à l'envers d'un
-//! dossier synchronisé classique : c'est le système qui pose les questions
-//! (« que contient ce dossier ? », « quoi de neuf depuis tel point ? ») et le
-//! moteur qui répond, à partir de l'arbre distant tenu à jour par le flux delta.
-//! Cette crate donne ces réponses, sans rien savoir de l'OS ni du réseau.
+//! File Provider (macOS) and Cloud Files (Windows) work the other way round
+//! from a classic synced folder: the system asks the questions (“what does
+//! this folder contain?”, “what is new since this point?”) and the engine
+//! answers, from the remote tree kept up to date by the delta feed.
+//! This crate gives those answers, knowing nothing of the OS or the network.
 //!
-//! Les carnets OneNote et leur contenu ne sont pas montrés : comme le client
-//! officiel, on les laisse à OneNote.
+//! OneNote notebooks and their content are not shown: like the official
+//! client, we leave them to OneNote.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -18,52 +18,52 @@ use bd_store::{RemoteRow, Store};
 pub enum ProviderError {
     #[error(transparent)]
     Store(#[from] bd_store::StoreError),
-    #[error("le drive n'a pas encore été lu : aucune racine connue")]
+    #[error("the drive has not been read yet: no known root")]
     NotEnumerated,
 }
 
 type Result<T> = std::result::Result<T, ProviderError>;
 
-/// Un élément tel que le système le voit.
+/// An item as the system sees it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Item {
     pub id: String,
-    /// `None` pour la racine seulement.
+    /// `None` for the root only.
     pub parent_id: Option<String>,
     pub name: String,
     pub is_folder: bool,
     pub size: u64,
     /// Date de modification, ISO 8601.
     pub modified: Option<String>,
-    /// Change dès que l'élément change (nom, place ou contenu).
+    /// Changes whenever the item changes (name, place or content).
     pub version: String,
-    /// Ne change que si le contenu change : sert à savoir s'il faut retélécharger.
+    /// Changes only when the content changes: tells whether to download again.
     pub content_version: String,
 }
 
-/// Une page d'enfants d'un dossier.
+/// One page of a folder's children.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Page {
     pub items: Vec<Item>,
-    /// À repasser pour obtenir la page suivante ; `None` quand c'est fini.
+    /// Pass it back to get the next page; `None` when done.
     pub next: Option<i64>,
 }
 
-/// Ce qui a changé depuis un point donné.
+/// What changed since a given point.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Changes {
     pub updated: Vec<Item>,
     pub deleted: Vec<String>,
-    /// Le nouveau point, à repasser la prochaine fois.
+    /// The new point, to pass back next time.
     pub anchor: i64,
-    /// Vrai s'il reste des changements après ce lot.
+    /// True if more changes remain after this batch.
     pub more: bool,
 }
 
 pub struct Provider {
     store: Store,
     drive: i64,
-    /// Ce dossier distant est-il un carnet OneNote, ou dans un carnet ?
+    /// Is this remote folder a OneNote notebook, or inside one?
     packages: RefCell<HashMap<String, bool>>,
 }
 
@@ -76,7 +76,7 @@ impl Provider {
         &self.store
     }
 
-    /// Pour mettre l'arbre distant à jour (flux delta).
+    /// To bring the remote tree up to date (delta feed).
     pub fn store_mut(&mut self) -> &mut Store {
         &mut self.store
     }
@@ -87,7 +87,7 @@ impl Provider {
         Ok(to_item(row))
     }
 
-    /// Un élément par son identifiant ; `None` s'il est inconnu, supprimé ou caché.
+    /// An item by its identifier; `None` if unknown, deleted or hidden.
     pub fn item(&self, id: &str) -> Result<Option<Item>> {
         match self.store.remote_get(self.drive, id)? {
             Some(r) if !r.deleted && !self.hidden(&r)? => Ok(Some(to_item(r))),
@@ -95,8 +95,8 @@ impl Provider {
         }
     }
 
-    /// Les enfants d'un dossier, page par page. `cursor` vaut `None` au début,
-    /// puis le `next` de la page précédente.
+    /// A folder's children, page by page. `cursor` is `None` at first,
+    /// then the `next` of the previous page.
     pub fn children(&self, parent_id: &str, cursor: Option<i64>, limit: u32) -> Result<Page> {
         let rows = self.store.remote_children_page(self.drive, parent_id, cursor.unwrap_or(0), limit)?;
         let next = (rows.len() as u32 == limit).then(|| rows.last().map(|r| r.local_id)).flatten();
@@ -109,14 +109,14 @@ impl Provider {
         Ok(Page { items, next })
     }
 
-    /// Le point courant : tout ce qui est déjà en base est « avant ».
+    /// The current point: everything already stored is “before”.
     pub fn anchor(&self) -> Result<i64> {
         Ok(self.store.change_anchor(self.drive)?)
     }
 
-    /// Les changements distants enregistrés après `anchor`.
+    /// Remote changes recorded after `anchor`.
     pub fn changes_since(&self, anchor: i64, limit: u32) -> Result<Changes> {
-        // Un dossier a pu devenir ou cesser d'être visible entre-temps.
+        // A folder may have become visible or hidden in the meantime.
         self.packages.borrow_mut().clear();
         let rows = self.store.remote_changes_since(self.drive, anchor, limit)?;
         let more = rows.len() as u32 == limit;
@@ -229,16 +229,16 @@ mod tests {
         let first = p.children("D", None, 2).unwrap();
         assert_eq!(names(&first.items), vec!["a.txt", "b.txt"]);
         let second = p.children("D", first.next, 2).unwrap();
-        assert_eq!(names(&second.items), vec!["c.txt"], "le carnet est caché");
+        assert_eq!(names(&second.items), vec!["c.txt"], "the notebook is hidden");
         let third = p.children("D", second.next, 2).unwrap();
         assert!(third.items.is_empty() && third.next.is_none());
 
         assert!(p.item("N").unwrap().is_none());
-        assert!(p.item("S").unwrap().is_none(), "le contenu du carnet aussi");
+        assert!(p.item("S").unwrap().is_none(), "so is the notebook's content");
         assert!(p.children("N", None, 10).unwrap().items.is_empty());
         let a = p.item("A").unwrap().unwrap();
         assert_eq!((a.size, a.version.as_str(), a.content_version.as_str()), (10, "e-A", "h-A"));
-        assert_eq!(p.item("D").unwrap().unwrap().size, 0, "pas de taille pour un dossier");
+        assert_eq!(p.item("D").unwrap().unwrap().size, 0, "no size for a folder");
     }
 
     #[test]
