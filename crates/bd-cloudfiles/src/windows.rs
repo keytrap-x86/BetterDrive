@@ -179,6 +179,11 @@ fn mark_at(path: &Path) -> Option<Vec<u8>> {
     (!info.blob().is_empty()).then(|| info.blob().to_vec())
 }
 
+/// Names are compared as Windows does: without regard to case.
+fn same_name(a: &str, b: &str) -> bool {
+    a.to_lowercase() == b.to_lowercase()
+}
+
 /// True when no byte of the file was written since it was downloaded.
 fn unmodified(path: &Path) -> bool {
     Placeholder::open(path)
@@ -382,7 +387,19 @@ impl Filter {
                 let Some(parent_id) = path.parent().and_then(|p| self.folder_id(p)) else {
                     return Outcome::Wait;
                 };
-                match self.source.create_file(&parent_id, &name, path) {
+                // Many programs save by writing a whole new file over the old
+                // one, which drops Windows' mark: the item is still the same
+                // for the source, so its content is replaced, not created twice.
+                let same = self
+                    .source
+                    .children(&parent_id)
+                    .ok()
+                    .and_then(|list| list.into_iter().find(|e| !e.is_folder && same_name(&e.name, &name)));
+                let (action, sent) = match same {
+                    Some(old) => ("replace", self.source.replace(&old.id, &old.version, path)),
+                    None => ("create_file", self.source.create_file(&parent_id, &name, path)),
+                };
+                match sent {
                     Ok(entry) => {
                         let converted = Placeholder::options()
                             .write_access()
@@ -398,10 +415,14 @@ impl Filter {
                         if converted.is_err() {
                             self.stale.store(true, Ordering::SeqCst);
                         }
-                        Outcome::Created
+                        if action == "replace" {
+                            Outcome::Replaced
+                        } else {
+                            Outcome::Created
+                        }
                     }
                     Err(reason) => {
-                        self.source.refused("create_file", &name, &reason);
+                        self.source.refused(action, &name, &reason);
                         Outcome::Refused
                     }
                 }

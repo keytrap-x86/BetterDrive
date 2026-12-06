@@ -4,8 +4,10 @@
 use std::path::PathBuf;
 
 /// Titles of the menu bar (tray) menu, already translated.
+#[derive(Clone)]
 pub struct MenuLabels {
     pub show: String,
+    pub folder: String,
     pub refresh: String,
     pub updates: String,
     pub quit: String,
@@ -26,6 +28,14 @@ pub trait Host: Send + Sync + 'static {
     fn set_folder(&self, enabled: bool) -> Result<(), String>;
     /// Tells the file manager that something changed.
     fn signal(&self);
+    /// Where the folder is on disk, when the host knows it.
+    fn folder_path(&self) -> Option<PathBuf> {
+        None
+    }
+    /// A problem met while serving the folder, reported once.
+    fn take_trouble(&self) -> Option<String> {
+        None
+    }
 
     fn updates_available(&self) -> bool;
     fn check_updates(&self);
@@ -39,7 +49,7 @@ pub trait Host: Send + Sync + 'static {
     /// Sets the titles of the menu bar menu (at launch and when the language changes).
     fn set_menu_labels(&self, _labels: &MenuLabels) {}
     /// The app has launched: the system can install its menu bar icon.
-    fn ready(&self) {}
+    fn ready(self: std::sync::Arc<Self>) {}
     /// Quit when the window closes? Not where the app lives in the menu bar.
     fn quit_on_close(&self) -> bool {
         false

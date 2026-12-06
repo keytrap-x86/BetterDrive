@@ -93,6 +93,7 @@ about:
   data: "Data: %{path}"
 menu:
   show: "Open BetterDrive"
+  folder: "Open folder"
   refresh: "Refresh now"
   updates: "Check for updates…"
   quit: "Quit BetterDrive"

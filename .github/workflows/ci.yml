@@ -35,3 +35,32 @@ jobs:
             target/release/betterdrive
             target/release/betterdrive.exe
           if-no-files-found: ignore
+
+  # The Windows app with its window, and its installer.
+  windows-app:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: app
+      - name: App and command-line tool
+        run: cargo build --release -p bd-app -p betterdrive
+      - name: Installer
+        shell: pwsh
+        run: |
+          $version = (cargo metadata --no-deps --format-version 1 | ConvertFrom-Json).packages |
+            Where-Object name -eq 'bd-app' | Select-Object -ExpandProperty version
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) { choco install innosetup --no-progress -y }
+          & $iscc "/DAppVersion=$version" windows\installer.iss
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: BetterDrive-Setup
+          path: target/installer/*.exe
+      - uses: actions/upload-artifact@v4
+        with:
+          name: BetterDrive-windows-app
+          path: target/release/betterdrive-app.exe

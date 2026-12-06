@@ -1,0 +1,79 @@
+; BetterDrive for Windows: per-user installer (no administrator rights).
+;
+;   ISCC /DAppVersion=0.1.0 windows\installer.iss
+;
+; Silent install, for Intune and other deployment tools:
+;   BetterDrive-Setup-x.y.z.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART
+; Silent uninstall:
+;   "%LOCALAPPDATA%\Programs\BetterDrive\unins000.exe" /VERYSILENT
+
+#ifndef AppVersion
+  #define AppVersion "0.0.0"
+#endif
+#ifndef BinDir
+  #define BinDir "..\target\release"
+#endif
+
+[Setup]
+AppId={{6F0B3C55-6A0E-4E0B-9B5B-6D2B7C1D8A41}
+AppName=BetterDrive
+AppVersion={#AppVersion}
+AppPublisher=BetterDrive contributors
+AppPublisherURL=https://github.com/keytrap-x86/BetterDrive
+AppSupportURL=https://github.com/keytrap-x86/BetterDrive/issues
+DefaultDirName={localappdata}\Programs\BetterDrive
+DefaultGroupName=BetterDrive
+DisableProgramGroupPage=yes
+DisableDirPage=yes
+PrivilegesRequired=lowest
+ArchitecturesAllowed=x64compatible
+ArchitecturesInstallIn64BitMode=x64compatible
+MinVersion=10.0.17763
+WizardStyle=modern
+SetupIconFile=..\crates\bd-app\windows\BetterDrive.ico
+UninstallDisplayIcon={app}\BetterDrive.exe
+UninstallDisplayName=BetterDrive
+Compression=lzma2/max
+SolidCompression=yes
+OutputDir=..\target\installer
+OutputBaseFilename=BetterDrive-Setup-{#AppVersion}
+; The running app holds this mutex: setup closes it before replacing files.
+AppMutex=BetterDrive.Running
+CloseApplications=yes
+RestartApplications=no
+
+[Languages]
+Name: "en"; MessagesFile: "compiler:Default.isl"
+Name: "fr"; MessagesFile: "compiler:Languages\French.isl"
+
+[CustomMessages]
+en.LaunchAtSignIn=Start BetterDrive when I sign in to Windows
+fr.LaunchAtSignIn=Lancer BetterDrive à l'ouverture de session Windows
+en.DesktopShortcut=Create a desktop shortcut
+fr.DesktopShortcut=Créer un raccourci sur le bureau
+
+[Tasks]
+Name: "autostart"; Description: "{cm:LaunchAtSignIn}"
+Name: "desktopicon"; Description: "{cm:DesktopShortcut}"; Flags: unchecked
+
+[Files]
+Source: "{#BinDir}\betterdrive-app.exe"; DestDir: "{app}"; DestName: "BetterDrive.exe"; Flags: ignoreversion
+Source: "{#BinDir}\betterdrive.exe"; DestDir: "{app}"; DestName: "betterdrive-cli.exe"; Flags: ignoreversion
+Source: "..\LICENSE-MIT"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\LICENSE-APACHE"; DestDir: "{app}"; Flags: ignoreversion
+
+[Icons]
+Name: "{group}\BetterDrive"; Filename: "{app}\BetterDrive.exe"
+Name: "{userdesktop}\BetterDrive"; Filename: "{app}\BetterDrive.exe"; Tasks: desktopicon
+
+[Registry]
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "BetterDrive"; ValueData: """{app}\BetterDrive.exe"" --background"; Tasks: autostart; Flags: uninsdeletevalue
+
+[Run]
+; After a silent install too: the person finds BetterDrive running, ready to set up.
+Filename: "{app}\BetterDrive.exe"; Description: "{cm:LaunchProgram,BetterDrive}"; Flags: nowait postinstall
+
+[UninstallRun]
+; Removes the folder's registration with Windows. Files already downloaded
+; stay as ordinary files; nothing changes on OneDrive.
+Filename: "{app}\betterdrive-cli.exe"; Parameters: "unmount"; Flags: runhidden; RunOnceId: "Unmount"

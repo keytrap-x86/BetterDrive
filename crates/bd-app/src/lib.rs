@@ -8,6 +8,8 @@ mod mac;
 mod settings;
 mod state;
 mod view;
+#[cfg(windows)]
+mod windows;
 
 use std::borrow::Cow;
 use std::sync::{Arc, OnceLock};
@@ -35,6 +37,29 @@ actions!(betterdrive, [Quit, ShowMain]);
 pub enum Command {
     ShowWindow,
     Refresh,
+    OpenFolder,
+    Quit,
+}
+
+/// BetterDrive's application ID at Microsoft (public, not a secret).
+pub const CLIENT_ID: &str = "d44c265c-4977-4f6f-8a7f-c953f443fa88";
+
+/// The host of the system the app was built for, when it has one in Rust.
+/// `Err(true)`: BetterDrive already runs and was asked to show its window.
+#[cfg(windows)]
+pub fn system_host() -> Result<Arc<dyn Host>, bool> {
+    if !windows::claim_single_instance() {
+        return Err(true);
+    }
+    match windows::WindowsHost::new() {
+        Ok(host) => Ok(host),
+        Err(_) => Err(false),
+    }
+}
+
+/// Was the app started by the system at sign-in (no window wanted)?
+pub fn started_in_background() -> bool {
+    std::env::args().any(|a| a == "--background")
 }
 
 static COMMANDS: OnceLock<UnboundedSender<Command>> = OnceLock::new();
@@ -164,6 +189,11 @@ pub fn run(host: Arc<dyn Host>, demo: bool) {
                         let state = cx.global::<Shell>().state.clone();
                         state.update(cx, |state, cx| state.refresh(cx));
                     }
+                    Command::OpenFolder => {
+                        let state = cx.global::<Shell>().state.clone();
+                        state.update(cx, |state, cx| state.open_folder(cx));
+                    }
+                    Command::Quit => cx.quit(),
                 });
             }
         })
@@ -190,7 +220,9 @@ pub fn run(host: Arc<dyn Host>, demo: bool) {
             })
             .detach();
         }
-        host.ready();
-        show_window(cx);
+        host.clone().ready();
+        if !started_in_background() {
+            show_window(cx);
+        }
     });
 }

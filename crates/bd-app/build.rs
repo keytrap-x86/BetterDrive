@@ -1,0 +1,20 @@
+//! Windows: gives the executable its icon and version details. The resource
+//! compiler ships with the MSVC tools; other toolchains build without them.
+
+fn main() {
+    println!("cargo:rerun-if-changed=windows/BetterDrive.ico");
+    #[cfg(windows)]
+    {
+        if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+            let mut resource = winresource::WindowsResource::new();
+            resource
+                .set_icon_with_id("windows/BetterDrive.ico", "1")
+                .set("ProductName", "BetterDrive")
+                .set("FileDescription", "BetterDrive")
+                .set("LegalCopyright", "MIT OR Apache-2.0");
+            if let Err(e) = resource.compile() {
+                println!("cargo:warning=no icon in the executable: {e}");
+            }
+        }
+    }
+}

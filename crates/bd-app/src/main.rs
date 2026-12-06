@@ -1,14 +1,27 @@
-//! The window alone, for development (no system services behind it).
+//! BetterDrive for Windows, and on other systems the window alone, for
+//! development (no system services behind it).
 //!
 //!   betterdrive-app --demo            sample state, no engine
 //!   BD_DATA=folder betterdrive-app    data folder of the command-line tool
 //!   BD_LANG=fr BD_THEME=dark          force a language or an appearance
+
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 use std::path::PathBuf;
 use std::sync::Arc;
 
 fn main() {
     let demo = std::env::args().any(|a| a == "--demo");
+    #[cfg(windows)]
+    if !demo && std::env::var_os("BD_DATA").is_none() {
+        match bd_app::system_host() {
+            Ok(host) => bd_app::run(host, false),
+            // Already running: that copy shows its window.
+            Err(true) => {}
+            Err(false) => eprintln!("BetterDrive: the user's data folder was not found"),
+        }
+        return;
+    }
     let data_dir = std::env::var_os("BD_DATA")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(".bd-data"));

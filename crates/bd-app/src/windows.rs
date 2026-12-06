@@ -1,0 +1,325 @@
+//! Windows host: the folder in File Explorer (served by `bd-mount` inside the
+//! app), the notification area icon, launch at sign-in, and a single running
+//! copy of the app.
+
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+
+use bd_mount::{Config, Engine, Event, WriteFolder};
+use rust_i18n::t;
+use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
+use tray_icon::{Icon, MouseButton, TrayIcon, TrayIconBuilder, TrayIconEvent};
+use windows_sys::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS, HANDLE};
+use windows_sys::Win32::System::Threading::{CreateEventW, CreateMutexW, SetEvent, WaitForSingleObject, INFINITE};
+use winreg::enums::{HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE};
+use winreg::RegKey;
+
+use crate::host::{Host, MenuLabels};
+use crate::Command;
+
+/// Programs Windows starts when the person signs in.
+const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+const RUN_NAME: &str = "BetterDrive";
+/// Passed by Windows at sign-in: start in the notification area, no window.
+pub const BACKGROUND_FLAG: &str = "--background";
+/// Signalled by a second copy of the app to bring the first one forward.
+const SHOW_EVENT: &str = "Local\\BetterDrive.ShowWindow";
+
+fn wide(text: &str) -> Vec<u16> {
+    text.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// Returns `false` when BetterDrive already runs: that copy is asked to show
+/// its window and this one must exit.
+pub fn claim_single_instance() -> bool {
+    let name = wide(SHOW_EVENT);
+    // SAFETY: plain Win32 calls with a valid, NUL-terminated name.
+    let event: HANDLE = unsafe { CreateEventW(std::ptr::null(), 0, 0, name.as_ptr()) };
+    if event.is_null() {
+        return true;
+    }
+    if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+        unsafe { SetEvent(event) };
+        return false;
+    }
+    // Held until the app exits: the installer waits for it before replacing files.
+    let mutex = wide("BetterDrive.Running");
+    unsafe { CreateMutexW(std::ptr::null(), 0, mutex.as_ptr()) };
+    // The handle is a plain number: carry it to the waiting thread as one.
+    let event = event as usize;
+    std::thread::spawn(move || loop {
+        // SAFETY: the event lives as long as the process.
+        if unsafe { WaitForSingleObject(event as HANDLE, INFINITE) } != 0 {
+            break;
+        }
+        crate::send(Command::ShowWindow);
+    });
+    true
+}
+
+/// What sits in the notification area. Lives on the main thread only.
+struct Tray {
+    icon: TrayIcon,
+    summary: MenuItem,
+    show: MenuItem,
+    folder: MenuItem,
+    refresh: MenuItem,
+    quit: MenuItem,
+}
+
+thread_local! {
+    static TRAY: std::cell::RefCell<Option<Tray>> = const { std::cell::RefCell::new(None) };
+}
+
+fn tray_icon_image() -> Option<Icon> {
+    // The executable's own icon; a plain image when it was built without one.
+    Icon::from_resource(1, Some((32, 32)))
+        .or_else(|_| Icon::from_rgba(include_bytes!("../windows/tray-32.rgba").to_vec(), 32, 32))
+        .ok()
+}
+
+pub struct WindowsHost {
+    data_dir: PathBuf,
+    folder: PathBuf,
+    engine: Mutex<Option<Engine>>,
+    enabled: AtomicBool,
+    labels: Mutex<Option<MenuLabels>>,
+    /// The engine reports from its own thread; the app shows it later.
+    trouble: Arc<Mutex<Option<String>>>,
+}
+
+impl WindowsHost {
+    pub fn new() -> Result<Arc<Self>, String> {
+        let data_dir = dirs::data_local_dir()
+            .ok_or_else(|| t!("error.no_data_dir").into_owned())?
+            .join("BetterDrive");
+        std::fs::create_dir_all(&data_dir).map_err(|e| e.to_string())?;
+        let folder = dirs::home_dir()
+            .ok_or_else(|| t!("error.no_data_dir").into_owned())?
+            .join("BetterDrive");
+        Ok(Arc::new(Self {
+            enabled: AtomicBool::new(bd_mount::is_registered(&data_dir)),
+            data_dir,
+            folder,
+            engine: Mutex::new(None),
+            labels: Mutex::new(None),
+            trouble: Arc::new(Mutex::new(None)),
+        }))
+    }
+
+    /// Starts serving the folder. Waits for Windows: not for the main thread.
+    fn start_engine(&self) -> Result<(), String> {
+        let mut engine = self.engine.lock().map_err(|_| "engine unavailable".to_string())?;
+        if engine.is_some() {
+            return Ok(());
+        }
+        let trouble = self.trouble.clone();
+        let icon = std::env::current_exe()
+            .map(|exe| format!("{},0", exe.display()))
+            .unwrap_or_else(|_| r"%SystemRoot%\system32\imageres.dll,-1043".into());
+        let started = Engine::start(Config {
+            data_dir: self.data_dir.clone(),
+            folder: self.folder.clone(),
+            write_folder: WriteFolder::Chosen,
+            // The app reads OneDrive itself and signals after each read.
+            poll: false,
+            icon,
+            on_event: Arc::new(move |event| {
+                if let Event::Trouble(text) = event {
+                    if let Ok(mut slot) = trouble.lock() {
+                        *slot = Some(text);
+                    }
+                }
+            }),
+        })?;
+        *engine = Some(started);
+        self.enabled.store(true, Ordering::Relaxed);
+        Ok(())
+    }
+
+    fn run_command() -> Option<String> {
+        let exe = std::env::current_exe().ok()?;
+        Some(format!("\"{}\" {BACKGROUND_FLAG}", exe.display()))
+    }
+}
+
+impl Host for WindowsHost {
+    fn data_dir(&self) -> Result<PathBuf, String> {
+        Ok(self.data_dir.clone())
+    }
+    fn client_id(&self) -> String {
+        std::env::var("BD_CLIENT_ID").unwrap_or_else(|_| crate::CLIENT_ID.to_owned())
+    }
+    fn version(&self) -> String {
+        env!("CARGO_PKG_VERSION").to_owned()
+    }
+    fn file_manager(&self) -> &'static str {
+        "File Explorer"
+    }
+
+    fn folder_enabled(&self) -> Option<bool> {
+        Some(self.enabled.load(Ordering::Relaxed))
+    }
+    fn set_folder(&self, enabled: bool) -> Result<(), String> {
+        if enabled {
+            return self.start_engine();
+        }
+        let running = self.engine.lock().map_err(|_| "engine unavailable".to_string())?.take();
+        if let Some(engine) = running {
+            engine.stop();
+        }
+        bd_mount::unregister(&self.data_dir)?;
+        self.enabled.store(false, Ordering::Relaxed);
+        Ok(())
+    }
+    fn signal(&self) {
+        if let Ok(engine) = self.engine.lock() {
+            if let Some(engine) = engine.as_ref() {
+                engine.signal();
+            }
+        }
+    }
+    fn folder_path(&self) -> Option<PathBuf> {
+        Some(self.folder.clone())
+    }
+    fn take_trouble(&self) -> Option<String> {
+        self.trouble.lock().ok()?.take()
+    }
+
+    fn updates_available(&self) -> bool {
+        false
+    }
+    fn check_updates(&self) {}
+
+    fn launch_at_login(&self) -> bool {
+        RegKey::predef(HKEY_CURRENT_USER)
+            .open_subkey_with_flags(RUN_KEY, KEY_READ)
+            .and_then(|key| key.get_value::<String, _>(RUN_NAME))
+            .is_ok()
+    }
+    fn set_launch_at_login(&self, wanted: bool) -> Result<bool, String> {
+        let key = RegKey::predef(HKEY_CURRENT_USER)
+            .open_subkey_with_flags(RUN_KEY, KEY_SET_VALUE)
+            .map_err(|e| e.to_string())?;
+        if wanted {
+            let command = Self::run_command().ok_or_else(|| t!("error.login_item").into_owned())?;
+            key.set_value(RUN_NAME, &command).map_err(|e| e.to_string())?;
+        } else if self.launch_at_login() {
+            key.delete_value(RUN_NAME).map_err(|e| e.to_string())?;
+        }
+        Ok(self.launch_at_login())
+    }
+
+    fn set_menu(&self, summary: &str, _alert: bool) {
+        TRAY.with_borrow(|tray| {
+            if let Some(tray) = tray {
+                tray.summary.set_text(summary);
+                let _ = tray.icon.set_tooltip(Some(format!("BetterDrive\n{summary}")));
+            }
+        });
+    }
+    fn set_menu_labels(&self, labels: &MenuLabels) {
+        TRAY.with_borrow(|tray| {
+            if let Some(tray) = tray {
+                tray.show.set_text(&labels.show);
+                tray.folder.set_text(&labels.folder);
+                tray.refresh.set_text(&labels.refresh);
+                tray.quit.set_text(&labels.quit);
+            }
+        });
+        if let Ok(mut slot) = self.labels.lock() {
+            *slot = Some(labels.clone());
+        }
+    }
+
+    fn ready(self: Arc<Self>) {
+        // The folder enabled earlier is served again, off the main thread.
+        if self.enabled.load(Ordering::Relaxed) {
+            let host = self.clone();
+            std::thread::spawn(move || {
+                if let Err(e) = host.start_engine() {
+                    if let Ok(mut slot) = host.trouble.lock() {
+                        *slot = Some(e);
+                    }
+                }
+            });
+        }
+
+        let labels = self.labels.lock().ok().and_then(|slot| slot.clone());
+        let label = |pick: fn(&MenuLabels) -> &String, fallback: &str| {
+            labels.as_ref().map_or_else(|| fallback.to_owned(), |l| pick(l).clone())
+        };
+        let summary = MenuItem::new("BetterDrive", false, None);
+        let show = MenuItem::new(label(|l| &l.show, "Open BetterDrive"), true, None);
+        let folder = MenuItem::new(label(|l| &l.folder, "Open folder"), true, None);
+        let refresh = MenuItem::new(label(|l| &l.refresh, "Refresh now"), true, None);
+        let quit = MenuItem::new(label(|l| &l.quit, "Quit BetterDrive"), true, None);
+        let menu = Menu::new();
+        let _ = menu.append_items(&[
+            &summary,
+            &PredefinedMenuItem::separator(),
+            &show,
+            &folder,
+            &refresh,
+            &PredefinedMenuItem::separator(),
+            &quit,
+        ]);
+        let mut builder = TrayIconBuilder::new()
+            .with_menu(Box::new(menu))
+            .with_menu_on_left_click(false)
+            .with_tooltip("BetterDrive");
+        if let Some(image) = tray_icon_image() {
+            builder = builder.with_icon(image);
+        }
+        let Ok(icon) = builder.build() else {
+            return;
+        };
+
+        let (show_id, folder_id, refresh_id, quit_id) = (
+            show.id().clone(),
+            folder.id().clone(),
+            refresh.id().clone(),
+            quit.id().clone(),
+        );
+        std::thread::spawn(move || {
+            while let Ok(event) = MenuEvent::receiver().recv() {
+                if event.id == show_id {
+                    crate::send(Command::ShowWindow);
+                } else if event.id == folder_id {
+                    crate::send(Command::OpenFolder);
+                } else if event.id == refresh_id {
+                    crate::send(Command::Refresh);
+                } else if event.id == quit_id {
+                    crate::send(Command::Quit);
+                }
+            }
+        });
+        std::thread::spawn(|| {
+            while let Ok(event) = TrayIconEvent::receiver().recv() {
+                let opens = matches!(
+                    event,
+                    TrayIconEvent::DoubleClick {
+                        button: MouseButton::Left,
+                        ..
+                    } | TrayIconEvent::Click {
+                        button: MouseButton::Left,
+                        button_state: tray_icon::MouseButtonState::Up,
+                        ..
+                    }
+                );
+                if opens {
+                    crate::send(Command::ShowWindow);
+                }
+            }
+        });
+        TRAY.set(Some(Tray {
+            icon,
+            summary,
+            show,
+            folder,
+            refresh,
+            quit,
+        }));
+    }
+}

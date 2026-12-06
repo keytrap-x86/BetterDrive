@@ -105,7 +105,7 @@ impl Host for MacHost {
         );
         unsafe { bd_host_menu_labels(show.as_ptr(), refresh.as_ptr(), updates.as_ptr(), quit.as_ptr()) }
     }
-    fn ready(&self) {
+    fn ready(self: Arc<Self>) {
         unsafe { bd_host_ready() }
     }
 }

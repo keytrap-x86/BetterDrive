@@ -197,6 +197,11 @@ impl AppState {
                 let before = this.refusals.len();
                 this.load_refusals();
                 this.folder_enabled = this.host.folder_enabled().or(this.folder_enabled);
+                if let Some(trouble) = this.host.take_trouble() {
+                    if !this.busy {
+                        this.status = Status::error(trouble);
+                    }
+                }
                 if this.refusals.len() != before {
                     this.update_menu();
                 }
@@ -262,6 +267,7 @@ impl AppState {
     fn update_menu_labels(&self) {
         self.host.set_menu_labels(&MenuLabels {
             show: t!("menu.show").into_owned(),
+            folder: t!("menu.folder").into_owned(),
             refresh: t!("menu.refresh").into_owned(),
             updates: t!("menu.updates").into_owned(),
             quit: t!("menu.quit").into_owned(),
@@ -458,6 +464,13 @@ impl AppState {
                 .into_owned()
             },
         );
+    }
+
+    /// Shows the BetterDrive folder in the file manager.
+    pub fn open_folder(&mut self, cx: &mut Context<Self>) {
+        if let Some(folder) = self.host.folder_path() {
+            cx.open_with_system(&folder);
+        }
     }
 
     pub fn refresh(&mut self, cx: &mut Context<Self>) {

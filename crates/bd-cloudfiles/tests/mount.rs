@@ -480,6 +480,25 @@ fn a_folder_is_listed_downloaded_on_read_and_follows_the_source() {
         1
     );
 
+    // A change made in place (no new file written over the old one) is sent too.
+    let (ok, text) = act(&format!(
+        "[IO.File]::AppendAllText({}, ' and more')",
+        at("Papers\\deep2.txt")
+    ));
+    assert!(ok, "appending to a file failed: {text}");
+    for round in 0.. {
+        mounted.send_local_changes();
+        if source.content("f-deep") == b"changed here and more" {
+            break;
+        }
+        assert!(
+            round < 80,
+            "the appended text never arrived; log: {:?}",
+            source.log.lock().unwrap()
+        );
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
+
     // Everything sent is known as in sync: a refresh has nothing to do, and
     // keeps the file the source refused.
     assert_eq!(
