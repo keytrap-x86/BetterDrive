@@ -1,0 +1,8 @@
+# The Microsoft C runtime is built into the Windows programs: a fresh
+# Windows has no VCRUNTIME140.dll, and the installer has no admin rights
+# to add it.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
+
+[target.aarch64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

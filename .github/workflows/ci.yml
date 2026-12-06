@@ -33,6 +33,7 @@ jobs:
       # the app, not here.
       - run: cargo test --workspace --exclude bd-app
         env:
+          BD_TRACE: '1'
           BD_FUSE_REQUIRED: ${{ runner.os == 'Linux' && '1' || '' }}
       - name: Command-line binary
         run: cargo build --release -p betterdrive

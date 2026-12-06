@@ -78,7 +78,19 @@ fn fill_ahead(root: PathBuf, root_id: String, source: Arc<dyn Source>, unfilled:
         // The root never says whether Windows listed it: its missing items are created.
         if own.is_none() || !listed(dir) {
             let mut batch: Vec<_> = entries.iter().map(placeholder).collect();
-            if batch.create(dir).is_err() {
+            let made = batch.create(dir);
+            if std::env::var_os("BD_TRACE").is_some() {
+                eprintln!(
+                    "fill {dir:?}: listed {} -> {:?} {:?}",
+                    listed(dir),
+                    made.as_ref().map(|_| ()).map_err(|e| e.to_string()),
+                    batch
+                        .iter()
+                        .map(|p| p.result().map_err(|e| e.to_string()))
+                        .collect::<Vec<_>>()
+                );
+            }
+            if made.is_err() {
                 // Some were there already: the others one by one.
                 for entry in &entries {
                     if std::fs::symlink_metadata(dir.join(&entry.name)).is_err() {
