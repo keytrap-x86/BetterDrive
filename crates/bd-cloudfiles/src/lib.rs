@@ -159,36 +159,6 @@ pub use crate::windows::{free_space, is_registered, mount, unregister, Error, Mo
 /// A file is left alone until it has not been written for this long.
 pub const SETTLE: std::time::Duration = std::time::Duration::from_secs(2);
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_mark_carries_the_identifier_and_the_version() {
-        let entry = Entry {
-            id: "A!1".into(),
-            name: "n".into(),
-            is_folder: false,
-            size: 1,
-            modified: None,
-            version: "v2".into(),
-        };
-        assert_eq!(read_mark(&mark(&entry)), Some(("A!1", "v2")));
-        assert_eq!(read_mark(b"old-style"), Some(("old-style", "")));
-        assert_eq!(read_mark(&[0xff]), None);
-    }
-
-    #[test]
-    fn a_range_is_cut_into_aligned_pieces() {
-        assert_eq!(chunks(0, 0).count(), 0);
-        assert_eq!(chunks(0, 10).collect::<Vec<_>>(), [(0, 10)]);
-        assert_eq!(
-            chunks(4096, CHUNK * 2 + 4096 + 5).collect::<Vec<_>>(),
-            [(4096, CHUNK), (4096 + CHUNK, CHUNK), (4096 + 2 * CHUNK, 5)]
-        );
-    }
-}
-
 /// Reads every file under `root` to its end, which downloads the ones kept
 /// online only. Must run in another process than the one serving the folder:
 /// Windows does not call a provider for its own reads. Returns files and bytes read.
@@ -231,4 +201,34 @@ pub fn read_everything(root: &std::path::Path) -> (u64, u64) {
         }
     }
     done
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_mark_carries_the_identifier_and_the_version() {
+        let entry = Entry {
+            id: "A!1".into(),
+            name: "n".into(),
+            is_folder: false,
+            size: 1,
+            modified: None,
+            version: "v2".into(),
+        };
+        assert_eq!(read_mark(&mark(&entry)), Some(("A!1", "v2")));
+        assert_eq!(read_mark(b"old-style"), Some(("old-style", "")));
+        assert_eq!(read_mark(&[0xff]), None);
+    }
+
+    #[test]
+    fn a_range_is_cut_into_aligned_pieces() {
+        assert_eq!(chunks(0, 0).count(), 0);
+        assert_eq!(chunks(0, 10).collect::<Vec<_>>(), [(0, 10)]);
+        assert_eq!(
+            chunks(4096, CHUNK * 2 + 4096 + 5).collect::<Vec<_>>(),
+            [(4096, CHUNK), (4096 + CHUNK, CHUNK), (4096 + 2 * CHUNK, 5)]
+        );
+    }
 }
