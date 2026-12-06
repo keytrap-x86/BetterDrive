@@ -65,6 +65,11 @@ enum Command {
         /// Folder to use (empty the first time). Default: BetterDrive in the user's folder.
         #[arg(long)]
         folder: Option<PathBuf>,
+        /// Path in OneDrive of the only folder where deletions, renames and
+        /// moves are sent to OneDrive, for example "BetterDrive-Test".
+        /// Without it, everything is read-only.
+        #[arg(long)]
+        write_folder: Option<String>,
     },
     /// Windows: removes the registration made by `mount`. Changes nothing on OneDrive.
     Unmount,
@@ -281,7 +286,7 @@ async fn main() -> Result<()> {
             println!("{}", serde_json::to_string_pretty(&children)?);
         }
         #[cfg(windows)]
-        Command::Mount { folder } => {
+        Command::Mount { folder, write_folder } => {
             let auth = Authenticator::new(&token_path);
             let graph = GraphClient::new(Arc::new(auth))?;
             let info = graph.drive_info().await?;
@@ -294,7 +299,16 @@ async fn main() -> Result<()> {
                     .context("the user's folder was not found")?
                     .join("BetterDrive"),
             };
-            mount::run(&folder, bd_provider::Provider::new(store, drive), Store::open(&db_path)?, drive, graph, &info.id).await?;
+            mount::run(
+                &folder,
+                bd_provider::Provider::new(store, drive),
+                Store::open(&db_path)?,
+                drive,
+                graph,
+                &info.id,
+                write_folder.as_deref(),
+            )
+            .await?;
         }
         #[cfg(windows)]
         Command::Unmount => {

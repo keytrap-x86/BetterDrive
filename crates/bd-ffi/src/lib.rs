@@ -29,7 +29,7 @@
 //! - `refusals`                      → the last 50 refused writes [{when, action, what, code, reason}]
 //! - `clear_refusals`                → empties that journal
 
-mod write;
+pub mod write;
 
 use std::cell::RefCell;
 use std::ffi::{c_char, CStr, CString};

@@ -827,6 +827,7 @@ dependencies = [
  "anyhow",
  "bd-auth",
  "bd-cloudfiles",
+ "bd-ffi",
  "bd-graph",
  "bd-model",
  "bd-provider",

@@ -22,4 +22,5 @@ memory-stats = "1"
 [target.'cfg(windows)'.dependencies]
 bd-cloudfiles = { path = "../bd-cloudfiles" }
 bd-provider.workspace = true
+bd-ffi = { path = "../bd-ffi" }
 chrono = { version = "0.4", default-features = false, features = ["std"] }

@@ -1,12 +1,16 @@
 //! `mount`: the signed-in OneDrive as on-demand files in File Explorer.
-//! Read-only: the tree comes from the last `scan`, contents from OneDrive
-//! when a file is opened, and nothing is ever sent to OneDrive.
+//!
+//! The tree comes from the database (kept up to date from OneDrive's delta
+//! feed), contents from OneDrive when a file is opened. Changes made in the
+//! folder are sent to OneDrive only inside the write folder named on the
+//! command line; without one, everything is read-only.
 
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result};
 use bd_cloudfiles::{Entry, Presentation, Source};
+use bd_ffi::write::{Guard, Op, Plan};
 use bd_graph::GraphClient;
 use bd_provider::Provider;
 use bd_store::Store;
@@ -14,25 +18,49 @@ use bd_sync::observe_remote;
 
 /// Children are read from the database this many at a time.
 const PAGE: u32 = 500;
+/// OneDrive is asked for changes this often.
+const POLL: std::time::Duration = std::time::Duration::from_secs(10);
 
 struct Drive {
     provider: Mutex<Provider>,
     graph: GraphClient,
     runtime: tokio::runtime::Handle,
+    drive_id: i64,
+    /// Identifier of the only folder where changes are sent to OneDrive;
+    /// `None` = read-only everywhere.
+    write_folder: Option<String>,
+}
+
+impl Drive {
+    fn locked(&self) -> Result<std::sync::MutexGuard<'_, Provider>, String> {
+        self.provider.lock().map_err(|_| "engine unavailable".to_string())
+    }
+
+    /// Checks a change against the write folder, without any network call.
+    fn check(&self, op: Op) -> Result<Plan, String> {
+        let provider = self.locked()?;
+        let guard = Guard { store: provider.store(), drive: self.drive_id, scope: self.write_folder.as_deref() };
+        guard.check(op).map_err(|e| e.to_string())
+    }
+
+    /// Checks again, sends to OneDrive, records what OneDrive did.
+    fn send(&self, op: Op) -> Result<(), String> {
+        let plan = self.check(op)?;
+        // The lock is not held during the network call.
+        let done = self.runtime.block_on(plan.run(&mut self.graph.clone())).map_err(|e| e.to_string())?;
+        let provider = self.locked()?;
+        let guard = Guard { store: provider.store(), drive: self.drive_id, scope: self.write_folder.as_deref() };
+        guard.record(done).map(|_| ()).map_err(|e| e.to_string())
+    }
 }
 
 impl Source for Drive {
     fn children(&self, folder_id: &str) -> Result<Vec<Entry>, String> {
-        let provider = self
-            .provider
-            .lock()
-            .map_err(|_| "engine unavailable".to_string())?;
+        let provider = self.locked()?;
         let mut entries = Vec::new();
         let mut cursor = None;
         loop {
-            let page = provider
-                .children(folder_id, cursor, PAGE)
-                .map_err(|e| e.to_string())?;
+            let page = provider.children(folder_id, cursor, PAGE).map_err(|e| e.to_string())?;
             entries.extend(page.items.into_iter().map(|item| Entry {
                 modified: item.modified.as_deref().and_then(unix_seconds),
                 id: item.id,
@@ -50,16 +78,36 @@ impl Source for Drive {
 
     fn read(&self, file_id: &str, offset: u64, len: u64) -> Result<Vec<u8>, String> {
         // Called from one of Windows' threads, never from the runtime's.
-        self.runtime
-            .block_on(self.graph.download_range(file_id, offset, len))
-            .map_err(|e| e.to_string())
+        self.runtime.block_on(self.graph.download_range(file_id, offset, len)).map_err(|e| e.to_string())
+    }
+
+    fn check_delete(&self, id: &str) -> Result<(), String> {
+        self.check(Op::Delete { id: id.to_owned() }).map(|_| ())
+    }
+
+    fn delete(&self, id: &str) -> Result<(), String> {
+        self.send(Op::Delete { id: id.to_owned() })?;
+        println!("Deleted on OneDrive.");
+        Ok(())
+    }
+
+    fn check_move(&self, id: &str, parent_id: &str, name: &str) -> Result<(), String> {
+        self.check(Op::Move { id: id.to_owned(), parent: parent_id.to_owned(), name: name.to_owned() }).map(|_| ())
+    }
+
+    fn move_item(&self, id: &str, parent_id: &str, name: &str) -> Result<(), String> {
+        self.send(Op::Move { id: id.to_owned(), parent: parent_id.to_owned(), name: name.to_owned() })?;
+        println!("Renamed or moved on OneDrive: {name}");
+        Ok(())
+    }
+
+    fn refused(&self, action: &str, what: &str, reason: &str) {
+        println!("Not sent to OneDrive ({action} “{what}”): {reason}");
     }
 }
 
 fn unix_seconds(iso: &str) -> Option<i64> {
-    chrono::DateTime::parse_from_rfc3339(iso)
-        .ok()
-        .map(|t| t.timestamp())
+    chrono::DateTime::parse_from_rfc3339(iso).ok().map(|t| t.timestamp())
 }
 
 fn presentation(account: &str) -> Presentation {
@@ -73,8 +121,17 @@ fn presentation(account: &str) -> Presentation {
     }
 }
 
-/// OneDrive is asked for changes this often.
-const POLL: std::time::Duration = std::time::Duration::from_secs(10);
+/// The identifier of the folder at `path` (segments separated by `/` or `\`) in OneDrive.
+fn folder_at(provider: &Provider, drive_id: i64, root_id: &str, path: &str) -> Result<String> {
+    let mut id = root_id.to_owned();
+    for segment in path.split(['/', '\\']).filter(|s| !s.is_empty()) {
+        let child = provider.store().remote_child(drive_id, &id, segment)?;
+        let child = child.filter(|c| c.is_folder && !c.deleted);
+        id = child.with_context(|| format!("the folder “{path}” does not exist in OneDrive"))?.id;
+    }
+    anyhow::ensure!(id != root_id, "the write folder cannot be the whole OneDrive");
+    Ok(id)
+}
 
 /// Serves `folder` until Ctrl-C. `updates` is a second connection to the
 /// same database: it records OneDrive's changes while `provider` answers Windows.
@@ -85,14 +142,32 @@ pub async fn run(
     drive_id: i64,
     graph: GraphClient,
     account: &str,
+    write_folder: Option<&str>,
 ) -> Result<()> {
     let root = provider.root().context("the OneDrive has not been read yet: run `betterdrive scan` first")?;
+    // The write folder is named by its path in OneDrive and must exist there.
+    let write_id = match write_folder {
+        Some(path) => Some(folder_at(&provider, drive_id, &root.id, path)?),
+        None => None,
+    };
     std::fs::create_dir_all(folder).with_context(|| format!("creating {}", folder.display()))?;
     let mut delta = graph.clone();
-    let drive = Arc::new(Drive { provider: Mutex::new(provider), graph, runtime: tokio::runtime::Handle::current() });
+    let drive = Arc::new(Drive {
+        provider: Mutex::new(provider),
+        graph,
+        runtime: tokio::runtime::Handle::current(),
+        drive_id,
+        write_folder: write_id,
+    });
     let mounted = bd_cloudfiles::mount(folder, &presentation(account), &root.id, drive)
         .with_context(|| format!("mounting {}", folder.display()))?;
-    println!("OneDrive is available in {} (read-only).", mounted.path().display());
+    println!("OneDrive is available in {}.", mounted.path().display());
+    match write_folder {
+        Some(path) => println!(
+            "Deletions, renames and moves are sent to OneDrive inside “{path}” only. Everything else is read-only."
+        ),
+        None => println!("Read-only: nothing is sent to OneDrive."),
+    }
     println!("Files are downloaded when opened. Press Ctrl-C to stop.");
 
     // The folder may be behind if OneDrive changed while nothing was serving it.
@@ -110,7 +185,7 @@ pub async fn run(
                 continue;
             }
         };
-        if !changed && !first {
+        if !changed && !first && !mounted.is_stale() {
             continue;
         }
         first = false;
@@ -140,14 +215,8 @@ pub fn unmount(account: &str) -> Result<()> {
 mod tests {
     #[test]
     fn graph_dates_become_unix_seconds() {
-        assert_eq!(
-            super::unix_seconds("2023-11-14T22:13:20Z"),
-            Some(1_700_000_000)
-        );
-        assert_eq!(
-            super::unix_seconds("2023-11-14T22:13:20.123Z"),
-            Some(1_700_000_000)
-        );
+        assert_eq!(super::unix_seconds("2023-11-14T22:13:20Z"), Some(1_700_000_000));
+        assert_eq!(super::unix_seconds("2023-11-14T22:13:20.123Z"), Some(1_700_000_000));
         assert_eq!(super::unix_seconds("yesterday"), None);
     }
 }

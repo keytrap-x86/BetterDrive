@@ -18,6 +18,10 @@ struct Memory {
     reads: AtomicUsize,
     /// Folders whose children were asked for.
     listed: Mutex<Vec<String>>,
+    /// Items the source accepts to delete, rename or move.
+    writable: Mutex<Vec<&'static str>>,
+    /// Changes received and refusals told, in order.
+    log: Mutex<Vec<String>>,
 }
 
 fn file(id: &str, name: &str, size: usize, version: &str) -> Entry {
@@ -62,11 +66,38 @@ impl Memory {
             ])),
             reads: AtomicUsize::new(0),
             listed: Mutex::new(Vec::new()),
+            writable: Mutex::new(Vec::new()),
+            log: Mutex::new(Vec::new()),
         }
     }
 
     fn content(&self, id: &str) -> Vec<u8> {
         self.contents.lock().unwrap()[id].clone()
+    }
+
+    fn allowed(&self, id: &str) -> Result<(), String> {
+        if self.writable.lock().unwrap().iter().any(|w| *w == id) {
+            Ok(())
+        } else {
+            Err("outside the write folder".into())
+        }
+    }
+
+    /// Takes an item out of whichever folder holds it.
+    fn take(&self, id: &str) -> Option<Entry> {
+        let mut children = self.children.lock().unwrap();
+        children.values_mut().find_map(|list| list.iter().position(|e| e.id == id).map(|at| list.remove(at)))
+    }
+
+    /// Waits for the log to hold `count` lines: completions arrive after the change.
+    fn log_of(&self, count: usize) -> Vec<String> {
+        for _ in 0..100 {
+            if self.log.lock().unwrap().len() >= count {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        self.log.lock().unwrap().clone()
     }
 }
 
@@ -82,6 +113,36 @@ impl Source for Memory {
         let content = contents.get(file_id).ok_or_else(|| format!("unknown file {file_id}"))?;
         let end = content.len().min((offset + len) as usize);
         Ok(content[offset as usize..end].to_vec())
+    }
+
+    fn check_delete(&self, id: &str) -> Result<(), String> {
+        self.allowed(id)
+    }
+
+    fn delete(&self, id: &str) -> Result<(), String> {
+        self.allowed(id)?;
+        self.take(id);
+        self.log.lock().unwrap().push(format!("delete {id}"));
+        Ok(())
+    }
+
+    fn check_move(&self, id: &str, _parent_id: &str, _name: &str) -> Result<(), String> {
+        self.allowed(id)
+    }
+
+    fn move_item(&self, id: &str, parent_id: &str, name: &str) -> Result<(), String> {
+        self.allowed(id)?;
+        let mut entry = self.take(id).ok_or("unknown item")?;
+        entry.name = name.to_owned();
+        let mut children = self.children.lock().unwrap();
+        let parent = children.iter_mut().find(|(folder, _)| **folder == parent_id).ok_or("unknown folder")?;
+        parent.1.push(entry);
+        self.log.lock().unwrap().push(format!("move {id} to {parent_id}/{name}"));
+        Ok(())
+    }
+
+    fn refused(&self, action: &str, what: &str, _reason: &str) {
+        self.log.lock().unwrap().push(format!("refused {action} {what}"));
     }
 }
 
@@ -201,6 +262,47 @@ fn a_folder_is_listed_downloaded_on_read_and_follows_the_source() {
     assert_eq!(names(&root, &out, "Later"), ["deep.txt"]);
     // Nothing left to do.
     assert_eq!(mounted.refresh().expect("second refresh"), Refreshed::default());
+
+    // Changes made in the folder: the source decides, and what it accepts
+    // is sent to it. Here it accepts two files only.
+    source.log.lock().unwrap().clear();
+    source.writable.lock().unwrap().extend(["f-note", "f-deep"]);
+    let act = |script: &str| powershell(&root, &out, &format!("$ErrorActionPreference = 'Stop'; {script}"));
+    let at = |sub: &str| format!("(Join-Path $env:BD_ROOT '{sub}')");
+
+    let (ok, text) = act(&format!("Remove-Item -LiteralPath {}", at("Papers\\note é.md")));
+    assert!(ok, "an allowed deletion failed: {text}");
+    assert_eq!(source.log_of(1), ["delete f-note"]);
+    assert!(!root.join("Papers").join("note é.md").exists());
+
+    let (ok, _) = act(&format!("Remove-Item -LiteralPath {}", at("new.txt")));
+    assert!(!ok, "a deletion the source refuses went through");
+    assert!(root.join("new.txt").exists());
+    assert_eq!(source.log_of(2)[1], "refused delete new.txt");
+
+    let (ok, text) = act(&format!("Rename-Item -LiteralPath {} -NewName 'deep2.txt'", at("Later\\deep.txt")));
+    assert!(ok, "an allowed rename failed: {text}");
+    assert_eq!(source.log_of(3)[2], "move f-deep to d-later/deep2.txt");
+
+    let (ok, text) = act(&format!("Move-Item -LiteralPath {} -Destination {}", at("Later\\deep2.txt"), at("Papers")));
+    assert!(ok, "an allowed move failed: {text}");
+    assert_eq!(source.log_of(4)[3], "move f-deep to d-docs/deep2.txt");
+    assert_eq!(names(&root, &out, "Papers"), ["deep2.txt"]);
+
+    let (ok, _) = act(&format!("Move-Item -LiteralPath {} -Destination {}", at("big.bin"), at("Papers")));
+    assert!(!ok, "a move the source refuses went through");
+    assert!(root.join("big.bin").exists());
+    assert_eq!(source.log_of(5)[4], "refused move big.bin");
+
+    // The folder already matches the source: nothing to refresh.
+    assert_eq!(mounted.refresh().expect("refresh after local changes"), Refreshed::default());
+
+    // A deletion that comes from the source is applied here and never sent back.
+    source.take("f-deep");
+    let done = mounted.refresh().expect("refresh after a deletion in the source");
+    assert_eq!(done, Refreshed { removed: 1, ..Refreshed::default() });
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    assert_eq!(source.log.lock().unwrap().len(), 5, "a refresh was sent back to the source");
 
     drop(mounted);
 }

@@ -3,7 +3,8 @@
 use std::collections::{HashMap, HashSet};
 use std::os::windows::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use cloud_filter::error::{CResult, CloudErrorKind};
 use cloud_filter::filter::{info, ticket, Request, SyncFilter};
@@ -63,9 +64,16 @@ impl Mount {
     /// touched: Windows asks for them when they are opened.
     pub fn refresh(&self) -> Result<Refreshed, Error> {
         let filter = self.connection.filter();
+        filter.stale.store(false, Ordering::SeqCst);
         let mut done = Refreshed::default();
-        reconcile(&self.path, &filter.root_id, filter.source.as_ref(), &mut done)?;
+        reconcile(&self.path, &filter.root_id, filter, &mut done)?;
         Ok(done)
+    }
+
+    /// True when a change applied locally failed in the source: the folder
+    /// no longer matches it and a [`Mount::refresh`] is due.
+    pub fn is_stale(&self) -> bool {
+        self.connection.filter().stale.load(Ordering::SeqCst)
     }
 }
 
@@ -101,7 +109,14 @@ pub fn mount(
         )
         .map_err(system("registering the folder"))?;
     }
-    let filter = Filter { source, root_id: root_id.to_owned(), root: path.to_owned() };
+    let filter = Filter {
+        source,
+        root_id: root_id.to_owned(),
+        root: path.to_owned(),
+        own: Mutex::new(HashSet::new()),
+        pending: Mutex::new(HashMap::new()),
+        stale: AtomicBool::new(false),
+    };
     let connection = Session::new().connect(path, filter).map_err(system("connecting to the folder"))?;
     Ok(Mount { connection, path: path.to_owned() })
 }
@@ -127,10 +142,11 @@ fn mark_at(path: &Path) -> Option<Vec<u8>> {
     (!info.blob().is_empty()).then(|| info.blob().to_vec())
 }
 
-fn reconcile(dir: &Path, folder_id: &str, source: &dyn Source, done: &mut Refreshed) -> Result<(), Error> {
+fn reconcile(dir: &Path, folder_id: &str, filter: &Filter, done: &mut Refreshed) -> Result<(), Error> {
     if !listed(dir) {
         return Ok(());
     }
+    let source = filter.source.as_ref();
     let wanted = source.children(folder_id).map_err(Error::Source)?;
     let by_id: HashMap<&str, &Entry> = wanted.iter().map(|e| (e.id.as_str(), e)).collect();
     let mut present = HashSet::new();
@@ -141,7 +157,13 @@ fn reconcile(dir: &Path, folder_id: &str, source: &dyn Source, done: &mut Refres
         let Some(found) = mark_at(&path) else { continue };
         let Some((id, version)) = read_mark(&found) else { continue };
         let Some(entry) = by_id.get(id).copied() else {
-            let gone = if path.is_dir() { std::fs::remove_dir_all(&path) } else { std::fs::remove_file(&path) };
+            let gone = filter.as_own(id, || {
+                if path.is_dir() {
+                    std::fs::remove_dir_all(&path)
+                } else {
+                    std::fs::remove_file(&path)
+                }
+            });
             match gone {
                 Ok(()) => done.removed += 1,
                 Err(_) => done.skipped += 1,
@@ -151,7 +173,7 @@ fn reconcile(dir: &Path, folder_id: &str, source: &dyn Source, done: &mut Refres
         present.insert(id.to_owned());
         if item.file_name().to_string_lossy() != entry.name.as_str() {
             let target = dir.join(&entry.name);
-            if std::fs::rename(&path, &target).is_err() {
+            if filter.as_own(id, || std::fs::rename(&path, &target)).is_err() {
                 done.skipped += 1;
                 continue;
             }
@@ -159,7 +181,7 @@ fn reconcile(dir: &Path, folder_id: &str, source: &dyn Source, done: &mut Refres
             path = target;
         }
         if entry.is_folder {
-            reconcile(&path, &entry.id, source, done)?;
+            reconcile(&path, &entry.id, filter, done)?;
         } else if version != entry.version {
             let new_mark = mark(entry);
             // Dropping the local copy needs the file for ourselves alone.
@@ -183,19 +205,90 @@ fn reconcile(dir: &Path, folder_id: &str, source: &dyn Source, done: &mut Refres
     Ok(())
 }
 
+/// Windows does not tell paths apart by case.
+fn same_path(a: &Path, b: &Path) -> bool {
+    a.as_os_str().to_string_lossy().eq_ignore_ascii_case(&b.as_os_str().to_string_lossy())
+}
+
+/// A change Windows was allowed to make, to repeat in the source once done.
+enum Pending {
+    Delete,
+    Move { parent_id: String, name: String },
+}
+
 struct Filter {
     source: Arc<dyn Source>,
     root_id: String,
     root: PathBuf,
+    /// Items a refresh is changing right now: those changes come from the
+    /// source and must never be sent back to it.
+    own: Mutex<HashSet<String>>,
+    /// Changes allowed and not yet reported as done, by item.
+    pending: Mutex<HashMap<String, Pending>>,
+    stale: AtomicBool,
 }
 
 impl Filter {
+    /// Runs a local change that mirrors the source.
+    fn as_own<T>(&self, id: &str, change: impl FnOnce() -> T) -> T {
+        self.own.lock().unwrap().insert(id.to_owned());
+        let result = change();
+        self.own.lock().unwrap().remove(id);
+        result
+    }
+
+    fn is_own(&self, request: &Request, id: &str) -> bool {
+        Self::ours(request) || self.own.lock().unwrap().contains(id)
+    }
+
+    fn name_of(request: &Request) -> String {
+        request.path().file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
+    }
+
+    /// Asks the source, remembers the answer for the completion callback.
+    fn allow(&self, request: &Request, id: String, action: &str, asked: Result<(), String>, then: Pending) -> CResult<()> {
+        match asked {
+            Ok(()) => {
+                self.pending.lock().unwrap().insert(id, then);
+                Ok(())
+            }
+            Err(reason) => {
+                self.source.refused(action, &Self::name_of(request), &reason);
+                Err(CloudErrorKind::NotSupported)
+            }
+        }
+    }
+
+    /// Windows did what was allowed: repeat it in the source.
+    fn finish(&self, request: &Request) {
+        let Ok(id) = self.id_of(request) else { return };
+        let Some(pending) = self.pending.lock().unwrap().remove(&id) else { return };
+        let (action, sent) = match pending {
+            Pending::Delete => ("delete", self.source.delete(&id)),
+            Pending::Move { parent_id, name } => ("move", self.source.move_item(&id, &parent_id, &name)),
+        };
+        if let Err(reason) = sent {
+            // The folder now differs from the source: the next refresh puts it back.
+            self.stale.store(true, Ordering::SeqCst);
+            self.source.refused(action, &Self::name_of(request), &reason);
+        }
+    }
+
+    /// The source's identifier of the folder at `path`.
+    fn folder_id(&self, path: &Path) -> Option<String> {
+        if same_path(path, &self.root) {
+            return Some(self.root_id.clone());
+        }
+        let found = mark_at(path)?;
+        read_mark(&found).map(|(id, _)| id.to_owned())
+    }
+
     /// The source's identifier for the item a request is about.
     fn id_of(&self, request: &Request) -> CResult<String> {
         let blob = request.file_blob();
         if blob.is_empty() {
             // Only the root has no identifier of its own.
-            return if request.path() == self.root {
+            return if same_path(&request.path(), &self.root) {
                 Ok(self.root_id.clone())
             } else {
                 Err(CloudErrorKind::InvalidRequest)
@@ -260,18 +353,41 @@ impl SyncFilter for Filter {
         Ok(())
     }
 
-    // Read-only for everyone else: only a refresh may delete or rename.
-    fn delete(&self, request: Request, ticket: ticket::Delete, _info: info::Delete) -> CResult<()> {
-        if Self::ours(&request) {
-            return ticket.pass().map_err(|_| CloudErrorKind::Unsuccessful);
+    fn delete(&self, request: Request, ticket: ticket::Delete, info: info::Delete) -> CResult<()> {
+        let id = self.id_of(&request)?;
+        if info.is_undelete() {
+            // The deletion is called off: nothing to send any more.
+            self.pending.lock().unwrap().remove(&id);
+        } else if !self.is_own(&request, &id) {
+            let asked = self.source.check_delete(&id);
+            self.allow(&request, id, "delete", asked, Pending::Delete)?;
         }
-        Err(CloudErrorKind::NotSupported)
+        ticket.pass().map_err(|_| CloudErrorKind::Unsuccessful)
     }
 
-    fn rename(&self, request: Request, ticket: ticket::Rename, _info: info::Rename) -> CResult<()> {
-        if Self::ours(&request) {
-            return ticket.pass().map_err(|_| CloudErrorKind::Unsuccessful);
+    fn deleted(&self, request: Request, _info: info::Deleted) {
+        self.finish(&request);
+    }
+
+    fn rename(&self, request: Request, ticket: ticket::Rename, info: info::Rename) -> CResult<()> {
+        let id = self.id_of(&request)?;
+        if !self.is_own(&request, &id) {
+            if info.target_in_scope() {
+                let target = info.target_path();
+                let parent_id = target.parent().and_then(|p| self.folder_id(p)).ok_or(CloudErrorKind::InvalidRequest)?;
+                let name = target.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                let asked = self.source.check_move(&id, &parent_id, &name);
+                self.allow(&request, id, "move", asked, Pending::Move { parent_id, name })?;
+            } else {
+                // Out of the folder (the recycle bin, for one): a deletion for the source.
+                let asked = self.source.check_delete(&id);
+                self.allow(&request, id, "delete", asked, Pending::Delete)?;
+            }
         }
-        Err(CloudErrorKind::NotSupported)
+        ticket.pass().map_err(|_| CloudErrorKind::Unsuccessful)
+    }
+
+    fn renamed(&self, request: Request, _info: info::Renamed) {
+        self.finish(&request);
     }
 }

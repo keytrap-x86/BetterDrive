@@ -5,8 +5,9 @@
 //! bytes when someone reads it. A [`Source`] answers both questions; this
 //! crate turns the answers into placeholders and downloads.
 //!
-//! Read-only for now: Windows is told to refuse deletions and renames, and
-//! nothing local is ever sent to the source.
+//! Deletions, renames and moves made in the folder are put to the source
+//! first: it accepts or refuses each one, and a refused change does not
+//! happen locally either. A source that does not implement them is read-only.
 //!
 //! The types below build everywhere; `mount` exists on Windows only.
 
@@ -55,6 +56,27 @@ pub trait Source: Send + Sync + 'static {
     fn children(&self, folder_id: &str) -> Result<Vec<Entry>, String>;
     /// `len` bytes of a file starting at `offset` (fewer only at its end).
     fn read(&self, file_id: &str, offset: u64, len: u64) -> Result<Vec<u8>, String>;
+
+    /// May this item be deleted? Asked before Windows deletes it locally;
+    /// an error is a refusal and nothing happens.
+    fn check_delete(&self, _id: &str) -> Result<(), String> {
+        Err("read-only".into())
+    }
+    /// The item was deleted locally: delete it in the source.
+    fn delete(&self, _id: &str) -> Result<(), String> {
+        Err("read-only".into())
+    }
+    /// May this item take this name in this folder? Asked before Windows
+    /// renames or moves it locally.
+    fn check_move(&self, _id: &str, _parent_id: &str, _name: &str) -> Result<(), String> {
+        Err("read-only".into())
+    }
+    /// The item was renamed or moved locally: do the same in the source.
+    fn move_item(&self, _id: &str, _parent_id: &str, _name: &str) -> Result<(), String> {
+        Err("read-only".into())
+    }
+    /// Told when a change is refused, or fails after Windows applied it.
+    fn refused(&self, _action: &str, _what: &str, _reason: &str) {}
 }
 
 /// How the folder is presented by Windows.
