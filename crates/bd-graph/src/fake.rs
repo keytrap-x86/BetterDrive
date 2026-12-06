@@ -75,7 +75,7 @@ impl FakeDrive {
             RemoteItem {
                 id,
                 parent_id: Some(format!("01FAKE{folder_n:012X}")),
-                name: format!("Document de travail {n:08}.docx"),
+                name: format!("Working document {n:08}.docx"),
                 is_folder: false,
                 size: 10_000 + (n * 7919) % 5_000_000,
                 etag: Some(format!("\"{{{n:032X}}},3\"")),

@@ -434,7 +434,7 @@ impl Bridge {
     fn login_finish(&self) -> Reply {
         let pending = self.pending_login.lock().map_err(|_| Failure::new("internal", "poisoned lock"))?.take();
         let Some((client_id, code)) = pending else {
-            return Err(Failure::new("bad_request", "aucune connexion en cours : appeler login_begin d'abord"));
+            return Err(Failure::new("bad_request", "no sign-in in progress: call login_begin first"));
         };
         let auth = &self.auth;
         self.runtime
