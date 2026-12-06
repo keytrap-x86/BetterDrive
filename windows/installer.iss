@@ -63,7 +63,7 @@ Source: "..\LICENSE-MIT"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\LICENSE-APACHE"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
-Name: "{group}\BetterDrive"; Filename: "{app}\BetterDrive.exe"
+Name: "{group}\BetterDrive"; Filename: "{app}\BetterDrive.exe"; AppUserModelID: "BetterDrive.App"
 Name: "{userdesktop}\BetterDrive"; Filename: "{app}\BetterDrive.exe"; Tasks: desktopicon
 
 [Registry]

@@ -29,6 +29,7 @@
 //! - `refusals`                      → the last 50 refused writes [{when, action, what, code, reason}]
 //! - `clear_refusals`                → empties that journal
 
+pub mod prefs;
 pub mod write;
 
 use std::cell::RefCell;
@@ -55,6 +56,7 @@ pub struct Bridge {
     refusals_path: PathBuf,
     /// Sign-in in progress: application ID and code issued by Microsoft.
     pending_login: Mutex<Option<(String, DeviceCode)>>,
+    data_dir: PathBuf,
 }
 
 /// The database is open; the account may not be known yet.
@@ -163,6 +165,22 @@ enum Request {
     Refusals,
     #[serde(rename = "clear_refusals")]
     ClearRefusals,
+    /// Owner and storage of the drive. Asks OneDrive unless `cached`.
+    Account {
+        #[serde(default)]
+        cached: bool,
+    },
+    Prefs,
+    #[serde(rename = "set_prefs")]
+    SetPrefs {
+        prefs: prefs::Prefs,
+    },
+    /// Top-level folders, for choosing which ones this computer shows.
+    #[serde(rename = "top_folders")]
+    TopFolders,
+    /// Unlinks this computer: forgets the sign-in and everything read from OneDrive.
+    #[serde(rename = "sign_out")]
+    SignOut,
 }
 
 struct Failure {
@@ -210,6 +228,7 @@ impl Bridge {
             scope_path: data_dir.join(WRITE_SCOPE_FILE),
             refusals_path: data_dir.join(REFUSALS_FILE),
             pending_login: Mutex::new(None),
+            data_dir: data_dir.to_owned(),
         })
     }
 
@@ -248,16 +267,86 @@ impl Bridge {
             }
             Request::LoginBegin { client_id } => return self.login_begin(client_id),
             Request::LoginFinish => return self.login_finish(),
+            Request::Prefs => return Ok(json!(*prefs::sync(&self.data_dir))),
+            Request::SetPrefs { prefs: mut wanted } => {
+                wanted.exclude = wanted
+                    .exclude
+                    .iter()
+                    .filter_map(|p| prefs::normalize_pattern(p))
+                    .collect();
+                wanted.exclude.dedup();
+                let before = prefs::sync(&self.data_dir);
+                wanted.save(&self.data_dir).map_err(internal)?;
+                let after = prefs::sync(&self.data_dir);
+                // Folders shown or left out since: the system must list them again.
+                if let Ok(inner) = self.inner.lock() {
+                    if let (Ok(provider), Ok(drive)) = (inner.provider(), inner.drive()) {
+                        let changed = before
+                            .hidden_folders
+                            .iter()
+                            .filter(|id| !after.hides(id))
+                            .chain(after.hidden_folders.iter().filter(|id| !before.hides(id)));
+                        for id in changed {
+                            let _ = provider.store().remote_touch_subtree(drive, id);
+                        }
+                    }
+                }
+                return Ok(json!(*after));
+            }
+            Request::Account { cached } => return self.account(cached),
             _ => {}
         }
+        prefs::sync(&self.data_dir);
         let mut inner = self
             .inner
             .lock()
             .map_err(|_| Failure::new("internal", "poisoned lock"))?;
         inner.adopt_account();
         match req {
-            Request::LoginBegin { .. } | Request::LoginFinish | Request::Refusals | Request::ClearRefusals => {
+            Request::LoginBegin { .. }
+            | Request::LoginFinish
+            | Request::Refusals
+            | Request::ClearRefusals
+            | Request::Prefs
+            | Request::SetPrefs { .. }
+            | Request::Account { .. } => {
                 unreachable!("handled above")
+            }
+            Request::TopFolders => {
+                let provider = inner.provider()?;
+                let drive = inner.drive()?;
+                let root = provider.root().map_err(provider_failure)?.id;
+                let hidden = prefs::current();
+                let mut folders = Vec::new();
+                let mut after = 0;
+                loop {
+                    let page = provider
+                        .store()
+                        .remote_children_page(drive, &root, after, 500)
+                        .map_err(internal)?;
+                    let Some(last) = page.last() else { break };
+                    after = last.local_id;
+                    for row in page.iter().filter(|r| r.is_folder && !r.deleted && !r.package) {
+                        folders.push(json!({ "id": row.id, "name": row.name, "shown": !hidden.hides(&row.id) }));
+                    }
+                }
+                Ok(json!(folders))
+            }
+            Request::SignOut => {
+                self.auth.logout().map_err(internal)?;
+                self.runtime.block_on(bd_auth::TokenSource::invalidate(&*self.auth));
+                for file in [WRITE_SCOPE_FILE, REFUSALS_FILE, ACCOUNT_FILE, "refresh.stamp"] {
+                    let _ = std::fs::remove_file(self.data_dir.join(file));
+                }
+                let store = match std::mem::replace(&mut *inner, Inner::Moving) {
+                    Inner::Ready { provider, .. } => provider.into_store(),
+                    Inner::NoAccount(store) => store,
+                    Inner::Moving => return Err(Failure::new("internal", "unexpected state")),
+                };
+                let forgotten = store.forget_everything();
+                *inner = Inner::NoAccount(store);
+                forgotten.map_err(internal)?;
+                Ok(Value::Null)
             }
             Request::Status => Ok(json!({
                 "signedIn": self.auth.is_logged_in(),
@@ -273,6 +362,7 @@ impl Bridge {
                     .item(&id)
                     .map_err(provider_failure)?
                     .as_ref()
+                    .filter(|i| !self.hidden(&inner, &i.id))
                     .map(|i| rights.json(i))
                     .unwrap_or(Value::Null))
             }
@@ -282,7 +372,15 @@ impl Bridge {
                     .children(&parent, cursor, limit.unwrap_or(500))
                     .map_err(provider_failure)?;
                 let rights = self.rights(&inner)?;
-                Ok(json!({ "items": page.items.iter().map(|i| rights.json(i)).collect::<Vec<_>>(), "next": page.next }))
+                // Folders left out of this computer are top-level ones.
+                let hidden = prefs::current();
+                let items: Vec<_> = page
+                    .items
+                    .iter()
+                    .filter(|i| !hidden.hides(&i.id))
+                    .map(|i| rights.json(i))
+                    .collect();
+                Ok(json!({ "items": items, "next": page.next }))
             }
             Request::Anchor => Ok(json!(inner.provider()?.anchor().map_err(provider_failure)?)),
             Request::Changes { anchor, limit } => {
@@ -291,9 +389,13 @@ impl Bridge {
                     .changes_since(anchor, limit.unwrap_or(500))
                     .map_err(provider_failure)?;
                 let rights = self.rights(&inner)?;
+                // What is inside a folder left out of this computer is gone for the system.
+                let (gone, updated): (Vec<_>, Vec<_>) = c.updated.iter().partition(|i| self.hidden(&inner, &i.id));
+                let mut deleted = c.deleted.clone();
+                deleted.extend(gone.into_iter().map(|i| i.id.clone()));
                 Ok(json!({
-                    "updated": c.updated.iter().map(|i| rights.json(i)).collect::<Vec<_>>(),
-                    "deleted": c.deleted,
+                    "updated": updated.into_iter().map(|i| rights.json(i)).collect::<Vec<_>>(),
+                    "deleted": deleted,
                     "anchor": c.anchor,
                     "more": c.more,
                 }))
@@ -404,6 +506,31 @@ impl Bridge {
         let id = std::fs::read_to_string(&self.scope_path).ok()?;
         let id = id.trim();
         (!id.is_empty()).then(|| id.to_owned())
+    }
+
+    /// Is the item one of the folders left out of this computer, or inside one?
+    fn hidden(&self, inner: &Inner, id: &str) -> bool {
+        let prefs = prefs::current();
+        if prefs.hidden_folders.is_empty() {
+            return false;
+        }
+        let (Ok(provider), Ok(drive)) = (inner.provider(), inner.drive()) else {
+            return false;
+        };
+        let mut cur = id.to_owned();
+        for _ in 0..4096 {
+            if prefs.hides(&cur) {
+                return true;
+            }
+            match provider.store().remote_get(drive, &cur) {
+                Ok(Some(row)) => match row.parent_id {
+                    Some(parent) => cur = parent,
+                    None => return false,
+                },
+                _ => return false,
+            }
+        }
+        false
     }
 
     fn rights<'a>(&self, inner: &'a Inner) -> Result<Rights<'a>, Failure> {
@@ -596,6 +723,32 @@ impl Bridge {
         }
     }
 
+    /// Owner and storage. The last answer is kept in a file, shown while
+    /// offline and by the other processes.
+    fn account(&self, cached: bool) -> Reply {
+        let path = self.data_dir.join(ACCOUNT_FILE);
+        let stored = || -> Option<Value> { serde_json::from_slice(&std::fs::read(&path).ok()?).ok() };
+        if cached {
+            return Ok(stored().unwrap_or(Value::Null));
+        }
+        let graph = self.graph()?;
+        match self.runtime.block_on(graph.account_info()) {
+            Ok(info) => {
+                let value = json!({
+                    "name": info.name,
+                    "email": info.email,
+                    "driveType": info.drive_type,
+                    "quotaTotal": info.quota_total,
+                    "quotaUsed": info.quota_used,
+                    "quotaState": info.quota_state,
+                });
+                let _ = std::fs::write(&path, value.to_string());
+                Ok(value)
+            }
+            Err(e) => stored().ok_or_else(|| Failure::new("network", e)),
+        }
+    }
+
     fn graph(&self) -> Result<GraphClient, Failure> {
         if !self.auth.is_logged_in() {
             return Err(Failure::new(
@@ -616,6 +769,8 @@ fn write_failure(e: write::WriteError) -> Failure {
 }
 
 /// Stable code of a write failure, for callers that translate or react to it.
+/// Name of the file that keeps the last known owner and storage of the drive.
+pub const ACCOUNT_FILE: &str = "account.json";
 /// Name of the refusal journal in the data folder.
 pub const REFUSALS_FILE: &str = "refusals.jsonl";
 /// Name of the file that holds the write folder's identifier in the data folder.

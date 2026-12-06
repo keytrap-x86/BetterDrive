@@ -98,6 +98,11 @@ impl Mount {
 
     /// True when a change applied locally failed in the source: the folder
     /// no longer matches it and a [`Mount::refresh`] is due.
+    /// What could not be done since the last call, in words, for a journal.
+    pub fn take_notes(&self) -> Vec<String> {
+        std::mem::take(&mut *self.connection.filter().notes.lock().unwrap())
+    }
+
     pub fn is_stale(&self) -> bool {
         self.connection.filter().stale.load(Ordering::SeqCst)
     }
@@ -138,6 +143,7 @@ pub fn mount(path: &Path, presentation: &Presentation, root_id: &str, source: Ar
         pending: Mutex::new(HashMap::new()),
         stale: AtomicBool::new(false),
         last_refusal: Mutex::new(None),
+        notes: Mutex::new(Vec::new()),
         touched: Mutex::new(HashSet::new()),
     };
     let connection = Session::new()
@@ -200,6 +206,56 @@ fn in_sync(path: &Path) -> bool {
         .is_some_and(|i| !i.blob().is_empty() && i.is_in_sync())
 }
 
+/// Frees the disk space of every file under `root` that is safely at the
+/// source: its content is removed here and downloaded again when opened.
+/// Files changed here and not sent, and files in use, are left alone.
+/// Returns how many files were freed and their bytes.
+pub fn free_space(root: &Path) -> (u64, u64) {
+    let mut freed = (0, 0);
+    let mut folders = vec![root.to_owned()];
+    while let Some(dir) = folders.pop() {
+        // A folder never opened holds nothing on disk.
+        if !listed(&dir) {
+            continue;
+        }
+        let Ok(children) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for child in children.flatten() {
+            let path = child.path();
+            if path.is_dir() {
+                folders.push(path);
+                continue;
+            }
+            let Some(info) = Placeholder::open(&path).ok().and_then(|p| p.info().ok().flatten()) else {
+                continue;
+            };
+            let on_disk = info.on_disk_data_size().max(0) as u64;
+            if info.blob().is_empty() || !info.is_in_sync() || on_disk == 0 {
+                continue;
+            }
+            let blob = info.blob().to_vec();
+            let emptied = Placeholder::options()
+                .exclusive()
+                .write_access()
+                .open(&path)
+                .and_then(|mut placeholder| {
+                    let options = UpdateOptions::default()
+                        .blob(&blob)
+                        .dehydrate()
+                        .mark_in_sync()
+                        .update_if_in_sync();
+                    placeholder.update(options, None).map(|_| ())
+                });
+            if emptied.is_ok() {
+                freed.0 += 1;
+                freed.1 += on_disk;
+            }
+        }
+    }
+    freed
+}
+
 /// Removes an item that is gone from the source, keeping anything that only
 /// exists here: new files, and files modified since they were downloaded.
 /// True when nothing is left.
@@ -237,6 +293,7 @@ fn reconcile(dir: &Path, folder_id: &str, filter: &Filter, done: &mut Refreshed)
             if filter.as_own(id, || remove_synced(&path)) {
                 done.removed += 1;
             } else {
+                filter.note(format!("kept {}: changed here and gone from OneDrive", path.display()));
                 done.skipped += 1;
             }
             continue;
@@ -244,7 +301,8 @@ fn reconcile(dir: &Path, folder_id: &str, filter: &Filter, done: &mut Refreshed)
         present.insert(id.to_owned());
         if item.file_name().to_string_lossy() != entry.name.as_str() {
             let target = dir.join(&entry.name);
-            if filter.as_own(id, || std::fs::rename(&path, &target)).is_err() {
+            if let Err(e) = filter.as_own(id, || std::fs::rename(&path, &target)) {
+                filter.note(format!("renaming {}: {e}", path.display()));
                 done.skipped += 1;
                 continue;
             }
@@ -273,14 +331,20 @@ fn reconcile(dir: &Path, folder_id: &str, filter: &Filter, done: &mut Refreshed)
                 });
             match changed {
                 Ok(()) => done.updated += 1,
-                Err(_) => done.skipped += 1,
+                Err(e) => {
+                    filter.note(format!("updating {}: {e}", path.display()));
+                    done.skipped += 1
+                }
             }
         }
     }
     for entry in wanted.iter().filter(|e| !present.contains(&e.id)) {
         match placeholder(entry).create(dir) {
             Ok(_) => done.created += 1,
-            Err(_) => done.skipped += 1,
+            Err(e) => {
+                filter.note(format!("creating {} in {}: {e}", entry.name, dir.display()));
+                done.skipped += 1
+            }
         }
     }
     Ok(())
@@ -310,6 +374,7 @@ struct Filter {
     pending: Mutex<HashMap<String, Pending>>,
     stale: AtomicBool,
     last_refusal: Mutex<Option<(String, std::time::Instant)>>,
+    notes: Mutex<Vec<String>>,
     /// Paths where something changed locally, to look at.
     touched: Mutex<HashSet<PathBuf>>,
 }
@@ -336,6 +401,15 @@ fn busy(path: &Path) -> bool {
 }
 
 impl Filter {
+    fn note(&self, text: String) {
+        let mut notes = self.notes.lock().unwrap();
+        // A journal, not a log: the oldest lines go first.
+        if notes.len() >= 200 {
+            notes.remove(0);
+        }
+        notes.push(text);
+    }
+
     /// Looks at one local path and sends what is new or modified there.
     fn send_one(&self, path: &Path, queue: &mut std::collections::VecDeque<PathBuf>) -> Outcome {
         let Ok(meta) = std::fs::symlink_metadata(path) else {
@@ -364,7 +438,8 @@ impl Filter {
                             .convert_to_placeholder(ConvertOptions::default().blob(mark(&entry)).mark_in_sync(), None)
                             .map(|_| ())
                     });
-                    if converted.is_err() {
+                    if let Err(e) = converted {
+                        self.note(format!("marking folder {}: {e}", path.display()));
                         self.stale.store(true, Ordering::SeqCst);
                     }
                     // What was put in it meanwhile is next.
@@ -412,7 +487,8 @@ impl Filter {
                                     )
                                     .map(|_| ())
                             });
-                        if converted.is_err() {
+                        if let Err(e) = converted {
+                            self.note(format!("marking {}: {e}", path.display()));
                             self.stale.store(true, Ordering::SeqCst);
                         }
                         if action == "replace" {
@@ -455,7 +531,8 @@ impl Filter {
                                     .update(UpdateOptions::default().blob(&new_mark).mark_in_sync(), None)
                                     .map(|_| ())
                             });
-                        if updated.is_err() {
+                        if let Err(e) = updated {
+                            self.note(format!("marking {} as sent: {e}", path.display()));
                             self.stale.store(true, Ordering::SeqCst);
                         }
                         Outcome::Replaced

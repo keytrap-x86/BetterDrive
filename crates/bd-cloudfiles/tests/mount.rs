@@ -501,10 +501,9 @@ fn a_folder_is_listed_downloaded_on_read_and_follows_the_source() {
 
     // Everything sent is known as in sync: a refresh has nothing to do, and
     // keeps the file the source refused.
-    assert_eq!(
-        mounted.refresh().expect("refresh after local changes"),
-        Refreshed::default()
-    );
+    let _ = mounted.take_notes();
+    let done = mounted.refresh().expect("refresh after local changes");
+    assert_eq!(done, Refreshed::default(), "notes: {:?}", mounted.take_notes());
     assert!(root.join("outside.txt").exists());
 
     // A deletion that comes from the source is applied here and never sent back.
@@ -524,6 +523,25 @@ fn a_folder_is_listed_downloaded_on_read_and_follows_the_source() {
         source.log.lock().unwrap().len(),
         before,
         "a refresh was sent back to the source"
+    );
+
+    // Freeing disk space removes the local content of what is at the source,
+    // and the files open again afterwards.
+    let (ok, text) = act(&format!("[IO.File]::ReadAllText({})", at("Papers\\local.txt")));
+    assert!(ok && text.contains("made here"), "reading a sent file failed: {text}");
+    let (files, bytes) = bd_cloudfiles::free_space(&root);
+    assert!(
+        files >= 1 && bytes >= 9,
+        "nothing was freed: {files} files, {bytes} bytes"
+    );
+    assert!(
+        root.join("outside.txt").exists(),
+        "a file that was never sent was touched"
+    );
+    let (ok, text) = act(&format!("[IO.File]::ReadAllText({})", at("Papers\\local.txt")));
+    assert!(
+        ok && text.contains("made here"),
+        "a freed file did not come back: {text}"
     );
 
     drop(mounted);

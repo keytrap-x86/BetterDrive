@@ -9,7 +9,9 @@ use gpui_kit::{AppContext as _, AsyncApp, ClipboardItem, Context, SharedString, 
 use rust_i18n::t;
 use serde_json::{json, Value};
 
-use crate::host::{Host, MenuLabels};
+use bd_ffi::prefs::Prefs;
+
+use crate::host::{Host, MenuLabels, OneDriveFound};
 use crate::i18n::{self, Language};
 use crate::settings::{Appearance, Settings};
 
@@ -67,6 +69,82 @@ impl Status {
     }
 }
 
+/// Who the drive belongs to and how full it is.
+#[derive(Clone, Default)]
+pub struct Account {
+    pub name: SharedString,
+    pub email: SharedString,
+    pub personal: bool,
+    pub quota_total: u64,
+    pub quota_used: u64,
+}
+
+impl Account {
+    fn from_json(value: &Value) -> Option<Self> {
+        let text = |name: &str| SharedString::from(value[name].as_str().unwrap_or_default().to_string());
+        value.is_object().then(|| Self {
+            name: text("name"),
+            email: text("email"),
+            personal: value["driveType"].as_str() == Some("personal"),
+            quota_total: value["quotaTotal"].as_u64().unwrap_or(0),
+            quota_used: value["quotaUsed"].as_u64().unwrap_or(0),
+        })
+    }
+
+    /// Share of the storage in use, from 0 to 1.
+    pub fn used_fraction(&self) -> f32 {
+        if self.quota_total == 0 {
+            return 0.0;
+        }
+        (self.quota_used as f64 / self.quota_total as f64).clamp(0.0, 1.0) as f32
+    }
+}
+
+/// A folder at the top of OneDrive, shown on this computer or left out.
+#[derive(Clone)]
+pub struct TopFolder {
+    pub id: SharedString,
+    pub name: SharedString,
+    pub shown: bool,
+}
+
+/// What the first-run setup will do, as ticked by the person.
+#[derive(Clone, Copy)]
+pub struct SetupChoices {
+    pub folder: bool,
+    pub launch_at_login: bool,
+    pub stop_onedrive: bool,
+    pub import_settings: bool,
+}
+
+impl Default for SetupChoices {
+    fn default() -> Self {
+        Self {
+            folder: true,
+            launch_at_login: true,
+            stop_onedrive: true,
+            import_settings: true,
+        }
+    }
+}
+
+/// A size for people, in the units of the current language: 1.5 GB, 320 MB.
+pub fn human_size(bytes: u64) -> String {
+    let units = [t!("unit.b"), t!("unit.kb"), t!("unit.mb"), t!("unit.gb"), t!("unit.tb")];
+    let mut value = bytes as f64;
+    let mut unit = 0;
+    while value >= 1024.0 && unit < units.len() - 1 {
+        value /= 1024.0;
+        unit += 1;
+    }
+    let number = if unit == 0 || value >= 100.0 {
+        format!("{value:.0}")
+    } else {
+        format!("{value:.1}")
+    };
+    format!("{} {}", number.trim_end_matches(".0"), units[unit])
+}
+
 pub struct AppState {
     host: Arc<dyn Host>,
     bridge: Option<Arc<Bridge>>,
@@ -87,6 +165,19 @@ pub struct AppState {
     pub version: SharedString,
     pub data_path: SharedString,
     pub file_manager: &'static str,
+    pub account: Option<Account>,
+    /// Pause, exclusions, limits, folders left out: shared with the engine.
+    pub prefs: Prefs,
+    /// Loaded when the person opens the choice of folders.
+    pub top_folders: Option<Vec<TopFolder>>,
+    /// The official OneDrive app, as found at launch and after each change.
+    pub onedrive: Option<OneDriveFound>,
+    /// BetterDrive stopped OneDrive here and can bring it back.
+    pub onedrive_stopped: bool,
+    pub setup: SetupChoices,
+    pub on_demand_actions: bool,
+    /// When the person was last told that syncing is paused.
+    paused_notice: Option<std::time::Instant>,
 }
 
 /// Calls the engine and returns the value of `ok`.
@@ -153,8 +244,30 @@ impl AppState {
             version: host.version().into(),
             data_path: data_path.into(),
             file_manager: host.file_manager(),
+            account: None,
+            prefs: Prefs::default(),
+            top_folders: None,
+            onedrive: host.find_onedrive(),
+            onedrive_stopped: host.onedrive_stopped(),
+            setup: SetupChoices::default(),
+            on_demand_actions: host.on_demand_actions(),
+            paused_notice: None,
             host,
         };
+        if let Some(bridge) = &this.bridge {
+            if let Ok(value) = call(bridge, "prefs", json!({})) {
+                this.prefs = serde_json::from_value(value).unwrap_or_default();
+            }
+            this.account = call(bridge, "account", json!({ "cached": true }))
+                .ok()
+                .as_ref()
+                .and_then(Account::from_json);
+        }
+        // Someone who already uses the app is not asked to set it up again.
+        if !this.settings.onboarded && this.folder_enabled == Some(true) {
+            this.settings.onboarded = true;
+            this.settings.save();
+        }
         match open_error {
             Some(e) => this.status = Status::error(e),
             None => this.load_status(),
@@ -162,6 +275,7 @@ impl AppState {
         this.load_refusals();
         this.update_menu_labels();
         this.update_menu();
+        this.load_account(cx);
 
         // Automatic read of OneDrive every 10 seconds, window open or not.
         cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| loop {
@@ -196,6 +310,12 @@ impl AppState {
             let updated = this.update(cx, |this, cx| {
                 let before = this.refusals.len();
                 this.load_refusals();
+                if this.refusals.len() > before && this.settings.notify_refused {
+                    if let Some(latest) = this.refusals.first() {
+                        this.host.notify(&t!("notify.refused_title"), latest.text().as_ref());
+                    }
+                }
+                this.remind_paused();
                 this.folder_enabled = this.host.folder_enabled().or(this.folder_enabled);
                 if let Some(trouble) = this.host.take_trouble() {
                     if !this.busy {
@@ -217,7 +337,9 @@ impl AppState {
 
     /// Sample state with no engine behind it: shows the window filled in.
     pub fn demo(host: Arc<dyn Host>) -> Self {
-        let settings = Settings::default().with_overrides();
+        let mut settings = Settings::default().with_overrides();
+        // BD_SETUP=1 shows the first-run setup instead of the window.
+        settings.onboarded = std::env::var_os("BD_SETUP").is_none();
         i18n::apply(settings.language);
         let refusal = |key: &str, time: &str, action: &str, what: &str, code: &str| Refusal {
             key: key.to_string().into(),
@@ -232,7 +354,7 @@ impl AppState {
             settings,
             status: Status::info(read_summary((66_923, 0))),
             busy: false,
-            signed_in: true,
+            signed_in: std::env::var("BD_SETUP").as_deref() != Ok("signin"),
             login_code: None,
             last_sync: Some("01:23:45".into()),
             write_scope: Some("BetterDrive-Test".into()),
@@ -246,6 +368,43 @@ impl AppState {
             version: host.version().into(),
             data_path: "~/Library/Group Containers/…/BetterDrive".into(),
             file_manager: host.file_manager(),
+            account: Some(Account {
+                name: "Sam Rivera".into(),
+                email: "sam@example.com".into(),
+                personal: true,
+                quota_total: 1_099_511_627_776,
+                quota_used: 372_530_000_000,
+            }),
+            prefs: Prefs {
+                exclude: vec!["*.tmp".into(), "*.lnk".into(), "Thumbs.db".into()],
+                upload_limit_kbps: 2048,
+                ..Prefs::default()
+            },
+            top_folders: Some(
+                [
+                    ("1", "Documents", true),
+                    ("2", "Pictures", true),
+                    ("3", "Archive", false),
+                ]
+                .map(|(id, name, shown)| TopFolder {
+                    id: id.into(),
+                    name: name.into(),
+                    shown,
+                })
+                .to_vec(),
+            ),
+            onedrive: Some(OneDriveFound {
+                running: true,
+                autostart: true,
+                accounts: vec!["sam@example.com".into()],
+                upload_limit_kbps: 2048,
+                exclude: vec!["*.tmp".into()],
+                ..OneDriveFound::default()
+            }),
+            onedrive_stopped: false,
+            setup: SetupChoices::default(),
+            on_demand_actions: true,
+            paused_notice: None,
             host,
         }
     }
@@ -253,6 +412,9 @@ impl AppState {
     pub fn menu_summary(&self) -> String {
         if !self.signed_in {
             return t!("menu.not_connected").into_owned();
+        }
+        if self.prefs.paused {
+            return t!("menu.paused").into_owned();
         }
         match &self.last_sync {
             Some(at) => t!("menu.up_to_date", time = &at[..at.len().min(5)]).into_owned(),
@@ -336,7 +498,7 @@ impl AppState {
     }
 
     fn auto_refresh_job(&self) -> Option<(Arc<Bridge>, Arc<dyn Host>)> {
-        if !self.signed_in || self.busy {
+        if !self.signed_in || self.busy || self.prefs.paused {
             return None;
         }
         Some((self.bridge.clone()?, self.host.clone()))
@@ -437,6 +599,7 @@ impl AppState {
                     Ok(read) => Status::info(t!("status.signed_in", summary = read_summary(read))),
                     Err(e) => Status::error(e),
                 };
+                this.load_account(cx);
                 this.update_menu();
                 cx.notify();
             });
@@ -464,6 +627,299 @@ impl AppState {
                 .into_owned()
             },
         );
+    }
+
+    /// Is the first-run setup still to do?
+    pub fn needs_setup(&self) -> bool {
+        !self.signed_in || !self.settings.onboarded
+    }
+
+    /// Asks OneDrive who the drive belongs to and how full it is.
+    pub fn load_account(&mut self, cx: &mut Context<Self>) {
+        let Some(bridge) = self.bridge.clone() else { return };
+        if !self.signed_in {
+            return;
+        }
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let reply = cx
+                .background_spawn(async move { call(&bridge, "account", json!({})) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if let Some(account) = reply.ok().as_ref().and_then(Account::from_json) {
+                    this.account = Some(account);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Changes the engine's preferences: shown at once, saved off the main thread.
+    fn change_prefs(&mut self, cx: &mut Context<Self>, change: impl FnOnce(&mut Prefs)) {
+        change(&mut self.prefs);
+        self.update_menu();
+        cx.notify();
+        let Some(bridge) = self.bridge.clone() else { return };
+        let wanted = self.prefs.clone();
+        let host = self.host.clone();
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let saved = cx
+                .background_spawn(async move {
+                    let saved = call(&bridge, "set_prefs", json!({ "prefs": wanted }));
+                    host.signal();
+                    saved
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                match saved.map(serde_json::from_value::<Prefs>) {
+                    Ok(Ok(prefs)) => this.prefs = prefs,
+                    Ok(Err(e)) => this.status = Status::error(e),
+                    Err(e) => this.status = Status::error(e),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn set_paused(&mut self, paused: bool, cx: &mut Context<Self>) {
+        self.paused_notice = paused.then(std::time::Instant::now);
+        self.change_prefs(cx, |prefs| prefs.paused = paused);
+        if !paused {
+            self.refresh(cx);
+        }
+    }
+
+    /// Once a day while paused, so that a pause is not forgotten.
+    fn remind_paused(&mut self) {
+        const EVERY: Duration = Duration::from_secs(24 * 3600);
+        if !self.prefs.paused || !self.settings.notify_paused {
+            return;
+        }
+        match self.paused_notice {
+            Some(at) if at.elapsed() < EVERY => {}
+            Some(_) => {
+                self.paused_notice = Some(std::time::Instant::now());
+                self.host.notify(&t!("notify.paused_title"), &t!("notify.paused_body"));
+            }
+            // Paused before this launch: count from now.
+            None => self.paused_notice = Some(std::time::Instant::now()),
+        }
+    }
+
+    /// Adds names that are never sent to OneDrive. False when nothing usable was typed.
+    pub fn add_exclusion(&mut self, typed: &str, cx: &mut Context<Self>) -> bool {
+        let patterns: Vec<String> = typed
+            .split([',', ';', ' '])
+            .filter_map(bd_ffi::prefs::normalize_pattern)
+            .filter(|p| !self.prefs.exclude.contains(p))
+            .collect();
+        if patterns.is_empty() {
+            return false;
+        }
+        self.change_prefs(cx, |prefs| prefs.exclude.extend(patterns));
+        true
+    }
+
+    pub fn remove_exclusion(&mut self, pattern: &str, cx: &mut Context<Self>) {
+        self.change_prefs(cx, |prefs| prefs.exclude.retain(|p| p != pattern));
+    }
+
+    /// Kilobytes per second; 0 removes the limit.
+    pub fn set_limits(&mut self, download: Option<u64>, upload: Option<u64>, cx: &mut Context<Self>) {
+        self.change_prefs(cx, |prefs| {
+            if let Some(limit) = download {
+                prefs.download_limit_kbps = limit;
+            }
+            if let Some(limit) = upload {
+                prefs.upload_limit_kbps = limit;
+            }
+        });
+    }
+
+    /// Reads the folders at the top of OneDrive, for the choice of folders.
+    pub fn load_top_folders(&mut self, cx: &mut Context<Self>) {
+        let Some(bridge) = self.bridge.clone() else { return };
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let reply = cx
+                .background_spawn(async move { call(&bridge, "top_folders", json!({})) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if let Ok(Value::Array(list)) = reply {
+                    let mut folders: Vec<TopFolder> = list
+                        .iter()
+                        .map(|f| TopFolder {
+                            id: f["id"].as_str().unwrap_or_default().to_string().into(),
+                            name: f["name"].as_str().unwrap_or_default().to_string().into(),
+                            shown: f["shown"].as_bool().unwrap_or(true),
+                        })
+                        .collect();
+                    folders.sort_by_key(|f| f.name.to_lowercase());
+                    this.top_folders = Some(folders);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Shows a top folder on this computer, or leaves it out. Nothing changes on OneDrive.
+    pub fn set_folder_shown(&mut self, id: &str, shown: bool, cx: &mut Context<Self>) {
+        if let Some(folder) = self.top_folders.iter_mut().flatten().find(|f| f.id.as_ref() == id) {
+            folder.shown = shown;
+        }
+        let id = id.to_owned();
+        self.change_prefs(cx, |prefs| {
+            prefs.hidden_folders.retain(|hidden| *hidden != id);
+            if !shown {
+                prefs.hidden_folders.push(id);
+            }
+        });
+    }
+
+    /// Unlinks this computer: the folder leaves the file manager, the sign-in
+    /// and everything read from OneDrive are forgotten. Nothing changes on OneDrive.
+    pub fn sign_out(&mut self, cx: &mut Context<Self>) {
+        self.run(
+            t!("status.unlinking").into_owned(),
+            cx,
+            |bridge, host| {
+                // Without a folder there is nothing to remove: not an error.
+                let _ = host.set_folder(false);
+                call(engine(bridge)?.as_ref(), "sign_out", json!({})).map(|_| ())
+            },
+            |this, ()| {
+                this.signed_in = false;
+                this.account = None;
+                this.write_scope = None;
+                this.top_folders = None;
+                this.last_sync = None;
+                this.refusals.clear();
+                this.folder_enabled = this.host.folder_enabled().or(Some(false));
+                this.settings.onboarded = false;
+                this.settings.save();
+                t!("status.not_connected").into_owned()
+            },
+        );
+    }
+
+    pub fn free_space(&mut self, cx: &mut Context<Self>) {
+        self.run(
+            t!("status.freeing").into_owned(),
+            cx,
+            |_, host| host.free_space(),
+            |_, bytes| t!("status.freed", size = human_size(bytes)).into_owned(),
+        );
+    }
+
+    pub fn download_all(&mut self, cx: &mut Context<Self>) {
+        self.run(
+            t!("status.downloading_all").into_owned(),
+            cx,
+            |_, host| host.download_all(),
+            |_, bytes| t!("status.downloaded_all", size = human_size(bytes)).into_owned(),
+        );
+    }
+
+    pub fn toggle_setup(&mut self, change: impl FnOnce(&mut SetupChoices), cx: &mut Context<Self>) {
+        change(&mut self.setup);
+        cx.notify();
+    }
+
+    /// Does what the person ticked in the first-run setup, in a safe order:
+    /// OneDrive's settings are read before it is stopped, and BetterDrive's
+    /// folder is enabled last.
+    pub fn finish_setup(&mut self, cx: &mut Context<Self>) {
+        let choices = self.setup;
+        let found = self.onedrive.clone();
+        let mut prefs = self.prefs.clone();
+        self.run(
+            t!("status.setting_up").into_owned(),
+            cx,
+            move |bridge, host| {
+                let bridge = engine(bridge)?;
+                if let (true, Some(found)) = (choices.import_settings, &found) {
+                    if found.download_limit_kbps > 0 {
+                        prefs.download_limit_kbps = found.download_limit_kbps;
+                    }
+                    if found.upload_limit_kbps > 0 {
+                        prefs.upload_limit_kbps = found.upload_limit_kbps;
+                    }
+                    for pattern in found.exclude.iter().filter_map(|p| bd_ffi::prefs::normalize_pattern(p)) {
+                        if !prefs.exclude.contains(&pattern) {
+                            prefs.exclude.push(pattern);
+                        }
+                    }
+                    call(&bridge, "set_prefs", json!({ "prefs": prefs }))?;
+                }
+                if choices.stop_onedrive && found.is_some() {
+                    host.stop_onedrive()?;
+                }
+                if choices.folder {
+                    host.set_folder(true)?;
+                }
+                let launch = if choices.launch_at_login {
+                    host.set_launch_at_login(true).unwrap_or(false)
+                } else {
+                    host.launch_at_login()
+                };
+                let saved = call(&bridge, "prefs", json!({}))?;
+                Ok((launch, serde_json::from_value::<Prefs>(saved).unwrap_or_default()))
+            },
+            |this, (launch, prefs)| {
+                this.launch_at_login = launch;
+                this.prefs = prefs;
+                this.folder_enabled = this.host.folder_enabled().or(this.folder_enabled);
+                this.onedrive = this.host.find_onedrive();
+                this.onedrive_stopped = this.host.onedrive_stopped();
+                this.settings.onboarded = true;
+                this.settings.save();
+                t!("status.setup_done").into_owned()
+            },
+        );
+    }
+
+    /// Quits OneDrive and keeps it from starting by itself. It stays installed.
+    pub fn stop_onedrive(&mut self, cx: &mut Context<Self>) {
+        self.run(
+            t!("status.stopping_onedrive").into_owned(),
+            cx,
+            |_, host| host.stop_onedrive(),
+            |this, ()| {
+                this.onedrive = this.host.find_onedrive();
+                this.onedrive_stopped = this.host.onedrive_stopped();
+                t!("status.onedrive_stopped").into_owned()
+            },
+        );
+    }
+
+    /// Starts OneDrive again and lets it start at sign-in, as before the setup.
+    pub fn restore_onedrive(&mut self, cx: &mut Context<Self>) {
+        self.run(
+            t!("status.restoring_onedrive").into_owned(),
+            cx,
+            |_, host| host.restore_onedrive(),
+            |this, ()| {
+                this.onedrive = this.host.find_onedrive();
+                this.onedrive_stopped = this.host.onedrive_stopped();
+                t!("status.onedrive_restored").into_owned()
+            },
+        );
+    }
+
+    pub fn set_notifications(&mut self, change: impl FnOnce(&mut Settings), cx: &mut Context<Self>) {
+        change(&mut self.settings);
+        self.settings.save();
+        cx.notify();
+    }
+
+    /// Opens the storage page of the account in the browser.
+    pub fn manage_storage(&self, cx: &mut Context<Self>) {
+        cx.open_url("https://onedrive.live.com/?v=managestorage");
+    }
+
+    pub fn open_url(&self, url: &str, cx: &mut Context<Self>) {
+        cx.open_url(url);
     }
 
     /// Shows the BetterDrive folder in the file manager.

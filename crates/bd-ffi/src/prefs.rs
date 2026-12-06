@@ -1,0 +1,170 @@
+//! Choices that change what the engine does: pause, files left out, transfer
+//! limits, folders not shown on this computer. Stored as `prefs.json` in the
+//! data folder and shared by every process that runs the engine (the app, the
+//! file manager extension, the command-line tool).
+
+use std::path::Path;
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::SystemTime;
+
+use serde::{Deserialize, Serialize};
+
+pub const PREFS_FILE: &str = "prefs.json";
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Prefs {
+    /// Nothing is read from or sent to OneDrive while paused.
+    pub paused: bool,
+    /// Names never sent to OneDrive: `*.tmp`, `.lnk` (an extension), `Thumbs.db`.
+    /// What is already on OneDrive is still shown.
+    pub exclude: Vec<String>,
+    /// Kilobytes per second; 0 means no limit.
+    pub download_limit_kbps: u64,
+    pub upload_limit_kbps: u64,
+    /// OneDrive identifiers of the folders left out of this computer.
+    pub hidden_folders: Vec<String>,
+}
+
+impl Prefs {
+    /// Missing or unreadable file: defaults.
+    pub fn load(data_dir: &Path) -> Self {
+        std::fs::read(data_dir.join(PREFS_FILE))
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn save(&self, data_dir: &Path) -> std::io::Result<()> {
+        let path = data_dir.join(PREFS_FILE);
+        let temp = path.with_extension(format!("json.{}", std::process::id()));
+        std::fs::write(&temp, serde_json::to_vec_pretty(self).unwrap_or_default())?;
+        std::fs::rename(&temp, &path)
+    }
+
+    pub fn excludes(&self, name: &str) -> bool {
+        self.exclude.iter().any(|pattern| matches(pattern, name))
+    }
+
+    pub fn hides(&self, id: &str) -> bool {
+        self.hidden_folders.iter().any(|hidden| hidden == id)
+    }
+}
+
+/// Cleans what the person typed: `lnk` and `.lnk` mean `*.lnk`. `None` when
+/// nothing usable is left.
+pub fn normalize_pattern(typed: &str) -> Option<String> {
+    let typed = typed.trim();
+    if typed.is_empty() || typed.contains(['/', '\\']) {
+        return None;
+    }
+    let pattern = if typed.contains(['*', '?']) {
+        typed.to_owned()
+    } else if let Some(extension) = typed.strip_prefix('.') {
+        format!("*.{extension}")
+    } else if typed.contains('.') {
+        typed.to_owned()
+    } else {
+        format!("*.{typed}")
+    };
+    // A pattern that matches every name would stop all sending.
+    (pattern.chars().any(|c| c != '*' && c != '.')).then_some(pattern)
+}
+
+/// `*` stands for any run of characters, `?` for one. Case is ignored.
+pub fn matches(pattern: &str, name: &str) -> bool {
+    let pattern: Vec<char> = pattern.to_lowercase().chars().collect();
+    let name: Vec<char> = name.to_lowercase().chars().collect();
+    let (mut p, mut n) = (0, 0);
+    let mut star: Option<(usize, usize)> = None;
+    while n < name.len() {
+        if p < pattern.len() && (pattern[p] == '?' || pattern[p] == name[n]) {
+            p += 1;
+            n += 1;
+        } else if p < pattern.len() && pattern[p] == '*' {
+            star = Some((p, n));
+            p += 1;
+        } else if let Some((star_p, star_n)) = star {
+            p = star_p + 1;
+            n = star_n + 1;
+            star = Some((star_p, star_n + 1));
+        } else {
+            return false;
+        }
+    }
+    pattern[p..].iter().all(|&c| c == '*')
+}
+
+static CURRENT: RwLock<Option<Arc<Prefs>>> = RwLock::new(None);
+static STAMP: Mutex<Option<SystemTime>> = Mutex::new(None);
+
+/// The preferences this process last read.
+pub fn current() -> Arc<Prefs> {
+    CURRENT.read().ok().and_then(|slot| slot.clone()).unwrap_or_default()
+}
+
+/// Reads the preferences again if the file changed, and applies the transfer
+/// limits. Cheap: call it before work that depends on them.
+pub fn sync(data_dir: &Path) -> Arc<Prefs> {
+    let modified = std::fs::metadata(data_dir.join(PREFS_FILE))
+        .and_then(|m| m.modified())
+        .ok();
+    let fresh = {
+        let Ok(mut stamp) = STAMP.lock() else { return current() };
+        let unchanged = *stamp == modified && CURRENT.read().is_ok_and(|slot| slot.is_some());
+        *stamp = modified;
+        !unchanged
+    };
+    if fresh {
+        let prefs = Arc::new(Prefs::load(data_dir));
+        bd_graph::limits::set(prefs.download_limit_kbps * 1024, prefs.upload_limit_kbps * 1024);
+        if let Ok(mut slot) = CURRENT.write() {
+            *slot = Some(prefs);
+        }
+    }
+    current()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn patterns_match_like_a_file_manager() {
+        assert!(matches("*.tmp", "Report.TMP"));
+        assert!(matches("*.db-wal", "state.db-wal"));
+        assert!(matches("~$*", "~$budget.xlsx"));
+        assert!(matches("Thumbs.db", "thumbs.db"));
+        assert!(matches("a?c*", "abcdef"));
+        assert!(!matches("*.tmp", "tmp"));
+        assert!(!matches("*.tmp", "report.tmp.txt"));
+        assert!(!matches("a?c", "ac"));
+    }
+
+    #[test]
+    fn typed_extensions_become_patterns() {
+        assert_eq!(normalize_pattern(" .lnk "), Some("*.lnk".into()));
+        assert_eq!(normalize_pattern("lnk"), Some("*.lnk".into()));
+        assert_eq!(normalize_pattern("*.db-wal"), Some("*.db-wal".into()));
+        assert_eq!(normalize_pattern("Thumbs.db"), Some("Thumbs.db".into()));
+        assert_eq!(normalize_pattern("*"), None);
+        assert_eq!(normalize_pattern("*.*"), None);
+        assert_eq!(normalize_pattern("a/b"), None);
+        assert_eq!(normalize_pattern(""), None);
+    }
+
+    #[test]
+    fn saved_preferences_are_read_back() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(Prefs::load(dir.path()), Prefs::default());
+        let prefs = Prefs {
+            paused: true,
+            exclude: vec!["*.tmp".into()],
+            upload_limit_kbps: 125,
+            ..Prefs::default()
+        };
+        prefs.save(dir.path()).unwrap();
+        assert_eq!(Prefs::load(dir.path()), prefs);
+        assert!(prefs.excludes("a.TMP") && !prefs.excludes("a.txt"));
+    }
+}

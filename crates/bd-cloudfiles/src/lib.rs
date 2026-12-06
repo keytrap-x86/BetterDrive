@@ -135,7 +135,7 @@ pub fn chunks(start: u64, end: u64) -> impl Iterator<Item = (u64, u64)> {
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
-pub use crate::windows::{is_registered, mount, unregister, Error, Mount};
+pub use crate::windows::{free_space, is_registered, mount, unregister, Error, Mount};
 
 /// A file is left alone until it has not been written for this long.
 pub const SETTLE: std::time::Duration = std::time::Duration::from_secs(2);
@@ -168,4 +168,42 @@ mod tests {
             [(4096, CHUNK), (4096 + CHUNK, CHUNK), (4096 + 2 * CHUNK, 5)]
         );
     }
+}
+
+/// Reads every file under `root` to its end, which downloads the ones kept
+/// online only. Must run in another process than the one serving the folder:
+/// Windows does not call a provider for its own reads. Returns files and bytes read.
+pub fn read_everything(root: &std::path::Path) -> (u64, u64) {
+    use std::io::Read as _;
+    let mut done = (0, 0);
+    let mut folders = vec![root.to_owned()];
+    let mut buffer = vec![0u8; 1 << 20];
+    while let Some(dir) = folders.pop() {
+        let Ok(children) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for child in children.flatten() {
+            let path = child.path();
+            if path.is_dir() {
+                folders.push(path);
+                continue;
+            }
+            let Ok(mut file) = std::fs::File::open(&path) else {
+                continue;
+            };
+            let mut read = 0u64;
+            loop {
+                match file.read(&mut buffer) {
+                    Ok(0) => {
+                        done.0 += 1;
+                        done.1 += read;
+                        break;
+                    }
+                    Ok(n) => read += n as u64,
+                    Err(_) => break,
+                }
+            }
+        }
+    }
+    done
 }

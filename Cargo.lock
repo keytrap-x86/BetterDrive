@@ -732,6 +732,7 @@ dependencies = [
  "dirs 5.0.1",
  "futures",
  "gpui-kit",
+ "notify-rust",
  "rust-i18n",
  "serde",
  "serde_json",

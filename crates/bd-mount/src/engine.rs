@@ -139,6 +139,7 @@ struct Drive {
     graph: GraphClient,
     runtime: tokio::runtime::Handle,
     drive_id: i64,
+    root_id: String,
     write_folder: WriteFolder,
     /// Identifier of the write folder when it is fixed for the run.
     fixed: Option<String>,
@@ -232,6 +233,11 @@ impl Source for Drive {
         loop {
             let page = provider.children(folder_id, cursor, PAGE).map_err(|e| e.to_string())?;
             entries.extend(page.items.into_iter().map(entry_of));
+            if folder_id == self.root_id {
+                // Folders the person left out of this computer.
+                let prefs = bd_ffi::prefs::current();
+                entries.retain(|e| !(e.is_folder && prefs.hides(&e.id)));
+            }
             match page.next {
                 Some(next) => cursor = Some(next),
                 None => return Ok(entries),
@@ -398,6 +404,7 @@ fn prepare(config: &Config) -> Result<(Arc<Drive>, bd_cloudfiles::Mount, Store, 
         graph: graph.clone(),
         runtime: tokio::runtime::Handle::current(),
         drive_id,
+        root_id: root.id.clone(),
         write_folder: config.write_folder.clone(),
         fixed,
         data_dir: config.data_dir.clone(),
@@ -436,11 +443,20 @@ async fn serve(
     let mut refresh = true;
     let mut ticks = tokio::time::interval(TICK);
     let mut tick = 0u32;
+    let mut prefs = bd_ffi::prefs::sync(&config.data_dir);
     loop {
         tokio::select! {
             _ = stop.notified() => break,
             _ = nudge.notified() => refresh = true,
             _ = ticks.tick() => {}
+        }
+        let now = bd_ffi::prefs::sync(&config.data_dir);
+        if now.hidden_folders != prefs.hidden_folders || now.paused != prefs.paused {
+            refresh = true;
+        }
+        prefs = now;
+        if prefs.paused {
+            continue;
         }
         // What was created or modified in the folder goes first.
         tokio::task::block_in_place(|| mounted.send_local_changes());

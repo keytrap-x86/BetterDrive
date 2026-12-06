@@ -13,6 +13,10 @@ use std::sync::Arc;
 fn main() {
     let demo = std::env::args().any(|a| a == "--demo");
     #[cfg(windows)]
+    if bd_app::run_helper() {
+        return;
+    }
+    #[cfg(windows)]
     if !demo && std::env::var_os("BD_DATA").is_none() {
         match bd_app::system_host() {
             Ok(host) => bd_app::run(host, false),

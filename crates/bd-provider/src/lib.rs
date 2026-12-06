@@ -80,6 +80,11 @@ impl Provider {
         &self.store
     }
 
+    /// Gives the database back, to start over without an account.
+    pub fn into_store(self) -> Store {
+        self.store
+    }
+
     /// To bring the remote tree up to date (delta feed).
     pub fn store_mut(&mut self) -> &mut Store {
         &mut self.store

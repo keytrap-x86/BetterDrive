@@ -1,10 +1,15 @@
 //! The window: it shows the state and triggers its actions, nothing else.
+//!
+//! Until the computer is set up, the window is the first-run setup. After
+//! that it is the settings: sections on the left, cards on the right.
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
     button::{Button, ButtonGroup, ButtonVariants as _},
+    checkbox::Checkbox,
     h_flex,
-    input::{Input, InputState},
+    input::{Input, InputEvent, InputState},
+    progress::Progress,
     scroll::ScrollableElement as _,
     spinner::Spinner,
     switch::Switch,
@@ -12,19 +17,41 @@ use gpui_kit::component::{
 };
 use gpui_kit::{
     div, prelude::FluentBuilder as _, px, rgb, svg, AnyElement, AppContext as _, Context, Div, Entity, FontWeight,
-    Hsla, InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString, Styled as _, Window,
+    Hsla, InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Window,
 };
 use rust_i18n::t;
 
 use crate::i18n::Language;
 use crate::settings::Appearance;
-use crate::state::AppState;
+use crate::state::{human_size, AppState};
+
+const SOURCE_URL: &str = "https://github.com/keytrap-x86/BetterDrive";
+const ISSUES_URL: &str = "https://github.com/keytrap-x86/BetterDrive/issues";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Page {
+    Sync,
+    Account,
+    Notifications,
+    General,
+    About,
+}
 
 pub struct MainView {
     state: Entity<AppState>,
+    page: Page,
     write_folder: Entity<InputState>,
-    /// Language the placeholder was last written in.
+    exclusion: Entity<InputState>,
+    download_limit: Entity<InputState>,
+    upload_limit: Entity<InputState>,
+    /// The list of top folders is open on the account page.
+    choosing_folders: bool,
+    /// "Unlink this computer" was clicked once and waits for a confirmation.
+    confirming_unlink: bool,
+    /// Language the placeholders were last written in.
     placeholder_language: Language,
+    _subscriptions: Vec<Subscription>,
 }
 
 fn text(value: std::borrow::Cow<'_, str>) -> SharedString {
@@ -35,6 +62,7 @@ fn text(value: std::borrow::Cow<'_, str>) -> SharedString {
 #[derive(Clone, Copy)]
 struct Palette {
     page: Hsla,
+    side: Hsla,
     card: Hsla,
     line: Hsla,
     tile: Hsla,
@@ -42,6 +70,7 @@ struct Palette {
     primary: Hsla,
     danger: Hsla,
     success: Hsla,
+    warning: Hsla,
 }
 
 impl Palette {
@@ -49,6 +78,11 @@ impl Palette {
         let dark = theme.is_dark();
         Self {
             page: if dark { theme.background } else { theme.muted },
+            side: if dark {
+                theme.foreground.opacity(0.03)
+            } else {
+                theme.foreground.opacity(0.035)
+            },
             card: if dark {
                 theme.foreground.opacity(0.045)
             } else {
@@ -60,6 +94,7 @@ impl Palette {
             primary: theme.primary,
             danger: theme.danger,
             success: theme.success,
+            warning: theme.warning,
         }
     }
 }
@@ -108,7 +143,7 @@ fn section(heading: Div, card: Div) -> Div {
     v_flex().gap_2().child(heading).child(card)
 }
 
-/// One line of a card: an icon, a title, a detail and a control.
+/// One line of a card: an icon, a title, a detail, and room for a control.
 fn row(icon: IconName, title: SharedString, detail: Option<AnyElement>, palette: Palette) -> Div {
     tinted_row(icon, palette.primary, title, detail, palette)
 }
@@ -134,6 +169,7 @@ fn tinted_row(icon: IconName, tint: Hsla, title: SharedString, detail: Option<An
             v_flex()
                 .flex_1()
                 .min_w_0()
+                .gap_0p5()
                 .child(div().text_sm().font_weight(FontWeight::MEDIUM).child(title))
                 .children(detail),
         )
@@ -160,6 +196,12 @@ fn divider(palette: Palette) -> Div {
     div().h(px(1.)).ml(px(58.)).bg(palette.line)
 }
 
+/// The digits of a limit field as kilobytes per second. `None`: not a usable number.
+fn typed_limit(value: &str) -> Option<u64> {
+    let digits: String = value.chars().filter(|c| !c.is_whitespace()).collect();
+    digits.parse::<u64>().ok().filter(|&n| n > 0 && n <= 10_000_000)
+}
+
 impl MainView {
     pub fn new(state: Entity<AppState>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let write_folder = cx.new(|cx| {
@@ -167,51 +209,465 @@ impl MainView {
                 .placeholder(text(t!("writes.placeholder")))
                 .default_value("BetterDrive-Test")
         });
-        cx.observe(&state, |_, _, cx| cx.notify()).detach();
+        let exclusion = cx.new(|cx| InputState::new(window, cx).placeholder(text(t!("exclude.placeholder"))));
+        let prefs = state.read(cx).prefs.clone();
+        let limit_text = |limit: u64| {
+            if limit > 0 {
+                limit.to_string()
+            } else {
+                "1000".to_owned()
+            }
+        };
+        let download_limit =
+            cx.new(|cx| InputState::new(window, cx).default_value(limit_text(prefs.download_limit_kbps)));
+        let upload_limit = cx.new(|cx| InputState::new(window, cx).default_value(limit_text(prefs.upload_limit_kbps)));
+
+        let mut subscriptions = vec![cx.observe(&state, |_, _, cx| cx.notify())];
         // Follow the system when it switches between light and dark.
-        cx.observe_window_appearance(window, |this, window, cx| {
+        subscriptions.push(cx.observe_window_appearance(window, |this, window, cx| {
             let appearance = this.state.read(cx).settings.appearance;
             crate::apply_appearance(appearance, Some(window), cx);
-        })
-        .detach();
+        }));
+        subscriptions.push(
+            cx.subscribe_in(&exclusion, window, |this, _, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    this.add_exclusion(window, cx);
+                }
+            }),
+        );
+        // A limit applies when its field is left or Enter is pressed, if it is switched on.
+        subscriptions.push(
+            cx.subscribe_in(&download_limit, window, |this, input, event: &InputEvent, _, cx| {
+                if matches!(event, InputEvent::PressEnter { .. } | InputEvent::Blur) {
+                    let typed = typed_limit(&input.read(cx).value());
+                    this.state.update(cx, |s, cx| {
+                        if let (Some(limit), true) = (typed, s.prefs.download_limit_kbps > 0) {
+                            s.set_limits(Some(limit), None, cx);
+                        }
+                    });
+                }
+            }),
+        );
+        subscriptions.push(
+            cx.subscribe_in(&upload_limit, window, |this, input, event: &InputEvent, _, cx| {
+                if matches!(event, InputEvent::PressEnter { .. } | InputEvent::Blur) {
+                    let typed = typed_limit(&input.read(cx).value());
+                    this.state.update(cx, |s, cx| {
+                        if let (Some(limit), true) = (typed, s.prefs.upload_limit_kbps > 0) {
+                            s.set_limits(None, Some(limit), cx);
+                        }
+                    });
+                }
+            }),
+        );
+
         let settings = state.read(cx).settings.clone();
         crate::apply_appearance(settings.appearance, Some(window), cx);
+        let page = match std::env::var("BD_PAGE").as_deref() {
+            Ok("account") => Page::Account,
+            Ok("notifications") => Page::Notifications,
+            Ok("general") => Page::General,
+            Ok("about") => Page::About,
+            _ => Page::Sync,
+        };
         Self {
             state,
+            page,
             write_folder,
+            exclusion,
+            download_limit,
+            upload_limit,
+            choosing_folders: std::env::var_os("BD_PAGE").is_some(),
+            confirming_unlink: false,
             placeholder_language: settings.language,
+            _subscriptions: subscriptions,
         }
     }
-}
 
-impl Render for MainView {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let language = self.state.read(cx).settings.language;
-        if language != self.placeholder_language {
-            self.placeholder_language = language;
-            self.write_folder.update(cx, |input, cx| {
-                input.set_placeholder(text(t!("writes.placeholder")), window, cx)
-            });
+    fn add_exclusion(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let typed = self.exclusion.read(cx).value().to_string();
+        if self.state.update(cx, |s, cx| s.add_exclusion(&typed, cx)) {
+            self.exclusion.update(cx, |input, cx| input.set_value("", window, cx));
         }
+    }
 
+    fn show(&mut self, page: Page, cx: &mut Context<Self>) {
+        self.page = page;
+        self.confirming_unlink = false;
+        cx.notify();
+    }
+
+    /// What is going on, with the code to type during a sign-in.
+    fn status_line(&self, palette: Palette, cx: &Context<Self>) -> Div {
         let state = self.state.read(cx);
+        h_flex()
+            .gap_1p5()
+            .items_start()
+            .text_sm()
+            .text_color(if state.status.failed {
+                palette.danger
+            } else {
+                palette.muted
+            })
+            .when(state.busy, |line| {
+                line.child(Spinner::new().small().color(palette.muted))
+            })
+            .when(state.status.failed, |line| {
+                line.child(Icon::new(IconName::CircleAlert).small().mt_0p5())
+            })
+            // The idle status only repeats the title above it.
+            .children(
+                match (&state.last_sync, state.is_idle()) {
+                    _ if state.prefs.paused && !state.busy && !state.status.failed => {
+                        Some(text(t!("sync.paused_detail")))
+                    }
+                    (Some(at), true) => Some(text(t!("menu.up_to_date", time = at))),
+                    (None, true) => None,
+                    _ => Some(state.status.text.clone()),
+                }
+                .map(|line| div().flex_1().min_w_0().child(line)),
+            )
+    }
+
+    fn code_box(&self, code: SharedString, palette: Palette, cx: &Context<Self>) -> Div {
         let theme = cx.theme();
-        let palette = Palette::new(theme);
+        v_flex()
+            .py_3()
+            .gap_1()
+            .items_center()
+            .rounded(px(10.))
+            .border_1()
+            .border_color(palette.line)
+            .bg(theme.background.opacity(0.6))
+            .child(
+                div()
+                    .text_3xl()
+                    .font_weight(FontWeight::BOLD)
+                    .font_family(theme.mono_font_family.clone())
+                    .child(code),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(palette.muted)
+                    .child(text(t!("account.code_hint"))),
+            )
+    }
+
+    // ---- First-run setup ------------------------------------------------
+
+    fn render_setup(&mut self, palette: Palette, cx: &mut Context<Self>) -> AnyElement {
+        let state = self.state.read(cx);
         let busy = state.busy;
         let signed_in = state.signed_in;
+        let found = state.onedrive.clone();
+        let choices = state.setup;
+        let file_manager = state.file_manager;
+        let login_code = state.login_code.clone();
+        let show_status = busy || state.status.failed;
+
+        let step = |number: usize| {
+            div()
+                .text_xs()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(palette.muted)
+                .child(text(t!("setup.step", number = number, total = 2)))
+        };
+
+        let body = if !signed_in {
+            let known = found
+                .as_ref()
+                .and_then(|f| f.accounts.first())
+                .map(|account| text(t!("setup.onedrive_account", account = account)));
+            v_flex()
+                .gap_3()
+                .child(step(1))
+                .child(
+                    card(palette)
+                        .child(
+                            row(
+                                IconName::UserRound,
+                                text(t!("setup.sign_in_title")),
+                                detail(text(t!("setup.sign_in_detail")), palette.muted),
+                                palette,
+                            )
+                            .child(
+                                Button::new("setup-sign-in")
+                                    .primary()
+                                    .label(text(t!("account.sign_in")))
+                                    .disabled(busy)
+                                    .on_click(
+                                        cx.listener(|this, _, _, cx| this.state.update(cx, |s, cx| s.sign_in(cx))),
+                                    ),
+                            ),
+                        )
+                        .when_some(login_code, |card, code| {
+                            card.child(div().px_4().pb_4().child(self.code_box(code, palette, cx)))
+                        }),
+                )
+                .children(known.map(|line| div().px_1().text_xs().text_color(palette.muted).child(line)))
+        } else {
+            let check = |id: &'static str,
+                         checked: bool,
+                         title: SharedString,
+                         explanation: SharedString,
+                         change: fn(&mut crate::state::SetupChoices, bool)| {
+                h_flex()
+                    .px_4()
+                    .py_3()
+                    .gap_3()
+                    .items_start()
+                    .child(
+                        div()
+                            .mt_0p5()
+                            .child(Checkbox::new(id).checked(checked).disabled(busy).on_click(cx.listener(
+                                move |this, checked: &bool, _, cx| {
+                                    let checked = *checked;
+                                    this.state
+                                        .update(cx, |s, cx| s.toggle_setup(|c| change(c, checked), cx));
+                                },
+                            ))),
+                    )
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_0p5()
+                            .child(div().text_sm().font_weight(FontWeight::MEDIUM).child(title))
+                            .child(div().text_xs().text_color(palette.muted).child(explanation)),
+                    )
+            };
+            let replaceable = found.as_ref().filter(|f| f.running || f.autostart);
+            let importable = found
+                .as_ref()
+                .filter(|f| f.download_limit_kbps > 0 || f.upload_limit_kbps > 0 || !f.exclude.is_empty());
+            let mut list = card(palette)
+                .child(check(
+                    "setup-folder",
+                    choices.folder,
+                    text(t!("setup.folder_title", app = file_manager)),
+                    text(t!("setup.folder_detail")),
+                    |c, on| c.folder = on,
+                ))
+                .child(divider(palette).ml(px(44.)))
+                .child(check(
+                    "setup-login",
+                    choices.launch_at_login,
+                    text(t!("settings.launch_at_login")),
+                    text(t!("setup.login_detail")),
+                    |c, on| c.launch_at_login = on,
+                ));
+            if let Some(found) = replaceable {
+                list = list.child(divider(palette).ml(px(44.))).child(check(
+                    "setup-onedrive",
+                    choices.stop_onedrive,
+                    text(t!("setup.onedrive_title")),
+                    text(t!("setup.onedrive_detail")),
+                    |c, on| c.stop_onedrive = on,
+                ));
+                if choices.stop_onedrive && !found.redirected.is_empty() {
+                    list = list.child(
+                        h_flex()
+                            .mx_4()
+                            .mb_3()
+                            .ml(px(44.))
+                            .p_2()
+                            .gap_2()
+                            .items_start()
+                            .rounded(px(8.))
+                            .bg(palette.warning.opacity(0.12))
+                            .text_xs()
+                            .child(Icon::new(IconName::TriangleAlert).small().text_color(palette.warning))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(text(t!("setup.redirected", folders = found.redirected.join(", ")))),
+                            ),
+                    );
+                }
+            }
+            if let Some(found) = importable {
+                let mut parts = Vec::new();
+                if found.download_limit_kbps > 0 {
+                    parts.push(t!("setup.import_download", limit = found.download_limit_kbps).into_owned());
+                }
+                if found.upload_limit_kbps > 0 {
+                    parts.push(t!("setup.import_upload", limit = found.upload_limit_kbps).into_owned());
+                }
+                if !found.exclude.is_empty() {
+                    parts.push(t!("setup.import_exclude", count = found.exclude.len()).into_owned());
+                }
+                list = list.child(divider(palette).ml(px(44.))).child(check(
+                    "setup-import",
+                    choices.import_settings,
+                    text(t!("setup.import_title")),
+                    parts.join(" · ").into(),
+                    |c, on| c.import_settings = on,
+                ));
+            }
+            v_flex().gap_3().child(step(2)).child(list).child(
+                h_flex().justify_end().child(
+                    Button::new("setup-finish")
+                        .primary()
+                        .label(text(t!("setup.finish")))
+                        .disabled(busy)
+                        .on_click(cx.listener(|this, _, _, cx| this.state.update(cx, |s, cx| s.finish_setup(cx)))),
+                ),
+            )
+        };
+
+        v_flex()
+            .flex_1()
+            .min_h_0()
+            .items_center()
+            .overflow_y_scrollbar()
+            .child(
+                v_flex()
+                    .w_full()
+                    .max_w(px(540.))
+                    .px_6()
+                    .pt_8()
+                    .pb_6()
+                    .gap_5()
+                    .child(
+                        h_flex().gap_4().child(logo(56.)).child(
+                            div()
+                                .text_xl()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(text(t!("setup.title"))),
+                        ),
+                    )
+                    .child(body)
+                    .when(show_status, |column| column.child(self.status_line(palette, cx).px_1())),
+            )
+            .into_any_element()
+    }
+
+    // ---- Settings pages -------------------------------------------------
+
+    fn render_sidebar(&mut self, palette: Palette, cx: &mut Context<Self>) -> Div {
+        let state = self.state.read(cx);
+        let account = state.account.clone();
+        let current = self.page;
+        let alert = !state.refusals.is_empty();
+        let item = |id: &'static str, page: Page, icon: IconName, label: SharedString, dot: bool| {
+            let active = current == page;
+            h_flex()
+                .id(id)
+                .px_3()
+                .py_2()
+                .gap_2p5()
+                .rounded(px(8.))
+                .text_sm()
+                .cursor_pointer()
+                .when(active, |item| {
+                    item.bg(palette.tile)
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(palette.primary)
+                })
+                .when(!active, |item| item.hover(|style| style.bg(palette.line.opacity(0.5))))
+                .child(Icon::new(icon).small())
+                .child(div().flex_1().min_w_0().child(label))
+                .when(dot, |item| {
+                    item.child(div().size(px(7.)).flex_none().rounded_full().bg(palette.danger))
+                })
+                .on_click(cx.listener(move |this, _, _, cx| this.show(page, cx)))
+        };
+        let storage = account.filter(|a| a.quota_total > 0).map(|account| {
+            v_flex()
+                .px_3()
+                .py_3()
+                .gap_1p5()
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .child(Icon::new(IconName::HardDrive).small().text_color(palette.muted))
+                        .child(text(t!("storage.title"))),
+                )
+                .child(
+                    Progress::new("sidebar-storage")
+                        .value(account.used_fraction() * 100.)
+                        .color(if account.used_fraction() > 0.9 {
+                            palette.danger
+                        } else {
+                            palette.primary
+                        }),
+                )
+                .child(div().text_xs().text_color(palette.muted).child(text(t!(
+                    "storage.used_of",
+                    used = human_size(account.quota_used),
+                    total = human_size(account.quota_total)
+                ))))
+        });
+        v_flex()
+            .w(px(208.))
+            .flex_none()
+            .h_full()
+            .p_3()
+            .gap_1()
+            .bg(palette.side)
+            .border_r_1()
+            .border_color(palette.line)
+            .child(item(
+                "nav-sync",
+                Page::Sync,
+                IconName::RefreshCw,
+                text(t!("page.sync")),
+                alert,
+            ))
+            .child(item(
+                "nav-account",
+                Page::Account,
+                IconName::CircleUser,
+                text(t!("page.account")),
+                false,
+            ))
+            .child(item(
+                "nav-notifications",
+                Page::Notifications,
+                IconName::Bell,
+                text(t!("page.notifications")),
+                false,
+            ))
+            .child(item(
+                "nav-general",
+                Page::General,
+                IconName::Settings,
+                text(t!("page.general")),
+                false,
+            ))
+            .child(item(
+                "nav-about",
+                Page::About,
+                IconName::Info,
+                text(t!("page.about")),
+                false,
+            ))
+            .child(div().flex_1())
+            .children(storage)
+    }
+
+    fn page_sync(&mut self, palette: Palette, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let state = self.state.read(cx);
+        let theme = cx.theme();
+        let busy = state.busy;
+        let paused = state.prefs.paused;
         let folder_enabled = state.folder_enabled;
         let write_scope = state.write_scope.clone();
-        let appearance = state.settings.appearance;
-        let entity = self.state.clone();
+        let prefs = state.prefs.clone();
+        let mut sections: Vec<AnyElement> = Vec::new();
 
-        // What is going on, and the one thing to do next.
+        // What is going on, and the two things done most often.
         let hero = card(palette)
             .p_4()
             .gap_4()
             .child(
                 h_flex()
                     .gap_4()
-                    .child(logo(52.))
+                    .child(logo(48.))
                     .child(
                         v_flex()
                             .flex_1()
@@ -220,213 +676,39 @@ impl Render for MainView {
                             .child(
                                 h_flex()
                                     .gap_2()
-                                    .child(div().size(px(9.)).flex_none().rounded_full().bg(if signed_in {
+                                    .child(div().size(px(9.)).flex_none().rounded_full().bg(if paused {
+                                        palette.warning
+                                    } else {
                                         palette.success
-                                    } else {
-                                        palette.muted.opacity(0.6)
                                     }))
-                                    .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).child(text(
-                                        if signed_in {
-                                            t!("hero.connected")
-                                        } else {
-                                            t!("hero.not_connected")
-                                        },
-                                    ))),
-                            )
-                            .child(
-                                h_flex()
-                                    .gap_1p5()
-                                    .items_start()
-                                    .text_sm()
-                                    .text_color(if state.status.failed {
-                                        palette.danger
+                                    .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).child(text(if paused {
+                                        t!("hero.paused")
                                     } else {
-                                        palette.muted
-                                    })
-                                    .when(busy, |line| line.child(Spinner::new().small().color(palette.muted)))
-                                    .when(state.status.failed, |line| {
-                                        line.child(Icon::new(IconName::CircleAlert).small().mt_0p5())
-                                    })
-                                    // The idle status only repeats the title above.
-                                    .children(
-                                        match (&state.last_sync, state.is_idle()) {
-                                            (Some(at), true) => Some(text(t!("menu.up_to_date", time = at))),
-                                            (None, true) => None,
-                                            _ => Some(state.status.text.clone()),
-                                        }
-                                        .map(|line| div().flex_1().min_w_0().child(line)),
-                                    ),
-                            ),
+                                        t!("hero.connected")
+                                    }))),
+                            )
+                            .child(self.status_line(palette, cx)),
                     )
-                    .child(if signed_in {
+                    .child(
+                        Button::new("pause")
+                            .icon(Icon::new(if paused { IconName::Play } else { IconName::Pause }))
+                            .label(text(if paused { t!("sync.resume") } else { t!("sync.pause") }))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.state.update(cx, |s, cx| s.set_paused(!paused, cx))
+                            })),
+                    )
+                    .child(
                         Button::new("refresh")
                             .icon(Icon::new(IconName::RefreshCw))
                             .label(text(t!("folder.refresh")))
-                            .disabled(busy)
-                            .on_click(cx.listener(|this, _, _, cx| this.state.update(cx, |s, cx| s.refresh(cx))))
-                    } else {
-                        Button::new("hero-sign-in")
-                            .primary()
-                            .label(text(t!("account.sign_in")))
-                            .disabled(busy)
-                            .on_click(cx.listener(|this, _, _, cx| this.state.update(cx, |s, cx| s.sign_in(cx))))
-                    }),
+                            .disabled(busy || paused)
+                            .on_click(cx.listener(|this, _, _, cx| this.state.update(cx, |s, cx| s.refresh(cx)))),
+                    ),
             )
             .when_some(state.login_code.clone(), |hero, code| {
-                hero.child(
-                    v_flex()
-                        .py_3()
-                        .gap_1()
-                        .items_center()
-                        .rounded(px(10.))
-                        .border_1()
-                        .border_color(palette.line)
-                        .bg(theme.background.opacity(0.6))
-                        .child(
-                            div()
-                                .text_3xl()
-                                .font_weight(FontWeight::BOLD)
-                                .font_family(theme.mono_font_family.clone())
-                                .child(code),
-                        )
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(palette.muted)
-                                .child(text(t!("account.code_hint"))),
-                        ),
-                )
+                hero.child(self.code_box(code, palette, cx))
             });
-
-        let onedrive = card(palette)
-            .child(
-                row(
-                    IconName::UserRound,
-                    text(t!("account.title")),
-                    if signed_in {
-                        state_detail(text(t!("header.connected")), palette.success, palette)
-                    } else {
-                        None
-                    },
-                    palette,
-                )
-                .when(signed_in, |row| {
-                    row.child(
-                        Button::new("sign-in")
-                            .small()
-                            .label(text(t!("account.sign_in_again")))
-                            .disabled(busy)
-                            .on_click(cx.listener(|this, _, _, cx| this.state.update(cx, |s, cx| s.sign_in(cx)))),
-                    )
-                }),
-            )
-            .child(divider(palette))
-            .child(
-                row(
-                    IconName::Folder,
-                    text(t!("folder.title", app = state.file_manager)),
-                    match folder_enabled {
-                        _ if !signed_in => detail(text(t!("hint.sign_in_first")), palette.muted),
-                        Some(true) => state_detail(text(t!("folder.enabled")), palette.success, palette),
-                        Some(false) => state_detail(text(t!("folder.disabled")), palette.muted.opacity(0.6), palette),
-                        None => state_detail(text(t!("folder.unknown")), palette.muted.opacity(0.6), palette),
-                    },
-                    palette,
-                )
-                .child(if folder_enabled == Some(true) {
-                    Button::new("folder-off")
-                        .small()
-                        .label(text(t!("folder.remove")))
-                        .disabled(busy)
-                        .on_click(cx.listener(|this, _, _, cx| this.state.update(cx, |s, cx| s.set_folder(false, cx))))
-                } else {
-                    Button::new("folder-on")
-                        .small()
-                        .label(text(t!("folder.enable")))
-                        .when(signed_in, |b| b.primary())
-                        .disabled(busy || !signed_in)
-                        .on_click(cx.listener(|this, _, _, cx| this.state.update(cx, |s, cx| s.set_folder(true, cx))))
-                }),
-            )
-            .child(divider(palette))
-            .child(row(
-                IconName::Timer,
-                text(t!("sync.title")),
-                detail(
-                    match &state.last_sync {
-                        Some(at) => text(t!("sync.every_last", time = at)),
-                        None => text(t!("sync.every")),
-                    },
-                    palette.muted,
-                ),
-                palette,
-            ));
-
-        let writes = card(palette)
-            .child(
-                tinted_row(
-                    if write_scope.is_some() {
-                        IconName::LockOpen
-                    } else {
-                        IconName::Lock
-                    },
-                    if write_scope.is_some() {
-                        theme.warning
-                    } else {
-                        palette.primary
-                    },
-                    match &write_scope {
-                        Some(path) => text(t!("writes.allowed", path = path)),
-                        None => text(t!("writes.read_only")),
-                    },
-                    if signed_in {
-                        None
-                    } else {
-                        detail(text(t!("hint.sign_in_first")), palette.muted)
-                    },
-                    palette,
-                )
-                .when(write_scope.is_some(), |row| {
-                    row.child(
-                        Button::new("forbid-writes")
-                            .small()
-                            .label(text(t!("writes.make_read_only")))
-                            .disabled(busy || !signed_in)
-                            .on_click(cx.listener(|this, _, _, cx| this.state.update(cx, |s, cx| s.forbid_writes(cx)))),
-                    )
-                }),
-            )
-            .child(divider(palette))
-            .child(
-                v_flex()
-                    .px_4()
-                    .py_3()
-                    .gap_1p5()
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(palette.muted)
-                            .child(text(t!("writes.folder_label"))),
-                    )
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .child(Input::new(&self.write_folder).disabled(busy || !signed_in)),
-                            )
-                            .child(
-                                Button::new("allow-writes")
-                                    .label(text(t!("writes.allow")))
-                                    .disabled(busy || !signed_in)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        let folder = this.write_folder.read(cx).value().to_string();
-                                        this.state.update(cx, |s, cx| s.allow_writes(&folder, cx));
-                                    })),
-                            ),
-                    ),
-            );
+        sections.push(hero.into_any_element());
 
         let refusals = (!state.refusals.is_empty()).then(|| {
             section(
@@ -446,7 +728,7 @@ impl Render for MainView {
                 card(palette)
                     .border_color(palette.danger.opacity(0.35))
                     .py_1()
-                    .children(state.refusals.iter().map(|refusal| {
+                    .children(state.refusals.iter().take(50).map(|refusal| {
                         h_flex()
                             .id(refusal.key.clone())
                             .px_4()
@@ -467,6 +749,493 @@ impl Render for MainView {
                     })),
             )
         });
+        sections.extend(refusals.map(IntoElement::into_any_element));
+
+        let mut folder = card(palette).child(
+            row(
+                IconName::Folder,
+                text(t!("folder.title", app = state.file_manager)),
+                match folder_enabled {
+                    Some(true) => state_detail(text(t!("folder.enabled")), palette.success, palette),
+                    Some(false) => state_detail(text(t!("folder.disabled")), palette.muted.opacity(0.6), palette),
+                    None => state_detail(text(t!("folder.unknown")), palette.muted.opacity(0.6), palette),
+                },
+                palette,
+            )
+            .when(folder_enabled == Some(true), |row| {
+                row.child(
+                    Button::new("folder-open")
+                        .small()
+                        .label(text(t!("folder.open")))
+                        .on_click(cx.listener(|this, _, _, cx| this.state.update(cx, |s, cx| s.open_folder(cx)))),
+                )
+            })
+            .child(if folder_enabled == Some(true) {
+                Button::new("folder-off")
+                    .small()
+                    .label(text(t!("folder.remove")))
+                    .disabled(busy)
+                    .on_click(cx.listener(|this, _, _, cx| this.state.update(cx, |s, cx| s.set_folder(false, cx))))
+            } else {
+                Button::new("folder-on")
+                    .small()
+                    .primary()
+                    .label(text(t!("folder.enable")))
+                    .disabled(busy)
+                    .on_click(cx.listener(|this, _, _, cx| this.state.update(cx, |s, cx| s.set_folder(true, cx))))
+            }),
+        );
+        if state.on_demand_actions && folder_enabled == Some(true) {
+            folder = folder
+                .child(divider(palette))
+                .child(
+                    row(
+                        IconName::HardDrive,
+                        text(t!("ondemand.free_title")),
+                        detail(text(t!("ondemand.free_detail")), palette.muted),
+                        palette,
+                    )
+                    .child(
+                        Button::new("free-space")
+                            .small()
+                            .label(text(t!("ondemand.free")))
+                            .disabled(busy)
+                            .on_click(cx.listener(|this, _, _, cx| this.state.update(cx, |s, cx| s.free_space(cx)))),
+                    ),
+                )
+                .child(divider(palette))
+                .child(
+                    row(
+                        IconName::ArrowDown,
+                        text(t!("ondemand.download_title")),
+                        detail(text(t!("ondemand.download_detail")), palette.muted),
+                        palette,
+                    )
+                    .child(
+                        Button::new("download-all")
+                            .small()
+                            .label(text(t!("ondemand.download")))
+                            .disabled(busy || paused)
+                            .on_click(cx.listener(|this, _, _, cx| this.state.update(cx, |s, cx| s.download_all(cx)))),
+                    ),
+                );
+        }
+        sections.push(section(heading(text(t!("section.files")), palette), folder).into_any_element());
+
+        // Names that are never sent.
+        let chips = h_flex()
+            .px_4()
+            .pb_3()
+            .gap_1p5()
+            .flex_wrap()
+            .children(prefs.exclude.iter().enumerate().map(|(index, pattern)| {
+                let removed = pattern.clone();
+                h_flex()
+                    .id(("exclusion", index))
+                    .pl_2p5()
+                    .pr_1()
+                    .py_0p5()
+                    .gap_1()
+                    .rounded_full()
+                    .border_1()
+                    .border_color(palette.line)
+                    .text_xs()
+                    .font_family(theme.mono_font_family.clone())
+                    .child(SharedString::from(pattern.clone()))
+                    .child(
+                        Button::new(("remove-exclusion", index))
+                            .xsmall()
+                            .ghost()
+                            .icon(Icon::new(IconName::Close))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.state.update(cx, |s, cx| s.remove_exclusion(&removed, cx))
+                            })),
+                    )
+            }));
+        let excluded = card(palette)
+            .child(
+                row(
+                    IconName::Ban,
+                    text(t!("exclude.title")),
+                    detail(text(t!("exclude.detail")), palette.muted),
+                    palette,
+                )
+                .items_start(),
+            )
+            .child(
+                h_flex()
+                    .px_4()
+                    .pb_3()
+                    .gap_2()
+                    .child(div().flex_1().child(Input::new(&self.exclusion)))
+                    .child(
+                        Button::new("add-exclusion")
+                            .label(text(t!("exclude.add")))
+                            .on_click(cx.listener(|this, _, window, cx| this.add_exclusion(window, cx))),
+                    ),
+            )
+            .when(!prefs.exclude.is_empty(), |card| card.child(chips));
+        sections.push(section(heading(text(t!("section.excluded")), palette), excluded).into_any_element());
+
+        // Transfer limits.
+        let limit_row = |id: &'static str,
+                         icon: IconName,
+                         title: SharedString,
+                         limit: u64,
+                         input: &Entity<InputState>,
+                         download: bool| {
+            let field = input.clone();
+            row(icon, title, None, palette)
+                .when(limit > 0, |row| {
+                    row.child(
+                        h_flex()
+                            .gap_1p5()
+                            .child(div().w(px(96.)).child(Input::new(input)))
+                            .child(div().text_xs().text_color(palette.muted).child(text(t!("limits.unit")))),
+                    )
+                })
+                .child(
+                    Switch::new(id)
+                        .checked(limit > 0)
+                        .on_click(cx.listener(move |this, on: &bool, _, cx| {
+                            let wanted = if *on {
+                                typed_limit(&field.read(cx).value()).unwrap_or(1000)
+                            } else {
+                                0
+                            };
+                            this.state.update(cx, |s, cx| {
+                                if download {
+                                    s.set_limits(Some(wanted), None, cx)
+                                } else {
+                                    s.set_limits(None, Some(wanted), cx)
+                                }
+                            });
+                        })),
+                )
+        };
+        let limits = card(palette)
+            .child(limit_row(
+                "limit-download",
+                IconName::ArrowDown,
+                text(t!("limits.download")),
+                prefs.download_limit_kbps,
+                &self.download_limit,
+                true,
+            ))
+            .child(divider(palette))
+            .child(limit_row(
+                "limit-upload",
+                IconName::ArrowUp,
+                text(t!("limits.upload")),
+                prefs.upload_limit_kbps,
+                &self.upload_limit,
+                false,
+            ));
+        sections.push(section(heading(text(t!("section.network")), palette), limits).into_any_element());
+
+        let writes = card(palette)
+            .child(
+                tinted_row(
+                    if write_scope.is_some() {
+                        IconName::LockOpen
+                    } else {
+                        IconName::Lock
+                    },
+                    if write_scope.is_some() {
+                        palette.warning
+                    } else {
+                        palette.primary
+                    },
+                    match &write_scope {
+                        Some(path) => text(t!("writes.allowed", path = path)),
+                        None => text(t!("writes.read_only")),
+                    },
+                    detail(text(t!("writes.detail")), palette.muted),
+                    palette,
+                )
+                .when(write_scope.is_some(), |row| {
+                    row.child(
+                        Button::new("forbid-writes")
+                            .small()
+                            .label(text(t!("writes.make_read_only")))
+                            .disabled(busy)
+                            .on_click(cx.listener(|this, _, _, cx| this.state.update(cx, |s, cx| s.forbid_writes(cx)))),
+                    )
+                }),
+            )
+            .child(divider(palette))
+            .child(
+                v_flex()
+                    .px_4()
+                    .py_3()
+                    .gap_1p5()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(palette.muted)
+                            .child(text(t!("writes.folder_label"))),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .child(div().flex_1().child(Input::new(&self.write_folder).disabled(busy)))
+                            .child(
+                                Button::new("allow-writes")
+                                    .label(text(t!("writes.allow")))
+                                    .disabled(busy)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        let folder = this.write_folder.read(cx).value().to_string();
+                                        this.state.update(cx, |s, cx| s.allow_writes(&folder, cx));
+                                    })),
+                            ),
+                    ),
+            );
+        sections.push(section(heading(text(t!("writes.title")), palette), writes).into_any_element());
+        sections
+    }
+
+    fn page_account(&mut self, palette: Palette, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let state = self.state.read(cx);
+        let busy = state.busy;
+        let account = state.account.clone().unwrap_or_default();
+        let confirming = self.confirming_unlink;
+        let mut sections: Vec<AnyElement> = Vec::new();
+
+        let name = if account.name.is_empty() {
+            text(t!("account.title"))
+        } else {
+            account.name.clone()
+        };
+        let who = card(palette)
+            .child(
+                row(
+                    IconName::CircleUser,
+                    name,
+                    if account.email.is_empty() {
+                        state_detail(text(t!("header.connected")), palette.success, palette)
+                    } else {
+                        detail(account.email.clone(), palette.muted)
+                    },
+                    palette,
+                )
+                .child(
+                    Button::new("sign-in-again")
+                        .small()
+                        .label(text(t!("account.sign_in_again")))
+                        .disabled(busy)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.show(Page::Sync, cx);
+                            this.state.update(cx, |s, cx| s.sign_in(cx));
+                        })),
+                ),
+            )
+            .child(divider(palette))
+            .child(
+                tinted_row(
+                    IconName::CircleX,
+                    palette.danger,
+                    text(t!("account.unlink_title")),
+                    detail(text(t!("account.unlink_detail")), palette.muted),
+                    palette,
+                )
+                .when(!confirming, |row| {
+                    row.child(
+                        Button::new("unlink")
+                            .small()
+                            .label(text(t!("account.unlink")))
+                            .disabled(busy)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.confirming_unlink = true;
+                                cx.notify();
+                            })),
+                    )
+                })
+                .when(confirming, |row| {
+                    row.child(
+                        Button::new("unlink-cancel")
+                            .small()
+                            .label(text(t!("action.cancel")))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.confirming_unlink = false;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("unlink-confirm")
+                            .small()
+                            .danger()
+                            .label(text(t!("account.unlink_confirm")))
+                            .disabled(busy)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.confirming_unlink = false;
+                                this.state.update(cx, |s, cx| s.sign_out(cx));
+                            })),
+                    )
+                }),
+            );
+        sections.push(who.into_any_element());
+
+        if account.quota_total > 0 {
+            let fraction = account.used_fraction();
+            let storage = card(palette).child(
+                v_flex()
+                    .px_4()
+                    .py_3()
+                    .gap_2()
+                    .child(
+                        h_flex()
+                            .gap_3()
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(div().text_sm().font_weight(FontWeight::MEDIUM).child(text(t!(
+                                        "storage.used_of",
+                                        used = human_size(account.quota_used),
+                                        total = human_size(account.quota_total)
+                                    ))))
+                                    .child(div().text_xs().text_color(palette.muted).child(text(t!(
+                                        "storage.free",
+                                        free = human_size(account.quota_total.saturating_sub(account.quota_used))
+                                    )))),
+                            )
+                            .when(account.personal, |row| {
+                                row.child(
+                                    Button::new("manage-storage")
+                                        .small()
+                                        .icon(Icon::new(IconName::ExternalLink))
+                                        .label(text(t!("storage.manage")))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.state.update(cx, |s, cx| s.manage_storage(cx))
+                                        })),
+                                )
+                            }),
+                    )
+                    .child(
+                        Progress::new("account-storage")
+                            .value(fraction * 100.)
+                            .color(if fraction > 0.9 {
+                                palette.danger
+                            } else {
+                                palette.primary
+                            }),
+                    ),
+            );
+            sections.push(section(heading(text(t!("storage.title")), palette), storage).into_any_element());
+        }
+
+        let choosing = self.choosing_folders;
+        let mut folders = card(palette).child(
+            row(
+                IconName::FolderOpen,
+                text(t!("folders.title")),
+                detail(text(t!("folders.detail")), palette.muted),
+                palette,
+            )
+            .child(
+                Button::new("choose-folders")
+                    .small()
+                    .label(text(if choosing {
+                        t!("action.done")
+                    } else {
+                        t!("folders.choose")
+                    }))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.choosing_folders = !this.choosing_folders;
+                        if this.choosing_folders {
+                            this.state.update(cx, |s, cx| s.load_top_folders(cx));
+                        }
+                        cx.notify();
+                    })),
+            ),
+        );
+        if choosing {
+            folders = folders.child(divider(palette).ml_0());
+            folders = match &state.top_folders {
+                None => folders.child(
+                    h_flex()
+                        .px_4()
+                        .py_3()
+                        .child(Spinner::new().small().color(palette.muted)),
+                ),
+                Some(list) if list.is_empty() => folders.child(
+                    div()
+                        .px_4()
+                        .py_3()
+                        .text_xs()
+                        .text_color(palette.muted)
+                        .child(text(t!("folders.none"))),
+                ),
+                Some(list) => folders.child(v_flex().px_4().py_2().children(list.iter().enumerate().map(
+                    |(index, folder)| {
+                        let id = folder.id.clone();
+                        h_flex().py_1p5().child(
+                            Checkbox::new(("top-folder", index))
+                                .checked(folder.shown)
+                                .label(folder.name.clone())
+                                .on_click(cx.listener(move |this, shown: &bool, _, cx| {
+                                    let shown = *shown;
+                                    this.state.update(cx, |s, cx| s.set_folder_shown(&id, shown, cx));
+                                })),
+                        )
+                    },
+                ))),
+            };
+        }
+        sections.push(section(heading(text(t!("section.folders")), palette), folders).into_any_element());
+        sections
+    }
+
+    fn page_notifications(&mut self, palette: Palette, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let settings = self.state.read(cx).settings.clone();
+        let toggle = |id: &'static str,
+                      icon: IconName,
+                      title: SharedString,
+                      explanation: SharedString,
+                      on: bool,
+                      change: fn(&mut crate::settings::Settings, bool)| {
+            row(icon, title, detail(explanation, palette.muted), palette).child(Switch::new(id).checked(on).on_click(
+                cx.listener(move |this, on: &bool, _, cx| {
+                    let on = *on;
+                    this.state
+                        .update(cx, |s, cx| s.set_notifications(|n| change(n, on), cx));
+                }),
+            ))
+        };
+        let list = card(palette)
+            .child(toggle(
+                "notify-refused",
+                IconName::CircleAlert,
+                text(t!("notifications.refused")),
+                text(t!("notifications.refused_detail")),
+                settings.notify_refused,
+                |n, on| n.notify_refused = on,
+            ))
+            .child(divider(palette))
+            .child(toggle(
+                "notify-paused",
+                IconName::Pause,
+                text(t!("notifications.paused")),
+                text(t!("notifications.paused_detail")),
+                settings.notify_paused,
+                |n, on| n.notify_paused = on,
+            ))
+            .child(divider(palette))
+            .child(toggle(
+                "notify-sign-in",
+                IconName::UserRound,
+                text(t!("notifications.sign_in")),
+                text(t!("notifications.sign_in_detail")),
+                settings.notify_sign_in,
+                |n, on| n.notify_sign_in = on,
+            ));
+        vec![list.into_any_element()]
+    }
+
+    fn page_general(&mut self, palette: Palette, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let state = self.state.read(cx);
+        let appearance = state.settings.appearance;
+        let language = state.settings.language;
 
         let appearance_choice = ButtonGroup::new("appearance")
             .small()
@@ -513,7 +1282,7 @@ impl Render for MainView {
                 this.state.update(cx, |s, cx| s.set_language(choice, cx));
             }));
 
-        let settings = card(palette)
+        let list = card(palette)
             .child(
                 row(IconName::Power, text(t!("settings.launch_at_login")), None, palette).child(
                     Switch::new("launch-at-login")
@@ -528,39 +1297,181 @@ impl Render for MainView {
             .child(row(IconName::SunMoon, text(t!("settings.theme")), None, palette).child(appearance_choice))
             .child(divider(palette))
             .child(row(IconName::Languages, text(t!("settings.language")), None, palette).child(language_choice));
+        vec![list.into_any_element()]
+    }
 
-        let about = card(palette).child(
-            row(
-                IconName::Info,
-                text(t!("about.version", version = state.version)),
-                if state.updates_available {
-                    None
-                } else {
-                    detail(text(t!("about.updates_disabled")), palette.muted)
-                },
-                palette,
-            )
+    fn page_about(&mut self, palette: Palette, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let state = self.state.read(cx);
+        let busy = state.busy;
+        let mut sections: Vec<AnyElement> = Vec::new();
+
+        let about = card(palette)
             .child(
-                Button::new("check-updates")
-                    .small()
-                    .label(text(t!("about.check_updates")))
-                    .disabled(!state.updates_available)
-                    .on_click(move |_, _, cx| entity.update(cx, |s, cx| s.check_updates(cx))),
-            ),
-        );
+                h_flex()
+                    .px_4()
+                    .py_3()
+                    .gap_3()
+                    .child(logo(30.))
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_0p5()
+                            .child(div().text_sm().font_weight(FontWeight::MEDIUM).child("BetterDrive"))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(palette.muted)
+                                    .child(text(t!("about.version", version = state.version))),
+                            ),
+                    )
+                    .when(state.updates_available, |row| {
+                        row.child(
+                            Button::new("check-updates")
+                                .small()
+                                .label(text(t!("about.check_updates")))
+                                .on_click(
+                                    cx.listener(|this, _, _, cx| this.state.update(cx, |s, cx| s.check_updates(cx))),
+                                ),
+                        )
+                    }),
+            )
+            .child(divider(palette))
+            .child(
+                row(
+                    IconName::Github,
+                    text(t!("about.source")),
+                    detail(text(t!("about.license")), palette.muted),
+                    palette,
+                )
+                .child(
+                    Button::new("report").small().label(text(t!("about.report"))).on_click(
+                        cx.listener(|this, _, _, cx| this.state.update(cx, |s, cx| s.open_url(ISSUES_URL, cx))),
+                    ),
+                )
+                .child(
+                    Button::new("source")
+                        .small()
+                        .icon(Icon::new(IconName::ExternalLink))
+                        .label("GitHub")
+                        .on_click(
+                            cx.listener(|this, _, _, cx| this.state.update(cx, |s, cx| s.open_url(SOURCE_URL, cx))),
+                        ),
+                ),
+            );
+        sections.push(about.into_any_element());
 
-        let data = (!state.data_path.is_empty()).then(|| {
-            div()
-                .px_1()
-                .text_xs()
-                .text_color(palette.muted)
-                .child(text(t!("about.data", path = state.data_path)))
-        });
+        // The official app, when it is on this computer.
+        if let Some(found) = &state.onedrive {
+            let stopped = state.onedrive_stopped;
+            let active = found.running || found.autostart;
+            let onedrive = card(palette).child(
+                row(
+                    IconName::Replace,
+                    text(t!("onedrive.title")),
+                    if stopped && !active {
+                        state_detail(text(t!("onedrive.stopped")), palette.muted.opacity(0.6), palette)
+                    } else if active {
+                        state_detail(text(t!("onedrive.active")), palette.warning, palette)
+                    } else {
+                        state_detail(text(t!("onedrive.idle")), palette.muted.opacity(0.6), palette)
+                    },
+                    palette,
+                )
+                .when(stopped, |row| {
+                    row.child(
+                        Button::new("restore-onedrive")
+                            .small()
+                            .label(text(t!("onedrive.restore")))
+                            .disabled(busy)
+                            .on_click(
+                                cx.listener(|this, _, _, cx| this.state.update(cx, |s, cx| s.restore_onedrive(cx))),
+                            ),
+                    )
+                })
+                .when(active && !stopped, |row| {
+                    row.child(
+                        Button::new("stop-onedrive")
+                            .small()
+                            .label(text(t!("onedrive.stop")))
+                            .disabled(busy)
+                            .on_click(cx.listener(|this, _, _, cx| this.state.update(cx, |s, cx| s.stop_onedrive(cx)))),
+                    )
+                }),
+            );
+            sections.push(section(heading(text(t!("onedrive.heading")), palette), onedrive).into_any_element());
+        }
+
+        if !state.data_path.is_empty() {
+            sections.push(
+                div()
+                    .px_1()
+                    .text_xs()
+                    .text_color(palette.muted)
+                    .child(text(t!("about.data", path = state.data_path)))
+                    .into_any_element(),
+            );
+        }
+        sections
+    }
+}
+
+impl Render for MainView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let language = self.state.read(cx).settings.language;
+        if language != self.placeholder_language {
+            self.placeholder_language = language;
+            self.write_folder.update(cx, |input, cx| {
+                input.set_placeholder(text(t!("writes.placeholder")), window, cx)
+            });
+            self.exclusion.update(cx, |input, cx| {
+                input.set_placeholder(text(t!("exclude.placeholder")), window, cx)
+            });
+        }
+
+        let palette = Palette::new(cx.theme());
+        let foreground = cx.theme().foreground;
+        let needs_setup = self.state.read(cx).needs_setup();
+
+        let content = if needs_setup {
+            self.render_setup(palette, cx)
+        } else {
+            let (title, sections) = match self.page {
+                Page::Sync => (t!("page.sync"), self.page_sync(palette, cx)),
+                Page::Account => (t!("page.account"), self.page_account(palette, cx)),
+                Page::Notifications => (t!("page.notifications"), self.page_notifications(palette, cx)),
+                Page::General => (t!("page.general"), self.page_general(palette, cx)),
+                Page::About => (t!("page.about"), self.page_about(palette, cx)),
+            };
+            // The status is on the first page; elsewhere it shows only while something happens.
+            let state = self.state.read(cx);
+            let show_status = self.page != Page::Sync && (state.busy || state.status.failed);
+            h_flex()
+                .flex_1()
+                .min_h_0()
+                .items_start()
+                .child(self.render_sidebar(palette, cx))
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .h_full()
+                        .px_6()
+                        .pt_4()
+                        .pb_6()
+                        .gap_5()
+                        .overflow_y_scrollbar()
+                        .child(div().text_xl().font_weight(FontWeight::SEMIBOLD).child(text(title)))
+                        .when(show_status, |page| page.child(self.status_line(palette, cx).px_1()))
+                        .children(sections),
+                )
+                .into_any_element()
+        };
 
         v_flex()
             .size_full()
             .bg(palette.page)
-            .text_color(theme.foreground)
+            .text_color(foreground)
             .child(
                 TitleBar::new()
                     .bg(palette.page)
@@ -573,22 +1484,6 @@ impl Render for MainView {
                             .child("BetterDrive"),
                     ),
             )
-            .child(
-                v_flex()
-                    .flex_1()
-                    .min_h_0()
-                    .px_5()
-                    .pb_5()
-                    .pt_1()
-                    .gap_5()
-                    .overflow_y_scrollbar()
-                    .child(hero)
-                    .child(section(heading(text(t!("section.onedrive")), palette), onedrive))
-                    .child(section(heading(text(t!("writes.title")), palette), writes))
-                    .children(refusals)
-                    .child(section(heading(text(t!("settings.title")), palette), settings))
-                    .child(section(heading(text(t!("section.about")), palette), about))
-                    .children(data),
-            )
+            .child(content)
     }
 }

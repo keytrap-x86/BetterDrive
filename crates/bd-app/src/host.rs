@@ -13,6 +13,25 @@ pub struct MenuLabels {
     pub quit: String,
 }
 
+/// The official OneDrive app as found on this computer.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct OneDriveFound {
+    pub running: bool,
+    /// It starts by itself when the person signs in.
+    pub autostart: bool,
+    /// Accounts it is signed in to (e-mail addresses).
+    pub accounts: Vec<String>,
+    /// Its folders on this computer.
+    pub folders: Vec<PathBuf>,
+    /// Desktop, Documents or Pictures kept inside its folder (names of the
+    /// ones that are): they stay where they are and stop syncing with it.
+    pub redirected: Vec<String>,
+    /// Settings BetterDrive can take over. 0: no limit.
+    pub download_limit_kbps: u64,
+    pub upload_limit_kbps: u64,
+    pub exclude: Vec<String>,
+}
+
 pub trait Host: Send + Sync + 'static {
     /// Data folder, shared with the file manager extension.
     fn data_dir(&self) -> Result<PathBuf, String>;
@@ -36,6 +55,40 @@ pub trait Host: Send + Sync + 'static {
     fn take_trouble(&self) -> Option<String> {
         None
     }
+
+    /// Can this system free disk space and download everything on request?
+    fn on_demand_actions(&self) -> bool {
+        false
+    }
+    /// Removes the local copy of every file that is safely on OneDrive. May take long.
+    fn free_space(&self) -> Result<u64, String> {
+        Err(rust_i18n::t!("error.not_on_this_system").into_owned())
+    }
+    /// Downloads every file of the folder. May take very long.
+    fn download_all(&self) -> Result<u64, String> {
+        Err(rust_i18n::t!("error.not_on_this_system").into_owned())
+    }
+
+    /// Looks for the official OneDrive app. `None`: not installed, or unknown here.
+    fn find_onedrive(&self) -> Option<OneDriveFound> {
+        None
+    }
+    /// Quits OneDrive and keeps it from starting at sign-in. It stays
+    /// installed, and what is needed to undo this is kept.
+    fn stop_onedrive(&self) -> Result<(), String> {
+        Err(rust_i18n::t!("error.not_on_this_system").into_owned())
+    }
+    /// Undoes [`Host::stop_onedrive`].
+    fn restore_onedrive(&self) -> Result<(), String> {
+        Err(rust_i18n::t!("error.not_on_this_system").into_owned())
+    }
+    /// Did BetterDrive stop OneDrive on this computer (and can bring it back)?
+    fn onedrive_stopped(&self) -> bool {
+        false
+    }
+
+    /// Shows a system notification.
+    fn notify(&self, _title: &str, _body: &str) {}
 
     fn updates_available(&self) -> bool;
     fn check_updates(&self);

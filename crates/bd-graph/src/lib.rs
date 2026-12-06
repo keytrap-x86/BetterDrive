@@ -3,12 +3,13 @@
 
 mod fake;
 mod http;
+pub mod limits;
 mod memory;
 mod readonly;
 mod wire;
 
 pub use fake::FakeDrive;
-pub use http::{DriveInfo, GraphClient, GRAPH_BASE};
+pub use http::{AccountInfo, DriveInfo, GraphClient, GRAPH_BASE};
 pub use memory::{MemoryDrive, ROOT_ID as MEMORY_ROOT_ID};
 pub use readonly::ReadOnly;
 pub use wire::parse_delta_page;

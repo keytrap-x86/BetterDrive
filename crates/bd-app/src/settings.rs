@@ -17,14 +17,36 @@ pub enum Appearance {
     Dark,
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
     pub appearance: Appearance,
     pub language: Language,
+    /// The first-run setup was completed on this computer.
+    pub onboarded: bool,
+    /// Notify when changes could not be sent to OneDrive.
+    pub notify_refused: bool,
+    /// Notify when the sign-in has expired.
+    pub notify_sign_in: bool,
+    /// Notify once a day while syncing is paused.
+    pub notify_paused: bool,
     /// Where the settings are saved. `None`: not saved (demo).
     #[serde(skip)]
     path: Option<PathBuf>,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            appearance: Appearance::default(),
+            language: Language::default(),
+            onboarded: false,
+            notify_refused: true,
+            notify_sign_in: true,
+            notify_paused: true,
+            path: None,
+        }
+    }
 }
 
 impl Settings {

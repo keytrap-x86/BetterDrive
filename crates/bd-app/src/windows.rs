@@ -15,7 +15,7 @@ use windows_sys::Win32::System::Threading::{CreateEventW, CreateMutexW, SetEvent
 use winreg::enums::{HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE};
 use winreg::RegKey;
 
-use crate::host::{Host, MenuLabels};
+use crate::host::{Host, MenuLabels, OneDriveFound};
 use crate::Command;
 
 /// Programs Windows starts when the person signs in.
@@ -23,6 +23,12 @@ const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 const RUN_NAME: &str = "BetterDrive";
 /// Passed by Windows at sign-in: start in the notification area, no window.
 pub const BACKGROUND_FLAG: &str = "--background";
+/// Passed to a helper copy of the app: read every file of the folder that
+/// follows, which downloads them, then print the bytes read.
+pub const DOWNLOAD_FLAG: &str = "--download-all";
+/// Identity of the app for Windows notifications; the installer gives the
+/// same one to the Start menu shortcut.
+const APP_USER_MODEL_ID: &str = "BetterDrive.App";
 /// Signalled by a second copy of the app to bring the first one forward.
 const SHOW_EVENT: &str = "Local\\BetterDrive.ShowWindow";
 
@@ -185,6 +191,47 @@ impl Host for WindowsHost {
     }
     fn take_trouble(&self) -> Option<String> {
         self.trouble.lock().ok()?.take()
+    }
+
+    fn on_demand_actions(&self) -> bool {
+        true
+    }
+    fn free_space(&self) -> Result<u64, String> {
+        Ok(bd_mount::free_space(&self.folder).1)
+    }
+    fn download_all(&self) -> Result<u64, String> {
+        // Windows does not call the app for its own reads: a helper process reads the files.
+        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        let output = std::process::Command::new(exe)
+            .arg(DOWNLOAD_FLAG)
+            .arg(&self.folder)
+            .output()
+            .map_err(|e| e.to_string())?;
+        String::from_utf8_lossy(&output.stdout)
+            .trim()
+            .parse::<u64>()
+            .map_err(|_| "the download helper did not finish".to_string())
+    }
+
+    fn find_onedrive(&self) -> Option<OneDriveFound> {
+        crate::onedrive_win::find()
+    }
+    fn stop_onedrive(&self) -> Result<(), String> {
+        crate::onedrive_win::stop(&self.data_dir)
+    }
+    fn restore_onedrive(&self) -> Result<(), String> {
+        crate::onedrive_win::restore(&self.data_dir)
+    }
+    fn onedrive_stopped(&self) -> bool {
+        crate::onedrive_win::stopped(&self.data_dir)
+    }
+
+    fn notify(&self, title: &str, body: &str) {
+        let _ = notify_rust::Notification::new()
+            .app_id(APP_USER_MODEL_ID)
+            .summary(title)
+            .body(body)
+            .show();
     }
 
     fn updates_available(&self) -> bool {

@@ -12,6 +12,7 @@ use std::path::Path;
 use bd_model::RemoteItem;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+use crate::limits::{self, Direction};
 use crate::wire::{parse_delta_page, parse_item};
 use crate::{DeltaSource, GraphError, RemoteDrive, Result};
 
@@ -36,6 +37,20 @@ pub struct DriveInfo {
     pub id: String,
     pub kind: AccountKind,
     pub owner: String,
+}
+
+/// Who the drive belongs to and how full it is, for the account page.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AccountInfo {
+    pub name: String,
+    pub email: String,
+    /// "personal", "business" or "documentLibrary".
+    pub drive_type: String,
+    /// Bytes; 0 when OneDrive does not say.
+    pub quota_total: u64,
+    pub quota_used: u64,
+    /// "normal", "nearing", "critical" or "exceeded".
+    pub quota_state: String,
 }
 
 #[derive(Clone)]
@@ -139,6 +154,22 @@ impl GraphClient {
         })
     }
 
+    /// The owner of the drive and its storage, in one request.
+    pub async fn account_info(&self) -> Result<AccountInfo> {
+        let url = format!("{}?$select=id,driveType,owner,quota", self.drive_path());
+        let v: serde_json::Value = serde_json::from_slice(&self.get(&url).await?)?;
+        let text = |v: &serde_json::Value| v.as_str().unwrap_or_default().to_owned();
+        let user = &v["owner"]["user"];
+        Ok(AccountInfo {
+            name: text(&user["displayName"]),
+            email: text(&user["email"]),
+            drive_type: text(&v["driveType"]),
+            quota_total: v["quota"]["total"].as_u64().unwrap_or(0),
+            quota_used: v["quota"]["used"].as_u64().unwrap_or(0),
+            quota_state: text(&v["quota"]["state"]),
+        })
+    }
+
     async fn get(&self, url: &str) -> Result<Vec<u8>> {
         let resp = self.send(true, || self.http.get(url)).await?;
         Ok(resp.bytes().await?.to_vec())
@@ -236,6 +267,7 @@ impl GraphClient {
         // A server that ignores the range sends the whole file: cut it here.
         let whole = resp.status() == StatusCode::OK;
         let bytes = resp.bytes().await?;
+        limits::pace(Direction::Download, bytes.len() as u64).await;
         if whole {
             let start = (offset as usize).min(bytes.len());
             let end = (start + len as usize).min(bytes.len());
@@ -310,6 +342,7 @@ impl GraphClient {
             file.read_exact(&mut buf[..want]).await?;
             let range = format!("bytes {}-{}/{}", offset, offset + want as u64 - 1, size);
             let chunk = bytes::Bytes::copy_from_slice(&buf[..want]);
+            limits::pace(Direction::Upload, want as u64).await;
             let resp = self
                 .send(false, || {
                     self.http
@@ -349,6 +382,7 @@ impl RemoteDrive for GraphClient {
         let mut file = tokio::fs::File::create(dest).await?;
         while let Some(chunk) = resp.chunk().await? {
             file.write_all(&chunk).await?;
+            limits::pace(Direction::Download, chunk.len() as u64).await;
         }
         file.sync_all().await?;
         Ok(())
@@ -363,6 +397,7 @@ impl RemoteDrive for GraphClient {
                 .await;
         }
         let content = bytes::Bytes::from(tokio::fs::read(src).await?);
+        limits::pace(Direction::Upload, size).await;
         let url = format!("{base}/content?@microsoft.graph.conflictBehavior=fail");
         let resp = self
             .send(true, || {
@@ -390,6 +425,7 @@ impl RemoteDrive for GraphClient {
                 .await;
         }
         let content = bytes::Bytes::from(tokio::fs::read(src).await?);
+        limits::pace(Direction::Upload, size).await;
         let url = format!("{base}/content");
         let resp = self
             .send(true, || {

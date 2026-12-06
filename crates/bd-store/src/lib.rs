@@ -130,6 +130,24 @@ impl Store {
         Ok(Self { conn })
     }
 
+    /// Forgets every account, drive and item: the state after "unlink this
+    /// computer". The file and its schema stay.
+    pub fn forget_everything(&self) -> Result<()> {
+        let tables: Vec<String> = {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'")?;
+            let names = stmt.query_map([], |r| r.get(0))?;
+            names.collect::<std::result::Result<_, _>>()?
+        };
+        self.conn.execute_batch("PRAGMA foreign_keys = OFF; BEGIN;")?;
+        for table in &tables {
+            self.conn.execute(&format!("DELETE FROM \"{table}\""), [])?;
+        }
+        self.conn.execute_batch("COMMIT; PRAGMA foreign_keys = ON;")?;
+        Ok(())
+    }
+
     pub fn upsert_account(&self, kind: AccountKind, tenant_id: Option<&str>, username: &str) -> Result<i64> {
         self.conn.execute(
             "INSERT INTO accounts (kind, tenant_id, username) VALUES (?1, ?2, ?3)

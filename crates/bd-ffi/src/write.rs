@@ -169,7 +169,7 @@ impl Guard<'_> {
 
     fn free_name(&self, parent: &str, name: &str, except: Option<&str>) -> Result<()> {
         // System and temporary files (.DS_Store, ._x, ~$x…): never sent.
-        if is_ignored(name) || name.starts_with("._") {
+        if is_ignored(name) || name.starts_with("._") || crate::prefs::current().excludes(name) {
             return Err(WriteError::Ignored(name.to_owned()));
         }
         if let Some(p) = check_name(name) {

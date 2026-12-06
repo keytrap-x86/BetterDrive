@@ -5,6 +5,9 @@ mod host;
 mod i18n;
 #[cfg(all(target_os = "macos", feature = "mac-host"))]
 mod mac;
+mod migrate;
+#[cfg(windows)]
+mod onedrive_win;
 mod settings;
 mod state;
 mod view;
@@ -55,6 +58,22 @@ pub fn system_host() -> Result<Arc<dyn Host>, bool> {
         Ok(host) => Ok(host),
         Err(_) => Err(false),
     }
+}
+
+/// Helper mode of the Windows app: `--download-all <folder>` reads every file
+/// of the folder (which downloads it) and prints the bytes read. True when
+/// this was such a call and the process should exit.
+#[cfg(windows)]
+pub fn run_helper() -> bool {
+    let mut args = std::env::args().skip(1);
+    if args.next().as_deref() != Some(windows::DOWNLOAD_FLAG) {
+        return false;
+    }
+    if let Some(folder) = args.next() {
+        let (_, bytes) = bd_mount::read_everything(std::path::Path::new(&folder));
+        println!("{bytes}");
+    }
+    true
 }
 
 /// Was the app started by the system at sign-in (no window wanted)?
@@ -147,10 +166,10 @@ fn show_window(cx: &mut App) {
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
             None,
-            size(px(560.), px(760.)),
+            size(px(900.), px(660.)),
             cx,
         ))),
-        window_min_size: Some(size(px(480.), px(420.))),
+        window_min_size: Some(size(px(720.), px(480.))),
         ..TitleBar::window_options()
     };
     let opened = gpui_kit::open_window(options, cx, |window, cx| cx.new(|cx| MainView::new(state, window, cx)));

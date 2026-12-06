@@ -10,3 +10,17 @@
 mod engine;
 #[cfg(windows)]
 pub use engine::{is_registered, unregister, Config, Engine, Event, WriteFolder};
+
+/// Frees the disk space of the files of `folder` that are safely on OneDrive.
+/// Returns files and bytes freed.
+#[cfg(windows)]
+pub fn free_space(folder: &std::path::Path) -> (u64, u64) {
+    bd_cloudfiles::free_space(folder)
+}
+
+/// Reads every file of `folder`, which downloads those kept online only.
+/// For a helper process, never the one serving the folder.
+#[cfg(windows)]
+pub fn read_everything(folder: &std::path::Path) -> (u64, u64) {
+    bd_cloudfiles::read_everything(folder)
+}
