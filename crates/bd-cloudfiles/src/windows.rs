@@ -155,6 +155,30 @@ pub fn mount(path: &Path, presentation: &Presentation, root_id: &str, source: Ar
     })
 }
 
+/// Asks File Explorer to read a folder again, shortly after Windows has
+/// taken what was just given for it. Off the calling thread: Windows waits
+/// for the answer to its request.
+fn tell_shell(folder: PathBuf) {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::UI::Shell::{SHChangeNotify, SHCNE_UPDATEDIR, SHCNF_PATHW};
+    std::thread::spawn(move || {
+        let wide: Vec<u16> = folder.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+        // Twice: a large folder takes Windows a moment to finish.
+        for wait in [300, 1500] {
+            std::thread::sleep(std::time::Duration::from_millis(wait));
+            // SAFETY: a NUL-terminated path that lives through the call.
+            unsafe {
+                SHChangeNotify(
+                    SHCNE_UPDATEDIR as _,
+                    SHCNF_PATHW,
+                    wide.as_ptr().cast(),
+                    std::ptr::null(),
+                )
+            };
+        }
+    });
+}
+
 /// Is the folder of this presentation registered with Windows?
 pub fn is_registered(presentation: &Presentation) -> Result<bool, Error> {
     identity(presentation)?
@@ -781,6 +805,10 @@ impl SyncFilter for Filter {
                 return Err(CloudErrorKind::Unsuccessful);
             }
         }
+        // Explorer listed the folder before its content had its cloud
+        // state: without this it shows no status until the folder is
+        // opened again.
+        tell_shell(request.path());
         Ok(())
     }
 
