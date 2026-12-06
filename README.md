@@ -68,7 +68,7 @@ independent open-source project, not affiliated with Microsoft.
 | Free up space, download all | Yes | From Finder | Yes |
 | Status icons on files | Yes | Yes | No |
 | Installer | `BetterDrive-Setup.exe`, per user, silent install | Signed and notarised app | `.deb`, or an archive with a per-user installer |
-| Updates | Notified, one click to the release page | Installed by the app (Sparkle) | Notified, one click to the release page |
+| Updates | Installed by the app (checked against the release's SHA-256) | Installed by the app (Sparkle) | Installed by the app from the archive; the `.deb` is notified |
 | Stop the OneDrive client already there, reversible | Yes | Quit only: its login item is yours to switch off | Yes (the open source `onedrive` client's service) |
 | Code signing | Not signed yet | Developer ID, notarised | Not applicable |
 

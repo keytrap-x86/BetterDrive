@@ -312,6 +312,30 @@ impl Host for WindowsHost {
         true
     }
     fn check_updates(&self) {}
+    fn update_file(&self, version: &str) -> Option<String> {
+        let suffix = if cfg!(target_arch = "aarch64") { "-arm64" } else { "" };
+        Some(format!("BetterDrive-Setup-{version}{suffix}.exe"))
+    }
+    fn install_update(&self, file: &std::path::Path) -> Result<(), String> {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        const DETACHED: u32 = 0x0000_0200; // CREATE_NEW_PROCESS_GROUP
+                                           // Setup refuses to run while the app does: it starts a few seconds
+                                           // after the app has quit, replaces the files without a window and
+                                           // starts the new version in the background.
+        let run = format!(
+            r#"ping -n 6 127.0.0.1 >nul & "{}" /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /relaunch=--background"#,
+            file.display()
+        );
+        std::process::Command::new("cmd")
+            .raw_arg("/d /c \"")
+            .raw_arg(&run)
+            .raw_arg("\"")
+            .creation_flags(CREATE_NO_WINDOW | DETACHED)
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
 
     fn launch_at_login(&self) -> bool {
         RegKey::predef(HKEY_CURRENT_USER)

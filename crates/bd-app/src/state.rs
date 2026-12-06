@@ -196,6 +196,8 @@ pub struct AppState {
     pub on_demand_actions: bool,
     /// A newer version found on the releases page.
     pub new_version: Option<SharedString>,
+    /// An update is being downloaded or installed.
+    updating: bool,
     pub manual_updates: bool,
     /// When the person was last told that syncing is paused.
     paused_notice: Option<std::time::Instant>,
@@ -411,6 +413,7 @@ impl AppState {
             setup: SetupChoices::default(),
             on_demand_actions: host.on_demand_actions(),
             new_version: None,
+            updating: false,
             manual_updates: host.manual_updates(),
             paused_notice: None,
             host,
@@ -451,14 +454,15 @@ impl AppState {
         this.update_menu_labels();
         this.update_menu();
         this.load_account(cx);
-        // Where the host does not update the app itself: look once a day.
+        // Where the host does not update the app itself: look at start,
+        // then every six hours.
         if this.host.manual_updates() && !secondary {
             cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| loop {
                 cx.background_executor().timer(Duration::from_secs(60)).await;
                 if this.update(cx, |this, cx| this.look_for_update(false, cx)).is_err() {
                     break;
                 }
-                cx.background_executor().timer(Duration::from_secs(24 * 3600)).await;
+                cx.background_executor().timer(Duration::from_secs(6 * 3600)).await;
             })
             .detach();
         }
@@ -650,6 +654,7 @@ impl AppState {
             setup: SetupChoices::default(),
             on_demand_actions: true,
             new_version: None,
+            updating: false,
             manual_updates: false,
             paused_notice: None,
             host,
@@ -1508,7 +1513,9 @@ impl AppState {
     /// person clicked, so the answer is shown either way and the page opens.
     fn look_for_update(&mut self, asked: bool, cx: &mut Context<Self>) {
         let Some(bridge) = self.bridge.clone() else { return };
-        let current = self.version.to_string();
+        // `BD_VERSION=0.1.0` makes this copy take itself for an older one,
+        // to try an update without waiting for the next release.
+        let current = std::env::var("BD_VERSION").unwrap_or_else(|_| self.version.to_string());
         cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
             let reply = cx
                 .background_spawn(async move { call(&bridge, "latest_release", json!({ "repo": crate::REPOSITORY })) })
@@ -1519,16 +1526,34 @@ impl AppState {
                         let version = release["version"].as_str().unwrap_or_default().to_string();
                         if bd_ffi::is_newer(&version, &current) {
                             let line = t!("status.update_available", version = version).into_owned();
-                            if asked {
-                                if let Some(page) = release["page"].as_str() {
-                                    cx.open_url(page);
+                            // The file this copy can install by itself, with
+                            // the checksum its release publishes.
+                            let file = this.host.update_file(&version).and_then(|name| {
+                                let asset = release["assets"]
+                                    .as_array()?
+                                    .iter()
+                                    .find(|a| a["name"] == name.as_str())?;
+                                Some((
+                                    name,
+                                    asset["url"].as_str()?.to_owned(),
+                                    asset["digest"].as_str()?.to_owned(),
+                                ))
+                            });
+                            this.new_version = Some(version.clone().into());
+                            match file {
+                                Some(file) => this.install_update(version, file, asked, cx),
+                                None => {
+                                    if asked {
+                                        if let Some(page) = release["page"].as_str() {
+                                            cx.open_url(page);
+                                        }
+                                    } else {
+                                        this.host.notify("BetterDrive", &line);
+                                    }
+                                    if !this.busy {
+                                        this.status = Status::info(line);
+                                    }
                                 }
-                            } else if this.new_version.as_deref() != Some(version.as_str()) {
-                                this.host.notify("BetterDrive", &line);
-                            }
-                            this.new_version = Some(version.into());
-                            if !this.busy {
-                                this.status = Status::info(line);
                             }
                         } else if asked && !this.busy {
                             this.status = Status::info(t!("status.up_to_date"));
@@ -1538,6 +1563,68 @@ impl AppState {
                     Err(_) => {}
                 }
                 cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Downloads the new version, checks it, then installs it and restarts
+    /// the app. Not asked for by a click: waits until nothing is in progress.
+    fn install_update(
+        &mut self,
+        version: String,
+        (name, url, digest): (String, String, String),
+        asked: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(bridge) = self.bridge.clone() else { return };
+        if self.updating {
+            return;
+        }
+        self.updating = true;
+        if !self.busy {
+            self.status = Status::info(t!("status.update_downloading", version = version.clone()));
+        }
+        cx.notify();
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let request = json!({ "repo": crate::REPOSITORY, "name": name, "url": url, "digest": digest });
+            let downloaded = cx
+                .background_spawn(async move { call(&bridge, "download_update", request) })
+                .await
+                .and_then(|reply| {
+                    reply["path"]
+                        .as_str()
+                        .map(std::path::PathBuf::from)
+                        .ok_or_else(|| t!("error.engine_unavailable").into_owned())
+                });
+            // Transfers in progress are left to finish, for up to an hour.
+            if downloaded.is_ok() && !asked {
+                for _ in 0..360 {
+                    let quiet = bd_activity::snapshot().running.is_empty();
+                    if quiet && this.update(cx, |this, _| !this.busy).unwrap_or(true) {
+                        break;
+                    }
+                    cx.background_executor().timer(Duration::from_secs(10)).await;
+                }
+            }
+            let _ = this.update(cx, |this, cx| {
+                let installed = downloaded.and_then(|file| this.host.install_update(&file));
+                match installed {
+                    Ok(()) => {
+                        let line = t!("status.update_installing", version = version).into_owned();
+                        this.host.notify("BetterDrive", &line);
+                        this.status = Status::info(line);
+                        cx.notify();
+                        cx.quit();
+                    }
+                    Err(e) => {
+                        this.updating = false;
+                        if asked && !this.busy {
+                            this.status = Status::error(e);
+                        }
+                        cx.notify();
+                    }
+                }
             });
         })
         .detach();

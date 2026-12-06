@@ -138,6 +138,16 @@ pub trait Host: Send + Sync + 'static {
         false
     }
     fn check_updates(&self);
+    /// The file of a release this copy of the app can install by itself;
+    /// `None` where the person installs updates (a system package).
+    fn update_file(&self, _version: &str) -> Option<String> {
+        None
+    }
+    /// Installs a downloaded update and starts the new version. The app
+    /// quits right after this returns `Ok`.
+    fn install_update(&self, _file: &std::path::Path) -> Result<(), String> {
+        Err(rust_i18n::t!("error.not_on_this_system").into_owned())
+    }
 
     fn launch_at_login(&self) -> bool;
     /// Returns the state actually in force after the request.

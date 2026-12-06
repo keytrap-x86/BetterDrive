@@ -3,6 +3,8 @@ status:
   renaming_folder: "Changement du nom du dossier…"
   folder_renamed: "Le dossier s’appelle maintenant %{name}."
   update_available: "La version %{version} est disponible."
+  update_downloading: "Téléchargement de la version %{version}…"
+  update_installing: "Installation de la version %{version} : BetterDrive redémarre tout seul"
   up_to_date: "BetterDrive est à jour."
   ready: "Prêt."
   connected: "Connecté à OneDrive."

@@ -88,7 +88,8 @@ Root: HKCU; Subkey: "Software\Classes\Directory\shell\BetterDrive.ViewOnline"; F
 
 [Run]
 ; After a silent install too: the person finds BetterDrive running, ready to set up.
-Filename: "{app}\BetterDrive.exe"; Description: "{cm:LaunchProgram,BetterDrive}"; Flags: nowait postinstall
+; An update the app installs by itself passes /relaunch=--background: no window.
+Filename: "{app}\BetterDrive.exe"; Parameters: "{param:relaunch}"; Description: "{cm:LaunchProgram,BetterDrive}"; Flags: nowait postinstall
 
 [UninstallRun]
 ; SharePoint's "Sync" links go back to the program that had them before.

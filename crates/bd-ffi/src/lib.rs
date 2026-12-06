@@ -22,6 +22,7 @@
 //! everywhere as long as no write folder is chosen.
 //! - `write_scope`                   → {id, path} or null
 //! - `web_url`  {path}              → {url}: the item on the OneDrive website
+//! - `download_update` {repo, name, url, digest} → {path}: a release file, checked against its published SHA-256
 //! - `library_drive` {link}       → {driveId}: the drive of the library a SharePoint "Sync" link names
 //! - `share_link` {path}            → {url, scope}: a view-only link (organization on a work account)
 //! - `set_write_scope` {path?}       → chooses the write folder by its path; without a path, read-only
@@ -192,6 +193,15 @@ enum Request {
     WebUrl {
         path: String,
     },
+    /// Downloads a file of a release into the data folder and checks it
+    /// against the SHA-256 the release publishes for it.
+    #[serde(rename = "download_update")]
+    DownloadUpdate {
+        repo: String,
+        name: String,
+        url: String,
+        digest: String,
+    },
     /// The drive of the SharePoint library a "Sync" link names, as this account sees it.
     #[serde(rename = "library_drive")]
     LibraryDrive {
@@ -348,6 +358,12 @@ impl Bridge {
                     .map_err(|e| Failure::new("network", e))?;
                 return Ok(json!({ "url": url }));
             }
+            Request::DownloadUpdate {
+                repo,
+                name,
+                url,
+                digest,
+            } => return self.download_update(&repo, &name, &url, &digest),
             Request::LibraryDrive { link } => {
                 let link = library::parse(&link).ok_or_else(|| Failure::new("bad_request", "not a sync link"))?;
                 // Asked as the account itself, whatever drive this folder serves.
@@ -400,6 +416,7 @@ impl Bridge {
             | Request::WebUrl { .. }
             | Request::ShareLink { .. }
             | Request::LibraryDrive { .. }
+            | Request::DownloadUpdate { .. }
             | Request::Progress
             | Request::Account { .. } => {
                 unreachable!("handled above")
@@ -889,7 +906,7 @@ impl Bridge {
             .as_array()
             .map(|list| {
                 list.iter()
-                    .map(|a| json!({ "name": a["name"], "url": a["browser_download_url"] }))
+                    .map(|a| json!({ "name": a["name"], "url": a["browser_download_url"], "digest": a["digest"] }))
                     .collect()
             })
             .unwrap_or_default();
@@ -898,6 +915,58 @@ impl Bridge {
             "page": release["html_url"],
             "assets": assets,
         }))
+    }
+
+    /// Fetches one file of a release of `repo` into `updates/` of the app's
+    /// data folder. Only a file of that repository's releases, and only if
+    /// its content has the SHA-256 the release gives for it.
+    fn download_update(&self, repo: &str, name: &str, url: &str, digest: &str) -> Reply {
+        use sha2::Digest as _;
+        let from_releases = url.to_lowercase().starts_with(&format!(
+            "https://github.com/{}/releases/download/",
+            repo.to_lowercase()
+        ));
+        let plain_name = !name.is_empty()
+            && name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+            && !name.starts_with('.');
+        let wanted = digest.strip_prefix("sha256:").unwrap_or_default().to_lowercase();
+        if !from_releases || !plain_name || wanted.len() != 64 {
+            return Err(Failure::new("bad_request", "not a checkable file of the releases"));
+        }
+        let fetched: Result<Vec<u8>, reqwest::Error> = self.runtime.block_on(async {
+            let bytes = reqwest::Client::builder()
+                .user_agent("BetterDrive")
+                .connect_timeout(std::time::Duration::from_secs(30))
+                .timeout(std::time::Duration::from_secs(900))
+                .build()?
+                .get(url)
+                .send()
+                .await?
+                .error_for_status()?
+                .bytes()
+                .await?;
+            Ok(bytes.to_vec())
+        });
+        let bytes = fetched.map_err(|e| Failure::new("network", e))?;
+        let found: String = sha2::Sha256::digest(&bytes)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        if found != wanted {
+            return Err(Failure::new(
+                "internal",
+                "the downloaded update is not the published file",
+            ));
+        }
+        let dir = profiles::shared_dir(&self.data_dir).join("updates");
+        // Earlier downloads are of no use any more.
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).map_err(|e| Failure::new("internal", e))?;
+        let path = dir.join(name);
+        std::fs::write(&path, &bytes).map_err(|e| Failure::new("internal", e))?;
+        Ok(json!({ "path": path }))
     }
 
     /// Owner and storage. The last answer is kept in a file, shown while

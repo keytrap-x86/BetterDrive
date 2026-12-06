@@ -338,6 +338,44 @@ impl Host for LinuxHost {
         true
     }
     fn check_updates(&self) {}
+    fn update_file(&self, _version: &str) -> Option<String> {
+        // Installed for this person from the archive: the app can replace
+        // itself. A system package is updated by the system.
+        let exe = std::env::current_exe().ok()?;
+        let home = dirs::home_dir()?;
+        exe.starts_with(&home)
+            .then(|| "BetterDrive-linux-x86_64.tar.gz".to_owned())
+    }
+    fn install_update(&self, file: &std::path::Path) -> Result<(), String> {
+        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        let dir = file.parent().ok_or("no folder")?.join("unpacked");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let run = |command: &mut std::process::Command| match command.status() {
+            Ok(status) if status.success() => Ok(()),
+            Ok(status) => Err(format!("{command:?}: {status}")),
+            Err(e) => Err(e.to_string()),
+        };
+        run(std::process::Command::new("tar")
+            .arg("-xzf")
+            .arg(file)
+            .arg("-C")
+            .arg(&dir))?;
+        run(std::process::Command::new("sh")
+            .arg(dir.join("BetterDrive").join("install.sh"))
+            .stdout(std::process::Stdio::null()))?;
+        // The new version starts once this one has quit.
+        std::process::Command::new("sh")
+            .arg("-c")
+            .arg("sleep 4; exec \"$0\" --background")
+            .arg(exe)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
 
     fn launch_at_login(&self) -> bool {
         Self::autostart_file().is_some_and(|file| file.is_file())
