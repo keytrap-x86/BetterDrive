@@ -3,6 +3,17 @@
 What changed in each version of BetterDrive. The release notes on GitHub are
 taken from this file.
 
+## [0.1.7]
+
+### Fixed
+- Windows: the app starts on a fresh Windows. It no longer needs the
+  Microsoft C runtime (VCRUNTIME140.dll) to be installed.
+- Windows: folders are filled in the background before they are opened
+  (names, sizes and dates only), so the Status column and the cloud icons
+  show on the first visit.
+- "Quit BetterDrive" closes the window at once, even while a large folder is
+  being read.
+
 ## [0.1.6]
 
 ### Added
