@@ -41,7 +41,9 @@ pub fn parse_config(text: &str) -> ClientConfig {
         if line.starts_with('#') {
             continue;
         }
-        let Some((key, value)) = line.split_once('=') else { continue };
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
         let value = value.trim().trim_matches('"');
         match key.trim() {
             "sync_dir" => config.sync_dir = Some(value.to_owned()),

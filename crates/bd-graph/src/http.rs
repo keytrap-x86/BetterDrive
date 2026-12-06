@@ -298,6 +298,24 @@ impl GraphClient {
         Ok((item, children))
     }
 
+    /// The address of an item on the OneDrive website.
+    pub async fn web_url(&self, id: &str) -> Result<String> {
+        let body = self.get(&format!("{}?$select=webUrl", self.item_url(id))).await?;
+        let v: serde_json::Value = serde_json::from_slice(&body)?;
+        Ok(v["webUrl"].as_str().unwrap_or_default().to_owned())
+    }
+
+    /// A link that lets others view an item, never change it. OneDrive
+    /// gives back the same link when one of this kind already exists.
+    /// `scope` is `organization` (people of the tenant) or `anonymous`.
+    pub async fn view_link(&self, id: &str, scope: &str) -> Result<String> {
+        let url = format!("{}/createLink", self.item_url(id));
+        let body = serde_json::json!({ "type": "view", "scope": scope });
+        let resp = self.send(true, || self.http.post(&url).json(&body)).await?;
+        let v: serde_json::Value = serde_json::from_slice(&resp.bytes().await?)?;
+        Ok(v["link"]["webUrl"].as_str().unwrap_or_default().to_owned())
+    }
+
     fn item_url(&self, id: &str) -> String {
         format!("{}/items/{}", self.drive_path(), encode(id))
     }

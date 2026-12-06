@@ -1,13 +1,15 @@
 //! BetterDrive window, written with GPUI (GPUI Kit). The engine is called
 //! directly; system services go through [`Host`].
 
+#[cfg(windows)]
+mod explorer_win;
 mod host;
 mod i18n;
+#[cfg(target_os = "linux")]
+mod linux;
 #[cfg(all(target_os = "macos", feature = "mac-host"))]
 mod mac;
 mod migrate;
-#[cfg(target_os = "linux")]
-mod linux;
 #[cfg(target_os = "linux")]
 mod onedrive_linux;
 #[cfg(windows)]
@@ -78,18 +80,28 @@ pub fn system_host() -> Result<Arc<dyn Host>, bool> {
     }
 }
 
-/// Helper mode of the Windows app: `--download-all <folder>` reads every file
-/// of the folder (which downloads it) and prints the bytes read. True when
-/// this was such a call and the process should exit.
+/// Helper modes of the Windows app. `--download-all <folder>` reads every
+/// file of the folder (which downloads it) and prints the bytes read;
+/// `--copy-link <item>` and `--view-online <item>` are the entries of
+/// Explorer's menu. True when this was such a call and the process should exit.
 #[cfg(windows)]
 pub fn run_helper() -> bool {
     let mut args = std::env::args().skip(1);
-    if args.next().as_deref() != Some(windows::DOWNLOAD_FLAG) {
-        return false;
-    }
-    if let Some(folder) = args.next() {
-        let (_, bytes) = bd_mount::read_everything(std::path::Path::new(&folder));
-        println!("{bytes}");
+    let flag = args.next().unwrap_or_default();
+    let target = args.next().map(std::path::PathBuf::from);
+    match flag.as_str() {
+        windows::DOWNLOAD_FLAG => {
+            if let Some(folder) = target {
+                let (_, bytes) = bd_mount::read_everything(&folder);
+                println!("{bytes}");
+            }
+        }
+        explorer_win::COPY_LINK_FLAG | explorer_win::VIEW_ONLINE_FLAG => {
+            if let Some(item) = target {
+                explorer_win::run(&flag, &item);
+            }
+        }
+        _ => return false,
     }
     true
 }
@@ -114,7 +126,19 @@ struct Assets;
 // Icons the window uses beyond the default set of GPUI Kit.
 gpui_kit::assets::icon_assets!(
     ExtraIcons,
-    [UserRound, Timer, Lock, LockOpen, Power, SunMoon, Languages, Activity, Trash]
+    [
+        UserRound,
+        Timer,
+        Lock,
+        LockOpen,
+        Power,
+        SunMoon,
+        Languages,
+        Activity,
+        Trash,
+        Link,
+        HardDriveDownload
+    ]
 );
 
 impl AssetSource for Assets {

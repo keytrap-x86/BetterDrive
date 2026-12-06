@@ -33,7 +33,7 @@ bd-mount = { path = "../bd-mount" }
 dirs = "5"
 tray-icon = "0.28"
 winreg = "0.56"
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Threading", "Win32_Security", "Win32_System_Diagnostics_ToolHelp"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Threading", "Win32_Security", "Win32_System_Diagnostics_ToolHelp", "Win32_System_DataExchange", "Win32_System_Memory"] }
 notify-rust = "4"
 
 [target.'cfg(target_os = "linux")'.dependencies]

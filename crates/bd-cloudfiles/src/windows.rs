@@ -291,6 +291,10 @@ fn in_sync(path: &Path) -> bool {
 /// Files changed here and not sent, and files in use, are left alone.
 /// Returns how many files were freed and their bytes.
 pub fn free_space(root: &Path) -> (u64, u64) {
+    // One file, from its menu.
+    if root.is_file() {
+        return free_file(root).map_or((0, 0), |bytes| (1, bytes));
+    }
     let mut freed = (0, 0);
     let mut folders = vec![root.to_owned()];
     while let Some(dir) = folders.pop() {
@@ -305,35 +309,38 @@ pub fn free_space(root: &Path) -> (u64, u64) {
             let path = child.path();
             if path.is_dir() {
                 folders.push(path);
-                continue;
-            }
-            let Some(info) = Placeholder::open(&path).ok().and_then(|p| p.info().ok().flatten()) else {
-                continue;
-            };
-            let on_disk = info.on_disk_data_size().max(0) as u64;
-            if info.blob().is_empty() || !info.is_in_sync() || on_disk == 0 {
-                continue;
-            }
-            let blob = info.blob().to_vec();
-            let emptied = Placeholder::options()
-                .exclusive()
-                .write_access()
-                .open(&path)
-                .and_then(|mut placeholder| {
-                    let options = UpdateOptions::default()
-                        .blob(&blob)
-                        .dehydrate()
-                        .mark_in_sync()
-                        .update_if_in_sync();
-                    placeholder.update(options, None).map(|_| ())
-                });
-            if emptied.is_ok() {
+            } else if let Some(bytes) = free_file(&path) {
                 freed.0 += 1;
-                freed.1 += on_disk;
+                freed.1 += bytes;
             }
         }
     }
     freed
+}
+
+/// Removes the content of one file that is safely in the source. Returns the
+/// bytes freed, `None` when the file was left as it is.
+fn free_file(path: &Path) -> Option<u64> {
+    let info = Placeholder::open(path).ok().and_then(|p| p.info().ok().flatten())?;
+    let on_disk = info.on_disk_data_size().max(0) as u64;
+    if info.blob().is_empty() || !info.is_in_sync() || on_disk == 0 {
+        return None;
+    }
+    let blob = info.blob().to_vec();
+    Placeholder::options()
+        .exclusive()
+        .write_access()
+        .open(path)
+        .and_then(|mut placeholder| {
+            let options = UpdateOptions::default()
+                .blob(&blob)
+                .dehydrate()
+                .mark_in_sync()
+                .update_if_in_sync();
+            placeholder.update(options, None).map(|_| ())
+        })
+        .ok()
+        .map(|()| on_disk)
 }
 
 /// Removes an item that is gone from the source, keeping anything that only

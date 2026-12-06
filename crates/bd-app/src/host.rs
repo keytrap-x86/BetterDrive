@@ -77,6 +77,15 @@ pub trait Host: Send + Sync + 'static {
     fn free_space(&self) -> Result<u64, String> {
         Err(rust_i18n::t!("error.not_on_this_system").into_owned())
     }
+    /// Can the local copy of one file be removed ([`Host::free_file`])?
+    fn frees_files(&self) -> bool {
+        false
+    }
+    /// Removes the local copy of one file that is safely on OneDrive.
+    /// Returns the bytes freed (0: nothing to free, or the file is in use).
+    fn free_file(&self, _path: &std::path::Path) -> Result<u64, String> {
+        Err(rust_i18n::t!("error.not_on_this_system").into_owned())
+    }
     /// Downloads every file of the folder. May take very long.
     fn download_all(&self) -> Result<u64, String> {
         Err(rust_i18n::t!("error.not_on_this_system").into_owned())
@@ -160,6 +169,13 @@ impl Host for StubHost {
     }
     fn set_folder(&self, _: bool) -> Result<(), String> {
         Err(rust_i18n::t!("error.folder_unavailable").into_owned())
+    }
+    fn frees_files(&self) -> bool {
+        cfg!(target_os = "windows")
+    }
+    fn folder_path(&self) -> Option<PathBuf> {
+        // For the demo window: the menus of the activity page need a folder.
+        Some(self.data_dir.join("folder"))
     }
     fn folder_name(&self) -> Option<String> {
         // Where the installed app lets the person choose it.

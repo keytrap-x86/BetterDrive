@@ -179,7 +179,11 @@ impl LinuxHost {
     }
 
     fn autostart_file() -> Option<PathBuf> {
-        Some(dirs::config_dir()?.join("autostart").join(format!("{DESKTOP_ID}.desktop")))
+        Some(
+            dirs::config_dir()?
+                .join("autostart")
+                .join(format!("{DESKTOP_ID}.desktop")),
+        )
     }
 
     fn update_tray(&self, change: impl FnOnce(&mut Tray)) {
@@ -258,7 +262,9 @@ impl Host for LinuxHost {
     }
     fn free_space(&self) -> Result<u64, String> {
         let engine = self.engine.lock().map_err(|_| "engine unavailable".to_string())?;
-        let engine = engine.as_ref().ok_or_else(|| t!("error.folder_unavailable").into_owned())?;
+        let engine = engine
+            .as_ref()
+            .ok_or_else(|| t!("error.folder_unavailable").into_owned())?;
         Ok(engine.free_space().1)
     }
     fn download_all(&self) -> Result<u64, String> {

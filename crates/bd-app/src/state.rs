@@ -159,6 +159,10 @@ pub struct AppState {
     /// Folder where writes are allowed (`None`: read-only everywhere).
     pub write_scope: Option<SharedString>,
     pub refusals: Vec<Refusal>,
+    /// What a file's menu just did ("Link copied"), shown for a few seconds.
+    pub notice: Option<Status>,
+    /// Can the local copy of one file be removed from its menu?
+    pub frees_files: bool,
     /// What is in progress and what happened lately.
     pub activity: bd_activity::Snapshot,
     pub folder_enabled: Option<bool>,
@@ -327,6 +331,8 @@ impl AppState {
             last_sync: None,
             write_scope: None,
             refusals: Vec::new(),
+            notice: None,
+            frees_files: host.frees_files(),
             activity: bd_activity::snapshot(),
             folder_enabled: host.folder_enabled(),
             folder_name: host.folder_name().map(Into::into),
@@ -502,6 +508,8 @@ impl AppState {
                 refusal("2", "01:20:11", "create_file", "report?.txt", "bad_name"),
                 refusal("1", "01:19:02", "move", "Notes", "out_of_scope"),
             ],
+            notice: None,
+            frees_files: host.frees_files(),
             activity: demo_activity(),
             folder_enabled: Some(true),
             folder_name: host.folder_name().map(Into::into),
@@ -1080,6 +1088,107 @@ impl AppState {
                 t!("status.setup_done").into_owned()
             },
         );
+    }
+
+    /// Where an item of OneDrive is on this computer.
+    pub fn local_path(&self, what: &str) -> Option<std::path::PathBuf> {
+        let mut path = self.host.folder_path()?;
+        path.extend(what.split('/').filter(|part| !part.is_empty()));
+        Some(path)
+    }
+
+    /// Says what a file's menu did, for a few seconds.
+    fn tell(&mut self, notice: Status, cx: &mut Context<Self>) {
+        let text = notice.text.clone();
+        self.notice = Some(notice);
+        cx.notify();
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            cx.background_executor().timer(Duration::from_secs(5)).await;
+            let _ = this.update(cx, |this, cx| {
+                // A later notice stays its own five seconds.
+                if this.notice.as_ref().is_some_and(|shown| shown.text == text) {
+                    this.notice = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Opens a file or a folder of the BetterDrive folder.
+    pub fn open_item(&mut self, what: &str, cx: &mut Context<Self>) {
+        if let Some(path) = self.local_path(what) {
+            cx.open_with_system(&path);
+        }
+    }
+
+    /// Shows an item in the file manager.
+    pub fn reveal_item(&mut self, what: &str, cx: &mut Context<Self>) {
+        if let Some(path) = self.local_path(what) {
+            cx.reveal_path(&path);
+        }
+    }
+
+    pub fn copy_item_path(&mut self, what: &str, cx: &mut Context<Self>) {
+        if let Some(path) = self.local_path(what) {
+            cx.write_to_clipboard(ClipboardItem::new_string(path.display().to_string()));
+            self.tell(Status::info(t!("item.path_copied")), cx);
+        }
+    }
+
+    /// Asks the engine for an address of the item, off the main thread.
+    fn item_address(
+        &mut self,
+        op: &'static str,
+        what: &str,
+        cx: &mut Context<Self>,
+        then: impl FnOnce(&mut Self, String, &mut Context<Self>) + 'static,
+    ) {
+        let Some(bridge) = self.bridge.clone() else {
+            return self.tell(Status::error(t!("error.engine_unavailable")), cx);
+        };
+        let path = what.to_owned();
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let reply = cx
+                .background_spawn(async move { call(&bridge, op, json!({ "path": path })) })
+                .await;
+            let _ = this.update(cx, |this, cx| match reply {
+                Ok(reply) => then(this, reply["url"].as_str().unwrap_or_default().to_owned(), cx),
+                Err(e) => this.tell(Status::error(e), cx),
+            });
+        })
+        .detach();
+    }
+
+    /// Opens the item on the OneDrive website.
+    pub fn view_online(&mut self, what: &str, cx: &mut Context<Self>) {
+        self.item_address("web_url", what, cx, |_, url, cx| cx.open_url(&url));
+    }
+
+    /// Puts a view-only sharing link of the item in the clipboard.
+    pub fn copy_share_link(&mut self, what: &str, cx: &mut Context<Self>) {
+        self.item_address("share_link", what, cx, |this, url, cx| {
+            cx.write_to_clipboard(ClipboardItem::new_string(url));
+            this.tell(Status::info(t!("item.link_copied")), cx);
+        });
+    }
+
+    /// Removes the local copy of one file; it downloads again when opened.
+    pub fn free_item(&mut self, what: &str, cx: &mut Context<Self>) {
+        let Some(path) = self.local_path(what) else { return };
+        let host = self.host.clone();
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let freed = cx.background_spawn(async move { host.free_file(&path) }).await;
+            let _ = this.update(cx, |this, cx| {
+                let notice = match freed {
+                    Ok(0) => Status::info(t!("item.nothing_to_free")),
+                    Ok(bytes) => Status::info(t!("item.freed", size = human_size(bytes))),
+                    Err(e) => Status::error(e),
+                };
+                this.tell(notice, cx);
+            });
+        })
+        .detach();
     }
 
     pub fn clear_activity(&mut self, cx: &mut Context<Self>) {

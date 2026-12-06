@@ -9,6 +9,7 @@ use gpui_kit::component::{
     checkbox::Checkbox,
     h_flex,
     input::{Input, InputEvent, InputState},
+    menu::{ContextMenuExt, DropdownMenu, PopupMenu, PopupMenuItem},
     progress::Progress,
     scroll::ScrollableElement as _,
     spinner::Spinner,
@@ -202,6 +203,75 @@ fn divider(palette: Palette) -> Div {
 fn typed_limit(value: &str) -> Option<u64> {
     let digits: String = value.chars().filter(|c| !c.is_whitespace()).collect();
     digits.parse::<u64>().ok().filter(|&n| n > 0 && n <= 10_000_000)
+}
+
+/// What can be done with one item of OneDrive, from a row that names it.
+#[derive(Clone)]
+struct ItemMenu {
+    state: Entity<AppState>,
+    /// The item's path in OneDrive.
+    what: SharedString,
+    /// False once the item is gone (deleted): only its path is left to copy.
+    exists: bool,
+    file_manager: &'static str,
+    frees_files: bool,
+}
+
+impl ItemMenu {
+    fn fill(&self, menu: PopupMenu) -> PopupMenu {
+        let entry =
+            |label: std::borrow::Cow<'_, str>, icon: IconName, act: fn(&mut AppState, &str, &mut Context<AppState>)| {
+                let (state, what) = (self.state.clone(), self.what.clone());
+                PopupMenuItem::new(text(label))
+                    .icon(icon)
+                    .on_click(move |_, _, cx| state.update(cx, |s, cx| act(s, &what, cx)))
+            };
+        if !self.exists {
+            return menu.item(entry(t!("item.copy_path"), IconName::Copy, |s, what, cx| {
+                s.copy_item_path(what, cx)
+            }));
+        }
+        let menu = menu
+            .item(entry(t!("item.open"), IconName::ExternalLink, |s, what, cx| {
+                s.open_item(what, cx)
+            }))
+            .item(entry(
+                t!("item.reveal", app = self.file_manager),
+                IconName::FolderOpen,
+                |s, what, cx| s.reveal_item(what, cx),
+            ))
+            .item(entry(t!("item.copy_path"), IconName::Copy, |s, what, cx| {
+                s.copy_item_path(what, cx)
+            }))
+            .separator()
+            .item(entry(t!("item.view_online"), IconName::Globe, |s, what, cx| {
+                s.view_online(what, cx)
+            }))
+            .item(entry(t!("item.copy_link"), IconName::Link, |s, what, cx| {
+                s.copy_share_link(what, cx)
+            }));
+        if !self.frees_files {
+            return menu;
+        }
+        menu.separator()
+            .item(entry(t!("item.free"), IconName::HardDriveDownload, |s, what, cx| {
+                s.free_item(what, cx)
+            }))
+    }
+
+    /// The "…" button of a row.
+    fn button(&self, id: SharedString) -> impl IntoElement {
+        let menu = self.clone();
+        Button::new(id)
+            .ghost()
+            .xsmall()
+            .icon(Icon::new(IconName::Ellipsis))
+            .tooltip(text(t!(
+                "item.more",
+                name = self.what.rsplit('/').next().unwrap_or_default()
+            )))
+            .dropdown_menu(move |popup, _, _| menu.fill(popup))
+    }
 }
 
 impl MainView {
@@ -1109,6 +1179,17 @@ impl MainView {
             Kind::Throttled => IconName::Timer,
         };
 
+        let item_menu = {
+            let (state, file_manager, frees_files) = (self.state.clone(), state.file_manager, state.frees_files);
+            move |what: &str, exists: bool| ItemMenu {
+                state: state.clone(),
+                what: SharedString::from(what.to_owned()),
+                exists,
+                file_manager,
+                frees_files,
+            }
+        };
+        let notice = state.notice.clone();
         let mut now = card(palette);
         let mut lines = 0;
         let mut add = |card: Div, line: AnyElement| {
@@ -1183,12 +1264,13 @@ impl MainView {
             } else {
                 SharedString::from(task.what.clone())
             };
-            let mut line = v_flex().child(row(
-                icon_of(task.kind),
-                title,
-                detail(explanation, palette.muted),
-                palette,
-            ));
+            let menu = (!task.what.is_empty()).then(|| item_menu(&task.what, true));
+            let mut line = v_flex().child(
+                row(icon_of(task.kind), title, detail(explanation, palette.muted), palette).children(
+                    menu.as_ref()
+                        .map(|menu| menu.button(format!("task-menu-{}", task.id).into())),
+                ),
+            );
             if task.total > 0 && matches!(task.kind, Kind::Download | Kind::Upload) {
                 line = line.child(
                     div().pl(px(58.)).pr_4().pb_3().child(
@@ -1198,7 +1280,16 @@ impl MainView {
                     ),
                 );
             }
-            now = add(now, line.into_any_element());
+            now = add(
+                now,
+                match menu {
+                    Some(menu) => line
+                        .id(SharedString::from(format!("task-{}", task.id)))
+                        .context_menu(move |popup, _, _| menu.fill(popup))
+                        .into_any_element(),
+                    None => line.into_any_element(),
+                },
+            );
         }
         if lines == 0 {
             now = now.child(
@@ -1245,33 +1336,46 @@ impl MainView {
                 said.into_owned()
             };
             let tint = if wrong { palette.danger } else { palette.muted };
-            recent = recent.when(index > 0, |card| card.child(divider(palette))).child(
-                h_flex()
-                    .px_4()
-                    .py_2()
-                    .gap_3()
-                    .items_start()
-                    .child(
-                        div()
-                            .w(px(74.))
-                            .flex_none()
-                            .text_xs()
-                            .font_family("monospace")
-                            .text_color(palette.muted)
-                            .mt_0p5()
-                            .child(when),
-                    )
-                    .child(Icon::new(icon_of(past.kind)).small().text_color(tint).mt_0p5())
-                    .child(
-                        v_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .when(!past.what.is_empty(), |column| {
-                                column.child(div().text_sm().child(SharedString::from(past.what.clone())))
-                            })
-                            .child(div().text_xs().text_color(tint).child(said)),
-                    ),
-            );
+            let menu = (!past.what.is_empty())
+                .then(|| item_menu(&past.what, !matches!(past.kind, Kind::Delete | Kind::RemoteDeleted)));
+            let entry = h_flex()
+                .px_4()
+                .py_2()
+                .gap_3()
+                .items_start()
+                .child(
+                    div()
+                        .w(px(74.))
+                        .flex_none()
+                        .text_xs()
+                        .font_family("monospace")
+                        .text_color(palette.muted)
+                        .mt_0p5()
+                        .child(when),
+                )
+                .child(Icon::new(icon_of(past.kind)).small().text_color(tint).mt_0p5())
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .when(!past.what.is_empty(), |column| {
+                            column.child(div().text_sm().child(SharedString::from(past.what.clone())))
+                        })
+                        .child(div().text_xs().text_color(tint).child(said)),
+                )
+                .children(
+                    menu.as_ref()
+                        .map(|menu| menu.button(format!("past-menu-{index}").into())),
+                );
+            recent = recent
+                .when(index > 0, |card| card.child(divider(palette)))
+                .child(match menu {
+                    Some(menu) => entry
+                        .id(SharedString::from(format!("past-{index}")))
+                        .context_menu(move |popup, _, _| menu.fill(popup))
+                        .into_any_element(),
+                    None => entry.into_any_element(),
+                });
         }
         if activity.recent.is_empty() {
             recent = recent.child(
@@ -1295,10 +1399,31 @@ impl MainView {
                 )
             },
         );
-        vec![
+        let mut sections = Vec::new();
+        if let Some(notice) = notice {
+            sections.push(
+                h_flex()
+                    .px_1()
+                    .gap_1p5()
+                    .text_sm()
+                    .text_color(if notice.failed { palette.danger } else { palette.success })
+                    .child(
+                        Icon::new(if notice.failed {
+                            IconName::CircleAlert
+                        } else {
+                            IconName::CircleCheck
+                        })
+                        .small(),
+                    )
+                    .child(notice.text)
+                    .into_any_element(),
+            );
+        }
+        sections.extend([
             section(heading(text(t!("activity.now")), palette), now).into_any_element(),
             section(recent_heading, recent).into_any_element(),
-        ]
+        ]);
+        sections
     }
 
     fn page_account(&mut self, palette: Palette, cx: &mut Context<Self>) -> Vec<AnyElement> {

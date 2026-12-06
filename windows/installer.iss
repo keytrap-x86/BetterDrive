@@ -80,6 +80,11 @@ Name: "{userdesktop}\BetterDrive"; Filename: "{app}\BetterDrive.exe"; Tasks: des
 
 [Registry]
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "BetterDrive"; ValueData: """{app}\BetterDrive.exe"" --background"; Tasks: autostart; Flags: uninsdeletevalue
+; Explorer menu entries the app adds while its folder is shown: gone with the app.
+Root: HKCU; Subkey: "Software\Classes\*\shell\BetterDrive.CopyLink"; Flags: dontcreatekey uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\*\shell\BetterDrive.ViewOnline"; Flags: dontcreatekey uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\Directory\shell\BetterDrive.CopyLink"; Flags: dontcreatekey uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\Directory\shell\BetterDrive.ViewOnline"; Flags: dontcreatekey uninsdeletekey
 
 [Run]
 ; After a silent install too: the person finds BetterDrive running, ready to set up.

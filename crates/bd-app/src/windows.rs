@@ -85,6 +85,15 @@ fn tray_icon_image() -> Option<Icon> {
         .ok()
 }
 
+/// Shows a Windows notification in the app's name.
+pub fn toast(title: &str, body: &str) {
+    let _ = notify_rust::Notification::new()
+        .app_id(APP_USER_MODEL_ID)
+        .summary(title)
+        .body(body)
+        .show();
+}
+
 pub struct WindowsHost {
     data_dir: PathBuf,
     /// Where the folder is: the person's folder, then the name they chose.
@@ -146,6 +155,7 @@ impl WindowsHost {
         })?;
         *engine = Some(started);
         self.enabled.store(true, Ordering::Relaxed);
+        crate::explorer_win::register(&self.folder());
         Ok(())
     }
 
@@ -182,6 +192,7 @@ impl Host for WindowsHost {
         }
         bd_mount::unregister(&self.data_dir)?;
         self.enabled.store(false, Ordering::Relaxed);
+        crate::explorer_win::unregister();
         Ok(())
     }
     fn signal(&self) {
@@ -221,6 +232,12 @@ impl Host for WindowsHost {
     fn free_space(&self) -> Result<u64, String> {
         Ok(bd_mount::free_space(&self.folder()).1)
     }
+    fn frees_files(&self) -> bool {
+        true
+    }
+    fn free_file(&self, path: &std::path::Path) -> Result<u64, String> {
+        Ok(bd_mount::free_space(path).1)
+    }
     fn download_all(&self) -> Result<u64, String> {
         // Windows does not call the app for its own reads: a helper process reads the files.
         let exe = std::env::current_exe().map_err(|e| e.to_string())?;
@@ -249,11 +266,7 @@ impl Host for WindowsHost {
     }
 
     fn notify(&self, title: &str, body: &str) {
-        let _ = notify_rust::Notification::new()
-            .app_id(APP_USER_MODEL_ID)
-            .summary(title)
-            .body(body)
-            .show();
+        toast(title, body);
     }
 
     fn updates_available(&self) -> bool {

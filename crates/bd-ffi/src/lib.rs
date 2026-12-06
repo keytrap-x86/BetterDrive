@@ -21,6 +21,8 @@
 //! Writes (see `write.rs`): refused outside the write folder, and refused
 //! everywhere as long as no write folder is chosen.
 //! - `write_scope`                   → {id, path} or null
+//! - `web_url`  {path}              → {url}: the item on the OneDrive website
+//! - `share_link` {path}            → {url, scope}: a view-only link (organization on a work account)
 //! - `set_write_scope` {path?}       → chooses the write folder by its path; without a path, read-only
 //! - `create_folder` {parent, name}  → created item
 //! - `create_file`   {parent, name, src} → created item (never overwrites)
@@ -182,6 +184,16 @@ enum Request {
     SetPrefs {
         prefs: prefs::Prefs,
     },
+    /// Address of an item on the OneDrive website, by its path.
+    #[serde(rename = "web_url")]
+    WebUrl {
+        path: String,
+    },
+    /// A view-only sharing link for an item, by its path.
+    #[serde(rename = "share_link")]
+    ShareLink {
+        path: String,
+    },
     /// Top-level folders, for choosing which ones this computer shows.
     #[serde(rename = "top_folders")]
     TopFolders,
@@ -313,6 +325,35 @@ impl Bridge {
                 return Ok(json!({ "reading": reading }));
             }
             Request::LatestRelease { repo } => return self.latest_release(&repo),
+            Request::WebUrl { path } => {
+                let id = self.locate(&path)?;
+                let graph = self.graph()?;
+                let url = self
+                    .runtime
+                    .block_on(graph.web_url(&id))
+                    .map_err(|e| Failure::new("network", e))?;
+                return Ok(json!({ "url": url }));
+            }
+            Request::ShareLink { path } => {
+                // View-only links may be made for any item (the person's choice):
+                // they are created on a click, one item at a time.
+                let id = self.locate(&path)?;
+                let graph = self.graph()?;
+                // A personal OneDrive has no organization to limit the link to.
+                let personal = self
+                    .account(true)
+                    .ok()
+                    .is_some_and(|account| account["driveType"] == "personal");
+                let scope = if personal { "anonymous" } else { "organization" };
+                let url = self
+                    .runtime
+                    .block_on(graph.view_link(&id, scope))
+                    .map_err(|e| Failure::new("network", e))?;
+                if url.is_empty() {
+                    return Err(Failure::new("network", "OneDrive returned no link"));
+                }
+                return Ok(json!({ "url": url, "scope": scope }));
+            }
             _ => {}
         }
         prefs::sync(&self.data_dir);
@@ -329,6 +370,8 @@ impl Bridge {
             | Request::Prefs
             | Request::SetPrefs { .. }
             | Request::LatestRelease { .. }
+            | Request::WebUrl { .. }
+            | Request::ShareLink { .. }
             | Request::Progress
             | Request::Account { .. } => {
                 unreachable!("handled above")
@@ -553,6 +596,26 @@ impl Bridge {
 
     /// Identifier of the write folder, read again every time: the app and the
     /// extension are two processes and share this setting through this file.
+    /// The identifier of the item at `path` (segments separated by `/` or
+    /// `\\`). The lock is released before any network call.
+    fn locate(&self, path: &str) -> Result<String, Failure> {
+        let mut inner = self
+            .inner
+            .lock()
+            .map_err(|_| Failure::new("internal", "poisoned lock"))?;
+        inner.adopt_account();
+        let provider = inner.provider()?;
+        let drive = inner.drive()?;
+        let mut current = provider.root().map_err(provider_failure)?.id;
+        for part in path.split(['/', '\\']).filter(|part| !part.is_empty()) {
+            match provider.store().remote_child(drive, &current, part).map_err(internal)? {
+                Some(child) if !child.deleted => current = child.id,
+                _ => return Err(Failure::new("not_found", format!("not found on OneDrive: {path}"))),
+            }
+        }
+        Ok(current)
+    }
+
     fn scope(&self) -> Option<String> {
         let id = std::fs::read_to_string(&self.scope_path).ok()?;
         let id = id.trim();
@@ -1168,6 +1231,10 @@ mod tests {
         let dir = data_dir();
         let b = Bridge::open(dir.path()).unwrap();
         assert!(ask(&b, json!({"op": "write_scope"}))["ok"].is_null());
+        assert_eq!(
+            ask(&b, json!({"op": "share_link", "path": "Nowhere/x"}))["code"],
+            "not_found"
+        );
         // No token in this folder: a "read_only" refusal proves nothing was attempted.
         assert_eq!(ask(&b, json!({"op": "delete", "id": "F"}))["code"], "read_only");
         assert_eq!(
@@ -1183,6 +1250,15 @@ mod tests {
             "D"
         );
         assert_eq!(ask(&b, json!({"op": "write_scope"}))["ok"]["id"], "D");
+        // The item is found; there is no token here to go further.
+        assert_eq!(
+            ask(&b, json!({"op": "share_link", "path": "Docs/a.txt"}))["code"],
+            "not_signed_in"
+        );
+        assert_eq!(
+            ask(&b, json!({"op": "web_url", "path": "Docs"}))["code"],
+            "not_signed_in"
+        );
         // Rights: one can create in the write folder, not rename it; its content can be modified.
         let docs = ask(&b, json!({"op": "item", "id": "D"}))["ok"].clone();
         assert_eq!(
