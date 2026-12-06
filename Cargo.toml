@@ -34,3 +34,8 @@ bd-provider = { path = "crates/bd-provider" }
 lto = "thin"
 codegen-units = 1
 strip = true
+
+# Dependencies are optimised for size (the GPUI window is most of the app's
+# weight); the workspace's own crates, the engine included, stay at full speed.
+[profile.release.package."*"]
+opt-level = "s"
