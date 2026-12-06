@@ -23,7 +23,7 @@ use fuser::{
 };
 
 use crate::cache::{Cache, Content, Dirty};
-use crate::{conflict_name, is_scratch};
+use crate::{conflict_name, is_indexer, is_scratch};
 
 /// How long Linux may remember a name or a size without asking again.
 const TTL: Duration = Duration::from_secs(1);
@@ -193,6 +193,10 @@ fn lock<T>(mutex: &Mutex<T>) -> Result<MutexGuard<'_, T>, Errno> {
 
 fn errno(code: i32) -> Errno {
     Errno::from_i32(code)
+}
+
+fn asked_by_indexer(pid: u32) -> bool {
+    std::fs::read_to_string(format!("/proc/{pid}/comm")).is_ok_and(|name| is_indexer(name.trim()))
 }
 
 /// Identifiers become directory names: anything unusual is written `%XX`.
@@ -501,7 +505,7 @@ impl Shared {
         Ok((parent_id, path, file, attr))
     }
 
-    fn open_node(&self, ino: INodeNo, flags: OpenFlags) -> Result<FileHandle, Errno> {
+    fn open_node(&self, ino: INodeNo, flags: OpenFlags, pid: u32) -> Result<FileHandle, Errno> {
         let node = self.node(ino)?;
         let write = flags.acc_mode() != OpenAccMode::O_RDONLY;
         match node.kind {
@@ -520,7 +524,14 @@ impl Shared {
                     return Err(Errno::EACCES);
                 }
                 let content = self.cache.get(&entry).map_err(errno)?;
-                lock(&content)?.opens += 1;
+                {
+                    let mut content = lock(&content)?;
+                    if !content.is_complete() && asked_by_indexer(pid) {
+                        // It would download the whole drive, one file after the other.
+                        return Err(Errno::EACCES);
+                    }
+                    content.opens += 1;
+                }
                 self.register(Handle::Remote {
                     content,
                     how: Dirty {
@@ -1022,8 +1033,8 @@ impl Filesystem for Fs {
         }
     }
 
-    fn open(&self, _req: &Request, ino: INodeNo, flags: OpenFlags, _kill_suid_gid: bool, reply: ReplyOpen) {
-        match self.0.open_node(ino, flags) {
+    fn open(&self, req: &Request, ino: INodeNo, flags: OpenFlags, _kill_suid_gid: bool, reply: ReplyOpen) {
+        match self.0.open_node(ino, flags, req.pid()) {
             Ok(fh) => reply.opened(fh, FopenFlags::empty()),
             Err(e) => reply.error(e),
         }

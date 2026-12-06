@@ -53,6 +53,17 @@ endpoint is not connected"), `betterdrive unmount` takes it away.
 - Working files of programs (lock files, `*.swp`, `*~`, `.goutputstream-*`…)
   and the exclusions set in the app stay on this computer.
 
+## Good to know
+
+- Desktop search programs (Baloo, Tracker/LocalSearch, `updatedb`) only get
+  the files that are already on this computer; otherwise they would download
+  the whole drive to index it.
+- A file manager that draws thumbnails downloads the pictures it shows.
+- There are no status icons on files: a file not yet downloaded looks like
+  any other, and opens after its download.
+- The trash of the desktop does not apply: a deleted file goes to OneDrive's
+  recycle bin.
+
 ## Build
 
     sudo apt install libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libfontconfig1-dev fuse3

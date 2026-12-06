@@ -112,6 +112,11 @@ impl Content {
         Ok(())
     }
 
+    /// Is the whole content on this computer?
+    pub fn is_complete(&self) -> bool {
+        self.dirty.is_some() || self.have.iter().all(|&have| have)
+    }
+
     /// Downloads every piece that is not on disk yet.
     pub fn hydrate(&mut self, source: &dyn Source) -> Result<(), i32> {
         if self.dirty.is_some() {

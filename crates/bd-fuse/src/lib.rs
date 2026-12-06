@@ -42,6 +42,25 @@ pub fn is_scratch(name: &str) -> bool {
         || name == ".directory"
 }
 
+/// Is this the name of a program that reads every file it finds to index it
+/// (desktop search, `locate`)? Left alone, such a program would download the
+/// whole drive; it only gets the files that are already on this computer.
+pub fn is_indexer(program: &str) -> bool {
+    // The kernel keeps the first 15 characters of a program's name.
+    const INDEXERS: [&str; 9] = [
+        "baloo_file",
+        "baloo_file_extr",
+        "tracker-extract",
+        "tracker-miner-f",
+        "localsearch-3",
+        "localsearch-ext",
+        "recollindex",
+        "updatedb",
+        "plocate",
+    ];
+    INDEXERS.iter().any(|known| program.starts_with(known))
+}
+
 /// The name under which a modification is kept when OneDrive holds another
 /// one: `report (conflict).txt`, then `report (conflict 2).txt`.
 pub fn conflict_name(name: &str, n: u32) -> String {
@@ -68,6 +87,15 @@ mod tests {
         for name in ["report.odt", "swp", "part", "a~b.txt"] {
             assert!(!is_scratch(name), "{name}");
         }
+    }
+
+    #[test]
+    fn indexers_are_recognised_by_their_program_name() {
+        assert!(is_indexer("baloo_file_extr"));
+        assert!(is_indexer("tracker-miner-f"));
+        assert!(is_indexer("updatedb.plocat"));
+        assert!(!is_indexer("nautilus"));
+        assert!(!is_indexer("cat"));
     }
 
     #[test]
