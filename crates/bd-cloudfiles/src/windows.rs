@@ -75,7 +75,8 @@ type Unfilled = Arc<Mutex<VecDeque<(PathBuf, Entry)>>>;
 fn fill_ahead(root: PathBuf, root_id: String, source: Arc<dyn Source>, unfilled: Unfilled, stop: Arc<AtomicBool>) {
     let fill = |dir: &Path, id: &str, own: Option<&Entry>, queue: &mut VecDeque<(PathBuf, Entry)>| {
         let Ok(entries) = source.children(id) else { return };
-        if !listed(dir) {
+        // The root never says whether Windows listed it: its missing items are created.
+        if own.is_none() || !listed(dir) {
             let mut batch: Vec<_> = entries.iter().map(placeholder).collect();
             if batch.create(dir).is_err() {
                 // Some were there already: the others one by one.

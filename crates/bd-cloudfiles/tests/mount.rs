@@ -308,7 +308,12 @@ fn a_folder_is_listed_downloaded_on_read_and_follows_the_source() {
         }
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
-    assert!(std::fs::symlink_metadata(&ahead).is_ok(), "Docs was not filled ahead");
+    assert!(
+        std::fs::symlink_metadata(&ahead).is_ok(),
+        "Docs was not filled ahead; root holds {:?}, Docs holds {:?}",
+        std::fs::read_dir(&root).map(|d| d.flatten().map(|e| e.file_name()).collect::<Vec<_>>()),
+        std::fs::read_dir(root.join("Docs")).map(|d| d.flatten().map(|e| e.file_name()).collect::<Vec<_>>()),
+    );
     let docs = std::fs::symlink_metadata(root.join("Docs")).unwrap();
     println!(
         "Docs after filling ahead: attributes {:#x} (0x40000 = still to be listed)",
