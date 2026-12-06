@@ -146,7 +146,7 @@ pub fn human_size(bytes: u64) -> String {
 }
 
 pub struct AppState {
-    host: Arc<dyn Host>,
+    pub(crate) host: Arc<dyn Host>,
     bridge: Option<Arc<Bridge>>,
     pub settings: Settings,
     pub status: Status,
@@ -172,6 +172,10 @@ pub struct AppState {
     pub updates_available: bool,
     pub version: SharedString,
     pub data_path: SharedString,
+    /// A further account: the app-wide choices are made with the first one.
+    pub secondary: bool,
+    /// The account was just unlinked from this computer.
+    pub unlinked: bool,
     pub file_manager: &'static str,
     pub account: Option<Account>,
     /// Pause, exclusions, limits, folders left out: shared with the engine.
@@ -207,6 +211,32 @@ fn engine(bridge: Option<Arc<Bridge>>) -> Result<Arc<Bridge>, String> {
 
 fn now() -> SharedString {
     chrono::Local::now().format("%H:%M:%S").to_string().into()
+}
+
+/// After a sign-in: if another account of this computer is the same one,
+/// signs out again and says so.
+fn refuse_duplicate(bridge: &Bridge) -> Result<(), String> {
+    let Ok(account) = call(bridge, "account", json!({})) else {
+        return Ok(());
+    };
+    let email = account["email"].as_str().unwrap_or_default().to_lowercase();
+    let own = bridge.data_dir().to_owned();
+    let known = |dir: &std::path::PathBuf| {
+        std::fs::read(dir.join("account.json"))
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+            .is_some_and(|other| other["email"].as_str().unwrap_or_default().to_lowercase() == email)
+            && dir.join("token.json").exists()
+    };
+    let twice = !email.is_empty()
+        && bd_ffi::profiles::all(&bd_ffi::profiles::shared_dir(&own))
+            .iter()
+            .any(|dir| *dir != own && known(dir));
+    if twice {
+        let _ = call(bridge, "sign_out", json!({}));
+        return Err(t!("error.account_twice", account = email).into_owned());
+    }
+    Ok(())
 }
 
 /// What the activity page shows in the demo window.
@@ -311,12 +341,19 @@ fn read_summary((items, deleted): (u64, u64)) -> String {
 impl AppState {
     pub fn new(host: Arc<dyn Host>, cx: &mut Context<Self>) -> Self {
         let data_dir = host.data_dir();
+        let secondary = !host.is_primary();
         let settings = data_dir
             .as_deref()
-            .map(Settings::load)
+            .map(if secondary {
+                Settings::load_for_account
+            } else {
+                Settings::load
+            })
             .unwrap_or_default()
             .with_overrides();
-        i18n::apply(settings.language);
+        if !secondary {
+            i18n::apply(settings.language);
+        }
         let (bridge, data_path, open_error) = match data_dir {
             Ok(dir) => match Bridge::open(&dir) {
                 Ok(bridge) => (Some(Arc::new(bridge)), dir.display().to_string(), None),
@@ -343,6 +380,8 @@ impl AppState {
             updates_available: host.updates_available(),
             version: host.version().into(),
             data_path: data_path.into(),
+            secondary,
+            unlinked: false,
             file_manager: host.file_manager(),
             account: None,
             prefs: Prefs::default(),
@@ -379,7 +418,7 @@ impl AppState {
         this.update_menu();
         this.load_account(cx);
         // Where the host does not update the app itself: look once a day.
-        if this.host.manual_updates() {
+        if this.host.manual_updates() && !secondary {
             cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| loop {
                 cx.background_executor().timer(Duration::from_secs(60)).await;
                 if this.update(cx, |this, cx| this.look_for_update(false, cx)).is_err() {
@@ -397,6 +436,13 @@ impl AppState {
                 let activity = bd_activity::snapshot();
                 if activity != this.activity {
                     this.activity = activity;
+                    cx.notify();
+                }
+                // Pause, limits and exclusions are the app's: another account
+                // may have changed them.
+                let prefs = bd_ffi::prefs::current();
+                if !this.busy && *prefs != this.prefs {
+                    this.prefs = (*prefs).clone();
                     cx.notify();
                 }
             });
@@ -485,7 +531,7 @@ impl AppState {
     }
 
     /// Sample state with no engine behind it: shows the window filled in.
-    pub fn demo(host: Arc<dyn Host>) -> Self {
+    pub fn demo(host: Arc<dyn Host>, second: bool) -> Self {
         let mut settings = Settings::default().with_overrides();
         // BD_SETUP=1 shows the first-run setup instead of the window.
         settings.onboarded = std::env::var_os("BD_SETUP").is_none();
@@ -515,16 +561,25 @@ impl AppState {
             frees_files: host.frees_files(),
             activity: demo_activity(),
             folder_enabled: Some(true),
-            folder_name: host.folder_name().map(Into::into),
+            folder_name: host
+                .folder_name()
+                .map(|name| if second { "Contoso".into() } else { name.into() }),
             launch_at_login: false,
             updates_available: true,
             version: host.version().into(),
             data_path: "~/Library/Group Containers/…/BetterDrive".into(),
+            secondary: second,
+            unlinked: false,
             file_manager: host.file_manager(),
             account: Some(Account {
                 name: "Sam Rivera".into(),
-                email: "sam@example.com".into(),
-                personal: true,
+                email: if second {
+                    "sam.rivera@contoso.example"
+                } else {
+                    "sam@example.com"
+                }
+                .into(),
+                personal: !second,
                 quota_total: 1_099_511_627_776,
                 quota_used: 372_530_000_000,
             }),
@@ -764,6 +819,15 @@ impl AppState {
                     let finish = cx
                         .background_spawn(async move { call(&engine, "login_finish", json!({})) })
                         .await;
+                    // The same account twice would be one folder served twice.
+                    let finish = match finish {
+                        Ok(reply) => {
+                            let engine = bridge.clone();
+                            cx.background_spawn(async move { refuse_duplicate(&engine).map(|()| reply) })
+                                .await
+                        }
+                        failed => failed,
+                    };
                     match finish {
                         Err(e) => Err(e),
                         Ok(_) => {
@@ -1000,6 +1064,7 @@ impl AppState {
                 this.folder_enabled = this.host.folder_enabled().or(Some(false));
                 this.settings.onboarded = false;
                 this.settings.save();
+                this.unlinked = true;
                 t!("status.not_connected").into_owned()
             },
         );
@@ -1032,7 +1097,13 @@ impl AppState {
     /// OneDrive's settings are read before it is stopped, and BetterDrive's
     /// folder is enabled last.
     pub fn finish_setup(&mut self, folder_name: Option<String>, cx: &mut Context<Self>) {
-        let choices = self.setup;
+        let mut choices = self.setup;
+        if self.secondary {
+            // The app itself was set up with the first account.
+            choices.launch_at_login = false;
+            choices.stop_onedrive = false;
+            choices.import_settings = false;
+        }
         let current_name = self.folder_name.clone();
         let found = self.onedrive.clone();
         let mut prefs = self.prefs.clone();

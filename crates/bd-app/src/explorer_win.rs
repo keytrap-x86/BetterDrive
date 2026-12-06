@@ -33,14 +33,51 @@ fn verb_key(class: &str, verb: &str) -> String {
     format!(r"Software\Classes\{class}\shell\{verb}")
 }
 
-/// Adds the entries for the items inside `folder`, in the app's language.
-pub fn register(folder: &Path) {
-    let Ok(exe) = std::env::current_exe() else { return };
-    let exe = exe.display().to_string();
-    // Only inside the BetterDrive folder: "path starts with".
-    let inside = format!(r#"System.ItemPathDisplay:~<"{}\""#, folder.display());
-    let labels = [t!("item.copy_link"), t!("item.view_online")];
+/// The app's data folder and the person's folder.
+fn places() -> Option<(std::path::PathBuf, std::path::PathBuf)> {
+    Some((dirs::data_local_dir()?.join("BetterDrive"), dirs::home_dir()?))
+}
+
+/// Data folder and BetterDrive folder of every account.
+fn accounts() -> Vec<(std::path::PathBuf, std::path::PathBuf)> {
+    let Some((root, home)) = places() else {
+        return Vec::new();
+    };
+    bd_ffi::profiles::all(&root)
+        .into_iter()
+        .map(|data_dir| {
+            let folder = home.join(bd_mount::folder_name(&data_dir));
+            (data_dir, folder)
+        })
+        .collect()
+}
+
+/// Brings the entries in line with the folders shown now: present for the
+/// items inside them, in the app's language; gone when no folder is shown.
+pub fn refresh() {
+    let folders: Vec<_> = accounts()
+        .into_iter()
+        .filter(|(data_dir, _)| bd_mount::is_registered(data_dir))
+        .map(|(_, folder)| folder)
+        .collect();
     let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+    for class in CLASSES {
+        for (verb, _) in VERBS {
+            let _ = hkcu.delete_subkey_all(verb_key(class, verb));
+        }
+    }
+    let Ok(exe) = std::env::current_exe() else { return };
+    if folders.is_empty() {
+        return;
+    }
+    let exe = exe.display().to_string();
+    // Only inside the BetterDrive folders: "path starts with".
+    let inside = folders
+        .iter()
+        .map(|folder| format!(r#"System.ItemPathDisplay:~<"{}\""#, folder.display()))
+        .collect::<Vec<_>>()
+        .join(" OR ");
+    let labels = [t!("item.copy_link"), t!("item.view_online")];
     for class in CLASSES {
         for ((verb, flag), label) in VERBS.iter().zip(&labels) {
             let Ok((key, _)) = hkcu.create_subkey(verb_key(class, verb)) else {
@@ -56,28 +93,16 @@ pub fn register(folder: &Path) {
     }
 }
 
-/// Takes the entries away.
-pub fn unregister() {
-    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
-    for class in CLASSES {
-        for (verb, _) in VERBS {
-            let _ = hkcu.delete_subkey_all(verb_key(class, verb));
-        }
-    }
-}
-
 /// What a helper copy of the app does for one entry. The outcome is told
 /// by a notification: there is no window.
 pub fn run(flag: &str, item: &Path) {
-    let Some(data_dir) = dirs::data_local_dir().map(|dir| dir.join("BetterDrive")) else {
-        return;
-    };
-    crate::i18n::apply(crate::settings::Settings::load(&data_dir).language);
+    let Some((root, _)) = places() else { return };
+    crate::i18n::apply(crate::settings::Settings::load(&root).language);
     let name = item
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let told = match act(flag, item, &data_dir) {
+    let told = match act(flag, item) {
         Ok(Some(text)) => text,
         Ok(None) => return,
         Err(e) => t!("error.prefix", message = e).into_owned(),
@@ -85,15 +110,14 @@ pub fn run(flag: &str, item: &Path) {
     crate::windows::toast(&name, &told);
 }
 
-fn act(flag: &str, item: &Path, data_dir: &Path) -> Result<Option<String>, String> {
-    let folder = dirs::home_dir()
-        .ok_or_else(|| t!("error.no_data_dir").into_owned())?
-        .join(bd_mount::folder_name(data_dir));
-    let inside = item
-        .strip_prefix(&folder)
-        .map_err(|_| t!("error.folder_unavailable").into_owned())?;
+fn act(flag: &str, item: &Path) -> Result<Option<String>, String> {
+    // The account whose folder holds the item.
+    let (data_dir, inside) = accounts()
+        .into_iter()
+        .find_map(|(data_dir, folder)| Some((data_dir, item.strip_prefix(&folder).ok()?.to_owned())))
+        .ok_or_else(|| t!("error.folder_unavailable").into_owned())?;
     let path = inside.to_string_lossy().replace('\\', "/");
-    let bridge = bd_ffi::Bridge::open(data_dir).map_err(|e| e.to_string())?;
+    let bridge = bd_ffi::Bridge::open(&data_dir).map_err(|e| e.to_string())?;
     let op = if flag == COPY_LINK_FLAG {
         "share_link"
     } else {

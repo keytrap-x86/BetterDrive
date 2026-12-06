@@ -37,6 +37,8 @@ independent open-source project, not affiliated with Microsoft.
 - **Safe by default.** Read-only until you open a folder for writing. A change
   outside that folder is refused before any network call, and listed in the
   window with its reason. Nothing is ever renamed behind your back.
+- **Several accounts.** A personal and a work account side by side, each with
+  its own sign-in and its own folder, named as you like (Windows and Linux).
 - **You see what happens.** The Activity page names each file being sent or
   downloaded and how far it is, says when Microsoft asks to wait and for how
   long, and keeps the list of what was done, refused or failed.

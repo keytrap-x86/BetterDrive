@@ -261,6 +261,11 @@ impl Bridge {
         })
     }
 
+    /// The data folder this bridge was opened on.
+    pub fn data_dir(&self) -> &Path {
+        &self.data_dir
+    }
+
     pub fn call(&self, request: &str) -> String {
         let reply = match serde_json::from_str::<Request>(request) {
             Ok(req) => self.dispatch(req),

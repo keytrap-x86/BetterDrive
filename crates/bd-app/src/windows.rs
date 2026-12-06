@@ -103,25 +103,33 @@ pub struct WindowsHost {
     labels: Mutex<Option<MenuLabels>>,
     /// The engine reports from its own thread; the app shows it later.
     trouble: Arc<Mutex<Option<String>>>,
+    /// False for a further account: the notification area icon, the launch
+    /// at sign-in and the single instance belong to the first host.
+    primary: bool,
 }
 
 impl WindowsHost {
-    pub fn new() -> Result<Arc<Self>, String> {
-        let data_dir = dirs::data_local_dir()
-            .ok_or_else(|| t!("error.no_data_dir").into_owned())?
-            .join("BetterDrive");
-        std::fs::create_dir_all(&data_dir).map_err(|e| e.to_string())?;
+    fn serving(data_dir: PathBuf, primary: bool) -> Result<Self, String> {
         let folder = dirs::home_dir()
             .ok_or_else(|| t!("error.no_data_dir").into_owned())?
             .join(bd_mount::folder_name(&data_dir));
-        Ok(Arc::new(Self {
+        Ok(Self {
             enabled: AtomicBool::new(bd_mount::is_registered(&data_dir)),
             data_dir,
             folder: Mutex::new(folder),
             engine: Mutex::new(None),
             labels: Mutex::new(None),
             trouble: Arc::new(Mutex::new(None)),
-        }))
+            primary,
+        })
+    }
+
+    pub fn new() -> Result<Arc<Self>, String> {
+        let data_dir = dirs::data_local_dir()
+            .ok_or_else(|| t!("error.no_data_dir").into_owned())?
+            .join("BetterDrive");
+        std::fs::create_dir_all(&data_dir).map_err(|e| e.to_string())?;
+        Self::serving(data_dir, true).map(Arc::new)
     }
 
     fn folder(&self) -> PathBuf {
@@ -155,7 +163,7 @@ impl WindowsHost {
         })?;
         *engine = Some(started);
         self.enabled.store(true, Ordering::Relaxed);
-        crate::explorer_win::register(&self.folder());
+        crate::explorer_win::refresh();
         Ok(())
     }
 
@@ -166,6 +174,13 @@ impl WindowsHost {
 }
 
 impl Host for WindowsHost {
+    fn for_account(&self, data_dir: &std::path::Path) -> Option<Arc<dyn Host>> {
+        let host = Self::serving(data_dir.to_owned(), false).ok()?;
+        Some(Arc::new(host))
+    }
+    fn is_primary(&self) -> bool {
+        self.primary
+    }
     fn data_dir(&self) -> Result<PathBuf, String> {
         Ok(self.data_dir.clone())
     }
@@ -192,7 +207,7 @@ impl Host for WindowsHost {
         }
         bd_mount::unregister(&self.data_dir)?;
         self.enabled.store(false, Ordering::Relaxed);
-        crate::explorer_win::unregister();
+        crate::explorer_win::refresh();
         Ok(())
     }
     fn signal(&self) {
@@ -297,6 +312,9 @@ impl Host for WindowsHost {
     }
 
     fn set_menu(&self, summary: &str, _alert: bool) {
+        if !self.primary {
+            return;
+        }
         TRAY.with_borrow(|tray| {
             if let Some(tray) = tray {
                 tray.summary.set_text(summary);
@@ -305,6 +323,9 @@ impl Host for WindowsHost {
         });
     }
     fn set_menu_labels(&self, labels: &MenuLabels) {
+        if !self.primary {
+            return;
+        }
         TRAY.with_borrow(|tray| {
             if let Some(tray) = tray {
                 tray.show.set_text(&labels.show);
@@ -331,6 +352,9 @@ impl Host for WindowsHost {
             });
         }
 
+        if !self.primary {
+            return;
+        }
         let labels = self.labels.lock().ok().and_then(|slot| slot.clone());
         let label = |pick: fn(&MenuLabels) -> &String, fallback: &str| {
             labels.as_ref().map_or_else(|| fallback.to_owned(), |l| pick(l).clone())

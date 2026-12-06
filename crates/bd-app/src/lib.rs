@@ -1,6 +1,7 @@
 //! BetterDrive window, written with GPUI (GPUI Kit). The engine is called
 //! directly; system services go through [`Host`].
 
+mod accounts;
 #[cfg(windows)]
 mod explorer_win;
 mod host;
@@ -32,9 +33,9 @@ use gpui_kit::{
 };
 use rust_i18n::t;
 
+use accounts::Accounts;
 pub use host::{Host, MenuLabels, StubHost};
 use settings::Appearance;
-use state::AppState;
 use view::MainView;
 
 rust_i18n::i18n!("locales", fallback = "en");
@@ -157,7 +158,7 @@ impl AssetSource for Assets {
 }
 
 struct Shell {
-    state: Entity<AppState>,
+    accounts: Entity<Accounts>,
     window: Option<AnyWindowHandle>,
 }
 
@@ -198,7 +199,7 @@ fn apply_brand(cx: &mut App) {
 
 fn show_window(cx: &mut App) {
     let shell = cx.global::<Shell>();
-    let state = shell.state.clone();
+    let accounts = shell.accounts.clone();
     if let Some(window) = shell.window {
         if window.update(cx, |_, window, _| window.activate_window()).is_ok() {
             cx.activate(true);
@@ -214,7 +215,9 @@ fn show_window(cx: &mut App) {
         window_min_size: Some(size(px(720.), px(480.))),
         ..TitleBar::window_options()
     };
-    let opened = gpui_kit::open_window(options, cx, |window, cx| cx.new(|cx| MainView::new(state, window, cx)));
+    let opened = gpui_kit::open_window(options, cx, |window, cx| {
+        cx.new(|cx| MainView::new(accounts, window, cx))
+    });
     match opened {
         Ok((window, _)) => {
             cx.global_mut::<Shell>().window = Some(window);
@@ -231,14 +234,14 @@ pub fn run(host: Arc<dyn Host>, demo: bool) {
     app.on_reopen(show_window);
     app.run(move |cx| {
         gpui_kit::init(cx);
-        let state = cx.new(|cx| {
+        let accounts = cx.new(|cx| {
             if demo {
-                AppState::demo(host.clone())
+                Accounts::demo(host.clone(), cx)
             } else {
-                AppState::new(host.clone(), cx)
+                Accounts::new(host.clone(), cx)
             }
         });
-        cx.set_global(Shell { state, window: None });
+        cx.set_global(Shell { accounts, window: None });
 
         let (sender, mut receiver) = unbounded();
         let _ = COMMANDS.set(sender);
@@ -247,11 +250,13 @@ pub fn run(host: Arc<dyn Host>, demo: bool) {
                 let _ = cx.update(|cx| match command {
                     Command::ShowWindow => show_window(cx),
                     Command::Refresh => {
-                        let state = cx.global::<Shell>().state.clone();
-                        state.update(cx, |state, cx| state.refresh(cx));
+                        let states = cx.global::<Shell>().accounts.read(cx).list.clone();
+                        for state in states {
+                            state.update(cx, |state, cx| state.refresh(cx));
+                        }
                     }
                     Command::OpenFolder => {
-                        let state = cx.global::<Shell>().state.clone();
+                        let state = cx.global::<Shell>().accounts.read(cx).shown();
                         state.update(cx, |state, cx| state.open_folder(cx));
                     }
                     Command::Quit => cx.quit(),
@@ -281,9 +286,8 @@ pub fn run(host: Arc<dyn Host>, demo: bool) {
             }
         })
         .detach();
-        let leaving = host.clone();
-        cx.on_app_quit(move |_| {
-            leaving.stop();
+        cx.on_app_quit(move |cx| {
+            cx.global::<Shell>().accounts.read(cx).stop(cx);
             async {}
         })
         .detach();

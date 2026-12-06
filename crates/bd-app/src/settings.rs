@@ -61,6 +61,17 @@ impl Settings {
         settings
     }
 
+    /// The settings as a further account sees them: the app's own choices
+    /// (language, appearance, notifications) come from the shared folder, and
+    /// only "was this account set up" is the account's.
+    pub fn load_for_account(data_dir: &Path) -> Self {
+        let own = Self::load(data_dir);
+        let mut settings = Self::load(&bd_ffi::profiles::shared_dir(data_dir));
+        settings.onboarded = own.onboarded;
+        settings.path = own.path;
+        settings
+    }
+
     /// Development overrides: `BD_LANG` (en, fr) and `BD_THEME` (light, dark).
     pub fn with_overrides(mut self) -> Self {
         let parse = |name: &str| {

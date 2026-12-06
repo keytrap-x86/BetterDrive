@@ -36,6 +36,7 @@ status:
   stopping_onedrive: "Stopping OneDrive…"
   onedrive_stopped: "OneDrive is stopped and no longer starts by itself."
 error:
+  account_twice: "%{account} is already added on this computer"
   folder_name_in_use: "remove the folder before changing its name"
   folder_name_invalid: "this name cannot be used for a folder"
   folder_name_taken: "a folder or file with this name already exists"
@@ -285,3 +286,9 @@ item:
   link_copied: "Sharing link copied. Anyone who gets it can view the item, not change it."
   nothing_to_free: "Nothing to free: the file is already online-only, in use, or not sent yet."
   freed: "%{size} freed. The file downloads again when opened."
+accounts:
+  add_title: "Another account"
+  add_detail: "A personal or a work account, with its own folder next to this one."
+  add: "Add an account"
+  new: "New account"
+  cancel_add: "Cancel adding this account"

@@ -2,6 +2,7 @@
 //! window itself knows neither Finder nor Explorer.
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
 /// Titles of the menu bar (tray) menu, already translated.
 #[derive(Clone)]
@@ -40,6 +41,16 @@ pub trait Host: Send + Sync + 'static {
     fn version(&self) -> String;
     /// Name of the system's file manager, as shown to the person.
     fn file_manager(&self) -> &'static str;
+
+    /// A host for one more account, kept in `data_dir`: its own folder,
+    /// the same app. `None`: this system serves one account only.
+    fn for_account(&self, _data_dir: &std::path::Path) -> Option<Arc<dyn Host>> {
+        None
+    }
+    /// False for the host of a further account ([`Host::for_account`]).
+    fn is_primary(&self) -> bool {
+        true
+    }
 
     /// Is the BetterDrive folder present in the file manager? `None`: unknown.
     fn folder_enabled(&self) -> Option<bool>;
@@ -169,6 +180,15 @@ impl Host for StubHost {
     }
     fn set_folder(&self, _: bool) -> Result<(), String> {
         Err(rust_i18n::t!("error.folder_unavailable").into_owned())
+    }
+    fn for_account(&self, data_dir: &std::path::Path) -> Option<Arc<dyn Host>> {
+        // For the demo window, and for working on the app without a system host.
+        Some(Arc::new(StubHost {
+            data_dir: data_dir.to_owned(),
+        }))
+    }
+    fn is_primary(&self) -> bool {
+        bd_ffi::profiles::number(&self.data_dir) == 1
     }
     fn frees_files(&self) -> bool {
         cfg!(target_os = "windows")

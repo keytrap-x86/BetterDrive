@@ -23,6 +23,7 @@ use gpui_kit::{
 };
 use rust_i18n::t;
 
+use crate::accounts::Accounts;
 use crate::i18n::Language;
 use crate::settings::Appearance;
 use crate::state::{human_size, AppState};
@@ -41,7 +42,14 @@ enum Page {
 }
 
 pub struct MainView {
+    accounts: Entity<Accounts>,
+    /// The account shown.
     state: Entity<AppState>,
+    /// The first account: the app-wide choices (language, appearance,
+    /// notifications, updates) are made with it.
+    app: Entity<AppState>,
+    /// Follows the account shown.
+    _shown: Subscription,
     page: Page,
     write_folder: Entity<InputState>,
     folder_name: Entity<InputState>,
@@ -275,7 +283,9 @@ impl ItemMenu {
 }
 
 impl MainView {
-    pub fn new(state: Entity<AppState>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(accounts: Entity<Accounts>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let state = accounts.read(cx).shown();
+        let app = accounts.read(cx).first();
         let write_folder = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder(text(t!("writes.placeholder")))
@@ -300,10 +310,14 @@ impl MainView {
             cx.new(|cx| InputState::new(window, cx).default_value(limit_text(prefs.download_limit_kbps)));
         let upload_limit = cx.new(|cx| InputState::new(window, cx).default_value(limit_text(prefs.upload_limit_kbps)));
 
-        let mut subscriptions = vec![cx.observe(&state, |_, _, cx| cx.notify())];
+        let shown = cx.observe(&state, |_, _, cx| cx.notify());
+        let mut subscriptions = vec![
+            cx.observe(&accounts, |_, _, cx| cx.notify()),
+            cx.observe(&app, |_, _, cx| cx.notify()),
+        ];
         // Follow the system when it switches between light and dark.
         subscriptions.push(cx.observe_window_appearance(window, |this, window, cx| {
-            let appearance = this.state.read(cx).settings.appearance;
+            let appearance = this.app.read(cx).settings.appearance;
             crate::apply_appearance(appearance, Some(window), cx);
         }));
         subscriptions.push(
@@ -339,7 +353,7 @@ impl MainView {
             }),
         );
 
-        let settings = state.read(cx).settings.clone();
+        let settings = app.read(cx).settings.clone();
         crate::apply_appearance(settings.appearance, Some(window), cx);
         let page = match std::env::var("BD_PAGE").as_deref() {
             Ok("activity") => Page::Activity,
@@ -350,7 +364,10 @@ impl MainView {
             _ => Page::Sync,
         };
         Self {
+            accounts,
             state,
+            app,
+            _shown: shown,
             page,
             write_folder,
             folder_name,
@@ -369,6 +386,31 @@ impl MainView {
         if self.state.update(cx, |s, cx| s.add_exclusion(&typed, cx)) {
             self.exclusion.update(cx, |input, cx| input.set_value("", window, cx));
         }
+    }
+
+    /// Keeps the window on the account that is shown: after a switch, an
+    /// addition, or the removal of the account it was on.
+    fn follow(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // A further account that was unlinked leaves the list.
+        let gone = {
+            let accounts = self.accounts.read(cx);
+            let shown = accounts.shown().read(cx);
+            (shown.secondary && shown.unlinked && !shown.busy).then_some(accounts.current)
+        };
+        if let Some(index) = gone {
+            self.accounts.update(cx, |accounts, cx| accounts.forget(index, cx));
+        }
+        let shown = self.accounts.read(cx).shown();
+        if shown == self.state {
+            return;
+        }
+        self._shown = cx.observe(&shown, |_, _, cx| cx.notify());
+        self.state = shown;
+        self.confirming_unlink = false;
+        self.choosing_folders = false;
+        let name = self.state.read(cx).folder_name.clone().unwrap_or_default();
+        self.folder_name
+            .update(cx, |input, cx| input.set_value(name, window, cx));
     }
 
     fn show(&mut self, page: Page, cx: &mut Context<Self>) {
@@ -457,6 +499,7 @@ impl MainView {
         let signed_in = state.signed_in;
         let found = state.onedrive.clone();
         let choices = state.setup;
+        let secondary = state.secondary;
         let nameable = state.folder_name.is_some();
         let file_manager = state.file_manager;
         let login_code = state.login_code.clone();
@@ -533,9 +576,10 @@ impl MainView {
                             .child(div().text_xs().text_color(palette.muted).child(explanation)),
                     )
             };
-            let replaceable = found.as_ref().filter(|f| f.running || f.autostart);
+            let replaceable = found.as_ref().filter(|f| !secondary && (f.running || f.autostart));
             let importable = found
                 .as_ref()
+                .filter(|_| !secondary)
                 .filter(|f| f.download_limit_kbps > 0 || f.upload_limit_kbps > 0 || !f.exclude.is_empty());
             let mut list = card(palette)
                 .child(check(
@@ -562,14 +606,16 @@ impl MainView {
                             .child(div().flex_1().child(Input::new(&self.folder_name).disabled(busy))),
                     )
                 })
-                .child(divider(palette).ml(px(44.)))
-                .child(check(
-                    "setup-login",
-                    choices.launch_at_login,
-                    text(t!("settings.launch_at_login")),
-                    text(t!("setup.login_detail")),
-                    |c, on| c.launch_at_login = on,
-                ));
+                // The app itself was set up with the first account.
+                .when(!secondary, |list| {
+                    list.child(divider(palette).ml(px(44.))).child(check(
+                        "setup-login",
+                        choices.launch_at_login,
+                        text(t!("settings.launch_at_login")),
+                        text(t!("setup.login_detail")),
+                        |c, on| c.launch_at_login = on,
+                    ))
+                });
             if let Some(found) = replaceable {
                 list = list.child(divider(palette).ml(px(44.))).child(check(
                     "setup-onedrive",
@@ -665,18 +711,96 @@ impl MainView {
                             div()
                                 .text_xl()
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .child(text(t!("setup.title"))),
+                                .child(text(if secondary {
+                                    t!("accounts.add")
+                                } else {
+                                    t!("setup.title")
+                                })),
                         ),
                     )
                     .child(body)
-                    .when(show_status, |column| column.child(self.status_line(palette, cx).px_1())),
+                    .when(show_status, |column| column.child(self.status_line(palette, cx).px_1()))
+                    .when(secondary, |column| {
+                        column.child(
+                            h_flex().child(
+                                Button::new("setup-cancel")
+                                    .ghost()
+                                    .small()
+                                    .label(text(t!("accounts.cancel_add")))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        // Signed in or not, nothing of it is kept.
+                                        this.accounts.update(cx, |accounts, cx| {
+                                            let index = accounts.current;
+                                            accounts.forget(index, cx)
+                                        });
+                                    })),
+                            ),
+                        )
+                    }),
             )
             .into_any_element()
     }
 
     // ---- Settings pages -------------------------------------------------
 
+    /// The accounts of this computer, to pick the one shown. `None` while
+    /// there is only one.
+    fn account_switcher(&self, palette: Palette, cx: &mut Context<Self>) -> Option<Div> {
+        let accounts = self.accounts.read(cx);
+        let shown = accounts.current;
+        (accounts.list.len() > 1).then(|| {
+            let mut list = v_flex().gap_1().pb_2().mb_1().border_b_1().border_color(palette.line);
+            for (index, account) in accounts.list.iter().enumerate() {
+                let account = account.read(cx);
+                let who = account
+                    .account
+                    .as_ref()
+                    .map(|a| {
+                        if a.email.is_empty() {
+                            a.name.clone()
+                        } else {
+                            a.email.clone()
+                        }
+                    })
+                    .filter(|who| !who.is_empty())
+                    .unwrap_or_else(|| text(t!("accounts.new")));
+                let folder = account.folder_name.clone().unwrap_or_default();
+                let active = index == shown;
+                list = list.child(
+                    h_flex()
+                        .id(SharedString::from(format!("account-{index}")))
+                        .px_3()
+                        .py_1p5()
+                        .gap_2p5()
+                        .rounded(px(8.))
+                        .cursor_pointer()
+                        .when(active, |item| {
+                            item.bg(palette.card).border_1().border_color(palette.line)
+                        })
+                        .when(!active, |item| item.hover(|style| style.bg(palette.line.opacity(0.5))))
+                        .child(Icon::new(IconName::Folder).small().text_color(if active {
+                            palette.primary
+                        } else {
+                            palette.muted
+                        }))
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .child(div().text_sm().font_weight(FontWeight::MEDIUM).truncate().child(folder))
+                                .child(div().text_xs().text_color(palette.muted).truncate().child(who)),
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.accounts.update(cx, |accounts, cx| accounts.show(index, cx));
+                        })),
+                );
+            }
+            list
+        })
+    }
+
     fn render_sidebar(&mut self, palette: Palette, cx: &mut Context<Self>) -> Div {
+        let switcher = self.account_switcher(palette, cx);
         let state = self.state.read(cx);
         let account = state.account.clone();
         let current = self.page;
@@ -741,6 +865,7 @@ impl MainView {
             .bg(palette.side)
             .border_r_1()
             .border_color(palette.line)
+            .children(switcher)
             .child(item(
                 "nav-sync",
                 Page::Sync,
@@ -1179,10 +1304,48 @@ impl MainView {
             Kind::Throttled => IconName::Timer,
         };
 
+        // Each entry belongs to an account: its menu acts in that account's
+        // folder, and with several accounts the folder is named.
+        let owners: Vec<(Entity<AppState>, SharedString, SharedString)> = self
+            .accounts
+            .read(cx)
+            .list
+            .iter()
+            .map(|account| {
+                let read = account.read(cx);
+                (
+                    account.clone(),
+                    read.data_path.clone(),
+                    read.folder_name.clone().unwrap_or_default(),
+                )
+            })
+            .collect();
+        let several = owners.len() > 1;
+        let owner_of = {
+            let (owners, shown) = (owners.clone(), self.state.clone());
+            move |account: &str| {
+                owners
+                    .iter()
+                    .find(|(_, data_path, _)| !account.is_empty() && data_path.as_ref() == account)
+                    .map(|(state, _, _)| state.clone())
+                    .unwrap_or_else(|| shown.clone())
+            }
+        };
+        let named = move |account: &str, what: &str| -> SharedString {
+            let folder = owners
+                .iter()
+                .find(|(_, data_path, _)| data_path.as_ref() == account)
+                .map(|(_, _, folder)| folder.clone())
+                .filter(|folder| several && !folder.is_empty());
+            match folder {
+                Some(folder) => format!("{folder} › {what}").into(),
+                None => SharedString::from(what.to_owned()),
+            }
+        };
         let item_menu = {
-            let (state, file_manager, frees_files) = (self.state.clone(), state.file_manager, state.frees_files);
-            move |what: &str, exists: bool| ItemMenu {
-                state: state.clone(),
+            let (file_manager, frees_files) = (state.file_manager, state.frees_files);
+            move |account: &str, what: &str, exists: bool| ItemMenu {
+                state: owner_of(account),
                 what: SharedString::from(what.to_owned()),
                 exists,
                 file_manager,
@@ -1260,11 +1423,11 @@ impl MainView {
                 format!("{doing} · {how_far}")
             };
             let title = if task.what.is_empty() {
-                text(t!("activity.file_list"))
+                named(&task.account, &t!("activity.file_list"))
             } else {
-                SharedString::from(task.what.clone())
+                named(&task.account, &task.what)
             };
-            let menu = (!task.what.is_empty()).then(|| item_menu(&task.what, true));
+            let menu = (!task.what.is_empty()).then(|| item_menu(&task.account, &task.what, true));
             let mut line = v_flex().child(
                 row(icon_of(task.kind), title, detail(explanation, palette.muted), palette).children(
                     menu.as_ref()
@@ -1336,8 +1499,13 @@ impl MainView {
                 said.into_owned()
             };
             let tint = if wrong { palette.danger } else { palette.muted };
-            let menu = (!past.what.is_empty())
-                .then(|| item_menu(&past.what, !matches!(past.kind, Kind::Delete | Kind::RemoteDeleted)));
+            let menu = (!past.what.is_empty()).then(|| {
+                item_menu(
+                    &past.account,
+                    &past.what,
+                    !matches!(past.kind, Kind::Delete | Kind::RemoteDeleted),
+                )
+            });
             let entry = h_flex()
                 .px_4()
                 .py_2()
@@ -1359,7 +1527,7 @@ impl MainView {
                         .flex_1()
                         .min_w_0()
                         .when(!past.what.is_empty(), |column| {
-                            column.child(div().text_sm().child(SharedString::from(past.what.clone())))
+                            column.child(div().text_sm().child(named(&past.account, &past.what)))
                         })
                         .child(div().text_xs().text_color(tint).child(said)),
                 )
@@ -1507,6 +1675,29 @@ impl MainView {
             );
         sections.push(who.into_any_element());
 
+        if self.accounts.read(cx).can_add() {
+            let add = card(palette).child(
+                row(
+                    IconName::UserRound,
+                    text(t!("accounts.add_title")),
+                    detail(text(t!("accounts.add_detail")), palette.muted),
+                    palette,
+                )
+                .child(
+                    Button::new("add-account")
+                        .small()
+                        .label(text(t!("accounts.add")))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            let added = this.accounts.update(cx, |accounts, cx| accounts.add(cx));
+                            if let Err(e) = added {
+                                eprintln!("BetterDrive: cannot add an account: {e}");
+                            }
+                        })),
+                ),
+            );
+            sections.push(add.into_any_element());
+        }
+
         if account.quota_total > 0 {
             let fraction = account.used_fraction();
             let storage = card(palette).child(
@@ -1619,7 +1810,7 @@ impl MainView {
     }
 
     fn page_notifications(&mut self, palette: Palette, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        let settings = self.state.read(cx).settings.clone();
+        let settings = self.app.read(cx).settings.clone();
         let toggle = |id: &'static str,
                       icon: IconName,
                       title: SharedString,
@@ -1629,8 +1820,7 @@ impl MainView {
             row(icon, title, detail(explanation, palette.muted), palette).child(Switch::new(id).checked(on).on_click(
                 cx.listener(move |this, on: &bool, _, cx| {
                     let on = *on;
-                    this.state
-                        .update(cx, |s, cx| s.set_notifications(|n| change(n, on), cx));
+                    this.app.update(cx, |s, cx| s.set_notifications(|n| change(n, on), cx));
                 }),
             ))
         };
@@ -1665,7 +1855,7 @@ impl MainView {
     }
 
     fn page_general(&mut self, palette: Palette, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        let state = self.state.read(cx);
+        let state = self.app.read(cx);
         let appearance = state.settings.appearance;
         let language = state.settings.language;
 
@@ -1690,7 +1880,7 @@ impl MainView {
                     Some(2) => Appearance::Dark,
                     _ => return,
                 };
-                this.state.update(cx, |s, cx| s.set_appearance(choice, cx));
+                this.app.update(cx, |s, cx| s.set_appearance(choice, cx));
                 crate::apply_appearance(choice, Some(window), cx);
             }));
 
@@ -1711,7 +1901,7 @@ impl MainView {
                     Some(2) => Language::Fr,
                     _ => return,
                 };
-                this.state.update(cx, |s, cx| s.set_language(choice, cx));
+                this.app.update(cx, |s, cx| s.set_language(choice, cx));
             }));
 
         let list = card(palette)
@@ -1721,7 +1911,7 @@ impl MainView {
                         .checked(state.launch_at_login)
                         .on_click(cx.listener(|this, wanted: &bool, _, cx| {
                             let wanted = *wanted;
-                            this.state.update(cx, |s, cx| s.set_launch_at_login(wanted, cx));
+                            this.app.update(cx, |s, cx| s.set_launch_at_login(wanted, cx));
                         })),
                 ),
             )
@@ -1733,7 +1923,7 @@ impl MainView {
     }
 
     fn page_about(&mut self, palette: Palette, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        let state = self.state.read(cx);
+        let state = self.app.read(cx);
         let busy = state.busy;
         let mut sections: Vec<AnyElement> = Vec::new();
 
@@ -1764,9 +1954,7 @@ impl MainView {
                                     .small()
                                     .label(text(t!("about.check_updates")))
                                     .on_click(
-                                        cx.listener(|this, _, _, cx| {
-                                            this.state.update(cx, |s, cx| s.check_updates(cx))
-                                        }),
+                                        cx.listener(|this, _, _, cx| this.app.update(cx, |s, cx| s.check_updates(cx))),
                                     ),
                             )
                         }),
@@ -1780,7 +1968,7 @@ impl MainView {
                         palette,
                     )
                     .child(Button::new("report").small().label(text(t!("about.report"))).on_click(
-                        cx.listener(|this, _, _, cx| this.state.update(cx, |s, cx| s.open_url(ISSUES_URL, cx))),
+                        cx.listener(|this, _, _, cx| this.app.update(cx, |s, cx| s.open_url(ISSUES_URL, cx))),
                     ))
                     .child(
                         Button::new("source")
@@ -1788,7 +1976,7 @@ impl MainView {
                             .icon(Icon::new(IconName::ExternalLink))
                             .label("GitHub")
                             .on_click(
-                                cx.listener(|this, _, _, cx| this.state.update(cx, |s, cx| s.open_url(SOURCE_URL, cx))),
+                                cx.listener(|this, _, _, cx| this.app.update(cx, |s, cx| s.open_url(SOURCE_URL, cx))),
                             ),
                     ),
                 );
@@ -1818,7 +2006,7 @@ impl MainView {
                             .label(text(t!("onedrive.restore")))
                             .disabled(busy)
                             .on_click(
-                                cx.listener(|this, _, _, cx| this.state.update(cx, |s, cx| s.restore_onedrive(cx))),
+                                cx.listener(|this, _, _, cx| this.app.update(cx, |s, cx| s.restore_onedrive(cx))),
                             ),
                     )
                 })
@@ -1828,7 +2016,7 @@ impl MainView {
                             .small()
                             .label(text(t!("onedrive.stop")))
                             .disabled(busy)
-                            .on_click(cx.listener(|this, _, _, cx| this.state.update(cx, |s, cx| s.stop_onedrive(cx)))),
+                            .on_click(cx.listener(|this, _, _, cx| this.app.update(cx, |s, cx| s.stop_onedrive(cx)))),
                     )
                 }),
             );
@@ -1851,7 +2039,8 @@ impl MainView {
 
 impl Render for MainView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let language = self.state.read(cx).settings.language;
+        self.follow(window, cx);
+        let language = self.app.read(cx).settings.language;
         if language != self.placeholder_language {
             self.placeholder_language = language;
             self.write_folder.update(cx, |input, cx| {
@@ -1867,7 +2056,27 @@ impl Render for MainView {
         let needs_setup = self.state.read(cx).needs_setup();
 
         let content = if needs_setup {
-            self.render_setup(palette, cx)
+            // The other accounts stay within reach while one is being set up.
+            match self.account_switcher(palette, cx) {
+                Some(switcher) => h_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .items_start()
+                    .child(
+                        v_flex()
+                            .w(px(208.))
+                            .flex_none()
+                            .h_full()
+                            .p_3()
+                            .bg(palette.side)
+                            .border_r_1()
+                            .border_color(palette.line)
+                            .child(switcher.border_b_0()),
+                    )
+                    .child(self.render_setup(palette, cx))
+                    .into_any_element(),
+                None => self.render_setup(palette, cx),
+            }
         } else {
             let (title, sections) = match self.page {
                 Page::Sync => (t!("page.sync"), self.page_sync(palette, cx)),

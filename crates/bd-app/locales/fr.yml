@@ -36,6 +36,7 @@ status:
   stopping_onedrive: "Arrêt de OneDrive…"
   onedrive_stopped: "OneDrive est arrêté et ne se lance plus tout seul."
 error:
+  account_twice: "%{account} est déjà ajouté sur cet ordinateur"
   folder_name_in_use: "retirez le dossier avant de changer son nom"
   folder_name_invalid: "ce nom ne peut pas être celui d’un dossier"
   folder_name_taken: "un dossier ou un fichier porte déjà ce nom"
@@ -285,3 +286,9 @@ item:
   link_copied: "Lien de partage copié. Ceux qui le reçoivent peuvent consulter l’élément, pas le modifier."
   nothing_to_free: "Rien à libérer : le fichier est déjà en ligne uniquement, en cours d’utilisation ou pas encore envoyé."
   freed: "%{size} libérés. Le fichier se télécharge de nouveau à l’ouverture."
+accounts:
+  add_title: "Un autre compte"
+  add_detail: "Un compte personnel ou professionnel, avec son propre dossier à côté de celui-ci."
+  add: "Ajouter un compte"
+  new: "Nouveau compte"
+  cancel_add: "Annuler l’ajout de ce compte"

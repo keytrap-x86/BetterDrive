@@ -125,6 +125,9 @@ pub struct LinuxHost {
     tray: Mutex<Option<ksni::blocking::Handle<Tray>>>,
     /// The engine reports from its own thread; the app shows it later.
     trouble: Arc<Mutex<Option<String>>>,
+    /// False for a further account: the tray icon, the autostart and the
+    /// single instance belong to the first host.
+    primary: bool,
 }
 
 impl LinuxHost {
@@ -133,10 +136,14 @@ impl LinuxHost {
             .ok_or_else(|| t!("error.no_data_dir").into_owned())?
             .join("BetterDrive");
         std::fs::create_dir_all(&data_dir).map_err(|e| e.to_string())?;
+        Self::serving(data_dir, true).map(Arc::new)
+    }
+
+    fn serving(data_dir: PathBuf, primary: bool) -> Result<Self, String> {
         let folder = dirs::home_dir()
             .ok_or_else(|| t!("error.no_data_dir").into_owned())?
             .join(bd_mount::folder_name(&data_dir));
-        Ok(Arc::new(Self {
+        Ok(Self {
             enabled: AtomicBool::new(bd_mount::is_registered(&data_dir)),
             data_dir,
             folder: Mutex::new(folder),
@@ -144,7 +151,8 @@ impl LinuxHost {
             labels: Mutex::new(None),
             tray: Mutex::new(None),
             trouble: Arc::new(Mutex::new(None)),
-        }))
+            primary,
+        })
     }
 
     fn folder(&self) -> PathBuf {
@@ -196,6 +204,13 @@ impl LinuxHost {
 }
 
 impl Host for LinuxHost {
+    fn for_account(&self, data_dir: &std::path::Path) -> Option<Arc<dyn Host>> {
+        let host = Self::serving(data_dir.to_owned(), false).ok()?;
+        Some(Arc::new(host))
+    }
+    fn is_primary(&self) -> bool {
+        self.primary
+    }
     fn data_dir(&self) -> Result<PathBuf, String> {
         Ok(self.data_dir.clone())
     }
@@ -348,6 +363,9 @@ impl Host for LinuxHost {
                     }
                 }
             }
+            if !self.primary {
+                return;
+            }
             let labels = self.labels.lock().ok().and_then(|slot| slot.clone());
             let tray = Tray {
                 summary: "BetterDrive".into(),
@@ -378,6 +396,6 @@ impl Host for LinuxHost {
 
     fn quit_on_close(&self) -> bool {
         // Without a tray icon there would be no way to reach the app again.
-        self.tray.lock().map_or(true, |tray| tray.is_none())
+        self.primary && self.tray.lock().map_or(true, |tray| tray.is_none())
     }
 }
