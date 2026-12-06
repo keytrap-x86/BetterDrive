@@ -217,6 +217,7 @@ fn demo_activity() -> bd_activity::Snapshot {
         .map_or(0, |d| d.as_secs());
     let past = |ago: u64, kind, what: &str, outcome, amount, reason: &str| Past {
         time: now - ago,
+        account: String::new(),
         kind,
         what: what.into(),
         outcome,
@@ -227,6 +228,7 @@ fn demo_activity() -> bd_activity::Snapshot {
         running: vec![
             Running {
                 id: 1,
+                account: String::new(),
                 kind: Kind::Upload,
                 what: "Projects/Budget 2027.xlsx".into(),
                 done: 3_400_000,
@@ -235,6 +237,7 @@ fn demo_activity() -> bd_activity::Snapshot {
             },
             Running {
                 id: 2,
+                account: String::new(),
                 kind: Kind::Download,
                 what: "Photos/Lisbon/IMG_2041.jpg".into(),
                 done: 1_100_000,

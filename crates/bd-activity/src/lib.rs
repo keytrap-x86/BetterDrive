@@ -60,6 +60,8 @@ pub enum Outcome {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Running {
     pub id: u64,
+    /// The data folder of the account it belongs to.
+    pub account: String,
     pub kind: Kind,
     /// The file or folder, as a path in OneDrive when it is known.
     pub what: String,
@@ -75,6 +77,9 @@ pub struct Running {
 pub struct Past {
     /// Unix seconds.
     pub time: u64,
+    /// The data folder of the account it belongs to; empty for the app.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub account: String,
     pub kind: Kind,
     pub what: String,
     pub outcome: Outcome,
@@ -107,6 +112,7 @@ pub struct Snapshot {
 
 struct Task {
     id: u64,
+    account: String,
     key: String,
     kind: Kind,
     what: String,
@@ -145,8 +151,13 @@ impl State {
         let repeated = past.outcome != Outcome::Done
             && self.recent.iter().take(20).any(|earlier| {
                 past.time.saturating_sub(earlier.time) < 300
-                    && (earlier.kind, &earlier.what, earlier.outcome, &earlier.reason)
-                        == (past.kind, &past.what, past.outcome, &past.reason)
+                    && (
+                        earlier.kind,
+                        &earlier.what,
+                        earlier.outcome,
+                        &earlier.reason,
+                        &earlier.account,
+                    ) == (past.kind, &past.what, past.outcome, &past.reason, &past.account)
             });
         if repeated {
             return;
@@ -197,6 +208,7 @@ impl State {
             if idle {
                 over.push(Past {
                     time: now(),
+                    account: task.account.clone(),
                     kind: task.kind,
                     what: task.what.clone(),
                     outcome: Outcome::Done,
@@ -234,13 +246,14 @@ pub struct Doing {
 }
 
 /// Starts showing something in progress. `total` is 0 when unknown.
-pub fn begin(kind: Kind, what: &str, total: u64) -> Doing {
+pub fn begin(account: &str, kind: Kind, what: &str, total: u64) -> Doing {
     let mut guard = state();
     let state = guard.as_mut().unwrap();
     state.next += 1;
     let id = state.next;
     state.tasks.push(Task {
         id,
+        account: account.to_owned(),
         key: String::new(),
         kind,
         what: what.to_owned(),
@@ -295,6 +308,7 @@ impl Doing {
             let task = state.tasks.remove(at);
             state.record(Past {
                 time: now(),
+                account: task.account,
                 kind: task.kind,
                 what: task.what,
                 outcome,
@@ -327,7 +341,7 @@ impl Drop for Doing {
 /// A piece of a file was read from OneDrive. Pieces come one request at a
 /// time: the download shows from the first, and is over when the whole file
 /// has been read or when nothing asks for more.
-pub fn downloaded(key: &str, what: &str, bytes: u64, total: u64) {
+pub fn downloaded(account: &str, key: &str, what: &str, bytes: u64, total: u64) {
     let mut guard = state();
     let state = guard.as_mut().unwrap();
     let at = match state
@@ -340,6 +354,7 @@ pub fn downloaded(key: &str, what: &str, bytes: u64, total: u64) {
             state.next += 1;
             state.tasks.push(Task {
                 id: state.next,
+                account: account.to_owned(),
                 key: key.to_owned(),
                 kind: Kind::Download,
                 what: what.to_owned(),
@@ -358,6 +373,7 @@ pub fn downloaded(key: &str, what: &str, bytes: u64, total: u64) {
         let task = state.tasks.remove(at);
         state.record(Past {
             time: now(),
+            account: task.account,
             kind: Kind::Download,
             what: task.what,
             outcome: Outcome::Done,
@@ -368,10 +384,11 @@ pub fn downloaded(key: &str, what: &str, bytes: u64, total: u64) {
 }
 
 /// Something that is over, said in one go.
-pub fn note(kind: Kind, what: &str, outcome: Outcome, amount: u64, reason: &str) {
+pub fn note(account: &str, kind: Kind, what: &str, outcome: Outcome, amount: u64, reason: &str) {
     let mut guard = state();
     guard.as_mut().unwrap().record(Past {
         time: now(),
+        account: account.to_owned(),
         kind,
         what: what.to_owned(),
         outcome,
@@ -382,13 +399,14 @@ pub fn note(kind: Kind, what: &str, outcome: Outcome, amount: u64, reason: &str)
 
 /// A change seen on OneDrive. One that only echoes what this computer just
 /// sent is not told a second time.
-pub fn remote(what: &str, deleted: bool) {
+pub fn remote(account: &str, what: &str, deleted: bool) {
     let mut guard = state();
     let state = guard.as_mut().unwrap();
     let time = now();
     let echo = state.recent.iter().take(100).any(|earlier| {
         earlier.outcome == Outcome::Done
             && earlier.what == what
+            && earlier.account == account
             && time.saturating_sub(earlier.time) < 120
             && matches!(
                 earlier.kind,
@@ -398,6 +416,7 @@ pub fn remote(what: &str, deleted: bool) {
     if !echo {
         state.record(Past {
             time,
+            account: account.to_owned(),
             kind: if deleted { Kind::RemoteDeleted } else { Kind::Remote },
             what: what.to_owned(),
             outcome: Outcome::Done,
@@ -425,6 +444,7 @@ pub fn waiting(why: Wait, wait: Duration) {
         if !repeated {
             state.record(Past {
                 time: now(),
+                account: String::new(),
                 kind: Kind::Throttled,
                 what: String::new(),
                 outcome: Outcome::Done,
@@ -447,6 +467,7 @@ pub fn snapshot() -> Snapshot {
             .iter()
             .map(|task| Running {
                 id: task.id,
+                account: task.account.clone(),
                 kind: task.kind,
                 what: task.what.clone(),
                 done: task.done,
@@ -483,9 +504,9 @@ mod tests {
         open(dir.path());
         assert!(snapshot().recent.is_empty());
 
-        let upload = begin(Kind::Upload, "Docs/report.docx", 2000).keyed("/tmp/source");
+        let upload = begin("a", Kind::Upload, "Docs/report.docx", 2000).keyed("/tmp/source");
         progress("/tmp/source", 500);
-        downloaded("id1", "Photos/a.jpg", 100, 300);
+        downloaded("a", "id1", "Photos/a.jpg", 100, 300);
         let now = snapshot();
         assert_eq!(now.running.len(), 2);
         assert_eq!(
@@ -495,12 +516,14 @@ mod tests {
         assert_eq!(now.running[1].done, 100);
 
         upload.done();
-        downloaded("id1", "Photos/a.jpg", 200, 300);
-        let failed = begin(Kind::Delete, "old.txt", 0);
+        downloaded("a", "id1", "Photos/a.jpg", 200, 300);
+        let failed = begin("a", Kind::Delete, "old.txt", 0);
         failed.failed("no network");
-        drop(begin(Kind::Move, "silent", 0));
-        note(Kind::Upload, "CON.txt", Outcome::Refused, 0, "name not allowed");
-        remote("Docs/report.docx", false);
+        drop(begin("a", Kind::Move, "silent", 0));
+        note("a", Kind::Upload, "CON.txt", Outcome::Refused, 0, "name not allowed");
+        remote("a", "Docs/report.docx", false);
+        // The same path on another account is another file.
+        remote("b", "Docs/report.docx", false);
         waiting(Wait::Throttled, Duration::from_secs(30));
         waiting(Wait::Throttled, Duration::from_secs(5));
 
@@ -517,17 +540,23 @@ mod tests {
             told,
             vec![
                 (Kind::Throttled, "", Outcome::Done, 30),
+                (Kind::Remote, "Docs/report.docx", Outcome::Done, 0),
                 (Kind::Upload, "CON.txt", Outcome::Refused, 0),
                 (Kind::Delete, "old.txt", Outcome::Failed, 0),
                 (Kind::Download, "Photos/a.jpg", Outcome::Done, 300),
                 (Kind::Upload, "Docs/report.docx", Outcome::Done, 2000),
             ]
         );
-        assert_eq!(now.recent[2].reason, "no network");
+        assert_eq!(now.recent[3].reason, "no network");
+        assert_eq!(
+            (now.recent[1].account.as_str(), now.recent[2].account.as_str()),
+            ("b", "a")
+        );
 
         // Another process adds a line: it is seen. A restart reads the journal.
         let line = serde_json::to_string(&Past {
             time: 1,
+            account: String::new(),
             kind: Kind::Remote,
             what: "Elsewhere.txt".into(),
             outcome: Outcome::Done,
@@ -541,7 +570,7 @@ mod tests {
         text.push('\n');
         std::fs::write(&path, text).unwrap();
         let now = snapshot();
-        assert_eq!(now.recent.len(), 6);
+        assert_eq!(now.recent.len(), 7);
         assert_eq!(now.recent[0].what, "Elsewhere.txt");
 
         clear();

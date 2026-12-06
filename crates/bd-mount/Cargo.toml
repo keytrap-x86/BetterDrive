@@ -5,10 +5,12 @@ edition.workspace = true
 license.workspace = true
 description = "Windows and Linux: serves the signed-in OneDrive as a folder from the engine's database (used by the app and the command-line tool)"
 
+[dependencies]
+bd-ffi = { path = "../bd-ffi" }
+
 [target.'cfg(any(windows, target_os = "linux"))'.dependencies]
 bd-cloudfiles = { path = "../bd-cloudfiles" }
 bd-activity.workspace = true
-bd-ffi = { path = "../bd-ffi" }
 bd-provider.workspace = true
 bd-store.workspace = true
 bd-graph.workspace = true

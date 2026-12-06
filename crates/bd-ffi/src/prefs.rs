@@ -26,17 +26,23 @@ pub struct Prefs {
     pub hidden_folders: Vec<String>,
 }
 
+/// The preferences belong to the app, not to one account: every account's
+/// data folder leads to the same file.
+fn file(data_dir: &Path) -> std::path::PathBuf {
+    crate::profiles::shared_dir(data_dir).join(PREFS_FILE)
+}
+
 impl Prefs {
     /// Missing or unreadable file: defaults.
     pub fn load(data_dir: &Path) -> Self {
-        std::fs::read(data_dir.join(PREFS_FILE))
+        std::fs::read(file(data_dir))
             .ok()
             .and_then(|bytes| serde_json::from_slice(&bytes).ok())
             .unwrap_or_default()
     }
 
     pub fn save(&self, data_dir: &Path) -> std::io::Result<()> {
-        let path = data_dir.join(PREFS_FILE);
+        let path = file(data_dir);
         let temp = path.with_extension(format!("json.{}", std::process::id()));
         std::fs::write(&temp, serde_json::to_vec_pretty(self).unwrap_or_default())?;
         std::fs::rename(&temp, &path)
@@ -106,7 +112,7 @@ pub fn current() -> Arc<Prefs> {
 /// What tells one saved file from the next: its time and its size. The time
 /// alone is not enough, two saves can land on the same clock tick.
 fn stamp_of(data_dir: &Path) -> Option<(SystemTime, u64)> {
-    let meta = std::fs::metadata(data_dir.join(PREFS_FILE)).ok()?;
+    let meta = std::fs::metadata(file(data_dir)).ok()?;
     Some((meta.modified().ok()?, meta.len()))
 }
 

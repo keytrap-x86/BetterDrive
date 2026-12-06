@@ -46,7 +46,11 @@ pub fn folder_name(data_dir: &std::path::Path) -> String {
     std::fs::read_to_string(data_dir.join(FOLDER_NAME_FILE))
         .ok()
         .and_then(|name| clean_folder_name(&name).ok())
-        .unwrap_or_else(|| DEFAULT_FOLDER_NAME.to_owned())
+        .unwrap_or_else(|| match bd_ffi::profiles::number(data_dir) {
+            1 => DEFAULT_FOLDER_NAME.to_owned(),
+            // Each further account has its own folder: "BetterDrive 2"…
+            n => format!("{DEFAULT_FOLDER_NAME} {n}"),
+        })
 }
 
 /// A name every system accepts for a folder, without the spaces around it.
@@ -88,6 +92,13 @@ pub fn rename_folder(
     if wanted.symlink_metadata().is_ok() && !empty_folder() {
         return Err(NameError::Taken);
     }
+    // Another account's folder, even while it is not shown.
+    let taken = bd_ffi::profiles::all(&bd_ffi::profiles::shared_dir(data_dir))
+        .iter()
+        .any(|other| other != data_dir && folder_name(other).eq_ignore_ascii_case(&name));
+    if taken {
+        return Err(NameError::Taken);
+    }
     std::fs::write(data_dir.join(FOLDER_NAME_FILE), &name).map_err(|_| NameError::Invalid)?;
     Ok(wanted)
 }
@@ -119,6 +130,12 @@ mod tests {
         std::fs::create_dir_all(home.join("Documents")).unwrap();
         std::fs::write(home.join("Documents/note.txt"), b"x").unwrap();
         assert_eq!(folder_name(&data), "BetterDrive");
+
+        let second = bd_ffi::profiles::add(&data).unwrap();
+        assert_eq!(folder_name(&second), "BetterDrive 2");
+        // Two accounts never share a folder.
+        assert_eq!(rename_folder(&second, &home, "BetterDrive"), Err(NameError::Taken));
+        std::fs::remove_dir_all(data.join("accounts")).unwrap();
 
         assert_eq!(rename_folder(&data, &home, "Documents"), Err(NameError::Taken));
         assert_eq!(folder_name(&data), "BetterDrive");

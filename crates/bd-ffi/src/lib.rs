@@ -33,6 +33,7 @@
 //! - `clear_refusals`                → empties that journal
 
 pub mod prefs;
+pub mod profiles;
 pub mod write;
 
 use std::cell::RefCell;
@@ -245,7 +246,8 @@ impl Bridge {
             },
             None => Inner::NoAccount(store),
         };
-        bd_activity::open(data_dir);
+        // One journal for the app, whatever the number of accounts.
+        bd_activity::open(&profiles::shared_dir(data_dir));
         Ok(Self {
             inner: Mutex::new(inner),
             runtime,
@@ -492,6 +494,7 @@ impl Bridge {
                 let before = provider.anchor().map_err(provider_failure)?;
                 // Shown as soon as something comes; the timed reads that find
                 // nothing stay out of the person's sight.
+                let account = self.data_dir.to_string_lossy().into_owned();
                 let mut doing: Option<bd_activity::Doing> = None;
                 let scan = self.runtime.block_on(bd_sync::observe_remote(
                     &mut graph,
@@ -502,7 +505,7 @@ impl Bridge {
                         self.reading.store(items, std::sync::atomic::Ordering::Relaxed);
                         if items > 0 {
                             doing
-                                .get_or_insert_with(|| bd_activity::begin(bd_activity::Kind::Read, "", 0))
+                                .get_or_insert_with(|| bd_activity::begin(&account, bd_activity::Kind::Read, "", 0))
                                 .at(items);
                         }
                     },
@@ -510,7 +513,7 @@ impl Bridge {
                 drop(doing);
                 self.reading.store(0, std::sync::atomic::Ordering::Relaxed);
                 if let Ok(scan) = &scan {
-                    tell_remote_changes(provider, *drive, before, scan.upserted + scan.deleted);
+                    tell_remote_changes(&account, provider, *drive, before, scan.upserted + scan.deleted);
                 }
                 let scan = scan.map_err(|e| {
                     // A sign-in Microsoft no longer accepts is not a network problem.
@@ -982,7 +985,7 @@ fn provider_failure(e: ProviderError) -> Failure {
 
 /// Says in the activity list what a read of OneDrive brought: each item by
 /// its path, or their number when there are many (the first read above all).
-fn tell_remote_changes(provider: &Provider, drive: i64, before: i64, items: u64) {
+fn tell_remote_changes(account: &str, provider: &Provider, drive: i64, before: i64, items: u64) {
     use bd_activity::{Kind, Outcome};
     const NAMED: u32 = 40;
     if items == 0 {
@@ -990,17 +993,17 @@ fn tell_remote_changes(provider: &Provider, drive: i64, before: i64, items: u64)
     }
     let changes = match provider.changes_since(before, NAMED + 1) {
         Ok(changes) if before > 0 && !changes.more => changes,
-        _ => return bd_activity::note(Kind::Read, "", Outcome::Done, items, ""),
+        _ => return bd_activity::note(account, Kind::Read, "", Outcome::Done, items, ""),
     };
     let path = |id: &str| provider.store().path_of(drive, id).ok().flatten();
     for item in &changes.updated {
         if let Some(path) = path(&item.id).filter(|p| !p.is_empty()) {
-            bd_activity::remote(&path, false);
+            bd_activity::remote(account, &path, false);
         }
     }
     for id in &changes.deleted {
         if let Some(path) = path(id).filter(|p| !p.is_empty()) {
-            bd_activity::remote(&path, true);
+            bd_activity::remote(account, &path, true);
         }
     }
 }

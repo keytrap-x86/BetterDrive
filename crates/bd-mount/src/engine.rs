@@ -181,6 +181,8 @@ struct Drive {
     last_code: Mutex<&'static str>,
     /// The file whose content was last asked for: identifier, path, size.
     downloading: Mutex<(String, String, u64)>,
+    /// The account's data folder, as the activity list names accounts.
+    account: String,
 }
 
 impl Drive {
@@ -269,7 +271,7 @@ impl Drive {
     fn send(&self, op: Op) -> Result<Option<Entry>, String> {
         let (kind, what, total, key) = self.describe(&op);
         let plan = self.check(op)?;
-        let doing = bd_activity::begin(kind, &what, total).keyed(&key);
+        let doing = bd_activity::begin(&self.account, kind, &what, total).keyed(&key);
         // The lock is not held during the network call.
         let done = match self.runtime.block_on(plan.run(&mut self.graph.clone())) {
             Ok(done) => done,
@@ -338,12 +340,13 @@ impl Source for Drive {
         let (what, size) = self.file(file_id);
         match self.runtime.block_on(self.graph.download_range(file_id, offset, len)) {
             Ok(bytes) => {
-                bd_activity::downloaded(file_id, &what, bytes.len() as u64, size);
+                bd_activity::downloaded(&self.account, file_id, &what, bytes.len() as u64, size);
                 Ok(bytes)
             }
             Err(e) => {
                 let reason = e.to_string();
                 bd_activity::note(
+                    &self.account,
                     bd_activity::Kind::Download,
                     &what,
                     bd_activity::Outcome::Failed,
@@ -457,7 +460,7 @@ impl Source for Drive {
             };
             // Changes that only wait (no network…) were already told as failed.
             if !matches!(code, "network" | "not_signed_in" | "internal") {
-                bd_activity::note(kind, what, bd_activity::Outcome::Refused, 0, reason);
+                bd_activity::note(&self.account, kind, what, bd_activity::Outcome::Refused, 0, reason);
             }
             bd_ffi::append_refusal(&self.data_dir.join(bd_ffi::REFUSALS_FILE), action, what, code, reason);
         }
@@ -554,6 +557,7 @@ fn prepare(config: &Config) -> Result<(Arc<Drive>, Mounted, Store, GraphClient, 
         on_event: config.on_event.clone(),
         last_code: Mutex::new("internal"),
         downloading: Mutex::new(Default::default()),
+        account: config.data_dir.to_string_lossy().into_owned(),
     });
     #[cfg(windows)]
     let mounted = bd_cloudfiles::mount(
