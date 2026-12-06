@@ -49,6 +49,7 @@ writes:
   title: "Écriture (essai)"
   read_only: "Lecture seule partout"
   allowed: "Autorisée dans « %{path} » seulement"
+  folder_label: "Dossier de OneDrive ouvert en écriture"
   placeholder: "Chemin du dossier dans OneDrive"
   allow: "Autoriser l'écriture"
   make_read_only: "Lecture seule"
@@ -108,3 +109,5 @@ sync:
 section:
   onedrive: "OneDrive"
   about: "À propos"
+hint:
+  sign_in_first: "Connectez-vous d'abord"

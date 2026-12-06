@@ -49,6 +49,7 @@ writes:
   title: "Write access (trial)"
   read_only: "Read-only everywhere"
   allowed: "Allowed in “%{path}” only"
+  folder_label: "Folder in OneDrive open for writing"
   placeholder: "Folder path in OneDrive"
   allow: "Allow writes"
   make_read_only: "Read-only"
@@ -108,3 +109,5 @@ sync:
 section:
   onedrive: "OneDrive"
   about: "About"
+hint:
+  sign_in_first: "Sign in first"

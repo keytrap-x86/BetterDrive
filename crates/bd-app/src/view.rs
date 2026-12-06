@@ -11,9 +11,9 @@ use gpui_kit::component::{
     v_flex, ActiveTheme, Disableable as _, Icon, Sizable as _, Theme, TitleBar,
 };
 use gpui_kit::{
-    div, linear_color_stop, linear_gradient, prelude::FluentBuilder as _, px, rgb, svg, AnyElement,
-    AppContext as _, Context, Div, Entity, FontWeight, Hsla, InteractiveElement as _, IntoElement,
-    ParentElement as _, Render, SharedString, Styled as _, Window,
+    div, prelude::FluentBuilder as _, px, rgb, svg, AnyElement, AppContext as _, Context, Div,
+    Entity, FontWeight, Hsla, InteractiveElement as _, IntoElement, ParentElement as _, Render,
+    SharedString, Styled as _, Window,
 };
 use rust_i18n::t;
 
@@ -65,17 +65,13 @@ impl Palette {
     }
 }
 
-/// The BetterDrive cloud on its gradient.
+/// The BetterDrive cloud on the accent colour.
 fn logo(side: f32) -> impl IntoElement {
     div()
         .size(px(side))
         .flex_none()
         .rounded(px(side * 0.25))
-        .bg(linear_gradient(
-            160.,
-            linear_color_stop(rgb(0xFF8FD8), 0.),
-            linear_color_stop(rgb(0x4B2BD6), 1.),
-        ))
+        .bg(rgb(0x7C3AED))
         .flex()
         .items_center()
         .justify_center()
@@ -222,20 +218,7 @@ impl Render for MainView {
         let entity = self.state.clone();
 
         // What is going on, and the one thing to do next.
-        let hero = v_flex()
-            .rounded(px(14.))
-            .border_1()
-            .border_color(palette.primary.opacity(0.28))
-            .bg(linear_gradient(
-                135.,
-                linear_color_stop(
-                    palette
-                        .primary
-                        .opacity(if theme.is_dark() { 0.22 } else { 0.13 }),
-                    0.,
-                ),
-                linear_color_stop(palette.primary.opacity(0.03), 1.),
-            ))
+        let hero = card(palette)
             .p_4()
             .gap_4()
             .child(
@@ -350,11 +333,7 @@ impl Render for MainView {
                     if signed_in {
                         state_detail(text(t!("header.connected")), palette.success, palette)
                     } else {
-                        state_detail(
-                            text(t!("header.not_connected")),
-                            palette.muted.opacity(0.6),
-                            palette,
-                        )
+                        None
                     },
                     palette,
                 )
@@ -376,6 +355,7 @@ impl Render for MainView {
                     IconName::Folder,
                     text(t!("folder.title", app = state.file_manager)),
                     match folder_enabled {
+                        _ if !signed_in => detail(text(t!("hint.sign_in_first")), palette.muted),
                         Some(true) => {
                             state_detail(text(t!("folder.enabled")), palette.success, palette)
                         }
@@ -442,7 +422,11 @@ impl Render for MainView {
                         Some(path) => text(t!("writes.allowed", path = path)),
                         None => text(t!("writes.read_only")),
                     },
-                    None,
+                    if signed_in {
+                        None
+                    } else {
+                        detail(text(t!("hint.sign_in_first")), palette.muted)
+                    },
                     palette,
                 )
                 .when(write_scope.is_some(), |row| {
@@ -457,25 +441,35 @@ impl Render for MainView {
                     )
                 }),
             )
-            .child(divider(palette).ml_0())
+            .child(divider(palette))
             .child(
-                h_flex()
+                v_flex()
                     .px_4()
                     .py_3()
-                    .gap_2()
+                    .gap_1p5()
                     .child(
                         div()
-                            .flex_1()
-                            .child(Input::new(&self.write_folder).disabled(busy || !signed_in)),
+                            .text_xs()
+                            .text_color(palette.muted)
+                            .child(text(t!("writes.folder_label"))),
                     )
                     .child(
-                        Button::new("allow-writes")
-                            .label(text(t!("writes.allow")))
-                            .disabled(busy || !signed_in)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                let folder = this.write_folder.read(cx).value().to_string();
-                                this.state.update(cx, |s, cx| s.allow_writes(&folder, cx));
-                            })),
+                        h_flex()
+                            .gap_2()
+                            .child(
+                                div().flex_1().child(
+                                    Input::new(&self.write_folder).disabled(busy || !signed_in),
+                                ),
+                            )
+                            .child(
+                                Button::new("allow-writes")
+                                    .label(text(t!("writes.allow")))
+                                    .disabled(busy || !signed_in)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        let folder = this.write_folder.read(cx).value().to_string();
+                                        this.state.update(cx, |s, cx| s.allow_writes(&folder, cx));
+                                    })),
+                            ),
                     ),
             );
 
