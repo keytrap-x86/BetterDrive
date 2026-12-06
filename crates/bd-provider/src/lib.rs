@@ -223,7 +223,7 @@ impl Provider {
                 break;
             };
             chain.push(id);
-            if p.package {
+            if p.package || p.deleted {
                 found = true;
                 break;
             }

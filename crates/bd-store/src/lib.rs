@@ -107,6 +107,9 @@ impl Store {
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
         conn.pragma_update(None, "foreign_keys", true)?;
+        // Cap WAL file growth and checkpoint every 1000 pages (~4 MiB).
+        conn.pragma_update(None, "journal_size_limit", 64 * 1024 * 1024_i64)?;
+        conn.pragma_update(None, "wal_autocheckpoint", 1000_i64)?;
         // Page cache cap: 16 MiB (a negative value means KiB).
         conn.pragma_update(None, "cache_size", -16 * 1024)?;
         let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
@@ -147,7 +150,14 @@ impl Store {
                 conn.execute(&format!("DELETE FROM \"{table}\""), [])?;
             }
             Ok(())
-        })
+        })?;
+        self.checkpoint_wal();
+        Ok(())
+    }
+
+    /// Best-effort passive WAL checkpoint so long-running syncs never leave a giant WAL file.
+    pub fn checkpoint_wal(&self) {
+        let _ = self.conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
     }
 
     pub fn upsert_account(&self, kind: AccountKind, tenant_id: Option<&str>, username: &str) -> Result<i64> {
@@ -293,33 +303,40 @@ impl Store {
                         stats.upserted += 1;
                     }
                     RemoteChange::Deleted { id } => {
-                        seq += 1;
-                        stats.deleted += delete.execute(params![drive_id, id, seq])? as u64;
-                    }
-                }
-            }
-            // Final page of a full enumeration: mark any previously known item not seen
-            // in this epoch as deleted (handles deletions missed across a 410 Gone gap).
-            if delta_link.is_some() {
-                if let Some(ep) = active_epoch {
-                    let stale_ids: Vec<i64> = {
-                        let mut sel = tx.prepare_cached(
-                            "SELECT local_id FROM items
-                             WHERE drive_id = ?1 AND remote_deleted = 0
-                               AND remote_epoch < ?2 AND remote_parent_id IS NOT NULL
-                             ORDER BY local_id",
-                        )?;
-                        let rows = sel.query_map(params![drive_id, ep], |r| r.get(0))?;
-                        rows.collect::<rusqlite::Result<_>>()?
-                    };
-                    if !stale_ids.is_empty() {
-                        let mut mark_stale = tx.prepare_cached(
-                            "UPDATE items SET remote_deleted = 1, dirty = 1, change_seq = ?2 WHERE local_id = ?1",
-                        )?;
-                        for lid in stale_ids {
+                        let is_folder: Option<bool> = tx
+                            .prepare_cached(
+                                "SELECT is_folder FROM items WHERE drive_id = ?1 AND remote_id = ?2 AND remote_deleted = 0",
+                            )?
+                            .query_row(params![drive_id, id], |r| r.get(0))
+                            .optional()?;
+                        if is_folder == Some(true) {
+                            // Business / SharePoint delta feeds often report only the deleted folder,
+                            // omitting descendants. Cascade-mark live descendants so they don't become zombies.
+                            let desc_ids: Vec<i64> = {
+                                let mut sel = tx.prepare_cached(
+                                    "WITH RECURSIVE sub(rid) AS (
+                                         SELECT ?2
+                                         UNION
+                                         SELECT i.remote_id FROM items i JOIN sub ON i.remote_parent_id = sub.rid
+                                         WHERE i.drive_id = ?1 AND i.remote_deleted = 0
+                                     )
+                                     SELECT local_id FROM items
+                                     WHERE drive_id = ?1 AND remote_deleted = 0 AND remote_id IN (SELECT rid FROM sub)
+                                     ORDER BY local_id",
+                                )?;
+                                let rows = sel.query_map(params![drive_id, id], |r| r.get(0))?;
+                                rows.collect::<rusqlite::Result<_>>()?
+                            };
+                            let mut mark = tx.prepare_cached(
+                                "UPDATE items SET remote_deleted = 1, dirty = 1, change_seq = ?2 WHERE local_id = ?1",
+                            )?;
+                            for lid in desc_ids {
+                                seq += 1;
+                                stats.deleted += mark.execute(params![lid, seq])? as u64;
+                            }
+                        } else {
                             seq += 1;
-                            mark_stale.execute(params![lid, seq])?;
-                            stats.deleted += 1;
+                            stats.deleted += delete.execute(params![drive_id, id, seq])? as u64;
                         }
                     }
                 }
@@ -329,9 +346,14 @@ impl Store {
             "UPDATE drives SET change_seq = ?2 WHERE drive_id = ?1",
             params![drive_id, seq],
         )?;
+        let sweep_epoch = if delta_link.is_some() { active_epoch } else { None };
         match delta_link {
-            Some(link) => tx.execute(
+            Some(link) if sweep_epoch.is_none() => tx.execute(
                 "UPDATE drives SET delta_link = ?2, resume_link = NULL, active_epoch = NULL WHERE drive_id = ?1",
+                params![drive_id, link],
+            )?,
+            Some(link) => tx.execute(
+                "UPDATE drives SET delta_link = ?2, resume_link = NULL WHERE drive_id = ?1",
                 params![drive_id, link],
             )?,
             None => tx.execute(
@@ -340,7 +362,58 @@ impl Store {
             )?,
         };
         tx.commit()?;
+        // Final page of a full enumeration: sweep any previously known item not seen
+        // in this epoch in bounded chunks so large drives never hold a write lock for >15 s.
+        if let Some(ep) = sweep_epoch {
+            stats.deleted += self.sweep_stale_epoch_chunked(drive_id, ep)?;
+        }
+        if delta_link.is_some() {
+            self.checkpoint_wal();
+        }
         Ok(stats)
+    }
+
+    fn sweep_stale_epoch_chunked(&self, drive_id: i64, epoch: i64) -> Result<u64> {
+        const CHUNK: i64 = 2000;
+        let mut total = 0u64;
+        loop {
+            let chunk_deleted = self.immediate_tx(|conn| {
+                let stale_ids: Vec<i64> = {
+                    let mut sel = conn.prepare_cached(
+                        "SELECT local_id FROM items
+                         WHERE drive_id = ?1 AND remote_deleted = 0
+                           AND remote_epoch < ?2 AND remote_parent_id IS NOT NULL
+                         ORDER BY local_id LIMIT ?3",
+                    )?;
+                    let rows = sel.query_map(params![drive_id, epoch, CHUNK], |r| r.get(0))?;
+                    rows.collect::<rusqlite::Result<_>>()?
+                };
+                if stale_ids.is_empty() {
+                    conn.execute("UPDATE drives SET active_epoch = NULL WHERE drive_id = ?1", [drive_id])?;
+                    return Ok(0u64);
+                }
+                let mut seq: i64 =
+                    conn.query_row("SELECT change_seq FROM drives WHERE drive_id = ?1", [drive_id], |r| r.get(0))?;
+                let mut mark_stale = conn.prepare_cached(
+                    "UPDATE items SET remote_deleted = 1, dirty = 1, change_seq = ?2 WHERE local_id = ?1",
+                )?;
+                let count = stale_ids.len() as u64;
+                for lid in stale_ids {
+                    seq += 1;
+                    mark_stale.execute(params![lid, seq])?;
+                }
+                conn.execute(
+                    "UPDATE drives SET change_seq = ?2 WHERE drive_id = ?1",
+                    params![drive_id, seq],
+                )?;
+                Ok(count)
+            })?;
+            total += chunk_deleted;
+            if chunk_deleted == 0 {
+                break;
+            }
+        }
+        Ok(total)
     }
 
     /// Forgets the delta cursor (after a 410 Gone): the next request starts from scratch.
@@ -570,5 +643,32 @@ mod tests {
             }
         }
         assert_eq!(seen.len(), 601);
+    }
+
+    #[test]
+    fn deleting_folder_in_delta_cascades_to_descendants() {
+        let mut s = Store::open_in_memory().unwrap();
+        let d = drive(&s);
+        s.apply_delta_page(
+            d,
+            &[
+                item("root", None, "root", true),
+                item("dir", Some("root"), "Dir", true),
+                item("sub", Some("dir"), "Sub", true),
+                item("leaf", Some("sub"), "leaf.txt", false),
+            ],
+            None,
+            Some("d1"),
+        )
+        .unwrap();
+        assert_eq!(s.counts(d).unwrap().files, 1);
+
+        // Business/SharePoint delta often sends only the deleted folder, not its children.
+        s.apply_delta_page(d, &[RemoteChange::Deleted { id: "dir".into() }], None, Some("d2"))
+            .unwrap();
+        assert!(s.remote_get(d, "dir").unwrap().unwrap().deleted);
+        assert!(s.remote_get(d, "sub").unwrap().unwrap().deleted);
+        assert!(s.remote_get(d, "leaf").unwrap().unwrap().deleted);
+        assert_eq!(s.counts(d).unwrap().files, 0);
     }
 }

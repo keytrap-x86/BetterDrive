@@ -381,7 +381,10 @@ impl Host for LinuxHost {
         }
         let exe = std::env::current_exe().ok()?;
         let home = dirs::home_dir()?;
-        (exe == home.join(".local/bin/betterdrive-app")).then_some("-linux-x86_64.tar.gz")
+        let expected = home.join(".local/bin/betterdrive-app");
+        let matches = exe == expected
+            || std::fs::canonicalize(&exe).ok() == std::fs::canonicalize(&expected).ok();
+        matches.then_some("-linux-x86_64.tar.gz")
     }
     fn install_update(&self, file: &std::path::Path) -> Result<(), String> {
         let installed_bin = dirs::home_dir()
@@ -407,10 +410,11 @@ impl Host for LinuxHost {
             .arg(dir.join("BetterDrive").join("install.sh"))
             .stdout(std::process::Stdio::null()))?;
         // Wait for this process to exit cleanly (releasing FUSE & socket) before relaunching.
+        // Uses strictly POSIX `sleep 1` (dash/ash compatible) and detaches via `setsid` if present.
         let pid = std::process::id().to_string();
         std::process::Command::new("sh")
             .arg("-c")
-            .arg("i=0; while kill -0 \"$1\" 2>/dev/null && [ \"$i\" -lt 60 ]; do sleep 0.5; i=$((i+1)); done; exec \"$2\" --background")
+            .arg("i=0; while kill -0 \"$1\" 2>/dev/null && [ \"$i\" -lt 120 ]; do sleep 1; i=$((i+1)); done; if command -v setsid >/dev/null 2>&1; then exec setsid \"$2\" --background; else exec \"$2\" --background; fi")
             .arg("betterdrive-relaunch")
             .arg(pid)
             .arg(installed_bin)
@@ -460,18 +464,23 @@ impl Host for LinuxHost {
 
     fn ready(self: Arc<Self>) {
         // The folder enabled earlier is served again, off the main thread.
-        // The tray talks to the session bus: off the main thread too.
-        std::thread::spawn(move || {
-            if self.enabled.load(Ordering::Relaxed) {
-                if let Err(e) = self.start_engine() {
-                    if let Ok(mut slot) = self.trouble.lock() {
+        if self.enabled.load(Ordering::Relaxed) {
+            let host = self.clone();
+            std::thread::spawn(move || {
+                if let Err(e) = host.start_engine() {
+                    host.enabled.store(false, Ordering::Relaxed);
+                    if let Ok(mut slot) = host.trouble.lock() {
                         *slot = Some(e);
                     }
                 }
-            }
-            if !self.primary {
-                return;
-            }
+            });
+        }
+        if !self.primary {
+            return;
+        }
+        // Spawn the tray independently of `start_engine` so a slow/failed FUSE mount
+        // never blocks the tray icon from appearing.
+        std::thread::spawn(move || {
             let labels = self.labels.lock().ok().and_then(|slot| slot.clone());
             let initial_summary = self
                 .summary

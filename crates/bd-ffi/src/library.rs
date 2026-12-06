@@ -102,11 +102,52 @@ pub struct Library {
     pub web_url: String,
     /// The account it is read as.
     pub email: String,
+    /// Profile number of the owning work account whose `token.json` is shared
+    /// (avoiding duplicate copies that race on refresh-token rotation).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_profile: Option<u32>,
 }
 
 /// The library of this data folder; `None` for a OneDrive.
 pub fn load(data_dir: &Path) -> Option<Library> {
     serde_json::from_slice(&std::fs::read(data_dir.join(FILE)).ok()?).ok()
+}
+
+/// Resolves the `token.json` path for `data_dir`. SharePoint libraries share
+/// their owning work account's `token.json` (serialized via `token.json.lock`)
+/// instead of keeping a stale copy that races on refresh-token rotation.
+pub fn token_path(data_dir: &Path) -> PathBuf {
+    if let Some(lib) = load(data_dir) {
+        let shared = profiles::shared_dir(data_dir);
+        if let Some(num) = lib.account_profile {
+            let parent = if num <= 1 {
+                shared.clone()
+            } else {
+                shared.join(profiles::ACCOUNTS_DIR).join(num.to_string())
+            };
+            let candidate = parent.join("token.json");
+            if candidate.exists() {
+                return candidate;
+            }
+        }
+        // Fallback for libraries created before `account_profile` existed: match by email.
+        if !lib.email.is_empty() {
+            for dir in profiles::all(&shared) {
+                if dir == data_dir || load(&dir).is_some() {
+                    continue;
+                }
+                let ok_email = std::fs::read(dir.join(crate::ACCOUNT_FILE))
+                    .ok()
+                    .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+                    .and_then(|v| v["email"].as_str().map(str::to_owned))
+                    .is_some_and(|e| e.eq_ignore_ascii_case(&lib.email));
+                if ok_email && dir.join("token.json").exists() {
+                    return dir.join("token.json");
+                }
+            }
+        }
+    }
+    data_dir.join("token.json")
 }
 
 /// The data folder that already serves this library, if one does.
@@ -120,9 +161,13 @@ pub fn find(root: &Path, list_id: &str) -> Option<PathBuf> {
 /// `account_dir`, with the drive already known. Nothing is read yet.
 pub fn create(root: &Path, account_dir: &Path, library: &Library) -> Result<PathBuf, String> {
     let dir = profiles::add(root).map_err(|e| e.to_string())?;
+    let mut library = library.clone();
+    library.account_profile = Some(profiles::number(account_dir));
     let made = (|| -> Result<(), String> {
-        std::fs::copy(account_dir.join("token.json"), dir.join("token.json")).map_err(|e| e.to_string())?;
-        let json = serde_json::to_vec_pretty(library).map_err(|e| e.to_string())?;
+        if !account_dir.join("token.json").exists() {
+            return Err("the owning account is not signed in".into());
+        }
+        let json = serde_json::to_vec_pretty(&library).map_err(|e| e.to_string())?;
         std::fs::write(dir.join(FILE), json).map_err(|e| e.to_string())?;
         // Shown before anything is read from the network.
         let shown =
@@ -198,10 +243,15 @@ mod tests {
             title: "Team Space - Documents".into(),
             web_url: "https://contoso.sharepoint.com/sites/team".into(),
             email: "sam@contoso.com".into(),
+            account_profile: None,
         };
         let dir = create(root, root, &library).unwrap();
         assert_eq!(dir, root.join("accounts").join("2"));
-        assert_eq!(load(&dir), Some(library.clone()));
+        let mut expected = library.clone();
+        expected.account_profile = Some(1);
+        assert_eq!(load(&dir), Some(expected));
+        assert_eq!(token_path(&dir), root.join("token.json"));
+        assert!(!dir.join("token.json").exists(), "library shares parent token.json");
         assert!(load(root).is_none());
         assert_eq!(find(root, &library.list_id), Some(dir.clone()));
         let store = Store::open(&dir.join("state.db")).unwrap();

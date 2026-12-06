@@ -2,13 +2,17 @@
 //! the process. Zero means no limit.
 
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
+
+use tokio::sync::Notify;
 
 static DOWNLOAD: AtomicU64 = AtomicU64::new(0);
 static UPLOAD: AtomicU64 = AtomicU64::new(0);
 /// When the next piece may start, per direction.
 static NEXT: [Mutex<Option<Instant>>; 2] = [Mutex::new(None), Mutex::new(None)];
+/// Wakes in-flight `pace()` sleeps immediately whenever limits change.
+static WAKE: LazyLock<Notify> = LazyLock::new(Notify::new);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Direction {
@@ -27,6 +31,7 @@ pub fn set(download: u64, upload: u64) {
             *guard = None;
         }
     }
+    WAKE.notify_waiters();
 }
 
 /// The limits in force: (download, upload), in bytes per second.
@@ -58,10 +63,21 @@ fn reserve(direction: Direction, bytes: u64, now: Instant) -> Duration {
 }
 
 /// Waits as long as the limit asks for a piece of `bytes`.
+/// Wakes immediately if [`set`] changes or lifts the limit while sleeping.
 pub async fn pace(direction: Direction, bytes: u64) {
-    let wait = reserve(direction, bytes, Instant::now());
-    if !wait.is_zero() {
-        tokio::time::sleep(wait).await;
+    loop {
+        let notified = WAKE.notified();
+        let wait = reserve(direction, bytes, Instant::now());
+        if wait.is_zero() {
+            return;
+        }
+        tokio::select! {
+            _ = tokio::time::sleep(wait) => return,
+            _ = notified => {
+                // Limit changed while sleeping: re-evaluate immediately against the new limit.
+                continue;
+            }
+        }
     }
 }
 

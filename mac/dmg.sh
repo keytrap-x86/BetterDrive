@@ -24,7 +24,7 @@ rm -rf "$STAGE" "$DMG"
 mkdir -p "$STAGE"
 ditto -x -k "$ZIP" "$STAGE"
 ln -s /Applications "$STAGE/Applications"
-hdiutil create -volname "BetterDrive" -srcfolder "$STAGE" -fs HFS+ -format UDZO -ov "$DMG"
+hdiutil create -volname "BetterDrive" -srcfolder "$STAGE" -fs APFS -format UDZO -ov "$DMG"
 # The copy of the app in the staging folder must not stay: a second copy with
 # the same identifier can confuse macOS on the development machine.
 rm -rf "$STAGE"

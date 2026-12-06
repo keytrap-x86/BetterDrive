@@ -10,9 +10,13 @@ use bd_mount::{Config, Engine, Event, WriteFolder};
 use rust_i18n::t;
 use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, MouseButton, TrayIcon, TrayIconBuilder, TrayIconEvent};
-use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE};
+use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, BOOL, ERROR_ALREADY_EXISTS, HANDLE, HWND, LPARAM};
 use windows_sys::Win32::System::Threading::{
     CreateEventW, CreateMutexW, OpenProcess, SetEvent, WaitForSingleObject, INFINITE, PROCESS_SYNCHRONIZE,
+};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    AllowSetForegroundWindow, BringWindowToTop, EnumWindows, GetWindow, GetWindowThreadProcessId, IsIconic,
+    IsWindowVisible, SetForegroundWindow, ShowWindow, ASFW_ANY, GW_OWNER, SW_RESTORE, SW_SHOW,
 };
 use winreg::enums::{HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE};
 use winreg::RegKey;
@@ -52,6 +56,8 @@ pub fn claim_single_instance() -> bool {
     }
     if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
         unsafe {
+            // Grant foreground activation permission to the running instance before waking it.
+            AllowSetForegroundWindow(ASFW_ANY);
             SetEvent(event);
             CloseHandle(event);
         }
@@ -69,6 +75,49 @@ pub fn claim_single_instance() -> bool {
         }
         crate::send(Command::ShowWindow);
     });
+    true
+}
+
+/// Brings this process's existing top-level window to the foreground directly via
+/// Win32 APIs, bypassing GPUI's `activate_window()` (which injects synthetic
+/// `VK_MENU` keystrokes and freezes the window in a modal system-menu loop).
+pub(crate) fn focus_existing_window() -> bool {
+    struct Search {
+        pid: u32,
+        found: HWND,
+    }
+    unsafe extern "system" fn check(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let search = &mut *(lparam as *mut Search);
+        let mut window_pid = 0u32;
+        GetWindowThreadProcessId(hwnd, &mut window_pid);
+        if window_pid == search.pid
+            && GetWindow(hwnd, GW_OWNER).is_null()
+            && (IsWindowVisible(hwnd) != 0 || IsIconic(hwnd) != 0)
+        {
+            search.found = hwnd;
+            return 0;
+        }
+        1
+    }
+    let mut search = Search {
+        pid: std::process::id(),
+        found: std::ptr::null_mut(),
+    };
+    // SAFETY: `search` lives for the entire synchronous `EnumWindows` call.
+    unsafe {
+        EnumWindows(Some(check), (&mut search as *mut Search) as LPARAM);
+        if search.found.is_null() {
+            return false;
+        }
+        let cmd = if IsIconic(search.found) != 0 {
+            SW_RESTORE
+        } else {
+            SW_SHOW
+        };
+        ShowWindow(search.found, cmd);
+        BringWindowToTop(search.found);
+        SetForegroundWindow(search.found);
+    }
     true
 }
 
@@ -112,23 +161,35 @@ pub fn apply_update(parent_pid: u32, installer: &std::path::Path) {
     }
     if parent_pid != 0 {
         // SAFETY: standard Win32 wait on parent process handle, closed right after.
-        unsafe {
+        let exited = unsafe {
             let proc = OpenProcess(PROCESS_SYNCHRONIZE, 0, parent_pid);
-            if !proc.is_null() {
-                WaitForSingleObject(proc, 60_000);
+            if proc.is_null() {
+                true
+            } else {
+                let wait = WaitForSingleObject(proc, 180_000);
                 CloseHandle(proc);
+                wait == 0
             }
+        };
+        if !exited {
+            return;
         }
     }
-    let _ = std::process::Command::new(&canonical_file)
-        .args([
-            "/VERYSILENT",
-            "/SUPPRESSMSGBOXES",
-            "/NORESTART",
-            "/relaunch=--background",
-        ])
-        .creation_flags(CREATE_NO_WINDOW)
-        .spawn();
+    let keep_autostart = RegKey::predef(HKEY_CURRENT_USER)
+        .open_subkey_with_flags(RUN_KEY, KEY_READ)
+        .and_then(|key| key.get_value::<String, _>(RUN_NAME))
+        .is_ok();
+    let mut cmd = std::process::Command::new(&canonical_file);
+    cmd.args([
+        "/VERYSILENT",
+        "/SUPPRESSMSGBOXES",
+        "/NORESTART",
+        "/relaunch=--background",
+    ]);
+    if !keep_autostart {
+        cmd.arg("/MERGETASKS=!autostart");
+    }
+    let _ = cmd.creation_flags(CREATE_NO_WINDOW).spawn();
 }
 
 /// Shows a Windows notification in the app's name.
@@ -472,6 +533,7 @@ impl Host for WindowsHost {
             let host = self.clone();
             std::thread::spawn(move || {
                 if let Err(e) = host.start_engine() {
+                    host.enabled.store(false, Ordering::Relaxed);
                     if let Ok(mut slot) = host.trouble.lock() {
                         *slot = Some(e);
                     }

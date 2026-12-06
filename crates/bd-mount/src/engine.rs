@@ -176,11 +176,8 @@ struct Drive {
     fixed: Option<String>,
     data_dir: PathBuf,
     on_event: Arc<dyn Fn(Event) + Send + Sync>,
-    /// Code of the last refusal, for the journal line written when the
-    /// adapter reports what was refused.
-    last_code: Mutex<&'static str>,
-    /// The file whose content was last asked for: identifier, path, size.
-    downloading: Mutex<(String, String, u64)>,
+    /// The file whose content was last asked for: identifier, path, size, etag.
+    downloading: Mutex<(String, String, u64, Option<String>)>,
     /// The account's data folder, as the activity list names accounts.
     account: String,
 }
@@ -205,7 +202,6 @@ impl Drive {
     fn fail(&self, e: WriteError) -> String {
         let code = bd_ffi::write_code(&e);
         LAST.set(code);
-        *self.last_code.lock().unwrap_or_else(|p| p.into_inner()) = code;
         e.to_string()
     }
 
@@ -221,19 +217,19 @@ impl Drive {
         guard.check(op).map_err(|e| self.fail(e))
     }
 
-    /// Path and size of a file being downloaded. Its pieces are asked one
+    /// Path, size, and eTag of a file being downloaded. Its pieces are asked one
     /// by one: the answer is kept for the next piece.
-    fn file(&self, id: &str) -> (String, u64) {
+    fn file(&self, id: &str) -> (String, u64, Option<String>) {
         let mut last = self.downloading.lock().unwrap_or_else(|p| p.into_inner());
         if last.0 != id {
-            let size = self
+            let (size, etag) = self
                 .locked()
                 .ok()
-                .and_then(|p| p.item(id).ok().flatten())
-                .map_or(0, |item| item.size);
-            *last = (id.to_owned(), self.path_of(id), size);
+                .and_then(|p| p.store().remote_get(self.drive_id, id).ok().flatten())
+                .map_or((0, None), |row| (row.size, row.etag));
+            *last = (id.to_owned(), self.path_of(id), size, etag);
         }
-        (last.1.clone(), last.2)
+        (last.1.clone(), last.2, last.3.clone())
     }
 
     /// The path of an item in OneDrive, for the person to read.
@@ -269,6 +265,10 @@ impl Drive {
 
     /// Checks, sends to OneDrive, records what OneDrive did.
     fn send(&self, op: Op) -> Result<Option<Entry>, String> {
+        if bd_ffi::prefs::sync(&self.data_dir).paused {
+            LAST.set("network");
+            return Err("sync is paused".into());
+        }
         let (kind, what, total, key) = self.describe(&op);
         let plan = self.check(op)?;
         let doing = bd_activity::begin(&self.account, kind, &what, total).keyed(&key);
@@ -341,8 +341,11 @@ impl Source for Drive {
 
     fn read(&self, file_id: &str, offset: u64, len: u64) -> Result<Vec<u8>, String> {
         // Called from one of Windows' threads, never from the runtime's.
-        let (what, size) = self.file(file_id);
-        match self.runtime.block_on(self.graph.download_range(file_id, offset, len)) {
+        let (what, size, etag) = self.file(file_id);
+        match self
+            .runtime
+            .block_on(self.graph.download_range_matching(file_id, offset, len, etag.as_deref()))
+        {
             Ok(bytes) => {
                 bd_activity::downloaded(&self.account, file_id, &what, bytes.len() as u64, size);
                 Ok(bytes)
@@ -463,10 +466,10 @@ impl Source for Drive {
     }
 
     fn refused(&self, action: &str, what: &str, reason: &str) {
-        let code = std::mem::replace(
-            &mut *self.last_code.lock().unwrap_or_else(|p| p.into_inner()),
-            "internal",
-        );
+        let code = match LAST.replace("") {
+            "" => "internal",
+            c => c,
+        };
         // System and temporary files do not deserve an alert.
         if code != "ignored" {
             let kind = match action {
@@ -570,13 +573,16 @@ fn prepare(config: &Config) -> Result<(Arc<Drive>, Mounted, Store, GraphClient, 
         WriteFolder::Path(path) => Some(folder_at(&provider, drive_id, &root.id, path)?),
         _ => None,
     };
-    let auth = Arc::new(Authenticator::new(config.data_dir.join("token.json")));
+    let auth = Arc::new(Authenticator::new(bd_ffi::library::token_path(&config.data_dir)));
     let graph = GraphClient::new(auth).map_err(|e| e.to_string())?;
     // A SharePoint library is another drive than the account's own.
     let graph = match bd_ffi::library::load(&config.data_dir) {
         Some(library) => graph.for_drive(library.drive_id),
         None => graph,
     };
+    // On Linux, `bd_fuse::mount` recovers stale `ENOTCONN` mountpoints BEFORE
+    // creating the directory (calling `create_dir_all` first fails with EEXIST).
+    #[cfg(windows)]
     std::fs::create_dir_all(&config.folder).map_err(|e| format!("creating {}: {e}", config.folder.display()))?;
     let drive = Arc::new(Drive {
         provider: Mutex::new(provider),
@@ -588,7 +594,6 @@ fn prepare(config: &Config) -> Result<(Arc<Drive>, Mounted, Store, GraphClient, 
         fixed,
         data_dir: config.data_dir.clone(),
         on_event: config.on_event.clone(),
-        last_code: Mutex::new("internal"),
         downloading: Mutex::new(Default::default()),
         account: config.data_dir.to_string_lossy().into_owned(),
     });
@@ -614,12 +619,13 @@ fn prepare(config: &Config) -> Result<(Arc<Drive>, Mounted, Store, GraphClient, 
             data: config.data_dir.join("folder"),
             root_id: root.id.clone(),
         };
-        // Remembered so that `unregister` finds the folder again.
+        let mounted = Arc::new(bd_fuse::mount(&options, drive.clone())?);
+        // Remembered only AFTER mounting succeeds so `is_registered` never lies.
         let _ = std::fs::write(
             config.data_dir.join(FOLDER_FILE),
             config.folder.to_string_lossy().as_bytes(),
         );
-        Arc::new(bd_fuse::mount(&options, drive.clone())?)
+        mounted
     };
     // A second connection records OneDrive's changes while the first answers Windows.
     let updates = Store::open(&db).map_err(|e| e.to_string())?;
@@ -647,6 +653,8 @@ async fn serve(
 
     // The folder may be behind if OneDrive changed while nothing was serving it.
     let mut refresh = true;
+    #[cfg(windows)]
+    let mut retry_skipped_at: Option<u32> = None;
     let mut ticks = tokio::time::interval(TICK);
     let mut tick = 0u32;
     let mut prefs = bd_ffi::prefs::sync(&config.data_dir);
@@ -675,14 +683,23 @@ async fn serve(
         }
         #[cfg(windows)]
         {
-            if !refresh && !mounted.is_stale() {
+            let skipped_due = retry_skipped_at.is_some_and(|at| tick >= at);
+            if !refresh && !mounted.is_stale() && !skipped_due {
                 continue;
             }
             refresh = false;
+            retry_skipped_at = None;
             // The refresh walks the folder: keep it off the async threads.
             match tokio::task::block_in_place(|| mounted.refresh()) {
-                Ok(done) if done != Default::default() => report(Event::Refreshed(done)),
-                Ok(_) => {}
+                Ok(done) => {
+                    if done.skipped > 0 {
+                        // Retry skipped (e.g. temporarily in-use) items in ~30 s.
+                        retry_skipped_at = Some(tick + 15);
+                    }
+                    if done != Default::default() {
+                        report(Event::Refreshed(done));
+                    }
+                }
                 Err(e) => report(Event::Trouble(format!("the folder could not be refreshed: {e}"))),
             }
         }

@@ -10,6 +10,7 @@ use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
 };
+use windows_sys::Win32::System::Threading::{GetCurrentProcessId, ProcessIdToSessionId};
 use winreg::enums::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_SET_VALUE};
 use winreg::RegKey;
 
@@ -52,6 +53,8 @@ fn exe() -> Option<PathBuf> {
 fn running() -> bool {
     // SAFETY: the snapshot handle is checked and closed; the entry is sized as the API asks.
     unsafe {
+        let mut my_session = 0u32;
+        let filter_session = ProcessIdToSessionId(GetCurrentProcessId(), &mut my_session) != 0;
         let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
         if snapshot == INVALID_HANDLE_VALUE {
             return false;
@@ -63,8 +66,14 @@ fn running() -> bool {
         while more {
             let len = entry.szExeFile.iter().position(|&c| c == 0).unwrap_or(0);
             if String::from_utf16_lossy(&entry.szExeFile[..len]).eq_ignore_ascii_case("OneDrive.exe") {
-                found = true;
-                break;
+                let mut proc_session = 0u32;
+                let same_session = !filter_session
+                    || (ProcessIdToSessionId(entry.th32ProcessID, &mut proc_session) != 0
+                        && proc_session == my_session);
+                if same_session {
+                    found = true;
+                    break;
+                }
             }
             more = Process32NextW(snapshot, &mut entry) != 0;
         }
@@ -130,16 +139,23 @@ pub fn find() -> Option<OneDriveFound> {
         }
     }
     if let Ok(shell) = hkcu.open_subkey_with_flags(SHELL_FOLDERS_KEY, KEY_READ) {
+        // Check both legacy names and modern Known Folder GUIDs written by OneDrive KFM.
         for (value, name) in [
             ("Desktop", "Desktop"),
+            ("{754AC886-DF64-4CBA-86B5-F7FBF4FBCEF5}", "Desktop"),
             ("Personal", "Documents"),
+            ("{F42EE2D3-909F-4907-8871-4C22FC0BF756}", "Documents"),
             ("My Pictures", "Pictures"),
+            ("{0DDD015D-B06C-45D5-8C4C-F59713854639}", "Pictures"),
+            ("{374DE290-123F-4565-9164-39C4925E467B}", "Downloads"),
         ] {
             let Ok(path) = shell.get_value::<String, _>(value) else {
                 continue;
             };
             let path = expand(&path);
-            if found.folders.iter().any(|folder| is_inside(&path, folder)) {
+            if found.folders.iter().any(|folder| is_inside(&path, folder))
+                && !found.redirected.iter().any(|existing| existing == name)
+            {
                 found.redirected.push(name.to_owned());
             }
         }

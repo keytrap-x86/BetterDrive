@@ -157,15 +157,34 @@ pub fn run_helper() -> bool {
 
 /// Was the app started by the system at sign-in (no window wanted)?
 pub fn started_in_background() -> bool {
-    std::env::args().any(|a| a == "--background")
+    let arg = std::env::args().any(|a| a == "--background");
+    #[cfg(all(target_os = "macos", feature = "mac-host"))]
+    {
+        arg || mac::launched_at_login()
+    }
+    #[cfg(not(all(target_os = "macos", feature = "mac-host")))]
+    {
+        arg
+    }
 }
 
 static COMMANDS: OnceLock<UnboundedSender<Command>> = OnceLock::new();
+static PENDING_COMMANDS: std::sync::Mutex<Vec<Command>> = std::sync::Mutex::new(Vec::new());
 
-/// Sends a command to the running app. Does nothing if it has not launched.
+/// Sends a command to the running app. Buffers commands that arrive before
+/// the GPUI event loop finishes booting so early single-instance signals are never lost.
 pub fn send(command: Command) {
     if let Some(sender) = COMMANDS.get() {
         let _ = sender.unbounded_send(command);
+        return;
+    }
+    if let Ok(mut pending) = PENDING_COMMANDS.lock() {
+        // Re-check after acquiring the lock so we never race with the startup drain.
+        if let Some(sender) = COMMANDS.get() {
+            let _ = sender.unbounded_send(command);
+        } else {
+            pending.push(command);
+        }
     }
 }
 
@@ -268,7 +287,20 @@ fn show_window(cx: &mut App) {
     gpui_kit::base::apply_system_reduce_motion(cx);
     let shell = cx.global::<Shell>();
     let accounts = shell.accounts.clone();
+    let host = accounts.read(cx).first().read(cx).host.clone();
+    host.set_window_visible(true);
     if let Some(window) = shell.window {
+        #[cfg(windows)]
+        {
+            if window.update(cx, |_, _, _| ()).is_ok() {
+                // Bypass GPUI's Windows `activate_window()`, which injects synthetic
+                // `SendInput(VK_MENU)` and drops Win32 into a modal `SC_KEYMENU` freeze.
+                if windows::focus_existing_window() {
+                    return;
+                }
+            }
+        }
+        #[cfg(not(windows))]
         if window.update(cx, |_, window, _| window.activate_window()).is_ok() {
             cx.activate(true);
             return;
@@ -312,7 +344,13 @@ pub fn run(host: Arc<dyn Host>, demo: bool) {
         cx.set_global(Shell { accounts, window: None });
 
         let (sender, mut receiver) = unbounded();
-        let _ = COMMANDS.set(sender);
+        {
+            let mut pending = PENDING_COMMANDS.lock().unwrap_or_else(|p| p.into_inner());
+            let _ = COMMANDS.set(sender.clone());
+            for cmd in pending.drain(..) {
+                let _ = sender.unbounded_send(cmd);
+            }
+        }
         cx.spawn(async move |cx: &mut AsyncApp| {
             while let Some(command) = receiver.next().await {
                 cx.update(|cx| match command {
@@ -364,6 +402,9 @@ pub fn run(host: Arc<dyn Host>, demo: bool) {
 
         let closing = host.clone();
         cx.on_window_closed(move |cx, _| {
+            if cx.windows().is_empty() {
+                closing.set_window_visible(false);
+            }
             // Asked each time: on Linux it depends on the desktop having a tray.
             if closing.quit_on_close() && cx.windows().is_empty() {
                 cx.quit();

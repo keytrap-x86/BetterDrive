@@ -160,7 +160,14 @@ pub fn human_size(bytes: u64) -> String {
     } else {
         format!("{value:.1}")
     };
-    format!("{} {}", number.trim_end_matches(".0"), units[unit])
+    let trimmed = number.trim_end_matches(".0");
+    let decimal = t!("number.decimal");
+    let formatted = if decimal.as_ref() == "." {
+        trimmed.to_owned()
+    } else {
+        trimmed.replace('.', decimal.as_ref())
+    };
+    format!("{formatted} {}", units[unit])
 }
 
 pub struct AppState {
@@ -589,6 +596,7 @@ impl AppState {
                 // may have changed them. Ignore while our own save is in flight.
                 if !this.busy && this.prefs_in_flight == 0 && *prefs != this.prefs {
                     this.prefs = (*prefs).clone();
+                    this.update_menu();
                     changed = true;
                 }
                 if changed {
@@ -630,6 +638,9 @@ impl AppState {
             let _ = this.update(cx, |this, cx| match done {
                 Some(true) => {
                     this.last_sync = Some(now());
+                    if !this.busy {
+                        this.status = this.idle_status();
+                    }
                     this.update_menu();
                     cx.notify();
                 }
@@ -697,8 +708,10 @@ impl AppState {
                 if let Some(trouble) = trouble {
                     if !this.busy {
                         this.status = Status::error(trouble);
-                        changed = true;
+                    } else {
+                        this.tell(Status::error(trouble), cx);
                     }
+                    changed = true;
                 }
                 if changed {
                     cx.notify();
@@ -893,8 +906,16 @@ impl AppState {
         self.tell(Status::info(t!("about.diagnostics_copied")), cx);
     }
 
-    pub fn is_updating(&self) -> bool {
-        self.updating || self.checking_updates
+    pub fn is_checking_updates(&self) -> bool {
+        self.checking_updates
+    }
+
+    pub fn can_expedite_update(&self) -> bool {
+        self.updating && !self.update_asked
+    }
+
+    pub fn is_installing_update(&self) -> bool {
+        self.updating && self.update_asked
     }
 
     /// Reads the app-wide notification toggles fresh for secondary accounts
@@ -1075,12 +1096,19 @@ impl AppState {
         self.login_uri = None;
         self.status = self.idle_status();
         self.update_menu();
+        if let Some(bridge) = self.bridge.clone() {
+            cx.background_spawn(async move {
+                let _ = call(&bridge, "login_cancel", json!({}));
+            })
+            .detach();
+        }
         cx.notify();
     }
 
     pub fn copy_login_code(&mut self, cx: &mut Context<Self>) {
         if let Some(code) = &self.login_code {
             cx.write_to_clipboard(ClipboardItem::new_string(code.to_string()));
+            self.tell(Status::info(t!("account.code_copied")), cx);
         }
     }
 
@@ -1239,8 +1267,10 @@ impl AppState {
     }
 
     /// Is the first-run setup still to do?
+    /// Expired sessions on already-onboarded accounts re-authenticate in place
+    /// instead of re-entering onboarding (where Cancel would delete the profile).
     pub fn needs_setup(&self) -> bool {
-        !self.signed_in || !self.settings.onboarded
+        !self.settings.onboarded
     }
 
     /// Asks OneDrive who the drive belongs to and how full it is.
@@ -1287,13 +1317,30 @@ impl AppState {
                 match saved.map(serde_json::from_value::<Prefs>) {
                     Ok(Ok(prefs)) if this.prefs_generation == gen => this.prefs = prefs,
                     Ok(Ok(_)) => {}
-                    Ok(Err(e)) => this.status = Status::error(e),
-                    Err(e) => this.status = Status::error(e),
+                    Ok(Err(e)) => {
+                        this.rollback_prefs();
+                        this.status = Status::error(e);
+                    }
+                    Err(e) => {
+                        this.rollback_prefs();
+                        this.status = Status::error(e);
+                    }
                 }
+                this.update_menu();
                 cx.notify();
             });
         })
         .detach();
+    }
+
+    fn rollback_prefs(&mut self) {
+        let actual = (*bd_ffi::prefs::current()).clone();
+        self.prefs = actual;
+        if let FolderList::Loaded(folders) = &mut self.top_folders {
+            for f in folders.iter_mut() {
+                f.shown = !self.prefs.hides(&f.id);
+            }
+        }
     }
 
     pub fn set_paused(&mut self, paused: bool, cx: &mut Context<Self>) {
@@ -1353,7 +1400,11 @@ impl AppState {
 
     /// Reads the folders at the top of OneDrive, for the choice of folders.
     pub fn load_top_folders(&mut self, cx: &mut Context<Self>) {
-        let Some(bridge) = self.bridge.clone() else { return };
+        let Some(bridge) = self.bridge.clone() else {
+            self.top_folders = FolderList::Failed(t!("error.engine_unavailable").into_owned().into());
+            cx.notify();
+            return;
+        };
         self.top_folders = FolderList::Loading;
         cx.notify();
         cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
@@ -1457,10 +1508,13 @@ impl AppState {
         cx.notify();
     }
 
-    /// Does what the person ticked in the first-run setup, in a safe order:
-    /// OneDrive's settings are read before it is stopped, and BetterDrive's
-    /// folder is enabled last.
+    /// Applies what the person ticked in the first-run setup and transitions to
+    /// the main window right away, so large drives (100k–1M+ items) read in the
+    /// background instead of blocking the setup screen.
     pub fn finish_setup(&mut self, folder_name: Option<String>, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
         let mut choices = self.setup;
         if self.secondary {
             // The app itself was set up with the first account.
@@ -1469,19 +1523,36 @@ impl AppState {
             choices.import_settings = false;
         }
         let current_name = self.folder_name.clone();
-        let place_changed = std::mem::take(&mut self.place_changed);
-        let found = self.onedrive.clone();
-        let mut prefs = self.prefs.clone();
-        if !self.busy {
-            self.watch_read(false, cx);
+        let place_changed = self.place_changed;
+        // Validate and persist the chosen folder name BEFORE leaving Setup so invalid
+        // or colliding folder names stay on Step 2 with a clear error message.
+        if choices.folder {
+            if let Some(name) = folder_name.as_deref().map(str::trim) {
+                if place_changed || current_name.as_deref() != Some(name) {
+                    if let Err(e) = self.host.set_folder_name(name) {
+                        self.status = Status::error(e);
+                        cx.notify();
+                        return;
+                    }
+                    self.folder_name = self.host.folder_name().map(Into::into);
+                }
+            }
         }
+        self.place_changed = false;
+        let found = self.onedrive.clone();
+        // Only stop OneDrive when the checkbox was actually shown (running or autostart).
+        let stop_onedrive = choices.stop_onedrive && found.as_ref().is_some_and(|f| f.running || f.autostart);
+        let mut prefs = self.prefs.clone();
+        // Enter the main window immediately so progress streams in the Hero card
+        // and Activity feed instead of trapping the user on Setup Step 2.
+        self.settings.onboarded = true;
+        self.settings.save();
+        self.watch_read(false, cx);
         self.run(
             t!("status.reading").into_owned(),
             cx,
             move |bridge, host| {
                 let bridge = engine(bridge)?;
-                // The first sync: the list of files is read before the folder appears.
-                call(&bridge, "refresh", json!({}))?;
                 if let (true, Some(found)) = (choices.import_settings, &found) {
                     if found.download_limit_kbps > 0 {
                         prefs.download_limit_kbps = found.download_limit_kbps;
@@ -1496,22 +1567,23 @@ impl AppState {
                     }
                     call(&bridge, "set_prefs", json!({ "prefs": prefs }))?;
                 }
-                if choices.stop_onedrive && found.is_some() {
-                    host.stop_onedrive()?;
-                }
-                if choices.folder {
-                    if let Some(name) = folder_name.as_deref().map(str::trim) {
-                        if place_changed || current_name.as_deref() != Some(name) {
-                            host.set_folder_name(name)?;
-                        }
-                    }
-                    host.set_folder(true)?;
-                }
+                // Stopping the official OneDrive app is best-effort: never abort initial
+                // sync or folder registration if the OS sandbox prevents terminating it.
+                let onedrive_err = if stop_onedrive {
+                    host.stop_onedrive().err()
+                } else {
+                    None
+                };
                 let launch = if choices.launch_at_login {
                     host.set_launch_at_login(true).unwrap_or(false)
                 } else {
                     host.launch_at_login()
                 };
+                // The first sync: read the list of files in the background, then enable the folder.
+                call(&bridge, "refresh", json!({}))?;
+                if choices.folder {
+                    host.set_folder(true)?;
+                }
                 let saved = call(&bridge, "prefs", json!({}))?;
                 let onedrive = host.find_onedrive();
                 let onedrive_stopped = host.onedrive_stopped();
@@ -1520,23 +1592,30 @@ impl AppState {
                     serde_json::from_value::<Prefs>(saved).unwrap_or_default(),
                     onedrive,
                     onedrive_stopped,
+                    onedrive_err,
                 ))
             },
-            |this, (launch, prefs, onedrive, onedrive_stopped)| {
+            |this, (launch, prefs, onedrive, onedrive_stopped, onedrive_err)| {
                 this.launch_at_login = launch;
                 this.prefs = prefs;
                 this.folder_enabled = this.host.folder_enabled().or(this.folder_enabled);
                 this.folder_name = this.host.folder_name().map(Into::into);
                 this.onedrive = onedrive;
                 this.onedrive_stopped = onedrive_stopped;
-                this.settings.onboarded = true;
-                this.settings.save();
+                this.last_sync = Some(now());
                 if !this.secondary {
                     this.host.take_sync_links();
                 }
-                t!("status.setup_done").into_owned()
+                if let Some(err) = onedrive_err {
+                    this.notice = Some(Status::error(err));
+                }
+                this.idle_status().text.to_string()
             },
         );
+    }
+
+    pub fn open_login_items(&self) {
+        self.host.open_login_items();
     }
 
     /// Where an item of OneDrive is on this computer.
@@ -1583,6 +1662,9 @@ impl AppState {
 
     /// Opens a file or a folder of the BetterDrive folder.
     pub fn open_item(&mut self, what: &str, cx: &mut Context<Self>) {
+        if self.host.open_item(what) {
+            return;
+        }
         if let Some(path) = self.local_path(what) {
             cx.open_with_system(&path);
         }
@@ -1590,6 +1672,9 @@ impl AppState {
 
     /// Shows an item in the file manager.
     pub fn reveal_item(&mut self, what: &str, cx: &mut Context<Self>) {
+        if self.host.reveal_item(what) {
+            return;
+        }
         if let Some(path) = self.local_path(what) {
             cx.reveal_path(&path);
         }
@@ -1608,7 +1693,7 @@ impl AppState {
         op: &'static str,
         what: &str,
         cx: &mut Context<Self>,
-        then: impl FnOnce(&mut Self, String, &mut Context<Self>) + 'static,
+        then: impl FnOnce(&mut Self, String, Option<String>, &mut Context<Self>) + 'static,
     ) {
         let Some(bridge) = self.bridge.clone() else {
             return self.tell(Status::error(t!("error.engine_unavailable")), cx);
@@ -1620,7 +1705,10 @@ impl AppState {
                 .await;
             let _ = this.update(cx, |this, cx| match reply {
                 Ok(reply) => match reply["url"].as_str().filter(|u| !u.is_empty()) {
-                    Some(url) => then(this, url.to_owned(), cx),
+                    Some(url) => {
+                        let scope = reply["scope"].as_str().map(str::to_owned);
+                        then(this, url.to_owned(), scope, cx);
+                    }
                     None => this.tell(Status::error(t!("error.engine_unavailable")), cx),
                 },
                 Err(e) => this.tell(Status::error(e), cx),
@@ -1631,14 +1719,19 @@ impl AppState {
 
     /// Opens the item on the OneDrive website.
     pub fn view_online(&mut self, what: &str, cx: &mut Context<Self>) {
-        self.item_address("web_url", what, cx, |_, url, cx| cx.open_url(&url));
+        self.item_address("web_url", what, cx, |_, url, _, cx| cx.open_url(&url));
     }
 
     /// Puts a view-only sharing link of the item in the clipboard.
     pub fn copy_share_link(&mut self, what: &str, cx: &mut Context<Self>) {
-        self.item_address("share_link", what, cx, |this, url, cx| {
+        self.item_address("share_link", what, cx, |this, url, scope, cx| {
             cx.write_to_clipboard(ClipboardItem::new_string(url));
-            this.tell(Status::info(t!("item.link_copied")), cx);
+            let msg = if scope.as_deref() == Some("organization") {
+                t!("item.link_copied_org")
+            } else {
+                t!("item.link_copied")
+            };
+            this.tell(Status::info(msg), cx);
         });
     }
 
@@ -1769,9 +1862,10 @@ impl AppState {
     }
 
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
-        if !self.busy {
-            self.watch_read(false, cx);
+        if !self.signed_in || !self.settings.onboarded || self.prefs.paused || self.busy {
+            return;
         }
+        self.watch_read(false, cx);
         self.run(
             t!("status.reading").into_owned(),
             cx,
@@ -1847,7 +1941,13 @@ impl AppState {
         if self.host.updates_available() {
             self.host.check_updates();
         } else if self.host.manual_updates() {
-            self.look_for_update(true, cx);
+            if self.updating {
+                // Expedite an already-downloaded update that is waiting for idle transfers.
+                self.update_asked = true;
+                cx.notify();
+            } else {
+                self.look_for_update(true, cx);
+            }
         }
     }
 
@@ -1960,7 +2060,9 @@ impl AppState {
                         .ok_or_else(|| t!("error.engine_unavailable").into_owned())
                 });
             // Transfers in progress are left to finish, for up to an hour.
+            // Never force-quit mid-transfer if the user did not explicitly ask to install now.
             if downloaded.is_ok() {
+                let mut ready_to_install = false;
                 for _ in 0..360 {
                     let quiet = bd_activity::snapshot().running.is_empty();
                     let go = this
@@ -1973,11 +2075,21 @@ impl AppState {
                             cx.notify();
                             false
                         })
-                        .unwrap_or(true);
+                        .unwrap_or(false);
                     if go {
+                        ready_to_install = true;
                         break;
                     }
                     cx.background_executor().timer(Duration::from_secs(10)).await;
+                }
+                if !ready_to_install {
+                    let _ = this.update(cx, |this, cx| {
+                        this.updating = false;
+                        this.update_asked = false;
+                        this.update_note = Some(Status::info(t!("status.update_ready_manual", version = version)));
+                        cx.notify();
+                    });
+                    return;
                 }
             }
             let host = this.update(cx, |this, _| this.host.clone()).ok();

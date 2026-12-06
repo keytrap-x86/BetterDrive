@@ -6,6 +6,7 @@ status:
   update_downloading: "Téléchargement de la version %{version}…"
   update_checking: "Recherche de mises à jour…"
   update_waiting: "La version %{version} est téléchargée : elle s’installe dès que les transferts en cours sont finis"
+  update_ready_manual: "La version %{version} est téléchargée et prête à être installée."
   update_installing: "Installation de la version %{version} : BetterDrive redémarre tout seul"
   up_to_date: "BetterDrive est à jour."
   ready: "Prêt."
@@ -61,6 +62,7 @@ account:
   sign_in_again: "Se reconnecter"
   code_hint: "Saisissez ce code sur la page Microsoft (déjà copié)"
   copy_code: "Copier le code"
+  code_copied: "Code copié."
   open_page: "Ouvrir la page"
   type_personal: "Personnel"
   type_work: "Professionnel"
@@ -100,7 +102,7 @@ refusals:
   line: "Impossible de %{action} « %{what} » : %{reason}"
 action:
   create_folder: "créer le dossier"
-  create_file: "envoyer"
+  create_file: "transférer"
   replace: "modifier"
   move: "renommer ou déplacer"
   delete: "supprimer"
@@ -133,6 +135,7 @@ about:
   version_new: "Version %{version}. La version %{new} est disponible."
   version: "Version %{version}"
   check_updates: "Rechercher des mises à jour…"
+  install_now: "Installer maintenant"
   data: "Données : %{path}"
   source: "Code source"
   license: "Open source, licence MIT ou Apache-2.0"
@@ -152,6 +155,8 @@ menu:
 hero:
   connected: "Connecté à OneDrive"
   paused: "Synchronisation en pause"
+  session_expired: "Connexion expirée"
+  session_expired_detail: "Microsoft demande de vous reconnecter pour reprendre la synchronisation."
 sync:
   pause: "Suspendre"
   resume: "Reprendre"
@@ -221,6 +226,8 @@ onedrive:
   heading: "Application Microsoft OneDrive"
   title: "OneDrive sur cet ordinateur"
   stopped: "Arrêté par BetterDrive. Il reste installé."
+  stopped_macos: "Arrêté par BetterDrive. Pour l’empêcher de se relancer au démarrage, désactivez-le dans Réglages Système → Ouverture et extensions."
+  login_items: "Ouverture et extensions…"
   active: "En cours ou lancé automatiquement, à côté de BetterDrive"
   idle: "Installé, à l'arrêt"
   restore: "Rétablir OneDrive"
@@ -228,6 +235,7 @@ onedrive:
 setup:
   folder_name: "Nom du dossier"
   folder_place: "Dans"
+  folder_location: "Emplacement du dossier"
   change_place: "Modifier…"
   choose_place: "Choisir l’emplacement du dossier"
   title: "Configurer BetterDrive"
@@ -242,7 +250,7 @@ setup:
   login_detail: "Garde le dossier disponible et à jour."
   onedrive_title: "Arrêter l'application OneDrive sur cet ordinateur"
   onedrive_detail: "OneDrive est fermé et ne se lance plus tout seul. Il reste installé et son dossier n'est pas modifié. Vous pouvez le rétablir depuis À propos."
-  onedrive_detail_macos: "OneDrive est fermé et reste installé, son dossier n'est pas modifié. Réglages Système s'ouvre ensuite sur les éléments d'ouverture : désactivez-y OneDrive pour qu'il ne se lance plus tout seul."
+  onedrive_detail_macos: "OneDrive est fermé et reste installé, son dossier n'est pas modifié. Vous pourrez aussi désactiver son lancement automatique dans Réglages Système depuis À propos."
   redirected: "%{folders} : ces dossiers sont dans le dossier OneDrive. Ils y restent et ne sont plus synchronisés une fois OneDrive arrêté."
   import_title: "Reprendre mes réglages OneDrive"
   import_download: "limite de téléchargement %{limit} Ko/s"
@@ -258,6 +266,7 @@ unit:
   tb: "To"
 number:
   thousands: "\u202F"
+  decimal: ","
 activity:
   summary: "En cours : %{what}"
   summary_more: "En cours : %{what} et %{count} de plus"
@@ -306,6 +315,7 @@ item:
   more: "Actions pour %{name}"
   path_copied: "Chemin copié."
   link_copied: "Lien de partage copié. Ceux qui le reçoivent peuvent consulter l’élément, pas le modifier."
+  link_copied_org: "Lien de partage copié. Les membres de votre organisation peuvent consulter l’élément, pas le modifier."
   nothing_to_free: "Rien à libérer : le fichier est déjà en ligne uniquement, en cours d’utilisation ou pas encore envoyé."
   freed: "%{size} libérés. Le fichier se télécharge de nouveau à l’ouverture."
 accounts:

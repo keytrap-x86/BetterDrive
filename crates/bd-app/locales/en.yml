@@ -6,6 +6,7 @@ status:
   update_downloading: "Downloading version %{version}…"
   update_checking: "Checking for updates…"
   update_waiting: "Version %{version} is downloaded: it installs when the transfers in progress are done"
+  update_ready_manual: "Version %{version} is downloaded and ready to install."
   update_installing: "Installing version %{version}: BetterDrive restarts by itself"
   up_to_date: "BetterDrive is up to date."
   ready: "Ready."
@@ -61,6 +62,7 @@ account:
   sign_in_again: "Sign in again"
   code_hint: "Enter this code on the Microsoft page (already copied)"
   copy_code: "Copy code"
+  code_copied: "Code copied."
   open_page: "Open page"
   type_personal: "Personal"
   type_work: "Work"
@@ -133,6 +135,7 @@ about:
   version_new: "Version %{version}. Version %{new} is available."
   version: "Version %{version}"
   check_updates: "Check for updates…"
+  install_now: "Install now"
   data: "Data: %{path}"
   source: "Source code"
   license: "Open source, MIT or Apache-2.0 licence"
@@ -152,6 +155,8 @@ menu:
 hero:
   connected: "Connected to OneDrive"
   paused: "Syncing is paused"
+  session_expired: "Sign-in expired"
+  session_expired_detail: "Microsoft asked you to sign in again to resume syncing."
 sync:
   pause: "Pause"
   resume: "Resume"
@@ -221,6 +226,8 @@ onedrive:
   heading: "Microsoft OneDrive app"
   title: "OneDrive on this computer"
   stopped: "Stopped by BetterDrive. It is still installed."
+  stopped_macos: "Stopped by BetterDrive. To keep it from starting at login, switch it off in System Settings → Login Items."
+  login_items: "Login Items…"
   active: "Running or starting by itself, next to BetterDrive"
   idle: "Installed, not running"
   restore: "Bring OneDrive back"
@@ -228,6 +235,7 @@ onedrive:
 setup:
   folder_name: "Folder name"
   folder_place: "In"
+  folder_location: "Folder location"
   change_place: "Change…"
   choose_place: "Choose where the folder goes"
   title: "Set up BetterDrive"
@@ -242,7 +250,7 @@ setup:
   login_detail: "Keeps the folder available and up to date."
   onedrive_title: "Stop the OneDrive app on this computer"
   onedrive_detail: "OneDrive is closed and no longer starts by itself. It stays installed and its folder is left as it is. You can bring it back from About."
-  onedrive_detail_macos: "OneDrive is closed and stays installed, its folder left as it is. System Settings then opens on Login Items: switch OneDrive off there so that it no longer starts by itself."
+  onedrive_detail_macos: "OneDrive is closed and stays installed, its folder left as it is. You can also turn off its automatic start later in System Settings (accessible from About)."
   redirected: "%{folders} are kept in the OneDrive folder. They stay there and stop syncing once OneDrive is stopped."
   import_title: "Use my OneDrive settings"
   import_download: "download limit %{limit} KB/s"
@@ -258,6 +266,7 @@ unit:
   tb: "TB"
 number:
   thousands: ","
+  decimal: "."
 activity:
   summary: "In progress: %{what}"
   summary_more: "In progress: %{what} and %{count} more"
@@ -306,6 +315,7 @@ item:
   more: "Actions for %{name}"
   path_copied: "Path copied."
   link_copied: "Sharing link copied. Anyone who gets it can view the item, not change it."
+  link_copied_org: "Sharing link copied. People in your organization can view the item, not change it."
   nothing_to_free: "Nothing to free: the file is already online-only, in use, or not sent yet."
   freed: "%{size} freed. The file downloads again when opened."
 accounts:

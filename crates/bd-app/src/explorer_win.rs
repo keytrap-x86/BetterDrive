@@ -9,11 +9,14 @@
 //! options"; the first level of its menu only takes packaged apps.
 
 use std::path::Path;
+use std::sync::Mutex;
 
 use rust_i18n::t;
 use serde_json::json;
 use winreg::enums::HKEY_CURRENT_USER;
 use winreg::RegKey;
+
+static REFRESH_LOCK: Mutex<()> = Mutex::new(());
 
 /// Passed to a helper copy of the app with the path of an item: put a
 /// view-only sharing link in the clipboard.
@@ -55,6 +58,7 @@ fn accounts() -> Vec<(std::path::PathBuf, std::path::PathBuf)> {
 /// Brings the entries in line with the folders shown now: present for the
 /// items inside them, in the app's language; gone when no folder is shown.
 pub fn refresh() {
+    let _guard = REFRESH_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     let folders: Vec<_> = accounts()
         .into_iter()
         .filter(|(data_dir, _)| bd_mount::is_registered(data_dir))
@@ -156,14 +160,37 @@ fn act(flag: &str, item: &Path) -> Result<Option<String>, String> {
     };
     if flag == COPY_LINK_FLAG {
         copy_text(&url)?;
-        return Ok(Some(t!("item.link_copied").into_owned()));
+        let msg = if reply["ok"]["scope"].as_str() == Some("organization") {
+            t!("item.link_copied_org")
+        } else {
+            t!("item.link_copied")
+        };
+        return Ok(Some(msg.into_owned()));
     }
-    // The default browser. Not `cmd /c start`: a link holds `&`.
-    std::process::Command::new("rundll32")
-        .args(["url.dll,FileProtocolHandler", &url])
-        .spawn()
-        .map_err(|e| e.to_string())?;
+    open_url_shell(&url)?;
     Ok(None)
+}
+
+fn open_url_shell(url: &str) -> Result<(), String> {
+    use windows_sys::Win32::UI::Shell::ShellExecuteW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+    let verb: Vec<u16> = "open\0".encode_utf16().collect();
+    let target: Vec<u16> = url.encode_utf16().chain(std::iter::once(0)).collect();
+    // SAFETY: NUL-terminated UTF-16 strings live across the synchronous `ShellExecuteW` call.
+    let res = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            verb.as_ptr(),
+            target.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    if (res as isize) <= 32 {
+        return Err("could not open browser".into());
+    }
+    Ok(())
 }
 
 /// Puts text in the clipboard.

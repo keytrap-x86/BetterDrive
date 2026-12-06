@@ -40,16 +40,24 @@ pub mod profiles;
 pub mod write;
 
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::ffi::{c_char, CStr, CString};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use bd_auth::{Authenticator, DeviceCode, DEFAULT_SCOPES};
+use bd_auth::{Authenticator, DeviceCode, DEFAULT_SCOPES, SHAREPOINT_SCOPES};
 use bd_graph::{GraphClient, RemoteDrive};
 use bd_provider::{Item, Provider, ProviderError};
 use bd_store::Store;
 use serde::Deserialize;
 use serde_json::{json, Value};
+
+struct PendingLogin {
+    client_id: String,
+    code: DeviceCode,
+    cancel: Arc<AtomicBool>,
+}
 
 pub struct Bridge {
     inner: Mutex<Inner>,
@@ -61,13 +69,15 @@ pub struct Bridge {
     scope_path: PathBuf,
     /// Journal of refused writes, which the app shows to the person.
     refusals_path: PathBuf,
-    /// Sign-in in progress: application ID and code issued by Microsoft.
-    pending_login: Mutex<Option<(String, DeviceCode)>>,
+    /// Sign-in in progress: application ID, code issued by Microsoft, and cancel token.
+    pending_login: Mutex<Option<PendingLogin>>,
+    /// Cancel handle for an in-flight `login_finish` poll.
+    active_login_cancel: Mutex<Option<Arc<AtomicBool>>>,
     data_dir: PathBuf,
     /// Microsoft refused the stored sign-in: the person must sign in again.
-    needs_sign_in: std::sync::atomic::AtomicBool,
+    needs_sign_in: AtomicBool,
     /// Items received so far by the read of OneDrive in progress; 0 when idle.
-    reading: std::sync::atomic::AtomicU64,
+    reading: AtomicU64,
 }
 
 /// The database is open; the account may not be known yet.
@@ -96,17 +106,41 @@ impl Inner {
         }
     }
 
-    /// Another process (the app) may have recorded the account since we opened.
+    /// Another process (the app) may have signed in, signed out, or switched
+    /// accounts since we opened: keep `Inner` aligned with `drives` in `state.db`.
     fn adopt_account(&mut self) {
-        let Inner::NoAccount(store) = self else { return };
-        let Some(drive) = store.list_drives().ok().and_then(|d| d.first().map(|d| d.drive_id)) else {
-            return;
-        };
-        if let Inner::NoAccount(store) = std::mem::replace(self, Inner::Moving) {
-            *self = Inner::Ready {
-                provider: Provider::new(store, drive),
-                drive,
-            };
+        match self {
+            Inner::NoAccount(store) => {
+                let Some(drive) = store.list_drives().ok().and_then(|d| d.first().map(|d| d.drive_id)) else {
+                    return;
+                };
+                if let Inner::NoAccount(store) = std::mem::replace(self, Inner::Moving) {
+                    *self = Inner::Ready {
+                        provider: Provider::new(store, drive),
+                        drive,
+                    };
+                }
+            }
+            Inner::Ready { provider, drive } => {
+                let current_drive = provider
+                    .store()
+                    .list_drives()
+                    .ok()
+                    .and_then(|d| d.first().map(|d| d.drive_id));
+                if current_drive != Some(*drive) {
+                    if let Inner::Ready { provider, .. } = std::mem::replace(self, Inner::Moving) {
+                        let store = provider.into_store();
+                        *self = match current_drive {
+                            Some(new_drive) => Inner::Ready {
+                                provider: Provider::new(store, new_drive),
+                                drive: new_drive,
+                            },
+                            None => Inner::NoAccount(store),
+                        };
+                    }
+                }
+            }
+            Inner::Moving => {}
         }
     }
 }
@@ -122,6 +156,11 @@ enum Request {
     Item {
         id: String,
     },
+    /// Looks up a live child of `parent` by name (case-insensitive, like OneDrive).
+    Child {
+        parent: String,
+        name: String,
+    },
     Children {
         parent: String,
         cursor: Option<i64>,
@@ -136,9 +175,13 @@ enum Request {
     #[serde(rename = "login_begin")]
     LoginBegin {
         client_id: String,
+        #[serde(default)]
+        scopes: Option<String>,
     },
     #[serde(rename = "login_finish")]
     LoginFinish,
+    #[serde(rename = "login_cancel")]
+    LoginCancel,
     /// How far the read in progress is. Answered without waiting for it.
     Progress,
     Refresh {
@@ -276,13 +319,14 @@ impl Bridge {
         Ok(Self {
             inner: Mutex::new(inner),
             runtime,
-            auth: Arc::new(Authenticator::new(data_dir.join("token.json"))),
+            auth: Arc::new(Authenticator::new(library::token_path(data_dir))),
             scope_path: data_dir.join(WRITE_SCOPE_FILE),
             refusals_path: data_dir.join(REFUSALS_FILE),
             pending_login: Mutex::new(None),
+            active_login_cancel: Mutex::new(None),
             data_dir: data_dir.to_owned(),
-            needs_sign_in: std::sync::atomic::AtomicBool::new(false),
-            reading: std::sync::atomic::AtomicU64::new(0),
+            needs_sign_in: AtomicBool::new(false),
+            reading: AtomicU64::new(0),
         })
     }
 
@@ -327,8 +371,9 @@ impl Bridge {
                 let _ = std::fs::remove_file(&self.refusals_path);
                 return Ok(Value::Null);
             }
-            Request::LoginBegin { client_id } => return self.login_begin(client_id),
+            Request::LoginBegin { client_id, scopes } => return self.login_begin(client_id, scopes),
             Request::LoginFinish => return self.login_finish(),
+            Request::LoginCancel => return self.login_cancel(),
             Request::Prefs => return Ok(json!(*prefs::sync(&self.data_dir))),
             Request::SetPrefs { prefs: mut wanted } => {
                 let mut seen_patterns = std::collections::HashSet::new();
@@ -367,7 +412,7 @@ impl Bridge {
                 let url = self
                     .runtime
                     .block_on(graph.web_url(&id))
-                    .map_err(|e| Failure::new("network", e))?;
+                    .map_err(|e| self.graph_failure(e))?;
                 return Ok(json!({ "url": url }));
             }
             Request::DownloadUpdate {
@@ -383,10 +428,17 @@ impl Bridge {
                 if !self.auth.is_logged_in() {
                     return Err(Failure::new("not_signed_in", "no account signed in"));
                 }
+                // Upgrade the work account token silently to include Sites.ReadWrite.All if possible.
+                if let Err(e) = self.runtime.block_on(self.auth.ensure_scopes(SHAREPOINT_SCOPES)) {
+                    if e.is_permanent_rejection() {
+                        return Err(Failure::new("needs_sharepoint_consent", e));
+                    }
+                    return Err(Failure::new("network", e));
+                }
                 let drive = self
                     .runtime
                     .block_on(graph.library_drive(&link.host, &link.site_id, &link.web_id, &link.list_id))
-                    .map_err(|e| Failure::new("network", e))?;
+                    .map_err(|e| self.graph_failure(e))?;
                 return Ok(json!({ "driveId": drive }));
             }
             Request::ShareLink { path } => {
@@ -403,7 +455,7 @@ impl Bridge {
                 let url = self
                     .runtime
                     .block_on(graph.view_link(&id, scope))
-                    .map_err(|e| Failure::new("network", e))?;
+                    .map_err(|e| self.graph_failure(e))?;
                 if url.is_empty() {
                     return Err(Failure::new("network", "OneDrive returned no link"));
                 }
@@ -420,6 +472,7 @@ impl Bridge {
         match req {
             Request::LoginBegin { .. }
             | Request::LoginFinish
+            | Request::LoginCancel
             | Request::Refusals
             | Request::ClearRefusals
             | Request::Prefs
@@ -438,28 +491,33 @@ impl Bridge {
                 let drive = inner.drive()?;
                 let root = provider.root().map_err(provider_failure)?.id;
                 let hidden = prefs::current();
-                let mut folders = Vec::new();
-                let mut after = 0;
-                loop {
-                    let page = provider
-                        .store()
-                        .remote_children_page(drive, &root, after, 500)
-                        .map_err(internal)?;
-                    let Some(last) = page.last() else { break };
-                    after = last.local_id;
-                    for row in page.iter().filter(|r| r.is_folder && !r.deleted && !r.package) {
-                        folders.push(json!({ "id": row.id, "name": row.name, "shown": !hidden.hides(&row.id) }));
-                    }
-                }
+                let folders: Vec<Value> = provider
+                    .store()
+                    .remote_child_folders(drive, &root)
+                    .map_err(internal)?
+                    .into_iter()
+                    .map(|row| json!({ "id": row.id, "name": row.name, "shown": !hidden.hides(&row.id) }))
+                    .collect();
                 Ok(json!(folders))
             }
             Request::SignOut => {
-                self.auth.logout().map_err(internal)?;
-                self.runtime.block_on(bd_auth::TokenSource::invalidate(&*self.auth));
-                if let Ok(mut pending) = self.pending_login.lock() {
-                    *pending = None;
+                // A SharePoint library shares its owning work account's token.json:
+                // unlinking the library must not sign out the owning OneDrive account.
+                if library::load(&self.data_dir).is_none() {
+                    self.auth.logout().map_err(internal)?;
+                    self.runtime.block_on(bd_auth::TokenSource::invalidate(&*self.auth));
                 }
-                self.needs_sign_in.store(false, std::sync::atomic::Ordering::Relaxed);
+                if let Ok(mut pending) = self.pending_login.lock() {
+                    if let Some(p) = pending.take() {
+                        p.cancel.store(true, Ordering::Relaxed);
+                    }
+                }
+                if let Ok(mut active) = self.active_login_cancel.lock() {
+                    if let Some(flag) = active.take() {
+                        flag.store(true, Ordering::Relaxed);
+                    }
+                }
+                self.needs_sign_in.store(false, Ordering::Relaxed);
                 for file in [WRITE_SCOPE_FILE, REFUSALS_FILE, ACCOUNT_FILE, "refresh.stamp"] {
                     let _ = std::fs::remove_file(self.data_dir.join(file));
                 }
@@ -475,7 +533,7 @@ impl Bridge {
             }
             Request::Status => Ok(json!({
                 "signedIn": self.auth.is_logged_in()
-                    && !self.needs_sign_in.load(std::sync::atomic::Ordering::Relaxed),
+                    && !self.needs_sign_in.load(Ordering::Relaxed),
                 "ready": matches!(*inner, Inner::Ready { .. }),
             })),
             Request::Root => Ok(self
@@ -483,30 +541,56 @@ impl Bridge {
                 .json(&inner.provider()?.root().map_err(provider_failure)?)),
             Request::Item { id } => {
                 let rights = self.rights(&inner)?;
+                let mut cache = HashMap::new();
                 Ok(inner
                     .provider()?
                     .item(&id)
                     .map_err(provider_failure)?
                     .as_ref()
-                    .filter(|i| !self.hidden(&inner, &i.id))
+                    .filter(|i| !self.hidden_cached(&inner, &i.id, &mut cache))
                     .map(|i| rights.json(i))
                     .unwrap_or(Value::Null))
             }
-            Request::Children { parent, cursor, limit } => {
-                let page = inner
-                    .provider()?
-                    .children(&parent, cursor, limit.unwrap_or(500))
-                    .map_err(provider_failure)?;
+            Request::Child { parent, name } => {
                 let rights = self.rights(&inner)?;
-                // Folders left out of this computer are top-level ones.
+                let mut cache = HashMap::new();
+                let drive = inner.drive()?;
+                let found = inner
+                    .provider()?
+                    .store()
+                    .remote_child(drive, &parent, &name)
+                    .map_err(internal)?
+                    .and_then(|row| inner.provider().ok()?.item(&row.id).ok().flatten())
+                    .filter(|i| !self.hidden_cached(&inner, &i.id, &mut cache))
+                    .map(|i| rights.json(&i))
+                    .unwrap_or(Value::Null);
+                Ok(found)
+            }
+            Request::Children { parent, cursor, limit } => {
+                let mut cache = HashMap::new();
+                if self.hidden_cached(&inner, &parent, &mut cache) {
+                    return Ok(json!({ "items": [], "next": Value::Null }));
+                }
+                let rights = self.rights(&inner)?;
                 let hidden = prefs::current();
-                let items: Vec<_> = page
-                    .items
-                    .iter()
-                    .filter(|i| !hidden.hides(&i.id))
-                    .map(|i| rights.json(i))
-                    .collect();
-                Ok(json!({ "items": items, "next": page.next }))
+                let limit = limit.unwrap_or(500);
+                let mut cur = cursor;
+                loop {
+                    let page = inner
+                        .provider()?
+                        .children(&parent, cur, limit)
+                        .map_err(provider_failure)?;
+                    let items: Vec<_> = page
+                        .items
+                        .iter()
+                        .filter(|i| !hidden.hides(&i.id))
+                        .map(|i| rights.json(i))
+                        .collect();
+                    if !items.is_empty() || page.next.is_none() {
+                        return Ok(json!({ "items": items, "next": page.next }));
+                    }
+                    cur = page.next;
+                }
             }
             Request::Anchor => Ok(json!(inner.provider()?.anchor().map_err(provider_failure)?)),
             Request::Changes { anchor, limit } => {
@@ -515,8 +599,12 @@ impl Bridge {
                     .changes_since(anchor, limit.unwrap_or(500))
                     .map_err(provider_failure)?;
                 let rights = self.rights(&inner)?;
+                let mut cache = HashMap::new();
                 // What is inside a folder left out of this computer is gone for the system.
-                let (gone, updated): (Vec<_>, Vec<_>) = c.updated.iter().partition(|i| self.hidden(&inner, &i.id));
+                let (gone, updated): (Vec<_>, Vec<_>) = c
+                    .updated
+                    .iter()
+                    .partition(|i| self.hidden_cached(&inner, &i.id, &mut cache));
                 let mut deleted = c.deleted.clone();
                 deleted.extend(gone.into_iter().map(|i| i.id.clone()));
                 Ok(json!({
@@ -584,27 +672,83 @@ impl Bridge {
             | Request::Move { .. }
             | Request::Delete { .. } => unreachable!("handled above"),
             Request::Fetch { id, dest } => {
-                if inner.provider()?.item(&id).map_err(provider_failure)?.is_none() {
+                let mut cache = HashMap::new();
+                if self.hidden_cached(&inner, &id, &mut cache) {
                     return Err(Failure::new("not_found", format!("unknown item: {id}")));
                 }
+                let Some(item) = inner.provider()?.item(&id).map_err(provider_failure)? else {
+                    return Err(Failure::new("not_found", format!("unknown item: {id}")));
+                };
+                if prefs::current().paused {
+                    return Err(Failure::new("paused", "sync is paused"));
+                }
+                let rel_path = inner
+                    .provider()?
+                    .store()
+                    .path_of(inner.drive()?, &id)
+                    .ok()
+                    .flatten()
+                    .filter(|p| !p.is_empty())
+                    .unwrap_or_else(|| item.name.clone());
+                let size = item.size;
                 // The download does not touch the database: release the lock during the network call.
                 drop(inner);
                 let mut graph = self.graph()?;
-                self.runtime.block_on(graph.download(&id, &dest)).map_err(|e| match e {
-                    bd_graph::GraphError::NotFound => Failure::new("not_found", e),
-                    other => Failure::new("network", other),
-                })?;
-                Ok(json!({ "dest": dest }))
+                let account = self.data_dir.to_string_lossy().into_owned();
+                let doing = bd_activity::begin(&account, bd_activity::Kind::Download, &rel_path, size);
+                match self.runtime.block_on(graph.download(&id, &dest)) {
+                    Ok(()) => {
+                        doing.done();
+                        Ok(json!({ "dest": dest }))
+                    }
+                    Err(e) => {
+                        doing.failed(&e.to_string());
+                        Err(match e {
+                            bd_graph::GraphError::NotFound => Failure::new("not_found", e),
+                            other => self.graph_failure(other),
+                        })
+                    }
+                }
             }
         }
     }
 
+    fn graph_failure(&self, e: bd_graph::GraphError) -> Failure {
+        if let bd_graph::GraphError::Auth(auth_err) = &e {
+            if auth_err.is_permanent_rejection() {
+                self.needs_sign_in.store(true, Ordering::Relaxed);
+                return Failure::new("not_signed_in", e);
+            }
+        }
+        Failure::new("network", e)
+    }
+
     /// Runs a delta refresh on a dedicated SQLite WAL connection so `self.inner`
     /// is never held across network I/O (concurrent Finder/Explorer queries stay responsive).
+    /// Serialized across processes with `refresh.lock` to prevent concurrent delta stampedes.
     fn refresh(&self, min_interval: Option<u64>) -> Reply {
         prefs::sync(&self.data_dir);
         if min_interval.is_some() && prefs::current().paused {
             return Ok(json!({ "skipped": true, "pages": 0, "upserted": 0, "deleted": 0 }));
+        }
+        let lock_path = self.scope_path.with_file_name("refresh.lock");
+        let lock_file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)
+            .ok();
+        if let Some(ref f) = lock_file {
+            if min_interval.is_some() {
+                // Background / periodic refresh: skip immediately if another refresh is already in flight.
+                if matches!(f.try_lock(), Err(std::fs::TryLockError::WouldBlock)) {
+                    return Ok(json!({ "skipped": true, "pages": 0, "upserted": 0, "deleted": 0 }));
+                }
+            } else {
+                // Explicit user refresh: wait for any in-flight refresh to finish cleanly.
+                let _ = f.lock();
+            }
         }
         let stamp = self.scope_path.with_file_name("refresh.stamp");
         if let Some(min) = min_interval {
@@ -630,7 +774,8 @@ impl Bridge {
             drive,
             |scan| {
                 let items = scan.upserted + scan.deleted;
-                self.reading.store(items, std::sync::atomic::Ordering::Relaxed);
+                self.reading.store(items, Ordering::Relaxed);
+                let _ = std::fs::write(&stamp, b"");
                 if items > 0 {
                     doing
                         .get_or_insert_with(|| bd_activity::begin(&account, bd_activity::Kind::Read, "", 0))
@@ -639,18 +784,19 @@ impl Bridge {
             },
         ));
         drop(doing);
-        self.reading.store(0, std::sync::atomic::Ordering::Relaxed);
+        self.reading.store(0, Ordering::Relaxed);
+        let _ = std::fs::write(&stamp, b"");
         let scan_provider = Provider::new(scan_store, drive);
         if let Ok(scan) = &scan {
+            self.needs_sign_in.store(false, Ordering::Relaxed);
             tell_remote_changes(&account, &scan_provider, drive, before, scan.upserted + scan.deleted);
         }
         let scan = scan.map_err(|e| {
-            if let bd_sync::SyncError::Graph(bd_graph::GraphError::Auth(
-                bd_auth::AuthError::Rejected { .. } | bd_auth::AuthError::NotLoggedIn,
-            )) = &e
-            {
-                self.needs_sign_in.store(true, std::sync::atomic::Ordering::Relaxed);
-                return Failure::new("not_signed_in", e);
+            if let bd_sync::SyncError::Graph(bd_graph::GraphError::Auth(auth_err)) = &e {
+                if auth_err.is_permanent_rejection() {
+                    self.needs_sign_in.store(true, Ordering::Relaxed);
+                    return Failure::new("not_signed_in", e);
+                }
             }
             Failure::new("network", e)
         })?;
@@ -671,7 +817,7 @@ impl Bridge {
         let info = self
             .runtime
             .block_on(graph.drive_info())
-            .map_err(|e| Failure::new("network", e))?;
+            .map_err(|e| self.graph_failure(e))?;
         let mut inner = self.locked()?;
         let _ = attach_info(&mut inner, info)?;
         let Inner::Ready { provider, drive } = &*inner else {
@@ -706,7 +852,8 @@ impl Bridge {
     }
 
     /// Is the item one of the folders left out of this computer, or inside one?
-    fn hidden(&self, inner: &Inner, id: &str) -> bool {
+    /// Memoizes ancestor lookups in `cache` so batch change/listing filters stay O(N).
+    fn hidden_cached(&self, inner: &Inner, id: &str, cache: &mut HashMap<String, bool>) -> bool {
         let prefs = prefs::current();
         if prefs.hidden_folders.is_empty() {
             return false;
@@ -714,20 +861,31 @@ impl Bridge {
         let (Ok(provider), Ok(drive)) = (inner.provider(), inner.drive()) else {
             return false;
         };
+        let mut chain = Vec::new();
         let mut cur = id.to_owned();
+        let mut found = false;
         for _ in 0..4096 {
-            if prefs.hides(&cur) {
-                return true;
+            if let Some(&known) = cache.get(&cur) {
+                found = known;
+                break;
             }
+            if prefs.hides(&cur) {
+                found = true;
+                break;
+            }
+            chain.push(cur.clone());
             match provider.store().remote_get(drive, &cur) {
                 Ok(Some(row)) => match row.parent_id {
                     Some(parent) => cur = parent,
-                    None => return false,
+                    None => break,
                 },
-                _ => return false,
+                _ => break,
             }
         }
-        false
+        for node in chain {
+            cache.insert(node, found);
+        }
+        found
     }
 
     fn rights<'a>(&self, inner: &'a Inner) -> Result<Rights<'a>, Failure> {
@@ -749,33 +907,96 @@ impl Bridge {
     }
 
     fn write(&self, op: write::Op) -> Reply {
+        // Reload shared preferences (exclusions, bandwidth limits, paused) before every write.
+        let current_prefs = prefs::sync(&self.data_dir);
+        if let write::Op::CreateFolder { name, .. } | write::Op::CreateFile { name, .. } = &op {
+            if write::stays_local(name) {
+                return Err(write_failure(write::WriteError::Ignored(name.clone())));
+            }
+        }
+        if current_prefs.paused {
+            return Err(Failure::new("paused", "sync is paused"));
+        }
         let scope = self.scope();
-        // What the person attempted, to tell them if it is refused.
-        let (action, what) = {
+        // What the person attempted (full relative path where known), for refusals & Activity.
+        let (action, what, kind, activity_size, keyed_src) = {
             let inner = self.locked()?;
             let (provider, drive) = (inner.provider()?, inner.drive()?);
-            let named = |id: &str| {
+            let rel_of = |id: &str| {
                 provider
                     .store()
-                    .remote_get(drive, id)
+                    .path_of(drive, id)
                     .ok()
                     .flatten()
-                    .map(|r| r.name)
+                    .filter(|p| !p.is_empty())
+                    .or_else(|| {
+                        provider
+                            .store()
+                            .remote_get(drive, id)
+                            .ok()
+                            .flatten()
+                            .map(|r| r.name)
+                    })
                     .unwrap_or_else(|| id.to_owned())
             };
+            let child_path = |parent: &str, name: &str| match provider.store().path_of(drive, parent).ok().flatten() {
+                Some(p) if !p.is_empty() => format!("{p}/{name}"),
+                _ => name.to_owned(),
+            };
             match &op {
-                write::Op::CreateFolder { name, .. } => ("create_folder", name.clone()),
-                write::Op::CreateFile { name, .. } => ("create_file", name.clone()),
-                write::Op::Replace { id, .. } => ("replace", named(id)),
-                write::Op::Move { id, name, .. } => ("move", format!("{} → {name}", named(id))),
-                write::Op::Delete { id, .. } => ("delete", named(id)),
+                write::Op::CreateFolder { parent, name } => (
+                    "create_folder",
+                    child_path(parent, name),
+                    bd_activity::Kind::CreateFolder,
+                    0,
+                    None,
+                ),
+                write::Op::CreateFile { parent, name, src } => (
+                    "create_file",
+                    child_path(parent, name),
+                    bd_activity::Kind::Upload,
+                    std::fs::metadata(src).map_or(0, |m| m.len()),
+                    Some(src.to_string_lossy().into_owned()),
+                ),
+                write::Op::Replace { id, src, .. } => (
+                    "replace",
+                    rel_of(id),
+                    bd_activity::Kind::Upload,
+                    std::fs::metadata(src).map_or(0, |m| m.len()),
+                    Some(src.to_string_lossy().into_owned()),
+                ),
+                write::Op::Move { id, name, .. } => (
+                    "move",
+                    format!("{} → {name}", rel_of(id)),
+                    bd_activity::Kind::Move,
+                    0,
+                    None,
+                ),
+                write::Op::Delete { id, .. } => ("delete", rel_of(id), bd_activity::Kind::Delete, 0, None),
             }
         };
-        let done = self.write_inner(scope.as_deref(), op);
+        let done = self.write_inner(scope.as_deref(), op, kind, &what, activity_size, keyed_src.as_deref());
         if let Err(e) = &done {
+            if let write::WriteError::Remote(bd_graph::GraphError::Auth(auth_err)) = e {
+                if auth_err.is_permanent_rejection() {
+                    self.needs_sign_in.store(true, Ordering::Relaxed);
+                }
+            }
             // Ignored files (.DS_Store…) do not deserve an alert.
             if !matches!(e, write::WriteError::Ignored(_)) {
-                self.note_refusal(action, &what, write_code(e), &e.to_string());
+                let code = write_code(e);
+                self.note_refusal(action, &what, code, &e.to_string());
+                if !matches!(code, "network" | "not_signed_in" | "internal") {
+                    let account = self.data_dir.to_string_lossy().into_owned();
+                    bd_activity::note(
+                        &account,
+                        kind,
+                        &what,
+                        bd_activity::Outcome::Refused,
+                        0,
+                        &e.to_string(),
+                    );
+                }
             }
         }
         match done.map_err(write_failure)? {
@@ -793,6 +1014,10 @@ impl Bridge {
         &self,
         scope: Option<&str>,
         op: write::Op,
+        kind: bd_activity::Kind,
+        what: &str,
+        size: u64,
+        keyed_src: Option<&str>,
     ) -> Result<Option<bd_model::RemoteItem>, write::WriteError> {
         use write::WriteError as W;
         let lock = || self.locked().map_err(|f| W::NotSignedIn(f.message));
@@ -811,9 +1036,23 @@ impl Bridge {
                 drive,
             )
         };
-        // 2. Send, without the lock.
+        // 2. Send, without the lock. Record in Activity so macOS Finder writes appear in the app.
         let mut graph = self.graph().map_err(|f| W::NotSignedIn(f.message))?;
-        let done = self.runtime.block_on(plan.run(&mut graph))?;
+        let account = self.data_dir.to_string_lossy().into_owned();
+        let mut doing = bd_activity::begin(&account, kind, what, size);
+        if let Some(key) = keyed_src {
+            doing = doing.keyed(key);
+        }
+        let done = match self.runtime.block_on(plan.run(&mut graph)) {
+            Ok(done) => {
+                doing.done();
+                done
+            }
+            Err(e) => {
+                doing.failed(&e.to_string());
+                return Err(e);
+            }
+        };
         // 3. Record, lock held.
         let inner = lock()?;
         let provider = inner.provider().map_err(|f| W::NotSignedIn(f.message))?;
@@ -844,18 +1083,46 @@ impl Bridge {
         json!(lines)
     }
 
-    fn login_begin(&self, client_id: String) -> Reply {
+    fn login_begin(&self, client_id: String, scopes: Option<String>) -> Reply {
         let auth = &self.auth;
+        let requested = scopes.as_deref().unwrap_or(DEFAULT_SCOPES);
         let code = self
             .runtime
-            .block_on(auth.begin_device_login(&client_id, DEFAULT_SCOPES))
+            .block_on(auth.begin_device_login(&client_id, requested))
             .map_err(|e| Failure::new("network", e))?;
         let reply = json!({ "uri": code.verification_uri, "code": code.user_code, "expiresIn": code.expires_in });
-        *self
+        let cancel = Arc::new(AtomicBool::new(false));
+        if let Ok(mut active) = self.active_login_cancel.lock() {
+            if let Some(prev) = active.take() {
+                prev.store(true, Ordering::Relaxed);
+            }
+        }
+        let mut pending = self
             .pending_login
             .lock()
-            .map_err(|_| Failure::new("internal", "poisoned lock"))? = Some((client_id, code));
+            .map_err(|_| Failure::new("internal", "poisoned lock"))?;
+        if let Some(prev) = pending.replace(PendingLogin {
+            client_id,
+            code,
+            cancel,
+        }) {
+            prev.cancel.store(true, Ordering::Relaxed);
+        }
         Ok(reply)
+    }
+
+    fn login_cancel(&self) -> Reply {
+        if let Ok(mut pending) = self.pending_login.lock() {
+            if let Some(p) = pending.take() {
+                p.cancel.store(true, Ordering::Relaxed);
+            }
+        }
+        if let Ok(mut active) = self.active_login_cancel.lock() {
+            if let Some(flag) = active.take() {
+                flag.store(true, Ordering::Relaxed);
+            }
+        }
+        Ok(Value::Null)
     }
 
     fn login_finish(&self) -> Reply {
@@ -864,32 +1131,68 @@ impl Bridge {
             .lock()
             .map_err(|_| Failure::new("internal", "poisoned lock"))?
             .take();
-        let Some((client_id, code)) = pending else {
+        let Some(PendingLogin {
+            client_id,
+            code,
+            cancel,
+        }) = pending
+        else {
             return Err(Failure::new(
                 "bad_request",
                 "no sign-in in progress: call login_begin first",
             ));
         };
+        if let Ok(mut active) = self.active_login_cancel.lock() {
+            *active = Some(cancel.clone());
+        }
         let auth = &self.auth;
-        self.runtime
-            .block_on(auth.finish_device_login(&client_id, &code))
-            .map_err(|e| Failure::new("sign_in_failed", e))?;
-        self.needs_sign_in.store(false, std::sync::atomic::Ordering::Relaxed);
-        // The access token kept in memory may have belonged to another account.
-        self.runtime.block_on(bd_auth::TokenSource::invalidate(&*self.auth));
+        let finished = self
+            .runtime
+            .block_on(auth.finish_device_login_cancellable(&client_id, &code, &cancel));
+        if let Ok(mut active) = self.active_login_cancel.lock() {
+            *active = None;
+        }
+        finished.map_err(|e| match e {
+            bd_auth::AuthError::Cancelled => Failure::new("cancelled", e),
+            other => Failure::new("sign_in_failed", other),
+        })?;
+        self.needs_sign_in.store(false, Ordering::Relaxed);
         let graph = self.graph()?;
-        // Fetch drive info before acquiring `self.inner` so the lock is never held across network I/O.
-        let need_attach = !matches!(*self.locked()?, Inner::Ready { .. });
-        let (owner, kind) = if need_attach {
-            let info = self
-                .runtime
-                .block_on(graph.drive_info())
-                .map_err(|e| Failure::new("network", e))?;
-            let mut inner = self.locked()?;
-            attach_info(&mut inner, info)?
-        } else {
-            (None, None)
+        // Check existing account before attaching: if re-authenticating an already linked
+        // profile, reject if the user signed into a different Microsoft account so state.db
+        // is never cross-contaminated.
+        let existing_username: Option<String> = {
+            let inner = self.locked()?;
+            match &*inner {
+                Inner::Ready { provider, .. } => provider
+                    .store()
+                    .list_drives()
+                    .ok()
+                    .and_then(|d| d.into_iter().next())
+                    .map(|d| d.username),
+                _ => None,
+            }
         };
+        let info = self
+            .runtime
+            .block_on(graph.drive_info())
+            .map_err(|e| self.graph_failure(e))?;
+        if let Some(expected) = existing_username {
+            if library::load(&self.data_dir).is_none() && !expected.eq_ignore_ascii_case(&info.owner) {
+                let _ = self.auth.logout();
+                self.needs_sign_in.store(true, Ordering::Relaxed);
+                return Err(Failure::new(
+                    "wrong_account",
+                    format!(
+                        "signed in as {}, expected {expected}",
+                        info.owner
+                    ),
+                ));
+            }
+            return Ok(json!({ "owner": info.owner, "kind": info.kind.as_str() }));
+        }
+        let mut inner = self.locked()?;
+        let (owner, kind) = attach_info(&mut inner, info)?;
         Ok(json!({ "owner": owner, "kind": kind }))
     }
 
@@ -1050,7 +1353,7 @@ impl Bridge {
                 let _ = std::fs::write(&path, value.to_string());
                 Ok(value)
             }
-            Err(e) => stored().ok_or_else(|| Failure::new("network", e)),
+            Err(e) => stored().ok_or_else(|| self.graph_failure(e)),
         }
     }
 
@@ -1166,8 +1469,23 @@ pub const REFUSALS_FILE: &str = "refusals.jsonl";
 pub const WRITE_SCOPE_FILE: &str = "write-scope";
 
 /// Adds a line to the journal of changes that were not sent, which the app shows.
+/// Serialized cross-process with a lock file and bounded to the last 200 entries.
 pub fn append_refusal(journal: &Path, action: &str, what: &str, code: &str, reason: &str) {
     use std::io::Write;
+    const MAX_LINES: usize = 200;
+    const KEEP_LINES: usize = 50;
+    if let Some(parent) = journal.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let lock_path = journal.with_extension("jsonl.lock");
+    let _lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)
+        .ok()
+        .and_then(|f| f.lock().ok().map(|()| f));
     let when = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
@@ -1175,6 +1493,15 @@ pub fn append_refusal(journal: &Path, action: &str, what: &str, code: &str, reas
     let line = json!({ "when": when, "action": action, "what": what, "code": code, "reason": reason }).to_string();
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(journal) {
         let _ = writeln!(f, "{line}");
+    }
+    if let Ok(text) = std::fs::read_to_string(journal) {
+        let lines: Vec<&str> = text.lines().collect();
+        if lines.len() > MAX_LINES {
+            let kept = &lines[lines.len() - KEEP_LINES..];
+            let mut body = kept.join("\n");
+            body.push('\n');
+            let _ = write_atomic_file(journal, body.as_bytes());
+        }
     }
 }
 
@@ -1194,6 +1521,7 @@ pub fn write_code(e: &write::WriteError) -> &'static str {
         W::NotSignedIn(_) => "not_signed_in",
         // Unreachable: retrying later makes sense. Refused by the server: it does not.
         W::Remote(bd_graph::GraphError::Http(_) | bd_graph::GraphError::Throttled { .. }) => "network",
+        W::Remote(bd_graph::GraphError::Auth(auth_err)) if !auth_err.is_permanent_rejection() => "network",
         W::Remote(bd_graph::GraphError::Auth(_)) => "not_signed_in",
         W::Remote(_) => "rejected",
         W::Store(_) => "internal",
@@ -1611,6 +1939,45 @@ mod tests {
         assert_eq!(
             ask(&b, json!({"op": "delete", "id": "SUB", "recursive": false}))["code"],
             "not_empty"
+        );
+    }
+
+    #[test]
+    fn ignored_files_do_not_trigger_read_only_refusals_and_pause_blocks_writes() {
+        let dir = data_dir();
+        let b = Bridge::open(dir.path()).unwrap();
+        // Even in read-only mode, OS junk files (.DS_Store) return "ignored" without logging a refusal.
+        let src = dir.path().join("ds_store_tmp");
+        std::fs::write(&src, b"junk").unwrap();
+        assert_eq!(
+            ask(
+                &b,
+                json!({"op": "create_file", "parent": "D", "name": ".DS_Store", "src": src})
+            )["code"],
+            "ignored"
+        );
+        assert_eq!(ask(&b, json!({"op": "refusals"}))["ok"], json!([]));
+
+        // Child lookup returns existing entry or null.
+        assert_eq!(
+            ask(&b, json!({"op": "child", "parent": "D", "name": "a.txt"}))["ok"]["id"],
+            "A"
+        );
+        assert!(ask(&b, json!({"op": "child", "parent": "D", "name": "missing.txt"}))["ok"].is_null());
+
+        // When paused, write and fetch fail with "paused" before touching the network.
+        assert_eq!(
+            ask(&b, json!({"op": "set_prefs", "prefs": {"paused": true}}))["ok"]["paused"],
+            true
+        );
+        assert_eq!(
+            ask(&b, json!({"op": "create_folder", "parent": "D", "name": "New"}))["code"],
+            "paused"
+        );
+        let dest = dir.path().join("fetched.txt");
+        assert_eq!(
+            ask(&b, json!({"op": "fetch", "id": "A", "dest": dest}))["code"],
+            "paused"
         );
     }
 }

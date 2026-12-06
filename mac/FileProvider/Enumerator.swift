@@ -46,8 +46,13 @@ final class Enumerator: NSObject, NSFileProviderEnumerator, @unchecked Sendable 
     func enumerateChanges(for observer: NSFileProviderChangeObserver, from anchor: NSFileProviderSyncAnchor) {
         queue.async {
             do {
-                guard let from = Enumerator.number(from: anchor) else {
-                    // Unreadable anchor: Finder starts again from a full enumeration.
+                guard let from = Enumerator.number(from: anchor, expectedRoot: self.rootID) else {
+                    // Unreadable or different-account anchor: Finder starts again from a full enumeration.
+                    observer.finishEnumeratingWithError(NSFileProviderError(.syncAnchorExpired))
+                    return
+                }
+                // Detect change_seq reset (e.g. sign-out + re-sign-in to the same account).
+                if let current = (try? self.engine.call("anchor")) as? NSNumber, from > current.int64Value {
                     observer.finishEnumeratingWithError(NSFileProviderError(.syncAnchorExpired))
                     return
                 }
@@ -55,17 +60,26 @@ final class Enumerator: NSObject, NSFileProviderEnumerator, @unchecked Sendable 
                     throw EngineError(code: "internal", message: "unexpected response")
                 }
                 var updated = (reply["updated"] as? [Any] ?? []).compactMap { Item(json: $0, rootID: self.rootID) }
+                var deleted = (reply["deleted"] as? [String] ?? []).map { NSFileProviderItemIdentifier($0) }
                 if let container = self.containerID {
                     let wanted: NSFileProviderItemIdentifier =
                         container == self.rootID ? .rootContainer : NSFileProviderItemIdentifier(container)
+                    // Items moved out of this folder appear in `updated` with a different parent:
+                    // report them as deleted for this folder's enumerator so Finder removes them here.
+                    let movedElsewhere = updated
+                        .filter { $0.parentItemIdentifier != wanted }
+                        .map { $0.itemIdentifier }
                     updated = updated.filter { $0.parentItemIdentifier == wanted }
+                    deleted.append(contentsOf: movedElsewhere)
                 }
-                let deleted = (reply["deleted"] as? [String] ?? []).map { NSFileProviderItemIdentifier($0) }
                 if !updated.isEmpty { observer.didUpdate(updated) }
                 if !deleted.isEmpty { observer.didDeleteItems(withIdentifiers: deleted) }
                 let newAnchor = (reply["anchor"] as? NSNumber)?.int64Value ?? from
                 let more = reply["more"] as? Bool ?? false
-                observer.finishEnumeratingChanges(upTo: Enumerator.anchor(for: newAnchor), moreComing: more)
+                observer.finishEnumeratingChanges(
+                    upTo: Enumerator.anchor(for: newAnchor, rootID: self.rootID),
+                    moreComing: more
+                )
             } catch {
                 observer.finishEnumeratingWithError(Enumerator.providerError(error))
             }
@@ -75,18 +89,21 @@ final class Enumerator: NSObject, NSFileProviderEnumerator, @unchecked Sendable 
     func currentSyncAnchor(completionHandler: @escaping (NSFileProviderSyncAnchor?) -> Void) {
         queue.async {
             let value = (try? self.engine.call("anchor")) as? NSNumber
-            completionHandler(value.map { Enumerator.anchor(for: $0.int64Value) })
+            completionHandler(value.map { Enumerator.anchor(for: $0.int64Value, rootID: self.rootID) })
         }
     }
 
-    // Anchors and page cursors are numbers, written as text.
+    // Anchors include the drive's `rootID` so switching accounts always expires old anchors.
 
-    static func anchor(for value: Int64) -> NSFileProviderSyncAnchor {
-        NSFileProviderSyncAnchor(Data("bd:\(value)".utf8))
+    static func anchor(for value: Int64, rootID: String) -> NSFileProviderSyncAnchor {
+        NSFileProviderSyncAnchor(Data("bd2:\(rootID):\(value)".utf8))
     }
 
-    static func number(from anchor: NSFileProviderSyncAnchor) -> Int64? {
-        decode(anchor.rawValue)
+    static func number(from anchor: NSFileProviderSyncAnchor, expectedRoot: String) -> Int64? {
+        guard let text = String(data: anchor.rawValue, encoding: .utf8) else { return nil }
+        let prefix = "bd2:\(expectedRoot):"
+        guard text.hasPrefix(prefix) else { return nil }
+        return Int64(text.dropFirst(prefix.count))
     }
 
     static func page(for value: Int64) -> NSFileProviderPage {
@@ -108,7 +125,8 @@ final class Enumerator: NSObject, NSFileProviderEnumerator, @unchecked Sendable 
         switch e.code {
         case "not_found": return NSFileProviderError(.noSuchItem)
         case "not_signed_in": return NSFileProviderError(.notAuthenticated)
-        case "network", "not_enumerated": return NSFileProviderError(.serverUnreachable)
+        case "network", "not_enumerated", "paused", "sync_pending":
+            return NSFileProviderError(.serverUnreachable)
         case "ignored": return NSFileProviderError(.excludedFromSync)
         case "name_taken":
             return NSError(domain: NSFileProviderErrorDomain, code: NSFileProviderError.Code.filenameCollision.rawValue,

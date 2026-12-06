@@ -4,7 +4,7 @@
 
 use std::sync::Arc;
 
-use gpui_kit::{AppContext, Context, Entity};
+use gpui_kit::{AppContext, Context, Entity, Subscription};
 
 use crate::host::Host;
 use crate::state::AppState;
@@ -17,6 +17,8 @@ pub struct Accounts {
     host: Arc<dyn Host>,
     /// SharePoint library `list_id`s currently being added (prevents duplicate rapid clicks).
     adding_links: std::collections::HashSet<String>,
+    /// Watches secondary accounts so unlinking cleans them up even if the user switched away.
+    _watchers: Vec<Subscription>,
 }
 
 impl Accounts {
@@ -25,16 +27,19 @@ impl Accounts {
     pub fn new(host: Arc<dyn Host>, cx: &mut Context<Self>) -> Self {
         let first = cx.new(|cx| AppState::new(host.clone(), cx));
         let mut list = vec![first];
+        let mut watchers = Vec::new();
         if let Ok(root) = host.data_dir() {
             for dir in bd_ffi::profiles::all(&root).into_iter().skip(1) {
-                if !dir.join("token.json").exists() {
+                if !bd_ffi::library::token_path(&dir).exists() {
                     let _ = bd_ffi::profiles::remove(&dir);
                     continue;
                 }
                 if let Some(account) = host.for_account(&dir) {
                     // Its folder is served again, as the first one's is.
                     account.clone().ready();
-                    list.push(cx.new(|cx| AppState::new(account, cx)));
+                    let entity = cx.new(|cx| AppState::new(account, cx));
+                    watchers.push(Self::watch_secondary(&entity, cx));
+                    list.push(entity);
                 }
             }
         }
@@ -43,7 +48,22 @@ impl Accounts {
             current: 0,
             host,
             adding_links: std::collections::HashSet::new(),
+            _watchers: watchers,
         }
+    }
+
+    fn watch_secondary(entity: &Entity<AppState>, cx: &mut Context<Self>) -> Subscription {
+        cx.observe(entity, |this, state, cx| {
+            let gone = {
+                let s = state.read(cx);
+                s.secondary && s.unlinked && !s.busy
+            };
+            if gone {
+                if let Some(index) = this.list.iter().position(|e| e == &state) {
+                    this.forget(index, cx);
+                }
+            }
+        })
     }
 
     /// Sample accounts for the demo window.
@@ -57,6 +77,7 @@ impl Accounts {
             current: 0,
             host,
             adding_links: std::collections::HashSet::new(),
+            _watchers: Vec::new(),
         }
     }
 
@@ -83,13 +104,14 @@ impl Accounts {
 
     /// Makes room for one more account and shows its setup.
     pub fn add(&mut self, cx: &mut Context<Self>) -> Result<(), String> {
-        // One addition at a time: an account still in its setup is shown again.
-        if let Some(waiting) = self.list.iter().position(|state| !state.read(cx).signed_in) {
-            if waiting > 0 {
-                self.current = waiting;
-                cx.notify();
-                return Ok(());
-            }
+        // One addition at a time: a non-library secondary account still in setup is shown again.
+        if let Some(waiting) = self.list.iter().enumerate().skip(1).find_map(|(idx, state)| {
+            let s = state.read(cx);
+            (!s.library && !s.settings.onboarded).then_some(idx)
+        }) {
+            self.current = waiting;
+            cx.notify();
+            return Ok(());
         }
         let root = self.host.data_dir()?;
         let dir = bd_ffi::profiles::add(&root).map_err(|e| e.to_string())?;
@@ -97,7 +119,9 @@ impl Accounts {
             let _ = bd_ffi::profiles::remove(&dir);
             return Err(rust_i18n::t!("error.not_on_this_system").into_owned());
         };
-        self.list.push(cx.new(|cx| AppState::new(account, cx)));
+        let entity = cx.new(|cx| AppState::new(account, cx));
+        self._watchers.push(Self::watch_secondary(&entity, cx));
+        self.list.push(entity);
         self.current = self.list.len() - 1;
         cx.notify();
         Ok(())
@@ -218,6 +242,7 @@ impl Accounts {
                                 title: title.clone(),
                                 web_url: link.web_url.clone(),
                                 email: email.clone(),
+                                account_profile: None,
                             };
                             let dir = library::create(&root, &source, &library)?;
                             match this.host.for_account(&dir) {
@@ -232,7 +257,9 @@ impl Accounts {
                         Ok(host) => {
                             // Named like the library; the person can change it before syncing.
                             let _ = host.set_folder_name(&title);
-                            this.list.push(cx.new(|cx| AppState::new(host, cx)));
+                            let entity = cx.new(|cx| AppState::new(host, cx));
+                            this._watchers.push(Self::watch_secondary(&entity, cx));
+                            this.list.push(entity);
                             this.current = this.list.len() - 1;
                         }
                         Err(e) => this.shown().update(cx, |state, cx| state.report(Err(e), cx)),
@@ -252,14 +279,24 @@ impl Accounts {
         }
         let state = self.list.remove(index);
         let dir = state.read(cx).host.data_dir().ok();
-        state.read(cx).host.stop();
+        let was_enabled = state.read(cx).folder_enabled == Some(true);
+        let host = state.read(cx).host.clone();
+        state.update(cx, |s, cx| s.cancel_sign_in(cx));
+        if was_enabled {
+            let _ = host.set_folder(false);
+        }
+        host.stop();
         drop(state);
         if let Some(dir) = dir {
             // Best effort: what is left is removed at the next start.
             let _ = std::fs::remove_file(dir.join("token.json"));
             let _ = bd_ffi::profiles::remove(&dir);
         }
-        self.current = 0;
+        if self.current >= self.list.len() || self.current == index {
+            self.current = 0;
+        } else if self.current > index {
+            self.current -= 1;
+        }
         cx.notify();
     }
 

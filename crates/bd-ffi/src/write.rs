@@ -104,6 +104,8 @@ pub struct Plan {
     op: Op,
     /// Version (eTag) required on the server, to replace or delete a file.
     if_match: Option<String>,
+    /// True when `Op::Delete` targets a folder.
+    is_folder: bool,
 }
 
 /// What the server did.
@@ -123,7 +125,10 @@ impl Plan {
                 Done::Wrote(remote.upload_replace(&id, &etag, &src).await?)
             }
             Op::Move { id, parent, name } => Done::Wrote(remote.move_item(&id, &parent, &name).await?),
-            Op::Delete { id, .. } => {
+            Op::Delete { id, recursive, .. } => {
+                if self.is_folder && !recursive && remote.has_children(&id).await? {
+                    return Err(WriteError::NotEmpty);
+                }
                 match remote.delete(&id, self.if_match.as_deref()).await {
                     Ok(()) | Err(GraphError::NotFound) => {}
                     Err(e) => return Err(e.into()),
@@ -202,8 +207,15 @@ impl Guard<'_> {
     /// Checks the write. No network call happens before this succeeds.
     pub fn check(&self, op: Op) -> Result<Plan> {
         let mut if_match = None;
+        let mut is_folder = false;
         match &op {
             Op::CreateFolder { parent, name } | Op::CreateFile { parent, name, .. } => {
+                // System/temporary/excluded files (.DS_Store, ._*, .sb-*, user exclusions)
+                // stay local everywhere—check BEFORE write-scope so routine Finder metadata
+                // writes outside the write folder or in read-only mode never raise alerts.
+                if stays_local(name) {
+                    return Err(WriteError::Ignored(name.to_owned()));
+                }
                 self.folder(parent)?;
                 self.free_name(parent, name, None)?;
             }
@@ -241,6 +253,7 @@ impl Guard<'_> {
             }
             Op::Delete { id, base, recursive } => {
                 let row = self.inside(id, true)?;
+                is_folder = row.is_folder;
                 if row.is_folder {
                     if !*recursive && self.store.remote_has_live_children(self.drive, id)? {
                         return Err(WriteError::NotEmpty);
@@ -257,7 +270,11 @@ impl Guard<'_> {
                 }
             }
         }
-        Ok(Plan { op, if_match })
+        Ok(Plan {
+            op,
+            if_match,
+            is_folder,
+        })
     }
 
     /// Records in the database what the server just did.

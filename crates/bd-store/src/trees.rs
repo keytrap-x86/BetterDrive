@@ -316,6 +316,18 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
+    /// Direct non-package child folders of `parent_id`, sorted by name (avoids scanning files).
+    pub fn remote_child_folders(&self, drive: i64, parent_id: &str) -> Result<Vec<RemoteRow>> {
+        let mut st = self.conn.prepare_cached(&format!(
+            "SELECT {REMOTE_COLS} FROM items
+             WHERE drive_id = ?1 AND remote_parent_id = ?2 AND is_folder = 1
+               AND remote_deleted = 0 AND package = 0
+             ORDER BY name COLLATE NOCASE"
+        ))?;
+        let rows = st.query_map(params![drive, parent_id], remote_row)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     /// Items changed after `anchor`, oldest first, each with its number.
     /// A deleted item appears with `deleted`.
     pub fn remote_changes_since(&self, drive: i64, anchor: i64, limit: u32) -> Result<Vec<(i64, RemoteRow)>> {
@@ -486,78 +498,86 @@ impl Store {
 
     /// Marks as deleted an item we just deleted on the server, with all its
     /// descendants, and lists them among the changes with unique `change_seq` values.
+    /// Commits in chunks of 2,000 rows so large subtrees do not starve concurrent readers.
     pub fn remote_record_delete(&self, drive: i64, id: &str) -> Result<usize> {
-        self.immediate_tx(|conn| {
-            let ids: Vec<i64> = {
-                let mut sel = conn.prepare_cached(
-                    "WITH RECURSIVE sub(rid) AS (
-                         SELECT ?2
-                         UNION
-                         SELECT i.remote_id FROM items i JOIN sub ON i.remote_parent_id = sub.rid
-                         WHERE i.drive_id = ?1 AND i.remote_deleted = 0
-                     )
-                     SELECT local_id FROM items
-                     WHERE drive_id = ?1 AND remote_deleted = 0 AND remote_id IN (SELECT rid FROM sub)
-                     ORDER BY local_id",
+        let ids: Vec<i64> = {
+            let mut sel = self.conn.prepare_cached(
+                "WITH RECURSIVE sub(rid) AS (
+                     SELECT ?2
+                     UNION
+                     SELECT i.remote_id FROM items i JOIN sub ON i.remote_parent_id = sub.rid
+                     WHERE i.drive_id = ?1 AND i.remote_deleted = 0
+                 )
+                 SELECT local_id FROM items
+                 WHERE drive_id = ?1 AND remote_deleted = 0 AND remote_id IN (SELECT rid FROM sub)
+                 ORDER BY local_id",
+            )?;
+            let rows = sel.query_map(params![drive, id], |r| r.get(0))?;
+            rows.collect::<rusqlite::Result<_>>()?
+        };
+        if ids.is_empty() {
+            return Ok(0);
+        }
+        for chunk in ids.chunks(2000) {
+            self.immediate_tx(|conn| {
+                let mut seq: i64 =
+                    conn.query_row("SELECT change_seq FROM drives WHERE drive_id = ?1", [drive], |r| r.get(0))?;
+                let mut upd = conn.prepare_cached(
+                    "UPDATE items SET remote_deleted = 1, dirty = 0, change_seq = ?2 WHERE local_id = ?1",
                 )?;
-                let rows = sel.query_map(params![drive, id], |r| r.get(0))?;
-                rows.collect::<rusqlite::Result<_>>()?
-            };
-            if ids.is_empty() {
-                return Ok(0);
-            }
-            let mut seq: i64 =
-                conn.query_row("SELECT change_seq FROM drives WHERE drive_id = ?1", [drive], |r| r.get(0))?;
-            let mut upd = conn.prepare_cached(
-                "UPDATE items SET remote_deleted = 1, dirty = 0, change_seq = ?2 WHERE local_id = ?1",
-            )?;
-            for lid in &ids {
-                seq += 1;
-                upd.execute(params![lid, seq])?;
-            }
-            conn.execute(
-                "UPDATE drives SET change_seq = ?2 WHERE drive_id = ?1",
-                params![drive, seq],
-            )?;
-            Ok(ids.len())
-        })
+                for lid in chunk {
+                    seq += 1;
+                    upd.execute(params![lid, seq])?;
+                }
+                conn.execute(
+                    "UPDATE drives SET change_seq = ?2 WHERE drive_id = ?1",
+                    params![drive, seq],
+                )?;
+                Ok(())
+            })?;
+        }
+        Ok(ids.len())
     }
 
     /// Lists a folder and all its descendants among the changes with unique
     /// `change_seq` values so paginated change queries never drop items.
+    /// Commits in chunks of 2,000 rows so large subtrees do not starve concurrent readers.
     pub fn remote_touch_subtree(&self, drive: i64, id: &str) -> Result<usize> {
-        self.immediate_tx(|conn| {
-            let ids: Vec<i64> = {
-                let mut sel = conn.prepare_cached(
-                    "WITH RECURSIVE sub(rid) AS (
-                         SELECT ?2
-                         UNION
-                         SELECT i.remote_id FROM items i JOIN sub ON i.remote_parent_id = sub.rid
-                         WHERE i.drive_id = ?1 AND i.remote_deleted = 0
-                     )
-                     SELECT local_id FROM items
-                     WHERE drive_id = ?1 AND remote_deleted = 0 AND remote_id IN (SELECT rid FROM sub)
-                     ORDER BY local_id",
-                )?;
-                let rows = sel.query_map(params![drive, id], |r| r.get(0))?;
-                rows.collect::<rusqlite::Result<_>>()?
-            };
-            if ids.is_empty() {
-                return Ok(0);
-            }
-            let mut seq: i64 =
-                conn.query_row("SELECT change_seq FROM drives WHERE drive_id = ?1", [drive], |r| r.get(0))?;
-            let mut upd = conn.prepare_cached("UPDATE items SET change_seq = ?2 WHERE local_id = ?1")?;
-            for lid in &ids {
-                seq += 1;
-                upd.execute(params![lid, seq])?;
-            }
-            conn.execute(
-                "UPDATE drives SET change_seq = ?2 WHERE drive_id = ?1",
-                params![drive, seq],
+        let ids: Vec<i64> = {
+            let mut sel = self.conn.prepare_cached(
+                "WITH RECURSIVE sub(rid) AS (
+                     SELECT ?2
+                     UNION
+                     SELECT i.remote_id FROM items i JOIN sub ON i.remote_parent_id = sub.rid
+                     WHERE i.drive_id = ?1 AND i.remote_deleted = 0
+                 )
+                 SELECT local_id FROM items
+                 WHERE drive_id = ?1 AND remote_deleted = 0 AND remote_id IN (SELECT rid FROM sub)
+                 ORDER BY local_id",
             )?;
-            Ok(ids.len())
-        })
+            let rows = sel.query_map(params![drive, id], |r| r.get(0))?;
+            rows.collect::<rusqlite::Result<_>>()?
+        };
+        if ids.is_empty() {
+            return Ok(0);
+        }
+        for chunk in ids.chunks(2000) {
+            self.immediate_tx(|conn| {
+                let mut seq: i64 =
+                    conn.query_row("SELECT change_seq FROM drives WHERE drive_id = ?1", [drive], |r| r.get(0))?;
+                let mut upd = conn.prepare_cached("UPDATE items SET change_seq = ?2 WHERE local_id = ?1")?;
+                for lid in chunk {
+                    seq += 1;
+                    upd.execute(params![lid, seq])?;
+                }
+                conn.execute(
+                    "UPDATE drives SET change_seq = ?2 WHERE drive_id = ?1",
+                    params![drive, seq],
+                )?;
+                Ok(())
+            })?;
+        }
+        Ok(ids.len())
     }
 
     pub fn remote_set_dirty(&self, drive: i64, id: &str, dirty: bool) -> Result<()> {

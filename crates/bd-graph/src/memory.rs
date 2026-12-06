@@ -365,6 +365,14 @@ impl RemoteDrive for MemoryDrive {
         self.log.push(format!("delete {}", n.name));
         self.remove(id)
     }
+
+    async fn has_children(&mut self, id: &str) -> Result<bool> {
+        self.live(id)?;
+        Ok(self
+            .nodes
+            .values()
+            .any(|n| !n.deleted && n.parent.as_deref() == Some(id)))
+    }
 }
 
 #[cfg(test)]

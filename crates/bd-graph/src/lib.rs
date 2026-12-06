@@ -77,4 +77,8 @@ pub trait RemoteDrive: DeltaSource {
     /// Deletes an item. With `if_match`, only if it still carries that eTag.
     /// Folders are deleted without an eTag: theirs changes whenever a child changes.
     async fn delete(&mut self, id: &str, if_match: Option<&str>) -> Result<()>;
+
+    /// Returns `true` if a remote folder currently has at least one live child.
+    /// Used before non-recursive folder deletes so unseen remote children are never destroyed.
+    async fn has_children(&mut self, id: &str) -> Result<bool>;
 }

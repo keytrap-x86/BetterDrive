@@ -9,6 +9,9 @@ apps="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
 icons="${XDG_DATA_HOME:-$HOME/.local/share}/icons/hicolor/256x256/apps"
 
 if [ "${1:-}" = "--remove" ]; then
+    if [ -x "$bin/betterdrive" ]; then
+        "$bin/betterdrive" unmount --all >/dev/null 2>&1 || true
+    fi
     rm -f "$bin/betterdrive-app" "$bin/betterdrive" "$apps/betterdrive.desktop" "$icons/betterdrive.png"
     rm -f "${XDG_CONFIG_HOME:-$HOME/.config}/autostart/betterdrive.desktop"
     command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database "$apps" >/dev/null 2>&1 || true

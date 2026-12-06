@@ -38,13 +38,23 @@ pub struct Content {
     /// OneDrive holds another version than the one being read: pieces not
     /// yet on disk can no longer be fetched.
     pub stale: bool,
+    /// False until `.meta` is loaded or `reset()` has prepared the sparse file
+    /// under the per-file `Content` mutex (prevents concurrent `get()` zero-fills).
+    initialized: bool,
 }
 
 fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    use std::io::Write as _;
     static SERIAL: AtomicU64 = AtomicU64::new(0);
     let serial = SERIAL.fetch_add(1, Ordering::Relaxed);
     let tmp = path.with_extension(format!("tmp-{}-{serial}", std::process::id()));
-    if let Err(e) = std::fs::write(&tmp, data) {
+    let write_res = (|| -> std::io::Result<()> {
+        let mut f = File::create(&tmp)?;
+        f.write_all(data)?;
+        f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
         let _ = std::fs::remove_file(&tmp);
         return Err(e);
     }
@@ -186,12 +196,17 @@ impl Content {
         Ok(())
     }
 
+    pub fn sync_data(&self) {
+        let _ = self.file.sync_all();
+    }
+
     /// Takes the content of another file of this computer as a modification.
     pub fn take(&mut self, from: &Path, how: &Dirty) -> Result<(), i32> {
         std::fs::rename(from, &self.path)
             .or_else(|_| std::fs::copy(from, &self.path).and_then(|_| std::fs::remove_file(from)))
             .map_err(io)?;
         self.file = open(&self.path).map_err(io)?;
+        let _ = self.file.sync_all();
         self.size = self.file.metadata().map_err(io)?.len();
         self.have = vec![true; pieces(self.size)];
         let note = format!("{}\n{}\n{}\n{}\n", self.id, how.base, how.parent_id, how.name);
@@ -199,6 +214,7 @@ impl Content {
         let _ = std::fs::remove_file(self.meta());
         self.dirty = Some(how.clone());
         self.wrote = Instant::now();
+        self.initialized = true;
         Ok(())
     }
 
@@ -211,6 +227,19 @@ impl Content {
         self.stale = false;
         let _ = std::fs::remove_file(self.note());
         self.persist();
+    }
+
+    /// A prior upload reached OneDrive as `entry`, while newer local edits are
+    /// still dirty: advance `version` and `dirty.base` so the next upload applies
+    /// cleanly on top of `entry` instead of falsely conflicting.
+    pub fn rebased(&mut self, entry: &Entry) {
+        self.version = entry.version.clone();
+        self.stale = false;
+        if let Some(how) = &mut self.dirty {
+            how.base = entry.version.clone();
+            let note = format!("{}\n{}\n{}\n{}\n", self.id, how.base, how.parent_id, how.name);
+            let _ = write_atomic(&self.note(), note.as_bytes());
+        }
     }
 
     /// Gives the modified content away (to be kept beside the file after a
@@ -274,6 +303,7 @@ impl Cache {
                 opens: 0,
                 wrote: Instant::now(),
                 stale: false,
+                initialized: true,
             };
             live.insert(id.to_owned(), Arc::new(Mutex::new(content)));
         }
@@ -286,57 +316,60 @@ impl Cache {
     /// The content of this file, in step with the version OneDrive holds
     /// unless it is modified here or being read.
     pub fn get(&self, entry: &Entry) -> Result<Arc<Mutex<Content>>, i32> {
-        // Fast path: check `live` and release it BEFORE locking the per-file `Content`
-        // so slow downloads/uploads on one file never freeze the rest of the filesystem.
-        let existing = {
-            let live = self.live.lock().map_err(|_| libc::EIO)?;
-            live.get(&entry.id).cloned()
+        // Insert a shared `Arc<Mutex<Content>>` into `self.live` BEFORE initializing
+        // the backing sparse file, so concurrent callers serialize on the per-file mutex
+        // instead of racing on `set_len(0)` outside `self.live`.
+        let found = {
+            let mut live = self.live.lock().map_err(|_| libc::EIO)?;
+            if let Some(existing) = live.get(&entry.id) {
+                existing.clone()
+            } else {
+                let path = self.dir.join(key(&entry.id));
+                let file = open(&path).map_err(io)?;
+                let content = Arc::new(Mutex::new(Content {
+                    id: entry.id.clone(),
+                    path,
+                    file,
+                    version: String::new(),
+                    size: 0,
+                    have: Vec::new(),
+                    dirty: None,
+                    opens: 0,
+                    wrote: Instant::now(),
+                    stale: false,
+                    initialized: false,
+                }));
+                live.insert(entry.id.clone(), content.clone());
+                content
+            }
         };
-        if let Some(found) = existing {
-            let mut content = found.lock().map_err(|_| libc::EIO)?;
-            if content.dirty.is_none() && content.version != entry.version {
-                if content.opens == 0 {
-                    content.reset(entry).map_err(io)?;
-                } else {
-                    content.stale = true;
+        let mut content = found.lock().map_err(|_| libc::EIO)?;
+        if !content.initialized {
+            let known = std::fs::read_to_string(content.meta()).ok().and_then(|text| {
+                let mut lines = text.lines();
+                let version = lines.next()?;
+                let size: u64 = lines.next()?.parse().ok()?;
+                let have: Vec<bool> = lines.next().unwrap_or("").chars().map(|c| c == '1').collect();
+                (version == entry.version && size == entry.size && have.len() == pieces(size)).then_some(have)
+            });
+            match known {
+                Some(have) if content.file.metadata().map_err(io)?.len() == entry.size => {
+                    content.version = entry.version.clone();
+                    content.size = entry.size;
+                    content.have = have;
                 }
+                _ => content.reset(entry).map_err(io)?,
             }
-            drop(content);
-            return Ok(found);
-        }
-        let path = self.dir.join(key(&entry.id));
-        let file = open(&path).map_err(io)?;
-        let mut content = Content {
-            id: entry.id.clone(),
-            path,
-            file,
-            version: String::new(),
-            size: 0,
-            have: Vec::new(),
-            dirty: None,
-            opens: 0,
-            wrote: Instant::now(),
-            stale: false,
-        };
-        let known = std::fs::read_to_string(content.meta()).ok().and_then(|text| {
-            let mut lines = text.lines();
-            let version = lines.next()?;
-            let size: u64 = lines.next()?.parse().ok()?;
-            let have: Vec<bool> = lines.next().unwrap_or("").chars().map(|c| c == '1').collect();
-            (version == entry.version && size == entry.size && have.len() == pieces(size)).then_some(have)
-        });
-        match known {
-            Some(have) if content.file.metadata().map_err(io)?.len() == entry.size => {
-                content.version = entry.version.clone();
-                content.size = entry.size;
-                content.have = have;
+            content.initialized = true;
+        } else if content.dirty.is_none() && content.version != entry.version {
+            if content.opens == 0 {
+                content.reset(entry).map_err(io)?;
+            } else {
+                content.stale = true;
             }
-            _ => content.reset(entry).map_err(io)?,
         }
-        let content = Arc::new(Mutex::new(content));
-        let mut live = self.live.lock().map_err(|_| libc::EIO)?;
-        // Another thread may have inserted the same entry while we prepared it.
-        Ok(live.entry(entry.id.clone()).or_insert(content).clone())
+        drop(content);
+        Ok(found)
     }
 
     /// Size and date of this file if it is modified here. Never waits for
@@ -353,8 +386,19 @@ impl Cache {
         Some((meta.len(), meta.modified().ok()))
     }
 
-    /// Called when a file is closed: what nobody uses leaves memory.
+    /// Called when a file handle is closed (`opens` was previously incremented):
+    /// decrements `opens`, persists metadata, and evicts from `live` if idle.
     pub fn closed(&self, id: &str) {
+        self.release_entry(id, true);
+    }
+
+    /// Evicts an idle, clean entry from `live` without touching `opens`.
+    /// Call after `get()` paths that never incremented `opens` (e.g. `send_modified`, `rename`, `resize`).
+    pub fn evict_if_idle(&self, id: &str) {
+        self.release_entry(id, false);
+    }
+
+    fn release_entry(&self, id: &str, decrement_opens: bool) {
         let found = {
             let Ok(live) = self.live.lock() else { return };
             live.get(id).cloned()
@@ -362,8 +406,12 @@ impl Cache {
         let Some(entry) = found else { return };
         let idle = {
             let Ok(mut content) = entry.lock() else { return };
-            content.opens = content.opens.saturating_sub(1);
-            content.persist();
+            if decrement_opens {
+                content.opens = content.opens.saturating_sub(1);
+            }
+            if content.initialized {
+                content.persist();
+            }
             content.opens == 0 && content.dirty.is_none()
         };
         if idle {
@@ -406,19 +454,18 @@ impl Cache {
     /// Frees the disk space of every file that is neither open nor waiting
     /// to be sent. Returns files and bytes freed.
     pub fn free(&self) -> (u64, u64) {
-        // Compute busy paths from keys alone and release `live` before scanning disk.
-        let busy: std::collections::HashSet<PathBuf> = {
-            let Ok(live) = self.live.lock() else { return (0, 0) };
-            live.keys().map(|id| self.dir.join(key(id))).collect()
-        };
         let mut freed = (0, 0);
         let Ok(files) = std::fs::read_dir(&self.dir) else { return freed };
-        for file in files.flatten() {
-            let path = file.path();
+        let paths: Vec<PathBuf> = files.flatten().map(|f| f.path()).collect();
+        // Hold `live` while checking and unlinking idle files so `Cache::get()`
+        // cannot open a file concurrently with its removal.
+        let Ok(live) = self.live.lock() else { return freed };
+        let busy: std::collections::HashSet<PathBuf> = live.keys().map(|id| self.dir.join(key(id))).collect();
+        for path in paths {
             if path.extension().is_some() || busy.contains(&path) || path.with_extension("dirty").exists() {
                 continue;
             }
-            let Ok(meta) = file.metadata() else { continue };
+            let Ok(meta) = std::fs::metadata(&path) else { continue };
             if std::fs::remove_file(&path).is_ok() {
                 let _ = std::fs::remove_file(path.with_extension("meta"));
                 if meta.blocks() > 0 {

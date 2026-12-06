@@ -528,15 +528,15 @@ impl Shared {
                     let mut guard = match lock(&content) {
                         Ok(g) => g,
                         Err(e) => {
-                            self.cache.closed(&entry.id);
+                            self.cache.evict_if_idle(&entry.id);
                             return Err(e);
                         }
                     };
                     if !guard.is_complete() && asked_by_indexer(pid) {
                         // It would download the whole drive, one file after the other.
-                        // Release the cache entry so the FD is not leaked.
+                        // Release the cache entry so the FD is not leaked (opens was not incremented).
                         drop(guard);
-                        self.cache.closed(&entry.id);
+                        self.cache.evict_if_idle(&entry.id);
                         return Err(Errno::EACCES);
                     }
                     guard.opens += 1;
@@ -647,7 +647,7 @@ impl Shared {
                         let content = self.cache.get(&old).map_err(errno)?;
                         let taken = lock(&content).and_then(|mut c| c.take(&path, &how).map_err(errno));
                         if let Err(e) = taken {
-                            self.cache.closed(&old.id);
+                            self.cache.evict_if_idle(&old.id);
                             return Err(e);
                         }
                         if let Some(ino) = ino {
@@ -706,7 +706,7 @@ impl Shared {
                         })();
                         if let Err(e) = copied {
                             let _ = std::fs::remove_file(&copy);
-                            self.cache.closed(&moved.id);
+                            self.cache.evict_if_idle(&moved.id);
                             return Err(e);
                         }
                         let how = Dirty {
@@ -718,8 +718,8 @@ impl Shared {
                         let taken = lock(&content).and_then(|mut c| c.take(&copy, &how).map_err(errno));
                         if let Err(e) = taken {
                             let _ = std::fs::remove_file(&copy);
-                            self.cache.closed(&old.id);
-                            self.cache.closed(&moved.id);
+                            self.cache.evict_if_idle(&old.id);
+                            self.cache.evict_if_idle(&moved.id);
                             return Err(e);
                         }
                         if let Err(reason) = self.source.delete(&moved.id) {
@@ -784,7 +784,7 @@ impl Shared {
                 let content = self.cache.get(&entry).map_err(errno)?;
                 let res = lock(&content).and_then(|mut c| c.truncate(&*self.source, size, &how).map_err(errno));
                 if res.is_err() {
-                    self.cache.closed(&entry.id);
+                    self.cache.evict_if_idle(&entry.id);
                 }
                 res
             }
@@ -801,6 +801,9 @@ impl Shared {
             return sent;
         };
         for folder in folders.flatten() {
+            if !folder.file_type().is_ok_and(|t| t.is_dir()) {
+                continue;
+            }
             let Some(parent_id) = folder.file_name().to_str().and_then(decode) else {
                 continue;
             };
@@ -818,33 +821,69 @@ impl Shared {
     }
 
     fn send_modified(&self, content: &Arc<Mutex<Content>>, sent: &mut Sent) {
-        let Ok(mut content) = content.lock() else { return };
-        let Some(how) = content.dirty.clone() else { return };
-        if content.opens > 0 || content.wrote.elapsed() < SETTLE {
-            sent.waiting += 1;
-            return;
-        }
+        // Snapshot metadata and stage an immutable copy under the per-file lock,
+        // then drop the lock BEFORE any network upload so FUSE worker threads
+        // never block on slow uploads.
+        let (id, how, snap_wrote, snap_size, stage) = {
+            let Ok(guard) = content.lock() else { return };
+            let Some(how) = guard.dirty.clone() else { return };
+            if guard.opens > 0 || guard.wrote.elapsed() < SETTLE {
+                sent.waiting += 1;
+                return;
+            }
+            guard.sync_data();
+            let seq = self.next_fh.fetch_add(1, Ordering::Relaxed);
+            let stage = guard
+                .path()
+                .with_extension(format!("upload-{}-{seq}", std::process::id()));
+            if std::fs::copy(guard.path(), &stage).is_err() {
+                let _ = std::fs::remove_file(&stage);
+                sent.waiting += 1;
+                return;
+            }
+            (guard.id.clone(), how, guard.wrote, guard.size, stage)
+        };
+
         self.invalidate(&how.parent_id);
         // Never over a version this computer has not seen.
         let theirs = self
             .listing(&how.parent_id)
             .ok()
-            .and_then(|listing| listing.by_id.get(&content.id).map(|&i| listing.entries[i].version.clone()));
+            .and_then(|listing| listing.by_id.get(&id).map(|&i| listing.entries[i].version.clone()));
         let result = match theirs {
             Some(version) if version != how.base => Err((false, "the file changed on OneDrive meanwhile".to_owned())),
             _ => self
                 .source
-                .replace(&content.id, &how.base, content.path())
+                .replace(&id, &how.base, &stage)
                 .map_err(|reason| (self.source.passing(), reason)),
         };
+        let _ = std::fs::remove_file(&stage);
+
         match result {
             Ok(entry) => {
-                content.sent(&entry);
+                let evict = {
+                    let Ok(mut guard) = content.lock() else { return };
+                    if guard.dirty.as_ref() != Some(&how) {
+                        false
+                    } else if guard.wrote == snap_wrote && guard.size == snap_size && guard.opens == 0 {
+                        guard.sent(&entry);
+                        true
+                    } else {
+                        // Edited or opened while the upload was in flight: keep dirty on top
+                        // of the newly uploaded version so the newer edits are never lost.
+                        guard.rebased(&entry);
+                        sent.waiting += 1;
+                        false
+                    }
+                };
+                if evict {
+                    self.cache.evict_if_idle(&id);
+                }
                 sent.replaced += 1;
             }
             Err((true, _)) => sent.waiting += 1,
             Err((false, reason)) => {
-                // Both versions are kept: this one beside the file, under another name.
+                // Choose a free conflict name without holding the per-file mutex.
                 let mut name = conflict_name(&how.name, 1);
                 let mut n = 1u32;
                 let mut free = false;
@@ -869,9 +908,18 @@ impl Shared {
                     sent.waiting += 1;
                     return;
                 }
-                let id = content.id.clone();
-                if content.set_aside(&self.local_path(&how.parent_id, &name)).is_ok() {
-                    drop(content);
+                let aside_ok = {
+                    let Ok(mut guard) = content.lock() else { return };
+                    if guard.dirty.as_ref() != Some(&how) {
+                        return;
+                    }
+                    if guard.opens > 0 {
+                        sent.waiting += 1;
+                        return;
+                    }
+                    guard.set_aside(&self.local_path(&how.parent_id, &name)).is_ok()
+                };
+                if aside_ok {
                     self.cache.forget(&id);
                     self.source.refused("replace", &how.name, &reason);
                     sent.refused += 1;
@@ -882,7 +930,7 @@ impl Shared {
     }
 
     fn send_created(&self, parent_id: &str, name: &str, path: &Path, sent: &mut Sent) {
-        let modified = {
+        let (len, modified) = {
             let Ok(open) = self.local.lock() else { return };
             let Ok(meta) = std::fs::metadata(path) else { return };
             if !meta.is_file() {
@@ -893,7 +941,7 @@ impl Shared {
                 sent.waiting += 1;
                 return;
             }
-            modified
+            (meta.len(), modified)
         };
         if self.refused_local.lock().is_ok_and(|r| r.get(path) == Some(&modified)) {
             return;
@@ -901,7 +949,17 @@ impl Shared {
         // Release `self.local` before network upload so other local files stay responsive.
         match self.source.create_file(parent_id, name, path) {
             Ok(entry) => {
-                let _open = self.local.lock();
+                let Ok(open) = self.local.lock() else { return };
+                if open.contains_key(path) {
+                    // Re-opened while uploading: keep local file intact so open writes are not lost.
+                    drop(open);
+                    self.invalidate(parent_id);
+                    sent.created += 1;
+                    sent.waiting += 1;
+                    return;
+                }
+                let unchanged = std::fs::metadata(path)
+                    .is_ok_and(|m| m.len() == len && m.modified().unwrap_or(UNIX_EPOCH) == modified);
                 // The file sent is the content of the new item: keep it.
                 let kept = self.cache.get(&entry).and_then(|content| {
                     let mut content = content.lock().map_err(|_| libc::EIO)?;
@@ -911,13 +969,20 @@ impl Shared {
                         name: name.to_owned(),
                     };
                     content.take(path, &how)?;
-                    content.sent(&entry);
+                    if unchanged {
+                        content.sent(&entry);
+                    }
                     Ok(())
                 });
-                if kept.is_err() {
+                drop(open);
+                if kept.is_err() && unchanged {
                     let _ = std::fs::remove_file(path);
                 }
-                self.cache.closed(&entry.id);
+                if unchanged {
+                    self.cache.evict_if_idle(&entry.id);
+                } else {
+                    sent.waiting += 1;
+                }
                 if let Ok(mut nodes) = self.nodes.lock() {
                     if let Some(ino) = nodes.known(&local_key(parent_id, name)) {
                         nodes.rebind(ino, Kind::Remote(entry), parent_id);
@@ -1177,8 +1242,22 @@ impl Filesystem for Fs {
         reply.ok();
     }
 
-    fn fsync(&self, _req: &Request, _ino: INodeNo, _fh: FileHandle, _datasync: bool, reply: ReplyEmpty) {
-        reply.ok();
+    fn fsync(&self, _req: &Request, _ino: INodeNo, fh: FileHandle, datasync: bool, reply: ReplyEmpty) {
+        let done = self.0.handle(fh).and_then(|handle| match &*handle {
+            Handle::Remote { content, .. } => {
+                lock(content)?.sync_data();
+                Ok(())
+            }
+            Handle::Local { file, .. } => {
+                let res = if datasync { file.sync_data() } else { file.sync_all() };
+                res.map_err(Errno::from)
+            }
+            Handle::Dir(_) => Ok(()),
+        });
+        match done {
+            Ok(()) => reply.ok(),
+            Err(e) => reply.error(e),
+        }
     }
 
     fn opendir(&self, _req: &Request, ino: INodeNo, _flags: OpenFlags, reply: ReplyOpen) {

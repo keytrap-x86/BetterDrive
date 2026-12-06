@@ -63,10 +63,12 @@ lipo -archs "$APP/Contents/PlugIns/BetterDriveFileProvider.appex/Contents/MacOS/
 codesign --verify --deep --strict --verbose=2 "$APP"
 codesign -dv "$APP" 2>&1 | grep -E "Authority|TeamIdentifier|flags" || true
 # Xcode adds this debugging entitlement by default; Apple refuses to notarise with it.
-if codesign -d --entitlements - "$APP" 2>/dev/null | grep -q get-task-allow; then
-    echo "error: the get-task-allow entitlement is still in the signature." >&2
-    exit 1
-fi
+for target in "$APP" "$APP/Contents/PlugIns/BetterDriveFileProvider.appex"; do
+    if codesign -d --entitlements - "$target" 2>/dev/null | grep -q get-task-allow; then
+        echo "error: the get-task-allow entitlement is still in $target." >&2
+        exit 1
+    fi
+done
 
 rm -f "$ZIP"
 ditto -c -k --keepParent "$APP" "$ZIP"

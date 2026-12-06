@@ -71,22 +71,25 @@ fn installed() -> bool {
     std::env::var_os("PATH").is_some_and(|path| std::env::split_paths(&path).any(|dir| dir.join("onedrive").is_file()))
 }
 
-fn systemctl(args: &[&str]) -> Option<String> {
+fn systemctl(args: &[&str]) -> Option<(bool, String)> {
     let output = Command::new("systemctl")
         .arg("--user")
         .args(args)
         .stderr(Stdio::null())
         .output()
         .ok()?;
-    Some(String::from_utf8_lossy(&output.stdout).trim().to_owned())
+    Some((
+        output.status.success(),
+        String::from_utf8_lossy(&output.stdout).trim().to_owned(),
+    ))
 }
 
 fn is_active(unit: &str) -> bool {
-    systemctl(&["is-active", unit]).is_some_and(|state| state == "active")
+    systemctl(&["is-active", unit]).is_some_and(|(_, state)| state == "active")
 }
 
 fn is_enabled(unit: &str) -> bool {
-    systemctl(&["is-enabled", unit]).is_some_and(|state| state == "enabled")
+    systemctl(&["is-enabled", unit]).is_some_and(|(_, state)| state == "enabled")
 }
 
 /// The client's service that runs or starts at sign-in, if any.
@@ -145,8 +148,8 @@ pub fn stop(data_dir: &Path) -> Result<(), String> {
     let Some((unit, enabled, active)) = unit() else {
         return Ok(());
     };
-    systemctl(&["disable", "--now", &unit]).ok_or("systemctl is not available")?;
-    if is_active(&unit) {
+    let (ok, _) = systemctl(&["disable", "--now", &unit]).ok_or("systemctl is not available")?;
+    if !ok || is_active(&unit) {
         return Err(rust_i18n::t!("error.onedrive_running").into_owned());
     }
     let undo_path = data_dir.join(UNDO_FILE);
@@ -167,10 +170,16 @@ pub fn restore(data_dir: &Path) -> Result<(), String> {
         return Err("unknown service".into());
     }
     if undo.enabled {
-        systemctl(&["enable", &undo.unit]).ok_or("systemctl is not available")?;
+        let (ok, _) = systemctl(&["enable", &undo.unit]).ok_or("systemctl is not available")?;
+        if !ok {
+            return Err("could not re-enable OneDrive service".into());
+        }
     }
     if undo.active {
-        systemctl(&["start", &undo.unit]).ok_or("systemctl is not available")?;
+        let (ok, _) = systemctl(&["start", &undo.unit]).ok_or("systemctl is not available")?;
+        if !ok {
+            return Err("could not restart OneDrive service".into());
+        }
     }
     std::fs::remove_file(file).map_err(|e| e.to_string())
 }

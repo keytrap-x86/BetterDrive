@@ -71,6 +71,22 @@ pub fn folder_path(data_dir: &std::path::Path, home: &std::path::Path) -> std::p
     folder_place(data_dir, home).join(folder_name(data_dir))
 }
 
+/// Returns `true` if `a` and `b` are equal or one is nested inside the other
+/// (case-insensitive so Windows/macOS collisions are caught everywhere).
+fn paths_overlap(a: &std::path::Path, b: &std::path::Path) -> bool {
+    let norm = |p: &std::path::Path| -> Vec<String> {
+        p.components()
+            .map(|c| c.as_os_str().to_string_lossy().to_lowercase())
+            .collect()
+    };
+    let (ca, cb) = (norm(a), norm(b));
+    if ca.is_empty() || cb.is_empty() {
+        return false;
+    }
+    let min = ca.len().min(cb.len());
+    ca[..min] == cb[..min]
+}
+
 /// Chooses the folder that holds this account's folder, while it is not
 /// served. It must exist and not collide with an occupied folder. Returns the folder's new path.
 pub fn set_folder_place(
@@ -78,7 +94,10 @@ pub fn set_folder_place(
     home: &std::path::Path,
     place: &std::path::Path,
 ) -> Result<std::path::PathBuf, NameError> {
-    if !place.is_absolute() || !place.is_dir() {
+    if !place.is_absolute()
+        || !place.is_dir()
+        || std::fs::symlink_metadata(place).is_ok_and(|m| m.file_type().is_symlink())
+    {
         return Err(NameError::Invalid);
     }
     let name = folder_name(data_dir);
@@ -91,7 +110,7 @@ pub fn set_folder_place(
         }
         let taken = bd_ffi::profiles::all(&bd_ffi::profiles::shared_dir(data_dir))
             .iter()
-            .any(|other| other != data_dir && folder_path(other, home) == wanted);
+            .any(|other| other != data_dir && paths_overlap(&folder_path(other, home), &wanted));
         if taken {
             return Err(NameError::Taken);
         }
@@ -145,10 +164,14 @@ pub fn rename_folder(
             return Err(NameError::Taken);
         }
     }
-    // Another account's folder, even while it is not shown.
+    // Another account's folder (by name or overlapping path), even while not shown.
     let taken = bd_ffi::profiles::all(&bd_ffi::profiles::shared_dir(data_dir))
         .iter()
-        .any(|other| other != data_dir && folder_name(other).eq_ignore_ascii_case(&name));
+        .any(|other| {
+            other != data_dir
+                && (folder_name(other).eq_ignore_ascii_case(&name)
+                    || paths_overlap(&folder_path(other, home), &wanted))
+        });
     if taken {
         return Err(NameError::Taken);
     }
@@ -207,5 +230,23 @@ mod tests {
         std::fs::write(home.join("Personal/kept.txt"), b"x").unwrap();
         assert_eq!(rename_folder(&data, &home, "Work"), Ok(home.join("Work")));
         assert!(home.join("Personal/kept.txt").exists());
+    }
+
+    #[test]
+    fn nested_and_case_insensitive_folder_paths_are_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let (data, home) = (dir.path().join("data"), dir.path().join("home"));
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::create_dir_all(home.join("BetterDrive")).unwrap();
+        std::fs::create_dir_all(home.join("BetterDrive/Nested")).unwrap();
+
+        let second = bd_ffi::profiles::add(&data).unwrap();
+        // Case-insensitive collision on the same parent.
+        assert_eq!(rename_folder(&second, &home, "betterdrive"), Err(NameError::Taken));
+        // Nesting second account inside first account's folder must be rejected.
+        assert_eq!(
+            set_folder_place(&second, &home, &home.join("BetterDrive")),
+            Err(NameError::Taken)
+        );
     }
 }

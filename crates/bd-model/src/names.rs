@@ -111,6 +111,9 @@ pub fn is_ignored(name: &str) -> bool {
         || name.eq_ignore_ascii_case("thumbs.db")
         || (name.len() >= 4 && name.as_bytes()[name.len() - 4..].eq_ignore_ascii_case(b".tmp"))
         || name.starts_with("~$")
+        || name.starts_with(".sb-")
+        || name.starts_with(".dat.nosync")
+        || name.starts_with("(A Document Being Saved")
         || is_dot_uuid(name)
 }
 
@@ -210,6 +213,9 @@ mod tests {
             "Thumbs.db",
             "x.TMP",
             "~$rapport.docx",
+            ".sb-12345678-abcdef",
+            ".dat.nosync1234.abc",
+            "(A Document Being Saved By TextEdit)",
             ".849C9593-D756-4E56-8D6E-42412F2A707B",
         ] {
             assert!(is_ignored(name), "{name}");

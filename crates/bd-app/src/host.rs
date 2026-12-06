@@ -84,6 +84,19 @@ pub trait Host: Send + Sync + 'static {
     fn open_folder(&self) -> bool {
         false
     }
+    /// Opens an item inside the synced folder (by its relative OneDrive path).
+    /// False: the window falls back to opening `local_path(what)`.
+    fn open_item(&self, _what: &str) -> bool {
+        false
+    }
+    /// Reveals an item inside the synced folder in the file manager.
+    /// False: the window falls back to revealing `local_path(what)`.
+    fn reveal_item(&self, _what: &str) -> bool {
+        false
+    }
+    /// Notifies the host when the main window is shown or all windows have closed
+    /// (e.g. toggling the macOS Dock icon between `.regular` and `.accessory`).
+    fn set_window_visible(&self, _visible: bool) {}
     /// A problem met while serving the folder, reported once.
     fn take_trouble(&self) -> Option<String> {
         None
@@ -129,6 +142,11 @@ pub trait Host: Send + Sync + 'static {
     }
     /// Did BetterDrive stop OneDrive on this computer (and can bring it back)?
     fn onedrive_stopped(&self) -> bool {
+        false
+    }
+    /// Opens the OS Login Items settings screen when the user explicitly asks
+    /// (macOS does not let an app disable another app's login item programmatically).
+    fn open_login_items(&self) -> bool {
         false
     }
 

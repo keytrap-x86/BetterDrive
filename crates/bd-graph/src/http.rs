@@ -10,7 +10,7 @@ use serde::Deserialize;
 use std::path::Path;
 
 use bd_model::RemoteItem;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 
 use crate::limits::{self, Direction};
 use crate::wire::{parse_delta_page, parse_item};
@@ -173,8 +173,21 @@ impl GraphClient {
     }
 
     async fn get(&self, url: &str) -> Result<Vec<u8>> {
-        let resp = self.send(true, || self.http.get(url)).await?;
-        Ok(resp.bytes().await?.to_vec())
+        let mut backoff = Duration::from_secs(2);
+        for attempt in 1..=MAX_ATTEMPTS {
+            let resp = self.send(true, || self.http.get(url)).await?;
+            match resp.bytes().await {
+                Ok(bytes) => return Ok(bytes.to_vec()),
+                Err(e) if attempt < MAX_ATTEMPTS && (e.is_body() || e.is_timeout()) => {
+                    tracing::warn!(attempt, error = %e, "body read interrupted, retrying");
+                    bd_activity::waiting(bd_activity::Wait::Network, backoff);
+                    tokio::time::sleep(backoff).await;
+                    backoff = (backoff * 2).min(MAX_BACKOFF);
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Err(GraphError::Throttled { attempts: MAX_ATTEMPTS })
     }
 
     /// Sends a request, retrying on 401 (once), 429 and 5xx (honouring
@@ -191,7 +204,10 @@ impl GraphClient {
             }
             let resp = match req.send().await {
                 Ok(r) => r,
-                Err(e) if attempt < MAX_ATTEMPTS && (e.is_timeout() || e.is_connect()) => {
+                Err(e)
+                    if attempt < MAX_ATTEMPTS
+                        && (e.is_timeout() || e.is_connect() || e.is_request()) =>
+                {
                     tracing::warn!(attempt, error = %e, "network error, retrying");
                     bd_activity::waiting(bd_activity::Wait::Network, backoff);
                     tokio::time::sleep(backoff).await;
@@ -216,6 +232,13 @@ impl GraphClient {
                         continue;
                     }
                 }
+                StatusCode::UNAUTHORIZED if auth => {
+                    let body = resp.text().await.unwrap_or_default();
+                    return Err(GraphError::Auth(bd_auth::AuthError::Rejected {
+                        code: "unauthorized".into(),
+                        description: body.chars().take(300).collect(),
+                    }));
+                }
                 _ => {}
             }
             let retryable = matches!(
@@ -228,14 +251,13 @@ impl GraphClient {
                     | StatusCode::GATEWAY_TIMEOUT
             );
             if retryable && attempt < MAX_ATTEMPTS {
-                // Retry-After is honoured (clamped to MAX_BACKOFF so a rogue header
-                // cannot overflow Instant or stall the engine indefinitely).
+                // Retry-After is honoured (integer/decimal seconds or HTTP-date, clamped to MAX_BACKOFF).
                 let wait = resp
                     .headers()
                     .get(header::RETRY_AFTER)
                     .and_then(|v| v.to_str().ok())
-                    .and_then(|v| v.trim().parse::<u64>().ok())
-                    .map(|s| Duration::from_secs(s).min(MAX_BACKOFF))
+                    .and_then(parse_retry_after)
+                    .map(|d| d.min(MAX_BACKOFF))
                     .unwrap_or_else(|| jittered(backoff));
                 tracing::warn!(
                     attempt,
@@ -264,43 +286,94 @@ impl GraphClient {
     /// `len` bytes of a file's content from `offset` (fewer at its end).
     /// For on-demand files, which are fetched piece by piece.
     pub async fn download_range(&self, id: &str, offset: u64, len: u64) -> Result<Vec<u8>> {
+        self.download_range_matching(id, offset, len, None).await
+    }
+
+    /// Like [`download_range`], additionally checking `If-Match` when an eTag is known
+    /// so cross-version range splicing returns `PreconditionFailed`.
+    pub async fn download_range_matching(
+        &self,
+        id: &str,
+        offset: u64,
+        len: u64,
+        if_match: Option<&str>,
+    ) -> Result<Vec<u8>> {
         if len == 0 {
             return Ok(Vec::new());
         }
-        // Same redirect as `download`; the range travels with it.
         let url = format!("{}/content", self.item_url(id));
         let end = offset.saturating_add(len - 1);
         let range = format!("bytes={offset}-{end}");
-        let mut resp = self
-            .send(true, || self.http.get(&url).header(header::RANGE, &range))
-            .await?;
-        if resp.status() == StatusCode::OK {
-            // A server that ignores Range sends the whole file: stream and keep only
-            // `[offset, offset + len)` so we never buffer a huge file in RAM.
-            let want = usize::try_from(len).unwrap_or(usize::MAX);
-            let mut out = Vec::with_capacity(want.min(1024 * 1024));
-            let mut skipped = 0u64;
-            while out.len() < want {
-                let Some(chunk) = resp.chunk().await? else {
-                    break;
-                };
-                limits::pace(Direction::Download, chunk.len() as u64).await;
-                let chunk_len = chunk.len() as u64;
-                if skipped.saturating_add(chunk_len) <= offset {
-                    skipped += chunk_len;
-                    continue;
+        let mut backoff = Duration::from_secs(2);
+        for attempt in 1..=MAX_ATTEMPTS {
+            let mut resp = self
+                .send(true, || {
+                    let req = self.http.get(&url).header(header::RANGE, &range);
+                    match if_match {
+                        Some(etag) if !etag.is_empty() => req.header(header::IF_MATCH, etag),
+                        _ => req,
+                    }
+                })
+                .await?;
+            if resp.status() == StatusCode::OK {
+                // Prevent O(N^2) re-downloads when a server ignores Range on large offsets.
+                if offset > 4 * 1024 * 1024 {
+                    return Err(GraphError::Status {
+                        status: 200,
+                        body: "server ignored Range header for high offset".into(),
+                    });
                 }
-                let start_in_chunk = offset.saturating_sub(skipped) as usize;
-                skipped = skipped.saturating_add(chunk_len);
-                let avail = &chunk[start_in_chunk..];
-                let take = avail.len().min(want - out.len());
-                out.extend_from_slice(&avail[..take]);
+                let want = usize::try_from(len).unwrap_or(usize::MAX);
+                let mut out = Vec::with_capacity(want.min(1024 * 1024));
+                let mut skipped = 0u64;
+                let mut stream_err = None;
+                while out.len() < want {
+                    match resp.chunk().await {
+                        Ok(Some(chunk)) => {
+                            limits::pace(Direction::Download, chunk.len() as u64).await;
+                            let chunk_len = chunk.len() as u64;
+                            if skipped.saturating_add(chunk_len) <= offset {
+                                skipped += chunk_len;
+                                continue;
+                            }
+                            let start_in_chunk = offset.saturating_sub(skipped) as usize;
+                            skipped = skipped.saturating_add(chunk_len);
+                            let avail = &chunk[start_in_chunk..];
+                            let take = avail.len().min(want - out.len());
+                            out.extend_from_slice(&avail[..take]);
+                        }
+                        Ok(None) => break,
+                        Err(e) => {
+                            stream_err = Some(e);
+                            break;
+                        }
+                    }
+                }
+                if let Some(e) = stream_err {
+                    if attempt < MAX_ATTEMPTS && (e.is_body() || e.is_timeout()) {
+                        bd_activity::waiting(bd_activity::Wait::Network, backoff);
+                        tokio::time::sleep(backoff).await;
+                        backoff = (backoff * 2).min(MAX_BACKOFF);
+                        continue;
+                    }
+                    return Err(e.into());
+                }
+                return Ok(out);
             }
-            return Ok(out);
+            match resp.bytes().await {
+                Ok(bytes) => {
+                    limits::pace(Direction::Download, bytes.len() as u64).await;
+                    return Ok(bytes.to_vec());
+                }
+                Err(e) if attempt < MAX_ATTEMPTS && (e.is_body() || e.is_timeout()) => {
+                    bd_activity::waiting(bd_activity::Wait::Network, backoff);
+                    tokio::time::sleep(backoff).await;
+                    backoff = (backoff * 2).min(MAX_BACKOFF);
+                }
+                Err(e) => return Err(e.into()),
+            }
         }
-        let bytes = resp.bytes().await?;
-        limits::pace(Direction::Download, bytes.len() as u64).await;
-        Ok(bytes.to_vec())
+        Err(GraphError::Throttled { attempts: MAX_ATTEMPTS })
     }
 
     /// Read-only diagnostic: the raw description of an item given by its
@@ -401,6 +474,25 @@ impl GraphClient {
         Ok(parse_item(&resp.bytes().await?)?)
     }
 
+    /// Queries an active upload session for the next expected byte offset so
+    /// interrupted or duplicate chunks resume cleanly instead of discarding progress.
+    async fn session_next_offset(&self, upload_url: &str) -> Option<u64> {
+        #[derive(Deserialize)]
+        struct Status {
+            #[serde(rename = "nextExpectedRanges", default)]
+            next_expected_ranges: Vec<String>,
+        }
+        let resp = self.http.get(upload_url).send().await.ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        let body = resp.bytes().await.ok()?;
+        let status: Status = serde_json::from_slice(&body).ok()?;
+        let first = status.next_expected_ranges.first()?;
+        let start = first.split('-').next()?;
+        start.parse::<u64>().ok()
+    }
+
     /// Upload by session, in chunks: resumable, and memory bounded to one chunk.
     async fn upload_session(
         &self,
@@ -429,10 +521,15 @@ impl GraphClient {
 
         let mut file = tokio::fs::File::open(src).await?;
         let mut offset = 0u64;
+        let mut resyncs = 0u32;
         loop {
+            file.seek(std::io::SeekFrom::Start(offset)).await?;
             let want = (size - offset).min(self.chunk_size as u64) as usize;
             let mut buf = vec![0u8; want];
-            file.read_exact(&mut buf).await?;
+            if let Err(e) = file.read_exact(&mut buf).await {
+                let _ = self.http.delete(&session.upload_url).send().await;
+                return Err(e.into());
+            }
             let range = format!("bytes {}-{}/{}", offset, offset + want as u64 - 1, size);
             // Zero-copy conversion from Vec into Bytes (halves peak upload RAM).
             let chunk = bytes::Bytes::from(buf);
@@ -447,8 +544,27 @@ impl GraphClient {
                 })
                 .await;
             let resp = match resp {
-                Ok(r) => r,
+                Ok(r) => {
+                    resyncs = 0;
+                    r
+                }
                 Err(e) => {
+                    let recoverable = matches!(
+                        e,
+                        GraphError::NameConflict
+                            | GraphError::Http(_)
+                            | GraphError::Status { status: 416, .. }
+                    );
+                    if recoverable && resyncs < 4 {
+                        if let Some(next_start) = self.session_next_offset(&session.upload_url).await {
+                            if next_start < size && (next_start != offset || matches!(e, GraphError::Http(_))) {
+                                resyncs += 1;
+                                offset = next_start;
+                                bd_activity::progress(&src.to_string_lossy(), offset);
+                                continue;
+                            }
+                        }
+                    }
                     // Release the session on the server; the upload will restart from scratch.
                     let _ = self.http.delete(&session.upload_url).send().await;
                     return Err(e);
@@ -461,6 +577,58 @@ impl GraphClient {
             }
         }
     }
+}
+
+/// Parses `Retry-After` headers as integer/decimal seconds or an RFC 7231 IMF-fixdate.
+fn parse_retry_after(raw: &str) -> Option<Duration> {
+    let trimmed = raw.trim();
+    if let Ok(secs) = trimmed.parse::<u64>() {
+        return Some(Duration::from_secs(secs));
+    }
+    if let Ok(secs) = trimmed.parse::<f64>() {
+        if secs.is_finite() && secs >= 0.0 {
+            return Some(Duration::from_secs_f64(secs.min(3600.0)));
+        }
+    }
+    // RFC 7231 IMF-fixdate: "Sun, 06 Nov 1994 08:49:37 GMT"
+    let parts: Vec<&str> = trimmed.split_whitespace().collect();
+    if parts.len() == 6 && parts[5].eq_ignore_ascii_case("GMT") {
+        let day: i64 = parts[1].parse().ok()?;
+        let month: i64 = match parts[2] {
+            "Jan" => 1,
+            "Feb" => 2,
+            "Mar" => 3,
+            "Apr" => 4,
+            "May" => 5,
+            "Jun" => 6,
+            "Jul" => 7,
+            "Aug" => 8,
+            "Sep" => 9,
+            "Oct" => 10,
+            "Nov" => 11,
+            "Dec" => 12,
+            _ => return None,
+        };
+        let year: i64 = parts[3].parse().ok()?;
+        let mut hms = parts[4].split(':');
+        let hour: i64 = hms.next()?.parse().ok()?;
+        let min: i64 = hms.next()?.parse().ok()?;
+        let sec: i64 = hms.next()?.parse().ok()?;
+        // Civil-to-days (Howard Hinnant's algorithm).
+        let y = year - i64::from(month <= 2);
+        let era = y.div_euclid(400);
+        let yoe = y.rem_euclid(400);
+        let doy = (153 * (month + if month > 2 { -3 } else { 9 }) + 2) / 5 + day - 1;
+        let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+        let days = era * 146_097 + doe - 719_468;
+        let target = days * 86_400 + hour * 3600 + min * 60 + sec;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()?
+            .as_secs() as i64;
+        return Some(Duration::from_secs(target.saturating_sub(now).max(0) as u64));
+    }
+    None
 }
 
 fn encode(segment: &str) -> String {
@@ -497,23 +665,37 @@ impl RemoteDrive for GraphClient {
         // Graph answers with a redirect to a pre-authenticated URL; reqwest
         // follows it without sending the token there. Content goes to disk block by block.
         let url = format!("{}/content", self.item_url(id));
-        let mut resp = self.send(true, || self.http.get(&url)).await?;
-        let mut file = tokio::fs::File::create(dest).await?;
-        let write_res: Result<()> = async {
-            while let Some(chunk) = resp.chunk().await? {
-                file.write_all(&chunk).await?;
-                limits::pace(Direction::Download, chunk.len() as u64).await;
+        let mut backoff = Duration::from_secs(2);
+        for attempt in 1..=MAX_ATTEMPTS {
+            let mut resp = self.send(true, || self.http.get(&url)).await?;
+            let mut file = tokio::fs::File::create(dest).await?;
+            let write_res: Result<()> = async {
+                while let Some(chunk) = resp.chunk().await? {
+                    file.write_all(&chunk).await?;
+                    limits::pace(Direction::Download, chunk.len() as u64).await;
+                }
+                file.sync_all().await?;
+                Ok(())
             }
-            file.sync_all().await?;
-            Ok(())
+            .await;
+            match write_res {
+                Ok(()) => return Ok(()),
+                Err(e) => {
+                    drop(file);
+                    let _ = tokio::fs::remove_file(dest).await;
+                    let retryable = matches!(&e, GraphError::Http(err) if err.is_body() || err.is_timeout());
+                    if retryable && attempt < MAX_ATTEMPTS {
+                        tracing::warn!(attempt, error = %e, "download interrupted, retrying");
+                        bd_activity::waiting(bd_activity::Wait::Network, backoff);
+                        tokio::time::sleep(backoff).await;
+                        backoff = (backoff * 2).min(MAX_BACKOFF);
+                        continue;
+                    }
+                    return Err(e);
+                }
+            }
         }
-        .await;
-        if let Err(e) = write_res {
-            drop(file);
-            let _ = tokio::fs::remove_file(dest).await;
-            return Err(e);
-        }
-        Ok(())
+        Err(GraphError::Throttled { attempts: MAX_ATTEMPTS })
     }
 
     async fn upload_new(&mut self, parent_id: &str, name: &str, src: &Path) -> Result<RemoteItem> {
@@ -606,6 +788,13 @@ impl RemoteDrive for GraphClient {
         })
         .await?;
         Ok(())
+    }
+
+    async fn has_children(&mut self, id: &str) -> Result<bool> {
+        let url = format!("{}/children?$select=id&$top=1", self.item_url(id));
+        let body = self.get(&url).await?;
+        let v: serde_json::Value = serde_json::from_slice(&body)?;
+        Ok(v["value"].as_array().is_some_and(|arr| !arr.is_empty()))
     }
 }
 

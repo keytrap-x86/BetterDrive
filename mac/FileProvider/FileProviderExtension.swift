@@ -28,11 +28,31 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
     required init(domain: NSFileProviderDomain) {
         self.domain = domain
         super.init()
+        cleanupStaleTemps()
         // Rights may have changed while the extension was stopped (write
         // folder chosen in the app): ask the system to read the changes
         // again as soon as we start.
         NSFileProviderManager(for: domain)?.signalEnumerator(for: .workingSet) { _ in }
         startWatching()
+    }
+
+    /// Removes orphaned temporary download/upload files left behind by a previous crash.
+    private func cleanupStaleTemps() {
+        guard let manager = NSFileProviderManager(for: domain),
+              let dir = try? manager.temporaryDirectoryURL(),
+              let items = try? FileManager.default.contentsOfDirectory(
+                  at: dir,
+                  includingPropertiesForKeys: [.contentModificationDateKey],
+                  options: .skipsHiddenFiles
+              )
+        else { return }
+        let cutoff = Date().addingTimeInterval(-3600)
+        for url in items {
+            let modified = (try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+            if modified < cutoff {
+                try? FileManager.default.removeItem(at: url)
+            }
+        }
     }
 
     func invalidate() {
@@ -67,16 +87,46 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
         watcher = timer
     }
 
-    /// Opens the engine on first use. Call on `queue`.
+    /// Opens the engine once (avoiding Tokio runtime churn) and verifies the active
+    /// drive root so sign-out / re-sign-in in the app is picked up cleanly. Call on `queue`.
     private func ready() throws -> (Engine, String) {
-        if let engine, let rootID { return (engine, rootID) }
-        let opened = try Engine(dataDirectory: try Engine.dataDirectory())
-        guard let root = try opened.call("root") as? [String: Any], let id = root["id"] as? String else {
+        let opened: Engine
+        if let existing = engine {
+            opened = existing
+        } else {
+            let created = try Engine(dataDirectory: try Engine.dataDirectory())
+            engine = created
+            opened = created
+        }
+        let reply: Any
+        do {
+            reply = try opened.call("root")
+        } catch let error as EngineError where error.code == "not_signed_in" || error.code == "not_enumerated" {
+            rootID = nil
+            throw error
+        }
+        guard let root = reply as? [String: Any], let id = root["id"] as? String else {
+            rootID = nil
             throw EngineError(code: "not_enumerated", message: "The OneDrive has not been read yet.")
         }
-        engine = opened
+        if let previous = rootID, previous != id {
+            // Switched account: force Finder to re-enumerate under the new root.
+            NSFileProviderManager(for: domain)?.signalEnumerator(for: .workingSet) { _ in }
+        }
         rootID = id
         return (opened, id)
+    }
+
+    /// Maps `name_taken` into `NSFileProviderError.filenameCollision` with the colliding
+    /// item populated (required by `NSFileProviderReplicatedExtension`).
+    private func collisionAwareError(_ error: Error, engine: Engine, parentID: String, name: String, rootID: String) -> Error {
+        if let e = error as? EngineError, e.code == "name_taken" {
+            if let existing = try? engine.call("child", ["parent": parentID, "name": name]),
+               let colliding = Item(json: existing, rootID: rootID) {
+                return NSError.fileProviderErrorForCollision(with: colliding)
+            }
+        }
+        return Enumerator.providerError(error)
     }
 
     private func engineID(_ identifier: NSFileProviderItemIdentifier, rootID: String) -> String {
@@ -118,6 +168,10 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
                 guard let manager = NSFileProviderManager(for: self.domain) else {
                     throw EngineError(code: "internal", message: "domain not found")
                 }
+                if let meta = try? engine.call("item", ["id": itemIdentifier.rawValue]) as? [String: Any],
+                   let size = (meta["size"] as? NSNumber)?.int64Value, size > 0 {
+                    progress.totalUnitCount = size
+                }
                 // The file must be written in the domain's temporary folder: the
                 // system then moves it into place without copying it.
                 let target = try manager.temporaryDirectoryURL().appendingPathComponent(UUID().uuidString)
@@ -131,7 +185,7 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
                 guard let item = Item(json: try engine.call("item", ["id": itemIdentifier.rawValue]), rootID: rootID) else {
                     throw EngineError(code: "not_found", message: "item gone")
                 }
-                progress.completedUnitCount = 1
+                progress.completedUnitCount = progress.totalUnitCount
                 completionHandler(target, item, nil)
             } catch {
                 if let dest { try? FileManager.default.removeItem(at: dest) }
@@ -148,7 +202,19 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
             // No trash in this prototype: macOS still asks for it on activation.
             return EmptyEnumerator()
         }
-        let (engine, rootID) = try queue.sync { try self.ready() }
+        let (engine, rootID) = try queue.sync {
+            do {
+                return try self.ready()
+            } catch let error as EngineError where error.code == "not_enumerated" {
+                // Initial sync still in progress: avoid flashing "Server Unreachable" if signed in.
+                if let eng = self.engine,
+                   let status = try? eng.call("status") as? [String: Any],
+                   status["signedIn"] as? Bool == true {
+                    throw EngineError(code: "sync_pending", message: error.message)
+                }
+                throw error
+            }
+        }
         let container: String? =
             containerItemIdentifier == .workingSet ? nil : engineID(containerItemIdentifier, rootID: rootID)
         return Enumerator(engine: engine, rootID: rootID, containerID: container, queue: queue)
@@ -183,33 +249,56 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
             do {
                 let (engine, rootID) = try self.queue.sync { try self.ready() }
                 let parentID = self.engineID(parent, rootID: rootID)
-                let reply: Any
-                if type == .folder || type.conforms(to: .directory) && !type.conforms(to: .package) {
-                    reply = try engine.call("create_folder", ["parent": parentID, "name": name])
-                } else if type == .symbolicLink || type == .aliasFile || type.conforms(to: .package) {
-                    // Links and packages (apps, libraries…): not synced.
-                    completionHandler(nil, [], false, NSFileProviderError(.excludedFromSync))
-                    return
-                } else {
-                    let source: URL
-                    if let url {
-                        source = url
-                    } else {
-                        // Empty file: the system provides no content.
-                        guard let manager = NSFileProviderManager(for: self.domain) else {
-                            throw EngineError(code: "internal", message: "domain not found")
-                        }
-                        let empty = try manager.temporaryDirectoryURL().appendingPathComponent(UUID().uuidString)
-                        try Data().write(to: empty)
-                        tempEmpty = empty
-                        source = empty
+                // When macOS retries with `.mayAlreadyExist`, return the existing item
+                // instead of uploading a 0-byte ghost or failing with a collision.
+                if options.contains(.mayAlreadyExist) {
+                    if let existing = try? engine.call("child", ["parent": parentID, "name": name]),
+                       let item = Item(json: existing, rootID: rootID) {
+                        progress.completedUnitCount = progress.totalUnitCount
+                        completionHandler(item, [], false, nil)
+                        return
                     }
-                    reply = try engine.call("create_file", ["parent": parentID, "name": name, "src": source.path])
+                    if url == nil && type != .folder && !type.conforms(to: .directory) {
+                        completionHandler(nil, [], false, NSFileProviderError(.serverUnreachable))
+                        return
+                    }
+                }
+                let reply: Any
+                do {
+                    if type == .folder || type.conforms(to: .directory) && !type.conforms(to: .package) {
+                        reply = try engine.call("create_folder", ["parent": parentID, "name": name])
+                    } else if type == .symbolicLink || type == .aliasFile || type.conforms(to: .package) {
+                        // Links and packages (apps, libraries…): not synced.
+                        completionHandler(nil, [], false, NSFileProviderError(.excludedFromSync))
+                        return
+                    } else {
+                        let source: URL
+                        if let url {
+                            if let size = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize), size > 0 {
+                                progress.totalUnitCount = Int64(size)
+                            }
+                            source = url
+                        } else {
+                            // Empty file: the system provides no content.
+                            guard let manager = NSFileProviderManager(for: self.domain) else {
+                                throw EngineError(code: "internal", message: "domain not found")
+                            }
+                            let empty = try manager.temporaryDirectoryURL().appendingPathComponent(UUID().uuidString)
+                            try Data().write(to: empty)
+                            tempEmpty = empty
+                            source = empty
+                        }
+                        reply = try engine.call("create_file", ["parent": parentID, "name": name, "src": source.path])
+                    }
+                } catch {
+                    self.log.error("create \(name, privacy: .public): \(error.localizedDescription, privacy: .public)")
+                    completionHandler(nil, [], false, self.collisionAwareError(error, engine: engine, parentID: parentID, name: name, rootID: rootID))
+                    return
                 }
                 guard let item = Item(json: reply, rootID: rootID) else {
                     throw EngineError(code: "internal", message: "item created but unreadable")
                 }
-                progress.completedUnitCount = 1
+                progress.completedUnitCount = progress.totalUnitCount
                 completionHandler(item, [], false, nil)
             } catch {
                 self.log.error("create \(name, privacy: .public): \(error.localizedDescription, privacy: .public)")
@@ -235,6 +324,7 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
             do {
                 let (engine, rootID) = try self.queue.sync { try self.ready() }
                 let id = self.engineID(identifier, rootID: rootID)
+                let targetParentID = self.engineID(parent, rootID: rootID)
                 var reply: Any?
                 var moved = false
                 if changedFields.contains(.parentItemIdentifier) || changedFields.contains(.filename) {
@@ -242,10 +332,19 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
                         completionHandler(nil, [], false, self.refused("BetterDrive has no local trash."))
                         return
                     }
-                    reply = try engine.call("move", ["id": id, "parent": self.engineID(parent, rootID: rootID), "name": name])
+                    do {
+                        reply = try engine.call("move", ["id": id, "parent": targetParentID, "name": name])
+                    } catch {
+                        self.log.error("modify \(name, privacy: .public): \(error.localizedDescription, privacy: .public)")
+                        completionHandler(nil, [], false, self.collisionAwareError(error, engine: engine, parentID: targetParentID, name: name, rootID: rootID))
+                        return
+                    }
                     moved = true
                 }
                 if changedFields.contains(.contents), let newContents {
+                    if let size = (try? newContents.resourceValues(forKeys: [.fileSizeKey]).fileSize), size > 0 {
+                        progress.totalUnitCount = Int64(size)
+                    }
                     var params: [String: Any] = ["id": id, "src": newContents.path]
                     // After a move, the version changed because of us: stop comparing it.
                     if !moved, let base = Item.engineVersion(of: version) { params["base"] = base }
@@ -257,7 +356,7 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
                     completionHandler(nil, [], false, NSFileProviderError(.noSuchItem))
                     return
                 }
-                progress.completedUnitCount = 1
+                progress.completedUnitCount = progress.totalUnitCount
                 completionHandler(result, [], false, nil)
             } catch {
                 self.log.error("modify \(name, privacy: .public): \(error.localizedDescription, privacy: .public)")

@@ -802,7 +802,13 @@ impl<R: RemoteDrive> Engine<R> {
                 continue;
             }
             // The old place still exists with the same identifier: a hard link, not a rename.
-            let still_there = stat(&self.path_of(cand.node_id)?).is_ok_and(|old| old.file_id == st.file_id);
+            // On case-insensitive volumes (APFS, NTFS), `stat(old_path)` succeeds after a
+            // case-only rename (`Report.docx` -> `report.docx`) with the same inode; verify
+            // the directory listing actually contains the exact old filename before treating
+            // it as a hard link.
+            let old_path = self.path_of(cand.node_id)?;
+            let still_there = stat(&old_path).is_ok_and(|old| old.file_id == st.file_id)
+                && exact_entry_exists(&old_path);
             if still_there {
                 continue;
             }
@@ -1873,5 +1879,35 @@ impl<R: RemoteDrive> Engine<R> {
             "could not allocate a free trash filename",
         )
         .into())
+    }
+}
+
+/// Checks whether the parent directory listing contains an entry with the exact
+/// filename of `path`. Distinguishes real hard links from case-only renames on
+/// case-insensitive filesystems (APFS, NTFS) where `stat(old_name)` still succeeds.
+fn exact_entry_exists(path: &Path) -> bool {
+    let (Some(parent), Some(wanted)) = (path.parent(), path.file_name()) else {
+        return false;
+    };
+    let Ok(entries) = std::fs::read_dir(parent) else {
+        return false;
+    };
+    entries
+        .flatten()
+        .any(|entry| entry.file_name() == wanted)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::exact_entry_exists;
+
+    #[test]
+    fn exact_entry_exists_distinguishes_case_only_renames() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("Report.txt");
+        std::fs::write(&file, b"hello").unwrap();
+        assert!(exact_entry_exists(&file));
+        assert!(!exact_entry_exists(&dir.path().join("report.txt")));
+        assert!(!exact_entry_exists(&dir.path().join("missing.txt")));
     }
 }

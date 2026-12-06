@@ -7,7 +7,7 @@ import UserNotifications
 /// macOS services for the BetterDrive window (written in Rust, crates/bd-app):
 /// Finder folder, menu bar icon, updates, launch at login.
 /// The window calls them through the C functions `bd_host_*` at the end of this file.
-final class HostServices: NSObject {
+final class HostServices: NSObject, UNUserNotificationCenterDelegate {
     static let shared = HostServices()
 
     private let domain = NSFileProviderDomain(
@@ -23,9 +23,18 @@ final class HostServices: NSObject {
     /// 1: folder present in Finder, 0: absent, -1: not known yet.
     private var folderState: Int32 = -1
     private var checkingDomains = false
+    /// Incremented whenever `setFolder` runs so stale XPC callbacks cannot overwrite it.
+    private var domainGeneration: UInt64 = 0
+    /// Cached user-visible root URL path of the File Provider domain (`~/Library/CloudStorage/...`).
+    private var cachedFolderPath: String?
     /// Preserves any menu summary/alert set before `ready()` builds the status item.
     private var currentSummary = "BetterDrive"
     private var currentAlert = false
+
+    override init() {
+        super.init()
+        refreshDomainState()
+    }
 
     private var info: [String: Any] { Bundle.main.infoDictionary ?? [:] }
 
@@ -46,32 +55,68 @@ final class HostServices: NSObject {
 
     // MARK: Finder folder
 
+    private func refreshDomainState() {
+        lock.lock()
+        if checkingDomains {
+            lock.unlock()
+            return
+        }
+        checkingDomains = true
+        let gen = domainGeneration
+        lock.unlock()
+
+        NSFileProviderManager.getDomainsWithCompletionHandler { [weak self] domains, error in
+            guard let self else { return }
+            self.lock.lock()
+            self.checkingDomains = false
+            let current = self.domainGeneration == gen
+            let present = error == nil && domains.contains { $0.identifier == self.domain.identifier }
+            if error == nil && current {
+                self.folderState = present ? 1 : 0
+                if !present { self.cachedFolderPath = nil }
+            }
+            self.lock.unlock()
+            if error == nil && current && present {
+                self.refreshFolderPath()
+            }
+        }
+    }
+
+    private func refreshFolderPath() {
+        NSFileProviderManager(for: domain)?.getUserVisibleURL(for: .rootContainer) { [weak self] url, _ in
+            guard let self, let url else { return }
+            self.lock.lock()
+            self.cachedFolderPath = url.path
+            self.lock.unlock()
+        }
+    }
+
+    func currentFolderPath() -> String? {
+        lock.lock()
+        let path = cachedFolderPath
+        let enabled = folderState == 1
+        lock.unlock()
+        if path == nil && enabled {
+            refreshFolderPath()
+        }
+        return path
+    }
+
     /// Last known state; refreshes from macOS asynchronously without flooding XPC.
     func currentFolderState() -> Int32 {
         lock.lock()
         let state = folderState
-        let shouldCheck = !checkingDomains
-        if shouldCheck { checkingDomains = true }
         lock.unlock()
-
-        if shouldCheck {
-            NSFileProviderManager.getDomainsWithCompletionHandler { [weak self] domains, error in
-                guard let self else { return }
-                self.lock.lock()
-                self.checkingDomains = false
-                if error == nil {
-                    let present = domains.contains { $0.identifier == self.domain.identifier }
-                    self.folderState = present ? 1 : 0
-                }
-                self.lock.unlock()
-            }
-        }
+        refreshDomainState()
         return state
     }
 
     /// Adds or removes the folder and waits for macOS to answer. Never call from the main thread.
     func setFolder(_ enabled: Bool) -> String? {
         precondition(!Thread.isMainThread, "setFolder must not block the main thread")
+        lock.lock()
+        domainGeneration &+= 1
+        lock.unlock()
         let done = DispatchSemaphore(value: 0)
         var failure: String?
         let completion: (Error?) -> Void = { error in
@@ -81,15 +126,21 @@ final class HostServices: NSObject {
         if enabled {
             NSFileProviderManager.add(domain, completionHandler: completion)
         } else {
-            NSFileProviderManager.remove(domain, completionHandler: completion)
+            // Preserve unsent local files instead of failing with "dirty user data".
+            NSFileProviderManager.remove(domain, mode: .preserveDirtyUserData) { _, error in
+                completion(error)
+            }
         }
         if done.wait(timeout: .now() + 30) == .timedOut {
             return "Finder did not answer in time"
         }
         if failure == nil {
             lock.lock()
+            domainGeneration &+= 1
             folderState = enabled ? 1 : 0
+            if !enabled { cachedFolderPath = nil }
             lock.unlock()
+            if enabled { refreshFolderPath() }
         }
         return failure
     }
@@ -103,6 +154,7 @@ final class HostServices: NSObject {
 
     /// Call once the app has launched, on the main thread.
     func ready() {
+        UNUserNotificationCenter.current().delegate = self
         if updatesAvailable {
             updater = SPUStandardUpdaterController(startingUpdater: true, updaterDelegate: nil, userDriverDelegate: nil)
         }
@@ -114,21 +166,24 @@ final class HostServices: NSObject {
         menu.addItem(.separator())
         // Titles come from the window, in its language: see setMenuLabels.
         let open = entry(labels[0], #selector(openWindow))
-        let refresh = entry(labels[1], #selector(refreshNow))
-        let updates = entry(labels[2], #selector(checkUpdates))
+        let folder = entry(labels[1], #selector(openFolderFromMenu))
+        let refresh = entry(labels[2], #selector(refreshNow))
+        let updates = entry(labels[3], #selector(checkUpdates))
         updates.isEnabled = updatesAvailable
-        let quit = entry(labels[3], #selector(quit))
+        let quit = entry(labels[4], #selector(quit))
         menu.addItem(open)
+        menu.addItem(folder)
         menu.addItem(refresh)
         menu.addItem(updates)
         menu.addItem(.separator())
         menu.addItem(quit)
-        actionItems = [open, refresh, updates, quit]
+        actionItems = [open, folder, refresh, updates, quit]
         menu.autoenablesItems = false
         item.menu = menu
         statusItem = item
         summaryItem = summary
         setMenu(summary: currentSummary, alert: currentAlert)
+        refreshDomainState()
     }
 
     private func entry(_ title: String, _ action: Selector) -> NSMenuItem {
@@ -137,8 +192,8 @@ final class HostServices: NSObject {
         return item
     }
 
-    /// Titles of the menu entries: open, refresh, check for updates, quit.
-    private var labels = ["Open BetterDrive", "Refresh now", "Check for updates…", "Quit BetterDrive"]
+    /// Titles of the menu entries: open, open folder, refresh, check for updates, quit.
+    private var labels = ["Open BetterDrive", "Open folder", "Refresh now", "Check for updates…", "Quit BetterDrive"]
 
     func setMenuLabels(_ titles: [String]) {
         labels = titles
@@ -162,11 +217,53 @@ final class HostServices: NSObject {
         NSApp.activate(ignoringOtherApps: true)
     }
 
+    @objc private func openFolderFromMenu() { bd_app_command(2) }
+
     @objc private func refreshNow() { bd_app_command(1) }
 
     @objc func checkUpdates() { updater?.checkForUpdates(nil) }
 
     @objc private func quit() { NSApp.terminate(nil) }
+
+    func setWindowVisible(_ visible: Bool) {
+        onMain {
+            let policy: NSApplication.ActivationPolicy = visible ? .regular : .accessory
+            if NSApp.activationPolicy() != policy {
+                NSApp.setActivationPolicy(policy)
+            }
+            if visible {
+                NSApp.activate(ignoringOtherApps: true)
+            }
+        }
+    }
+
+    /// True when macOS launched the app automatically via `SMAppService.mainApp` at login.
+    func launchedAsLoginItem() -> Bool {
+        guard let event = NSAppleEventManager.shared().currentAppleEvent,
+              event.eventID == kAEOpenApplication,
+              let prop = event.paramDescriptor(forKeyword: keyAEPropData)
+        else { return false }
+        return prop.typeCodeValue == keyAELaunchedAsLogInItem
+    }
+
+    // MARK: UNUserNotificationCenterDelegate
+
+    func userNotificationCenter(
+        _ center: UNUserNotificationCenter,
+        didReceive response: UNNotificationResponse,
+        withCompletionHandler completionHandler: @escaping () -> Void
+    ) {
+        openWindow()
+        completionHandler()
+    }
+
+    func userNotificationCenter(
+        _ center: UNUserNotificationCenter,
+        willPresent notification: UNNotification,
+        withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void
+    ) {
+        completionHandler([.banner])
+    }
 
     // MARK: Official OneDrive app
 
@@ -184,13 +281,22 @@ final class HostServices: NSObject {
     }
 
     /// Asks OneDrive to quit and waits up to ten seconds. Never call from the main thread.
+    /// Fails fast if App Sandbox rejects `app.terminate()` so setup never stalls for 10 seconds.
     func quitOneDrive() -> Bool {
-        onMain {
+        if oneDriveState() & 2 == 0 { return true }
+        let done = DispatchSemaphore(value: 0)
+        var anyAccepted = false
+        DispatchQueue.main.async {
             for identifier in self.oneDriveIdentifiers {
                 for app in NSRunningApplication.runningApplications(withBundleIdentifier: identifier) {
-                    app.terminate()
+                    if app.terminate() { anyAccepted = true }
                 }
             }
+            done.signal()
+        }
+        _ = done.wait(timeout: .now() + 2)
+        if !anyAccepted {
+            return oneDriveState() & 2 == 0
         }
         for _ in 0..<40 {
             if oneDriveState() & 2 == 0 { return true }
@@ -233,11 +339,63 @@ final class HostServices: NSObject {
     }
 
     /// Shows the BetterDrive folder in Finder.
+    /// Keeps security-scoped access alive across both `open(_:configuration:)` and its
+    /// `activateFileViewerSelecting` fallback so App Sandbox does not reject `~/Library/CloudStorage`.
     func openFolder() {
-        NSFileProviderManager(for: domain)?.getUserVisibleURL(for: .rootContainer) { url, _ in
+        NSFileProviderManager(for: domain)?.getUserVisibleURL(for: .rootContainer) { [weak self] url, _ in
             guard let url else { return }
-            DispatchQueue.main.async { NSWorkspace.shared.open(url) }
+            self?.lock.lock()
+            self?.cachedFolderPath = url.path
+            self?.lock.unlock()
+            DispatchQueue.main.async {
+                let accessing = url.startAccessingSecurityScopedResource()
+                NSWorkspace.shared.open(url, configuration: NSWorkspace.OpenConfiguration()) { _, error in
+                    DispatchQueue.main.async {
+                        if error != nil {
+                            NSWorkspace.shared.activateFileViewerSelecting([url])
+                        }
+                        if accessing {
+                            url.stopAccessingSecurityScopedResource()
+                        }
+                    }
+                }
+            }
         }
+    }
+
+    /// Resolves a relative OneDrive path inside the domain's security-scoped root URL
+    /// and opens or reveals it in Finder.
+    func openOrRevealItem(relativePath: String, reveal: Bool) -> Bool {
+        guard let manager = NSFileProviderManager(for: domain) else { return false }
+        let parts = relativePath.split(separator: "/").map(String.init).filter { !$0.isEmpty && $0 != "." && $0 != ".." }
+        guard !parts.isEmpty else {
+            openFolder()
+            return true
+        }
+        manager.getUserVisibleURL(for: .rootContainer) { rootURL, _ in
+            guard let rootURL else { return }
+            DispatchQueue.main.async {
+                let accessing = rootURL.startAccessingSecurityScopedResource()
+                var target = rootURL
+                for part in parts {
+                    target.appendPathComponent(part)
+                }
+                if reveal {
+                    NSWorkspace.shared.activateFileViewerSelecting([target])
+                    if accessing { rootURL.stopAccessingSecurityScopedResource() }
+                } else {
+                    NSWorkspace.shared.open(target, configuration: NSWorkspace.OpenConfiguration()) { _, error in
+                        DispatchQueue.main.async {
+                            if error != nil {
+                                NSWorkspace.shared.activateFileViewerSelecting([target])
+                            }
+                            if accessing { rootURL.stopAccessingSecurityScopedResource() }
+                        }
+                    }
+                }
+            }
+        }
+        return true
     }
 
     // MARK: Launch at login
@@ -283,6 +441,11 @@ func bd_host_info(_ key: UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>? 
 @_cdecl("bd_host_folder_state")
 func bd_host_folder_state() -> Int32 { HostServices.shared.currentFolderState() }
 
+@_cdecl("bd_host_folder_path")
+func bd_host_folder_path() -> UnsafeMutablePointer<CChar>? {
+    HostServices.shared.currentFolderPath().flatMap { strdup($0) }
+}
+
 @_cdecl("bd_host_set_folder")
 func bd_host_set_folder(_ enabled: Int32) -> UnsafeMutablePointer<CChar>? {
     HostServices.shared.setFolder(enabled != 0).flatMap { strdup($0) }
@@ -297,6 +460,12 @@ func bd_host_check_updates() { onMain { HostServices.shared.checkUpdates() } }
 @_cdecl("bd_host_login_item")
 func bd_host_login_item(_ action: Int32) -> Int32 { HostServices.shared.loginItem(action) }
 
+@_cdecl("bd_host_launched_at_login")
+func bd_host_launched_at_login() -> Int32 { HostServices.shared.launchedAsLoginItem() ? 1 : 0 }
+
+@_cdecl("bd_host_window_visible")
+func bd_host_window_visible(_ visible: Int32) { HostServices.shared.setWindowVisible(visible != 0) }
+
 @_cdecl("bd_host_menu")
 func bd_host_menu(_ summary: UnsafePointer<CChar>?, _ alert: Int32) {
     guard let summary else { return }
@@ -306,11 +475,12 @@ func bd_host_menu(_ summary: UnsafePointer<CChar>?, _ alert: Int32) {
 
 @_cdecl("bd_host_menu_labels")
 func bd_host_menu_labels(
-    _ show: UnsafePointer<CChar>?, _ refresh: UnsafePointer<CChar>?,
-    _ updates: UnsafePointer<CChar>?, _ quit: UnsafePointer<CChar>?
+    _ show: UnsafePointer<CChar>?, _ folder: UnsafePointer<CChar>?,
+    _ refresh: UnsafePointer<CChar>?, _ updates: UnsafePointer<CChar>?,
+    _ quit: UnsafePointer<CChar>?
 ) {
-    guard let show, let refresh, let updates, let quit else { return }
-    let titles = [show, refresh, updates, quit].map { String(cString: $0) }
+    guard let show, let folder, let refresh, let updates, let quit else { return }
+    let titles = [show, folder, refresh, updates, quit].map { String(cString: $0) }
     onMain { HostServices.shared.setMenuLabels(titles) }
 }
 
@@ -339,3 +509,15 @@ func bd_host_notify(_ title: UnsafePointer<CChar>?, _ body: UnsafePointer<CChar>
 
 @_cdecl("bd_host_open_folder")
 func bd_host_open_folder() { HostServices.shared.openFolder() }
+
+@_cdecl("bd_host_open_item")
+func bd_host_open_item(_ relPath: UnsafePointer<CChar>?) -> Int32 {
+    guard let relPath else { return 0 }
+    return HostServices.shared.openOrRevealItem(relativePath: String(cString: relPath), reveal: false) ? 1 : 0
+}
+
+@_cdecl("bd_host_reveal_item")
+func bd_host_reveal_item(_ relPath: UnsafePointer<CChar>?) -> Int32 {
+    guard let relPath else { return 0 }
+    return HostServices.shared.openOrRevealItem(relativePath: String(cString: relPath), reveal: true) ? 1 : 0
+}

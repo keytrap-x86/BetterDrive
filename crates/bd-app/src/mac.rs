@@ -13,17 +13,32 @@ extern "C" {
     fn bd_host_data_dir() -> *mut c_char;
     fn bd_host_info(key: *const c_char) -> *mut c_char;
     fn bd_host_folder_state() -> i32;
+    fn bd_host_folder_path() -> *mut c_char;
     fn bd_host_set_folder(enabled: i32) -> *mut c_char;
     fn bd_host_signal();
     fn bd_host_check_updates();
     fn bd_host_login_item(action: i32) -> i32;
+    fn bd_host_launched_at_login() -> i32;
+    fn bd_host_window_visible(visible: i32);
     fn bd_host_menu(summary: *const c_char, alert: i32);
-    fn bd_host_menu_labels(show: *const c_char, refresh: *const c_char, updates: *const c_char, quit: *const c_char);
+    fn bd_host_menu_labels(
+        show: *const c_char,
+        folder: *const c_char,
+        refresh: *const c_char,
+        updates: *const c_char,
+        quit: *const c_char,
+    );
     fn bd_host_ready();
     fn bd_host_onedrive(action: i32) -> i32;
     fn bd_host_notify(title: *const c_char, body: *const c_char);
     fn bd_host_open_folder();
+    fn bd_host_open_item(rel_path: *const c_char) -> i32;
+    fn bd_host_reveal_item(rel_path: *const c_char) -> i32;
     fn free(pointer: *mut c_void);
+}
+
+pub(crate) fn launched_at_login() -> bool {
+    unsafe { bd_host_launched_at_login() != 0 }
 }
 
 /// Takes ownership of a string Swift allocated with `strdup`, and frees it.
@@ -86,9 +101,23 @@ impl Host for MacHost {
     fn signal(&self) {
         unsafe { bd_host_signal() }
     }
+    fn folder_path(&self) -> Option<PathBuf> {
+        take(unsafe { bd_host_folder_path() }).map(PathBuf::from)
+    }
     fn open_folder(&self) -> bool {
         unsafe { bd_host_open_folder() };
         true
+    }
+    fn open_item(&self, what: &str) -> bool {
+        let rel = c_string(what);
+        unsafe { bd_host_open_item(rel.as_ptr()) != 0 }
+    }
+    fn reveal_item(&self, what: &str) -> bool {
+        let rel = c_string(what);
+        unsafe { bd_host_reveal_item(rel.as_ptr()) != 0 }
+    }
+    fn set_window_visible(&self, visible: bool) {
+        unsafe { bd_host_window_visible(visible as i32) }
     }
 
     // macOS keeps OneDrive's settings out of reach of other apps: only its
@@ -106,9 +135,10 @@ impl Host for MacHost {
             return Err(t!("error.onedrive_running").into_owned());
         }
         std::fs::write(&marker, b"").map_err(|e| e.to_string())?;
-        // Its start at login is the person's to switch off: show them where.
-        unsafe { bd_host_onedrive(3) };
         Ok(())
+    }
+    fn open_login_items(&self) -> bool {
+        unsafe { bd_host_onedrive(3) == 1 }
     }
     fn restore_onedrive(&self) -> Result<(), String> {
         let marker = self.data_dir()?.join(STOPPED_FILE);
@@ -118,12 +148,23 @@ impl Host for MacHost {
             _ => {}
         }
         if !launched && self.find_onedrive().is_some() {
-            return Err(t!("error.onedrive_running").into_owned());
+            return Err(t!("error.not_on_this_system").into_owned());
         }
         Ok(())
     }
     fn onedrive_stopped(&self) -> bool {
-        self.data_dir().is_ok_and(|dir| dir.join(STOPPED_FILE).is_file())
+        let marker = self.data_dir().ok().map(|dir| dir.join(STOPPED_FILE));
+        let Some(marker) = marker else { return false };
+        if !marker.is_file() {
+            return false;
+        }
+        // If OneDrive was started again (e.g. after reboot), clear the stale marker so
+        // About accurately shows it as active instead of stuck on "Stopped".
+        if unsafe { bd_host_onedrive(0) } & 2 != 0 {
+            let _ = std::fs::remove_file(&marker);
+            return false;
+        }
+        true
     }
 
     fn notify(&self, title: &str, body: &str) {
@@ -152,13 +193,22 @@ impl Host for MacHost {
         unsafe { bd_host_menu(summary.as_ptr(), alert as i32) }
     }
     fn set_menu_labels(&self, labels: &MenuLabels) {
-        let (show, refresh, updates, quit) = (
+        let (show, folder, refresh, updates, quit) = (
             c_string(&labels.show),
+            c_string(&labels.folder),
             c_string(&labels.refresh),
             c_string(&labels.updates),
             c_string(&labels.quit),
         );
-        unsafe { bd_host_menu_labels(show.as_ptr(), refresh.as_ptr(), updates.as_ptr(), quit.as_ptr()) }
+        unsafe {
+            bd_host_menu_labels(
+                show.as_ptr(),
+                folder.as_ptr(),
+                refresh.as_ptr(),
+                updates.as_ptr(),
+                quit.as_ptr(),
+            )
+        }
     }
     fn ready(self: Arc<Self>) {
         unsafe { bd_host_ready() }
@@ -171,12 +221,13 @@ pub extern "C" fn bd_app_main() {
     crate::run(Arc::new(MacHost), false);
 }
 
-/// Command from the menu bar: 0 = show the window, 1 = refresh.
+/// Command from the menu bar: 0 = show the window, 1 = refresh, 2 = open folder.
 #[no_mangle]
 pub extern "C" fn bd_app_command(command: i32) {
     match command {
         0 => crate::send(crate::Command::ShowWindow),
         1 => crate::send(crate::Command::Refresh),
+        2 => crate::send(crate::Command::OpenFolder),
         _ => {}
     }
 }

@@ -159,6 +159,22 @@ fn write_atomic(path: &Path, content: &[u8]) -> std::io::Result<()> {
     Ok(())
 }
 
+fn lock_journal(path: &Path) -> Option<std::fs::File> {
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let lock_path = path.with_extension("jsonl.lock");
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(lock_path)
+        .ok()?;
+    file.lock().ok()?;
+    Some(file)
+}
+
 fn now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
@@ -184,6 +200,7 @@ impl State {
             if let Some(parent) = path.parent() {
                 let _ = std::fs::create_dir_all(parent);
             }
+            let _lock = lock_journal(&path);
             if let Ok(line) = serde_json::to_string(&past) {
                 if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
                     let _ = writeln!(file, "{line}");
@@ -195,7 +212,7 @@ impl State {
             self.recent.push_front(past);
             self.recent.truncate(RECENT);
             if self.appended_since_compact >= JOURNAL_MAX {
-                self.compact(&path);
+                self.compact_locked(&path);
             }
             return;
         }
@@ -203,15 +220,24 @@ impl State {
         self.recent.truncate(RECENT);
     }
 
-    fn compact(&mut self, path: &Path) {
-        let mut cut = String::new();
-        for item in self.recent.iter().rev() {
-            if let Ok(line) = serde_json::to_string(item) {
-                cut.push_str(&line);
-                cut.push('\n');
-            }
+    /// Re-reads the on-disk journal under `_lock` before compacting so events
+    /// written by other processes are never lost during compaction.
+    fn compact_locked(&mut self, path: &Path) {
+        let Ok(text) = std::fs::read_to_string(path) else {
+            return;
+        };
+        let lines: Vec<&str> = text.lines().collect();
+        let kept = &lines[lines.len().saturating_sub(RECENT)..];
+        let mut cut = kept.join("\n");
+        if !cut.is_empty() {
+            cut.push('\n');
         }
         if write_atomic(path, cut.as_bytes()).is_ok() {
+            self.recent = kept
+                .iter()
+                .rev()
+                .filter_map(|line| serde_json::from_str(line).ok())
+                .collect();
             self.seen = std::fs::metadata(path).map_or(0, |m| m.len());
             self.appended_since_compact = 0;
         }
@@ -236,9 +262,10 @@ impl State {
         if len == self.seen {
             return;
         }
+        let _lock = lock_journal(&path);
         // Keep existing `recent` intact on transient read error (e.g. concurrent atomic rename).
         let Ok(text) = std::fs::read_to_string(&path) else { return };
-        self.seen = len;
+        self.seen = std::fs::metadata(&path).map_or(len, |m| m.len());
         let lines: Vec<&str> = text.lines().collect();
         let kept = &lines[lines.len().saturating_sub(RECENT)..];
         self.recent = kept
@@ -248,12 +275,7 @@ impl State {
             .collect();
         self.appended_since_compact = lines.len().saturating_sub(RECENT);
         if lines.len() > JOURNAL_MAX {
-            let mut cut = kept.join("\n");
-            cut.push('\n');
-            if write_atomic(&path, cut.as_bytes()).is_ok() {
-                self.seen = std::fs::metadata(&path).map_or(0, |m| m.len());
-                self.appended_since_compact = 0;
-            }
+            self.compact_locked(&path);
         }
     }
 
@@ -552,6 +574,7 @@ pub fn clear() {
     state.recent.clear();
     state.appended_since_compact = 0;
     if let Some(path) = &state.journal {
+        let _lock = lock_journal(path);
         let _ = write_atomic(path, b"");
         state.seen = 0;
     }
