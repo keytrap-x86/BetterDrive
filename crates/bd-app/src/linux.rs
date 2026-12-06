@@ -117,7 +117,8 @@ impl ksni::Tray for Tray {
 
 pub struct LinuxHost {
     data_dir: PathBuf,
-    folder: PathBuf,
+    /// Where the folder is: the person's folder, then the name they chose.
+    folder: Mutex<PathBuf>,
     engine: Mutex<Option<Engine>>,
     enabled: AtomicBool,
     labels: Mutex<Option<MenuLabels>>,
@@ -134,16 +135,20 @@ impl LinuxHost {
         std::fs::create_dir_all(&data_dir).map_err(|e| e.to_string())?;
         let folder = dirs::home_dir()
             .ok_or_else(|| t!("error.no_data_dir").into_owned())?
-            .join("BetterDrive");
+            .join(bd_mount::folder_name(&data_dir));
         Ok(Arc::new(Self {
             enabled: AtomicBool::new(bd_mount::is_registered(&data_dir)),
             data_dir,
-            folder,
+            folder: Mutex::new(folder),
             engine: Mutex::new(None),
             labels: Mutex::new(None),
             tray: Mutex::new(None),
             trouble: Arc::new(Mutex::new(None)),
         }))
+    }
+
+    fn folder(&self) -> PathBuf {
+        self.folder.lock().map(|folder| folder.clone()).unwrap_or_default()
     }
 
     /// Starts serving the folder. Waits for the mount: not for the main thread.
@@ -155,7 +160,7 @@ impl LinuxHost {
         let trouble = self.trouble.clone();
         let started = Engine::start(Config {
             data_dir: self.data_dir.clone(),
-            folder: self.folder.clone(),
+            folder: self.folder(),
             write_folder: WriteFolder::Chosen,
             // The app reads OneDrive itself and signals after each read.
             poll: false,
@@ -224,8 +229,25 @@ impl Host for LinuxHost {
             }
         }
     }
+    fn folder_name(&self) -> Option<String> {
+        Some(bd_mount::folder_name(&self.data_dir))
+    }
+    fn set_folder_name(&self, name: &str) -> Result<(), String> {
+        if self.enabled.load(Ordering::Relaxed) {
+            return Err(t!("error.folder_name_in_use").into_owned());
+        }
+        let home = dirs::home_dir().ok_or_else(|| t!("error.no_data_dir").into_owned())?;
+        let folder = bd_mount::rename_folder(&self.data_dir, &home, name).map_err(|e| match e {
+            bd_mount::NameError::Invalid => t!("error.folder_name_invalid").into_owned(),
+            bd_mount::NameError::Taken => t!("error.folder_name_taken").into_owned(),
+        })?;
+        if let Ok(mut current) = self.folder.lock() {
+            *current = folder;
+        }
+        Ok(())
+    }
     fn folder_path(&self) -> Option<PathBuf> {
-        Some(self.folder.clone())
+        Some(self.folder())
     }
     fn take_trouble(&self) -> Option<String> {
         self.trouble.lock().ok()?.take()
@@ -243,7 +265,7 @@ impl Host for LinuxHost {
         if self.engine.lock().map_or(true, |engine| engine.is_none()) {
             return Err(t!("error.folder_unavailable").into_owned());
         }
-        Ok(bd_mount::read_everything(&self.folder).1)
+        Ok(bd_mount::read_everything(&self.folder()).1)
     }
 
     fn find_onedrive(&self) -> Option<OneDriveFound> {

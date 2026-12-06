@@ -1,5 +1,7 @@
 _version: 1
 status:
+  renaming_folder: "Changement du nom du dossier…"
+  folder_renamed: "Le dossier s’appelle maintenant %{name}."
   update_available: "La version %{version} est disponible."
   up_to_date: "BetterDrive est à jour."
   ready: "Prêt."
@@ -34,6 +36,9 @@ status:
   stopping_onedrive: "Arrêt de OneDrive…"
   onedrive_stopped: "OneDrive est arrêté et ne se lance plus tout seul."
 error:
+  folder_name_in_use: "retirez le dossier avant de changer son nom"
+  folder_name_invalid: "ce nom ne peut pas être celui d’un dossier"
+  folder_name_taken: "un dossier ou un fichier porte déjà ce nom"
   onedrive_running: "OneDrive est toujours en cours d'exécution"
   not_on_this_system: "indisponible sur ce système"
   prefix: "Erreur : %{message}"
@@ -56,6 +61,10 @@ account:
   unlink: "Dissocier…"
   unlink_confirm: "Dissocier cet ordinateur"
 folder:
+  name_title: "Nom dans %{app}"
+  name_detail: "Le dossier prend ce nom à sa prochaine activation."
+  name_locked: "%{name}. Retirez le dossier pour changer son nom."
+  rename: "Renommer"
   title: "Dossier dans %{app}"
   name: "Dossier BetterDrive"
   enabled: "Activé"
@@ -204,6 +213,7 @@ onedrive:
   restore: "Rétablir OneDrive"
   stop: "Arrêter OneDrive"
 setup:
+  folder_name: "Nom du dossier"
   title: "Configurer BetterDrive"
   step: "Étape %{number} sur %{total}"
   sign_in_title: "Connectez-vous avec votre compte Microsoft"

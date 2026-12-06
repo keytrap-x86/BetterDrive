@@ -25,3 +25,113 @@ pub fn free_space(folder: &std::path::Path) -> (u64, u64) {
 pub fn read_everything(folder: &std::path::Path) -> (u64, u64) {
     bd_cloudfiles::read_everything(folder)
 }
+
+/// The folder's name when the person has not chosen one.
+pub const DEFAULT_FOLDER_NAME: &str = "BetterDrive";
+
+/// Holds the name the person gave to the folder.
+const FOLDER_NAME_FILE: &str = "folder-name";
+
+/// Why a folder name was not taken.
+#[derive(Debug, PartialEq, Eq)]
+pub enum NameError {
+    /// Empty, too long, or with characters a folder name cannot have.
+    Invalid,
+    /// Something else already has this name in the person's folder.
+    Taken,
+}
+
+/// The name of the folder shown in the file manager.
+pub fn folder_name(data_dir: &std::path::Path) -> String {
+    std::fs::read_to_string(data_dir.join(FOLDER_NAME_FILE))
+        .ok()
+        .and_then(|name| clean_folder_name(&name).ok())
+        .unwrap_or_else(|| DEFAULT_FOLDER_NAME.to_owned())
+}
+
+/// A name every system accepts for a folder, without the spaces around it.
+pub fn clean_folder_name(name: &str) -> Result<String, NameError> {
+    const RESERVED: [&str; 22] = [
+        "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9", "LPT1",
+        "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+    ];
+    let name = name.trim();
+    let stem = name.split('.').next().unwrap_or("");
+    let refused = name.is_empty()
+        || name.chars().count() > 64
+        || name.starts_with('.')
+        || name.ends_with('.')
+        || name.chars().any(|c| c.is_control() || r#"\/:*?"<>|"#.contains(c))
+        || RESERVED.iter().any(|reserved| stem.eq_ignore_ascii_case(reserved));
+    if refused {
+        Err(NameError::Invalid)
+    } else {
+        Ok(name.to_owned())
+    }
+}
+
+/// Gives the folder another name, while it is not served. `home` is where
+/// the folder lives. The former folder is removed only if it is empty, and
+/// a name already used by something that holds files is refused: the folder
+/// never takes over an existing one. Returns the folder's new path.
+pub fn rename_folder(
+    data_dir: &std::path::Path,
+    home: &std::path::Path,
+    name: &str,
+) -> Result<std::path::PathBuf, NameError> {
+    let name = clean_folder_name(name)?;
+    let former = home.join(folder_name(data_dir));
+    let wanted = home.join(&name);
+    // Removing a folder that holds something fails, which is what is wanted.
+    let _ = std::fs::remove_dir(&former);
+    let empty_folder = || std::fs::read_dir(&wanted).is_ok_and(|mut entries| entries.next().is_none());
+    if wanted.symlink_metadata().is_ok() && !empty_folder() {
+        return Err(NameError::Taken);
+    }
+    std::fs::write(data_dir.join(FOLDER_NAME_FILE), &name).map_err(|_| NameError::Invalid)?;
+    Ok(wanted)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn folder_names_are_checked() {
+        assert_eq!(clean_folder_name("  Work files "), Ok("Work files".to_owned()));
+        assert_eq!(
+            clean_folder_name("Contoso - Marketing"),
+            Ok("Contoso - Marketing".to_owned())
+        );
+        for refused in [
+            "", "  ", "a/b", r"a\b", "a:b", "what?", "CON", "nul.txt", ".hidden", "dot.", "..",
+        ] {
+            assert_eq!(clean_folder_name(refused), Err(NameError::Invalid), "{refused:?}");
+        }
+    }
+
+    #[test]
+    fn a_folder_takes_a_free_name_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let (data, home) = (dir.path().join("data"), dir.path().join("home"));
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::create_dir_all(home.join("BetterDrive")).unwrap();
+        std::fs::create_dir_all(home.join("Documents")).unwrap();
+        std::fs::write(home.join("Documents/note.txt"), b"x").unwrap();
+        assert_eq!(folder_name(&data), "BetterDrive");
+
+        assert_eq!(rename_folder(&data, &home, "Documents"), Err(NameError::Taken));
+        assert_eq!(folder_name(&data), "BetterDrive");
+
+        assert_eq!(rename_folder(&data, &home, "Personal"), Ok(home.join("Personal")));
+        assert_eq!(folder_name(&data), "Personal");
+        // The former folder was empty: it does not stay behind.
+        assert!(!home.join("BetterDrive").exists());
+
+        // A former folder that holds files is left as it is.
+        std::fs::create_dir_all(home.join("Personal")).unwrap();
+        std::fs::write(home.join("Personal/kept.txt"), b"x").unwrap();
+        assert_eq!(rename_folder(&data, &home, "Work"), Ok(home.join("Work")));
+        assert!(home.join("Personal/kept.txt").exists());
+    }
+}

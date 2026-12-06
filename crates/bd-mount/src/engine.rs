@@ -405,12 +405,13 @@ fn unix_seconds(iso: &str) -> Option<i64> {
 
 /// How the folder is registered: one registration per signed-in account.
 #[cfg(windows)]
-fn presentation(account: &str, icon: &str) -> Presentation {
+fn presentation(account: &str, icon: &str, name: &str) -> Presentation {
     Presentation {
         provider: "BetterDrive".into(),
         // `!` separates the parts of a registration's identity.
         account: account.replace('!', "_"),
-        display_name: "BetterDrive".into(),
+        // What the file manager shows: the name the person gave to the folder.
+        display_name: name.to_owned(),
         icon: icon.to_owned(),
         version: env!("CARGO_PKG_VERSION").into(),
     }
@@ -475,7 +476,14 @@ fn prepare(config: &Config) -> Result<(Arc<Drive>, Mounted, Store, GraphClient, 
     #[cfg(windows)]
     let mounted = bd_cloudfiles::mount(
         &config.folder,
-        &presentation(&account, &config.icon),
+        &presentation(
+            &account,
+            &config.icon,
+            &config
+                .folder
+                .file_name()
+                .map_or(crate::DEFAULT_FOLDER_NAME.into(), |name| name.to_string_lossy()),
+        ),
         &root.id,
         drive.clone(),
     )
@@ -488,7 +496,10 @@ fn prepare(config: &Config) -> Result<(Arc<Drive>, Mounted, Store, GraphClient, 
             root_id: root.id.clone(),
         };
         // Remembered so that `unregister` finds the folder again.
-        let _ = std::fs::write(config.data_dir.join(FOLDER_FILE), config.folder.to_string_lossy().as_bytes());
+        let _ = std::fs::write(
+            config.data_dir.join(FOLDER_FILE),
+            config.folder.to_string_lossy().as_bytes(),
+        );
         Arc::new(bd_fuse::mount(&options, drive.clone())?)
     };
     // A second connection records OneDrive's changes while the first answers Windows.
@@ -574,7 +585,7 @@ pub fn is_registered(data_dir: &Path) -> bool {
     let Ok((_, account)) = signed_in(&store) else {
         return false;
     };
-    bd_cloudfiles::is_registered(&presentation(&account, "")).unwrap_or(false)
+    bd_cloudfiles::is_registered(&presentation(&account, "", crate::DEFAULT_FOLDER_NAME)).unwrap_or(false)
 }
 
 /// Removes the folder's registration with Windows. Files already downloaded
@@ -583,7 +594,7 @@ pub fn is_registered(data_dir: &Path) -> bool {
 pub fn unregister(data_dir: &Path) -> Result<(), String> {
     let store = Store::open(&data_dir.join("state.db")).map_err(|e| e.to_string())?;
     let (_, account) = signed_in(&store)?;
-    bd_cloudfiles::unregister(&presentation(&account, "")).map_err(|e| e.to_string())
+    bd_cloudfiles::unregister(&presentation(&account, "", crate::DEFAULT_FOLDER_NAME)).map_err(|e| e.to_string())
 }
 
 /// Holds the path of the folder last served.

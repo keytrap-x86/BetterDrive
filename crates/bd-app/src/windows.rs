@@ -87,7 +87,8 @@ fn tray_icon_image() -> Option<Icon> {
 
 pub struct WindowsHost {
     data_dir: PathBuf,
-    folder: PathBuf,
+    /// Where the folder is: the person's folder, then the name they chose.
+    folder: Mutex<PathBuf>,
     engine: Mutex<Option<Engine>>,
     enabled: AtomicBool,
     labels: Mutex<Option<MenuLabels>>,
@@ -103,15 +104,19 @@ impl WindowsHost {
         std::fs::create_dir_all(&data_dir).map_err(|e| e.to_string())?;
         let folder = dirs::home_dir()
             .ok_or_else(|| t!("error.no_data_dir").into_owned())?
-            .join("BetterDrive");
+            .join(bd_mount::folder_name(&data_dir));
         Ok(Arc::new(Self {
             enabled: AtomicBool::new(bd_mount::is_registered(&data_dir)),
             data_dir,
-            folder,
+            folder: Mutex::new(folder),
             engine: Mutex::new(None),
             labels: Mutex::new(None),
             trouble: Arc::new(Mutex::new(None)),
         }))
+    }
+
+    fn folder(&self) -> PathBuf {
+        self.folder.lock().map(|folder| folder.clone()).unwrap_or_default()
     }
 
     /// Starts serving the folder. Waits for Windows: not for the main thread.
@@ -126,7 +131,7 @@ impl WindowsHost {
             .unwrap_or_else(|_| r"%SystemRoot%\system32\imageres.dll,-1043".into());
         let started = Engine::start(Config {
             data_dir: self.data_dir.clone(),
-            folder: self.folder.clone(),
+            folder: self.folder(),
             write_folder: WriteFolder::Chosen,
             // The app reads OneDrive itself and signals after each read.
             poll: false,
@@ -186,8 +191,25 @@ impl Host for WindowsHost {
             }
         }
     }
+    fn folder_name(&self) -> Option<String> {
+        Some(bd_mount::folder_name(&self.data_dir))
+    }
+    fn set_folder_name(&self, name: &str) -> Result<(), String> {
+        if self.enabled.load(Ordering::Relaxed) {
+            return Err(t!("error.folder_name_in_use").into_owned());
+        }
+        let home = dirs::home_dir().ok_or_else(|| t!("error.no_data_dir").into_owned())?;
+        let folder = bd_mount::rename_folder(&self.data_dir, &home, name).map_err(|e| match e {
+            bd_mount::NameError::Invalid => t!("error.folder_name_invalid").into_owned(),
+            bd_mount::NameError::Taken => t!("error.folder_name_taken").into_owned(),
+        })?;
+        if let Ok(mut current) = self.folder.lock() {
+            *current = folder;
+        }
+        Ok(())
+    }
     fn folder_path(&self) -> Option<PathBuf> {
-        Some(self.folder.clone())
+        Some(self.folder())
     }
     fn take_trouble(&self) -> Option<String> {
         self.trouble.lock().ok()?.take()
@@ -197,14 +219,14 @@ impl Host for WindowsHost {
         true
     }
     fn free_space(&self) -> Result<u64, String> {
-        Ok(bd_mount::free_space(&self.folder).1)
+        Ok(bd_mount::free_space(&self.folder()).1)
     }
     fn download_all(&self) -> Result<u64, String> {
         // Windows does not call the app for its own reads: a helper process reads the files.
         let exe = std::env::current_exe().map_err(|e| e.to_string())?;
         let output = std::process::Command::new(exe)
             .arg(DOWNLOAD_FLAG)
-            .arg(&self.folder)
+            .arg(&self.folder())
             .output()
             .map_err(|e| e.to_string())?;
         String::from_utf8_lossy(&output.stdout)

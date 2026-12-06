@@ -255,7 +255,7 @@ async fn main() -> Result<()> {
                 Some(folder) => folder.clone(),
                 None => dirs::home_dir()
                     .context("the user's folder was not found")?
-                    .join("BetterDrive"),
+                    .join(bd_mount::folder_name(&dir)),
             };
             mount::run(&dir, &folder, write_folder.as_deref()).await?;
         }

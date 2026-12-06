@@ -160,6 +160,8 @@ pub struct AppState {
     pub write_scope: Option<SharedString>,
     pub refusals: Vec<Refusal>,
     pub folder_enabled: Option<bool>,
+    /// The folder's name in the file manager; `None` where it cannot be chosen.
+    pub folder_name: Option<SharedString>,
     pub launch_at_login: bool,
     pub updates_available: bool,
     pub version: SharedString,
@@ -256,6 +258,7 @@ impl AppState {
             write_scope: None,
             refusals: Vec::new(),
             folder_enabled: host.folder_enabled(),
+            folder_name: host.folder_name().map(Into::into),
             launch_at_login: host.launch_at_login(),
             updates_available: host.updates_available(),
             version: host.version().into(),
@@ -413,6 +416,7 @@ impl AppState {
                 refusal("1", "01:19:02", "move", "Notes", "out_of_scope"),
             ],
             folder_enabled: Some(true),
+            folder_name: host.folder_name().map(Into::into),
             launch_at_login: false,
             updates_available: true,
             version: host.version().into(),
@@ -928,8 +932,9 @@ impl AppState {
     /// Does what the person ticked in the first-run setup, in a safe order:
     /// OneDrive's settings are read before it is stopped, and BetterDrive's
     /// folder is enabled last.
-    pub fn finish_setup(&mut self, cx: &mut Context<Self>) {
+    pub fn finish_setup(&mut self, folder_name: Option<String>, cx: &mut Context<Self>) {
         let choices = self.setup;
+        let current_name = self.folder_name.clone();
         let found = self.onedrive.clone();
         let mut prefs = self.prefs.clone();
         if !self.busy {
@@ -960,6 +965,11 @@ impl AppState {
                     host.stop_onedrive()?;
                 }
                 if choices.folder {
+                    if let Some(name) = folder_name.as_deref().map(str::trim) {
+                        if current_name.as_deref() != Some(name) {
+                            host.set_folder_name(name)?;
+                        }
+                    }
                     host.set_folder(true)?;
                 }
                 let launch = if choices.launch_at_login {
@@ -974,11 +984,29 @@ impl AppState {
                 this.launch_at_login = launch;
                 this.prefs = prefs;
                 this.folder_enabled = this.host.folder_enabled().or(this.folder_enabled);
+                this.folder_name = this.host.folder_name().map(Into::into);
                 this.onedrive = this.host.find_onedrive();
                 this.onedrive_stopped = this.host.onedrive_stopped();
                 this.settings.onboarded = true;
                 this.settings.save();
                 t!("status.setup_done").into_owned()
+            },
+        );
+    }
+
+    /// Gives the folder another name in the file manager.
+    pub fn rename_folder(&mut self, name: String, cx: &mut Context<Self>) {
+        self.run(
+            t!("status.renaming_folder").into_owned(),
+            cx,
+            move |_, host| host.set_folder_name(&name),
+            |this, ()| {
+                this.folder_name = this.host.folder_name().map(Into::into);
+                t!(
+                    "status.folder_renamed",
+                    name = this.folder_name.clone().unwrap_or_default()
+                )
+                .into_owned()
             },
         );
     }

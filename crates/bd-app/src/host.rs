@@ -47,6 +47,14 @@ pub trait Host: Send + Sync + 'static {
     fn set_folder(&self, enabled: bool) -> Result<(), String>;
     /// Tells the file manager that something changed.
     fn signal(&self);
+    /// The folder's name in the file manager, when the person can choose it.
+    fn folder_name(&self) -> Option<String> {
+        None
+    }
+    /// Gives the folder another name. Only while the folder is not shown.
+    fn set_folder_name(&self, _name: &str) -> Result<(), String> {
+        Err(rust_i18n::t!("error.folder_unavailable").into_owned())
+    }
     /// Where the folder is on disk, when the host knows it.
     fn folder_path(&self) -> Option<PathBuf> {
         None
@@ -152,6 +160,10 @@ impl Host for StubHost {
     }
     fn set_folder(&self, _: bool) -> Result<(), String> {
         Err(rust_i18n::t!("error.folder_unavailable").into_owned())
+    }
+    fn folder_name(&self) -> Option<String> {
+        // Where the installed app lets the person choose it.
+        cfg!(not(target_os = "macos")).then(|| "BetterDrive".to_owned())
     }
     fn signal(&self) {}
     fn updates_available(&self) -> bool {

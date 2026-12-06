@@ -42,6 +42,7 @@ pub struct MainView {
     state: Entity<AppState>,
     page: Page,
     write_folder: Entity<InputState>,
+    folder_name: Entity<InputState>,
     exclusion: Entity<InputState>,
     download_limit: Entity<InputState>,
     upload_limit: Entity<InputState>,
@@ -210,6 +211,12 @@ impl MainView {
                 .default_value("BetterDrive-Test")
         });
         let exclusion = cx.new(|cx| InputState::new(window, cx).placeholder(text(t!("exclude.placeholder"))));
+        let chosen_name = state
+            .read(cx)
+            .folder_name
+            .clone()
+            .unwrap_or_else(|| "BetterDrive".into());
+        let folder_name = cx.new(|cx| InputState::new(window, cx).default_value(chosen_name));
         let prefs = state.read(cx).prefs.clone();
         let limit_text = |limit: u64| {
             if limit > 0 {
@@ -274,6 +281,7 @@ impl MainView {
             state,
             page,
             write_folder,
+            folder_name,
             exclusion,
             download_limit,
             upload_limit,
@@ -362,6 +370,7 @@ impl MainView {
         let signed_in = state.signed_in;
         let found = state.onedrive.clone();
         let choices = state.setup;
+        let nameable = state.folder_name.is_some();
         let file_manager = state.file_manager;
         let login_code = state.login_code.clone();
         let show_status = busy || state.status.failed;
@@ -449,6 +458,23 @@ impl MainView {
                     text(t!("setup.folder_detail")),
                     |c, on| c.folder = on,
                 ))
+                .when(nameable && choices.folder, |list| {
+                    list.child(
+                        h_flex()
+                            .pl(px(44.))
+                            .pr_4()
+                            .pb_3()
+                            .gap_3()
+                            .items_center()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(palette.muted)
+                                    .child(text(t!("setup.folder_name"))),
+                            )
+                            .child(div().flex_1().child(Input::new(&self.folder_name).disabled(busy))),
+                    )
+                })
                 .child(divider(palette).ml(px(44.)))
                 .child(check(
                     "setup-login",
@@ -526,7 +552,10 @@ impl MainView {
                             .primary()
                             .label(text(t!("setup.finish")))
                             .disabled(busy)
-                            .on_click(cx.listener(|this, _, _, cx| this.state.update(cx, |s, cx| s.finish_setup(cx)))),
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                let name = nameable.then(|| this.folder_name.read(cx).value().to_string());
+                                this.state.update(cx, |s, cx| s.finish_setup(name, cx))
+                            })),
                     ),
             )
         };
@@ -799,6 +828,38 @@ impl MainView {
                     .on_click(cx.listener(|this, _, _, cx| this.state.update(cx, |s, cx| s.set_folder(true, cx))))
             }),
         );
+        if let Some(current) = state.folder_name.clone() {
+            // The name can change only while the folder is out of the file manager.
+            let shown = folder_enabled == Some(true);
+            folder = folder.child(divider(palette)).child(
+                row(
+                    IconName::Folder,
+                    text(t!("folder.name_title", app = state.file_manager)),
+                    detail(
+                        if shown {
+                            text(t!("folder.name_locked", name = current))
+                        } else {
+                            text(t!("folder.name_detail"))
+                        },
+                        palette.muted,
+                    ),
+                    palette,
+                )
+                .when(!shown, |row| {
+                    row.child(div().w(px(180.)).child(Input::new(&self.folder_name).disabled(busy)))
+                        .child(
+                            Button::new("folder-rename")
+                                .small()
+                                .label(text(t!("folder.rename")))
+                                .disabled(busy)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    let name = this.folder_name.read(cx).value().to_string();
+                                    this.state.update(cx, |s, cx| s.rename_folder(name, cx));
+                                })),
+                        )
+                }),
+            );
+        }
         if state.on_demand_actions && folder_enabled == Some(true) {
             folder = folder
                 .child(divider(palette))

@@ -1,5 +1,7 @@
 _version: 1
 status:
+  renaming_folder: "Renaming the folder…"
+  folder_renamed: "The folder is now named %{name}."
   update_available: "Version %{version} is available."
   up_to_date: "BetterDrive is up to date."
   ready: "Ready."
@@ -34,6 +36,9 @@ status:
   stopping_onedrive: "Stopping OneDrive…"
   onedrive_stopped: "OneDrive is stopped and no longer starts by itself."
 error:
+  folder_name_in_use: "remove the folder before changing its name"
+  folder_name_invalid: "this name cannot be used for a folder"
+  folder_name_taken: "a folder or file with this name already exists"
   onedrive_running: "OneDrive is still running"
   not_on_this_system: "not available on this system"
   prefix: "Error: %{message}"
@@ -56,6 +61,10 @@ account:
   unlink: "Unlink…"
   unlink_confirm: "Unlink this computer"
 folder:
+  name_title: "Name in %{app}"
+  name_detail: "The folder takes this name the next time it is enabled."
+  name_locked: "%{name}. Remove the folder to change its name."
+  rename: "Rename"
   title: "Folder in %{app}"
   name: "BetterDrive folder"
   enabled: "Enabled"
@@ -204,6 +213,7 @@ onedrive:
   restore: "Bring OneDrive back"
   stop: "Stop OneDrive"
 setup:
+  folder_name: "Folder name"
   title: "Set up BetterDrive"
   step: "Step %{number} of %{total}"
   sign_in_title: "Sign in with your Microsoft account"
