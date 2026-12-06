@@ -70,3 +70,14 @@ puis `dist/tools/generate_keys`, et reporter la clé publique affichée dans
 
 Chaque version : `VERSION=0.0.2 BUILD=2 NOTARY_PROFILE=<profil> PUBLISH=1 ./release.sh`.
 Sans `PUBLISH=1`, les deux fichiers à publier sont préparés dans `dist/feed`.
+
+## Fenêtre de l'app
+
+La fenêtre est écrite en Rust avec GPUI (GPUI Kit), dans `crates/bd-app` : le
+même code servira sous Windows et Linux. L'app macOS ne garde en Swift que les
+services du système (`App/Host.swift`) : dossier du Finder, icône de la barre
+des menus, mises à jour, ouverture de session. `build-rust.sh bd-app` compile
+la fenêtre et le moteur en `target/xcode/libbd_app.a`, et note dans
+`libbd_app.ldflags` les bibliothèques du système à lier.
+
+Pour voir la fenêtre seule, sans Xcode : `cargo run -p bd-app -- --demo`.

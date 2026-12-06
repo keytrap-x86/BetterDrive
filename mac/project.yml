@@ -31,9 +31,8 @@ settings:
     ENABLE_HARDENED_RUNTIME: YES
     # Le moteur Rust, compilé en bibliothèque statique par build-rust.sh.
     SWIFT_OBJC_BRIDGING_HEADER: Shared/Bridging.h
-    HEADER_SEARCH_PATHS: $(SRCROOT)/../crates/bd-ffi/include
+    HEADER_SEARCH_PATHS: $(SRCROOT)/../crates/bd-ffi/include $(SRCROOT)/../crates/bd-app/include
     LIBRARY_SEARCH_PATHS: $(SRCROOT)/../target/xcode
-    OTHER_LDFLAGS: -lbd_ffi -framework Security -framework CoreFoundation -framework SystemConfiguration
 targets:
   BetterDrive:
     type: application
@@ -48,9 +47,12 @@ targets:
         INFOPLIST_KEY_LSApplicationCategoryType: public.app-category.productivity
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         INFOPLIST_FILE: App/Info.plist
+        # La fenêtre (GPUI) et le moteur, en une bibliothèque. La liste des
+        # bibliothèques du système dont elle a besoin est écrite par build-rust.sh.
+        OTHER_LDFLAGS: -lbd_app @$(SRCROOT)/../target/xcode/libbd_app.ldflags
     preBuildScripts:
-      - name: Moteur Rust
-        script: '"$SRCROOT/build-rust.sh"'
+      - name: Fenêtre et moteur Rust
+        script: '"$SRCROOT/build-rust.sh" bd-app'
         basedOnDependencyAnalysis: false
     dependencies:
       - target: BetterDriveFileProvider
@@ -65,7 +67,8 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: $(BD_BUNDLE_ID)$(BD_ID_SUFFIX).fileprovider
         CODE_SIGN_ENTITLEMENTS: FileProvider/FileProvider.entitlements
         INFOPLIST_FILE: FileProvider/Info.plist
+        OTHER_LDFLAGS: -lbd_ffi -framework Security -framework CoreFoundation -framework SystemConfiguration
     preBuildScripts:
       - name: Moteur Rust
-        script: '"$SRCROOT/build-rust.sh"'
+        script: '"$SRCROOT/build-rust.sh" bd-ffi'
         basedOnDependencyAnalysis: false

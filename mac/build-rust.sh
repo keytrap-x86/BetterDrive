@@ -20,29 +20,62 @@ else
     echo "error: cargo introuvable. Installer Rust (https://rustup.rs) puis relancer." >&2
     exit 1
 fi
+# Quelle bibliothèque : bd-ffi (le moteur, pour l'extension) ou bd-app (la
+# fenêtre GPUI et le moteur, pour l'app).
+CRATE="${1:-bd-ffi}"
+case "$CRATE" in
+    bd-ffi) LIB=libbd_ffi.a; FEATURES="" ;;
+    bd-app) LIB=libbd_app.a; FEATURES="--features mac-host" ;;
+    *) echo "error: bibliothèque inconnue : $CRATE" >&2; exit 1 ;;
+esac
 # La bibliothèque est déposée dans target/xcode, où l'éditeur de liens la cherche.
 # Debug : seulement l'architecture de la machine. Release : Apple silicon et Intel,
 # réunies en une bibliothèque universelle.
 OUT=target/xcode
 mkdir -p "$OUT"
+LOG="$OUT/$CRATE.log"
+
+# Compile pour une cible. rustc indique au passage les bibliothèques du système
+# à lier avec la bibliothèque statique : on les garde pour Xcode.
+build() {
+    # shellcheck disable=SC2086
+    if ! "$CARGO" rustc --release -p "$CRATE" --lib --crate-type staticlib $FEATURES --target "$1" \
+        -- --print native-static-libs 2>"$LOG"; then
+        cat "$LOG" >&2
+        echo "error: compilation de $CRATE pour $1 impossible. S'il manque la cible : rustup target add $1" >&2
+        exit 1
+    fi
+    cat "$LOG" >&2
+    libs="$(sed -n 's/^note: native-static-libs: //p' "$LOG" | tail -1)"
+    if [ -n "$libs" ]; then
+        printf '%s\n' "$libs" > "$OUT/${LIB%.a}.ldflags"
+    fi
+}
+
 if [ "${CONFIGURATION:-Debug}" = "Release" ]; then
     for target in aarch64-apple-darwin x86_64-apple-darwin; do
-        if ! "$CARGO" build --release -p bd-ffi --target "$target"; then
-            echo "error: compilation pour $target impossible. S'il manque la cible : rustup target add $target" >&2
-            exit 1
-        fi
+        build "$target"
     done
     lipo -create \
-        target/aarch64-apple-darwin/release/libbd_ffi.a \
-        target/x86_64-apple-darwin/release/libbd_ffi.a \
-        -output "$OUT/libbd_ffi.a.tmp"
-    mv "$OUT/libbd_ffi.a.tmp" "$OUT/libbd_ffi.a"
+        "target/aarch64-apple-darwin/release/$LIB" \
+        "target/x86_64-apple-darwin/release/$LIB" \
+        -output "$OUT/$LIB.tmp"
+    mv "$OUT/$LIB.tmp" "$OUT/$LIB"
 else
     case "$(uname -m)" in
         arm64) target=aarch64-apple-darwin ;;
         *) target=x86_64-apple-darwin ;;
     esac
-    "$CARGO" build --release -p bd-ffi --target "$target"
-    cp "target/$target/release/libbd_ffi.a" "$OUT/libbd_ffi.a.tmp"
-    mv "$OUT/libbd_ffi.a.tmp" "$OUT/libbd_ffi.a"
+    build "$target"
+    cp "target/$target/release/$LIB" "$OUT/$LIB.tmp"
+    mv "$OUT/$LIB.tmp" "$OUT/$LIB"
+fi
+# rustc ne redonne la liste que lorsqu'il recompile : si elle manque, on force.
+if [ ! -s "$OUT/${LIB%.a}.ldflags" ]; then
+    touch "crates/$CRATE/src/lib.rs"
+    build "${target}"
+    if [ ! -s "$OUT/${LIB%.a}.ldflags" ]; then
+        echo "error: liste des bibliothèques du système introuvable pour $CRATE (voir $LOG)." >&2
+        exit 1
+    fi
 fi
