@@ -3,7 +3,7 @@ name = "bd-app"
 version.workspace = true
 edition = "2021"
 license.workspace = true
-description = "Fenêtre de BetterDrive, en GPUI. Les services du système (dossier du Finder, barre des menus, mises à jour) passent par le trait Host."
+description = "BetterDrive window, written with GPUI. System services (file manager folder, menu bar, updates) go through the Host trait."
 
 [lib]
 crate-type = ["staticlib", "rlib"]
@@ -13,8 +13,8 @@ name = "betterdrive-app"
 path = "src/main.rs"
 
 [features]
-# App macOS : les services du système sont fournis par le code Swift de l'app
-# (mac/App/Host.swift), lié avec cette bibliothèque.
+# macOS app: system services come from the app's Swift code (mac/App/Host.swift),
+# linked with this library.
 mac-host = []
 
 [dependencies]
@@ -22,4 +22,7 @@ bd-ffi = { path = "../bd-ffi" }
 gpui-kit = "0.12"
 serde_json.workspace = true
 futures = "0.3"
+rust-i18n = "4"
+sys-locale = "0.3"
+serde.workspace = true
 chrono = { version = "0.4", default-features = false, features = ["clock"] }

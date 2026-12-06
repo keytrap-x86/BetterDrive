@@ -26,7 +26,7 @@
 //! - `replace`       {id, src, base?}    → nouveau contenu, si la version `base` est toujours la bonne
 //! - `move`          {id, parent, name}  → renomme ou déplace
 //! - `delete`        {id}                → supprime (corbeille OneDrive)
-//! - `refusals`                      → les 50 dernières écritures refusées [{when, action, what, reason}]
+//! - `refusals`                      → les 50 dernières écritures refusées [{when, action, what, code, reason}]
 //! - `clear_refusals`                → vide ce journal
 
 mod write;
@@ -353,18 +353,18 @@ impl Bridge {
                 provider.store().remote_get(drive, id).ok().flatten().map(|r| r.name).unwrap_or_else(|| id.to_owned())
             };
             match &op {
-                write::Op::CreateFolder { name, .. } => ("créer le dossier", name.clone()),
-                write::Op::CreateFile { name, .. } => ("envoyer le fichier", name.clone()),
-                write::Op::Replace { id, .. } => ("modifier", named(id)),
-                write::Op::Move { id, name, .. } => ("renommer ou déplacer", format!("{} → {name}", named(id))),
-                write::Op::Delete { id } => ("supprimer", named(id)),
+                write::Op::CreateFolder { name, .. } => ("create_folder", name.clone()),
+                write::Op::CreateFile { name, .. } => ("create_file", name.clone()),
+                write::Op::Replace { id, .. } => ("replace", named(id)),
+                write::Op::Move { id, name, .. } => ("move", format!("{} → {name}", named(id))),
+                write::Op::Delete { id } => ("delete", named(id)),
             }
         };
         let done = self.write_inner(scope.as_deref(), op);
         if let Err(e) = &done {
             // Les fichiers ignorés (.DS_Store…) ne méritent pas d'alerte.
             if !matches!(e, write::WriteError::Ignored(_)) {
-                self.note_refusal(action, &what, &e.to_string());
+                self.note_refusal(action, &what, write_code(e), &e.to_string());
             }
         }
         match done.map_err(write_failure)? {
@@ -398,13 +398,15 @@ impl Bridge {
     }
 
     /// Ajoute un refus au journal que l'app affiche. Ne doit jamais faire échouer l'appel.
-    fn note_refusal(&self, action: &str, what: &str, reason: &str) {
+    /// `action` and `code` are stable identifiers the app translates; `reason` is the
+    /// engine's own message, kept as a fallback.
+    fn note_refusal(&self, action: &str, what: &str, code: &str, reason: &str) {
         use std::io::Write;
         let when = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
-        let line = json!({ "when": when, "action": action, "what": what, "reason": reason }).to_string();
+        let line = json!({ "when": when, "action": action, "what": what, "code": code, "reason": reason }).to_string();
         if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&self.refusals_path) {
             let _ = writeln!(f, "{line}");
         }
@@ -484,8 +486,13 @@ fn internal(e: impl std::fmt::Display) -> Failure {
 }
 
 fn write_failure(e: write::WriteError) -> Failure {
+    Failure::new(write_code(&e), e)
+}
+
+/// Stable code of a write failure, for callers that translate or react to it.
+fn write_code(e: &write::WriteError) -> &'static str {
     use write::WriteError as W;
-    let code = match &e {
+    match e {
         W::ReadOnly => "read_only",
         W::OutOfScope(_) => "out_of_scope",
         W::BadName(_) => "bad_name",
@@ -500,8 +507,7 @@ fn write_failure(e: write::WriteError) -> Failure {
         W::Remote(bd_graph::GraphError::Auth(_)) => "not_signed_in",
         W::Remote(_) => "rejected",
         W::Store(_) => "internal",
-    };
-    Failure::new(code, e)
+    }
 }
 
 fn provider_failure(e: ProviderError) -> Failure {
@@ -732,7 +738,7 @@ mod tests {
         // Les refus sont notés pour être montrés à la personne.
         let refused = ask(&b, json!({"op": "refusals"}))["ok"].clone();
         assert_eq!(refused.as_array().unwrap().len(), 3);
-        assert_eq!(refused[2]["action"], "supprimer");
+        assert_eq!(refused[2]["action"], "delete");
         ask(&b, json!({"op": "clear_refusals"}));
         assert_eq!(ask(&other, json!({"op": "refusals"}))["ok"], json!([]));
     }

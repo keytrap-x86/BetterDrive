@@ -3,9 +3,9 @@ import FileProvider
 import ServiceManagement
 import Sparkle
 
-/// Services de macOS pour la fenêtre BetterDrive (écrite en Rust, crates/bd-app) :
-/// dossier du Finder, icône de la barre des menus, mises à jour, ouverture de session.
-/// La fenêtre les appelle par les fonctions C `bd_host_*` en bas de ce fichier.
+/// macOS services for the BetterDrive window (written in Rust, crates/bd-app):
+/// Finder folder, menu bar icon, updates, launch at login.
+/// The window calls them through the C functions `bd_host_*` at the end of this file.
 final class HostServices: NSObject {
     static let shared = HostServices()
 
@@ -15,17 +15,17 @@ final class HostServices: NSObject {
     )
     private var statusItem: NSStatusItem?
     private var summaryItem: NSMenuItem?
-    private var updatesItem: NSMenuItem?
+    private var actionItems: [NSMenuItem] = []
     private var updater: SPUStandardUpdaterController?
 
     private let lock = NSLock()
-    /// 1 : dossier présent dans le Finder, 0 : absent, -1 : pas encore su.
+    /// 1: folder present in Finder, 0: absent, -1: not known yet.
     private var folderState: Int32 = -1
 
     private var info: [String: Any] { Bundle.main.infoDictionary ?? [:] }
 
-    /// Pas de mises à jour sans clé publique ni flux, ni pour la version de
-    /// développement (.dev), qui ne doit pas se remplacer par une version publiée.
+    /// No updates without a public key and a feed, nor for the development build
+    /// (.dev), which must not replace itself with a published version.
     var updatesAvailable: Bool {
         let key = info["SUPublicEDKey"] as? String ?? ""
         let feed = info["SUFeedURL"] as? String ?? ""
@@ -39,9 +39,9 @@ final class HostServices: NSObject {
 
     var clientID: String { info["BDClientID"] as? String ?? "" }
 
-    // MARK: Dossier du Finder
+    // MARK: Finder folder
 
-    /// Dernier état connu ; il est redemandé à macOS à chaque appel, sans attendre.
+    /// Last known state; macOS is asked again on every call, without waiting.
     func currentFolderState() -> Int32 {
         NSFileProviderManager.getDomainsWithCompletionHandler { [weak self] domains, error in
             guard let self, error == nil else { return }
@@ -55,7 +55,7 @@ final class HostServices: NSObject {
         return folderState
     }
 
-    /// Ajoute ou retire le dossier et attend la réponse de macOS. Jamais depuis le fil principal.
+    /// Adds or removes the folder and waits for macOS to answer. Never call from the main thread.
     func setFolder(_ enabled: Bool) -> String? {
         let done = DispatchSemaphore(value: 0)
         var failure: String?
@@ -77,14 +77,14 @@ final class HostServices: NSObject {
         return failure
     }
 
-    /// Prévient le Finder qu'il y a du nouveau (sans effet si le dossier n'est pas activé).
+    /// Tells Finder that something changed (no effect while the folder is not enabled).
     func signal() {
         NSFileProviderManager(for: domain)?.signalEnumerator(for: .workingSet) { _ in }
     }
 
-    // MARK: Barre des menus et mises à jour
+    // MARK: Menu bar and updates
 
-    /// À appeler une fois l'app lancée, sur le fil principal.
+    /// Call once the app has launched, on the main thread.
     func ready() {
         if updatesAvailable {
             updater = SPUStandardUpdaterController(startingUpdater: true, updaterDelegate: nil, userDriverDelegate: nil)
@@ -95,18 +95,22 @@ final class HostServices: NSObject {
         summary.isEnabled = false
         menu.addItem(summary)
         menu.addItem(.separator())
-        menu.addItem(entry("Ouvrir BetterDrive", #selector(openWindow)))
-        menu.addItem(entry("Actualiser maintenant", #selector(refreshNow)))
-        let updates = entry("Rechercher des mises à jour…", #selector(checkUpdates))
+        // Titles come from the window, in its language: see setMenuLabels.
+        let open = entry(labels[0], #selector(openWindow))
+        let refresh = entry(labels[1], #selector(refreshNow))
+        let updates = entry(labels[2], #selector(checkUpdates))
         updates.isEnabled = updatesAvailable
+        let quit = entry(labels[3], #selector(quit))
+        menu.addItem(open)
+        menu.addItem(refresh)
         menu.addItem(updates)
         menu.addItem(.separator())
-        menu.addItem(entry("Quitter BetterDrive", #selector(quit)))
+        menu.addItem(quit)
+        actionItems = [open, refresh, updates, quit]
         menu.autoenablesItems = false
         item.menu = menu
         statusItem = item
         summaryItem = summary
-        updatesItem = updates
         setMenu(summary: "BetterDrive", alert: false)
     }
 
@@ -116,8 +120,16 @@ final class HostServices: NSObject {
         return item
     }
 
-    /// Icône propre à BetterDrive (nuage plein et double chevron), en image modèle :
-    /// macOS la teinte selon la barre des menus claire ou sombre.
+    /// Titles of the menu entries: open, refresh, check for updates, quit.
+    private var labels = ["Open BetterDrive", "Refresh now", "Check for updates…", "Quit BetterDrive"]
+
+    func setMenuLabels(_ titles: [String]) {
+        labels = titles
+        for (item, title) in zip(actionItems, titles) { item.title = title }
+    }
+
+    /// BetterDrive's own icon (filled cloud with a double chevron), as a template
+    /// image: macOS tints it for a light or dark menu bar.
     func setMenu(summary: String, alert: Bool) {
         summaryItem?.title = summary
         let image = NSImage(named: alert ? "MenuIconAlert" : "MenuIcon")
@@ -137,9 +149,9 @@ final class HostServices: NSObject {
 
     @objc private func quit() { NSApp.terminate(nil) }
 
-    // MARK: Ouverture de session
+    // MARK: Launch at login
 
-    /// -1 : lire seulement ; 0 ou 1 : régler. Renvoie l'état en vigueur, ou -2 si macOS refuse.
+    /// -1: read only; 0 or 1: set. Returns the state in force, or -2 if macOS refuses.
     func loginItem(_ action: Int32) -> Int32 {
         if action >= 0 {
             do {
@@ -156,8 +168,8 @@ private func onMain(_ work: @escaping () -> Void) {
     if Thread.isMainThread { work() } else { DispatchQueue.main.async(execute: work) }
 }
 
-// MARK: Fonctions C appelées par la fenêtre (crates/bd-app/src/mac.rs)
-// Les chaînes renvoyées sont allouées par strdup : la fenêtre les libère.
+// MARK: C functions called by the window (crates/bd-app/src/mac.rs)
+// Returned strings are allocated with strdup: the window frees them.
 
 @_cdecl("bd_host_data_dir")
 func bd_host_data_dir() -> UnsafeMutablePointer<CChar>? {
@@ -197,6 +209,15 @@ func bd_host_login_item(_ action: Int32) -> Int32 { HostServices.shared.loginIte
 func bd_host_menu(_ summary: UnsafePointer<CChar>, _ alert: Int32) {
     let text = String(cString: summary)
     onMain { HostServices.shared.setMenu(summary: text, alert: alert != 0) }
+}
+
+@_cdecl("bd_host_menu_labels")
+func bd_host_menu_labels(
+    _ show: UnsafePointer<CChar>, _ refresh: UnsafePointer<CChar>,
+    _ updates: UnsafePointer<CChar>, _ quit: UnsafePointer<CChar>
+) {
+    let titles = [show, refresh, updates, quit].map { String(cString: $0) }
+    onMain { HostServices.shared.setMenuLabels(titles) }
 }
 
 @_cdecl("bd_host_ready")

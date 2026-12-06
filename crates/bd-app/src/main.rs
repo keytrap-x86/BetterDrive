@@ -1,7 +1,8 @@
-//! La fenêtre seule, pour le développement (aucun service du système derrière).
+//! The window alone, for development (no system services behind it).
 //!
-//!   betterdrive-app --demo          état d'exemple, sans moteur
-//!   BD_DATA=dossier betterdrive-app données de la ligne de commande
+//!   betterdrive-app --demo            sample state, no engine
+//!   BD_DATA=folder betterdrive-app    data folder of the command-line tool
+//!   BD_LANG=fr BD_THEME=dark          force a language or an appearance
 
 use std::path::PathBuf;
 use std::sync::Arc;

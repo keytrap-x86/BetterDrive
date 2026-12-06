@@ -1,3 +1,3 @@
 #import "betterdrive.h"
-// Fenêtre de l'app (GPUI) : utilisée par l'app seulement.
+// App window (GPUI): used by the app only.
 #import "bd_app.h"

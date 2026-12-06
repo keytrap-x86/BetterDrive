@@ -1,41 +1,52 @@
-//! Ce que la fenêtre demande au système. Chaque plateforme fournit le sien ;
-//! la fenêtre elle-même ne connaît ni le Finder ni l'Explorateur.
+//! What the window asks of the system. Each platform provides its own; the
+//! window itself knows neither Finder nor Explorer.
 
 use std::path::PathBuf;
 
+/// Titles of the menu bar (tray) menu, already translated.
+pub struct MenuLabels {
+    pub show: String,
+    pub refresh: String,
+    pub updates: String,
+    pub quit: String,
+}
+
 pub trait Host: Send + Sync + 'static {
-    /// Dossier des données, partagé avec l'extension du gestionnaire de fichiers.
+    /// Data folder, shared with the file manager extension.
     fn data_dir(&self) -> Result<PathBuf, String>;
-    /// Identifiant de l'application chez Microsoft (public).
+    /// Application ID at Microsoft (public).
     fn client_id(&self) -> String;
     fn version(&self) -> String;
+    /// Name of the system's file manager, as shown to the person.
+    fn file_manager(&self) -> &'static str;
 
-    /// Le dossier BetterDrive est-il présent dans le gestionnaire de fichiers ?
-    /// `None` : on ne sait pas.
+    /// Is the BetterDrive folder present in the file manager? `None`: unknown.
     fn folder_enabled(&self) -> Option<bool>;
-    /// Ajoute ou retire le dossier. Peut attendre : jamais depuis le fil principal.
+    /// Adds or removes the folder. May wait: never call from the main thread.
     fn set_folder(&self, enabled: bool) -> Result<(), String>;
-    /// Prévient le gestionnaire de fichiers qu'il y a du nouveau.
+    /// Tells the file manager that something changed.
     fn signal(&self);
 
     fn updates_available(&self) -> bool;
     fn check_updates(&self);
 
     fn launch_at_login(&self) -> bool;
-    /// Renvoie l'état réellement en vigueur après la demande.
+    /// Returns the state actually in force after the request.
     fn set_launch_at_login(&self, wanted: bool) -> Result<bool, String>;
 
-    /// Met à jour l'icône de la barre des menus (résumé, et alerte s'il y a des refus).
+    /// Updates the menu bar icon: summary line, and alert state when writes were refused.
     fn set_menu(&self, summary: &str, alert: bool);
-    /// L'app est lancée : le système peut installer son icône de barre des menus.
+    /// Sets the titles of the menu bar menu (at launch and when the language changes).
+    fn set_menu_labels(&self, _labels: &MenuLabels) {}
+    /// The app has launched: the system can install its menu bar icon.
     fn ready(&self) {}
-    /// Faut-il quitter quand la fenêtre se ferme ? Non là où l'app vit dans la barre des menus.
+    /// Quit when the window closes? Not where the app lives in the menu bar.
     fn quit_on_close(&self) -> bool {
         false
     }
 }
 
-/// Hôte sans système derrière lui : pour lancer la fenêtre seule, en développement.
+/// Host with no system behind it: runs the window alone, for development.
 pub struct StubHost {
     pub data_dir: PathBuf,
 }
@@ -49,13 +60,22 @@ impl Host for StubHost {
         std::env::var("BD_CLIENT_ID").unwrap_or_default()
     }
     fn version(&self) -> String {
-        format!("{} (développement)", env!("CARGO_PKG_VERSION"))
+        format!("{} (dev)", env!("CARGO_PKG_VERSION"))
+    }
+    fn file_manager(&self) -> &'static str {
+        if cfg!(target_os = "windows") {
+            "Explorer"
+        } else if cfg!(target_os = "macos") {
+            "Finder"
+        } else {
+            "Files"
+        }
     }
     fn folder_enabled(&self) -> Option<bool> {
         None
     }
     fn set_folder(&self, _: bool) -> Result<(), String> {
-        Err("le dossier n'existe que dans l'app installée".into())
+        Err(rust_i18n::t!("error.folder_unavailable").into_owned())
     }
     fn signal(&self) {}
     fn updates_available(&self) -> bool {
@@ -66,7 +86,7 @@ impl Host for StubHost {
         false
     }
     fn set_launch_at_login(&self, _: bool) -> Result<bool, String> {
-        Err("réglage indisponible hors de l'app installée".into())
+        Err(rust_i18n::t!("error.login_item").into_owned())
     }
     fn set_menu(&self, _: &str, _: bool) {}
     fn quit_on_close(&self) -> bool {

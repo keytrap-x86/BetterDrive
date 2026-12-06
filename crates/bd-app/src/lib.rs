@@ -1,9 +1,11 @@
-//! Fenêtre de BetterDrive, en GPUI (GPUI Kit). Le moteur est appelé directement ;
-//! les services du système passent par [`Host`].
+//! BetterDrive window, written with GPUI (GPUI Kit). The engine is called
+//! directly; system services go through [`Host`].
 
 mod host;
+mod i18n;
 #[cfg(all(target_os = "macos", feature = "mac-host"))]
 mod mac;
+mod settings;
 mod state;
 mod view;
 
@@ -12,18 +14,23 @@ use std::sync::{Arc, OnceLock};
 
 use futures::channel::mpsc::{unbounded, UnboundedSender};
 use futures::StreamExt as _;
+use gpui_kit::component::{Theme, ThemeMode};
 use gpui_kit::{
     actions, px, size, AnyWindowHandle, App, AppContext as _, AssetSource, AsyncApp, Bounds, Entity, Global, KeyBinding,
-    Menu, MenuItem, SharedString, TitlebarOptions, WindowBounds, WindowOptions,
+    Menu, MenuItem, SharedString, TitlebarOptions, Window, WindowBounds, WindowOptions,
 };
+use rust_i18n::t;
 
-pub use host::{Host, StubHost};
+pub use host::{Host, MenuLabels, StubHost};
+use settings::Appearance;
 use state::AppState;
 use view::MainView;
 
+rust_i18n::i18n!("locales", fallback = "en");
+
 actions!(betterdrive, [Quit, ShowMain]);
 
-/// Commandes envoyées à l'app depuis l'extérieur de la fenêtre (barre des menus).
+/// Commands sent to the app from outside the window (menu bar).
 #[derive(Clone, Copy, Debug)]
 pub enum Command {
     ShowWindow,
@@ -32,14 +39,14 @@ pub enum Command {
 
 static COMMANDS: OnceLock<UnboundedSender<Command>> = OnceLock::new();
 
-/// Envoie une commande à l'app en cours. Sans effet si elle n'est pas lancée.
+/// Sends a command to the running app. Does nothing if it has not launched.
 pub fn send(command: Command) {
     if let Some(sender) = COMMANDS.get() {
         let _ = sender.unbounded_send(command);
     }
 }
 
-/// Les icônes de GPUI Kit, plus les images propres à BetterDrive (`bd/…`).
+/// GPUI Kit's icons, plus BetterDrive's own images (`bd/…`).
 struct Assets;
 
 impl AssetSource for Assets {
@@ -61,6 +68,15 @@ struct Shell {
 
 impl Global for Shell {}
 
+/// Applies the appearance choice: light, dark, or whatever the system uses now.
+pub(crate) fn apply_appearance(appearance: Appearance, window: Option<&mut Window>, cx: &mut App) {
+    match appearance {
+        Appearance::System => Theme::sync_system_appearance(window, cx),
+        Appearance::Light => Theme::change(ThemeMode::Light, window, cx),
+        Appearance::Dark => Theme::change(ThemeMode::Dark, window, cx),
+    }
+}
+
 fn show_window(cx: &mut App) {
     let shell = cx.global::<Shell>();
     let state = shell.state.clone();
@@ -71,7 +87,7 @@ fn show_window(cx: &mut App) {
         }
     }
     let options = WindowOptions {
-        window_bounds: Some(WindowBounds::Windowed(Bounds::centered(None, size(px(720.), px(700.)), cx))),
+        window_bounds: Some(WindowBounds::Windowed(Bounds::centered(None, size(px(720.), px(760.)), cx))),
         window_min_size: Some(size(px(620.), px(480.))),
         titlebar: Some(TitlebarOptions { title: Some("BetterDrive".into()), ..Default::default() }),
         ..Default::default()
@@ -82,14 +98,14 @@ fn show_window(cx: &mut App) {
             cx.global_mut::<Shell>().window = Some(window);
             cx.activate(true);
         }
-        Err(e) => eprintln!("BetterDrive : fenêtre impossible à ouvrir : {e}"),
+        Err(e) => eprintln!("BetterDrive: cannot open the window: {e}"),
     }
 }
 
-/// Lance l'app et ne revient qu'à sa fermeture. `demo` : état d'exemple, sans moteur.
+/// Runs the app; returns only when it quits. `demo`: sample state, no engine.
 pub fn run(host: Arc<dyn Host>, demo: bool) {
     let app = gpui_kit::application().with_assets(Assets);
-    // Clic sur l'icône du Dock alors que la fenêtre est fermée.
+    // Click on the Dock icon while the window is closed.
     app.on_reopen(show_window);
     app.run(move |cx| {
         gpui_kit::init(cx);
@@ -111,14 +127,14 @@ pub fn run(host: Arc<dyn Host>, demo: bool) {
         })
         .detach();
 
-        // Menu de l'app et raccourcis habituels.
+        // App menu and the usual shortcuts.
         cx.on_action(|_: &Quit, cx| cx.quit());
         cx.on_action(|_: &ShowMain, cx| show_window(cx));
         cx.bind_keys([KeyBinding::new("cmd-q", Quit, None), KeyBinding::new("cmd-0", ShowMain, None)]);
         cx.set_menus(vec![Menu::new("BetterDrive").items([
-            MenuItem::action("Ouvrir BetterDrive", ShowMain),
+            MenuItem::action(t!("menu.show").into_owned(), ShowMain),
             MenuItem::separator(),
-            MenuItem::action("Quitter BetterDrive", Quit),
+            MenuItem::action(t!("menu.quit").into_owned(), Quit),
         ])]);
 
         if host.quit_on_close() {

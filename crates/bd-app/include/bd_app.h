@@ -1,11 +1,11 @@
-// Fenêtre de BetterDrive (GPUI), côté app macOS.
+// BetterDrive window (GPUI), as seen from the macOS app.
 #ifndef BD_APP_H
 #define BD_APP_H
 #include <stdint.h>
 
-// Lance l'app : ne revient qu'à la fermeture. À appeler depuis le fil principal.
+// Runs the app; returns only when it quits. Call from the main thread.
 void bd_app_main(void);
-// Commande venue de la barre des menus : 0 = montrer la fenêtre, 1 = actualiser.
+// Command from the menu bar: 0 = show the window, 1 = refresh.
 void bd_app_command(int32_t command);
 
 #endif
