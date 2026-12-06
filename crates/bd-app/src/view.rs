@@ -32,6 +32,7 @@ const ISSUES_URL: &str = "https://github.com/keytrap-x86/BetterDrive/issues";
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Page {
     Sync,
+    Activity,
     Account,
     Notifications,
     General,
@@ -271,6 +272,7 @@ impl MainView {
         let settings = state.read(cx).settings.clone();
         crate::apply_appearance(settings.appearance, Some(window), cx);
         let page = match std::env::var("BD_PAGE").as_deref() {
+            Ok("activity") => Page::Activity,
             Ok("account") => Page::Account,
             Ok("notifications") => Page::Notifications,
             Ok("general") => Page::General,
@@ -328,6 +330,21 @@ impl MainView {
                 match (&state.last_sync, state.is_idle()) {
                     _ if state.prefs.paused && !state.busy && !state.status.failed => {
                         Some(text(t!("sync.paused_detail")))
+                    }
+                    // Which files, not how many.
+                    (_, true) if state.activity.running.iter().any(|task| !task.what.is_empty()) => {
+                        let named: Vec<&str> = state
+                            .activity
+                            .running
+                            .iter()
+                            .filter(|task| !task.what.is_empty())
+                            .map(|task| task.what.rsplit('/').next().unwrap_or(&task.what))
+                            .collect();
+                        Some(text(if named.len() == 1 {
+                            t!("activity.summary", what = named[0])
+                        } else {
+                            t!("activity.summary_more", what = named[0], count = named.len() - 1)
+                        }))
                     }
                     (Some(at), true) => Some(text(t!("menu.up_to_date", time = at))),
                     (None, true) => None,
@@ -660,6 +677,13 @@ impl MainView {
                 IconName::RefreshCw,
                 text(t!("page.sync")),
                 alert,
+            ))
+            .child(item(
+                "nav-activity",
+                Page::Activity,
+                IconName::Activity,
+                text(t!("page.activity")),
+                false,
             ))
             .child(item(
                 "nav-account",
@@ -1067,6 +1091,214 @@ impl MainView {
             );
         sections.push(section(heading(text(t!("writes.title")), palette), writes).into_any_element());
         sections
+    }
+
+    /// What is in progress, file by file, and what happened lately.
+    fn page_activity(&mut self, palette: Palette, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        use bd_activity::{Kind, Outcome, Wait};
+        let state = self.state.read(cx);
+        let activity = state.activity.clone();
+        let paused = state.prefs.paused;
+        let icon_of = |kind: Kind| match kind {
+            Kind::Download => IconName::ArrowDown,
+            Kind::Upload => IconName::ArrowUp,
+            Kind::CreateFolder => IconName::Folder,
+            Kind::Move => IconName::Replace,
+            Kind::Delete | Kind::RemoteDeleted => IconName::Trash,
+            Kind::Read | Kind::Remote => IconName::RefreshCw,
+            Kind::Throttled => IconName::Timer,
+        };
+
+        let mut now = card(palette);
+        let mut lines = 0;
+        let mut add = |card: Div, line: AnyElement| {
+            lines += 1;
+            if lines > 1 {
+                card.child(divider(palette)).child(line)
+            } else {
+                card.child(line)
+            }
+        };
+        if paused {
+            now = add(
+                now,
+                tinted_row(
+                    IconName::Pause,
+                    palette.warning,
+                    text(t!("hero.paused")),
+                    detail(text(t!("sync.paused_detail")), palette.muted),
+                    palette,
+                )
+                .into_any_element(),
+            );
+        }
+        if let Some((why, seconds)) = activity.waiting {
+            let (title, explanation) = match why {
+                Wait::Throttled => (
+                    t!("activity.throttled"),
+                    t!("activity.throttled_detail", seconds = seconds),
+                ),
+                Wait::Network => (t!("activity.network"), t!("activity.network_detail", seconds = seconds)),
+            };
+            now = add(
+                now,
+                tinted_row(
+                    IconName::Timer,
+                    palette.warning,
+                    text(title),
+                    detail(text(explanation), palette.muted),
+                    palette,
+                )
+                .into_any_element(),
+            );
+        }
+        for task in &activity.running {
+            let how_far = match task.kind {
+                Kind::Read => t!(
+                    "activity.read_progress",
+                    items = crate::state::group_thousands(task.done)
+                ),
+                Kind::Download | Kind::Upload if task.total > 0 => t!(
+                    "activity.bytes_progress",
+                    done = human_size(task.done),
+                    total = human_size(task.total)
+                ),
+                _ => "".into(),
+            };
+            let doing = match task.kind {
+                Kind::Download => t!("activity.downloading"),
+                Kind::Upload => t!("activity.uploading"),
+                Kind::CreateFolder => t!("activity.creating_folder"),
+                Kind::Move => t!("activity.moving"),
+                Kind::Delete => t!("activity.deleting"),
+                _ => t!("activity.reading"),
+            };
+            let explanation = if how_far.is_empty() {
+                doing.into_owned()
+            } else {
+                format!("{doing} · {how_far}")
+            };
+            let title = if task.what.is_empty() {
+                text(t!("activity.file_list"))
+            } else {
+                SharedString::from(task.what.clone())
+            };
+            let mut line = v_flex().child(row(
+                icon_of(task.kind),
+                title,
+                detail(explanation, palette.muted),
+                palette,
+            ));
+            if task.total > 0 && matches!(task.kind, Kind::Download | Kind::Upload) {
+                line = line.child(
+                    div().pl(px(58.)).pr_4().pb_3().child(
+                        Progress::new(SharedString::from(format!("task-{}", task.id)))
+                            .value(task.done as f32 / task.total as f32 * 100.)
+                            .color(palette.primary),
+                    ),
+                );
+            }
+            now = add(now, line.into_any_element());
+        }
+        if lines == 0 {
+            now = now.child(
+                div()
+                    .px_4()
+                    .py_3()
+                    .text_sm()
+                    .text_color(palette.muted)
+                    .child(text(t!("activity.idle"))),
+            );
+        }
+
+        let today = chrono::Local::now().date_naive();
+        let mut recent = card(palette);
+        for (index, past) in activity.recent.iter().take(120).enumerate() {
+            let when = chrono::DateTime::from_timestamp(past.time as i64, 0)
+                .map(|t| t.with_timezone(&chrono::Local))
+                .map(|t| {
+                    if t.date_naive() == today {
+                        t.format("%H:%M").to_string()
+                    } else {
+                        t.format("%d/%m %H:%M").to_string()
+                    }
+                })
+                .unwrap_or_default();
+            let said = match (past.outcome, past.kind) {
+                (Outcome::Failed, Kind::Download) => t!("activity.download_failed"),
+                (Outcome::Failed, _) => t!("activity.failed"),
+                (Outcome::Refused, _) => t!("activity.refused"),
+                (_, Kind::Download) => t!("activity.downloaded", size = human_size(past.amount)),
+                (_, Kind::Upload) => t!("activity.uploaded", size = human_size(past.amount)),
+                (_, Kind::CreateFolder) => t!("activity.folder_created"),
+                (_, Kind::Move) => t!("activity.moved"),
+                (_, Kind::Delete) => t!("activity.deleted"),
+                (_, Kind::Remote) => t!("activity.remote"),
+                (_, Kind::RemoteDeleted) => t!("activity.remote_deleted"),
+                (_, Kind::Read) => t!("activity.read", items = crate::state::group_thousands(past.amount)),
+                (_, Kind::Throttled) => t!("activity.was_throttled", seconds = past.amount),
+            };
+            let wrong = past.outcome != Outcome::Done;
+            let said = if wrong && !past.reason.is_empty() {
+                format!("{said} · {}", past.reason)
+            } else {
+                said.into_owned()
+            };
+            let tint = if wrong { palette.danger } else { palette.muted };
+            recent = recent.when(index > 0, |card| card.child(divider(palette))).child(
+                h_flex()
+                    .px_4()
+                    .py_2()
+                    .gap_3()
+                    .items_start()
+                    .child(
+                        div()
+                            .w(px(74.))
+                            .flex_none()
+                            .text_xs()
+                            .font_family("monospace")
+                            .text_color(palette.muted)
+                            .mt_0p5()
+                            .child(when),
+                    )
+                    .child(Icon::new(icon_of(past.kind)).small().text_color(tint).mt_0p5())
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .when(!past.what.is_empty(), |column| {
+                                column.child(div().text_sm().child(SharedString::from(past.what.clone())))
+                            })
+                            .child(div().text_xs().text_color(tint).child(said)),
+                    ),
+            );
+        }
+        if activity.recent.is_empty() {
+            recent = recent.child(
+                div()
+                    .px_4()
+                    .py_3()
+                    .text_sm()
+                    .text_color(palette.muted)
+                    .child(text(t!("activity.nothing_yet"))),
+            );
+        }
+        let recent_heading = heading(text(t!("activity.recent")), palette).justify_between().when(
+            !activity.recent.is_empty(),
+            |heading| {
+                heading.child(
+                    Button::new("activity-clear")
+                        .ghost()
+                        .xsmall()
+                        .label(text(t!("refusals.clear")))
+                        .on_click(cx.listener(|this, _, _, cx| this.state.update(cx, |s, cx| s.clear_activity(cx)))),
+                )
+            },
+        );
+        vec![
+            section(heading(text(t!("activity.now")), palette), now).into_any_element(),
+            section(recent_heading, recent).into_any_element(),
+        ]
     }
 
     fn page_account(&mut self, palette: Palette, cx: &mut Context<Self>) -> Vec<AnyElement> {
@@ -1514,6 +1746,7 @@ impl Render for MainView {
         } else {
             let (title, sections) = match self.page {
                 Page::Sync => (t!("page.sync"), self.page_sync(palette, cx)),
+                Page::Activity => (t!("page.activity"), self.page_activity(palette, cx)),
                 Page::Account => (t!("page.account"), self.page_account(palette, cx)),
                 Page::Notifications => (t!("page.notifications"), self.page_notifications(palette, cx)),
                 Page::General => (t!("page.general"), self.page_general(palette, cx)),

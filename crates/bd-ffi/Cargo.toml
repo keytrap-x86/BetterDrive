@@ -8,6 +8,7 @@ license.workspace = true
 crate-type = ["staticlib", "rlib"]
 
 [dependencies]
+bd-activity.workspace = true
 bd-model.workspace = true
 bd-store.workspace = true
 bd-graph.workspace = true

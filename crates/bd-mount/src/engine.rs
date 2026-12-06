@@ -179,6 +179,8 @@ struct Drive {
     /// Code of the last refusal, for the journal line written when the
     /// adapter reports what was refused.
     last_code: Mutex<&'static str>,
+    /// The file whose content was last asked for: identifier, path, size.
+    downloading: Mutex<(String, String, u64)>,
 }
 
 impl Drive {
@@ -216,14 +218,68 @@ impl Drive {
         guard.check(op).map_err(|e| self.fail(e))
     }
 
+    /// Path and size of a file being downloaded. Its pieces are asked one
+    /// by one: the answer is kept for the next piece.
+    fn file(&self, id: &str) -> (String, u64) {
+        let mut last = self.downloading.lock().unwrap_or_else(|p| p.into_inner());
+        if last.0 != id {
+            let size = self
+                .locked()
+                .ok()
+                .and_then(|p| p.item(id).ok().flatten())
+                .map_or(0, |item| item.size);
+            *last = (id.to_owned(), self.path_of(id), size);
+        }
+        (last.1.clone(), last.2)
+    }
+
+    /// The path of an item in OneDrive, for the person to read.
+    fn path_of(&self, id: &str) -> String {
+        let path = self
+            .locked()
+            .ok()
+            .and_then(|p| p.store().path_of(self.drive_id, id).ok().flatten());
+        path.unwrap_or_else(|| id.to_owned())
+    }
+
+    fn path_in(&self, parent: &str, name: &str) -> String {
+        if parent == self.root_id {
+            return name.to_owned();
+        }
+        format!("{}/{name}", self.path_of(parent))
+    }
+
+    /// What a change is, in the words of the activity list.
+    /// What a change is, in the words of the activity list: kind, path,
+    /// size, and the file whose bytes are sent.
+    fn describe(&self, op: &Op) -> (bd_activity::Kind, String, u64, String) {
+        use bd_activity::Kind;
+        let size = |src: &Path| std::fs::metadata(src).map_or(0, |m| m.len());
+        let key = |src: &Path| src.to_string_lossy().into_owned();
+        match op {
+            Op::CreateFolder { parent, name } => (Kind::CreateFolder, self.path_in(parent, name), 0, String::new()),
+            Op::CreateFile { parent, name, src } => (Kind::Upload, self.path_in(parent, name), size(src), key(src)),
+            Op::Replace { id, src, .. } => (Kind::Upload, self.path_of(id), size(src), key(src)),
+            Op::Move { parent, name, .. } => (Kind::Move, self.path_in(parent, name), 0, String::new()),
+            Op::Delete { id } => (Kind::Delete, self.path_of(id), 0, String::new()),
+        }
+    }
+
     /// Checks, sends to OneDrive, records what OneDrive did.
     fn send(&self, op: Op) -> Result<Option<Entry>, String> {
+        let (kind, what, total, key) = self.describe(&op);
         let plan = self.check(op)?;
+        let doing = bd_activity::begin(kind, &what, total).keyed(&key);
         // The lock is not held during the network call.
-        let done = self
-            .runtime
-            .block_on(plan.run(&mut self.graph.clone()))
-            .map_err(|e| self.fail(e))?;
+        let done = match self.runtime.block_on(plan.run(&mut self.graph.clone())) {
+            Ok(done) => done,
+            Err(e) => {
+                let reason = self.fail(e);
+                doing.failed(&reason);
+                return Err(reason);
+            }
+        };
+        doing.done();
         let scope = self.scope();
         let provider = self.locked()?;
         let guard = Guard {
@@ -279,9 +335,24 @@ impl Source for Drive {
 
     fn read(&self, file_id: &str, offset: u64, len: u64) -> Result<Vec<u8>, String> {
         // Called from one of Windows' threads, never from the runtime's.
-        self.runtime
-            .block_on(self.graph.download_range(file_id, offset, len))
-            .map_err(|e| e.to_string())
+        let (what, size) = self.file(file_id);
+        match self.runtime.block_on(self.graph.download_range(file_id, offset, len)) {
+            Ok(bytes) => {
+                bd_activity::downloaded(file_id, &what, bytes.len() as u64, size);
+                Ok(bytes)
+            }
+            Err(e) => {
+                let reason = e.to_string();
+                bd_activity::note(
+                    bd_activity::Kind::Download,
+                    &what,
+                    bd_activity::Outcome::Failed,
+                    0,
+                    &reason,
+                );
+                Err(reason)
+            }
+        }
     }
 
     fn check_delete(&self, id: &str) -> Result<(), String> {
@@ -378,6 +449,16 @@ impl Source for Drive {
         let code = std::mem::replace(&mut *self.last_code.lock().unwrap(), "internal");
         // System and temporary files do not deserve an alert.
         if code != "ignored" {
+            let kind = match action {
+                "delete" => bd_activity::Kind::Delete,
+                "move" | "rename" => bd_activity::Kind::Move,
+                "create_folder" => bd_activity::Kind::CreateFolder,
+                _ => bd_activity::Kind::Upload,
+            };
+            // Changes that only wait (no network…) were already told as failed.
+            if !matches!(code, "network" | "not_signed_in" | "internal") {
+                bd_activity::note(kind, what, bd_activity::Outcome::Refused, 0, reason);
+            }
             bd_ffi::append_refusal(&self.data_dir.join(bd_ffi::REFUSALS_FILE), action, what, code, reason);
         }
         (self.on_event)(Event::Refused {
@@ -472,6 +553,7 @@ fn prepare(config: &Config) -> Result<(Arc<Drive>, Mounted, Store, GraphClient, 
         data_dir: config.data_dir.clone(),
         on_event: config.on_event.clone(),
         last_code: Mutex::new("internal"),
+        downloading: Mutex::new(Default::default()),
     });
     #[cfg(windows)]
     let mounted = bd_cloudfiles::mount(

@@ -159,6 +159,8 @@ pub struct AppState {
     /// Folder where writes are allowed (`None`: read-only everywhere).
     pub write_scope: Option<SharedString>,
     pub refusals: Vec<Refusal>,
+    /// What is in progress and what happened lately.
+    pub activity: bd_activity::Snapshot,
     pub folder_enabled: Option<bool>,
     /// The folder's name in the file manager; `None` where it cannot be chosen.
     pub folder_name: Option<SharedString>,
@@ -203,8 +205,76 @@ fn now() -> SharedString {
     chrono::Local::now().format("%H:%M:%S").to_string().into()
 }
 
+/// What the activity page shows in the demo window.
+fn demo_activity() -> bd_activity::Snapshot {
+    use bd_activity::{Kind, Outcome, Past, Running, Snapshot, Wait};
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let past = |ago: u64, kind, what: &str, outcome, amount, reason: &str| Past {
+        time: now - ago,
+        kind,
+        what: what.into(),
+        outcome,
+        amount,
+        reason: reason.into(),
+    };
+    Snapshot {
+        running: vec![
+            Running {
+                id: 1,
+                kind: Kind::Upload,
+                what: "Projects/Budget 2027.xlsx".into(),
+                done: 3_400_000,
+                total: 12_600_000,
+                seconds: 4,
+            },
+            Running {
+                id: 2,
+                kind: Kind::Download,
+                what: "Photos/Lisbon/IMG_2041.jpg".into(),
+                done: 1_100_000,
+                total: 4_800_000,
+                seconds: 1,
+            },
+        ],
+        waiting: Some((Wait::Throttled, 28)),
+        recent: vec![
+            past(40, Kind::Upload, "Projects/Notes.md", Outcome::Done, 18_400, ""),
+            past(95, Kind::Remote, "Shared/Planning.docx", Outcome::Done, 0, ""),
+            past(130, Kind::Throttled, "", Outcome::Done, 30, ""),
+            past(
+                300,
+                Kind::Upload,
+                "Projects/report?.txt",
+                Outcome::Refused,
+                0,
+                "name not allowed by OneDrive",
+            ),
+            past(
+                900,
+                Kind::Move,
+                "Projects/Archive/Budget 2026.xlsx",
+                Outcome::Done,
+                0,
+                "",
+            ),
+            past(
+                4000,
+                Kind::Download,
+                "Photos/Lisbon/IMG_2040.jpg",
+                Outcome::Done,
+                5_200_000,
+                "",
+            ),
+            past(4100, Kind::RemoteDeleted, "Shared/Old draft.docx", Outcome::Done, 0, ""),
+            past(90_000, Kind::Read, "", Outcome::Done, 66_923, ""),
+        ],
+    }
+}
+
 /// 12345 → "12,345" in English, "12 345" in French.
-fn group_thousands(n: u64) -> String {
+pub fn group_thousands(n: u64) -> String {
     let separator = t!("number.thousands");
     let digits = n.to_string();
     let mut out = String::new();
@@ -257,6 +327,7 @@ impl AppState {
             last_sync: None,
             write_scope: None,
             refusals: Vec::new(),
+            activity: bd_activity::snapshot(),
             folder_enabled: host.folder_enabled(),
             folder_name: host.folder_name().map(Into::into),
             launch_at_login: host.launch_at_login(),
@@ -309,6 +380,22 @@ impl AppState {
             })
             .detach();
         }
+
+        // What the engine is doing, as it happens.
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| loop {
+            cx.background_executor().timer(Duration::from_secs(1)).await;
+            let seen = this.update(cx, |this, cx| {
+                let activity = bd_activity::snapshot();
+                if activity != this.activity {
+                    this.activity = activity;
+                    cx.notify();
+                }
+            });
+            if seen.is_err() {
+                break;
+            }
+        })
+        .detach();
 
         // Automatic read of OneDrive every 10 seconds, window open or not.
         cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| loop {
@@ -415,6 +502,7 @@ impl AppState {
                 refusal("2", "01:20:11", "create_file", "report?.txt", "bad_name"),
                 refusal("1", "01:19:02", "move", "Notes", "out_of_scope"),
             ],
+            activity: demo_activity(),
             folder_enabled: Some(true),
             folder_name: host.folder_name().map(Into::into),
             launch_at_login: false,
@@ -992,6 +1080,12 @@ impl AppState {
                 t!("status.setup_done").into_owned()
             },
         );
+    }
+
+    pub fn clear_activity(&mut self, cx: &mut Context<Self>) {
+        bd_activity::clear();
+        self.activity.recent.clear();
+        cx.notify();
     }
 
     /// Gives the folder another name in the file manager.

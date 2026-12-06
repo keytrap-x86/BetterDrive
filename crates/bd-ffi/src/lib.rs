@@ -233,6 +233,7 @@ impl Bridge {
             },
             None => Inner::NoAccount(store),
         };
+        bd_activity::open(data_dir);
         Ok(Self {
             inner: Mutex::new(inner),
             runtime,
@@ -445,16 +446,29 @@ impl Bridge {
                 let Inner::Ready { provider, drive } = &mut *inner else {
                     return Err(Failure::new("not_signed_in", "no account signed in"));
                 };
+                let before = provider.anchor().map_err(provider_failure)?;
+                // Shown as soon as something comes; the timed reads that find
+                // nothing stay out of the person's sight.
+                let mut doing: Option<bd_activity::Doing> = None;
                 let scan = self.runtime.block_on(bd_sync::observe_remote(
                     &mut graph,
                     provider.store_mut(),
                     *drive,
                     |scan| {
-                        self.reading
-                            .store(scan.upserted + scan.deleted, std::sync::atomic::Ordering::Relaxed);
+                        let items = scan.upserted + scan.deleted;
+                        self.reading.store(items, std::sync::atomic::Ordering::Relaxed);
+                        if items > 0 {
+                            doing
+                                .get_or_insert_with(|| bd_activity::begin(bd_activity::Kind::Read, "", 0))
+                                .at(items);
+                        }
                     },
                 ));
+                drop(doing);
                 self.reading.store(0, std::sync::atomic::Ordering::Relaxed);
+                if let Ok(scan) = &scan {
+                    tell_remote_changes(provider, *drive, before, scan.upserted + scan.deleted);
+                }
                 let scan = scan.map_err(|e| {
                     // A sign-in Microsoft no longer accepts is not a network problem.
                     if let bd_sync::SyncError::Graph(bd_graph::GraphError::Auth(
@@ -900,6 +914,31 @@ fn provider_failure(e: ProviderError) -> Failure {
     match e {
         ProviderError::NotEnumerated => Failure::new("not_enumerated", e),
         other => Failure::new("internal", other),
+    }
+}
+
+/// Says in the activity list what a read of OneDrive brought: each item by
+/// its path, or their number when there are many (the first read above all).
+fn tell_remote_changes(provider: &Provider, drive: i64, before: i64, items: u64) {
+    use bd_activity::{Kind, Outcome};
+    const NAMED: u32 = 40;
+    if items == 0 {
+        return;
+    }
+    let changes = match provider.changes_since(before, NAMED + 1) {
+        Ok(changes) if before > 0 && !changes.more => changes,
+        _ => return bd_activity::note(Kind::Read, "", Outcome::Done, items, ""),
+    };
+    let path = |id: &str| provider.store().path_of(drive, id).ok().flatten();
+    for item in &changes.updated {
+        if let Some(path) = path(&item.id).filter(|p| !p.is_empty()) {
+            bd_activity::remote(&path, false);
+        }
+    }
+    for id in &changes.deleted {
+        if let Some(path) = path(id).filter(|p| !p.is_empty()) {
+            bd_activity::remote(&path, true);
+        }
     }
 }
 

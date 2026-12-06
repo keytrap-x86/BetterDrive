@@ -114,7 +114,7 @@ struct Assets;
 // Icons the window uses beyond the default set of GPUI Kit.
 gpui_kit::assets::icon_assets!(
     ExtraIcons,
-    [UserRound, Timer, Lock, LockOpen, Power, SunMoon, Languages]
+    [UserRound, Timer, Lock, LockOpen, Power, SunMoon, Languages, Activity, Trash]
 );
 
 impl AssetSource for Assets {

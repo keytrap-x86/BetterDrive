@@ -191,6 +191,7 @@ impl GraphClient {
                 Ok(r) => r,
                 Err(e) if attempt < MAX_ATTEMPTS && (e.is_timeout() || e.is_connect()) => {
                     tracing::warn!(attempt, error = %e, "network error, retrying");
+                    bd_activity::waiting(bd_activity::Wait::Network, backoff);
                     tokio::time::sleep(backoff).await;
                     backoff = (backoff * 2).min(MAX_BACKOFF);
                     continue;
@@ -236,6 +237,8 @@ impl GraphClient {
                     wait_s = wait.as_secs(),
                     "Graph demande d'attendre"
                 );
+                // The person sees why nothing moves, and for how long.
+                bd_activity::waiting(bd_activity::Wait::Throttled, wait);
                 tokio::time::sleep(wait).await;
                 backoff = (backoff * 2).min(MAX_BACKOFF);
                 continue;
@@ -361,6 +364,7 @@ impl GraphClient {
                 }
             };
             offset += want as u64;
+            bd_activity::progress(&src.to_string_lossy(), offset);
             if offset >= size {
                 return Self::item_from(resp).await;
             }

@@ -37,6 +37,9 @@ independent open-source project, not affiliated with Microsoft.
 - **Safe by default.** Read-only until you open a folder for writing. A change
   outside that folder is refused before any network call, and listed in the
   window with its reason. Nothing is ever renamed behind your back.
+- **You see what happens.** The Activity page names each file being sent or
+  downloaded and how far it is, says when Microsoft asks to wait and for how
+  long, and keeps the list of what was done, refused or failed.
 - **Settings you expect.** Pause, excluded names and extensions, download and
   upload limits, choice of folders shown on this computer, storage gauge,
   unlink this computer, notifications, launch at sign-in.

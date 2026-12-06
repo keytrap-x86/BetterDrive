@@ -1,0 +1,13 @@
+[package]
+name = "bd-activity"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "What BetterDrive is doing and has done, for the person to see"
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+tempfile = "3"
