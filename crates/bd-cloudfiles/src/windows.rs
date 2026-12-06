@@ -18,6 +18,8 @@ use cloud_filter::utility::{FileTime, WriteAt as _};
 
 use crate::{chunks, mark, read_mark, Entry, Presentation, Refreshed, Source};
 
+/// Two refusals of the same change closer than this are one attempt.
+const REPEAT: std::time::Duration = std::time::Duration::from_secs(2);
 /// Set on a folder whose content Windows has not asked for yet.
 const FILE_ATTRIBUTE_RECALL_ON_OPEN: u32 = 0x0004_0000;
 /// `ERROR_FILE_EXISTS` and `ERROR_ALREADY_EXISTS`, as HRESULTs.
@@ -116,6 +118,7 @@ pub fn mount(
         own: Mutex::new(HashSet::new()),
         pending: Mutex::new(HashMap::new()),
         stale: AtomicBool::new(false),
+        last_refusal: Mutex::new(None),
     };
     let connection = Session::new().connect(path, filter).map_err(system("connecting to the folder"))?;
     Ok(Mount { connection, path: path.to_owned() })
@@ -226,6 +229,7 @@ struct Filter {
     /// Changes allowed and not yet reported as done, by item.
     pending: Mutex<HashMap<String, Pending>>,
     stale: AtomicBool,
+    last_refusal: Mutex<Option<(String, std::time::Instant)>>,
 }
 
 impl Filter {
@@ -253,7 +257,16 @@ impl Filter {
                 Ok(())
             }
             Err(reason) => {
-                self.source.refused(action, &Self::name_of(request), &reason);
+                // Windows often asks twice for one attempt: tell the source once.
+                let what = Self::name_of(request);
+                let key = format!("{action} {what}");
+                let mut last = self.last_refusal.lock().unwrap();
+                let repeated = last.as_ref().is_some_and(|(k, at)| *k == key && at.elapsed() < REPEAT);
+                *last = Some((key, std::time::Instant::now()));
+                drop(last);
+                if !repeated {
+                    self.source.refused(action, &what, &reason);
+                }
                 Err(CloudErrorKind::NotSupported)
             }
         }
