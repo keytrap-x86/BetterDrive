@@ -1,0 +1,41 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Symbole BetterDrive (nuage et double chevron) pour la barre latérale du Finder.
+     Même dessin que l'icône de la barre des menus, au format des symboles personnalisés. -->
+<svg version="1.1" xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="3300" height="2200">
+ <g id="Notes">
+  <rect height="2200" id="artboard" style="fill:white;opacity:1" width="3300" x="0" y="0"/>
+  <line style="fill:none;stroke:black;opacity:1;stroke-width:0.5;" x1="263" x2="3036" y1="292" y2="292"/>
+  <text style="stroke:none;fill:black;font-family:sans-serif;font-size:13;font-weight:bold;" transform="matrix(1 0 0 1 263 322)">Weight/Scale Variations</text>
+  <text style="stroke:none;fill:black;font-family:sans-serif;font-size:13;text-anchor:middle;" transform="matrix(1 0 0 1 1449.84 322)">Regular</text>
+  <text style="stroke:none;fill:black;font-family:sans-serif;font-size:13;" transform="matrix(1 0 0 1 263 726)">Small</text>
+  <text style="stroke:none;fill:black;font-family:sans-serif;font-size:13;" transform="matrix(1 0 0 1 263 1156)">Medium</text>
+  <text style="stroke:none;fill:black;font-family:sans-serif;font-size:13;" transform="matrix(1 0 0 1 263 1586)">Large</text>
+  <text id="template-version" style="stroke:none;fill:black;font-family:sans-serif;font-size:13;text-anchor:end;" transform="matrix(1 0 0 1 3036 1933)">Template v.2.0</text>
+  <text style="stroke:none;fill:black;font-family:sans-serif;font-size:13;text-anchor:end;" transform="matrix(1 0 0 1 3036 1969)">Typeset at 100 points</text>
+ </g>
+ <g id="Guides">
+  <line id="Baseline-S" style="fill:none;stroke:#27AAE1;opacity:1;stroke-width:0.5;" x1="263" x2="3036" y1="696" y2="696"/>
+  <line id="Capline-S" style="fill:none;stroke:#27AAE1;opacity:1;stroke-width:0.5;" x1="263" x2="3036" y1="625.541" y2="625.541"/>
+  <line id="left-margin-Regular-S" style="fill:none;stroke:#00AEEF;stroke-width:0.5;opacity:1.0;" x1="1391.3" x2="1391.3" y1="600.541" y2="721.000"/>
+  <line id="right-margin-Regular-S" style="fill:none;stroke:#00AEEF;stroke-width:0.5;opacity:1.0;" x1="1495.720" x2="1495.720" y1="600.541" y2="721.000"/>
+  <line id="Baseline-M" style="fill:none;stroke:#27AAE1;opacity:1;stroke-width:0.5;" x1="263" x2="3036" y1="1126" y2="1126"/>
+  <line id="Capline-M" style="fill:none;stroke:#27AAE1;opacity:1;stroke-width:0.5;" x1="263" x2="3036" y1="1055.541" y2="1055.541"/>
+  <line id="left-margin-Regular-M" style="fill:none;stroke:#00AEEF;stroke-width:0.5;opacity:1.0;" x1="1391.3" x2="1391.3" y1="1030.541" y2="1151.000"/>
+  <line id="right-margin-Regular-M" style="fill:none;stroke:#00AEEF;stroke-width:0.5;opacity:1.0;" x1="1524.659" x2="1524.659" y1="1030.541" y2="1151.000"/>
+  <line id="Baseline-L" style="fill:none;stroke:#27AAE1;opacity:1;stroke-width:0.5;" x1="263" x2="3036" y1="1556" y2="1556"/>
+  <line id="Capline-L" style="fill:none;stroke:#27AAE1;opacity:1;stroke-width:0.5;" x1="263" x2="3036" y1="1485.541" y2="1485.541"/>
+  <line id="left-margin-Regular-L" style="fill:none;stroke:#00AEEF;stroke-width:0.5;opacity:1.0;" x1="1391.3" x2="1391.3" y1="1460.541" y2="1581.000"/>
+  <line id="right-margin-Regular-L" style="fill:none;stroke:#00AEEF;stroke-width:0.5;opacity:1.0;" x1="1563.333" x2="1563.333" y1="1460.541" y2="1581.000"/>
+ </g>
+ <g id="Symbols">
+  <g id="Regular-S" transform="matrix(1 0 0 1 1391.3 696)">
+   <path d="M27.345 -5.073 C16.525 -5.105 7.523 -13.758 7.065 -24.569 C6.607 -35.379 14.843 -44.763 25.622 -45.710 C29.015 -57.733 40.327 -65.909 52.806 -65.360 C65.286 -64.812 75.836 -55.674 78.161 -43.401 C88.459 -43.416 97.026 -35.136 97.363 -24.844 C97.699 -14.551 89.691 -5.730 79.414 -5.073 L27.345 -5.073 Z M32.826 -37.959 L45.745 -25.431 L32.826 -12.903 L41.830 -12.903 L54.750 -25.431 L41.830 -37.959 L32.826 -37.959 Z M53.184 -37.959 L66.103 -25.431 L53.184 -12.903 L62.188 -12.903 L75.108 -25.431 L62.188 -37.959 L53.184 -37.959 Z"/>
+  </g>
+  <g id="Regular-M" transform="matrix(1 0 0 1 1391.3 1126)">
+   <path d="M34.923 3.285 C21.104 3.244 9.609 -7.807 9.023 -21.614 C8.438 -35.421 18.957 -47.405 32.723 -48.615 C37.057 -63.969 51.503 -74.411 67.441 -73.711 C83.380 -73.010 96.854 -61.340 99.823 -45.665 C112.975 -45.684 123.916 -35.110 124.346 -21.966 C124.776 -8.821 114.548 2.445 101.423 3.285 L34.923 3.285 Z M41.923 -38.715 L58.423 -22.715 L41.923 -6.715 L53.423 -6.715 L69.923 -22.715 L53.423 -38.715 L41.923 -38.715 Z M67.923 -38.715 L84.423 -22.715 L67.923 -6.715 L79.423 -6.715 L95.923 -22.715 L79.423 -38.715 L67.923 -38.715 Z"/>
+  </g>
+  <g id="Regular-L" transform="matrix(1 0 0 1 1391.3 1556)">
+   <path d="M45.051 14.454 C27.224 14.401 12.395 0.145 11.640 -17.665 C10.885 -35.476 24.455 -50.936 42.213 -52.497 C47.803 -72.304 66.438 -85.774 86.999 -84.870 C107.560 -83.966 124.941 -68.912 128.772 -48.692 C145.738 -48.716 159.852 -35.076 160.406 -18.119 C160.961 -1.162 147.767 13.371 130.836 14.454 L45.051 14.454 Z M54.081 -39.726 L75.366 -19.086 L54.081 1.554 L68.916 1.554 L90.201 -19.086 L68.916 -39.726 L54.081 -39.726 Z M87.621 -39.726 L108.906 -19.086 L87.621 1.554 L102.456 1.554 L123.741 -19.086 L102.456 -39.726 L87.621 -39.726 Z"/>
+  </g>
+ </g>
+</svg>

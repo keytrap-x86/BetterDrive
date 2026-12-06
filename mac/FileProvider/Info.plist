@@ -16,6 +16,14 @@
     <string>$(MARKETING_VERSION)</string>
     <key>CFBundleVersion</key>
     <string>$(CURRENT_PROJECT_VERSION)</string>
+    <key>CFBundleIcons</key>
+    <dict>
+        <key>CFBundlePrimaryIcon</key>
+        <dict>
+            <key>CFBundleSymbolName</key>
+            <string>bdsymbol</string>
+        </dict>
+    </dict>
     <key>BDAppGroup</key>
     <string>$(BD_APP_GROUP)</string>
     <key>NSExtension</key>
