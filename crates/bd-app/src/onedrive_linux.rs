@@ -125,8 +125,8 @@ pub fn find() -> Option<OneDriveFound> {
     let config = parse_config(text.as_deref().unwrap_or(""));
     let folder = expand(config.sync_dir.as_deref().unwrap_or("~/OneDrive"), &home);
     Some(OneDriveFound {
-        running: service.is_some_and(|(_, _, active)| active),
-        autostart: service.is_some_and(|(_, enabled, _)| enabled),
+        running: service.as_ref().is_some_and(|(_, _, active)| *active),
+        autostart: service.as_ref().is_some_and(|(_, enabled, _)| *enabled),
         accounts: Vec::new(),
         folders: if folder.is_dir() { vec![folder] } else { Vec::new() },
         redirected: Vec::new(),

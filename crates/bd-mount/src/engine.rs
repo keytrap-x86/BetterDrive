@@ -570,7 +570,7 @@ fn prepare(config: &Config) -> Result<(Arc<Drive>, Mounted, Store, GraphClient, 
         WriteFolder::Path(path) => Some(folder_at(&provider, drive_id, &root.id, path)?),
         _ => None,
     };
-    let auth = Arc::new(Authenticator::new(&config.data_dir.join("token.json")));
+    let auth = Arc::new(Authenticator::new(config.data_dir.join("token.json")));
     let graph = GraphClient::new(auth).map_err(|e| e.to_string())?;
     // A SharePoint library is another drive than the account's own.
     let graph = match bd_ffi::library::load(&config.data_dir) {
