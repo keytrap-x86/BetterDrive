@@ -826,10 +826,13 @@ version = "0.0.1"
 dependencies = [
  "anyhow",
  "bd-auth",
+ "bd-cloudfiles",
  "bd-graph",
  "bd-model",
+ "bd-provider",
  "bd-store",
  "bd-sync",
+ "chrono",
  "clap",
  "dirs",
  "memory-stats",

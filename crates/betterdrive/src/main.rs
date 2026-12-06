@@ -12,8 +12,15 @@ use bd_store::Store;
 use bd_sync::{observe_remote, Engine, Kind, Plan};
 use clap::{Parser, Subcommand};
 
+#[cfg(windows)]
+mod mount;
+
 #[derive(Parser)]
-#[command(name = "betterdrive", version, about = "Prototype of the BetterDrive sync core")]
+#[command(
+    name = "betterdrive",
+    version,
+    about = "Prototype of the BetterDrive sync core"
+)]
 struct Cli {
     /// Data folder (state database, token). Default: the user's data folder.
     #[arg(long, global = true, env = "BETTERDRIVE_DATA_DIR")]
@@ -52,6 +59,15 @@ enum Command {
         #[arg(long)]
         path: String,
     },
+    /// Windows: shows the signed-in OneDrive in File Explorer as on-demand
+    /// files, read-only, until Ctrl-C. Run `scan` first.
+    Mount {
+        /// Folder to use (empty the first time). Default: BetterDrive in the user's folder.
+        #[arg(long)]
+        folder: Option<PathBuf>,
+    },
+    /// Windows: removes the registration made by `mount`. Changes nothing on OneDrive.
+    Unmount,
     /// Prints what the state database contains.
     Status,
     /// Measures peak memory on a fake drive, without a network.
@@ -86,7 +102,9 @@ impl PeakRss {
         p
     }
     fn sample(&mut self) -> usize {
-        let now = memory_stats::memory_stats().map(|m| m.physical_mem).unwrap_or(0);
+        let now = memory_stats::memory_stats()
+            .map(|m| m.physical_mem)
+            .unwrap_or(0);
         self.0 = self.0.max(now);
         now
     }
@@ -142,14 +160,29 @@ async fn run_scan(
             std::fs::metadata(p).ok().map(|m| m.len())
         })
         .sum();
-    println!("Changes received : {} additions or updates, {} deletions, {} pages", scan.upserted, scan.deleted, scan.pages);
+    println!(
+        "Changes received : {} additions or updates, {} deletions, {} pages",
+        scan.upserted, scan.deleted, scan.pages
+    );
     if scan.resynced {
         println!("Re-enumeration   : yes (delta token expired)");
     }
-    println!("Remote tree      : {} files, {} folders, {:.1} GB", counts.files, counts.folders, counts.bytes as f64 / 1e9);
-    println!("Duration         : {:.1} s ({:.0} items/s)", secs, scan.upserted as f64 / secs.max(0.001));
+    println!(
+        "Remote tree      : {} files, {} folders, {:.1} GB",
+        counts.files,
+        counts.folders,
+        counts.bytes as f64 / 1e9
+    );
+    println!(
+        "Duration         : {:.1} s ({:.0} items/s)",
+        secs,
+        scan.upserted as f64 / secs.max(0.001)
+    );
     println!("Peak memory      : {:.0} MB", rss.peak_mb());
-    println!("Database on disk : {:.0} MB", db_size as f64 / (1024.0 * 1024.0));
+    println!(
+        "Database on disk : {:.0} MB",
+        db_size as f64 / (1024.0 * 1024.0)
+    );
     Ok(())
 }
 
@@ -168,7 +201,10 @@ async fn main() -> Result<()> {
         Command::Login { client_id } => {
             let auth = Authenticator::new(&token_path);
             let code = auth.begin_device_login(client_id, DEFAULT_SCOPES).await?;
-            println!("Open {} and enter the code {}", code.verification_uri, code.user_code);
+            println!(
+                "Open {} and enter the code {}",
+                code.verification_uri, code.user_code
+            );
             println!("Waiting for confirmation…");
             auth.finish_device_login(client_id, &code).await?;
             let graph = GraphClient::new(Arc::new(auth))?;
@@ -176,11 +212,18 @@ async fn main() -> Result<()> {
             let store = Store::open(&db_path)?;
             let acc = store.upsert_account(info.kind, None, &info.owner)?;
             store.upsert_drive(acc, &info.id)?;
-            println!("Signed in: {} ({} account)", info.owner, kind_label(info.kind));
+            println!(
+                "Signed in: {} ({} account)",
+                info.owner,
+                kind_label(info.kind)
+            );
         }
         Command::Logout => {
             Authenticator::new(&token_path).logout()?;
-            println!("Account forgotten. The state database is kept in {}", dir.display());
+            println!(
+                "Account forgotten. The state database is kept in {}",
+                dir.display()
+            );
         }
         Command::Scan { page_size } => {
             let auth = Authenticator::new(&token_path);
@@ -203,15 +246,32 @@ async fn main() -> Result<()> {
             let store = Store::open(&db_path)?;
             let acc = store.upsert_account(info.kind, None, &info.owner)?;
             let drive = store.upsert_drive(acc, &info.id)?;
-            eprintln!("Reading the OneDrive of {} and {}…", info.owner, folder.display());
-            eprintln!("Preview only: nothing will be changed, neither on OneDrive nor in the folder.");
+            eprintln!(
+                "Reading the OneDrive of {} and {}…",
+                info.owner,
+                folder.display()
+            );
+            eprintln!(
+                "Preview only: nothing will be changed, neither on OneDrive nor in the folder."
+            );
             let start = Instant::now();
             // ReadOnly refuses every write to Graph, whatever the engine does.
-            let mut engine = Engine::new(store, ReadOnly(graph), drive, folder, dir.join("trash"), "preview");
+            let mut engine = Engine::new(
+                store,
+                ReadOnly(graph),
+                drive,
+                folder,
+                dir.join("trash"),
+                "preview",
+            );
             let plan = engine.preview().await?;
             print_plan(&plan);
             // Outside Linux this is the memory at the end of the run, not the exact peak.
-            println!("Duration: {:.1} s, memory: {:.0} MB", start.elapsed().as_secs_f64(), PeakRss::new().peak_mb());
+            println!(
+                "Duration: {:.1} s, memory: {:.0} MB",
+                start.elapsed().as_secs_f64(),
+                PeakRss::new().peak_mb()
+            );
         }
         Command::Inspect { path } => {
             let graph = GraphClient::new(Arc::new(Authenticator::new(&token_path)))?;
@@ -219,6 +279,40 @@ async fn main() -> Result<()> {
             println!("{}", serde_json::to_string_pretty(&item)?);
             println!("First children:");
             println!("{}", serde_json::to_string_pretty(&children)?);
+        }
+        #[cfg(windows)]
+        Command::Mount { folder } => {
+            let auth = Authenticator::new(&token_path);
+            let graph = GraphClient::new(Arc::new(auth))?;
+            let info = graph.drive_info().await?;
+            let store = Store::open(&db_path)?;
+            let acc = store.upsert_account(info.kind, None, &info.owner)?;
+            let drive = store.upsert_drive(acc, &info.id)?;
+            let folder = match folder {
+                Some(folder) => folder.clone(),
+                None => dirs::home_dir()
+                    .context("the user's folder was not found")?
+                    .join("BetterDrive"),
+            };
+            mount::run(
+                &folder,
+                bd_provider::Provider::new(store, drive),
+                graph,
+                &info.id,
+            )
+            .await?;
+        }
+        #[cfg(windows)]
+        Command::Unmount => {
+            let auth = Authenticator::new(&token_path);
+            let info = GraphClient::new(Arc::new(auth))?.drive_info().await?;
+            mount::unmount(&info.id)?;
+        }
+        #[cfg(not(windows))]
+        Command::Mount { .. } | Command::Unmount => {
+            anyhow::bail!(
+                "this command exists on Windows only (on macOS, use the BetterDrive app)"
+            );
         }
         Command::Status => {
             let store = Store::open(&db_path)?;
@@ -236,7 +330,11 @@ async fn main() -> Result<()> {
                     c.folders,
                     c.bytes as f64 / 1e9,
                     c.dirty,
-                    if d.has_delta_link { "up to date" } else { "to do or interrupted" }
+                    if d.has_delta_link {
+                        "up to date"
+                    } else {
+                        "to do or interrupted"
+                    }
                 );
             }
         }
@@ -244,7 +342,8 @@ async fn main() -> Result<()> {
             let bench_db = dir.join(format!("bench-{}.db", std::process::id()));
             {
                 let mut store = Store::open(&bench_db)?;
-                let acc = store.upsert_account(AccountKind::Business, None, "bench@example.invalid")?;
+                let acc =
+                    store.upsert_account(AccountKind::Business, None, "bench@example.invalid")?;
                 let drive = store.upsert_drive(acc, "bench")?;
                 let mut fake = FakeDrive::new(*items);
                 eprintln!("Fake drive of {items} items, without a network…");
@@ -270,19 +369,33 @@ fn print_plan(plan: &Plan) {
         return;
     }
     let labels = [
-        (Kind::Compare, "Present on both sides, to compare (no transfer if identical)"),
+        (
+            Kind::Compare,
+            "Present on both sides, to compare (no transfer if identical)",
+        ),
         (Kind::Download, "To download"),
         (Kind::Upload, "To upload"),
         (Kind::FolderLocal, "Folders to create here"),
         (Kind::FolderRemote, "Folders to create on OneDrive"),
         (Kind::MoveLocal, "Renames or moves to replay here"),
         (Kind::MoveRemote, "Renames or moves to send"),
-        (Kind::TrashLocal, "Deleted on OneDrive, would go to the BetterDrive trash"),
-        (Kind::DeleteRemote, "Deleted here, would go to the OneDrive recycle bin"),
-        (Kind::Conflict, "Modified on both sides, both versions would be kept"),
+        (
+            Kind::TrashLocal,
+            "Deleted on OneDrive, would go to the BetterDrive trash",
+        ),
+        (
+            Kind::DeleteRemote,
+            "Deleted here, would go to the OneDrive recycle bin",
+        ),
+        (
+            Kind::Conflict,
+            "Modified on both sides, both versions would be kept",
+        ),
     ];
     for (kind, label) in labels {
-        let Some(t) = plan.totals.get(&kind) else { continue };
+        let Some(t) = plan.totals.get(&kind) else {
+            continue;
+        };
         if t.bytes > 0 {
             println!("{label}: {} ({:.1} MB)", t.count, t.bytes as f64 / 1e6);
         } else {
@@ -306,7 +419,10 @@ fn print_plan(plan: &Plan) {
         }
     }
     if !plan.blocked.is_empty() {
-        println!("Names refused by OneDrive, left as they are: {}", plan.blocked.len());
+        println!(
+            "Names refused by OneDrive, left as they are: {}",
+            plan.blocked.len()
+        );
         for (path, why) in plan.blocked.iter().take(50) {
             println!("    {path}: {why}");
         }

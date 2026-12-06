@@ -127,7 +127,11 @@ impl GraphClient {
         let w: Wire = serde_json::from_slice(&body)?;
         let user = w.owner.and_then(|o| o.user);
         Ok(DriveInfo {
-            kind: if w.drive_type == "personal" { AccountKind::Personal } else { AccountKind::Business },
+            kind: if w.drive_type == "personal" {
+                AccountKind::Personal
+            } else {
+                AccountKind::Business
+            },
             owner: user
                 .and_then(|u| u.email.or(u.display_name))
                 .unwrap_or_else(|| w.id.clone()),
@@ -144,7 +148,11 @@ impl GraphClient {
     /// `Retry-After`), and maps the error statuses the engine cares about.
     /// `build` is called again for each attempt; `auth` is `false` for
     /// pre-authenticated URLs (upload sessions), which must not get the token.
-    async fn send(&self, auth: bool, build: impl Fn() -> reqwest::RequestBuilder) -> Result<reqwest::Response> {
+    async fn send(
+        &self,
+        auth: bool,
+        build: impl Fn() -> reqwest::RequestBuilder,
+    ) -> Result<reqwest::Response> {
         let mut refreshed = false;
         let mut backoff = Duration::from_secs(2);
         for attempt in 1..=MAX_ATTEMPTS {
@@ -195,18 +203,53 @@ impl GraphClient {
                     .and_then(|v| v.trim().parse::<u64>().ok())
                     .map(Duration::from_secs)
                     .unwrap_or(backoff);
-                tracing::warn!(attempt, status = status.as_u16(), wait_s = wait.as_secs(), "Graph demande d'attendre");
+                tracing::warn!(
+                    attempt,
+                    status = status.as_u16(),
+                    wait_s = wait.as_secs(),
+                    "Graph demande d'attendre"
+                );
                 tokio::time::sleep(wait).await;
                 backoff = (backoff * 2).min(MAX_BACKOFF);
                 continue;
             }
             if retryable {
-                return Err(GraphError::Throttled { attempts: MAX_ATTEMPTS });
+                return Err(GraphError::Throttled {
+                    attempts: MAX_ATTEMPTS,
+                });
             }
             let body = resp.text().await.unwrap_or_default();
-            return Err(GraphError::Status { status: status.as_u16(), body: body.chars().take(500).collect() });
+            return Err(GraphError::Status {
+                status: status.as_u16(),
+                body: body.chars().take(500).collect(),
+            });
         }
-        Err(GraphError::Throttled { attempts: MAX_ATTEMPTS })
+        Err(GraphError::Throttled {
+            attempts: MAX_ATTEMPTS,
+        })
+    }
+
+    /// `len` bytes of a file's content from `offset` (fewer at its end).
+    /// For on-demand files, which are fetched piece by piece.
+    pub async fn download_range(&self, id: &str, offset: u64, len: u64) -> Result<Vec<u8>> {
+        if len == 0 {
+            return Ok(Vec::new());
+        }
+        // Same redirect as `download`; the range travels with it.
+        let url = format!("{}/content", self.item_url(id));
+        let range = format!("bytes={}-{}", offset, offset + len - 1);
+        let resp = self
+            .send(true, || self.http.get(&url).header(header::RANGE, &range))
+            .await?;
+        // A server that ignores the range sends the whole file: cut it here.
+        let whole = resp.status() == StatusCode::OK;
+        let bytes = resp.bytes().await?;
+        if whole {
+            let start = (offset as usize).min(bytes.len());
+            let end = (start + len as usize).min(bytes.len());
+            return Ok(bytes[start..end].to_vec());
+        }
+        Ok(bytes.to_vec())
     }
 
     /// Read-only diagnostic: the raw description of an item given by its
@@ -214,14 +257,21 @@ impl GraphClient {
     /// what it is (folder, file, OneNote package, shortcut…).
     pub async fn inspect_path(&self, path: &str) -> Result<(serde_json::Value, serde_json::Value)> {
         const FIELDS: &str = "id,name,size,folder,file,package,bundle,remoteItem,specialFolder";
-        let encoded: Vec<String> = path.split('/').filter(|p| !p.is_empty()).map(encode).collect();
+        let encoded: Vec<String> = path
+            .split('/')
+            .filter(|p| !p.is_empty())
+            .map(encode)
+            .collect();
         let base = if encoded.is_empty() {
             format!("{}/root", self.drive_path())
         } else {
             format!("{}/root:/{}:", self.drive_path(), encoded.join("/"))
         };
         let item = serde_json::from_slice(&self.get(&format!("{base}?$select={FIELDS}")).await?)?;
-        let children = match self.get(&format!("{base}/children?$select={FIELDS}&$top=10")).await {
+        let children = match self
+            .get(&format!("{base}/children?$select={FIELDS}&$top=10"))
+            .await
+        {
             Ok(body) => serde_json::from_slice(&body)?,
             Err(e) => serde_json::json!({ "erreur": e.to_string() }),
         };
@@ -234,7 +284,12 @@ impl GraphClient {
 
     /// Address of a child by its name: `/items/{parent}:/{name}:`.
     fn child_url(&self, parent_id: &str, name: &str) -> String {
-        format!("{}/items/{}:/{}:", self.drive_path(), encode(parent_id), encode(name))
+        format!(
+            "{}/items/{}:/{}:",
+            self.drive_path(),
+            encode(parent_id),
+            encode(name)
+        )
     }
 
     async fn item_from(resp: reqwest::Response) -> Result<RemoteItem> {
@@ -323,13 +378,24 @@ impl RemoteDrive for GraphClient {
         let size = tokio::fs::metadata(src).await?.len();
         let base = self.child_url(parent_id, name);
         if size > self.simple_upload_max {
-            return self.upload_session(format!("{base}/createUploadSession"), None, "fail", src, size).await;
+            return self
+                .upload_session(
+                    format!("{base}/createUploadSession"),
+                    None,
+                    "fail",
+                    src,
+                    size,
+                )
+                .await;
         }
         let content = bytes::Bytes::from(tokio::fs::read(src).await?);
         let url = format!("{base}/content?@microsoft.graph.conflictBehavior=fail");
         let resp = self
             .send(true, || {
-                self.http.put(&url).header(header::CONTENT_TYPE, "application/octet-stream").body(content.clone())
+                self.http
+                    .put(&url)
+                    .header(header::CONTENT_TYPE, "application/octet-stream")
+                    .body(content.clone())
             })
             .await?;
         Self::item_from(resp).await
@@ -340,7 +406,13 @@ impl RemoteDrive for GraphClient {
         let base = self.item_url(id);
         if size > self.simple_upload_max {
             return self
-                .upload_session(format!("{base}/createUploadSession"), Some(if_match), "replace", src, size)
+                .upload_session(
+                    format!("{base}/createUploadSession"),
+                    Some(if_match),
+                    "replace",
+                    src,
+                    size,
+                )
                 .await;
         }
         let content = bytes::Bytes::from(tokio::fs::read(src).await?);
@@ -368,7 +440,12 @@ impl RemoteDrive for GraphClient {
         Self::item_from(resp).await
     }
 
-    async fn move_item(&mut self, id: &str, new_parent_id: &str, new_name: &str) -> Result<RemoteItem> {
+    async fn move_item(
+        &mut self,
+        id: &str,
+        new_parent_id: &str,
+        new_name: &str,
+    ) -> Result<RemoteItem> {
         let url = self.item_url(id);
         let body = serde_json::json!({
             "name": new_name,
@@ -376,7 +453,9 @@ impl RemoteDrive for GraphClient {
         });
         // No conflictBehavior here: for a move, Graph already refuses by
         // default (409 nameAlreadyExists) if the name is taken at the destination.
-        let resp = self.send(true, || self.http.patch(&url).json(&body)).await?;
+        let resp = self
+            .send(true, || self.http.patch(&url).json(&body))
+            .await?;
         Self::item_from(resp).await
     }
 

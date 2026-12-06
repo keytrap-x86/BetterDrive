@@ -49,7 +49,10 @@ async fn delta_follows_links_and_sends_the_token() {
     let first = c.delta_page(None).await.unwrap();
     assert_eq!(first.changes.len(), 1);
     let second = c.delta_page(first.next_link.as_deref()).await.unwrap();
-    assert_eq!(second.changes, vec![RemoteChange::Deleted { id: "X".into() }]);
+    assert_eq!(
+        second.changes,
+        vec![RemoteChange::Deleted { id: "X".into() }]
+    );
     assert_eq!(second.delta_link.as_deref(), Some("fin"));
 }
 
@@ -65,7 +68,10 @@ async fn throttling_is_retried_after_the_requested_delay() {
         .await;
     Mock::given(method("GET"))
         .and(path("/me/drive/root/delta"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"value": [], "@odata.deltaLink": "d"})))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({"value": [], "@odata.deltaLink": "d"})),
+        )
         .expect(1)
         .mount(&server)
         .await;
@@ -76,8 +82,14 @@ async fn throttling_is_retried_after_the_requested_delay() {
 #[tokio::test]
 async fn expired_delta_token_is_reported() {
     let server = MockServer::start().await;
-    Mock::given(method("GET")).respond_with(ResponseTemplate::new(410)).mount(&server).await;
-    let err = client(&server).delta_page(Some(&format!("{}/vieux", server.uri()))).await.unwrap_err();
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(410))
+        .mount(&server)
+        .await;
+    let err = client(&server)
+        .delta_page(Some(&format!("{}/vieux", server.uri())))
+        .await
+        .unwrap_err();
     assert!(matches!(err, GraphError::DeltaTokenExpired));
 }
 
@@ -86,7 +98,9 @@ async fn download_follows_the_redirect_and_writes_the_file() {
     let server = MockServer::start().await;
     Mock::given(method("GET"))
         .and(path("/me/drive/items/A%211/content"))
-        .respond_with(ResponseTemplate::new(302).insert_header("Location", format!("{}/blob", server.uri())))
+        .respond_with(
+            ResponseTemplate::new(302).insert_header("Location", format!("{}/blob", server.uri())),
+        )
         .mount(&server)
         .await;
     Mock::given(method("GET"))
@@ -104,10 +118,16 @@ async fn download_follows_the_redirect_and_writes_the_file() {
 async fn small_upload_refuses_to_overwrite_and_reports_name_conflicts() {
     let server = MockServer::start().await;
     Mock::given(method("PUT"))
-        .and(path("/me/drive/items/PARENT:/Note%20%C3%A9t%C3%A9%2Etxt:/content"))
+        .and(path(
+            "/me/drive/items/PARENT:/Note%20%C3%A9t%C3%A9%2Etxt:/content",
+        ))
         .and(query_param("@microsoft.graph.conflictBehavior", "fail"))
         .and(body_bytes(b"salut".to_vec()))
-        .respond_with(ResponseTemplate::new(201).set_body_json(item_json("NEW", "Note été.txt", "e1")))
+        .respond_with(ResponseTemplate::new(201).set_body_json(item_json(
+            "NEW",
+            "Note été.txt",
+            "e1",
+        )))
         .expect(1)
         .mount(&server)
         .await;
@@ -122,9 +142,19 @@ async fn small_upload_refuses_to_overwrite_and_reports_name_conflicts() {
 
     let mut c = client(&server);
     let item = c.upload_new("PARENT", "Note été.txt", &src).await.unwrap();
-    assert_eq!((item.id.as_str(), item.etag.as_deref(), item.quick_xor_hash.as_deref()), ("NEW", Some("e1"), Some("HASH")));
+    assert_eq!(
+        (
+            item.id.as_str(),
+            item.etag.as_deref(),
+            item.quick_xor_hash.as_deref()
+        ),
+        ("NEW", Some("e1"), Some("HASH"))
+    );
     assert_eq!(item.parent_id.as_deref(), Some("PARENT"));
-    assert!(matches!(c.upload_new("PARENT", "pris", &src).await, Err(GraphError::NameConflict)));
+    assert!(matches!(
+        c.upload_new("PARENT", "pris", &src).await,
+        Err(GraphError::NameConflict)
+    ));
 }
 
 #[tokio::test]
@@ -147,18 +177,42 @@ async fn replace_and_delete_are_guarded_by_the_etag() {
         .respond_with(ResponseTemplate::new(204))
         .mount(&server)
         .await;
-    Mock::given(method("DELETE")).and(path("/me/drive/items/ID")).respond_with(ResponseTemplate::new(412)).mount(&server).await;
-    Mock::given(method("DELETE")).and(path("/me/drive/items/PARTI")).respond_with(ResponseTemplate::new(404)).mount(&server).await;
+    Mock::given(method("DELETE"))
+        .and(path("/me/drive/items/ID"))
+        .respond_with(ResponseTemplate::new(412))
+        .mount(&server)
+        .await;
+    Mock::given(method("DELETE"))
+        .and(path("/me/drive/items/PARTI"))
+        .respond_with(ResponseTemplate::new(404))
+        .mount(&server)
+        .await;
 
     let dir = tempfile::tempdir().unwrap();
     let src = dir.path().join("src");
     std::fs::write(&src, b"v2").unwrap();
     let mut c = client(&server);
-    assert_eq!(c.upload_replace("ID", "bon", &src).await.unwrap().etag.as_deref(), Some("e2"));
-    assert!(matches!(c.upload_replace("ID", "vieux", &src).await, Err(GraphError::PreconditionFailed)));
+    assert_eq!(
+        c.upload_replace("ID", "bon", &src)
+            .await
+            .unwrap()
+            .etag
+            .as_deref(),
+        Some("e2")
+    );
+    assert!(matches!(
+        c.upload_replace("ID", "vieux", &src).await,
+        Err(GraphError::PreconditionFailed)
+    ));
     c.delete("ID", Some("bon")).await.unwrap();
-    assert!(matches!(c.delete("ID", Some("vieux")).await, Err(GraphError::PreconditionFailed)));
-    assert!(matches!(c.delete("PARTI", None).await, Err(GraphError::NotFound)));
+    assert!(matches!(
+        c.delete("ID", Some("vieux")).await,
+        Err(GraphError::PreconditionFailed)
+    ));
+    assert!(matches!(
+        c.delete("PARTI", None).await,
+        Err(GraphError::NotFound)
+    ));
 }
 
 #[tokio::test]
@@ -175,7 +229,10 @@ async fn create_folder_posts_to_children() {
         .expect(1)
         .mount(&server)
         .await;
-    let item = client(&server).create_folder("PARENT", "Projets").await.unwrap();
+    let item = client(&server)
+        .create_folder("PARENT", "Projets")
+        .await
+        .unwrap();
     assert!(item.is_folder);
     assert_eq!(item.id, "F");
 }
@@ -185,9 +242,14 @@ async fn large_upload_goes_through_a_session_in_ordered_chunks() {
     let server = MockServer::start().await;
     let upload_url = format!("{}/session/1", server.uri());
     Mock::given(method("POST"))
-        .and(path("/me/drive/items/PARENT:/gros%2Ebin:/createUploadSession"))
+        .and(path(
+            "/me/drive/items/PARENT:/gros%2Ebin:/createUploadSession",
+        ))
         .and(header("authorization", "Bearer jeton"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({ "uploadUrl": upload_url })))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({ "uploadUrl": upload_url })),
+        )
         .expect(1)
         .mount(&server)
         .await;
@@ -200,7 +262,8 @@ async fn large_upload_goes_through_a_session_in_ordered_chunks() {
         let resp = if last {
             ResponseTemplate::new(201).set_body_json(item_json("BIG", "gros.bin", "e1"))
         } else {
-            ResponseTemplate::new(202).set_body_json(serde_json::json!({"nextExpectedRanges": ["x-"]}))
+            ResponseTemplate::new(202)
+                .set_body_json(serde_json::json!({"nextExpectedRanges": ["x-"]}))
         };
         Mock::given(method("PUT"))
             .and(path("/session/1"))
@@ -233,7 +296,9 @@ async fn move_is_a_single_patch_and_reports_name_conflicts() {
     let server = MockServer::start().await;
     Mock::given(method("PATCH"))
         .and(path("/me/drive/items/F1"))
-        .and(body_json(serde_json::json!({"name": "b.txt", "parentReference": {"id": "DEST"}})))
+        .and(body_json(
+            serde_json::json!({"name": "b.txt", "parentReference": {"id": "DEST"}}),
+        ))
         .respond_with(ResponseTemplate::new(200).set_body_json(item_json("F1", "b.txt", "e2")))
         .expect(1)
         .mount(&server)
@@ -248,6 +313,39 @@ async fn move_is_a_single_patch_and_reports_name_conflicts() {
 
     let mut c = client(&server);
     let moved = c.move_item("F1", "DEST", "b.txt").await.unwrap();
-    assert_eq!((moved.id.as_str(), moved.name.as_str(), moved.etag.as_deref()), ("F1", "b.txt", Some("e2")));
-    assert!(matches!(c.move_item("F2", "DEST", "b.txt").await, Err(GraphError::NameConflict)));
+    assert_eq!(
+        (
+            moved.id.as_str(),
+            moved.name.as_str(),
+            moved.etag.as_deref()
+        ),
+        ("F1", "b.txt", Some("e2"))
+    );
+    assert!(matches!(
+        c.move_item("F2", "DEST", "b.txt").await,
+        Err(GraphError::NameConflict)
+    ));
+}
+
+#[tokio::test]
+async fn a_ranged_download_asks_for_the_bytes_and_cuts_a_whole_answer() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/me/drive/items/A/content"))
+        .and(header("range", "bytes=10-14"))
+        .respond_with(ResponseTemplate::new(206).set_body_bytes(b"klmno".to_vec()))
+        .expect(1)
+        .mount(&server)
+        .await;
+    // This server ignores ranges and answers with the whole file.
+    Mock::given(method("GET"))
+        .and(path("/me/drive/items/B/content"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(b"abcdefghij".to_vec()))
+        .mount(&server)
+        .await;
+    let c = client(&server);
+    assert_eq!(c.download_range("A", 10, 5).await.unwrap(), b"klmno");
+    assert_eq!(c.download_range("B", 2, 3).await.unwrap(), b"cde");
+    assert_eq!(c.download_range("B", 8, 50).await.unwrap(), b"ij");
+    assert_eq!(c.download_range("B", 0, 0).await.unwrap(), b"");
 }

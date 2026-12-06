@@ -12,7 +12,10 @@ use crate::{DeltaSource, GraphError, RemoteDrive, Result};
 pub struct ReadOnly<R>(pub R);
 
 fn refused<T>(what: &str) -> Result<T> {
-    Err(GraphError::Status { status: 0, body: format!("read-only: {what} refused") })
+    Err(GraphError::Status {
+        status: 0,
+        body: format!("read-only: {what} refused"),
+    })
 }
 
 #[async_trait]

@@ -46,9 +46,23 @@ impl MemoryDrive {
         let mut nodes = BTreeMap::new();
         nodes.insert(
             ROOT_ID.to_owned(),
-            Node { parent: None, name: "root".into(), content: None, version: 1, deleted: false, changed_at: 1, package: false },
+            Node {
+                parent: None,
+                name: "root".into(),
+                content: None,
+                version: 1,
+                deleted: false,
+                changed_at: 1,
+                package: false,
+            },
         );
-        Self { nodes, seq: 1, next_id: 1, page_size: 50, log: Vec::new() }
+        Self {
+            nodes,
+            seq: 1,
+            next_id: 1,
+            page_size: 50,
+            log: Vec::new(),
+        }
     }
 
     pub fn page_size(mut self, n: usize) -> Self {
@@ -76,7 +90,10 @@ impl MemoryDrive {
     }
 
     fn live(&self, id: &str) -> Result<&Node> {
-        self.nodes.get(id).filter(|n| !n.deleted).ok_or(GraphError::NotFound)
+        self.nodes
+            .get(id)
+            .filter(|n| !n.deleted)
+            .ok_or(GraphError::NotFound)
     }
 
     fn bump(&mut self, id: &str) {
@@ -92,14 +109,19 @@ impl MemoryDrive {
         let wanted = name.to_lowercase();
         self.nodes
             .iter()
-            .find(|(_, n)| !n.deleted && n.parent.as_deref() == Some(parent) && n.name.to_lowercase() == wanted)
+            .find(|(_, n)| {
+                !n.deleted && n.parent.as_deref() == Some(parent) && n.name.to_lowercase() == wanted
+            })
             .map(|(id, _)| id.as_str())
     }
 
     fn insert(&mut self, parent: &str, name: &str, content: Option<Vec<u8>>) -> Result<String> {
         let p = self.live(parent)?;
         if p.content.is_some() {
-            return Err(GraphError::Status { status: 400, body: "the parent is not a folder".into() });
+            return Err(GraphError::Status {
+                status: 400,
+                body: "the parent is not a folder".into(),
+            });
         }
         if self.child_named(parent, name).is_some() {
             return Err(GraphError::NameConflict);
@@ -115,7 +137,8 @@ impl MemoryDrive {
                 content,
                 version: 1,
                 deleted: false,
-                changed_at: self.seq, package: false,
+                changed_at: self.seq,
+                package: false,
             },
         );
         Ok(id)
@@ -140,7 +163,10 @@ impl MemoryDrive {
 
     pub fn write(&mut self, id: &str, content: &[u8]) -> Result<()> {
         if self.live(id)?.content.is_none() {
-            return Err(GraphError::Status { status: 400, body: "this is a folder".into() });
+            return Err(GraphError::Status {
+                status: 400,
+                body: "this is a folder".into(),
+            });
         }
         self.nodes.get_mut(id).unwrap().content = Some(content.to_vec());
         self.bump(id);
@@ -154,7 +180,10 @@ impl MemoryDrive {
         let mut cursor = Some(new_parent.to_owned());
         while let Some(c) = cursor {
             if c == id {
-                return Err(GraphError::Status { status: 400, body: "move into itself".into() });
+                return Err(GraphError::Status {
+                    status: 400,
+                    body: "move into itself".into(),
+                });
             }
             cursor = self.nodes.get(&c).and_then(|n| n.parent.clone());
         }
@@ -172,7 +201,10 @@ impl MemoryDrive {
 
     pub fn remove(&mut self, id: &str) -> Result<()> {
         if id == ROOT_ID {
-            return Err(GraphError::Status { status: 400, body: "the root cannot be deleted".into() });
+            return Err(GraphError::Status {
+                status: 400,
+                body: "the root cannot be deleted".into(),
+            });
         }
         self.live(id)?;
         let mut stack = vec![id.to_owned()];
@@ -193,7 +225,10 @@ impl MemoryDrive {
     // --- Inspection, for tests. ---
 
     pub fn etag_of(&self, id: &str) -> Option<String> {
-        self.nodes.get(id).filter(|n| !n.deleted).map(|n| Self::etag(id, n.version))
+        self.nodes
+            .get(id)
+            .filter(|n| !n.deleted)
+            .map(|n| Self::etag(id, n.version))
     }
 
     pub fn id_at(&self, path: &str) -> Option<String> {
@@ -243,7 +278,12 @@ impl DeltaSource for MemoryDrive {
                 match parts.as_slice() {
                     [since] => (*since, self.seq, 0),
                     [since, until, offset] => (*since, *until, *offset as usize),
-                    _ => return Err(GraphError::Status { status: 400, body: format!("lien inconnu {l}") }),
+                    _ => {
+                        return Err(GraphError::Status {
+                            status: 400,
+                            body: format!("lien inconnu {l}"),
+                        })
+                    }
                 }
             }
         };
@@ -271,9 +311,17 @@ impl DeltaSource for MemoryDrive {
             .collect();
         let end = (offset + self.page_size).min(total);
         Ok(if end >= total {
-            DeltaPage { changes, next_link: None, delta_link: Some(format!("mem:{until}")) }
+            DeltaPage {
+                changes,
+                next_link: None,
+                delta_link: Some(format!("mem:{until}")),
+            }
         } else {
-            DeltaPage { changes, next_link: Some(format!("mem:{since}:{until}:{end}")), delta_link: None }
+            DeltaPage {
+                changes,
+                next_link: Some(format!("mem:{since}:{until}:{end}")),
+                delta_link: None,
+            }
         })
     }
 }
@@ -308,7 +356,12 @@ impl RemoteDrive for MemoryDrive {
         Ok(self.to_item(&id, &self.nodes[&id]))
     }
 
-    async fn move_item(&mut self, id: &str, new_parent_id: &str, new_name: &str) -> Result<RemoteItem> {
+    async fn move_item(
+        &mut self,
+        id: &str,
+        new_parent_id: &str,
+        new_name: &str,
+    ) -> Result<RemoteItem> {
         self.rename(id, new_parent_id, new_name)?;
         self.log.push(format!("move {new_name}"));
         Ok(self.to_item(id, &self.nodes[id]))
@@ -353,7 +406,11 @@ mod tests {
         d.write(&a, b"111").unwrap();
         d.rename(&docs, ROOT_ID, "Papiers").unwrap();
         let (second, link2) = drain(&mut d, Some(link)).await;
-        assert_eq!(second.len(), 2, "a.txt only once, and the folder without its children");
+        assert_eq!(
+            second.len(),
+            2,
+            "a.txt only once, and the folder without its children"
+        );
 
         let (third, _) = drain(&mut d, Some(link2)).await;
         assert!(third.is_empty());
@@ -364,10 +421,16 @@ mod tests {
     async fn names_are_unique_ignoring_case_and_etags_guard_writes() {
         let mut d = MemoryDrive::new();
         let a = d.put_file(ROOT_ID, "A.txt", b"x").unwrap();
-        assert!(matches!(d.put_file(ROOT_ID, "a.TXT", b"y"), Err(GraphError::NameConflict)));
+        assert!(matches!(
+            d.put_file(ROOT_ID, "a.TXT", b"y"),
+            Err(GraphError::NameConflict)
+        ));
         let stale = d.etag_of(&a).unwrap();
         d.write(&a, b"z").unwrap();
-        assert!(matches!(d.delete(&a, Some(&stale)).await, Err(GraphError::PreconditionFailed)));
+        assert!(matches!(
+            d.delete(&a, Some(&stale)).await,
+            Err(GraphError::PreconditionFailed)
+        ));
         let fresh = d.etag_of(&a).unwrap();
         d.delete(&a, Some(&fresh)).await.unwrap();
         assert!(d.snapshot().is_empty());
@@ -382,6 +445,12 @@ mod tests {
         let (_, link) = drain(&mut d, None).await;
         d.remove(&f).unwrap();
         let (changes, _) = drain(&mut d, Some(link)).await;
-        assert_eq!(changes.iter().filter(|c| matches!(c, RemoteChange::Deleted { .. })).count(), 3);
+        assert_eq!(
+            changes
+                .iter()
+                .filter(|c| matches!(c, RemoteChange::Deleted { .. }))
+                .count(),
+            3
+        );
     }
 }

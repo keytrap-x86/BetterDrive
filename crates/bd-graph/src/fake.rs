@@ -19,7 +19,13 @@ pub struct FakeDrive {
 
 impl FakeDrive {
     pub fn new(total: u64) -> Self {
-        Self { total, page_size: 200, files_per_folder: 40, gone_once_at: None, requests: 0 }
+        Self {
+            total,
+            page_size: 200,
+            files_per_folder: 40,
+            gone_once_at: None,
+            requests: 0,
+        }
     }
 
     pub fn page_size(mut self, n: u64) -> Self {
@@ -57,7 +63,10 @@ impl FakeDrive {
             let parent = if folder_index % 50 == 0 {
                 "root".to_owned()
             } else {
-                format!("01FAKE{:012X}", (folder_index - folder_index % 50) * group + 1)
+                format!(
+                    "01FAKE{:012X}",
+                    (folder_index - folder_index % 50) * group + 1
+                )
             };
             RemoteItem {
                 id,
@@ -102,19 +111,35 @@ impl DeltaSource for FakeDrive {
             None => 0,
             Some(l) if l.starts_with("fake:delta") => {
                 // Nothing new since the last enumeration.
-                return Ok(DeltaPage { delta_link: Some(l.to_owned()), ..Default::default() });
+                return Ok(DeltaPage {
+                    delta_link: Some(l.to_owned()),
+                    ..Default::default()
+                });
             }
             Some(l) => l
                 .strip_prefix("fake:next:")
                 .and_then(|n| n.parse::<u64>().ok())
-                .ok_or_else(|| GraphError::Status { status: 400, body: format!("lien inconnu {l}") })?,
+                .ok_or_else(|| GraphError::Status {
+                    status: 400,
+                    body: format!("lien inconnu {l}"),
+                })?,
         };
         let end = (start + self.page_size).min(self.total);
-        let changes = (start..end).map(|n| RemoteChange::Upsert(self.item(n))).collect();
+        let changes = (start..end)
+            .map(|n| RemoteChange::Upsert(self.item(n)))
+            .collect();
         Ok(if end >= self.total {
-            DeltaPage { changes, next_link: None, delta_link: Some("fake:delta:1".into()) }
+            DeltaPage {
+                changes,
+                next_link: None,
+                delta_link: Some("fake:delta:1".into()),
+            }
         } else {
-            DeltaPage { changes, next_link: Some(format!("fake:next:{end}")), delta_link: None }
+            DeltaPage {
+                changes,
+                next_link: Some(format!("fake:next:{end}")),
+                delta_link: None,
+            }
         })
     }
 }

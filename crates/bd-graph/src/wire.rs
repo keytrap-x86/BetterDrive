@@ -57,7 +57,11 @@ fn to_item(it: WireItem) -> RemoteItem {
     let is_root = it.root.is_some();
     RemoteItem {
         // The root has no parent in our tree, even if Graph gives one.
-        parent_id: if is_root { None } else { it.parent.and_then(|p| p.id) },
+        parent_id: if is_root {
+            None
+        } else {
+            it.parent.and_then(|p| p.id)
+        },
         name: it.name.unwrap_or_default(),
         is_folder: it.folder.is_some() || is_root,
         size: it.size.unwrap_or(0),
@@ -85,7 +89,11 @@ pub fn parse_delta_page(body: &[u8]) -> Result<DeltaPage, serde_json::Error> {
         }
         changes.push(RemoteChange::Upsert(to_item(it)));
     }
-    Ok(DeltaPage { changes, next_link: page.next_link, delta_link: page.delta_link })
+    Ok(DeltaPage {
+        changes,
+        next_link: page.next_link,
+        delta_link: page.delta_link,
+    })
 }
 
 #[cfg(test)]
@@ -110,10 +118,16 @@ mod tests {
         let page = parse_delta_page(body).unwrap();
         assert_eq!(page.changes.len(), 5);
         match &page.changes[3] {
-            RemoteChange::Upsert(n) => assert!(n.package && n.is_folder, "OneNote notebook: folder and package"),
+            RemoteChange::Upsert(n) => assert!(
+                n.package && n.is_folder,
+                "OneNote notebook: folder and package"
+            ),
             _ => panic!(),
         }
-        assert_eq!(page.next_link.as_deref(), Some("https://graph.microsoft.com/next"));
+        assert_eq!(
+            page.next_link.as_deref(),
+            Some("https://graph.microsoft.com/next")
+        );
         assert!(page.delta_link.is_none());
         match &page.changes[0] {
             RemoteChange::Upsert(r) => assert!(r.is_folder && r.parent_id.is_none()),
