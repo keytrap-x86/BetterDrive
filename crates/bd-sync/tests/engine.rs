@@ -195,7 +195,7 @@ async fn remote_changes_come_down_and_deletions_go_to_trash() {
     assert_eq!(r.deleted_local, 1);
     h.assert_same();
     assert!(
-        h.trash_contents().contains(&b"v2".to_vec()),
+        h.trash_contents().contains(b"v2".as_slice()),
         "the removed file is in the trash"
     );
 }
@@ -326,7 +326,7 @@ async fn file_replaced_by_folder_keeps_both() {
     h.write_local("x", b"modified file");
     h.sync().await;
     h.assert_same();
-    assert!(contents(&h.local_tree()).contains(&b"modified file".to_vec()));
+    assert!(contents(&h.local_tree()).contains(b"modified file".as_slice()));
 }
 
 #[tokio::test]
