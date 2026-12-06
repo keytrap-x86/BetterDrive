@@ -65,8 +65,8 @@ enum Command {
         /// Folder to use (empty the first time). Default: BetterDrive in the user's folder.
         #[arg(long)]
         folder: Option<PathBuf>,
-        /// Path in OneDrive of the only folder where deletions, renames and
-        /// moves are sent to OneDrive, for example "BetterDrive-Test".
+        /// Path in OneDrive of the only folder where changes made in the
+        /// folder are sent to OneDrive, for example "BetterDrive-Test".
         /// Without it, everything is read-only.
         #[arg(long)]
         write_folder: Option<String>,

@@ -38,6 +38,17 @@ pub fn read_mark(mark: &[u8]) -> Option<(&str, &str)> {
     Some(text.split_once('\n').unwrap_or((text, "")))
 }
 
+/// What `Mount::send_local_changes` sent to the source.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Sent {
+    pub created: usize,
+    pub replaced: usize,
+    /// Refused by the source; the items stay local.
+    pub refused: usize,
+    /// Still being written or in use: tried again at the next call.
+    pub waiting: usize,
+}
+
 /// What `Mount::refresh` changed in the folder.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct Refreshed {
@@ -73,6 +84,19 @@ pub trait Source: Send + Sync + 'static {
     }
     /// The item was renamed or moved locally: do the same in the source.
     fn move_item(&self, _id: &str, _parent_id: &str, _name: &str) -> Result<(), String> {
+        Err("read-only".into())
+    }
+    /// A folder was created locally: create it in the source.
+    fn create_folder(&self, _parent_id: &str, _name: &str) -> Result<Entry, String> {
+        Err("read-only".into())
+    }
+    /// A file was created locally: send it to the source. Never overwrites.
+    fn create_file(&self, _parent_id: &str, _name: &str, _content: &std::path::Path) -> Result<Entry, String> {
+        Err("read-only".into())
+    }
+    /// A file was modified locally: send its new content, if the source
+    /// still holds the version the change started from.
+    fn replace(&self, _id: &str, _version: &str, _content: &std::path::Path) -> Result<Entry, String> {
         Err("read-only".into())
     }
     /// Told when a change is refused, or fails after Windows applied it.
@@ -112,6 +136,9 @@ pub fn chunks(start: u64, end: u64) -> impl Iterator<Item = (u64, u64)> {
 mod windows;
 #[cfg(windows)]
 pub use crate::windows::{mount, unregister, Error, Mount};
+
+/// A file is left alone until it has not been written for this long.
+pub const SETTLE: std::time::Duration = std::time::Duration::from_secs(2);
 
 #[cfg(test)]
 mod tests {

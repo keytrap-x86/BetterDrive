@@ -7,16 +7,16 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use cloud_filter::error::{CResult, CloudErrorKind};
-use cloud_filter::filter::{info, ticket, Request, SyncFilter};
+use cloud_filter::filter::{info, ticket, Request, StateWatchEvent, SyncFilter};
 use cloud_filter::metadata::Metadata;
-use cloud_filter::placeholder::{Placeholder, UpdateOptions};
+use cloud_filter::placeholder::{ConvertOptions, Placeholder, UpdateOptions};
 use cloud_filter::placeholder_create_info::PlaceholderCreateInfo;
 use cloud_filter::root::{
     Connection, HydrationType, PopulationType, SecurityId, Session, SyncRootId, SyncRootIdBuilder, SyncRootInfo,
 };
 use cloud_filter::utility::{FileTime, WriteAt as _};
 
-use crate::{chunks, mark, read_mark, Entry, Presentation, Refreshed, Source};
+use crate::{chunks, mark, read_mark, Entry, Presentation, Refreshed, Sent, Source, SETTLE};
 
 /// Two refusals of the same change closer than this are one attempt.
 const REPEAT: std::time::Duration = std::time::Duration::from_secs(2);
@@ -72,6 +72,30 @@ impl Mount {
         Ok(done)
     }
 
+    /// Sends to the source what was created or modified in the folder since
+    /// the last call. Cheap when nothing happened: call it every few seconds.
+    pub fn send_local_changes(&self) -> Sent {
+        let filter = self.connection.filter();
+        let mut touched: Vec<PathBuf> = filter.touched.lock().unwrap().drain().collect();
+        // A folder before what it contains.
+        touched.sort_by_key(|path| path.components().count());
+        let mut sent = Sent::default();
+        let mut queue: std::collections::VecDeque<PathBuf> = touched.into();
+        while let Some(path) = queue.pop_front() {
+            match filter.send_one(&path, &mut queue) {
+                Outcome::Nothing => {}
+                Outcome::Created => sent.created += 1,
+                Outcome::Replaced => sent.replaced += 1,
+                Outcome::Refused => sent.refused += 1,
+                Outcome::Wait => {
+                    sent.waiting += 1;
+                    filter.touched.lock().unwrap().insert(path);
+                }
+            }
+        }
+        sent
+    }
+
     /// True when a change applied locally failed in the source: the folder
     /// no longer matches it and a [`Mount::refresh`] is due.
     pub fn is_stale(&self) -> bool {
@@ -119,6 +143,7 @@ pub fn mount(
         pending: Mutex::new(HashMap::new()),
         stale: AtomicBool::new(false),
         last_refusal: Mutex::new(None),
+        touched: Mutex::new(HashSet::new()),
     };
     let connection = Session::new().connect(path, filter).map_err(system("connecting to the folder"))?;
     Ok(Mount { connection, path: path.to_owned() })
@@ -145,6 +170,27 @@ fn mark_at(path: &Path) -> Option<Vec<u8>> {
     (!info.blob().is_empty()).then(|| info.blob().to_vec())
 }
 
+/// True for a placeholder of ours that holds no unsent local change.
+fn in_sync(path: &Path) -> bool {
+    Placeholder::open(path).ok().and_then(|p| p.info().ok().flatten()).is_some_and(|i| !i.blob().is_empty() && i.is_in_sync())
+}
+
+/// Removes an item that is gone from the source, keeping anything that only
+/// exists here: new files, and files modified since they were downloaded.
+/// True when nothing is left.
+fn remove_synced(path: &Path) -> bool {
+    if !path.is_dir() {
+        return in_sync(path) && std::fs::remove_file(path).is_ok();
+    }
+    let mut empty = true;
+    if let Ok(children) = std::fs::read_dir(path) {
+        for child in children.flatten() {
+            empty &= remove_synced(&child.path());
+        }
+    }
+    empty && std::fs::remove_dir(path).is_ok()
+}
+
 fn reconcile(dir: &Path, folder_id: &str, filter: &Filter, done: &mut Refreshed) -> Result<(), Error> {
     if !listed(dir) {
         return Ok(());
@@ -160,16 +206,11 @@ fn reconcile(dir: &Path, folder_id: &str, filter: &Filter, done: &mut Refreshed)
         let Some(found) = mark_at(&path) else { continue };
         let Some((id, version)) = read_mark(&found) else { continue };
         let Some(entry) = by_id.get(id).copied() else {
-            let gone = filter.as_own(id, || {
-                if path.is_dir() {
-                    std::fs::remove_dir_all(&path)
-                } else {
-                    std::fs::remove_file(&path)
-                }
-            });
-            match gone {
-                Ok(()) => done.removed += 1,
-                Err(_) => done.skipped += 1,
+            // Gone from the source. What was changed here and not sent stays.
+            if filter.as_own(id, || remove_synced(&path)) {
+                done.removed += 1;
+            } else {
+                done.skipped += 1;
             }
             continue;
         };
@@ -190,7 +231,13 @@ fn reconcile(dir: &Path, folder_id: &str, filter: &Filter, done: &mut Refreshed)
             // Dropping the local copy needs the file for ourselves alone.
             let changed = Placeholder::options().write_access().exclusive().open(&path).and_then(|mut placeholder| {
                 let options =
-                    UpdateOptions::default().metadata(metadata(entry)).blob(&new_mark).dehydrate().mark_in_sync();
+                    // Never over a local change that was not sent.
+                    UpdateOptions::default()
+                        .metadata(metadata(entry))
+                        .blob(&new_mark)
+                        .dehydrate()
+                        .mark_in_sync()
+                        .update_if_in_sync();
                 placeholder.update(options, None).map(|_| ())
             });
             match changed {
@@ -230,9 +277,116 @@ struct Filter {
     pending: Mutex<HashMap<String, Pending>>,
     stale: AtomicBool,
     last_refusal: Mutex<Option<(String, std::time::Instant)>>,
+    /// Paths where something changed locally, to look at.
+    touched: Mutex<HashSet<PathBuf>>,
+}
+
+/// What became of one local path.
+enum Outcome {
+    Nothing,
+    Created,
+    Replaced,
+    Refused,
+    Wait,
+}
+
+/// Is someone still writing this file? Opening it for ourselves alone fails
+/// while another program holds it.
+fn busy(path: &Path) -> bool {
+    use std::os::windows::fs::OpenOptionsExt as _;
+    let recent = std::fs::metadata(path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|at| at.elapsed().ok())
+        .is_some_and(|age| age < SETTLE);
+    recent || std::fs::OpenOptions::new().read(true).share_mode(0).open(path).is_err()
 }
 
 impl Filter {
+    /// Looks at one local path and sends what is new or modified there.
+    fn send_one(&self, path: &Path, queue: &mut std::collections::VecDeque<PathBuf>) -> Outcome {
+        let Ok(meta) = std::fs::symlink_metadata(path) else { return Outcome::Nothing };
+        if same_path(path, &self.root) {
+            return Outcome::Nothing;
+        }
+        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let found = mark_at(path);
+        let known = found.as_deref().and_then(read_mark);
+        if meta.is_dir() {
+            if known.is_some() {
+                return Outcome::Nothing;
+            }
+            let Some(parent_id) = path.parent().and_then(|p| self.folder_id(p)) else { return Outcome::Wait };
+            return match self.source.create_folder(&parent_id, &name) {
+                Ok(entry) => {
+                    let converted = Placeholder::open(path).and_then(|mut placeholder| {
+                        placeholder.convert_to_placeholder(ConvertOptions::default().blob(mark(&entry)).mark_in_sync(), None).map(|_| ())
+                    });
+                    if converted.is_err() {
+                        self.stale.store(true, Ordering::SeqCst);
+                    }
+                    // What was put in it meanwhile is next.
+                    if let Ok(children) = std::fs::read_dir(path) {
+                        queue.extend(children.flatten().map(|child| child.path()));
+                    }
+                    Outcome::Created
+                }
+                Err(reason) => {
+                    self.source.refused("create_folder", &name, &reason);
+                    Outcome::Refused
+                }
+            };
+        }
+        match known {
+            None => {
+                if busy(path) {
+                    return Outcome::Wait;
+                }
+                let Some(parent_id) = path.parent().and_then(|p| self.folder_id(p)) else { return Outcome::Wait };
+                match self.source.create_file(&parent_id, &name, path) {
+                    Ok(entry) => {
+                        let converted = Placeholder::options().write_access().open(path).and_then(|mut placeholder| {
+                            placeholder.convert_to_placeholder(ConvertOptions::default().blob(mark(&entry)).mark_in_sync(), None).map(|_| ())
+                        });
+                        if converted.is_err() {
+                            self.stale.store(true, Ordering::SeqCst);
+                        }
+                        Outcome::Created
+                    }
+                    Err(reason) => {
+                        self.source.refused("create_file", &name, &reason);
+                        Outcome::Refused
+                    }
+                }
+            }
+            Some((id, version)) => {
+                let in_sync = Placeholder::open(path).ok().and_then(|p| p.info().ok().flatten()).is_none_or(|i| i.is_in_sync());
+                if in_sync {
+                    return Outcome::Nothing;
+                }
+                if busy(path) {
+                    return Outcome::Wait;
+                }
+                match self.source.replace(id, version, path) {
+                    Ok(entry) => {
+                        let new_mark = mark(&entry);
+                        let updated = Placeholder::options().write_access().open(path).and_then(|mut placeholder| {
+                            placeholder.update(UpdateOptions::default().blob(&new_mark).mark_in_sync(), None).map(|_| ())
+                        });
+                        if updated.is_err() {
+                            self.stale.store(true, Ordering::SeqCst);
+                        }
+                        Outcome::Replaced
+                    }
+                    Err(reason) => {
+                        self.source.refused("replace", &name, &reason);
+                        Outcome::Refused
+                    }
+                }
+            }
+        }
+    }
+
     /// Runs a local change that mirrors the source.
     fn as_own<T>(&self, id: &str, change: impl FnOnce() -> T) -> T {
         self.own.lock().unwrap().insert(id.to_owned());
@@ -402,5 +556,13 @@ impl SyncFilter for Filter {
 
     fn renamed(&self, request: Request, _info: info::Renamed) {
         self.finish(&request);
+    }
+
+    fn state_changed(&self, event: StateWatchEvent) {
+        match event {
+            StateWatchEvent::Changed(paths) => self.touched.lock().unwrap().extend(paths),
+            // The watcher is gone: local changes are no longer seen.
+            StateWatchEvent::Stopped(_) => self.stale.store(true, Ordering::SeqCst),
+        }
     }
 }

@@ -141,6 +141,47 @@ impl Source for Memory {
         Ok(())
     }
 
+    fn create_folder(&self, parent_id: &str, name: &str) -> Result<Entry, String> {
+        self.allowed(parent_id)?;
+        let id: &'static str = Box::leak(format!("d-{name}").into_boxed_str());
+        let entry = folder(id, name);
+        let mut children = self.children.lock().unwrap();
+        children.iter_mut().find(|(f, _)| **f == parent_id).ok_or("unknown folder")?.1.push(entry.clone());
+        children.insert(id, Vec::new());
+        // What is created in the write folder is writable too.
+        self.writable.lock().unwrap().push(id);
+        self.log.lock().unwrap().push(format!("create_folder {parent_id}/{name}"));
+        Ok(entry)
+    }
+
+    fn create_file(&self, parent_id: &str, name: &str, content: &Path) -> Result<Entry, String> {
+        self.allowed(parent_id)?;
+        let bytes = std::fs::read(content).map_err(|e| e.to_string())?;
+        let id: &'static str = Box::leak(format!("f-{name}").into_boxed_str());
+        let entry = file(id, name, bytes.len(), "v1");
+        let mut children = self.children.lock().unwrap();
+        children.iter_mut().find(|(f, _)| **f == parent_id).ok_or("unknown folder")?.1.push(entry.clone());
+        self.contents.lock().unwrap().insert(id, bytes);
+        self.writable.lock().unwrap().push(id);
+        self.log.lock().unwrap().push(format!("create_file {parent_id}/{name}"));
+        Ok(entry)
+    }
+
+    fn replace(&self, id: &str, version: &str, content: &Path) -> Result<Entry, String> {
+        self.allowed(id)?;
+        let bytes = std::fs::read(content).map_err(|e| e.to_string())?;
+        let mut children = self.children.lock().unwrap();
+        let entry = children.values_mut().flatten().find(|e| e.id == id).ok_or("unknown item")?;
+        entry.size = bytes.len() as u64;
+        entry.version = format!("{version}+");
+        let entry = entry.clone();
+        let mut contents = self.contents.lock().unwrap();
+        let key = *contents.keys().find(|k| **k == id).ok_or("unknown content")?;
+        contents.insert(key, bytes);
+        self.log.lock().unwrap().push(format!("replace {id}"));
+        Ok(entry)
+    }
+
     fn refused(&self, action: &str, what: &str, _reason: &str) {
         self.log.lock().unwrap().push(format!("refused {action} {what}"));
     }
@@ -297,12 +338,55 @@ fn a_folder_is_listed_downloaded_on_read_and_follows_the_source() {
     // The folder already matches the source: nothing to refresh.
     assert_eq!(mounted.refresh().expect("refresh after local changes"), Refreshed::default());
 
+    // What is created or modified in the folder is sent once it is settled.
+    // The write folder of this source is Papers.
+    source.writable.lock().unwrap().push("d-docs");
+    source.log.lock().unwrap().clear();
+    let wait_for = |line: &str| {
+        for _ in 0..80 {
+            mounted.send_local_changes();
+            if source.log.lock().unwrap().iter().any(|l| l == line) {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(500));
+        }
+        panic!("never saw {line:?}; log: {:?}", source.log.lock().unwrap());
+    };
+    let write = |sub: &str, text: &str| format!("[IO.File]::WriteAllText({}, '{text}')", at(sub));
+    let (ok, text) = act(&format!(
+        "{}; New-Item -ItemType Directory -Path {} | Out-Null; {}; {}",
+        write("Papers\\local.txt", "made here"),
+        at("Papers\\Sub"),
+        write("Papers\\Sub\\inner.txt", "inside"),
+        write("outside.txt", "stays here"),
+    ));
+    assert!(ok, "creating local items failed: {text}");
+    wait_for("create_file d-docs/local.txt");
+    wait_for("create_folder d-docs/Sub");
+    wait_for("create_file d-Sub/inner.txt");
+    wait_for("refused create_file outside.txt");
+    assert_eq!(source.content("f-local.txt"), b"made here");
+    assert_eq!(source.content("f-inner.txt"), b"inside");
+    assert_eq!(std::fs::read(root.join("outside.txt")).unwrap(), b"stays here");
+
+    let (ok, text) = act(&write("Papers\\deep2.txt", "changed here"));
+    assert!(ok, "modifying a file failed: {text}");
+    wait_for("replace f-deep");
+    assert_eq!(source.content("f-deep"), b"changed here");
+
+    // Everything sent is known as in sync: a refresh has nothing to do, and
+    // keeps the file the source refused.
+    assert_eq!(mounted.refresh().expect("refresh after local changes"), Refreshed::default());
+    assert!(root.join("outside.txt").exists());
+
     // A deletion that comes from the source is applied here and never sent back.
+    let before = source.log.lock().unwrap().len();
     source.take("f-deep");
     let done = mounted.refresh().expect("refresh after a deletion in the source");
     assert_eq!(done, Refreshed { removed: 1, ..Refreshed::default() });
     std::thread::sleep(std::time::Duration::from_millis(500));
-    assert_eq!(source.log.lock().unwrap().len(), 5, "a refresh was sent back to the source");
+    mounted.send_local_changes();
+    assert_eq!(source.log.lock().unwrap().len(), before, "a refresh was sent back to the source");
 
     drop(mounted);
 }

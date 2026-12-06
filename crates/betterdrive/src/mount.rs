@@ -18,8 +18,10 @@ use bd_sync::observe_remote;
 
 /// Children are read from the database this many at a time.
 const PAGE: u32 = 500;
-/// OneDrive is asked for changes this often.
-const POLL: std::time::Duration = std::time::Duration::from_secs(10);
+/// Local changes are looked at this often.
+const TICK: std::time::Duration = std::time::Duration::from_secs(2);
+/// OneDrive is asked for changes once in this many ticks (every 10 s).
+const POLL_EVERY: u32 = 5;
 
 struct Drive {
     provider: Mutex<Provider>,
@@ -43,6 +45,17 @@ impl Drive {
         guard.check(op).map_err(|e| e.to_string())
     }
 
+    /// Sends a change that creates or updates an item; what OneDrive now holds.
+    fn write(&self, op: Op) -> Result<Entry, String> {
+        let plan = self.check(op)?;
+        let done = self.runtime.block_on(plan.run(&mut self.graph.clone())).map_err(|e| e.to_string())?;
+        let provider = self.locked()?;
+        let guard = Guard { store: provider.store(), drive: self.drive_id, scope: self.write_folder.as_deref() };
+        let item = guard.record(done).map_err(|e| e.to_string())?.ok_or("nothing was written")?;
+        let item = provider.item(&item.id).map_err(|e| e.to_string())?.ok_or("the item is not visible")?;
+        Ok(entry_of(item))
+    }
+
     /// Checks again, sends to OneDrive, records what OneDrive did.
     fn send(&self, op: Op) -> Result<(), String> {
         let plan = self.check(op)?;
@@ -61,14 +74,7 @@ impl Source for Drive {
         let mut cursor = None;
         loop {
             let page = provider.children(folder_id, cursor, PAGE).map_err(|e| e.to_string())?;
-            entries.extend(page.items.into_iter().map(|item| Entry {
-                modified: item.modified.as_deref().and_then(unix_seconds),
-                id: item.id,
-                name: item.name,
-                is_folder: item.is_folder,
-                size: item.size,
-                version: item.content_version,
-            }));
+            entries.extend(page.items.into_iter().map(entry_of));
             match page.next {
                 Some(next) => cursor = Some(next),
                 None => return Ok(entries),
@@ -101,8 +107,39 @@ impl Source for Drive {
         Ok(())
     }
 
+    fn create_folder(&self, parent_id: &str, name: &str) -> Result<Entry, String> {
+        let entry = self.write(Op::CreateFolder { parent: parent_id.to_owned(), name: name.to_owned() })?;
+        println!("Created on OneDrive: {name}");
+        Ok(entry)
+    }
+
+    fn create_file(&self, parent_id: &str, name: &str, content: &Path) -> Result<Entry, String> {
+        let entry =
+            self.write(Op::CreateFile { parent: parent_id.to_owned(), name: name.to_owned(), src: content.to_owned() })?;
+        println!("Sent to OneDrive: {name}");
+        Ok(entry)
+    }
+
+    fn replace(&self, id: &str, _version: &str, content: &Path) -> Result<Entry, String> {
+        // The guard requires the version the database knows to still be OneDrive's.
+        let entry = self.write(Op::Replace { id: id.to_owned(), src: content.to_owned(), base: None })?;
+        println!("Updated on OneDrive: {}", entry.name);
+        Ok(entry)
+    }
+
     fn refused(&self, action: &str, what: &str, reason: &str) {
         println!("Not sent to OneDrive ({action} “{what}”): {reason}");
+    }
+}
+
+fn entry_of(item: bd_provider::Item) -> Entry {
+    Entry {
+        modified: item.modified.as_deref().and_then(unix_seconds),
+        id: item.id,
+        name: item.name,
+        is_folder: item.is_folder,
+        size: item.size,
+        version: item.content_version,
     }
 }
 
@@ -164,7 +201,7 @@ pub async fn run(
     println!("OneDrive is available in {}.", mounted.path().display());
     match write_folder {
         Some(path) => println!(
-            "Deletions, renames and moves are sent to OneDrive inside “{path}” only. Everything else is read-only."
+            "Changes are sent to OneDrive inside “{path}” only. Everything else is read-only."
         ),
         None => println!("Read-only: nothing is sent to OneDrive."),
     }
@@ -172,11 +209,18 @@ pub async fn run(
 
     // The folder may be behind if OneDrive changed while nothing was serving it.
     let mut first = true;
-    let mut ticks = tokio::time::interval(POLL);
+    let mut ticks = tokio::time::interval(TICK);
+    let mut tick = 0u32;
     loop {
         tokio::select! {
             _ = tokio::signal::ctrl_c() => break,
             _ = ticks.tick() => {}
+        }
+        // What was created or modified in the folder goes first.
+        tokio::task::block_in_place(|| mounted.send_local_changes());
+        tick += 1;
+        if tick % POLL_EVERY != 1 && !mounted.is_stale() {
+            continue;
         }
         let changed = match observe_remote(&mut delta, &mut updates, drive_id, |_| {}).await {
             Ok(scan) => scan.upserted + scan.deleted > 0,
