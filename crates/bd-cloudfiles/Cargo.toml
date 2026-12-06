@@ -1,0 +1,9 @@
+[package]
+name = "bd-cloudfiles"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Windows adapter: the OneDrive tree as on-demand files in File Explorer (Cloud Files API)"
+
+[target.'cfg(windows)'.dependencies]
+cloud-filter = "0.1"

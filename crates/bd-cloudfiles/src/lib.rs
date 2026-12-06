@@ -1,0 +1,82 @@
+//! Windows adapter: shows a drive in File Explorer as on-demand files.
+//!
+//! Windows (Cloud Files API) works like File Provider on macOS: the system
+//! asks what a folder contains when someone opens it, and asks for a file's
+//! bytes when someone reads it. A [`Source`] answers both questions; this
+//! crate turns the answers into placeholders and downloads.
+//!
+//! Read-only for now: Windows is told to refuse deletions and renames, and
+//! nothing local is ever sent to the source.
+//!
+//! The types below build everywhere; [`mount`] exists on Windows only.
+
+/// A child of a folder, as the source describes it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Entry {
+    /// Identifier of the item in the source. Stored in the placeholder, and
+    /// handed back to [`Source::children`] and [`Source::read`].
+    pub id: String,
+    pub name: String,
+    pub is_folder: bool,
+    pub size: u64,
+    /// Last modification, in seconds since the Unix epoch.
+    pub modified: Option<i64>,
+}
+
+/// Where the tree and the contents come from. Called from Windows' own
+/// threads, several at a time.
+pub trait Source: Send + Sync + 'static {
+    /// Every child of a folder.
+    fn children(&self, folder_id: &str) -> Result<Vec<Entry>, String>;
+    /// `len` bytes of a file starting at `offset` (fewer only at its end).
+    fn read(&self, file_id: &str, offset: u64, len: u64) -> Result<Vec<u8>, String>;
+}
+
+/// How the folder is presented by Windows.
+#[derive(Debug, Clone)]
+pub struct Presentation {
+    /// Provider name, part of the registration's identity (no `!`).
+    pub provider: String,
+    /// Account, part of the registration's identity (no `!`).
+    pub account: String,
+    /// Name shown in File Explorer's navigation pane.
+    pub display_name: String,
+    /// Icon resource, for example `C:\path\app.exe,0`.
+    pub icon: String,
+    pub version: String,
+}
+
+/// The size of one transfer to Windows. A multiple of 4 KiB, as required.
+pub const CHUNK: u64 = 1024 * 1024;
+
+/// Splits a byte range into the pieces handed to Windows one at a time.
+pub fn chunks(start: u64, end: u64) -> impl Iterator<Item = (u64, u64)> {
+    let mut at = start;
+    std::iter::from_fn(move || {
+        (at < end).then(|| {
+            let len = CHUNK.min(end - at);
+            at += len;
+            (at - len, len)
+        })
+    })
+}
+
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+pub use windows::{mount, unregister, Error, Mount};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_range_is_cut_into_aligned_pieces() {
+        assert_eq!(chunks(0, 0).count(), 0);
+        assert_eq!(chunks(0, 10).collect::<Vec<_>>(), [(0, 10)]);
+        assert_eq!(
+            chunks(4096, CHUNK * 2 + 4096 + 5).collect::<Vec<_>>(),
+            [(4096, CHUNK), (4096 + CHUNK, CHUNK), (4096 + 2 * CHUNK, 5)]
+        );
+    }
+}
