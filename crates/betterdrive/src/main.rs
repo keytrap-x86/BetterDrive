@@ -294,13 +294,7 @@ async fn main() -> Result<()> {
                     .context("the user's folder was not found")?
                     .join("BetterDrive"),
             };
-            mount::run(
-                &folder,
-                bd_provider::Provider::new(store, drive),
-                graph,
-                &info.id,
-            )
-            .await?;
+            mount::run(&folder, bd_provider::Provider::new(store, drive), Store::open(&db_path)?, drive, graph, &info.id).await?;
         }
         #[cfg(windows)]
         Command::Unmount => {

@@ -1,30 +1,39 @@
 //! The Cloud Files side: registration, placeholders, downloads.
 
+use std::collections::{HashMap, HashSet};
+use std::os::windows::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use cloud_filter::error::{CResult, CloudErrorKind};
 use cloud_filter::filter::{info, ticket, Request, SyncFilter};
 use cloud_filter::metadata::Metadata;
+use cloud_filter::placeholder::{Placeholder, UpdateOptions};
 use cloud_filter::placeholder_create_info::PlaceholderCreateInfo;
 use cloud_filter::root::{
-    Connection, HydrationType, PopulationType, SecurityId, Session, SyncRootId, SyncRootIdBuilder,
-    SyncRootInfo,
+    Connection, HydrationType, PopulationType, SecurityId, Session, SyncRootId, SyncRootIdBuilder, SyncRootInfo,
 };
 use cloud_filter::utility::{FileTime, WriteAt as _};
 
-use crate::{chunks, Entry, Presentation, Source};
+use crate::{chunks, mark, read_mark, Entry, Presentation, Refreshed, Source};
+
+/// Set on a folder whose content Windows has not asked for yet.
+const FILE_ATTRIBUTE_RECALL_ON_OPEN: u32 = 0x0004_0000;
+/// `ERROR_FILE_EXISTS` and `ERROR_ALREADY_EXISTS`, as HRESULTs.
+const ALREADY_THERE: [u32; 2] = [0x8007_0050, 0x8007_00B7];
 
 #[derive(Debug)]
 pub enum Error {
     /// Windows refused a step; the text says which one.
     System(String),
+    /// The source could not answer.
+    Source(String),
 }
 
 impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Error::System(text) => f.write_str(text),
+            Error::System(text) | Error::Source(text) => f.write_str(text),
         }
     }
 }
@@ -39,13 +48,24 @@ fn system<E: std::fmt::Display>(step: &'static str) -> impl FnOnce(E) -> Error {
 /// and its placeholders stay, and files not yet downloaded cannot be opened
 /// until the next [`mount`].
 pub struct Mount {
-    _connection: Connection<Filter>,
+    connection: Connection<Filter>,
     path: PathBuf,
 }
 
 impl Mount {
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// Brings the folders Windows already listed in line with the source:
+    /// new items appear, gone items disappear, renamed items are renamed and
+    /// changed files will be downloaded again. Folders never opened are not
+    /// touched: Windows asks for them when they are opened.
+    pub fn refresh(&self) -> Result<Refreshed, Error> {
+        let filter = self.connection.filter();
+        let mut done = Refreshed::default();
+        reconcile(&self.path, &filter.root_id, filter.source.as_ref(), &mut done)?;
+        Ok(done)
     }
 }
 
@@ -66,10 +86,7 @@ pub fn mount(
     source: Arc<dyn Source>,
 ) -> Result<Mount, Error> {
     let id = identity(presentation)?;
-    if !id
-        .is_registered()
-        .map_err(system("reading the registration"))?
-    {
+    if !id.is_registered().map_err(system("reading the registration"))? {
         id.register(
             SyncRootInfo::default()
                 .with_display_name(&presentation.display_name)
@@ -84,30 +101,84 @@ pub fn mount(
         )
         .map_err(system("registering the folder"))?;
     }
-    let filter = Filter {
-        source,
-        root_id: root_id.to_owned(),
-        root: path.to_owned(),
-    };
-    let connection = Session::new()
-        .connect(path, filter)
-        .map_err(system("connecting to the folder"))?;
-    Ok(Mount {
-        _connection: connection,
-        path: path.to_owned(),
-    })
+    let filter = Filter { source, root_id: root_id.to_owned(), root: path.to_owned() };
+    let connection = Session::new().connect(path, filter).map_err(system("connecting to the folder"))?;
+    Ok(Mount { connection, path: path.to_owned() })
 }
 
 /// Removes the registration. Files already downloaded become ordinary
 /// files; the others disappear from the folder. Nothing changes in the source.
 pub fn unregister(presentation: &Presentation) -> Result<(), Error> {
     let id = identity(presentation)?;
-    if id
-        .is_registered()
-        .map_err(system("reading the registration"))?
-    {
-        id.unregister()
-            .map_err(system("removing the registration"))?;
+    if id.is_registered().map_err(system("reading the registration"))? {
+        id.unregister().map_err(system("removing the registration"))?;
+    }
+    Ok(())
+}
+
+/// Has Windows already asked for this folder's content?
+fn listed(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).map(|m| m.file_attributes() & FILE_ATTRIBUTE_RECALL_ON_OPEN == 0).unwrap_or(false)
+}
+
+/// The mark of a placeholder, or `None` for anything that is not one of ours.
+fn mark_at(path: &Path) -> Option<Vec<u8>> {
+    let info = Placeholder::open(path).ok()?.info().ok()??;
+    (!info.blob().is_empty()).then(|| info.blob().to_vec())
+}
+
+fn reconcile(dir: &Path, folder_id: &str, source: &dyn Source, done: &mut Refreshed) -> Result<(), Error> {
+    if !listed(dir) {
+        return Ok(());
+    }
+    let wanted = source.children(folder_id).map_err(Error::Source)?;
+    let by_id: HashMap<&str, &Entry> = wanted.iter().map(|e| (e.id.as_str(), e)).collect();
+    let mut present = HashSet::new();
+    for item in std::fs::read_dir(dir).map_err(system("reading the folder"))? {
+        let item = item.map_err(system("reading the folder"))?;
+        let mut path = item.path();
+        // Anything without a mark was put there by someone else: leave it.
+        let Some(found) = mark_at(&path) else { continue };
+        let Some((id, version)) = read_mark(&found) else { continue };
+        let Some(entry) = by_id.get(id).copied() else {
+            let gone = if path.is_dir() { std::fs::remove_dir_all(&path) } else { std::fs::remove_file(&path) };
+            match gone {
+                Ok(()) => done.removed += 1,
+                Err(_) => done.skipped += 1,
+            }
+            continue;
+        };
+        present.insert(id.to_owned());
+        if item.file_name().to_string_lossy() != entry.name.as_str() {
+            let target = dir.join(&entry.name);
+            if std::fs::rename(&path, &target).is_err() {
+                done.skipped += 1;
+                continue;
+            }
+            done.renamed += 1;
+            path = target;
+        }
+        if entry.is_folder {
+            reconcile(&path, &entry.id, source, done)?;
+        } else if version != entry.version {
+            let new_mark = mark(entry);
+            // Dropping the local copy needs the file for ourselves alone.
+            let changed = Placeholder::options().write_access().exclusive().open(&path).and_then(|mut placeholder| {
+                let options =
+                    UpdateOptions::default().metadata(metadata(entry)).blob(&new_mark).dehydrate().mark_in_sync();
+                placeholder.update(options, None).map(|_| ())
+            });
+            match changed {
+                Ok(()) => done.updated += 1,
+                Err(_) => done.skipped += 1,
+            }
+        }
+    }
+    for entry in wanted.iter().filter(|e| !present.contains(&e.id)) {
+        match placeholder(entry).create(dir) {
+            Ok(_) => done.created += 1,
+            Err(_) => done.skipped += 1,
+        }
     }
     Ok(())
 }
@@ -130,26 +201,25 @@ impl Filter {
                 Err(CloudErrorKind::InvalidRequest)
             };
         }
-        String::from_utf8(blob.to_vec()).map_err(|_| CloudErrorKind::MetadataCorrupt)
+        read_mark(blob).map(|(id, _)| id.to_owned()).ok_or(CloudErrorKind::MetadataCorrupt)
+    }
+
+    /// A change made by this process (a refresh) is always allowed.
+    fn ours(request: &Request) -> bool {
+        request.process().is_some_and(|process| process.id() == std::process::id())
     }
 }
 
-fn placeholder(entry: &Entry) -> PlaceholderCreateInfo {
-    let mut metadata = if entry.is_folder {
-        Metadata::directory()
-    } else {
-        Metadata::file().size(entry.size)
-    };
-    if let Some(time) = entry
-        .modified
-        .and_then(|secs| FileTime::from_unix_time_secs(secs).ok())
-    {
+fn metadata(entry: &Entry) -> Metadata {
+    let mut metadata = if entry.is_folder { Metadata::directory() } else { Metadata::file().size(entry.size) };
+    if let Some(time) = entry.modified.and_then(|secs| FileTime::from_unix_time_secs(secs).ok()) {
         metadata = metadata.written(time).changed(time).created(time);
     }
-    PlaceholderCreateInfo::new(&entry.name)
-        .metadata(metadata)
-        .blob(entry.id.clone().into_bytes())
-        .mark_in_sync()
+    metadata
+}
+
+fn placeholder(entry: &Entry) -> PlaceholderCreateInfo {
+    PlaceholderCreateInfo::new(&entry.name).metadata(metadata(entry)).blob(mark(entry)).mark_in_sync()
 }
 
 impl SyncFilter for Filter {
@@ -160,41 +230,48 @@ impl SyncFilter for Filter {
         _info: info::FetchPlaceholders,
     ) -> CResult<()> {
         let id = self.id_of(&request)?;
-        let entries = self
-            .source
-            .children(&id)
-            .map_err(|_| CloudErrorKind::NetworkUnavailable)?;
+        let entries = self.source.children(&id).map_err(|_| CloudErrorKind::NetworkUnavailable)?;
         let mut placeholders: Vec<_> = entries.iter().map(placeholder).collect();
-        ticket
-            .pass_with_placeholders(&mut placeholders)
-            .map_err(|_| CloudErrorKind::Unsuccessful)
+        if ticket.pass_with_placeholders(&mut placeholders).is_err() {
+            // A refresh may have created some of them just before: that is fine.
+            let real_failure = placeholders
+                .iter()
+                .any(|p| p.result().is_err_and(|e| !ALREADY_THERE.contains(&(e.code().0 as u32))));
+            if real_failure {
+                return Err(CloudErrorKind::Unsuccessful);
+            }
+        }
+        Ok(())
     }
 
-    fn fetch_data(
-        &self,
-        request: Request,
-        ticket: ticket::FetchData,
-        info: info::FetchData,
-    ) -> CResult<()> {
+    fn fetch_data(&self, request: Request, ticket: ticket::FetchData, info: info::FetchData) -> CResult<()> {
         let id = self.id_of(&request)?;
         let range = info.required_file_range();
         let total = range.end - range.start;
         for (offset, len) in chunks(range.start, range.end) {
-            let bytes = self
-                .source
-                .read(&id, offset, len)
-                .map_err(|_| CloudErrorKind::NetworkUnavailable)?;
+            let bytes = self.source.read(&id, offset, len).map_err(|_| CloudErrorKind::NetworkUnavailable)?;
             if bytes.len() as u64 != len {
                 // The file is not the size Windows was told: it changed in the source.
                 return Err(CloudErrorKind::NotInSync);
             }
-            ticket
-                .write_at(&bytes, offset)
-                .map_err(|_| CloudErrorKind::Unsuccessful)?;
+            ticket.write_at(&bytes, offset).map_err(|_| CloudErrorKind::Unsuccessful)?;
             let _ = ticket.report_progress(total, offset + len - range.start);
         }
         Ok(())
     }
 
-    // Read-only: `delete` and `rename` keep their default answer, a refusal.
+    // Read-only for everyone else: only a refresh may delete or rename.
+    fn delete(&self, request: Request, ticket: ticket::Delete, _info: info::Delete) -> CResult<()> {
+        if Self::ours(&request) {
+            return ticket.pass().map_err(|_| CloudErrorKind::Unsuccessful);
+        }
+        Err(CloudErrorKind::NotSupported)
+    }
+
+    fn rename(&self, request: Request, ticket: ticket::Rename, _info: info::Rename) -> CResult<()> {
+        if Self::ours(&request) {
+            return ticket.pass().map_err(|_| CloudErrorKind::Unsuccessful);
+        }
+        Err(CloudErrorKind::NotSupported)
+    }
 }

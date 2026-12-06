@@ -8,7 +8,7 @@
 //! Read-only for now: Windows is told to refuse deletions and renames, and
 //! nothing local is ever sent to the source.
 //!
-//! The types below build everywhere; [`mount`] exists on Windows only.
+//! The types below build everywhere; `mount` exists on Windows only.
 
 /// A child of a folder, as the source describes it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -21,6 +21,31 @@ pub struct Entry {
     pub size: u64,
     /// Last modification, in seconds since the Unix epoch.
     pub modified: Option<i64>,
+    /// Changes when the content changes: a file whose version differs from
+    /// the one seen before is downloaded again the next time it is read.
+    pub version: String,
+}
+
+/// What a placeholder remembers of its item: the identifier and the version.
+pub fn mark(entry: &Entry) -> Vec<u8> {
+    format!("{}\n{}", entry.id, entry.version).into_bytes()
+}
+
+/// The identifier and the version written by [`mark`].
+pub fn read_mark(mark: &[u8]) -> Option<(&str, &str)> {
+    let text = std::str::from_utf8(mark).ok()?;
+    Some(text.split_once('\n').unwrap_or((text, "")))
+}
+
+/// What `Mount::refresh` changed in the folder.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Refreshed {
+    pub created: usize,
+    pub updated: usize,
+    pub renamed: usize,
+    pub removed: usize,
+    /// Items left as they were because Windows refused the change (file in use…).
+    pub skipped: usize,
 }
 
 /// Where the tree and the contents come from. Called from Windows' own
@@ -64,11 +89,19 @@ pub fn chunks(start: u64, end: u64) -> impl Iterator<Item = (u64, u64)> {
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
-pub use windows::{mount, unregister, Error, Mount};
+pub use crate::windows::{mount, unregister, Error, Mount};
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_mark_carries_the_identifier_and_the_version() {
+        let entry = Entry { id: "A!1".into(), name: "n".into(), is_folder: false, size: 1, modified: None, version: "v2".into() };
+        assert_eq!(read_mark(&mark(&entry)), Some(("A!1", "v2")));
+        assert_eq!(read_mark(b"old-style"), Some(("old-style", "")));
+        assert_eq!(read_mark(&[0xff]), None);
+    }
 
     #[test]
     fn a_range_is_cut_into_aligned_pieces() {
