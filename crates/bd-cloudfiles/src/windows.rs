@@ -238,6 +238,33 @@ fn mark_file(path: &Path, blob: Vec<u8>) -> Result<(), String> {
     Err(said.join("; "))
 }
 
+/// Runs a change of mark on a file of ours. The handle Windows lends for this
+/// stops being valid as soon as another program opens the file, so an
+/// ordinary handle is tried when it does.
+fn with_mark<F, E>(path: &Path, change: F) -> Result<(), String>
+where
+    F: Fn(&mut Placeholder) -> Result<(), E>,
+    E: std::fmt::Display,
+{
+    let lent = Placeholder::options()
+        .write_access()
+        .open(path)
+        .map_err(|e| e.to_string())
+        .and_then(|mut placeholder| change(&mut placeholder).map_err(|e| e.to_string()));
+    let first = match lent {
+        Ok(()) => return Ok(()),
+        Err(e) => e,
+    };
+    let plain = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)
+        .map(Placeholder::from)
+        .map_err(|e| e.to_string())
+        .and_then(|mut placeholder| change(&mut placeholder).map_err(|e| e.to_string()));
+    plain.map_err(|second| format!("{first}; then {second}"))
+}
+
 /// Names are compared as Windows does: without regard to case.
 fn same_name(a: &str, b: &str) -> bool {
     a.to_lowercase() == b.to_lowercase()
@@ -567,10 +594,7 @@ impl Filter {
                 }
                 if info.modified_data_size() == 0 {
                     // Marked as changed by a rename or an attribute: no byte differs.
-                    let _ = Placeholder::options()
-                        .write_access()
-                        .open(path)
-                        .and_then(|mut p| p.mark_in_sync(true, None).map(|_| ()));
+                    let _ = with_mark(path, |p| p.mark_in_sync(true, None).map(|_| ()));
                     return Outcome::Nothing;
                 }
                 if busy(path) {
@@ -579,14 +603,11 @@ impl Filter {
                 match self.source.replace(id, version, path) {
                     Ok(entry) => {
                         let new_mark = mark(&entry);
-                        let updated = Placeholder::options()
-                            .write_access()
-                            .open(path)
-                            .and_then(|mut placeholder| {
-                                placeholder
-                                    .update(UpdateOptions::default().blob(&new_mark).mark_in_sync(), None)
-                                    .map(|_| ())
-                            });
+                        let updated = with_mark(path, |placeholder| {
+                            placeholder
+                                .update(UpdateOptions::default().blob(&new_mark).mark_in_sync(), None)
+                                .map(|_| ())
+                        });
                         if let Err(e) = updated {
                             self.note(format!("marking {} as sent: {e}", path.display()));
                             self.stale.store(true, Ordering::SeqCst);
@@ -667,10 +688,7 @@ impl Filter {
             Ok(()) if action == "move" => {
                 let path = request.path();
                 if !path.is_dir() && unmodified(&path) {
-                    let _ = Placeholder::options()
-                        .write_access()
-                        .open(&path)
-                        .and_then(|mut p| p.mark_in_sync(true, None).map(|_| ()));
+                    let _ = with_mark(&path, |p| p.mark_in_sync(true, None).map(|_| ()));
                 }
             }
             Ok(()) => {}
