@@ -42,17 +42,32 @@ jobs:
             target/release/betterdrive.exe
           if-no-files-found: ignore
 
-  # The Windows app with its window, and its installer.
+  # The Windows app with its window, and its installer, for Intel/AMD
+  # computers and for Windows on ARM.
   windows-app:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            target: x86_64-pc-windows-msvc
+            suffix: ""
+            define: ""
+          - arch: arm64
+            target: aarch64-pc-windows-msvc
+            suffix: "-arm64"
+            define: "/DArm64"
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
         with:
-          key: app
+          key: app-${{ matrix.arch }}
       - name: App and command-line tool
-        run: cargo build --release -p bd-app -p betterdrive
+        run: cargo build --release --target ${{ matrix.target }} -p bd-app -p betterdrive
       - name: Installer
         shell: pwsh
         run: |
@@ -60,16 +75,18 @@ jobs:
             Where-Object name -eq 'bd-app' | Select-Object -ExpandProperty version
           $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
           if (-not (Test-Path $iscc)) { choco install innosetup --no-progress -y }
-          & $iscc "/DAppVersion=$version" windows\installer.iss
+          $arguments = @("/DAppVersion=$version", "/DBinDir=..\target\${{ matrix.target }}\release")
+          if ("${{ matrix.define }}") { $arguments += "${{ matrix.define }}" }
+          & $iscc @arguments windows\installer.iss
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - uses: actions/upload-artifact@v4
         with:
-          name: BetterDrive-Setup
+          name: BetterDrive-Setup${{ matrix.suffix }}
           path: target/installer/*.exe
       - uses: actions/upload-artifact@v4
         with:
-          name: BetterDrive-windows-app
-          path: target/release/betterdrive-app.exe
+          name: BetterDrive-windows-app${{ matrix.suffix }}
+          path: target/${{ matrix.target }}/release/betterdrive-app.exe
 
   # The Linux app with its window: a Debian package, and an archive with an
   # installer for one person on any distribution. Built on the oldest

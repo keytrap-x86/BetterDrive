@@ -91,7 +91,8 @@ What has been verified so far:
 [latest release](https://github.com/keytrap-x86/BetterDrive/releases/latest)
 and run it. Until a release carries it, the installer is the `BetterDrive-Setup`
 artifact of the latest [CI run](https://github.com/keytrap-x86/BetterDrive/actions/workflows/ci.yml).
-It installs for the current user, without administrator rights, and is not
+For Windows on ARM, take `BetterDrive-Setup-x.y.z-arm64.exe` (artifact
+`BetterDrive-Setup-arm64`). It installs for the current user, without administrator rights, and is not
 code-signed yet: Windows SmartScreen warns on first run. For a fleet (Intune
 and the like):
 

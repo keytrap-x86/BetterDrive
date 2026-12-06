@@ -2,6 +2,9 @@
 ;
 ;   ISCC /DAppVersion=0.1.0 windows\installer.iss
 ;
+; For Windows on ARM (binaries built for aarch64-pc-windows-msvc):
+;   ISCC /DAppVersion=0.1.0 /DArm64 /DBinDir=..\target\aarch64-pc-windows-msvc\release windows\installer.iss
+;
 ; Silent install, for Intune and other deployment tools:
 ;   BetterDrive-Setup-x.y.z.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART
 ; Silent uninstall:
@@ -26,8 +29,13 @@ DefaultGroupName=BetterDrive
 DisableProgramGroupPage=yes
 DisableDirPage=yes
 PrivilegesRequired=lowest
+#ifdef Arm64
+ArchitecturesAllowed=arm64
+ArchitecturesInstallIn64BitMode=arm64
+#else
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
+#endif
 MinVersion=10.0.17763
 WizardStyle=modern
 SetupIconFile=..\crates\bd-app\windows\BetterDrive.ico
@@ -36,7 +44,11 @@ UninstallDisplayName=BetterDrive
 Compression=lzma2/max
 SolidCompression=yes
 OutputDir=..\target\installer
+#ifdef Arm64
+OutputBaseFilename=BetterDrive-Setup-{#AppVersion}-arm64
+#else
 OutputBaseFilename=BetterDrive-Setup-{#AppVersion}
+#endif
 ; The running app holds this mutex: setup closes it before replacing files.
 AppMutex=BetterDrive.Running
 CloseApplications=yes
