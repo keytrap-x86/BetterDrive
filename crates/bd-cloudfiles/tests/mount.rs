@@ -36,7 +36,14 @@ fn file(id: &str, name: &str, size: usize, version: &str) -> Entry {
 }
 
 fn folder(id: &str, name: &str) -> Entry {
-    Entry { id: id.into(), name: name.into(), is_folder: true, size: 0, modified: None, version: String::new() }
+    Entry {
+        id: id.into(),
+        name: name.into(),
+        is_folder: true,
+        size: 0,
+        modified: None,
+        version: String::new(),
+    }
 }
 
 impl Memory {
@@ -86,7 +93,9 @@ impl Memory {
     /// Takes an item out of whichever folder holds it.
     fn take(&self, id: &str) -> Option<Entry> {
         let mut children = self.children.lock().unwrap();
-        children.values_mut().find_map(|list| list.iter().position(|e| e.id == id).map(|at| list.remove(at)))
+        children
+            .values_mut()
+            .find_map(|list| list.iter().position(|e| e.id == id).map(|at| list.remove(at)))
     }
 
     /// Waits for the log to hold `count` lines: completions arrive after the change.
@@ -104,7 +113,12 @@ impl Memory {
 impl Source for Memory {
     fn children(&self, folder_id: &str) -> Result<Vec<Entry>, String> {
         self.listed.lock().unwrap().push(folder_id.to_owned());
-        self.children.lock().unwrap().get(folder_id).cloned().ok_or_else(|| format!("unknown folder {folder_id}"))
+        self.children
+            .lock()
+            .unwrap()
+            .get(folder_id)
+            .cloned()
+            .ok_or_else(|| format!("unknown folder {folder_id}"))
     }
 
     fn read(&self, file_id: &str, offset: u64, len: u64) -> Result<Vec<u8>, String> {
@@ -135,9 +149,15 @@ impl Source for Memory {
         let mut entry = self.take(id).ok_or("unknown item")?;
         entry.name = name.to_owned();
         let mut children = self.children.lock().unwrap();
-        let parent = children.iter_mut().find(|(folder, _)| **folder == parent_id).ok_or("unknown folder")?;
+        let parent = children
+            .iter_mut()
+            .find(|(folder, _)| **folder == parent_id)
+            .ok_or("unknown folder")?;
         parent.1.push(entry);
-        self.log.lock().unwrap().push(format!("move {id} to {parent_id}/{name}"));
+        self.log
+            .lock()
+            .unwrap()
+            .push(format!("move {id} to {parent_id}/{name}"));
         Ok(())
     }
 
@@ -146,11 +166,19 @@ impl Source for Memory {
         let id: &'static str = Box::leak(format!("d-{name}").into_boxed_str());
         let entry = folder(id, name);
         let mut children = self.children.lock().unwrap();
-        children.iter_mut().find(|(f, _)| **f == parent_id).ok_or("unknown folder")?.1.push(entry.clone());
+        children
+            .iter_mut()
+            .find(|(f, _)| **f == parent_id)
+            .ok_or("unknown folder")?
+            .1
+            .push(entry.clone());
         children.insert(id, Vec::new());
         // What is created in the write folder is writable too.
         self.writable.lock().unwrap().push(id);
-        self.log.lock().unwrap().push(format!("create_folder {parent_id}/{name}"));
+        self.log
+            .lock()
+            .unwrap()
+            .push(format!("create_folder {parent_id}/{name}"));
         Ok(entry)
     }
 
@@ -160,7 +188,12 @@ impl Source for Memory {
         let id: &'static str = Box::leak(format!("f-{name}").into_boxed_str());
         let entry = file(id, name, bytes.len(), "v1");
         let mut children = self.children.lock().unwrap();
-        children.iter_mut().find(|(f, _)| **f == parent_id).ok_or("unknown folder")?.1.push(entry.clone());
+        children
+            .iter_mut()
+            .find(|(f, _)| **f == parent_id)
+            .ok_or("unknown folder")?
+            .1
+            .push(entry.clone());
         self.contents.lock().unwrap().insert(id, bytes);
         self.writable.lock().unwrap().push(id);
         self.log.lock().unwrap().push(format!("create_file {parent_id}/{name}"));
@@ -171,7 +204,11 @@ impl Source for Memory {
         self.allowed(id)?;
         let bytes = std::fs::read(content).map_err(|e| e.to_string())?;
         let mut children = self.children.lock().unwrap();
-        let entry = children.values_mut().flatten().find(|e| e.id == id).ok_or("unknown item")?;
+        let entry = children
+            .values_mut()
+            .flatten()
+            .find(|e| e.id == id)
+            .ok_or("unknown item")?;
         entry.size = bytes.len() as u64;
         entry.version = format!("{version}+");
         let entry = entry.clone();
@@ -195,7 +232,11 @@ fn powershell(root: &Path, out: &Path, script: &str) -> (bool, String) {
         .env("BD_OUT", out)
         .output()
         .expect("powershell");
-    let text = format!("{}{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
     (output.status.success(), text)
 }
 
@@ -207,7 +248,10 @@ fn names(root: &Path, out: &Path, sub: &str) -> Vec<String> {
     );
     let (ok, text) = powershell(root, out, &script);
     assert!(ok, "listing {sub:?} failed: {text}");
-    text.lines().map(|l| l.trim().to_owned()).filter(|l| !l.is_empty()).collect()
+    text.lines()
+        .map(|l| l.trim().to_owned())
+        .filter(|l| !l.is_empty())
+        .collect()
 }
 
 /// Copies files of the root to the output folder, from another process.
@@ -253,19 +297,40 @@ fn a_folder_is_listed_downloaded_on_read_and_follows_the_source() {
 
     // Listing creates the placeholders, without reading any content.
     assert_eq!(names(&root, &out, ""), ["big.bin", "Docs", "hello.txt"]);
-    assert_eq!(source.reads.load(Ordering::SeqCst), 0, "a listing must not download anything");
-    assert_eq!(std::fs::metadata(root.join("big.bin")).unwrap().len(), source.content("f-big").len() as u64);
+    assert_eq!(
+        source.reads.load(Ordering::SeqCst),
+        0,
+        "a listing must not download anything"
+    );
+    assert_eq!(
+        std::fs::metadata(root.join("big.bin")).unwrap().len(),
+        source.content("f-big").len() as u64
+    );
 
     // Reading a file downloads it.
     assert_eq!(names(&root, &out, "Docs"), ["note é.md"]);
-    copy_out(&root, &out, &[("hello.txt", "hello.txt"), ("big.bin", "big.bin"), ("Docs\\note é.md", "note.md")]);
+    copy_out(
+        &root,
+        &out,
+        &[
+            ("hello.txt", "hello.txt"),
+            ("big.bin", "big.bin"),
+            ("Docs\\note é.md", "note.md"),
+        ],
+    );
     assert_eq!(std::fs::read(out.join("hello.txt")).unwrap(), source.content("f-hello"));
-    assert!(std::fs::read(out.join("big.bin")).unwrap() == source.content("f-big"), "big.bin differs");
+    assert!(
+        std::fs::read(out.join("big.bin")).unwrap() == source.content("f-big"),
+        "big.bin differs"
+    );
     assert_eq!(std::fs::read(out.join("note.md")).unwrap(), source.content("f-note"));
 
     // Read-only: a deletion and a rename by someone else are refused.
-    let (ok, _) =
-        powershell(&root, &out, "Remove-Item -LiteralPath (Join-Path $env:BD_ROOT 'hello.txt') -ErrorAction Stop");
+    let (ok, _) = powershell(
+        &root,
+        &out,
+        "Remove-Item -LiteralPath (Join-Path $env:BD_ROOT 'hello.txt') -ErrorAction Stop",
+    );
     assert!(!ok, "the deletion should have been refused");
     let (ok, _) = powershell(
         &root,
@@ -287,17 +352,33 @@ fn a_folder_is_listed_downloaded_on_read_and_follows_the_source() {
             folder("d-later", "Later"),
         ],
     );
-    source.contents.lock().unwrap().extend([("f-big", new_big.clone()), ("f-new", b"new".to_vec())]);
+    source
+        .contents
+        .lock()
+        .unwrap()
+        .extend([("f-big", new_big.clone()), ("f-new", b"new".to_vec())]);
     source.listed.lock().unwrap().clear();
 
     let done = mounted.refresh().expect("refresh");
-    assert_eq!(done, Refreshed { created: 2, updated: 1, renamed: 1, removed: 1, skipped: 0 });
+    assert_eq!(
+        done,
+        Refreshed {
+            created: 2,
+            updated: 1,
+            renamed: 1,
+            removed: 1,
+            skipped: 0
+        }
+    );
     // A folder nobody opened is not listed by a refresh.
     assert!(!source.listed.lock().unwrap().iter().any(|id| id == "d-later"));
     assert_eq!(names(&root, &out, ""), ["big.bin", "Later", "new.txt", "Papers"]);
     assert_eq!(names(&root, &out, "Papers"), ["note é.md"]);
     copy_out(&root, &out, &[("big.bin", "big2.bin"), ("new.txt", "new.txt")]);
-    assert!(std::fs::read(out.join("big2.bin")).unwrap() == new_big, "big.bin was not downloaded again");
+    assert!(
+        std::fs::read(out.join("big2.bin")).unwrap() == new_big,
+        "big.bin was not downloaded again"
+    );
     assert_eq!(std::fs::read(out.join("new.txt")).unwrap(), b"new");
     // Windows lists the new folder itself when it is opened.
     assert_eq!(names(&root, &out, "Later"), ["deep.txt"]);
@@ -321,22 +402,36 @@ fn a_folder_is_listed_downloaded_on_read_and_follows_the_source() {
     assert!(root.join("new.txt").exists());
     assert_eq!(source.log_of(2)[1], "refused delete new.txt");
 
-    let (ok, text) = act(&format!("Rename-Item -LiteralPath {} -NewName 'deep2.txt'", at("Later\\deep.txt")));
+    let (ok, text) = act(&format!(
+        "Rename-Item -LiteralPath {} -NewName 'deep2.txt'",
+        at("Later\\deep.txt")
+    ));
     assert!(ok, "an allowed rename failed: {text}");
     assert_eq!(source.log_of(3)[2], "move f-deep to d-later/deep2.txt");
 
-    let (ok, text) = act(&format!("Move-Item -LiteralPath {} -Destination {}", at("Later\\deep2.txt"), at("Papers")));
+    let (ok, text) = act(&format!(
+        "Move-Item -LiteralPath {} -Destination {}",
+        at("Later\\deep2.txt"),
+        at("Papers")
+    ));
     assert!(ok, "an allowed move failed: {text}");
     assert_eq!(source.log_of(4)[3], "move f-deep to d-docs/deep2.txt");
     assert_eq!(names(&root, &out, "Papers"), ["deep2.txt"]);
 
-    let (ok, _) = act(&format!("Move-Item -LiteralPath {} -Destination {}", at("big.bin"), at("Papers")));
+    let (ok, _) = act(&format!(
+        "Move-Item -LiteralPath {} -Destination {}",
+        at("big.bin"),
+        at("Papers")
+    ));
     assert!(!ok, "a move the source refuses went through");
     assert!(root.join("big.bin").exists());
     assert_eq!(source.log_of(5)[4], "refused move big.bin");
 
     // The folder already matches the source: nothing to refresh.
-    assert_eq!(mounted.refresh().expect("refresh after local changes"), Refreshed::default());
+    assert_eq!(
+        mounted.refresh().expect("refresh after local changes"),
+        Refreshed::default()
+    );
 
     // What is created or modified in the folder is sent once it is settled.
     // The write folder of this source is Papers.
@@ -373,20 +468,44 @@ fn a_folder_is_listed_downloaded_on_read_and_follows_the_source() {
     assert!(ok, "modifying a file failed: {text}");
     wait_for("replace f-deep");
     assert_eq!(source.content("f-deep"), b"changed here");
+    // The renames and moves above sent no content.
+    assert_eq!(
+        source
+            .log
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|l| l.starts_with("replace"))
+            .count(),
+        1
+    );
 
     // Everything sent is known as in sync: a refresh has nothing to do, and
     // keeps the file the source refused.
-    assert_eq!(mounted.refresh().expect("refresh after local changes"), Refreshed::default());
+    assert_eq!(
+        mounted.refresh().expect("refresh after local changes"),
+        Refreshed::default()
+    );
     assert!(root.join("outside.txt").exists());
 
     // A deletion that comes from the source is applied here and never sent back.
     let before = source.log.lock().unwrap().len();
     source.take("f-deep");
     let done = mounted.refresh().expect("refresh after a deletion in the source");
-    assert_eq!(done, Refreshed { removed: 1, ..Refreshed::default() });
+    assert_eq!(
+        done,
+        Refreshed {
+            removed: 1,
+            ..Refreshed::default()
+        }
+    );
     std::thread::sleep(std::time::Duration::from_millis(500));
     mounted.send_local_changes();
-    assert_eq!(source.log.lock().unwrap().len(), before, "a refresh was sent back to the source");
+    assert_eq!(
+        source.log.lock().unwrap().len(),
+        before,
+        "a refresh was sent back to the source"
+    );
 
     drop(mounted);
 }

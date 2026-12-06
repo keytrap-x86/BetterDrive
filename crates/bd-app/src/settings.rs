@@ -78,10 +78,7 @@ mod tests {
         settings.language = Language::Fr;
         settings.save();
         let again = Settings::load(&dir);
-        assert_eq!(
-            (again.appearance, again.language),
-            (Appearance::Dark, Language::Fr)
-        );
+        assert_eq!((again.appearance, again.language), (Appearance::Dark, Language::Fr));
         std::fs::write(dir.join("settings.json"), b"not json").unwrap();
         assert_eq!(Settings::load(&dir).language, Language::Auto);
         let _ = std::fs::remove_dir_all(&dir);

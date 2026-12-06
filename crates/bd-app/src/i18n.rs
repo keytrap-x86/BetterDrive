@@ -29,11 +29,7 @@ impl Language {
 /// First supported language among the system's preferred ones ("fr-FR" matches "fr").
 fn detect(preferred: impl IntoIterator<Item = String>) -> &'static str {
     for locale in preferred {
-        let language = locale
-            .split(['-', '_'])
-            .next()
-            .unwrap_or_default()
-            .to_ascii_lowercase();
+        let language = locale.split(['-', '_']).next().unwrap_or_default().to_ascii_lowercase();
         if let Some(found) = SUPPORTED.iter().find(|code| **code == language) {
             return found;
         }

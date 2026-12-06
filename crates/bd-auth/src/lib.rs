@@ -97,7 +97,10 @@ pub struct Authenticator {
 }
 
 fn now() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
 impl Authenticator {
@@ -200,10 +203,16 @@ impl Authenticator {
         // Microsoft rotates the refresh token: keep the most recent one.
         if let Some(new_refresh) = tok.refresh_token {
             if new_refresh != stored.refresh_token {
-                self.save(&StoredToken { refresh_token: new_refresh, ..stored })?;
+                self.save(&StoredToken {
+                    refresh_token: new_refresh,
+                    ..stored
+                })?;
             }
         }
-        Ok(Cached { access_token: tok.access_token, expires_at: now() + tok.expires_in })
+        Ok(Cached {
+            access_token: tok.access_token,
+            expires_at: now() + tok.expires_in,
+        })
     }
 
     async fn parse<T: for<'de> Deserialize<'de>>(resp: reqwest::Response) -> Result<T> {
@@ -213,7 +222,10 @@ impl Authenticator {
             return Ok(serde_json::from_slice(&body)?);
         }
         match serde_json::from_slice::<ErrorResponse>(&body) {
-            Ok(e) => Err(AuthError::Rejected { code: e.error, description: e.error_description }),
+            Ok(e) => Err(AuthError::Rejected {
+                code: e.error,
+                description: e.error_description,
+            }),
             Err(_) => Err(AuthError::Rejected {
                 code: format!("http_{}", status.as_u16()),
                 description: String::from_utf8_lossy(&body).chars().take(200).collect(),

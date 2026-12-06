@@ -69,7 +69,11 @@ pub struct Provider {
 
 impl Provider {
     pub fn new(store: Store, drive: i64) -> Self {
-        Self { store, drive, packages: RefCell::new(HashMap::new()) }
+        Self {
+            store,
+            drive,
+            packages: RefCell::new(HashMap::new()),
+        }
     }
 
     pub fn store(&self) -> &Store {
@@ -82,8 +86,14 @@ impl Provider {
     }
 
     pub fn root(&self) -> Result<Item> {
-        let id = self.store.remote_root(self.drive)?.ok_or(ProviderError::NotEnumerated)?;
-        let row = self.store.remote_get(self.drive, &id)?.ok_or(ProviderError::NotEnumerated)?;
+        let id = self
+            .store
+            .remote_root(self.drive)?
+            .ok_or(ProviderError::NotEnumerated)?;
+        let row = self
+            .store
+            .remote_get(self.drive, &id)?
+            .ok_or(ProviderError::NotEnumerated)?;
         Ok(to_item(row))
     }
 
@@ -98,8 +108,12 @@ impl Provider {
     /// A folder's children, page by page. `cursor` is `None` at first,
     /// then the `next` of the previous page.
     pub fn children(&self, parent_id: &str, cursor: Option<i64>, limit: u32) -> Result<Page> {
-        let rows = self.store.remote_children_page(self.drive, parent_id, cursor.unwrap_or(0), limit)?;
-        let next = (rows.len() as u32 == limit).then(|| rows.last().map(|r| r.local_id)).flatten();
+        let rows = self
+            .store
+            .remote_children_page(self.drive, parent_id, cursor.unwrap_or(0), limit)?;
+        let next = (rows.len() as u32 == limit)
+            .then(|| rows.last().map(|r| r.local_id))
+            .flatten();
         let mut items = Vec::with_capacity(rows.len());
         for r in rows {
             if !self.hidden(&r)? {
@@ -120,7 +134,12 @@ impl Provider {
         self.packages.borrow_mut().clear();
         let rows = self.store.remote_changes_since(self.drive, anchor, limit)?;
         let more = rows.len() as u32 == limit;
-        let mut out = Changes { updated: Vec::new(), deleted: Vec::new(), anchor, more };
+        let mut out = Changes {
+            updated: Vec::new(),
+            deleted: Vec::new(),
+            anchor,
+            more,
+        };
         for (seq, r) in rows {
             out.anchor = seq;
             if r.deleted {
@@ -144,7 +163,9 @@ impl Provider {
                 found = known;
                 break;
             }
-            let Some(p) = self.store.remote_get(self.drive, &id)? else { break };
+            let Some(p) = self.store.remote_get(self.drive, &id)? else {
+                break;
+            };
             chain.push(id);
             if p.package {
                 found = true;
@@ -201,7 +222,9 @@ mod tests {
     fn provider(changes: &[RemoteChange]) -> (tempfile::TempDir, Provider) {
         let dir = tempfile::tempdir().unwrap();
         let mut store = Store::open(&dir.path().join("etat.db")).unwrap();
-        let acc = store.upsert_account(AccountKind::Personal, None, "test@example.invalid").unwrap();
+        let acc = store
+            .upsert_account(AccountKind::Personal, None, "test@example.invalid")
+            .unwrap();
         let drive = store.upsert_drive(acc, "d").unwrap();
         store.apply_delta_page(drive, changes, None, Some("fin")).unwrap();
         (dir, Provider::new(store, drive))
@@ -237,7 +260,10 @@ mod tests {
         assert!(p.item("S").unwrap().is_none(), "so is the notebook's content");
         assert!(p.children("N", None, 10).unwrap().items.is_empty());
         let a = p.item("A").unwrap().unwrap();
-        assert_eq!((a.size, a.version.as_str(), a.content_version.as_str()), (10, "e-A", "h-A"));
+        assert_eq!(
+            (a.size, a.version.as_str(), a.content_version.as_str()),
+            (10, "e-A", "h-A")
+        );
         assert_eq!(p.item("D").unwrap().unwrap().size, 0, "no size for a folder");
     }
 

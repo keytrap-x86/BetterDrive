@@ -29,14 +29,9 @@ impl Refusal {
     pub fn text(&self) -> SharedString {
         let action = translated("action", &self.action).unwrap_or_else(|| self.action.clone());
         let reason = translated("reason", &self.code).unwrap_or_else(|| self.reason.clone());
-        t!(
-            "refusals.line",
-            action = action,
-            what = self.what,
-            reason = reason
-        )
-        .into_owned()
-        .into()
+        t!("refusals.line", action = action, what = self.what, reason = reason)
+            .into_owned()
+            .into()
     }
 }
 
@@ -66,9 +61,7 @@ impl Status {
     }
     fn error(message: impl std::fmt::Display) -> Self {
         Self {
-            text: t!("error.prefix", message = message.to_string())
-                .into_owned()
-                .into(),
+            text: t!("error.prefix", message = message.to_string()).into_owned().into(),
             failed: true,
         }
     }
@@ -99,8 +92,7 @@ pub struct AppState {
 /// Calls the engine and returns the value of `ok`.
 fn call(bridge: &Bridge, op: &str, mut params: Value) -> Result<Value, String> {
     params["op"] = json!(op);
-    let reply: Value =
-        serde_json::from_str(&bridge.call(&params.to_string())).map_err(|e| e.to_string())?;
+    let reply: Value = serde_json::from_str(&bridge.call(&params.to_string())).map_err(|e| e.to_string())?;
     match reply.get("error").and_then(Value::as_str) {
         Some(message) => Err(message.to_string()),
         None => Ok(reply.get("ok").cloned().unwrap_or(Value::Null)),
@@ -172,56 +164,48 @@ impl AppState {
         this.update_menu();
 
         // Automatic read of OneDrive every 10 seconds, window open or not.
-        cx.spawn(
-            async move |this: WeakEntity<Self>, cx: &mut AsyncApp| loop {
-                cx.background_executor()
-                    .timer(Duration::from_secs(10))
-                    .await;
-                let Ok(job) = this.update(cx, |this, _| this.auto_refresh_job()) else {
-                    break;
-                };
-                let Some((bridge, host)) = job else { continue };
-                let done = cx
-                    .background_spawn(async move {
-                        let reply = call(&bridge, "refresh", json!({ "min_interval": 8 })).ok()?;
-                        let changed = reply["upserted"].as_u64().unwrap_or(0)
-                            + reply["deleted"].as_u64().unwrap_or(0)
-                            > 0;
-                        if changed {
-                            host.signal();
-                        }
-                        Some(())
-                    })
-                    .await;
-                let _ = this.update(cx, |this, cx| {
-                    if done.is_some() {
-                        this.last_sync = Some(now());
-                        this.update_menu();
-                        cx.notify();
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| loop {
+            cx.background_executor().timer(Duration::from_secs(10)).await;
+            let Ok(job) = this.update(cx, |this, _| this.auto_refresh_job()) else {
+                break;
+            };
+            let Some((bridge, host)) = job else { continue };
+            let done = cx
+                .background_spawn(async move {
+                    let reply = call(&bridge, "refresh", json!({ "min_interval": 8 })).ok()?;
+                    let changed = reply["upserted"].as_u64().unwrap_or(0) + reply["deleted"].as_u64().unwrap_or(0) > 0;
+                    if changed {
+                        host.signal();
                     }
-                });
-            },
-        )
+                    Some(())
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if done.is_some() {
+                    this.last_sync = Some(now());
+                    this.update_menu();
+                    cx.notify();
+                }
+            });
+        })
         .detach();
 
         // The extension logs its refusals in a shared file: read it regularly.
-        cx.spawn(
-            async move |this: WeakEntity<Self>, cx: &mut AsyncApp| loop {
-                cx.background_executor().timer(Duration::from_secs(4)).await;
-                let updated = this.update(cx, |this, cx| {
-                    let before = this.refusals.len();
-                    this.load_refusals();
-                    this.folder_enabled = this.host.folder_enabled().or(this.folder_enabled);
-                    if this.refusals.len() != before {
-                        this.update_menu();
-                    }
-                    cx.notify();
-                });
-                if updated.is_err() {
-                    break;
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| loop {
+            cx.background_executor().timer(Duration::from_secs(4)).await;
+            let updated = this.update(cx, |this, cx| {
+                let before = this.refusals.len();
+                this.load_refusals();
+                this.folder_enabled = this.host.folder_enabled().or(this.folder_enabled);
+                if this.refusals.len() != before {
+                    this.update_menu();
                 }
-            },
-        )
+                cx.notify();
+            });
+            if updated.is_err() {
+                break;
+            }
+        })
         .detach();
         this
     }
@@ -272,8 +256,7 @@ impl AppState {
     }
 
     fn update_menu(&self) {
-        self.host
-            .set_menu(&self.menu_summary(), !self.refusals.is_empty());
+        self.host.set_menu(&self.menu_summary(), !self.refusals.is_empty());
     }
 
     fn update_menu_labels(&self) {
@@ -304,15 +287,13 @@ impl AppState {
         };
         match call(&bridge, "status", json!({})) {
             Ok(reply) => {
-                self.signed_in = reply["signedIn"].as_bool().unwrap_or(false)
-                    && reply["ready"].as_bool().unwrap_or(false);
+                self.signed_in =
+                    reply["signedIn"].as_bool().unwrap_or(false) && reply["ready"].as_bool().unwrap_or(false);
                 self.status = self.idle_status();
                 if self.signed_in {
-                    self.write_scope = call(&bridge, "write_scope", json!({})).ok().and_then(|v| {
-                        v["path"]
-                            .as_str()
-                            .map(|s| SharedString::from(s.to_string()))
-                    });
+                    self.write_scope = call(&bridge, "write_scope", json!({}))
+                        .ok()
+                        .and_then(|v| v["path"].as_str().map(|s| SharedString::from(s.to_string())));
                 }
             }
             Err(e) => self.status = Status::error(e),
@@ -328,22 +309,14 @@ impl AppState {
             return;
         };
         let count = list.len();
-        let field =
-            |entry: &Value, name: &str| entry[name].as_str().unwrap_or_default().to_string();
+        let field = |entry: &Value, name: &str| entry[name].as_str().unwrap_or_default().to_string();
         self.refusals = list
             .iter()
             .enumerate()
             .map(|(index, entry)| {
-                let time = chrono::DateTime::from_timestamp(
-                    entry["when"].as_f64().unwrap_or(0.0) as i64,
-                    0,
-                )
-                .map(|t| {
-                    t.with_timezone(&chrono::Local)
-                        .format("%H:%M:%S")
-                        .to_string()
-                })
-                .unwrap_or_default();
+                let time = chrono::DateTime::from_timestamp(entry["when"].as_f64().unwrap_or(0.0) as i64, 0)
+                    .map(|t| t.with_timezone(&chrono::Local).format("%H:%M:%S").to_string())
+                    .unwrap_or_default();
                 Refusal {
                     key: format!("{}-{}", count - index, time).into(),
                     time: time.into(),
@@ -415,9 +388,7 @@ impl AppState {
         cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
             let engine = bridge.clone();
             let begin = cx
-                .background_spawn(async move {
-                    call(&engine, "login_begin", json!({ "client_id": client_id }))
-                })
+                .background_spawn(async move { call(&engine, "login_begin", json!({ "client_id": client_id })) })
                 .await;
             let outcome: Result<(u64, u64), String> = match begin {
                 Err(e) => Err(e),

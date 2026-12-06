@@ -60,7 +60,10 @@ pub struct Bridge {
 /// The database is open; the account may not be known yet.
 enum Inner {
     NoAccount(Store),
-    Ready { provider: Provider, drive: i64 },
+    Ready {
+        provider: Provider,
+        drive: i64,
+    },
     /// Transient state while switching states; never observed.
     Moving,
 }
@@ -83,9 +86,14 @@ impl Inner {
     /// Another process (the app) may have recorded the account since we opened.
     fn adopt_account(&mut self) {
         let Inner::NoAccount(store) = self else { return };
-        let Some(drive) = store.list_drives().ok().and_then(|d| d.first().map(|d| d.drive_id)) else { return };
+        let Some(drive) = store.list_drives().ok().and_then(|d| d.first().map(|d| d.drive_id)) else {
+            return;
+        };
         if let Inner::NoAccount(store) = std::mem::replace(self, Inner::Moving) {
-            *self = Inner::Ready { provider: Provider::new(store, drive), drive };
+            *self = Inner::Ready {
+                provider: Provider::new(store, drive),
+                drive,
+            };
         }
     }
 }
@@ -94,36 +102,68 @@ impl Inner {
 #[serde(tag = "op", rename_all = "lowercase")]
 enum Request {
     Root,
-    Item { id: String },
-    Children { parent: String, cursor: Option<i64>, limit: Option<u32> },
+    Item {
+        id: String,
+    },
+    Children {
+        parent: String,
+        cursor: Option<i64>,
+        limit: Option<u32>,
+    },
     Anchor,
-    Changes { anchor: i64, limit: Option<u32> },
+    Changes {
+        anchor: i64,
+        limit: Option<u32>,
+    },
     Status,
     #[serde(rename = "login_begin")]
-    LoginBegin { client_id: String },
+    LoginBegin {
+        client_id: String,
+    },
     #[serde(rename = "login_finish")]
     LoginFinish,
     Refresh {
         /// Do nothing if a read (by this process or another) happened less than this many seconds ago.
         min_interval: Option<u64>,
     },
-    Fetch { id: String, dest: PathBuf },
+    Fetch {
+        id: String,
+        dest: PathBuf,
+    },
     #[serde(rename = "write_scope")]
     WriteScope,
     #[serde(rename = "set_write_scope")]
-    SetWriteScope { path: Option<String> },
+    SetWriteScope {
+        path: Option<String>,
+    },
     #[serde(rename = "create_folder")]
-    CreateFolder { parent: String, name: String },
+    CreateFolder {
+        parent: String,
+        name: String,
+    },
     #[serde(rename = "create_file")]
-    CreateFile { parent: String, name: String, src: PathBuf },
-    Replace { id: String, src: PathBuf, base: Option<String> },
-    Move { id: String, parent: String, name: String },
-    Delete { id: String },
+    CreateFile {
+        parent: String,
+        name: String,
+        src: PathBuf,
+    },
+    Replace {
+        id: String,
+        src: PathBuf,
+        base: Option<String>,
+    },
+    Move {
+        id: String,
+        parent: String,
+        name: String,
+    },
+    Delete {
+        id: String,
+    },
     Refusals,
     #[serde(rename = "clear_refusals")]
     ClearRefusals,
 }
-
 
 struct Failure {
     code: &'static str,
@@ -132,7 +172,10 @@ struct Failure {
 
 impl Failure {
     fn new(code: &'static str, e: impl std::fmt::Display) -> Self {
-        Self { code, message: e.to_string() }
+        Self {
+            code,
+            message: e.to_string(),
+        }
     }
 }
 
@@ -142,7 +185,11 @@ impl Bridge {
     /// `data_dir` holds `state.db` and `token.json`, as for the command-line tool.
     pub fn open(data_dir: &Path) -> Result<Self, String> {
         let store = Store::open(&data_dir.join("state.db")).map_err(|e| e.to_string())?;
-        let drive = store.list_drives().map_err(|e| e.to_string())?.first().map(|d| d.drive_id);
+        let drive = store
+            .list_drives()
+            .map_err(|e| e.to_string())?
+            .first()
+            .map(|d| d.drive_id);
         // Several threads call the bridge (including a sign-in that waits a long time).
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)
@@ -150,7 +197,10 @@ impl Bridge {
             .build()
             .map_err(|e| e.to_string())?;
         let inner = match drive {
-            Some(drive) => Inner::Ready { provider: Provider::new(store, drive), drive },
+            Some(drive) => Inner::Ready {
+                provider: Provider::new(store, drive),
+                drive,
+            },
             None => Inner::NoAccount(store),
         };
         Ok(Self {
@@ -182,7 +232,9 @@ impl Bridge {
         // during the upload itself, other calls go through.
         let req = match req {
             Request::CreateFolder { parent, name } => return self.write(write::Op::CreateFolder { parent, name }),
-            Request::CreateFile { parent, name, src } => return self.write(write::Op::CreateFile { parent, name, src }),
+            Request::CreateFile { parent, name, src } => {
+                return self.write(write::Op::CreateFile { parent, name, src })
+            }
             Request::Replace { id, src, base } => return self.write(write::Op::Replace { id, src, base }),
             Request::Move { id, parent, name } => return self.write(write::Op::Move { id, parent, name }),
             Request::Delete { id } => return self.write(write::Op::Delete { id }),
@@ -198,7 +250,10 @@ impl Bridge {
             Request::LoginFinish => return self.login_finish(),
             _ => {}
         }
-        let mut inner = self.inner.lock().map_err(|_| Failure::new("internal", "poisoned lock"))?;
+        let mut inner = self
+            .inner
+            .lock()
+            .map_err(|_| Failure::new("internal", "poisoned lock"))?;
         inner.adopt_account();
         match req {
             Request::LoginBegin { .. } | Request::LoginFinish | Request::Refusals | Request::ClearRefusals => {
@@ -208,20 +263,33 @@ impl Bridge {
                 "signedIn": self.auth.is_logged_in(),
                 "ready": matches!(*inner, Inner::Ready { .. }),
             })),
-            Request::Root => Ok(self.rights(&inner)?.json(&inner.provider()?.root().map_err(provider_failure)?)),
+            Request::Root => Ok(self
+                .rights(&inner)?
+                .json(&inner.provider()?.root().map_err(provider_failure)?)),
             Request::Item { id } => {
                 let rights = self.rights(&inner)?;
-                Ok(inner.provider()?.item(&id).map_err(provider_failure)?.as_ref().map(|i| rights.json(i)).unwrap_or(Value::Null))
+                Ok(inner
+                    .provider()?
+                    .item(&id)
+                    .map_err(provider_failure)?
+                    .as_ref()
+                    .map(|i| rights.json(i))
+                    .unwrap_or(Value::Null))
             }
             Request::Children { parent, cursor, limit } => {
-                let page =
-                    inner.provider()?.children(&parent, cursor, limit.unwrap_or(500)).map_err(provider_failure)?;
+                let page = inner
+                    .provider()?
+                    .children(&parent, cursor, limit.unwrap_or(500))
+                    .map_err(provider_failure)?;
                 let rights = self.rights(&inner)?;
                 Ok(json!({ "items": page.items.iter().map(|i| rights.json(i)).collect::<Vec<_>>(), "next": page.next }))
             }
             Request::Anchor => Ok(json!(inner.provider()?.anchor().map_err(provider_failure)?)),
             Request::Changes { anchor, limit } => {
-                let c = inner.provider()?.changes_since(anchor, limit.unwrap_or(500)).map_err(provider_failure)?;
+                let c = inner
+                    .provider()?
+                    .changes_since(anchor, limit.unwrap_or(500))
+                    .map_err(provider_failure)?;
                 let rights = self.rights(&inner)?;
                 Ok(json!({
                     "updated": c.updated.iter().map(|i| rights.json(i)).collect::<Vec<_>>(),
@@ -252,7 +320,12 @@ impl Bridge {
                 };
                 let scan = self
                     .runtime
-                    .block_on(bd_sync::observe_remote(&mut graph, provider.store_mut(), *drive, |_| {}))
+                    .block_on(bd_sync::observe_remote(
+                        &mut graph,
+                        provider.store_mut(),
+                        *drive,
+                        |_| {},
+                    ))
                     .map_err(|e| Failure::new("network", e))?;
                 let anchor = provider.anchor().map_err(provider_failure)?;
                 Ok(json!({ "pages": scan.pages, "upserted": scan.upserted, "deleted": scan.deleted, "anchor": anchor }))
@@ -292,7 +365,12 @@ impl Bridge {
                     let child = provider.store().remote_child(drive, &cur, part).map_err(internal)?;
                     match child {
                         Some(c) if c.is_folder && !c.package => cur = c.id,
-                        _ => return Err(Failure::new("not_found", format!("folder not found on OneDrive: {path}"))),
+                        _ => {
+                            return Err(Failure::new(
+                                "not_found",
+                                format!("folder not found on OneDrive: {path}"),
+                            ))
+                        }
                     }
                 }
                 std::fs::write(&self.scope_path, &cur).map_err(internal)?;
@@ -338,7 +416,10 @@ impl Bridge {
     }
 
     fn locked(&self) -> Result<std::sync::MutexGuard<'_, Inner>, Failure> {
-        let mut inner = self.inner.lock().map_err(|_| Failure::new("internal", "poisoned lock"))?;
+        let mut inner = self
+            .inner
+            .lock()
+            .map_err(|_| Failure::new("internal", "poisoned lock"))?;
         inner.adopt_account();
         Ok(inner)
     }
@@ -350,7 +431,13 @@ impl Bridge {
             let inner = self.locked()?;
             let (provider, drive) = (inner.provider()?, inner.drive()?);
             let named = |id: &str| {
-                provider.store().remote_get(drive, id).ok().flatten().map(|r| r.name).unwrap_or_else(|| id.to_owned())
+                provider
+                    .store()
+                    .remote_get(drive, id)
+                    .ok()
+                    .flatten()
+                    .map(|r| r.name)
+                    .unwrap_or_else(|| id.to_owned())
             };
             match &op {
                 write::Op::CreateFolder { name, .. } => ("create_folder", name.clone()),
@@ -378,7 +465,11 @@ impl Bridge {
         }
     }
 
-    fn write_inner(&self, scope: Option<&str>, op: write::Op) -> Result<Option<bd_model::RemoteItem>, write::WriteError> {
+    fn write_inner(
+        &self,
+        scope: Option<&str>,
+        op: write::Op,
+    ) -> Result<Option<bd_model::RemoteItem>, write::WriteError> {
         use write::WriteError as W;
         let lock = || self.locked().map_err(|f| W::NotSignedIn(f.message));
         // 1. Check, lock held. No network call before this succeeds.
@@ -386,7 +477,15 @@ impl Bridge {
             let inner = lock()?;
             let provider = inner.provider().map_err(|f| W::NotSignedIn(f.message))?;
             let drive = inner.drive().map_err(|f| W::NotSignedIn(f.message))?;
-            (write::Guard { store: provider.store(), drive, scope }.check(op)?, drive)
+            (
+                write::Guard {
+                    store: provider.store(),
+                    drive,
+                    scope,
+                }
+                .check(op)?,
+                drive,
+            )
         };
         // 2. Send, without the lock.
         let mut graph = self.graph().map_err(|f| W::NotSignedIn(f.message))?;
@@ -394,7 +493,12 @@ impl Bridge {
         // 3. Record, lock held.
         let inner = lock()?;
         let provider = inner.provider().map_err(|f| W::NotSignedIn(f.message))?;
-        write::Guard { store: provider.store(), drive, scope }.record(done)
+        write::Guard {
+            store: provider.store(),
+            drive,
+            scope,
+        }
+        .record(done)
     }
 
     /// Adds a refusal to the journal the app shows. Must never make the call fail.
@@ -407,7 +511,12 @@ impl Bridge {
     /// The latest refusals, most recent first.
     fn refusals(&self) -> Value {
         let text = std::fs::read_to_string(&self.refusals_path).unwrap_or_default();
-        let lines: Vec<Value> = text.lines().rev().take(50).filter_map(|l| serde_json::from_str(l).ok()).collect();
+        let lines: Vec<Value> = text
+            .lines()
+            .rev()
+            .take(50)
+            .filter_map(|l| serde_json::from_str(l).ok())
+            .collect();
         json!(lines)
     }
 
@@ -418,15 +527,24 @@ impl Bridge {
             .block_on(auth.begin_device_login(&client_id, DEFAULT_SCOPES))
             .map_err(|e| Failure::new("network", e))?;
         let reply = json!({ "uri": code.verification_uri, "code": code.user_code, "expiresIn": code.expires_in });
-        *self.pending_login.lock().map_err(|_| Failure::new("internal", "poisoned lock"))? =
-            Some((client_id, code));
+        *self
+            .pending_login
+            .lock()
+            .map_err(|_| Failure::new("internal", "poisoned lock"))? = Some((client_id, code));
         Ok(reply)
     }
 
     fn login_finish(&self) -> Reply {
-        let pending = self.pending_login.lock().map_err(|_| Failure::new("internal", "poisoned lock"))?.take();
+        let pending = self
+            .pending_login
+            .lock()
+            .map_err(|_| Failure::new("internal", "poisoned lock"))?
+            .take();
         let Some((client_id, code)) = pending else {
-            return Err(Failure::new("bad_request", "no sign-in in progress: call login_begin first"));
+            return Err(Failure::new(
+                "bad_request",
+                "no sign-in in progress: call login_begin first",
+            ));
         };
         let auth = &self.auth;
         self.runtime
@@ -435,18 +553,28 @@ impl Bridge {
         // The access token kept in memory may have belonged to another account.
         self.runtime.block_on(bd_auth::TokenSource::invalidate(&*self.auth));
         let graph = self.graph()?;
-        let mut inner = self.inner.lock().map_err(|_| Failure::new("internal", "poisoned lock"))?;
+        let mut inner = self
+            .inner
+            .lock()
+            .map_err(|_| Failure::new("internal", "poisoned lock"))?;
         let (owner, kind) = self.attach_account(&mut inner, &graph)?;
         Ok(json!({ "owner": owner, "kind": kind }))
     }
 
     /// Records the account and its drive in the database if they are not there yet.
     /// Returns the owner and the account kind when it has just read them.
-    fn attach_account(&self, inner: &mut Inner, graph: &GraphClient) -> Result<(Option<String>, Option<&'static str>), Failure> {
+    fn attach_account(
+        &self,
+        inner: &mut Inner,
+        graph: &GraphClient,
+    ) -> Result<(Option<String>, Option<&'static str>), Failure> {
         if matches!(inner, Inner::Ready { .. }) {
             return Ok((None, None));
         }
-        let info = self.runtime.block_on(graph.drive_info()).map_err(|e| Failure::new("network", e))?;
+        let info = self
+            .runtime
+            .block_on(graph.drive_info())
+            .map_err(|e| Failure::new("network", e))?;
         let Inner::NoAccount(store) = std::mem::replace(inner, Inner::Moving) else {
             return Err(Failure::new("internal", "unexpected state"));
         };
@@ -455,7 +583,10 @@ impl Bridge {
             .and_then(|acc| store.upsert_drive(acc, &info.id));
         match attached {
             Ok(drive) => {
-                *inner = Inner::Ready { provider: Provider::new(store, drive), drive };
+                *inner = Inner::Ready {
+                    provider: Provider::new(store, drive),
+                    drive,
+                };
                 Ok((Some(info.owner), Some(info.kind.as_str())))
             }
             Err(e) => {
@@ -467,7 +598,10 @@ impl Bridge {
 
     fn graph(&self) -> Result<GraphClient, Failure> {
         if !self.auth.is_logged_in() {
-            return Err(Failure::new("not_signed_in", "aucun jeton : lancer `betterdrive login`"));
+            return Err(Failure::new(
+                "not_signed_in",
+                "aucun jeton : lancer `betterdrive login`",
+            ));
         }
         GraphClient::new(self.auth.clone()).map_err(|e| Failure::new("internal", e))
     }
@@ -490,7 +624,10 @@ pub const WRITE_SCOPE_FILE: &str = "write-scope";
 /// Adds a line to the journal of changes that were not sent, which the app shows.
 pub fn append_refusal(journal: &Path, action: &str, what: &str, code: &str, reason: &str) {
     use std::io::Write;
-    let when = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    let when = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
     let line = json!({ "when": when, "action": action, "what": what, "code": code, "reason": reason }).to_string();
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(journal) {
         let _ = writeln!(f, "{line}");
@@ -537,7 +674,9 @@ struct Rights<'a> {
 
 impl Rights<'_> {
     fn within(&self, id: &str) -> bool {
-        let Some(scope) = self.scope.as_deref() else { return false };
+        let Some(scope) = self.scope.as_deref() else {
+            return false;
+        };
         let mut chain = Vec::new();
         let mut cur = Some(id.to_owned());
         let mut found = false;
@@ -553,7 +692,13 @@ impl Rights<'_> {
             if chain.len() > 4096 {
                 break;
             }
-            cur = self.store.remote_get(self.drive, &c).ok().flatten().filter(|r| !r.deleted).and_then(|r| r.parent_id);
+            cur = self
+                .store
+                .remote_get(self.drive, &c)
+                .ok()
+                .flatten()
+                .filter(|r| !r.deleted)
+                .and_then(|r| r.parent_id);
             chain.push(c);
         }
         self.seen.borrow_mut().extend(chain.into_iter().map(|c| (c, found)));
@@ -587,7 +732,9 @@ thread_local! {
 
 fn to_c(s: String) -> *mut c_char {
     // A NUL byte in the middle is impossible in our JSON; remove it to be safe.
-    CString::new(s.replace('\0', "")).map(CString::into_raw).unwrap_or(std::ptr::null_mut())
+    CString::new(s.replace('\0', ""))
+        .map(CString::into_raw)
+        .unwrap_or(std::ptr::null_mut())
 }
 
 /// # Safety
@@ -669,12 +816,18 @@ mod tests {
     fn data_dir() -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();
         let mut store = Store::open(&dir.path().join("state.db")).unwrap();
-        let acc = store.upsert_account(AccountKind::Personal, None, "test@example.invalid").unwrap();
+        let acc = store
+            .upsert_account(AccountKind::Personal, None, "test@example.invalid")
+            .unwrap();
         let drive = store.upsert_drive(acc, "d").unwrap();
         store
             .apply_delta_page(
                 drive,
-                &[item("R", None, "root", true), item("D", Some("R"), "Docs", true), item("A", Some("D"), "a.txt", false)],
+                &[
+                    item("R", None, "root", true),
+                    item("D", Some("R"), "Docs", true),
+                    item("A", Some("D"), "a.txt", false),
+                ],
                 None,
                 Some("fin"),
             )
@@ -709,12 +862,21 @@ mod tests {
         assert_eq!(ask(&b, json!({"op": "inexistant"}))["code"], "bad_request");
         assert_eq!(ask(&b, json!({"op": "refresh"}))["code"], "not_signed_in");
         // A very recent read (even a failed one): the next is skipped if asked.
-        assert_eq!(ask(&b, json!({"op": "refresh", "min_interval": 60}))["ok"]["skipped"], true);
-        assert_eq!(ask(&b, json!({"op": "fetch", "id": "nope", "dest": "/tmp/x"}))["code"], "not_found");
+        assert_eq!(
+            ask(&b, json!({"op": "refresh", "min_interval": 60}))["ok"]["skipped"],
+            true
+        );
+        assert_eq!(
+            ask(&b, json!({"op": "fetch", "id": "nope", "dest": "/tmp/x"}))["code"],
+            "not_found"
+        );
         // Without an account: the bridge still opens, so that one can sign in.
         let empty = tempfile::tempdir().unwrap();
         let b = Bridge::open(empty.path()).unwrap();
-        assert_eq!(ask(&b, json!({"op": "status"}))["ok"], json!({"signedIn": false, "ready": false}));
+        assert_eq!(
+            ask(&b, json!({"op": "status"}))["ok"],
+            json!({"signedIn": false, "ready": false})
+        );
         assert_eq!(ask(&b, json!({"op": "root"}))["code"], "not_signed_in");
         assert_eq!(ask(&b, json!({"op": "login_finish"}))["code"], "bad_request");
     }
@@ -726,13 +888,25 @@ mod tests {
         assert!(ask(&b, json!({"op": "write_scope"}))["ok"].is_null());
         // No token in this folder: a "read_only" refusal proves nothing was attempted.
         assert_eq!(ask(&b, json!({"op": "delete", "id": "F"}))["code"], "read_only");
-        assert_eq!(ask(&b, json!({"op": "create_folder", "parent": "D", "name": "x"}))["code"], "read_only");
-        assert_eq!(ask(&b, json!({"op": "set_write_scope", "path": "Inconnu"}))["code"], "not_found");
-        assert_eq!(ask(&b, json!({"op": "set_write_scope", "path": "Docs"}))["ok"]["id"], "D");
+        assert_eq!(
+            ask(&b, json!({"op": "create_folder", "parent": "D", "name": "x"}))["code"],
+            "read_only"
+        );
+        assert_eq!(
+            ask(&b, json!({"op": "set_write_scope", "path": "Inconnu"}))["code"],
+            "not_found"
+        );
+        assert_eq!(
+            ask(&b, json!({"op": "set_write_scope", "path": "Docs"}))["ok"]["id"],
+            "D"
+        );
         assert_eq!(ask(&b, json!({"op": "write_scope"}))["ok"]["id"], "D");
         // Rights: one can create in the write folder, not rename it; its content can be modified.
         let docs = ask(&b, json!({"op": "item", "id": "D"}))["ok"].clone();
-        assert_eq!((docs["canAdd"].clone(), docs["canWrite"].clone()), (json!(true), json!(false)));
+        assert_eq!(
+            (docs["canAdd"].clone(), docs["canWrite"].clone()),
+            (json!(true), json!(false))
+        );
         assert_eq!(ask(&b, json!({"op": "item", "id": "A"}))["ok"]["canWrite"], true);
         assert_eq!(ask(&b, json!({"op": "root"}))["ok"]["canAdd"], false);
         // The change of rights is announced to the system.

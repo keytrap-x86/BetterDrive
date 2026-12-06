@@ -110,24 +110,27 @@ impl Store {
         conn.pragma_update(None, "cache_size", -16 * 1024)?;
         let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         // Migrations in order: a database at version N gets steps N.. .
-        let steps: [&str; 6] =
-            [SCHEMA_V1, trees::SCHEMA_V2, trees::SCHEMA_V3, trees::SCHEMA_V4, trees::SCHEMA_V5, trees::SCHEMA_V6];
+        let steps: [&str; 6] = [
+            SCHEMA_V1,
+            trees::SCHEMA_V2,
+            trees::SCHEMA_V3,
+            trees::SCHEMA_V4,
+            trees::SCHEMA_V5,
+            trees::SCHEMA_V6,
+        ];
         if version > SCHEMA_VERSION {
             return Err(StoreError::SchemaTooNew(version));
         }
         if version < SCHEMA_VERSION {
             let pending = steps[version as usize..].join("\n");
-            conn.execute_batch(&format!("BEGIN; {pending} PRAGMA user_version = {SCHEMA_VERSION}; COMMIT;"))?;
+            conn.execute_batch(&format!(
+                "BEGIN; {pending} PRAGMA user_version = {SCHEMA_VERSION}; COMMIT;"
+            ))?;
         }
         Ok(Self { conn })
     }
 
-    pub fn upsert_account(
-        &self,
-        kind: AccountKind,
-        tenant_id: Option<&str>,
-        username: &str,
-    ) -> Result<i64> {
+    pub fn upsert_account(&self, kind: AccountKind, tenant_id: Option<&str>, username: &str) -> Result<i64> {
         self.conn.execute(
             "INSERT INTO accounts (kind, tenant_id, username) VALUES (?1, ?2, ?3)
              ON CONFLICT (kind, username) DO UPDATE SET tenant_id = excluded.tenant_id",
@@ -178,8 +181,9 @@ impl Store {
     ) -> Result<ApplyStats> {
         let tx = self.conn.transaction()?;
         let mut stats = ApplyStats::default();
-        let mut seq: i64 =
-            tx.query_row("SELECT change_seq FROM drives WHERE drive_id = ?1", [drive_id], |r| r.get(0))?;
+        let mut seq: i64 = tx.query_row("SELECT change_seq FROM drives WHERE drive_id = ?1", [drive_id], |r| {
+            r.get(0)
+        })?;
         {
             let mut upsert = tx.prepare_cached(
                 "INSERT INTO items (drive_id, remote_id, remote_parent_id, name, is_folder,
@@ -233,7 +237,10 @@ impl Store {
                 }
             }
         }
-        tx.execute("UPDATE drives SET change_seq = ?2 WHERE drive_id = ?1", params![drive_id, seq])?;
+        tx.execute(
+            "UPDATE drives SET change_seq = ?2 WHERE drive_id = ?1",
+            params![drive_id, seq],
+        )?;
         match delta_link {
             Some(link) => tx.execute(
                 "UPDATE drives SET delta_link = ?2, resume_link = NULL WHERE drive_id = ?1",
@@ -295,9 +302,9 @@ impl Store {
     pub fn path_of(&self, drive_id: i64, remote_id: &str) -> Result<Option<String>> {
         let mut parts: Vec<String> = Vec::new();
         let mut current = remote_id.to_owned();
-        let mut stmt = self.conn.prepare_cached(
-            "SELECT name, remote_parent_id FROM items WHERE drive_id = ?1 AND remote_id = ?2",
-        )?;
+        let mut stmt = self
+            .conn
+            .prepare_cached("SELECT name, remote_parent_id FROM items WHERE drive_id = ?1 AND remote_id = ?2")?;
         // Bound against a cycle in a corrupted database.
         for _ in 0..4096 {
             let row: Option<(String, Option<String>)> = stmt
@@ -342,7 +349,9 @@ mod tests {
     }
 
     fn drive(store: &Store) -> i64 {
-        let acc = store.upsert_account(AccountKind::Personal, None, "a@example.com").unwrap();
+        let acc = store
+            .upsert_account(AccountKind::Personal, None, "a@example.com")
+            .unwrap();
         store.upsert_drive(acc, "drive1").unwrap()
     }
 

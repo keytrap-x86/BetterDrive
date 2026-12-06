@@ -49,7 +49,9 @@ pub struct RemoteItem {
 pub enum RemoteChange {
     Upsert(RemoteItem),
     /// Graph only sends the id (and not always the name) for a deletion.
-    Deleted { id: String },
+    Deleted {
+        id: String,
+    },
 }
 
 /// One page of the delta feed. It is processed, written, then released.

@@ -11,9 +11,8 @@ use gpui_kit::component::{
     v_flex, ActiveTheme, Disableable as _, Icon, Sizable as _, Theme, TitleBar,
 };
 use gpui_kit::{
-    div, prelude::FluentBuilder as _, px, rgb, svg, AnyElement, AppContext as _, Context, Div,
-    Entity, FontWeight, Hsla, InteractiveElement as _, IntoElement, ParentElement as _, Render,
-    SharedString, Styled as _, Window,
+    div, prelude::FluentBuilder as _, px, rgb, svg, AnyElement, AppContext as _, Context, Div, Entity, FontWeight,
+    Hsla, InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString, Styled as _, Window,
 };
 use rust_i18n::t;
 
@@ -115,13 +114,7 @@ fn row(icon: IconName, title: SharedString, detail: Option<AnyElement>, palette:
 }
 
 /// A row whose icon takes another colour than the accent.
-fn tinted_row(
-    icon: IconName,
-    tint: Hsla,
-    title: SharedString,
-    detail: Option<AnyElement>,
-    palette: Palette,
-) -> Div {
+fn tinted_row(icon: IconName, tint: Hsla, title: SharedString, detail: Option<AnyElement>, palette: Palette) -> Div {
     h_flex()
         .px_4()
         .py_3()
@@ -147,13 +140,7 @@ fn tinted_row(
 }
 
 fn detail(value: impl Into<SharedString>, color: Hsla) -> Option<AnyElement> {
-    Some(
-        div()
-            .text_xs()
-            .text_color(color)
-            .child(value.into())
-            .into_any_element(),
-    )
+    Some(div().text_xs().text_color(color).child(value.into()).into_any_element())
 }
 
 /// A detail with a coloured dot in front of it.
@@ -233,22 +220,18 @@ impl Render for MainView {
                             .child(
                                 h_flex()
                                     .gap_2()
-                                    .child(div().size(px(9.)).flex_none().rounded_full().bg(
+                                    .child(div().size(px(9.)).flex_none().rounded_full().bg(if signed_in {
+                                        palette.success
+                                    } else {
+                                        palette.muted.opacity(0.6)
+                                    }))
+                                    .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).child(text(
                                         if signed_in {
-                                            palette.success
+                                            t!("hero.connected")
                                         } else {
-                                            palette.muted.opacity(0.6)
+                                            t!("hero.not_connected")
                                         },
-                                    ))
-                                    .child(
-                                        div().text_lg().font_weight(FontWeight::SEMIBOLD).child(
-                                            text(if signed_in {
-                                                t!("hero.connected")
-                                            } else {
-                                                t!("hero.not_connected")
-                                            }),
-                                        ),
-                                    ),
+                                    ))),
                             )
                             .child(
                                 h_flex()
@@ -260,20 +243,14 @@ impl Render for MainView {
                                     } else {
                                         palette.muted
                                     })
-                                    .when(busy, |line| {
-                                        line.child(Spinner::new().small().color(palette.muted))
-                                    })
+                                    .when(busy, |line| line.child(Spinner::new().small().color(palette.muted)))
                                     .when(state.status.failed, |line| {
-                                        line.child(
-                                            Icon::new(IconName::CircleAlert).small().mt_0p5(),
-                                        )
+                                        line.child(Icon::new(IconName::CircleAlert).small().mt_0p5())
                                     })
                                     // The idle status only repeats the title above.
                                     .children(
                                         match (&state.last_sync, state.is_idle()) {
-                                            (Some(at), true) => {
-                                                Some(text(t!("menu.up_to_date", time = at)))
-                                            }
+                                            (Some(at), true) => Some(text(t!("menu.up_to_date", time = at))),
                                             (None, true) => None,
                                             _ => Some(state.status.text.clone()),
                                         }
@@ -286,17 +263,13 @@ impl Render for MainView {
                             .icon(Icon::new(IconName::RefreshCw))
                             .label(text(t!("folder.refresh")))
                             .disabled(busy)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.state.update(cx, |s, cx| s.refresh(cx))
-                            }))
+                            .on_click(cx.listener(|this, _, _, cx| this.state.update(cx, |s, cx| s.refresh(cx))))
                     } else {
                         Button::new("hero-sign-in")
                             .primary()
                             .label(text(t!("account.sign_in")))
                             .disabled(busy)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.state.update(cx, |s, cx| s.sign_in(cx))
-                            }))
+                            .on_click(cx.listener(|this, _, _, cx| this.state.update(cx, |s, cx| s.sign_in(cx))))
                     }),
             )
             .when_some(state.login_code.clone(), |hero, code| {
@@ -343,9 +316,7 @@ impl Render for MainView {
                             .small()
                             .label(text(t!("account.sign_in_again")))
                             .disabled(busy)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.state.update(cx, |s, cx| s.sign_in(cx))
-                            })),
+                            .on_click(cx.listener(|this, _, _, cx| this.state.update(cx, |s, cx| s.sign_in(cx)))),
                     )
                 }),
             )
@@ -356,19 +327,9 @@ impl Render for MainView {
                     text(t!("folder.title", app = state.file_manager)),
                     match folder_enabled {
                         _ if !signed_in => detail(text(t!("hint.sign_in_first")), palette.muted),
-                        Some(true) => {
-                            state_detail(text(t!("folder.enabled")), palette.success, palette)
-                        }
-                        Some(false) => state_detail(
-                            text(t!("folder.disabled")),
-                            palette.muted.opacity(0.6),
-                            palette,
-                        ),
-                        None => state_detail(
-                            text(t!("folder.unknown")),
-                            palette.muted.opacity(0.6),
-                            palette,
-                        ),
+                        Some(true) => state_detail(text(t!("folder.enabled")), palette.success, palette),
+                        Some(false) => state_detail(text(t!("folder.disabled")), palette.muted.opacity(0.6), palette),
+                        None => state_detail(text(t!("folder.unknown")), palette.muted.opacity(0.6), palette),
                     },
                     palette,
                 )
@@ -377,18 +338,14 @@ impl Render for MainView {
                         .small()
                         .label(text(t!("folder.remove")))
                         .disabled(busy)
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.state.update(cx, |s, cx| s.set_folder(false, cx))
-                        }))
+                        .on_click(cx.listener(|this, _, _, cx| this.state.update(cx, |s, cx| s.set_folder(false, cx))))
                 } else {
                     Button::new("folder-on")
                         .small()
                         .label(text(t!("folder.enable")))
                         .when(signed_in, |b| b.primary())
                         .disabled(busy || !signed_in)
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.state.update(cx, |s, cx| s.set_folder(true, cx))
-                        }))
+                        .on_click(cx.listener(|this, _, _, cx| this.state.update(cx, |s, cx| s.set_folder(true, cx))))
                 }),
             )
             .child(divider(palette))
@@ -435,9 +392,7 @@ impl Render for MainView {
                             .small()
                             .label(text(t!("writes.make_read_only")))
                             .disabled(busy || !signed_in)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.state.update(cx, |s, cx| s.forbid_writes(cx))
-                            })),
+                            .on_click(cx.listener(|this, _, _, cx| this.state.update(cx, |s, cx| s.forbid_writes(cx)))),
                     )
                 }),
             )
@@ -457,9 +412,9 @@ impl Render for MainView {
                         h_flex()
                             .gap_2()
                             .child(
-                                div().flex_1().child(
-                                    Input::new(&self.write_folder).disabled(busy || !signed_in),
-                                ),
+                                div()
+                                    .flex_1()
+                                    .child(Input::new(&self.write_folder).disabled(busy || !signed_in)),
                             )
                             .child(
                                 Button::new("allow-writes")
@@ -475,22 +430,19 @@ impl Render for MainView {
 
         let refusals = (!state.refusals.is_empty()).then(|| {
             section(
-                heading(
-                    text(t!("refusals.title", count = state.refusals.len())),
-                    palette,
-                )
-                .text_color(palette.danger)
-                .child(div().flex_1())
-                .child(
-                    Button::new("clear-refusals")
-                        .label(text(t!("refusals.clear")))
-                        .xsmall()
-                        .ghost()
-                        .font_weight(FontWeight::NORMAL)
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.state.update(cx, |s, cx| s.clear_refusals(cx))
-                        })),
-                ),
+                heading(text(t!("refusals.title", count = state.refusals.len())), palette)
+                    .text_color(palette.danger)
+                    .child(div().flex_1())
+                    .child(
+                        Button::new("clear-refusals")
+                            .label(text(t!("refusals.clear")))
+                            .xsmall()
+                            .ghost()
+                            .font_weight(FontWeight::NORMAL)
+                            .on_click(
+                                cx.listener(|this, _, _, cx| this.state.update(cx, |s, cx| s.clear_refusals(cx))),
+                            ),
+                    ),
                 card(palette)
                     .border_color(palette.danger.opacity(0.35))
                     .py_1()
@@ -549,11 +501,7 @@ impl Render for MainView {
                     ("language-en", "English".into(), Language::En),
                     ("language-fr", "Français".into(), Language::Fr),
                 ]
-                .map(|(id, label, choice)| {
-                    Button::new(id)
-                        .label(label)
-                        .when(language == choice, |b| b.primary())
-                }),
+                .map(|(id, label, choice)| Button::new(id).label(label).when(language == choice, |b| b.primary())),
             )
             .on_click(cx.listener(|this, clicks: &Vec<usize>, _, cx| {
                 let choice = match clicks.first() {
@@ -567,37 +515,19 @@ impl Render for MainView {
 
         let settings = card(palette)
             .child(
-                row(
-                    IconName::Power,
-                    text(t!("settings.launch_at_login")),
-                    None,
-                    palette,
-                )
-                .child(
+                row(IconName::Power, text(t!("settings.launch_at_login")), None, palette).child(
                     Switch::new("launch-at-login")
                         .checked(state.launch_at_login)
                         .on_click(cx.listener(|this, wanted: &bool, _, cx| {
                             let wanted = *wanted;
-                            this.state
-                                .update(cx, |s, cx| s.set_launch_at_login(wanted, cx));
+                            this.state.update(cx, |s, cx| s.set_launch_at_login(wanted, cx));
                         })),
                 ),
             )
             .child(divider(palette))
-            .child(
-                row(IconName::SunMoon, text(t!("settings.theme")), None, palette)
-                    .child(appearance_choice),
-            )
+            .child(row(IconName::SunMoon, text(t!("settings.theme")), None, palette).child(appearance_choice))
             .child(divider(palette))
-            .child(
-                row(
-                    IconName::Languages,
-                    text(t!("settings.language")),
-                    None,
-                    palette,
-                )
-                .child(language_choice),
-            );
+            .child(row(IconName::Languages, text(t!("settings.language")), None, palette).child(language_choice));
 
         let about = card(palette).child(
             row(
@@ -653,16 +583,10 @@ impl Render for MainView {
                     .gap_5()
                     .overflow_y_scrollbar()
                     .child(hero)
-                    .child(section(
-                        heading(text(t!("section.onedrive")), palette),
-                        onedrive,
-                    ))
+                    .child(section(heading(text(t!("section.onedrive")), palette), onedrive))
                     .child(section(heading(text(t!("writes.title")), palette), writes))
                     .children(refusals)
-                    .child(section(
-                        heading(text(t!("settings.title")), palette),
-                        settings,
-                    ))
+                    .child(section(heading(text(t!("settings.title")), palette), settings))
                     .child(section(heading(text(t!("section.about")), palette), about))
                     .children(data),
             )

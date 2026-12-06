@@ -94,7 +94,9 @@ mod tests {
 
     #[test]
     fn chunking_does_not_change_the_result() {
-        let data: Vec<u8> = (0..10_000u32).map(|i| (i.wrapping_mul(2654435761) >> 13) as u8).collect();
+        let data: Vec<u8> = (0..10_000u32)
+            .map(|i| (i.wrapping_mul(2654435761) >> 13) as u8)
+            .collect();
         let whole = hash_bytes(&data);
         for chunk in [1, 7, 160, 4096] {
             let mut h = QuickXor::new();

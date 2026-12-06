@@ -91,7 +91,9 @@ mod tests {
 
     fn setup() -> (Store, i64) {
         let store = Store::open_in_memory().unwrap();
-        let acc = store.upsert_account(AccountKind::Business, Some("t"), "u@example.com").unwrap();
+        let acc = store
+            .upsert_account(AccountKind::Business, Some("t"), "u@example.com")
+            .unwrap();
         let d = store.upsert_drive(acc, "drive").unwrap();
         (store, d)
     }
@@ -123,7 +125,10 @@ mod tests {
         impl DeltaSource for Failing {
             async fn delta_page(&mut self, link: Option<&str>) -> bd_graph::Result<bd_model::DeltaPage> {
                 if self.0.requests >= self.1 {
-                    return Err(GraphError::Status { status: 500, body: "coupure".into() });
+                    return Err(GraphError::Status {
+                        status: 500,
+                        body: "coupure".into(),
+                    });
                 }
                 self.0.delta_page(link).await
             }

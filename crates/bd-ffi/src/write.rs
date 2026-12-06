@@ -55,17 +55,34 @@ type Result<T> = std::result::Result<T, WriteError>;
 /// A requested write.
 #[derive(Debug, Clone)]
 pub enum Op {
-    CreateFolder { parent: String, name: String },
+    CreateFolder {
+        parent: String,
+        name: String,
+    },
     /// Never overwrites: if the name is taken, it is an error.
-    CreateFile { parent: String, name: String, src: PathBuf },
+    CreateFile {
+        parent: String,
+        name: String,
+        src: PathBuf,
+    },
     /// New content, only if `base` (the version the system was looking at)
     /// is still the server's.
-    Replace { id: String, src: PathBuf, base: Option<String> },
+    Replace {
+        id: String,
+        src: PathBuf,
+        base: Option<String>,
+    },
     /// Renames or moves, in a single call: the item keeps its identity.
-    Move { id: String, parent: String, name: String },
+    Move {
+        id: String,
+        parent: String,
+        name: String,
+    },
     /// Deletes (OneDrive puts the item in its recycle bin). A file is only
     /// deleted if it still carries the known version.
-    Delete { id: String },
+    Delete {
+        id: String,
+    },
 }
 
 /// A checked write, ready to go. Checking and recording touch the
@@ -131,7 +148,9 @@ impl Guard<'_> {
             if cur.id == scope {
                 return Ok(row);
             }
-            let Some(parent) = cur.parent_id.as_deref() else { return Err(out()) };
+            let Some(parent) = cur.parent_id.as_deref() else {
+                return Err(out());
+            };
             match self.store.remote_get(self.drive, parent)? {
                 Some(p) if !p.deleted && !p.package => cur = p,
                 _ => return Err(out()),
@@ -223,10 +242,9 @@ impl Guard<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::Path;
     use bd_graph::{MemoryDrive, MEMORY_ROOT_ID as ROOT_ID};
     use bd_model::AccountKind;
-
+    use std::path::Path;
 
     /// The three steps of a write, in sequence, as the bridge does.
     struct Writer<'a> {
@@ -241,16 +259,43 @@ mod tests {
             self.guard.record(done)
         }
         async fn create_folder(&mut self, parent: &str, name: &str) -> Result<RemoteItem> {
-            Ok(self.apply(Op::CreateFolder { parent: parent.into(), name: name.into() }).await?.unwrap())
+            Ok(self
+                .apply(Op::CreateFolder {
+                    parent: parent.into(),
+                    name: name.into(),
+                })
+                .await?
+                .unwrap())
         }
         async fn create_file(&mut self, parent: &str, name: &str, src: &Path) -> Result<RemoteItem> {
-            Ok(self.apply(Op::CreateFile { parent: parent.into(), name: name.into(), src: src.into() }).await?.unwrap())
+            Ok(self
+                .apply(Op::CreateFile {
+                    parent: parent.into(),
+                    name: name.into(),
+                    src: src.into(),
+                })
+                .await?
+                .unwrap())
         }
         async fn replace(&mut self, id: &str, base: Option<&str>, src: &Path) -> Result<RemoteItem> {
-            Ok(self.apply(Op::Replace { id: id.into(), src: src.into(), base: base.map(Into::into) }).await?.unwrap())
+            Ok(self
+                .apply(Op::Replace {
+                    id: id.into(),
+                    src: src.into(),
+                    base: base.map(Into::into),
+                })
+                .await?
+                .unwrap())
         }
         async fn move_item(&mut self, id: &str, parent: &str, name: &str) -> Result<RemoteItem> {
-            Ok(self.apply(Op::Move { id: id.into(), parent: parent.into(), name: name.into() }).await?.unwrap())
+            Ok(self
+                .apply(Op::Move {
+                    id: id.into(),
+                    parent: parent.into(),
+                    name: name.into(),
+                })
+                .await?
+                .unwrap())
         }
         async fn delete(&mut self, id: &str) -> Result<()> {
             self.apply(Op::Delete { id: id.into() }).await.map(|_| ())
@@ -275,14 +320,31 @@ mod tests {
         let mut store = Store::open_in_memory().unwrap();
         let acc = store.upsert_account(AccountKind::Personal, None, "moi").unwrap();
         let drive = store.upsert_drive(acc, "d").unwrap();
-        bd_sync::observe_remote(&mut remote, &mut store, drive, |_| {}).await.unwrap();
+        bd_sync::observe_remote(&mut remote, &mut store, drive, |_| {})
+            .await
+            .unwrap();
         remote.log.clear();
-        World { store, drive, remote, dir: tempfile::tempdir().unwrap(), test, outside, outside_file }
+        World {
+            store,
+            drive,
+            remote,
+            dir: tempfile::tempdir().unwrap(),
+            test,
+            outside,
+            outside_file,
+        }
     }
 
     impl World {
         fn writer(&mut self) -> Writer<'_> {
-            Writer { guard: Guard { store: &self.store, drive: self.drive, scope: Some(&self.test) }, remote: &mut self.remote }
+            Writer {
+                guard: Guard {
+                    store: &self.store,
+                    drive: self.drive,
+                    scope: Some(&self.test),
+                },
+                remote: &mut self.remote,
+            }
         }
         fn file(&self, content: &[u8]) -> std::path::PathBuf {
             let p = self.dir.path().join("src");
@@ -332,9 +394,15 @@ mod tests {
         out(w.writer().move_item(&inner.id, &outside, "sorti.txt").await);
         out(w.writer().move_item(&test, ROOT_ID, "Renomme").await);
         assert!(matches!(w.writer().delete(&file).await, Err(WriteError::OutOfScope(_))));
-        assert!(matches!(w.writer().delete(&outside).await, Err(WriteError::OutOfScope(_))));
+        assert!(matches!(
+            w.writer().delete(&outside).await,
+            Err(WriteError::OutOfScope(_))
+        ));
         assert!(matches!(w.writer().delete(&test).await, Err(WriteError::OutOfScope(_))));
-        assert!(matches!(w.writer().delete(ROOT_ID).await, Err(WriteError::OutOfScope(_))));
+        assert!(matches!(
+            w.writer().delete(ROOT_ID).await,
+            Err(WriteError::OutOfScope(_))
+        ));
 
         assert!(w.remote.log.is_empty(), "no write call may go out: {:?}", w.remote.log);
         assert_eq!(w.remote.snapshot(), before);
@@ -345,8 +413,18 @@ mod tests {
         let mut w = world().await;
         let test = w.test.clone();
         let src = w.file(b"x");
-        let mut writer = Writer { guard: Guard { store: &w.store, drive: w.drive, scope: None }, remote: &mut w.remote };
-        assert!(matches!(writer.create_file(&test, "a.txt", &src).await, Err(WriteError::ReadOnly)));
+        let mut writer = Writer {
+            guard: Guard {
+                store: &w.store,
+                drive: w.drive,
+                scope: None,
+            },
+            remote: &mut w.remote,
+        };
+        assert!(matches!(
+            writer.create_file(&test, "a.txt", &src).await,
+            Err(WriteError::ReadOnly)
+        ));
         assert!(matches!(writer.delete(&test).await, Err(WriteError::ReadOnly)));
     }
 
@@ -356,21 +434,48 @@ mod tests {
         let test = w.test.clone();
         let src = w.file(b"v1");
         let f = w.writer().create_file(&test, "a.txt", &src).await.unwrap();
-        assert!(matches!(w.writer().create_file(&test, "A.TXT", &src).await, Err(WriteError::NameTaken)));
-        assert!(matches!(w.writer().create_folder(&test, "a:b").await, Err(WriteError::BadName(_))));
-        assert!(matches!(w.writer().create_file(&test, ".DS_Store", &src).await, Err(WriteError::Ignored(_))));
-        assert!(matches!(w.writer().create_file(&test, "._a.txt", &src).await, Err(WriteError::Ignored(_))));
-        assert!(matches!(w.writer().move_item(&f.id, &test, "fin.").await, Err(WriteError::BadName(_))));
+        assert!(matches!(
+            w.writer().create_file(&test, "A.TXT", &src).await,
+            Err(WriteError::NameTaken)
+        ));
+        assert!(matches!(
+            w.writer().create_folder(&test, "a:b").await,
+            Err(WriteError::BadName(_))
+        ));
+        assert!(matches!(
+            w.writer().create_file(&test, ".DS_Store", &src).await,
+            Err(WriteError::Ignored(_))
+        ));
+        assert!(matches!(
+            w.writer().create_file(&test, "._a.txt", &src).await,
+            Err(WriteError::Ignored(_))
+        ));
+        assert!(matches!(
+            w.writer().move_item(&f.id, &test, "fin.").await,
+            Err(WriteError::BadName(_))
+        ));
         // Stale version in front of the system: do not overwrite.
-        assert!(matches!(w.writer().replace(&f.id, Some("vieux"), &src).await, Err(WriteError::Changed)));
+        assert!(matches!(
+            w.writer().replace(&f.id, Some("vieux"), &src).await,
+            Err(WriteError::Changed)
+        ));
         // Changed elsewhere without the database knowing: the server refuses (eTag).
         w.remote.write(&f.id, b"autre appareil").unwrap();
-        assert!(matches!(w.writer().replace(&f.id, f.etag.as_deref(), &src).await, Err(WriteError::Changed)));
+        assert!(matches!(
+            w.writer().replace(&f.id, f.etag.as_deref(), &src).await,
+            Err(WriteError::Changed)
+        ));
         assert!(matches!(w.writer().delete(&f.id).await, Err(WriteError::Changed)));
-        assert_eq!(w.remote.snapshot()["BetterDrive-Test/a.txt"].as_deref(), Some(&b"autre appareil"[..]));
+        assert_eq!(
+            w.remote.snapshot()["BetterDrive-Test/a.txt"].as_deref(),
+            Some(&b"autre appareil"[..])
+        );
         // A folder cannot be moved into itself.
         let d = w.writer().create_folder(&test, "D").await.unwrap();
         let e = w.writer().create_folder(&d.id, "E").await.unwrap();
-        assert!(matches!(w.writer().move_item(&d.id, &e.id, "D").await, Err(WriteError::Cycle)));
+        assert!(matches!(
+            w.writer().move_item(&d.id, &e.id, "D").await,
+            Err(WriteError::Cycle)
+        ));
     }
 }

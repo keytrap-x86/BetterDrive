@@ -83,7 +83,10 @@ pub fn check_name(name: &str) -> Option<NameProblem> {
 
 /// Does the relative path (components joined by `/`) exceed the limit?
 pub fn check_path<S: AsRef<str>>(components: &[S]) -> Option<NameProblem> {
-    let units: usize = components.iter().map(|c| c.as_ref().encode_utf16().count()).sum::<usize>()
+    let units: usize = components
+        .iter()
+        .map(|c| c.as_ref().encode_utf16().count())
+        .sum::<usize>()
         + components.len().saturating_sub(1);
     (units > MAX_PATH_UNITS).then_some(NameProblem::PathTooLong)
 }
@@ -103,7 +106,9 @@ pub fn is_ignored(name: &str) -> bool {
 /// Internal marker the official OneDrive client puts at the root of the folder
 /// on macOS: a dot followed by a UUID (seen on a real account on 2026-12-05).
 fn is_dot_uuid(name: &str) -> bool {
-    let Some(rest) = name.strip_prefix('.') else { return false };
+    let Some(rest) = name.strip_prefix('.') else {
+        return false;
+    };
     rest.len() == 36
         && rest.char_indices().all(|(i, c)| match i {
             8 | 13 | 18 | 23 => c == '-',
@@ -122,7 +127,16 @@ mod tests {
 
     #[test]
     fn ordinary_names_pass() {
-        for ok in ["rapport.docx", "Été 2026", "a", ".gitignore", "com10", "console", "été #1 100%.txt", "forms"] {
+        for ok in [
+            "rapport.docx",
+            "Été 2026",
+            "a",
+            ".gitignore",
+            "com10",
+            "console",
+            "été #1 100%.txt",
+            "forms",
+        ] {
             assert_eq!(check_name(ok), None, "{ok}");
         }
     }
@@ -153,7 +167,14 @@ mod tests {
 
     #[test]
     fn system_and_temporary_files_are_ignored() {
-        for name in ["desktop.ini", ".DS_Store", "Thumbs.db", "x.TMP", "~$rapport.docx", ".849C9593-D756-4E56-8D6E-42412F2A707B"] {
+        for name in [
+            "desktop.ini",
+            ".DS_Store",
+            "Thumbs.db",
+            "x.TMP",
+            "~$rapport.docx",
+            ".849C9593-D756-4E56-8D6E-42412F2A707B",
+        ] {
             assert!(is_ignored(name), "{name}");
         }
         assert!(!is_ignored("rapport.docx"));

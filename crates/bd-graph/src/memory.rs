@@ -90,10 +90,7 @@ impl MemoryDrive {
     }
 
     fn live(&self, id: &str) -> Result<&Node> {
-        self.nodes
-            .get(id)
-            .filter(|n| !n.deleted)
-            .ok_or(GraphError::NotFound)
+        self.nodes.get(id).filter(|n| !n.deleted).ok_or(GraphError::NotFound)
     }
 
     fn bump(&mut self, id: &str) {
@@ -109,9 +106,7 @@ impl MemoryDrive {
         let wanted = name.to_lowercase();
         self.nodes
             .iter()
-            .find(|(_, n)| {
-                !n.deleted && n.parent.as_deref() == Some(parent) && n.name.to_lowercase() == wanted
-            })
+            .find(|(_, n)| !n.deleted && n.parent.as_deref() == Some(parent) && n.name.to_lowercase() == wanted)
             .map(|(id, _)| id.as_str())
     }
 
@@ -356,12 +351,7 @@ impl RemoteDrive for MemoryDrive {
         Ok(self.to_item(&id, &self.nodes[&id]))
     }
 
-    async fn move_item(
-        &mut self,
-        id: &str,
-        new_parent_id: &str,
-        new_name: &str,
-    ) -> Result<RemoteItem> {
+    async fn move_item(&mut self, id: &str, new_parent_id: &str, new_name: &str) -> Result<RemoteItem> {
         self.rename(id, new_parent_id, new_name)?;
         self.log.push(format!("move {new_name}"));
         Ok(self.to_item(id, &self.nodes[id]))
@@ -406,11 +396,7 @@ mod tests {
         d.write(&a, b"111").unwrap();
         d.rename(&docs, ROOT_ID, "Papiers").unwrap();
         let (second, link2) = drain(&mut d, Some(link)).await;
-        assert_eq!(
-            second.len(),
-            2,
-            "a.txt only once, and the folder without its children"
-        );
+        assert_eq!(second.len(), 2, "a.txt only once, and the folder without its children");
 
         let (third, _) = drain(&mut d, Some(link2)).await;
         assert!(third.is_empty());

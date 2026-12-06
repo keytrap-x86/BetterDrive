@@ -133,7 +133,8 @@ pub fn clean_name(name: &str) -> &str {
 
 const REMOTE_COLS: &str = "local_id, remote_id, remote_parent_id, name, is_folder, remote_size, remote_hash, remote_etag, remote_deleted, package, remote_modified";
 const LOCAL_COLS: &str = "node_id, parent_node, name, is_folder, size, mtime_ns, hash, present, file_id, parked";
-const SYNCED_COLS: &str = "remote_id, node_id, parent_remote_id, name, is_folder, hash, etag, local_size, local_mtime_ns";
+const SYNCED_COLS: &str =
+    "remote_id, node_id, parent_remote_id, name, is_folder, hash, etag, local_size, local_mtime_ns";
 
 fn remote_row(r: &Row<'_>) -> rusqlite::Result<RemoteRow> {
     Ok(RemoteRow {
@@ -217,7 +218,11 @@ impl Store {
 
     /// Number of the last remote change recorded for this drive.
     pub fn change_anchor(&self, drive: i64) -> Result<i64> {
-        Ok(self.conn.query_row("SELECT change_seq FROM drives WHERE drive_id = ?1", [drive], |r| r.get(0))?)
+        Ok(self
+            .conn
+            .query_row("SELECT change_seq FROM drives WHERE drive_id = ?1", [drive], |r| {
+                r.get(0)
+            })?)
     }
 
     /// One page of the live children of a remote folder, in a stable order.
@@ -314,7 +319,19 @@ impl Store {
                 remote_hash = excluded.remote_hash, remote_modified = excluded.remote_modified,
                 package = excluded.package,
                 remote_deleted = 0, dirty = 0",
-            params![drive, it.id, it.parent_id, it.name, it.is_folder, it.size as i64, it.etag, it.ctag, it.quick_xor_hash, it.modified, it.package],
+            params![
+                drive,
+                it.id,
+                it.parent_id,
+                it.name,
+                it.is_folder,
+                it.size as i64,
+                it.etag,
+                it.ctag,
+                it.quick_xor_hash,
+                it.modified,
+                it.package
+            ],
         )?;
         Ok(())
     }
@@ -382,7 +399,10 @@ impl Store {
     }
 
     pub fn remote_forget(&self, drive: i64, id: &str) -> Result<()> {
-        self.conn.execute("DELETE FROM items WHERE drive_id = ?1 AND remote_id = ?2", params![drive, id])?;
+        self.conn.execute(
+            "DELETE FROM items WHERE drive_id = ?1 AND remote_id = ?2",
+            params![drive, id],
+        )?;
         Ok(())
     }
 
@@ -408,8 +428,11 @@ impl Store {
     }
 
     pub fn next_scan_id(&self, drive: i64) -> Result<i64> {
-        self.conn.execute("UPDATE drives SET scan_id = scan_id + 1 WHERE drive_id = ?1", [drive])?;
-        Ok(self.conn.query_row("SELECT scan_id FROM drives WHERE drive_id = ?1", [drive], |r| r.get(0))?)
+        self.conn
+            .execute("UPDATE drives SET scan_id = scan_id + 1 WHERE drive_id = ?1", [drive])?;
+        Ok(self
+            .conn
+            .query_row("SELECT scan_id FROM drives WHERE drive_id = ?1", [drive], |r| r.get(0))?)
     }
 
     /// Notes what the disk scan saw. An item that is new, back, or whose size
@@ -441,17 +464,26 @@ impl Store {
                 self.local_seen(drive, parent, name, is_folder, size, mtime_ns, file_id, scan)
             }
             Some(l) => {
-                let same = l.present
-                    && (is_folder || (l.size == size && l.mtime_ns == mtime_ns && l.file_id == file_id));
+                let same =
+                    l.present && (is_folder || (l.size == size && l.mtime_ns == mtime_ns && l.file_id == file_id));
                 if same {
-                    self.conn.prepare_cached("UPDATE local_nodes SET seen_scan = ?2 WHERE node_id = ?1")?
+                    self.conn
+                        .prepare_cached("UPDATE local_nodes SET seen_scan = ?2 WHERE node_id = ?1")?
                         .execute(params![l.node_id, scan])?;
                 } else {
-                    self.conn.prepare_cached(
-                        "UPDATE local_nodes SET is_folder = ?2, size = ?3, mtime_ns = ?4, hash = NULL,
+                    self.conn
+                        .prepare_cached(
+                            "UPDATE local_nodes SET is_folder = ?2, size = ?3, mtime_ns = ?4, hash = NULL,
                                 present = 1, dirty = 1, seen_scan = ?5, file_id = ?6 WHERE node_id = ?1",
-                    )?
-                    .execute(params![l.node_id, is_folder, size as i64, mtime_ns, scan, file_id as i64])?;
+                        )?
+                        .execute(params![
+                            l.node_id,
+                            is_folder,
+                            size as i64,
+                            mtime_ns,
+                            scan,
+                            file_id as i64
+                        ])?;
                 }
                 Ok(l.node_id)
             }
@@ -515,9 +547,9 @@ impl Store {
     }
 
     pub fn local_has_present_children(&self, node: i64) -> Result<bool> {
-        let mut st = self.conn.prepare_cached(
-            "SELECT EXISTS (SELECT 1 FROM local_nodes WHERE parent_node = ?1 AND present = 1)",
-        )?;
+        let mut st = self
+            .conn
+            .prepare_cached("SELECT EXISTS (SELECT 1 FROM local_nodes WHERE parent_node = ?1 AND present = 1)")?;
         Ok(st.query_row([node], |r| r.get(0))?)
     }
 
@@ -546,7 +578,16 @@ impl Store {
             "INSERT INTO local_nodes (drive_id, parent_node, name, is_folder, size, mtime_ns, hash, present, dirty,
                                       seen_scan, file_id)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 1, 0, (SELECT scan_id FROM drives WHERE drive_id = ?1), ?8)",
-            params![drive, parent, name, is_folder, size as i64, mtime_ns, hash, file_id as i64],
+            params![
+                drive,
+                parent,
+                name,
+                is_folder,
+                size as i64,
+                mtime_ns,
+                hash,
+                file_id as i64
+            ],
         )?;
         Ok(self.conn.last_insert_rowid())
     }
@@ -560,7 +601,10 @@ impl Store {
     }
 
     pub fn local_set_hash(&self, node: i64, hash: &str) -> Result<()> {
-        self.conn.execute("UPDATE local_nodes SET hash = ?2 WHERE node_id = ?1", params![node, hash])?;
+        self.conn.execute(
+            "UPDATE local_nodes SET hash = ?2 WHERE node_id = ?1",
+            params![node, hash],
+        )?;
         Ok(())
     }
 
@@ -577,7 +621,13 @@ impl Store {
     /// the current scan: candidates for “it is the same one, renamed”.
     // “file_id <> 0” is repeated in the query so SQLite can use the partial
     // index local_nodes_file; without it, every call read the whole table.
-    pub fn local_rename_candidates(&self, drive: i64, file_id: u64, is_folder: bool, scan: i64) -> Result<Vec<LocalRow>> {
+    pub fn local_rename_candidates(
+        &self,
+        drive: i64,
+        file_id: u64,
+        is_folder: bool,
+        scan: i64,
+    ) -> Result<Vec<LocalRow>> {
         if file_id == 0 {
             return Ok(Vec::new());
         }
@@ -602,24 +652,32 @@ impl Store {
 
     /// A locally deleted folder that we just recreated on disk.
     pub fn local_revive(&self, node: i64) -> Result<()> {
-        self.conn.execute("UPDATE local_nodes SET present = 1 WHERE node_id = ?1", [node])?;
+        self.conn
+            .execute("UPDATE local_nodes SET present = 1 WHERE node_id = ?1", [node])?;
         Ok(())
     }
 
     /// An item we just removed from disk ourselves.
     pub fn local_mark_absent(&self, node: i64) -> Result<()> {
-        self.conn.execute("UPDATE local_nodes SET present = 0, dirty = 1 WHERE node_id = ?1", [node])?;
+        self.conn.execute(
+            "UPDATE local_nodes SET present = 0, dirty = 1 WHERE node_id = ?1",
+            [node],
+        )?;
         Ok(())
     }
 
     pub fn local_set_dirty(&self, node: i64, dirty: bool) -> Result<()> {
-        self.conn.execute("UPDATE local_nodes SET dirty = ?2 WHERE node_id = ?1", params![node, dirty])?;
+        self.conn.execute(
+            "UPDATE local_nodes SET dirty = ?2 WHERE node_id = ?1",
+            params![node, dirty],
+        )?;
         Ok(())
     }
 
     /// Forgets a local node (and, by cascade, its descendants and their links).
     pub fn local_forget(&self, node: i64) -> Result<()> {
-        self.conn.execute("DELETE FROM local_nodes WHERE node_id = ?1", [node])?;
+        self.conn
+            .execute("DELETE FROM local_nodes WHERE node_id = ?1", [node])?;
         Ok(())
     }
 
@@ -627,11 +685,12 @@ impl Store {
     pub fn local_path(&self, node: i64) -> Result<Vec<String>> {
         let mut parts = Vec::new();
         let mut cur = Some(node);
-        let mut st = self.conn.prepare_cached("SELECT parent_node, name FROM local_nodes WHERE node_id = ?1")?;
+        let mut st = self
+            .conn
+            .prepare_cached("SELECT parent_node, name FROM local_nodes WHERE node_id = ?1")?;
         for _ in 0..4096 {
             let Some(id) = cur else { break };
-            let row: Option<(Option<i64>, String)> =
-                st.query_row([id], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
+            let row: Option<(Option<i64>, String)> = st.query_row([id], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
             match row {
                 Some((Some(parent), name)) => {
                     parts.push(clean_name(&name).to_owned());
@@ -670,17 +729,35 @@ impl Store {
                 name = excluded.name, is_folder = excluded.is_folder, hash = excluded.hash,
                 etag = excluded.etag, local_size = excluded.local_size,
                 local_mtime_ns = excluded.local_mtime_ns",
-            params![drive, s.remote_id, s.node_id, s.parent_remote_id, s.name, s.is_folder, s.hash, s.etag, s.local_size as i64, s.local_mtime_ns],
+            params![
+                drive,
+                s.remote_id,
+                s.node_id,
+                s.parent_remote_id,
+                s.name,
+                s.is_folder,
+                s.hash,
+                s.etag,
+                s.local_size as i64,
+                s.local_mtime_ns
+            ],
         )?;
         Ok(())
     }
 
     pub fn synced_forget(&self, drive: i64, remote_id: &str) -> Result<()> {
-        self.conn.execute("DELETE FROM synced WHERE drive_id = ?1 AND remote_id = ?2", params![drive, remote_id])?;
+        self.conn.execute(
+            "DELETE FROM synced WHERE drive_id = ?1 AND remote_id = ?2",
+            params![drive, remote_id],
+        )?;
         Ok(())
     }
 
     pub fn synced_count(&self, drive: i64) -> Result<u64> {
-        Ok(self.conn.query_row("SELECT COUNT(*) FROM synced WHERE drive_id = ?1", [drive], |r| r.get::<_, i64>(0))? as u64)
+        Ok(self
+            .conn
+            .query_row("SELECT COUNT(*) FROM synced WHERE drive_id = ?1", [drive], |r| {
+                r.get::<_, i64>(0)
+            })? as u64)
     }
 }

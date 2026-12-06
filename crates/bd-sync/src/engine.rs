@@ -208,7 +208,12 @@ fn stat(path: &Path) -> std::io::Result<Stat> {
         .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
         .map(|d| d.as_nanos() as i64)
         .unwrap_or(0);
-    Ok(Stat { is_folder: m.is_dir(), size: if m.is_dir() { 0 } else { m.len() }, mtime_ns, file_id: file_id(path, &m) })
+    Ok(Stat {
+        is_folder: m.is_dir(),
+        size: if m.is_dir() { 0 } else { m.len() },
+        mtime_ns,
+        file_id: file_id(path, &m),
+    })
 }
 
 impl<R: RemoteDrive> Engine<R> {
@@ -253,7 +258,11 @@ impl<R: RemoteDrive> Engine<R> {
         if let Some((path, why)) = self.unreadable.iter().next() {
             // Syncing without seeing the whole folder would put the files we did
             // not see at risk: stop before any action.
-            return Err(SyncError::Unreadable { path: path.clone(), why: why.clone(), count: self.unreadable.len() });
+            return Err(SyncError::Unreadable {
+                path: path.clone(),
+                why: why.clone(),
+                count: self.unreadable.len(),
+            });
         }
 
         for _ in 0..MAX_PASSES {
@@ -340,18 +349,20 @@ impl<R: RemoteDrive> Engine<R> {
                 if s.is_none() && !r.deleted && self.in_package(&r)? {
                     continue;
                 }
-                let path = || self.store.path_of(self.drive, &r.id).map(|p| p.unwrap_or_else(|| r.name.clone()));
+                let path = || {
+                    self.store
+                        .path_of(self.drive, &r.id)
+                        .map(|p| p.unwrap_or_else(|| r.name.clone()))
+                };
                 match (s, l) {
                     (None, _) if r.deleted => {}
-                    (None, _) => {
-                        match self.preview_local_twin(&r)? {
-                            Some(t) if t.is_folder && r.is_folder => {}
-                            Some(t) if t.is_folder != r.is_folder => plan.note(Kind::Conflict, path()?, 0),
-                            Some(_) => plan.note(Kind::Compare, path()?, r.size),
-                            None if r.is_folder => plan.note(Kind::FolderLocal, path()?, 0),
-                            None => plan.note(Kind::Download, path()?, r.size),
-                        }
-                    }
+                    (None, _) => match self.preview_local_twin(&r)? {
+                        Some(t) if t.is_folder && r.is_folder => {}
+                        Some(t) if t.is_folder != r.is_folder => plan.note(Kind::Conflict, path()?, 0),
+                        Some(_) => plan.note(Kind::Compare, path()?, r.size),
+                        None if r.is_folder => plan.note(Kind::FolderLocal, path()?, 0),
+                        None => plan.note(Kind::Download, path()?, r.size),
+                    },
                     (Some(s), None) if r.deleted => drop(s),
                     (Some(s), None) => {
                         if !r.is_folder && self.remote_changed(&r, &s) {
@@ -390,7 +401,9 @@ impl<R: RemoteDrive> Engine<R> {
                         if self.store.remote_is_dirty(self.drive, &s.remote_id)? {
                             continue;
                         }
-                        let Some(r) = self.store.remote_get(self.drive, &s.remote_id)? else { continue };
+                        let Some(r) = self.store.remote_get(self.drive, &s.remote_id)? else {
+                            continue;
+                        };
                         if !l.present {
                             plan.note(Kind::DeleteRemote, path, r.size);
                         } else {
@@ -431,13 +444,21 @@ impl<R: RemoteDrive> Engine<R> {
     /// already filled folder), we go by the path.
     fn preview_local_twin(&self, r: &RemoteRow) -> Result<Option<LocalRow>> {
         if let Some(p) = self.node_of_remote(r.parent_id.as_deref())? {
-            return Ok(self.store.local_child(self.drive, p.node_id, &r.name)?.filter(|l| l.present));
+            return Ok(self
+                .store
+                .local_child(self.drive, p.node_id, &r.name)?
+                .filter(|l| l.present));
         }
-        let Some(path) = self.store.path_of(self.drive, &r.id)? else { return Ok(None) };
+        let Some(path) = self.store.path_of(self.drive, &r.id)? else {
+            return Ok(None);
+        };
         let mut node = self.store.local_get(self.store.local_root(self.drive)?)?;
         for part in path.split('/') {
             let Some(n) = node else { return Ok(None) };
-            node = self.store.local_child(self.drive, n.node_id, part)?.filter(|l| l.present);
+            node = self
+                .store
+                .local_child(self.drive, n.node_id, part)?
+                .filter(|l| l.present);
         }
         Ok(node)
     }
@@ -456,7 +477,9 @@ impl<R: RemoteDrive> Engine<R> {
         if let Some(s) = self.store.synced_by_node(node)? {
             return Ok(self.store.remote_get(self.drive, &s.remote_id)?);
         }
-        let Some(root) = self.store.remote_root(self.drive)? else { return Ok(None) };
+        let Some(root) = self.store.remote_root(self.drive)? else {
+            return Ok(None);
+        };
         let mut cur = self.store.remote_get(self.drive, &root)?;
         for part in self.store.local_path(node)? {
             let Some(r) = cur else { return Ok(None) };
@@ -520,7 +543,8 @@ impl<R: RemoteDrive> Engine<R> {
                 }
             }
             if let Some(problem) = names::check_name(&n.name) {
-                self.blocked.insert(self.store.local_path(n.node_id)?.join("/"), problem);
+                self.blocked
+                    .insert(self.store.local_path(n.node_id)?.join("/"), problem);
                 return Ok(true);
             }
             guard += 1;
@@ -569,7 +593,11 @@ impl<R: RemoteDrive> Engine<R> {
     /// Path relative to the synced folder, for messages.
     fn rel(&self, path: &Path) -> String {
         let rel = path.strip_prefix(&self.root).unwrap_or(path);
-        if rel.as_os_str().is_empty() { ".".into() } else { rel.to_string_lossy().replace('\\', "/") }
+        if rel.as_os_str().is_empty() {
+            ".".into()
+        } else {
+            rel.to_string_lossy().replace('\\', "/")
+        }
     }
 
     fn scan_local(&mut self) -> Result<()> {
@@ -608,7 +636,9 @@ impl<R: RemoteDrive> Engine<R> {
                             break;
                         }
                     };
-                    let Ok(mut name) = entry.file_name().into_string() else { continue };
+                    let Ok(mut name) = entry.file_name().into_string() else {
+                        continue;
+                    };
                     if self.normalize_names && !unicode_normalization::is_nfc(&name) {
                         name = name.nfc().collect();
                     }
@@ -646,7 +676,14 @@ impl<R: RemoteDrive> Engine<R> {
                     let child = match self.renamed_from(node, &name, &st, scan)? {
                         Some(moved) => moved,
                         None => self.store.local_seen(
-                            self.drive, node, &name, st.is_folder, st.size, st.mtime_ns, st.file_id, scan,
+                            self.drive,
+                            node,
+                            &name,
+                            st.is_folder,
+                            st.size,
+                            st.mtime_ns,
+                            st.file_id,
+                            scan,
                         )?,
                     };
                     if st.is_folder {
@@ -675,7 +712,10 @@ impl<R: RemoteDrive> Engine<R> {
         if st.file_id == 0 || self.store.local_child(self.drive, parent, name)?.is_some() {
             return Ok(None);
         }
-        for cand in self.store.local_rename_candidates(self.drive, st.file_id, st.is_folder, scan)? {
+        for cand in self
+            .store
+            .local_rename_candidates(self.drive, st.file_id, st.is_folder, scan)?
+        {
             if !st.is_folder && (cand.size != st.size || cand.mtime_ns != st.mtime_ns) {
                 continue;
             }
@@ -684,7 +724,8 @@ impl<R: RemoteDrive> Engine<R> {
             if still_there {
                 continue;
             }
-            self.store.local_renamed(cand.node_id, parent, name, st.mtime_ns, scan)?;
+            self.store
+                .local_renamed(cand.node_id, parent, name, st.mtime_ns, scan)?;
             return Ok(Some(cand.node_id));
         }
         Ok(None)
@@ -959,7 +1000,11 @@ impl<R: RemoteDrive> Engine<R> {
                 return Ok(Outcome::Deferred);
             }
             if !new_parent.present {
-                return Ok(if self.revive_local_folder(&new_parent)? { Outcome::Requeued } else { Outcome::Deferred });
+                return Ok(if self.revive_local_folder(&new_parent)? {
+                    Outcome::Requeued
+                } else {
+                    Outcome::Deferred
+                });
             }
             if let Some(occupant) = self.store.local_child(self.drive, new_parent.node_id, &r.name)? {
                 if occupant.node_id != l.node_id {
@@ -1030,7 +1075,8 @@ impl<R: RemoteDrive> Engine<R> {
                 self.remote.download(&r.id, &tmp).await?;
                 std::fs::rename(&tmp, &dest)?;
                 let st = stat(&dest)?;
-                self.store.local_set_stat(l.node_id, st.size, st.mtime_ns, st.file_id, r.hash.as_deref())?;
+                self.store
+                    .local_set_stat(l.node_id, st.size, st.mtime_ns, st.file_id, r.hash.as_deref())?;
                 l.size = st.size;
                 l.mtime_ns = st.mtime_ns;
                 self.link(r, &l)?;
@@ -1076,7 +1122,9 @@ impl<R: RemoteDrive> Engine<R> {
         if r.deleted || r.parent_id != os.parent_remote_id || r.name != os.name {
             return Ok(false);
         }
-        let Some(o) = self.store.local_get(os.node_id)? else { return Ok(false) };
+        let Some(o) = self.store.local_get(os.node_id)? else {
+            return Ok(false);
+        };
         if !o.present || o.parked {
             return Ok(false);
         }
@@ -1098,7 +1146,9 @@ impl<R: RemoteDrive> Engine<R> {
     /// Frees a name on the server by giving the item a temporary name, without
     /// changing its folder. Its real move (already done locally) will follow.
     async fn park_remote(&mut self, r: &RemoteRow, mut s: SyncedRow) -> Result<Outcome> {
-        let Some(parent) = r.parent_id.clone() else { return Ok(Outcome::Deferred) };
+        let Some(parent) = r.parent_id.clone() else {
+            return Ok(Outcome::Deferred);
+        };
         for n in 1..=20 {
             let name = format!("{} (move in progress {n})", r.name);
             match self.remote.move_item(&r.id, &parent, &name).await {
@@ -1133,7 +1183,9 @@ impl<R: RemoteDrive> Engine<R> {
                 found = known;
                 break;
             }
-            let Some(p) = self.store.remote_get(self.drive, &id)? else { break };
+            let Some(p) = self.store.remote_get(self.drive, &id)? else {
+                break;
+            };
             chain.push(id);
             if p.package {
                 found = true;
@@ -1161,7 +1213,10 @@ impl<R: RemoteDrive> Engine<R> {
         if !ext.eq_ignore_ascii_case(".url") {
             return Ok(false);
         }
-        Ok(self.store.remote_child(self.drive, parent_remote, stem)?.is_some_and(|r| r.package))
+        Ok(self
+            .store
+            .remote_child(self.drive, parent_remote, stem)?
+            .is_some_and(|r| r.package))
     }
 
     /// True if sending this move would put a folder into its own descendants
@@ -1172,7 +1227,9 @@ impl<R: RemoteDrive> Engine<R> {
             return Ok(false);
         }
         let Some(parent) = l.parent_node else { return Ok(false) };
-        let Some(ps) = self.store.synced_by_node(parent)? else { return Ok(false) };
+        let Some(ps) = self.store.synced_by_node(parent)? else {
+            return Ok(false);
+        };
         let mut cur = Some(ps.remote_id);
         let mut guard = 0;
         while let Some(id) = cur {
@@ -1251,7 +1308,11 @@ impl<R: RemoteDrive> Engine<R> {
         }
         if !parent.present {
             // New remote content in a locally deleted folder: the folder comes back.
-            return Ok(if self.revive_local_folder(&parent)? { Outcome::Requeued } else { Outcome::Deferred });
+            return Ok(if self.revive_local_folder(&parent)? {
+                Outcome::Requeued
+            } else {
+                Outcome::Deferred
+            });
         }
         if let Some(occupant) = self.store.local_child(self.drive, parent.node_id, &r.name)? {
             if occupant.present
@@ -1552,7 +1613,9 @@ impl<R: RemoteDrive> Engine<R> {
             Some(o) => o.deleted || o.parent_id != os.parent_remote_id || o.name != os.name,
             None => false,
         };
-        let Some(parent) = occupant.parent_node else { return Ok(Outcome::Deferred) };
+        let Some(parent) = occupant.parent_node else {
+            return Ok(Outcome::Deferred);
+        };
         if !leaving || !occupant.present {
             return Ok(Outcome::Deferred);
         }
@@ -1586,8 +1649,8 @@ impl<R: RemoteDrive> Engine<R> {
             } else {
                 format!("{stem} (conflict {} {n}){ext}", self.conflict_label)
             };
-            let taken = dir.join(&candidate).exists()
-                || self.store.local_child(self.drive, parent, &candidate)?.is_some();
+            let taken =
+                dir.join(&candidate).exists() || self.store.local_child(self.drive, parent, &candidate)?.is_some();
             if !taken {
                 break candidate;
             }

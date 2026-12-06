@@ -60,32 +60,18 @@ pub trait RemoteDrive: DeltaSource {
     async fn download(&mut self, id: &str, dest: &std::path::Path) -> Result<()>;
 
     /// Creates a file. Fails with `NameConflict` if the name is already taken.
-    async fn upload_new(
-        &mut self,
-        parent_id: &str,
-        name: &str,
-        src: &std::path::Path,
-    ) -> Result<bd_model::RemoteItem>;
+    async fn upload_new(&mut self, parent_id: &str, name: &str, src: &std::path::Path) -> Result<bd_model::RemoteItem>;
 
     /// Replaces a file's content, only if it still carries `if_match`
     /// (otherwise `PreconditionFailed`): an unseen version is never overwritten.
-    async fn upload_replace(
-        &mut self,
-        id: &str,
-        if_match: &str,
-        src: &std::path::Path,
-    ) -> Result<bd_model::RemoteItem>;
+    async fn upload_replace(&mut self, id: &str, if_match: &str, src: &std::path::Path)
+        -> Result<bd_model::RemoteItem>;
 
     async fn create_folder(&mut self, parent_id: &str, name: &str) -> Result<bd_model::RemoteItem>;
 
     /// Renames or moves an item, keeping its identity (history, shares).
     /// Fails with `NameConflict` if the name is taken at the destination.
-    async fn move_item(
-        &mut self,
-        id: &str,
-        new_parent_id: &str,
-        new_name: &str,
-    ) -> Result<bd_model::RemoteItem>;
+    async fn move_item(&mut self, id: &str, new_parent_id: &str, new_name: &str) -> Result<bd_model::RemoteItem>;
 
     /// Deletes an item. With `if_match`, only if it still carries that eTag.
     /// Folders are deleted without an eTag: theirs changes whenever a child changes.

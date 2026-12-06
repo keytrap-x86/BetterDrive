@@ -18,12 +18,7 @@ extern "C" {
     fn bd_host_check_updates();
     fn bd_host_login_item(action: i32) -> i32;
     fn bd_host_menu(summary: *const c_char, alert: i32);
-    fn bd_host_menu_labels(
-        show: *const c_char,
-        refresh: *const c_char,
-        updates: *const c_char,
-        quit: *const c_char,
-    );
+    fn bd_host_menu_labels(show: *const c_char, refresh: *const c_char, updates: *const c_char, quit: *const c_char);
     fn bd_host_ready();
     fn free(pointer: *mut c_void);
 }
@@ -34,9 +29,7 @@ fn take(raw: *mut c_char) -> Option<String> {
         return None;
     }
     // SAFETY: Swift returns a valid C string allocated by malloc and hands it over.
-    let text = unsafe { CStr::from_ptr(raw) }
-        .to_string_lossy()
-        .into_owned();
+    let text = unsafe { CStr::from_ptr(raw) }.to_string_lossy().into_owned();
     unsafe { free(raw.cast()) };
     Some(text)
 }
@@ -110,14 +103,7 @@ impl Host for MacHost {
             c_string(&labels.updates),
             c_string(&labels.quit),
         );
-        unsafe {
-            bd_host_menu_labels(
-                show.as_ptr(),
-                refresh.as_ptr(),
-                updates.as_ptr(),
-                quit.as_ptr(),
-            )
-        }
+        unsafe { bd_host_menu_labels(show.as_ptr(), refresh.as_ptr(), updates.as_ptr(), quit.as_ptr()) }
     }
     fn ready(&self) {
         unsafe { bd_host_ready() }

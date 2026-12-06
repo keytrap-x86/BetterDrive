@@ -63,10 +63,7 @@ impl FakeDrive {
             let parent = if folder_index % 50 == 0 {
                 "root".to_owned()
             } else {
-                format!(
-                    "01FAKE{:012X}",
-                    (folder_index - folder_index % 50) * group + 1
-                )
+                format!("01FAKE{:012X}", (folder_index - folder_index % 50) * group + 1)
             };
             RemoteItem {
                 id,
@@ -125,9 +122,7 @@ impl DeltaSource for FakeDrive {
                 })?,
         };
         let end = (start + self.page_size).min(self.total);
-        let changes = (start..end)
-            .map(|n| RemoteChange::Upsert(self.item(n)))
-            .collect();
+        let changes = (start..end).map(|n| RemoteChange::Upsert(self.item(n))).collect();
         Ok(if end >= self.total {
             DeltaPage {
                 changes,

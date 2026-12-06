@@ -146,7 +146,14 @@ mod tests {
 
     #[test]
     fn a_mark_carries_the_identifier_and_the_version() {
-        let entry = Entry { id: "A!1".into(), name: "n".into(), is_folder: false, size: 1, modified: None, version: "v2".into() };
+        let entry = Entry {
+            id: "A!1".into(),
+            name: "n".into(),
+            is_folder: false,
+            size: 1,
+            modified: None,
+            version: "v2".into(),
+        };
         assert_eq!(read_mark(&mark(&entry)), Some(("A!1", "v2")));
         assert_eq!(read_mark(b"old-style"), Some(("old-style", "")));
         assert_eq!(read_mark(&[0xff]), None);

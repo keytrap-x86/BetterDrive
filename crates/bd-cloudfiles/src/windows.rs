@@ -113,12 +113,7 @@ fn identity(presentation: &Presentation) -> Result<SyncRootId, Error> {
 /// Registers `path` (an existing folder on an NTFS volume, empty the first
 /// time) as an on-demand folder and starts answering Windows for it.
 /// `root_id` is the identifier of the source's root folder.
-pub fn mount(
-    path: &Path,
-    presentation: &Presentation,
-    root_id: &str,
-    source: Arc<dyn Source>,
-) -> Result<Mount, Error> {
+pub fn mount(path: &Path, presentation: &Presentation, root_id: &str, source: Arc<dyn Source>) -> Result<Mount, Error> {
     let id = identity(presentation)?;
     if !id.is_registered().map_err(system("reading the registration"))? {
         id.register(
@@ -145,13 +140,20 @@ pub fn mount(
         last_refusal: Mutex::new(None),
         touched: Mutex::new(HashSet::new()),
     };
-    let connection = Session::new().connect(path, filter).map_err(system("connecting to the folder"))?;
-    Ok(Mount { connection, path: path.to_owned() })
+    let connection = Session::new()
+        .connect(path, filter)
+        .map_err(system("connecting to the folder"))?;
+    Ok(Mount {
+        connection,
+        path: path.to_owned(),
+    })
 }
 
 /// Is the folder of this presentation registered with Windows?
 pub fn is_registered(presentation: &Presentation) -> Result<bool, Error> {
-    identity(presentation)?.is_registered().map_err(system("reading the registration"))
+    identity(presentation)?
+        .is_registered()
+        .map_err(system("reading the registration"))
 }
 
 /// Removes the registration. Files already downloaded become ordinary
@@ -166,7 +168,9 @@ pub fn unregister(presentation: &Presentation) -> Result<(), Error> {
 
 /// Has Windows already asked for this folder's content?
 fn listed(path: &Path) -> bool {
-    std::fs::symlink_metadata(path).map(|m| m.file_attributes() & FILE_ATTRIBUTE_RECALL_ON_OPEN == 0).unwrap_or(false)
+    std::fs::symlink_metadata(path)
+        .map(|m| m.file_attributes() & FILE_ATTRIBUTE_RECALL_ON_OPEN == 0)
+        .unwrap_or(false)
 }
 
 /// The mark of a placeholder, or `None` for anything that is not one of ours.
@@ -175,9 +179,20 @@ fn mark_at(path: &Path) -> Option<Vec<u8>> {
     (!info.blob().is_empty()).then(|| info.blob().to_vec())
 }
 
+/// True when no byte of the file was written since it was downloaded.
+fn unmodified(path: &Path) -> bool {
+    Placeholder::open(path)
+        .ok()
+        .and_then(|p| p.info().ok().flatten())
+        .is_some_and(|i| i.modified_data_size() == 0)
+}
+
 /// True for a placeholder of ours that holds no unsent local change.
 fn in_sync(path: &Path) -> bool {
-    Placeholder::open(path).ok().and_then(|p| p.info().ok().flatten()).is_some_and(|i| !i.blob().is_empty() && i.is_in_sync())
+    Placeholder::open(path)
+        .ok()
+        .and_then(|p| p.info().ok().flatten())
+        .is_some_and(|i| !i.blob().is_empty() && i.is_in_sync())
 }
 
 /// Removes an item that is gone from the source, keeping anything that only
@@ -209,7 +224,9 @@ fn reconcile(dir: &Path, folder_id: &str, filter: &Filter, done: &mut Refreshed)
         let mut path = item.path();
         // Anything without a mark was put there by someone else: leave it.
         let Some(found) = mark_at(&path) else { continue };
-        let Some((id, version)) = read_mark(&found) else { continue };
+        let Some((id, version)) = read_mark(&found) else {
+            continue;
+        };
         let Some(entry) = by_id.get(id).copied() else {
             // Gone from the source. What was changed here and not sent stays.
             if filter.as_own(id, || remove_synced(&path)) {
@@ -234,8 +251,12 @@ fn reconcile(dir: &Path, folder_id: &str, filter: &Filter, done: &mut Refreshed)
         } else if version != entry.version {
             let new_mark = mark(entry);
             // Dropping the local copy needs the file for ourselves alone.
-            let changed = Placeholder::options().write_access().exclusive().open(&path).and_then(|mut placeholder| {
-                let options =
+            let changed = Placeholder::options()
+                .write_access()
+                .exclusive()
+                .open(&path)
+                .and_then(|mut placeholder| {
+                    let options =
                     // Never over a local change that was not sent.
                     UpdateOptions::default()
                         .metadata(metadata(entry))
@@ -243,8 +264,8 @@ fn reconcile(dir: &Path, folder_id: &str, filter: &Filter, done: &mut Refreshed)
                         .dehydrate()
                         .mark_in_sync()
                         .update_if_in_sync();
-                placeholder.update(options, None).map(|_| ())
-            });
+                    placeholder.update(options, None).map(|_| ())
+                });
             match changed {
                 Ok(()) => done.updated += 1,
                 Err(_) => done.skipped += 1,
@@ -262,7 +283,9 @@ fn reconcile(dir: &Path, folder_id: &str, filter: &Filter, done: &mut Refreshed)
 
 /// Windows does not tell paths apart by case.
 fn same_path(a: &Path, b: &Path) -> bool {
-    a.as_os_str().to_string_lossy().eq_ignore_ascii_case(&b.as_os_str().to_string_lossy())
+    a.as_os_str()
+        .to_string_lossy()
+        .eq_ignore_ascii_case(&b.as_os_str().to_string_lossy())
 }
 
 /// A change Windows was allowed to make, to repeat in the source once done.
@@ -310,22 +333,31 @@ fn busy(path: &Path) -> bool {
 impl Filter {
     /// Looks at one local path and sends what is new or modified there.
     fn send_one(&self, path: &Path, queue: &mut std::collections::VecDeque<PathBuf>) -> Outcome {
-        let Ok(meta) = std::fs::symlink_metadata(path) else { return Outcome::Nothing };
+        let Ok(meta) = std::fs::symlink_metadata(path) else {
+            return Outcome::Nothing;
+        };
         if same_path(path, &self.root) {
             return Outcome::Nothing;
         }
-        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
         let found = mark_at(path);
         let known = found.as_deref().and_then(read_mark);
         if meta.is_dir() {
             if known.is_some() {
                 return Outcome::Nothing;
             }
-            let Some(parent_id) = path.parent().and_then(|p| self.folder_id(p)) else { return Outcome::Wait };
+            let Some(parent_id) = path.parent().and_then(|p| self.folder_id(p)) else {
+                return Outcome::Wait;
+            };
             return match self.source.create_folder(&parent_id, &name) {
                 Ok(entry) => {
                     let converted = Placeholder::open(path).and_then(|mut placeholder| {
-                        placeholder.convert_to_placeholder(ConvertOptions::default().blob(mark(&entry)).mark_in_sync(), None).map(|_| ())
+                        placeholder
+                            .convert_to_placeholder(ConvertOptions::default().blob(mark(&entry)).mark_in_sync(), None)
+                            .map(|_| ())
                     });
                     if converted.is_err() {
                         self.stale.store(true, Ordering::SeqCst);
@@ -347,12 +379,22 @@ impl Filter {
                 if busy(path) {
                     return Outcome::Wait;
                 }
-                let Some(parent_id) = path.parent().and_then(|p| self.folder_id(p)) else { return Outcome::Wait };
+                let Some(parent_id) = path.parent().and_then(|p| self.folder_id(p)) else {
+                    return Outcome::Wait;
+                };
                 match self.source.create_file(&parent_id, &name, path) {
                     Ok(entry) => {
-                        let converted = Placeholder::options().write_access().open(path).and_then(|mut placeholder| {
-                            placeholder.convert_to_placeholder(ConvertOptions::default().blob(mark(&entry)).mark_in_sync(), None).map(|_| ())
-                        });
+                        let converted = Placeholder::options()
+                            .write_access()
+                            .open(path)
+                            .and_then(|mut placeholder| {
+                                placeholder
+                                    .convert_to_placeholder(
+                                        ConvertOptions::default().blob(mark(&entry)).mark_in_sync(),
+                                        None,
+                                    )
+                                    .map(|_| ())
+                            });
                         if converted.is_err() {
                             self.stale.store(true, Ordering::SeqCst);
                         }
@@ -365,8 +407,17 @@ impl Filter {
                 }
             }
             Some((id, version)) => {
-                let in_sync = Placeholder::open(path).ok().and_then(|p| p.info().ok().flatten()).is_none_or(|i| i.is_in_sync());
-                if in_sync {
+                let info = Placeholder::open(path).ok().and_then(|p| p.info().ok().flatten());
+                let Some(info) = info else { return Outcome::Nothing };
+                if info.is_in_sync() {
+                    return Outcome::Nothing;
+                }
+                if info.modified_data_size() == 0 {
+                    // Marked as changed by a rename or an attribute: no byte differs.
+                    let _ = Placeholder::options()
+                        .write_access()
+                        .open(path)
+                        .and_then(|mut p| p.mark_in_sync(true, None).map(|_| ()));
                     return Outcome::Nothing;
                 }
                 if busy(path) {
@@ -375,9 +426,14 @@ impl Filter {
                 match self.source.replace(id, version, path) {
                     Ok(entry) => {
                         let new_mark = mark(&entry);
-                        let updated = Placeholder::options().write_access().open(path).and_then(|mut placeholder| {
-                            placeholder.update(UpdateOptions::default().blob(&new_mark).mark_in_sync(), None).map(|_| ())
-                        });
+                        let updated = Placeholder::options()
+                            .write_access()
+                            .open(path)
+                            .and_then(|mut placeholder| {
+                                placeholder
+                                    .update(UpdateOptions::default().blob(&new_mark).mark_in_sync(), None)
+                                    .map(|_| ())
+                            });
                         if updated.is_err() {
                             self.stale.store(true, Ordering::SeqCst);
                         }
@@ -405,11 +461,22 @@ impl Filter {
     }
 
     fn name_of(request: &Request) -> String {
-        request.path().file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
+        request
+            .path()
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default()
     }
 
     /// Asks the source, remembers the answer for the completion callback.
-    fn allow(&self, request: &Request, id: String, action: &str, asked: Result<(), String>, then: Pending) -> CResult<()> {
+    fn allow(
+        &self,
+        request: &Request,
+        id: String,
+        action: &str,
+        asked: Result<(), String>,
+        then: Pending,
+    ) -> CResult<()> {
         match asked {
             Ok(()) => {
                 self.pending.lock().unwrap().insert(id, then);
@@ -434,15 +501,30 @@ impl Filter {
     /// Windows did what was allowed: repeat it in the source.
     fn finish(&self, request: &Request) {
         let Ok(id) = self.id_of(request) else { return };
-        let Some(pending) = self.pending.lock().unwrap().remove(&id) else { return };
+        let Some(pending) = self.pending.lock().unwrap().remove(&id) else {
+            return;
+        };
         let (action, sent) = match pending {
             Pending::Delete => ("delete", self.source.delete(&id)),
             Pending::Move { parent_id, name } => ("move", self.source.move_item(&id, &parent_id, &name)),
         };
-        if let Err(reason) = sent {
-            // The folder now differs from the source: the next refresh puts it back.
-            self.stale.store(true, Ordering::SeqCst);
-            self.source.refused(action, &Self::name_of(request), &reason);
+        match sent {
+            // Windows marks a renamed item as changed; its content is not.
+            Ok(()) if action == "move" => {
+                let path = request.path();
+                if !path.is_dir() && unmodified(&path) {
+                    let _ = Placeholder::options()
+                        .write_access()
+                        .open(&path)
+                        .and_then(|mut p| p.mark_in_sync(true, None).map(|_| ()));
+                }
+            }
+            Ok(()) => {}
+            Err(reason) => {
+                // The folder now differs from the source: the next refresh puts it back.
+                self.stale.store(true, Ordering::SeqCst);
+                self.source.refused(action, &Self::name_of(request), &reason);
+            }
         }
     }
 
@@ -466,17 +548,25 @@ impl Filter {
                 Err(CloudErrorKind::InvalidRequest)
             };
         }
-        read_mark(blob).map(|(id, _)| id.to_owned()).ok_or(CloudErrorKind::MetadataCorrupt)
+        read_mark(blob)
+            .map(|(id, _)| id.to_owned())
+            .ok_or(CloudErrorKind::MetadataCorrupt)
     }
 
     /// A change made by this process (a refresh) is always allowed.
     fn ours(request: &Request) -> bool {
-        request.process().is_some_and(|process| process.id() == std::process::id())
+        request
+            .process()
+            .is_some_and(|process| process.id() == std::process::id())
     }
 }
 
 fn metadata(entry: &Entry) -> Metadata {
-    let mut metadata = if entry.is_folder { Metadata::directory() } else { Metadata::file().size(entry.size) };
+    let mut metadata = if entry.is_folder {
+        Metadata::directory()
+    } else {
+        Metadata::file().size(entry.size)
+    };
     if let Some(time) = entry.modified.and_then(|secs| FileTime::from_unix_time_secs(secs).ok()) {
         metadata = metadata.written(time).changed(time).created(time);
     }
@@ -484,7 +574,10 @@ fn metadata(entry: &Entry) -> Metadata {
 }
 
 fn placeholder(entry: &Entry) -> PlaceholderCreateInfo {
-    PlaceholderCreateInfo::new(&entry.name).metadata(metadata(entry)).blob(mark(entry)).mark_in_sync()
+    PlaceholderCreateInfo::new(&entry.name)
+        .metadata(metadata(entry))
+        .blob(mark(entry))
+        .mark_in_sync()
 }
 
 impl SyncFilter for Filter {
@@ -495,7 +588,10 @@ impl SyncFilter for Filter {
         _info: info::FetchPlaceholders,
     ) -> CResult<()> {
         let id = self.id_of(&request)?;
-        let entries = self.source.children(&id).map_err(|_| CloudErrorKind::NetworkUnavailable)?;
+        let entries = self
+            .source
+            .children(&id)
+            .map_err(|_| CloudErrorKind::NetworkUnavailable)?;
         let mut placeholders: Vec<_> = entries.iter().map(placeholder).collect();
         if ticket.pass_with_placeholders(&mut placeholders).is_err() {
             // A refresh may have created some of them just before: that is fine.
@@ -514,12 +610,17 @@ impl SyncFilter for Filter {
         let range = info.required_file_range();
         let total = range.end - range.start;
         for (offset, len) in chunks(range.start, range.end) {
-            let bytes = self.source.read(&id, offset, len).map_err(|_| CloudErrorKind::NetworkUnavailable)?;
+            let bytes = self
+                .source
+                .read(&id, offset, len)
+                .map_err(|_| CloudErrorKind::NetworkUnavailable)?;
             if bytes.len() as u64 != len {
                 // The file is not the size Windows was told: it changed in the source.
                 return Err(CloudErrorKind::NotInSync);
             }
-            ticket.write_at(&bytes, offset).map_err(|_| CloudErrorKind::Unsuccessful)?;
+            ticket
+                .write_at(&bytes, offset)
+                .map_err(|_| CloudErrorKind::Unsuccessful)?;
             let _ = ticket.report_progress(total, offset + len - range.start);
         }
         Ok(())
@@ -546,8 +647,14 @@ impl SyncFilter for Filter {
         if !self.is_own(&request, &id) {
             if info.target_in_scope() {
                 let target = info.target_path();
-                let parent_id = target.parent().and_then(|p| self.folder_id(p)).ok_or(CloudErrorKind::InvalidRequest)?;
-                let name = target.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                let parent_id = target
+                    .parent()
+                    .and_then(|p| self.folder_id(p))
+                    .ok_or(CloudErrorKind::InvalidRequest)?;
+                let name = target
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
                 let asked = self.source.check_move(&id, &parent_id, &name);
                 self.allow(&request, id, "move", asked, Pending::Move { parent_id, name })?;
             } else {

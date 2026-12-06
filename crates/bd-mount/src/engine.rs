@@ -36,7 +36,11 @@ pub enum Event {
     /// A change made in the folder reached OneDrive.
     Sent { action: &'static str, what: String },
     /// A change made in the folder was not sent.
-    Refused { action: String, what: String, reason: String },
+    Refused {
+        action: String,
+        what: String,
+        reason: String,
+    },
     /// The folder was brought in line with OneDrive.
     Refreshed(bd_cloudfiles::Refreshed),
     /// OneDrive could not be read or the folder could not be refreshed.
@@ -77,7 +81,11 @@ impl Engine {
         let thread = std::thread::Builder::new()
             .name("betterdrive-mount".into())
             .spawn(move || {
-                let runtime = match tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build() {
+                let runtime = match tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(2)
+                    .enable_all()
+                    .build()
+                {
                     Ok(runtime) => runtime,
                     Err(e) => {
                         let _ = ready.send(Err(e.to_string()));
@@ -88,7 +96,12 @@ impl Engine {
             })
             .map_err(|e| e.to_string())?;
         match started.recv() {
-            Ok(Ok(())) => Ok(Self { stop, nudge, thread: Some(thread), folder }),
+            Ok(Ok(())) => Ok(Self {
+                stop,
+                nudge,
+                thread: Some(thread),
+                folder,
+            }),
             Ok(Err(e)) => Err(e),
             Err(_) => Err("the folder service stopped while starting".into()),
         }
@@ -162,7 +175,11 @@ impl Drive {
     fn check(&self, op: Op) -> Result<Plan, String> {
         let scope = self.scope();
         let provider = self.locked()?;
-        let guard = Guard { store: provider.store(), drive: self.drive_id, scope: scope.as_deref() };
+        let guard = Guard {
+            store: provider.store(),
+            drive: self.drive_id,
+            scope: scope.as_deref(),
+        };
         guard.check(op).map_err(|e| self.fail(e))
     }
 
@@ -170,23 +187,39 @@ impl Drive {
     fn send(&self, op: Op) -> Result<Option<Entry>, String> {
         let plan = self.check(op)?;
         // The lock is not held during the network call.
-        let done = self.runtime.block_on(plan.run(&mut self.graph.clone())).map_err(|e| self.fail(e))?;
+        let done = self
+            .runtime
+            .block_on(plan.run(&mut self.graph.clone()))
+            .map_err(|e| self.fail(e))?;
         let scope = self.scope();
         let provider = self.locked()?;
-        let guard = Guard { store: provider.store(), drive: self.drive_id, scope: scope.as_deref() };
-        let Some(item) = guard.record(done).map_err(|e| self.fail(e))? else { return Ok(None) };
+        let guard = Guard {
+            store: provider.store(),
+            drive: self.drive_id,
+            scope: scope.as_deref(),
+        };
+        let Some(item) = guard.record(done).map_err(|e| self.fail(e))? else {
+            return Ok(None);
+        };
         let item = provider.item(&item.id).map_err(|e| e.to_string())?;
         Ok(item.map(entry_of))
     }
 
     fn write(&self, action: &'static str, op: Op) -> Result<Entry, String> {
         let entry = self.send(op)?.ok_or("the item is not visible")?;
-        (self.on_event)(Event::Sent { action, what: entry.name.clone() });
+        (self.on_event)(Event::Sent {
+            action,
+            what: entry.name.clone(),
+        });
         Ok(entry)
     }
 
     fn name_of(&self, id: &str) -> String {
-        let name = self.locked().ok().and_then(|p| p.item(id).ok().flatten()).map(|item| item.name);
+        let name = self
+            .locked()
+            .ok()
+            .and_then(|p| p.item(id).ok().flatten())
+            .map(|item| item.name);
         name.unwrap_or_else(|| id.to_owned())
     }
 }
@@ -208,7 +241,9 @@ impl Source for Drive {
 
     fn read(&self, file_id: &str, offset: u64, len: u64) -> Result<Vec<u8>, String> {
         // Called from one of Windows' threads, never from the runtime's.
-        self.runtime.block_on(self.graph.download_range(file_id, offset, len)).map_err(|e| e.to_string())
+        self.runtime
+            .block_on(self.graph.download_range(file_id, offset, len))
+            .map_err(|e| e.to_string())
     }
 
     fn check_delete(&self, id: &str) -> Result<(), String> {
@@ -223,27 +258,56 @@ impl Source for Drive {
     }
 
     fn check_move(&self, id: &str, parent_id: &str, name: &str) -> Result<(), String> {
-        self.check(Op::Move { id: id.to_owned(), parent: parent_id.to_owned(), name: name.to_owned() }).map(|_| ())
+        self.check(Op::Move {
+            id: id.to_owned(),
+            parent: parent_id.to_owned(),
+            name: name.to_owned(),
+        })
+        .map(|_| ())
     }
 
     fn move_item(&self, id: &str, parent_id: &str, name: &str) -> Result<(), String> {
-        self.send(Op::Move { id: id.to_owned(), parent: parent_id.to_owned(), name: name.to_owned() })?;
-        (self.on_event)(Event::Sent { action: "move", what: name.to_owned() });
+        self.send(Op::Move {
+            id: id.to_owned(),
+            parent: parent_id.to_owned(),
+            name: name.to_owned(),
+        })?;
+        (self.on_event)(Event::Sent {
+            action: "move",
+            what: name.to_owned(),
+        });
         Ok(())
     }
 
     fn create_folder(&self, parent_id: &str, name: &str) -> Result<Entry, String> {
-        self.write("create_folder", Op::CreateFolder { parent: parent_id.to_owned(), name: name.to_owned() })
+        self.write(
+            "create_folder",
+            Op::CreateFolder {
+                parent: parent_id.to_owned(),
+                name: name.to_owned(),
+            },
+        )
     }
 
     fn create_file(&self, parent_id: &str, name: &str, content: &Path) -> Result<Entry, String> {
-        let op = Op::CreateFile { parent: parent_id.to_owned(), name: name.to_owned(), src: content.to_owned() };
+        let op = Op::CreateFile {
+            parent: parent_id.to_owned(),
+            name: name.to_owned(),
+            src: content.to_owned(),
+        };
         self.write("create_file", op)
     }
 
     fn replace(&self, id: &str, _version: &str, content: &Path) -> Result<Entry, String> {
         // The guard requires the version the database knows to still be OneDrive's.
-        self.write("replace", Op::Replace { id: id.to_owned(), src: content.to_owned(), base: None })
+        self.write(
+            "replace",
+            Op::Replace {
+                id: id.to_owned(),
+                src: content.to_owned(),
+                base: None,
+            },
+        )
     }
 
     fn refused(&self, action: &str, what: &str, reason: &str) {
@@ -252,7 +316,11 @@ impl Source for Drive {
         if code != "ignored" {
             bd_ffi::append_refusal(&self.data_dir.join(bd_ffi::REFUSALS_FILE), action, what, code, reason);
         }
-        (self.on_event)(Event::Refused { action: action.to_owned(), what: what.to_owned(), reason: reason.to_owned() });
+        (self.on_event)(Event::Refused {
+            action: action.to_owned(),
+            what: what.to_owned(),
+            reason: reason.to_owned(),
+        });
     }
 }
 
@@ -287,9 +355,14 @@ fn presentation(account: &str, icon: &str) -> Presentation {
 fn folder_at(provider: &Provider, drive_id: i64, root_id: &str, path: &str) -> Result<String, String> {
     let mut id = root_id.to_owned();
     for segment in path.split(['/', '\\']).filter(|s| !s.is_empty()) {
-        let child = provider.store().remote_child(drive_id, &id, segment).map_err(|e| e.to_string())?;
+        let child = provider
+            .store()
+            .remote_child(drive_id, &id, segment)
+            .map_err(|e| e.to_string())?;
         let child = child.filter(|c| c.is_folder && !c.deleted);
-        id = child.ok_or_else(|| format!("the folder “{path}” does not exist in OneDrive"))?.id;
+        id = child
+            .ok_or_else(|| format!("the folder “{path}” does not exist in OneDrive"))?
+            .id;
     }
     if id == root_id {
         return Err("the write folder cannot be the whole OneDrive".into());
@@ -310,7 +383,9 @@ fn prepare(config: &Config) -> Result<(Arc<Drive>, bd_cloudfiles::Mount, Store, 
     let store = Store::open(&db).map_err(|e| e.to_string())?;
     let (drive_id, account) = signed_in(&store)?;
     let provider = Provider::new(store, drive_id);
-    let root = provider.root().map_err(|_| "the OneDrive has not been read yet".to_string())?;
+    let root = provider
+        .root()
+        .map_err(|_| "the OneDrive has not been read yet".to_string())?;
     let fixed = match &config.write_folder {
         WriteFolder::Path(path) => Some(folder_at(&provider, drive_id, &root.id, path)?),
         _ => None,
@@ -329,8 +404,13 @@ fn prepare(config: &Config) -> Result<(Arc<Drive>, bd_cloudfiles::Mount, Store, 
         on_event: config.on_event.clone(),
         last_code: Mutex::new("internal"),
     });
-    let mounted = bd_cloudfiles::mount(&config.folder, &presentation(&account, &config.icon), &root.id, drive.clone())
-        .map_err(|e| e.to_string())?;
+    let mounted = bd_cloudfiles::mount(
+        &config.folder,
+        &presentation(&account, &config.icon),
+        &root.id,
+        drive.clone(),
+    )
+    .map_err(|e| e.to_string())?;
     // A second connection records OneDrive's changes while the first answers Windows.
     let updates = Store::open(&db).map_err(|e| e.to_string())?;
     Ok((drive, mounted, updates, graph, drive_id))
@@ -387,8 +467,12 @@ async fn serve(
 
 /// Is a folder registered with Windows for the signed-in account?
 pub fn is_registered(data_dir: &Path) -> bool {
-    let Ok(store) = Store::open(&data_dir.join("state.db")) else { return false };
-    let Ok((_, account)) = signed_in(&store) else { return false };
+    let Ok(store) = Store::open(&data_dir.join("state.db")) else {
+        return false;
+    };
+    let Ok((_, account)) = signed_in(&store) else {
+        return false;
+    };
     bd_cloudfiles::is_registered(&presentation(&account, "")).unwrap_or(false)
 }
 

@@ -28,10 +28,18 @@ impl Harness {
         let trash = tmp.path().join("trash");
         std::fs::create_dir_all(&root).unwrap();
         let store = Store::open_in_memory().unwrap();
-        let acc = store.upsert_account(AccountKind::Personal, None, "test@example.invalid").unwrap();
+        let acc = store
+            .upsert_account(AccountKind::Personal, None, "test@example.invalid")
+            .unwrap();
         let drive = store.upsert_drive(acc, "drive").unwrap();
         let engine = Engine::new(store, MemoryDrive::new().page_size(7), drive, &root, &trash, "PC");
-        Self { _tmp: tmp, root, trash, engine, clock: 0 }
+        Self {
+            _tmp: tmp,
+            root,
+            trash,
+            engine,
+            clock: 0,
+        }
     }
 
     fn remote(&mut self) -> &mut MemoryDrive {
@@ -45,7 +53,12 @@ impl Harness {
         std::fs::write(&path, content).unwrap();
         self.clock += 1;
         let t = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000 + self.clock * 10);
-        std::fs::File::options().write(true).open(&path).unwrap().set_modified(t).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(t)
+            .unwrap();
     }
 
     fn local_tree(&self) -> Tree {
@@ -53,7 +66,11 @@ impl Harness {
             for e in std::fs::read_dir(dir).unwrap() {
                 let e = e.unwrap();
                 let name = e.file_name().into_string().unwrap();
-                let rel = if prefix.is_empty() { name.clone() } else { format!("{prefix}/{name}") };
+                let rel = if prefix.is_empty() {
+                    name.clone()
+                } else {
+                    format!("{prefix}/{name}")
+                };
                 if e.file_type().unwrap().is_dir() {
                     out.insert(rel.clone(), None);
                     walk(&e.path(), &rel, out);
@@ -77,7 +94,10 @@ impl Harness {
     async fn sync_once(&mut self) -> SyncReport {
         match self.engine.sync_once().await {
             Ok(r) => r,
-            Err(e) => panic!("engine error: {e}\npending:\n  {}", self.engine.pending().unwrap().join("\n  ")),
+            Err(e) => panic!(
+                "engine error: {e}\npending:\n  {}",
+                self.engine.pending().unwrap().join("\n  ")
+            ),
         }
     }
 
@@ -174,7 +194,10 @@ async fn remote_changes_come_down_and_deletions_go_to_trash() {
     let r = h.sync().await;
     assert_eq!(r.deleted_local, 1);
     h.assert_same();
-    assert!(h.trash_contents().contains(&b"v2".to_vec()), "the removed file is in the trash");
+    assert!(
+        h.trash_contents().contains(&b"v2".to_vec()),
+        "the removed file is in the trash"
+    );
 }
 
 #[tokio::test]
@@ -199,7 +222,10 @@ async fn edits_on_both_sides_keep_both_versions() {
     h.assert_same();
     let tree = h.local_tree();
     assert_eq!(tree["rapport.docx"].as_deref(), Some(&b"server version"[..]));
-    assert_eq!(tree["rapport (conflict PC).docx"].as_deref(), Some(&b"version locale"[..]));
+    assert_eq!(
+        tree["rapport (conflict PC).docx"].as_deref(),
+        Some(&b"version locale"[..])
+    );
 }
 
 #[tokio::test]
@@ -313,9 +339,16 @@ async fn local_rename_is_one_move_and_keeps_the_remote_identity() {
 
     std::fs::rename(h.root.join("Docs/a.txt"), h.root.join("Archives/b.txt")).unwrap();
     let r = h.sync().await;
-    assert_eq!((r.moved_remote, r.uploaded, r.deleted_remote, r.downloaded), (1, 0, 0, 0));
+    assert_eq!(
+        (r.moved_remote, r.uploaded, r.deleted_remote, r.downloaded),
+        (1, 0, 0, 0)
+    );
     h.assert_same();
-    assert_eq!(h.remote().id_at("Archives/b.txt").as_deref(), Some(a.as_str()), "same item on the server");
+    assert_eq!(
+        h.remote().id_at("Archives/b.txt").as_deref(),
+        Some(a.as_str()),
+        "same item on the server"
+    );
 }
 
 #[tokio::test]
@@ -329,7 +362,10 @@ async fn local_folder_rename_moves_the_whole_tree_without_transfer() {
     std::fs::rename(h.root.join("Docs"), h.root.join("Papiers")).unwrap();
     let r = h.sync().await;
     assert_eq!(r.moved_remote, 1, "a single move for the whole folder");
-    assert_eq!((r.uploaded, r.downloaded, r.deleted_remote, r.folders_created_remote), (0, 0, 0, 0));
+    assert_eq!(
+        (r.uploaded, r.downloaded, r.deleted_remote, r.folders_created_remote),
+        (0, 0, 0, 0)
+    );
     h.assert_same();
     assert_eq!(h.remote().id_at("Papiers").as_deref(), Some(docs.as_str()));
     assert_eq!(h.remote().id_at("Papiers/Sous/gros.bin").as_deref(), Some(big.as_str()));
@@ -348,7 +384,11 @@ async fn file_moved_into_a_new_folder_of_the_same_name_keeps_its_identity() {
     let r = h.sync().await;
     assert_eq!((r.uploaded, r.deleted_remote, r.downloaded, r.conflicts), (0, 0, 0, 0));
     h.assert_same();
-    assert_eq!(h.remote().id_at("Projet/Projet").as_deref(), Some(projet.as_str()), "same item on the server");
+    assert_eq!(
+        h.remote().id_at("Projet/Projet").as_deref(),
+        Some(projet.as_str()),
+        "same item on the server"
+    );
 }
 
 #[tokio::test]
@@ -361,7 +401,10 @@ async fn folder_renamed_then_replaced_by_a_file_is_still_one_move() {
     std::fs::rename(h.root.join("Docs"), h.root.join("Papiers")).unwrap();
     std::fs::write(h.root.join("Docs"), b"a file took the name").unwrap();
     let r = h.sync().await;
-    assert_eq!((r.moved_remote, r.uploaded, r.deleted_remote, r.downloaded), (1, 1, 0, 0));
+    assert_eq!(
+        (r.moved_remote, r.uploaded, r.deleted_remote, r.downloaded),
+        (1, 1, 0, 0)
+    );
     h.assert_same();
     assert_eq!(h.remote().id_at("Papiers").as_deref(), Some(docs.as_str()));
     assert_eq!(h.remote().id_at("Papiers/gros.bin").as_deref(), Some(big.as_str()));
@@ -379,7 +422,11 @@ async fn unrecognised_rename_uploads_the_new_copy_before_deleting_the_old_one() 
     h.remote().log.clear();
     let r = h.sync().await;
     assert_eq!((r.uploaded, r.deleted_remote), (1, 1));
-    assert_eq!(h.remote().log, vec!["upload z.txt", "delete a.txt"], "envoyer d'abord, supprimer ensuite");
+    assert_eq!(
+        h.remote().log,
+        vec!["upload z.txt", "delete a.txt"],
+        "envoyer d'abord, supprimer ensuite"
+    );
     h.assert_same();
 }
 
@@ -399,11 +446,23 @@ async fn names_refused_by_onedrive_are_reported_and_left_alone() {
     std::fs::write(h.root.join("bon.txt"), b"celui-ci part").unwrap();
     let r = h.sync().await;
 
-    assert_eq!((r.uploaded, r.folders_created_remote, r.deleted_local, r.conflicts), (1, 0, 0, 0));
-    let blocked: Vec<String> = h.engine.blocked().iter().map(|(p, why)| format!("{p} : {why}")).collect();
+    assert_eq!(
+        (r.uploaded, r.folders_created_remote, r.deleted_local, r.conflicts),
+        (1, 0, 0, 0)
+    );
+    let blocked: Vec<String> = h
+        .engine
+        .blocked()
+        .iter()
+        .map(|(p, why)| format!("{p} : {why}"))
+        .collect();
     assert_eq!(
         blocked,
-        vec!["CON : reserved name", "fin. : trailing dot in the name", "quoi?.txt : character “?” not allowed"]
+        vec![
+            "CON : reserved name",
+            "fin. : trailing dot in the name",
+            "quoi?.txt : character “?” not allowed"
+        ]
     );
     assert_eq!(keys(&h.engine.remote.snapshot()), vec!["bon.txt", "ok.txt"]);
     // Nothing was renamed or moved on disk.
@@ -416,7 +475,10 @@ async fn names_refused_by_onedrive_are_reported_and_left_alone() {
     std::fs::rename(h.root.join("CON"), h.root.join("Console")).unwrap();
     let r = h.sync().await;
     assert_eq!((r.uploaded, r.folders_created_remote, r.blocked), (2, 1, 1));
-    assert_eq!(keys(&h.engine.remote.snapshot()), vec!["Console", "Console/dedans.txt", "bon.txt", "ok.txt", "quoi.txt"]);
+    assert_eq!(
+        keys(&h.engine.remote.snapshot()),
+        vec!["Console", "Console/dedans.txt", "bon.txt", "ok.txt", "quoi.txt"]
+    );
 }
 
 // Windows itself refuses to create these names: the case only arises on Unix.
@@ -430,7 +492,11 @@ async fn renaming_to_a_refused_name_keeps_the_server_copy() {
     std::fs::rename(h.root.join("a.txt"), h.root.join("a:b.txt")).unwrap();
     let r = h.sync().await;
     assert_eq!((r.moved_remote, r.deleted_remote, r.uploaded, r.blocked), (0, 0, 0, 1));
-    assert_eq!(h.remote().id_at("a.txt").as_deref(), Some(a.as_str()), "the server keeps the old name");
+    assert_eq!(
+        h.remote().id_at("a.txt").as_deref(),
+        Some(a.as_str()),
+        "the server keeps the old name"
+    );
     assert!(h.root.join("a:b.txt").exists());
 
     std::fs::rename(h.root.join("a:b.txt"), h.root.join("b.txt")).unwrap();
@@ -465,7 +531,10 @@ async fn preview_describes_the_sync_and_changes_nothing() {
     let mut h = Harness::new();
     let docs = h.remote().put_folder(ROOT, "Docs").unwrap();
     let keep = h.remote().put_file(&docs, "garde.txt", b"inchange").unwrap();
-    let gone = h.remote().put_file(&docs, "part.txt", b"will be deleted there").unwrap();
+    let gone = h
+        .remote()
+        .put_file(&docs, "part.txt", b"will be deleted there")
+        .unwrap();
     let edited = h.remote().put_file(&docs, "modif.txt", b"v1").unwrap();
     h.remote().put_file(ROOT, "renomme.txt", b"change de nom ici").unwrap();
     h.remote().put_file(ROOT, "efface.txt", b"efface ici").unwrap();
@@ -504,7 +573,15 @@ async fn preview_describes_the_sync_and_changes_nothing() {
     // The real sync then does what the preview announced.
     let r = h.sync().await;
     assert_eq!(
-        (r.downloaded, r.uploaded, r.moved_remote, r.deleted_local, r.deleted_remote, r.conflicts, r.blocked),
+        (
+            r.downloaded,
+            r.uploaded,
+            r.moved_remote,
+            r.deleted_local,
+            r.deleted_remote,
+            r.conflicts,
+            r.blocked
+        ),
         (2, 1, 1, 1, 1, 0, 1)
     );
     let again = h.engine.preview().await.unwrap();
@@ -581,8 +658,17 @@ async fn accented_names_match_whatever_their_unicode_form() {
     let plan = h.engine.preview().await.unwrap();
     assert_eq!(plan.count(Kind::Compare), 1, "{:?}", plan.totals);
     assert_eq!(plan.count(Kind::Upload), 1);
-    assert_eq!(plan.samples[&Kind::Upload], vec!["Vid\u{e9}os/nouveau clich\u{e9}.jpg"], "sent in the server's form");
-    assert_eq!(plan.totals.len(), 2, "no folder to create and no download: {:?}", plan.totals);
+    assert_eq!(
+        plan.samples[&Kind::Upload],
+        vec!["Vid\u{e9}os/nouveau clich\u{e9}.jpg"],
+        "sent in the server's form"
+    );
+    assert_eq!(
+        plan.totals.len(),
+        2,
+        "no folder to create and no download: {:?}",
+        plan.totals
+    );
 }
 
 #[tokio::test]
@@ -594,7 +680,11 @@ async fn ignored_files_already_recorded_are_dropped_too() {
     std::fs::write(h.root.join("marqueur"), b"interne").unwrap();
     h.engine.preview().await.unwrap();
     // … then recognised as a file to ignore.
-    std::fs::rename(h.root.join("marqueur"), h.root.join(".849C9593-D756-4E56-8D6E-42412F2A707B")).unwrap();
+    std::fs::rename(
+        h.root.join("marqueur"),
+        h.root.join(".849C9593-D756-4E56-8D6E-42412F2A707B"),
+    )
+    .unwrap();
     let plan = h.engine.preview().await.unwrap();
     assert_eq!(plan.count(Kind::Upload), 0, "{:?}", plan.samples);
     let r = h.sync().await;
@@ -614,22 +704,40 @@ async fn onenote_notebooks_are_left_to_onenote() {
     // The official client left a shortcut in place of the notebook.
     std::fs::create_dir(h.root.join("Documents")).unwrap();
     std::fs::write(h.root.join("Documents/Mon carnet.url"), b"[InternetShortcut]").unwrap();
-    std::fs::write(h.root.join("Documents/autre.url"), b"[InternetShortcut] un vrai raccourci").unwrap();
+    std::fs::write(
+        h.root.join("Documents/autre.url"),
+        b"[InternetShortcut] un vrai raccourci",
+    )
+    .unwrap();
     let remote_before = h.engine.remote.snapshot();
 
     // Preview of a folder already in place: only real differences are announced.
     let plan = h.engine.preview().await.unwrap();
-    assert_eq!(plan.count(bd_sync::Kind::Download), 1, "lettre.txt seulement : {:?}", plan.samples);
+    assert_eq!(
+        plan.count(bd_sync::Kind::Download),
+        1,
+        "lettre.txt seulement : {:?}",
+        plan.samples
+    );
     assert_eq!(plan.samples[&bd_sync::Kind::Upload], vec!["Documents/autre.url"]);
     assert_eq!(plan.count(bd_sync::Kind::FolderLocal), 0, "{:?}", plan.samples);
 
     let r = h.sync().await;
-    assert_eq!((r.downloaded, r.uploaded, r.folders_created_local, r.deleted_remote), (1, 1, 0, 0));
-    assert!(!h.root.join("Documents/Mon carnet").exists(), "the notebook is not copied as a folder");
+    assert_eq!(
+        (r.downloaded, r.uploaded, r.folders_created_local, r.deleted_remote),
+        (1, 1, 0, 0)
+    );
+    assert!(
+        !h.root.join("Documents/Mon carnet").exists(),
+        "the notebook is not copied as a folder"
+    );
     assert!(h.root.join("Documents/Mon carnet.url").exists());
     // Server side: the notebook is intact, and its shortcut was not sent.
     let mut expected = remote_before;
-    expected.insert("Documents/autre.url".into(), Some(b"[InternetShortcut] un vrai raccourci".to_vec()));
+    expected.insert(
+        "Documents/autre.url".into(),
+        Some(b"[InternetShortcut] un vrai raccourci".to_vec()),
+    );
     assert_eq!(h.engine.remote.snapshot(), expected);
 
     // Stable: a new section in the notebook triggers nothing either.
@@ -828,7 +936,11 @@ async fn run_seed(seed: u64) {
         let ops = 1 + rng.below(8);
         for _ in 0..ops {
             if std::env::var("BD_TRACE").is_ok() {
-                eprintln!("  tour {round}\n    local   {:?}\n    distant {:?}", describe(&h.local_tree()), describe(&h.engine.remote.snapshot()));
+                eprintln!(
+                    "  tour {round}\n    local   {:?}\n    distant {:?}",
+                    describe(&h.local_tree()),
+                    describe(&h.engine.remote.snapshot())
+                );
             }
             if rng.below(2) == 0 {
                 mutate_local(&mut h, &mut rng, &mut counter);
@@ -846,9 +958,17 @@ async fn run_seed(seed: u64) {
         let local = h.local_tree();
         let remote = h.engine.remote.snapshot();
         if std::env::var("BD_TRACE").is_ok() {
-            eprintln!("  after sync\n    local  {:?}\n    remote {:?}", describe(&local), describe(&remote));
+            eprintln!(
+                "  after sync\n    local  {:?}\n    remote {:?}",
+                describe(&local),
+                describe(&remote)
+            );
         }
-        assert_eq!(describe(&local), describe(&remote), "seed {seed}, round {round}: the trees diverge");
+        assert_eq!(
+            describe(&local),
+            describe(&remote),
+            "seed {seed}, round {round}: the trees diverge"
+        );
         let after = contents(&remote);
         for c in &fresh {
             assert!(
@@ -863,7 +983,10 @@ async fn run_seed(seed: u64) {
 
 #[tokio::test]
 async fn random_edits_on_both_sides_always_converge_without_losing_content() {
-    let seeds: u64 = std::env::var("BD_SEEDS").ok().and_then(|s| s.parse().ok()).unwrap_or(300);
+    let seeds: u64 = std::env::var("BD_SEEDS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(300);
     let first: u64 = std::env::var("BD_SEED").ok().and_then(|s| s.parse().ok()).unwrap_or(0);
     for seed in first..first + seeds {
         eprintln!("graine {seed}");
@@ -876,7 +999,10 @@ fn describe(t: &Tree) -> Vec<String> {
     t.iter()
         .map(|(k, v)| match v {
             None => format!("{k}/"),
-            Some(c) => format!("{k}={}", String::from_utf8_lossy(c).chars().take(22).collect::<String>()),
+            Some(c) => format!(
+                "{k}={}",
+                String::from_utf8_lossy(c).chars().take(22).collect::<String>()
+            ),
         })
         .collect()
 }
@@ -885,7 +1011,10 @@ fn describe(t: &Tree) -> Vec<String> {
 #[ignore]
 #[tokio::test]
 async fn big_flat_folder_preview_timing() {
-    let n: usize = std::env::var("BD_FLAT").ok().and_then(|s| s.parse().ok()).unwrap_or(20_000);
+    let n: usize = std::env::var("BD_FLAT")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(20_000);
     let mut h = Harness::new();
     let photos = h.remote().put_folder(ROOT, "Pellicule").unwrap();
     std::fs::create_dir(h.root.join("Pellicule")).unwrap();
@@ -896,7 +1025,10 @@ async fn big_flat_folder_preview_timing() {
     }
     let t = std::time::Instant::now();
     let plan = h.engine.preview().await.unwrap();
-    eprintln!("preview of {n} files in a single folder: {:.2} s", t.elapsed().as_secs_f64());
+    eprintln!(
+        "preview of {n} files in a single folder: {:.2} s",
+        t.elapsed().as_secs_f64()
+    );
     assert_eq!(plan.count(bd_sync::Kind::Compare), n as u64);
     let t = std::time::Instant::now();
     h.sync().await;

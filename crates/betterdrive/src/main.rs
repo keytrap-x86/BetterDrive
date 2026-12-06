@@ -16,11 +16,7 @@ use clap::{Parser, Subcommand};
 mod mount;
 
 #[derive(Parser)]
-#[command(
-    name = "betterdrive",
-    version,
-    about = "Prototype of the BetterDrive sync core"
-)]
+#[command(name = "betterdrive", version, about = "Prototype of the BetterDrive sync core")]
 struct Cli {
     /// Data folder (state database, token). Default: the user's data folder.
     #[arg(long, global = true, env = "BETTERDRIVE_DATA_DIR")]
@@ -107,9 +103,7 @@ impl PeakRss {
         p
     }
     fn sample(&mut self) -> usize {
-        let now = memory_stats::memory_stats()
-            .map(|m| m.physical_mem)
-            .unwrap_or(0);
+        let now = memory_stats::memory_stats().map(|m| m.physical_mem).unwrap_or(0);
         self.0 = self.0.max(now);
         now
     }
@@ -146,12 +140,7 @@ async fn run_scan(
         let now = rss.sample();
         if last_print.elapsed().as_secs() >= 2 {
             last_print = Instant::now();
-            eprintln!(
-                "  {} pages, {} items, memory {:.0} MB",
-                s.pages,
-                s.upserted,
-                mb(now)
-            );
+            eprintln!("  {} pages, {} items, memory {:.0} MB", s.pages, s.upserted, mb(now));
         }
     })
     .await?;
@@ -184,10 +173,7 @@ async fn run_scan(
         scan.upserted as f64 / secs.max(0.001)
     );
     println!("Peak memory      : {:.0} MB", rss.peak_mb());
-    println!(
-        "Database on disk : {:.0} MB",
-        db_size as f64 / (1024.0 * 1024.0)
-    );
+    println!("Database on disk : {:.0} MB", db_size as f64 / (1024.0 * 1024.0));
     Ok(())
 }
 
@@ -206,10 +192,7 @@ async fn main() -> Result<()> {
         Command::Login { client_id } => {
             let auth = Authenticator::new(&token_path);
             let code = auth.begin_device_login(client_id, DEFAULT_SCOPES).await?;
-            println!(
-                "Open {} and enter the code {}",
-                code.verification_uri, code.user_code
-            );
+            println!("Open {} and enter the code {}", code.verification_uri, code.user_code);
             println!("Waiting for confirmation…");
             auth.finish_device_login(client_id, &code).await?;
             let graph = GraphClient::new(Arc::new(auth))?;
@@ -217,18 +200,11 @@ async fn main() -> Result<()> {
             let store = Store::open(&db_path)?;
             let acc = store.upsert_account(info.kind, None, &info.owner)?;
             store.upsert_drive(acc, &info.id)?;
-            println!(
-                "Signed in: {} ({} account)",
-                info.owner,
-                kind_label(info.kind)
-            );
+            println!("Signed in: {} ({} account)", info.owner, kind_label(info.kind));
         }
         Command::Logout => {
             Authenticator::new(&token_path).logout()?;
-            println!(
-                "Account forgotten. The state database is kept in {}",
-                dir.display()
-            );
+            println!("Account forgotten. The state database is kept in {}", dir.display());
         }
         Command::Scan { page_size } => {
             let auth = Authenticator::new(&token_path);
@@ -251,24 +227,11 @@ async fn main() -> Result<()> {
             let store = Store::open(&db_path)?;
             let acc = store.upsert_account(info.kind, None, &info.owner)?;
             let drive = store.upsert_drive(acc, &info.id)?;
-            eprintln!(
-                "Reading the OneDrive of {} and {}…",
-                info.owner,
-                folder.display()
-            );
-            eprintln!(
-                "Preview only: nothing will be changed, neither on OneDrive nor in the folder."
-            );
+            eprintln!("Reading the OneDrive of {} and {}…", info.owner, folder.display());
+            eprintln!("Preview only: nothing will be changed, neither on OneDrive nor in the folder.");
             let start = Instant::now();
             // ReadOnly refuses every write to Graph, whatever the engine does.
-            let mut engine = Engine::new(
-                store,
-                ReadOnly(graph),
-                drive,
-                folder,
-                dir.join("trash"),
-                "preview",
-            );
+            let mut engine = Engine::new(store, ReadOnly(graph), drive, folder, dir.join("trash"), "preview");
             let plan = engine.preview().await?;
             print_plan(&plan);
             // Outside Linux this is the memory at the end of the run, not the exact peak.
@@ -289,7 +252,9 @@ async fn main() -> Result<()> {
         Command::Mount { folder, write_folder } => {
             let folder = match folder {
                 Some(folder) => folder.clone(),
-                None => dirs::home_dir().context("the user's folder was not found")?.join("BetterDrive"),
+                None => dirs::home_dir()
+                    .context("the user's folder was not found")?
+                    .join("BetterDrive"),
             };
             mount::run(&dir, &folder, write_folder.as_deref()).await?;
         }
@@ -297,9 +262,7 @@ async fn main() -> Result<()> {
         Command::Unmount => mount::unmount(&dir)?,
         #[cfg(not(windows))]
         Command::Mount { .. } | Command::Unmount => {
-            anyhow::bail!(
-                "this command exists on Windows only (on macOS, use the BetterDrive app)"
-            );
+            anyhow::bail!("this command exists on Windows only (on macOS, use the BetterDrive app)");
         }
         Command::Status => {
             let store = Store::open(&db_path)?;
@@ -329,8 +292,7 @@ async fn main() -> Result<()> {
             let bench_db = dir.join(format!("bench-{}.db", std::process::id()));
             {
                 let mut store = Store::open(&bench_db)?;
-                let acc =
-                    store.upsert_account(AccountKind::Business, None, "bench@example.invalid")?;
+                let acc = store.upsert_account(AccountKind::Business, None, "bench@example.invalid")?;
                 let drive = store.upsert_drive(acc, "bench")?;
                 let mut fake = FakeDrive::new(*items);
                 eprintln!("Fake drive of {items} items, without a network…");
@@ -370,14 +332,8 @@ fn print_plan(plan: &Plan) {
             Kind::TrashLocal,
             "Deleted on OneDrive, would go to the BetterDrive trash",
         ),
-        (
-            Kind::DeleteRemote,
-            "Deleted here, would go to the OneDrive recycle bin",
-        ),
-        (
-            Kind::Conflict,
-            "Modified on both sides, both versions would be kept",
-        ),
+        (Kind::DeleteRemote, "Deleted here, would go to the OneDrive recycle bin"),
+        (Kind::Conflict, "Modified on both sides, both versions would be kept"),
     ];
     for (kind, label) in labels {
         let Some(t) = plan.totals.get(&kind) else {
@@ -406,10 +362,7 @@ fn print_plan(plan: &Plan) {
         }
     }
     if !plan.blocked.is_empty() {
-        println!(
-            "Names refused by OneDrive, left as they are: {}",
-            plan.blocked.len()
-        );
+        println!("Names refused by OneDrive, left as they are: {}", plan.blocked.len());
         for (path, why) in plan.blocked.iter().take(50) {
             println!("    {path}: {why}");
         }

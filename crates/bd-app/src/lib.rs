@@ -16,8 +16,8 @@ use futures::channel::mpsc::{unbounded, UnboundedSender};
 use futures::StreamExt as _;
 use gpui_kit::component::{Theme, ThemeMode, TitleBar};
 use gpui_kit::{
-    actions, px, rgb, size, AnyWindowHandle, App, AppContext as _, AssetSource, AsyncApp, Bounds,
-    Entity, Global, KeyBinding, Menu, MenuItem, SharedString, Window, WindowBounds, WindowOptions,
+    actions, px, rgb, size, AnyWindowHandle, App, AppContext as _, AssetSource, AsyncApp, Bounds, Entity, Global,
+    KeyBinding, Menu, MenuItem, SharedString, Window, WindowBounds, WindowOptions,
 };
 use rust_i18n::t;
 
@@ -114,10 +114,7 @@ fn show_window(cx: &mut App) {
     let shell = cx.global::<Shell>();
     let state = shell.state.clone();
     if let Some(window) = shell.window {
-        if window
-            .update(cx, |_, window, _| window.activate_window())
-            .is_ok()
-        {
+        if window.update(cx, |_, window, _| window.activate_window()).is_ok() {
             cx.activate(true);
             return;
         }
@@ -131,9 +128,7 @@ fn show_window(cx: &mut App) {
         window_min_size: Some(size(px(480.), px(420.))),
         ..TitleBar::window_options()
     };
-    let opened = gpui_kit::open_window(options, cx, |window, cx| {
-        cx.new(|cx| MainView::new(state, window, cx))
-    });
+    let opened = gpui_kit::open_window(options, cx, |window, cx| cx.new(|cx| MainView::new(state, window, cx)));
     match opened {
         Ok((window, _)) => {
             cx.global_mut::<Shell>().window = Some(window);
@@ -157,10 +152,7 @@ pub fn run(host: Arc<dyn Host>, demo: bool) {
                 AppState::new(host.clone(), cx)
             }
         });
-        cx.set_global(Shell {
-            state,
-            window: None,
-        });
+        cx.set_global(Shell { state, window: None });
 
         let (sender, mut receiver) = unbounded();
         let _ = COMMANDS.set(sender);

@@ -148,11 +148,7 @@ impl GraphClient {
     /// `Retry-After`), and maps the error statuses the engine cares about.
     /// `build` is called again for each attempt; `auth` is `false` for
     /// pre-authenticated URLs (upload sessions), which must not get the token.
-    async fn send(
-        &self,
-        auth: bool,
-        build: impl Fn() -> reqwest::RequestBuilder,
-    ) -> Result<reqwest::Response> {
+    async fn send(&self, auth: bool, build: impl Fn() -> reqwest::RequestBuilder) -> Result<reqwest::Response> {
         let mut refreshed = false;
         let mut backoff = Duration::from_secs(2);
         for attempt in 1..=MAX_ATTEMPTS {
@@ -214,9 +210,7 @@ impl GraphClient {
                 continue;
             }
             if retryable {
-                return Err(GraphError::Throttled {
-                    attempts: MAX_ATTEMPTS,
-                });
+                return Err(GraphError::Throttled { attempts: MAX_ATTEMPTS });
             }
             let body = resp.text().await.unwrap_or_default();
             return Err(GraphError::Status {
@@ -224,9 +218,7 @@ impl GraphClient {
                 body: body.chars().take(500).collect(),
             });
         }
-        Err(GraphError::Throttled {
-            attempts: MAX_ATTEMPTS,
-        })
+        Err(GraphError::Throttled { attempts: MAX_ATTEMPTS })
     }
 
     /// `len` bytes of a file's content from `offset` (fewer at its end).
@@ -257,21 +249,14 @@ impl GraphClient {
     /// what it is (folder, file, OneNote package, shortcut…).
     pub async fn inspect_path(&self, path: &str) -> Result<(serde_json::Value, serde_json::Value)> {
         const FIELDS: &str = "id,name,size,folder,file,package,bundle,remoteItem,specialFolder";
-        let encoded: Vec<String> = path
-            .split('/')
-            .filter(|p| !p.is_empty())
-            .map(encode)
-            .collect();
+        let encoded: Vec<String> = path.split('/').filter(|p| !p.is_empty()).map(encode).collect();
         let base = if encoded.is_empty() {
             format!("{}/root", self.drive_path())
         } else {
             format!("{}/root:/{}:", self.drive_path(), encoded.join("/"))
         };
         let item = serde_json::from_slice(&self.get(&format!("{base}?$select={FIELDS}")).await?)?;
-        let children = match self
-            .get(&format!("{base}/children?$select={FIELDS}&$top=10"))
-            .await
-        {
+        let children = match self.get(&format!("{base}/children?$select={FIELDS}&$top=10")).await {
             Ok(body) => serde_json::from_slice(&body)?,
             Err(e) => serde_json::json!({ "erreur": e.to_string() }),
         };
@@ -284,12 +269,7 @@ impl GraphClient {
 
     /// Address of a child by its name: `/items/{parent}:/{name}:`.
     fn child_url(&self, parent_id: &str, name: &str) -> String {
-        format!(
-            "{}/items/{}:/{}:",
-            self.drive_path(),
-            encode(parent_id),
-            encode(name)
-        )
+        format!("{}/items/{}:/{}:", self.drive_path(), encode(parent_id), encode(name))
     }
 
     async fn item_from(resp: reqwest::Response) -> Result<RemoteItem> {
@@ -379,13 +359,7 @@ impl RemoteDrive for GraphClient {
         let base = self.child_url(parent_id, name);
         if size > self.simple_upload_max {
             return self
-                .upload_session(
-                    format!("{base}/createUploadSession"),
-                    None,
-                    "fail",
-                    src,
-                    size,
-                )
+                .upload_session(format!("{base}/createUploadSession"), None, "fail", src, size)
                 .await;
         }
         let content = bytes::Bytes::from(tokio::fs::read(src).await?);
@@ -440,12 +414,7 @@ impl RemoteDrive for GraphClient {
         Self::item_from(resp).await
     }
 
-    async fn move_item(
-        &mut self,
-        id: &str,
-        new_parent_id: &str,
-        new_name: &str,
-    ) -> Result<RemoteItem> {
+    async fn move_item(&mut self, id: &str, new_parent_id: &str, new_name: &str) -> Result<RemoteItem> {
         let url = self.item_url(id);
         let body = serde_json::json!({
             "name": new_name,
@@ -453,9 +422,7 @@ impl RemoteDrive for GraphClient {
         });
         // No conflictBehavior here: for a move, Graph already refuses by
         // default (409 nameAlreadyExists) if the name is taken at the destination.
-        let resp = self
-            .send(true, || self.http.patch(&url).json(&body))
-            .await?;
+        let resp = self.send(true, || self.http.patch(&url).json(&body)).await?;
         Self::item_from(resp).await
     }
 
