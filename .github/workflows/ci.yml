@@ -86,7 +86,7 @@ jobs:
         shell: pwsh
         run: |
           cargo test --release --target ${{ matrix.target }} -p bd-cloudfiles --test mount --no-run
-          $built = Get-ChildItem target\${{ matrix.target }}\release\deps\mount-*.exe | Select-Object -First 1
+          $built = Get-ChildItem target\${{ matrix.target }}\release -Recurse -Filter mount-*.exe | Select-Object -First 1
           New-Item -ItemType Directory -Force target\arm-test | Out-Null
           Copy-Item $built.FullName target\arm-test\bd-cloudfiles-test-arm64.exe
       - uses: actions/upload-artifact@v4
