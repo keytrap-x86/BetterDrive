@@ -14,10 +14,10 @@ use std::sync::{Arc, OnceLock};
 
 use futures::channel::mpsc::{unbounded, UnboundedSender};
 use futures::StreamExt as _;
-use gpui_kit::component::{Theme, ThemeMode};
+use gpui_kit::component::{Theme, ThemeMode, TitleBar};
 use gpui_kit::{
-    actions, px, size, AnyWindowHandle, App, AppContext as _, AssetSource, AsyncApp, Bounds, Entity, Global, KeyBinding,
-    Menu, MenuItem, SharedString, TitlebarOptions, Window, WindowBounds, WindowOptions,
+    actions, px, rgb, size, AnyWindowHandle, App, AppContext as _, AssetSource, AsyncApp, Bounds,
+    Entity, Global, KeyBinding, Menu, MenuItem, SharedString, Window, WindowBounds, WindowOptions,
 };
 use rust_i18n::t;
 
@@ -49,11 +49,20 @@ pub fn send(command: Command) {
 /// GPUI Kit's icons, plus BetterDrive's own images (`bd/…`).
 struct Assets;
 
+// Icons the window uses beyond the default set of GPUI Kit.
+gpui_kit::assets::icon_assets!(
+    ExtraIcons,
+    [UserRound, Timer, Lock, LockOpen, Power, SunMoon, Languages]
+);
+
 impl AssetSource for Assets {
     fn load(&self, path: &str) -> gpui_kit::Result<Option<Cow<'static, [u8]>>> {
         match path {
             "bd/cloud.svg" => Ok(Some(Cow::Borrowed(include_bytes!("../assets/cloud.svg")))),
-            _ => gpui_kit::assets::Assets.load(path),
+            _ => match ExtraIcons.load(path) {
+                Ok(Some(bytes)) => Ok(Some(bytes)),
+                _ => gpui_kit::assets::Assets.load(path),
+            },
         }
     }
     fn list(&self, path: &str) -> gpui_kit::Result<Vec<SharedString>> {
@@ -75,24 +84,56 @@ pub(crate) fn apply_appearance(appearance: Appearance, window: Option<&mut Windo
         Appearance::Light => Theme::change(ThemeMode::Light, window, cx),
         Appearance::Dark => Theme::change(ThemeMode::Dark, window, cx),
     }
+    apply_brand(cx);
+}
+
+/// BetterDrive's accent (the violet of its icon) on top of the stock theme.
+fn apply_brand(cx: &mut App) {
+    // `Theme::update` keeps the tokens the components paint from in step with the colours.
+    Theme::update(cx, |theme| {
+        let (base, hover, active): (u32, u32, u32) = if theme.is_dark() {
+            (0x8B5CF6, 0x9B72F8, 0x7C3AED)
+        } else {
+            (0x7C3AED, 0x6D28D9, 0x5B21B6)
+        };
+        theme.primary = rgb(base).into();
+        theme.primary_hover = rgb(hover).into();
+        theme.primary_active = rgb(active).into();
+        theme.primary_foreground = gpui_kit::white();
+        theme.button_primary = rgb(base).into();
+        theme.button_primary_hover = rgb(hover).into();
+        theme.button_primary_active = rgb(active).into();
+        theme.button_primary_foreground = gpui_kit::white();
+        theme.ring = rgb(base).into();
+        theme.radius = px(8.);
+        theme.radius_lg = px(12.);
+    });
 }
 
 fn show_window(cx: &mut App) {
     let shell = cx.global::<Shell>();
     let state = shell.state.clone();
     if let Some(window) = shell.window {
-        if window.update(cx, |_, window, _| window.activate_window()).is_ok() {
+        if window
+            .update(cx, |_, window, _| window.activate_window())
+            .is_ok()
+        {
             cx.activate(true);
             return;
         }
     }
     let options = WindowOptions {
-        window_bounds: Some(WindowBounds::Windowed(Bounds::centered(None, size(px(720.), px(760.)), cx))),
-        window_min_size: Some(size(px(620.), px(480.))),
-        titlebar: Some(TitlebarOptions { title: Some("BetterDrive".into()), ..Default::default() }),
-        ..Default::default()
+        window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
+            None,
+            size(px(560.), px(760.)),
+            cx,
+        ))),
+        window_min_size: Some(size(px(480.), px(420.))),
+        ..TitleBar::window_options()
     };
-    let opened = gpui_kit::open_window(options, cx, |window, cx| cx.new(|cx| MainView::new(state, window, cx)));
+    let opened = gpui_kit::open_window(options, cx, |window, cx| {
+        cx.new(|cx| MainView::new(state, window, cx))
+    });
     match opened {
         Ok((window, _)) => {
             cx.global_mut::<Shell>().window = Some(window);
@@ -109,8 +150,17 @@ pub fn run(host: Arc<dyn Host>, demo: bool) {
     app.on_reopen(show_window);
     app.run(move |cx| {
         gpui_kit::init(cx);
-        let state = cx.new(|cx| if demo { AppState::demo(host.clone()) } else { AppState::new(host.clone(), cx) });
-        cx.set_global(Shell { state, window: None });
+        let state = cx.new(|cx| {
+            if demo {
+                AppState::demo(host.clone())
+            } else {
+                AppState::new(host.clone(), cx)
+            }
+        });
+        cx.set_global(Shell {
+            state,
+            window: None,
+        });
 
         let (sender, mut receiver) = unbounded();
         let _ = COMMANDS.set(sender);
@@ -130,7 +180,10 @@ pub fn run(host: Arc<dyn Host>, demo: bool) {
         // App menu and the usual shortcuts.
         cx.on_action(|_: &Quit, cx| cx.quit());
         cx.on_action(|_: &ShowMain, cx| show_window(cx));
-        cx.bind_keys([KeyBinding::new("cmd-q", Quit, None), KeyBinding::new("cmd-0", ShowMain, None)]);
+        cx.bind_keys([
+            KeyBinding::new("cmd-q", Quit, None),
+            KeyBinding::new("cmd-0", ShowMain, None),
+        ]);
         cx.set_menus(vec![Menu::new("BetterDrive").items([
             MenuItem::action(t!("menu.show").into_owned(), ShowMain),
             MenuItem::separator(),

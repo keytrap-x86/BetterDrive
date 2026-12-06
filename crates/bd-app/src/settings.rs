@@ -31,15 +31,21 @@ impl Settings {
     /// Reads the settings of a data folder. Missing or unreadable file: defaults.
     pub fn load(data_dir: &Path) -> Self {
         let path = data_dir.join("settings.json");
-        let mut settings: Settings =
-            std::fs::read(&path).ok().and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or_default();
+        let mut settings: Settings = std::fs::read(&path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default();
         settings.path = Some(path);
         settings
     }
 
     /// Development overrides: `BD_LANG` (en, fr) and `BD_THEME` (light, dark).
     pub fn with_overrides(mut self) -> Self {
-        let parse = |name: &str| std::env::var(name).ok().map(|v| format!("\"{}\"", v.to_ascii_lowercase()));
+        let parse = |name: &str| {
+            std::env::var(name)
+                .ok()
+                .map(|v| format!("\"{}\"", v.to_ascii_lowercase()))
+        };
         if let Some(language) = parse("BD_LANG").and_then(|v| serde_json::from_str(&v).ok()) {
             self.language = language;
         }
@@ -72,7 +78,10 @@ mod tests {
         settings.language = Language::Fr;
         settings.save();
         let again = Settings::load(&dir);
-        assert_eq!((again.appearance, again.language), (Appearance::Dark, Language::Fr));
+        assert_eq!(
+            (again.appearance, again.language),
+            (Appearance::Dark, Language::Fr)
+        );
         std::fs::write(dir.join("settings.json"), b"not json").unwrap();
         assert_eq!(Settings::load(&dir).language, Language::Auto);
         let _ = std::fs::remove_dir_all(&dir);

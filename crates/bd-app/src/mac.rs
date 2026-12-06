@@ -18,7 +18,12 @@ extern "C" {
     fn bd_host_check_updates();
     fn bd_host_login_item(action: i32) -> i32;
     fn bd_host_menu(summary: *const c_char, alert: i32);
-    fn bd_host_menu_labels(show: *const c_char, refresh: *const c_char, updates: *const c_char, quit: *const c_char);
+    fn bd_host_menu_labels(
+        show: *const c_char,
+        refresh: *const c_char,
+        updates: *const c_char,
+        quit: *const c_char,
+    );
     fn bd_host_ready();
     fn free(pointer: *mut c_void);
 }
@@ -29,7 +34,9 @@ fn take(raw: *mut c_char) -> Option<String> {
         return None;
     }
     // SAFETY: Swift returns a valid C string allocated by malloc and hands it over.
-    let text = unsafe { CStr::from_ptr(raw) }.to_string_lossy().into_owned();
+    let text = unsafe { CStr::from_ptr(raw) }
+        .to_string_lossy()
+        .into_owned();
     unsafe { free(raw.cast()) };
     Some(text)
 }
@@ -47,7 +54,9 @@ struct MacHost;
 
 impl Host for MacHost {
     fn data_dir(&self) -> Result<PathBuf, String> {
-        take(unsafe { bd_host_data_dir() }).map(PathBuf::from).ok_or_else(|| t!("error.no_data_dir").into_owned())
+        take(unsafe { bd_host_data_dir() })
+            .map(PathBuf::from)
+            .ok_or_else(|| t!("error.no_data_dir").into_owned())
     }
     fn client_id(&self) -> String {
         info("client_id")
@@ -95,9 +104,20 @@ impl Host for MacHost {
         unsafe { bd_host_menu(summary.as_ptr(), alert as i32) }
     }
     fn set_menu_labels(&self, labels: &MenuLabels) {
-        let (show, refresh, updates, quit) =
-            (c_string(&labels.show), c_string(&labels.refresh), c_string(&labels.updates), c_string(&labels.quit));
-        unsafe { bd_host_menu_labels(show.as_ptr(), refresh.as_ptr(), updates.as_ptr(), quit.as_ptr()) }
+        let (show, refresh, updates, quit) = (
+            c_string(&labels.show),
+            c_string(&labels.refresh),
+            c_string(&labels.updates),
+            c_string(&labels.quit),
+        );
+        unsafe {
+            bd_host_menu_labels(
+                show.as_ptr(),
+                refresh.as_ptr(),
+                updates.as_ptr(),
+                quit.as_ptr(),
+            )
+        }
     }
     fn ready(&self) {
         unsafe { bd_host_ready() }

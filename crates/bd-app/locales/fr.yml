@@ -50,12 +50,12 @@ writes:
   read_only: "Lecture seule partout"
   allowed: "Autorisée dans « %{path} » seulement"
   placeholder: "Chemin du dossier dans OneDrive"
-  allow: "Autoriser l'écriture dans ce dossier"
+  allow: "Autoriser l'écriture"
   make_read_only: "Lecture seule"
 refusals:
   title: "Non envoyé sur OneDrive (%{count})"
   clear: "Effacer la liste"
-  line: "%{time}  Impossible de %{action} « %{what} » : %{reason}"
+  line: "Impossible de %{action} « %{what} » : %{reason}"
 action:
   create_folder: "créer le dossier"
   create_file: "envoyer"
@@ -98,3 +98,13 @@ menu:
   not_connected: "Pas connecté à OneDrive"
   connected: "Connecté à OneDrive"
   up_to_date: "À jour à %{time}"
+hero:
+  connected: "Connecté à OneDrive"
+  not_connected: "Non connecté"
+sync:
+  title: "Actualisation automatique"
+  every: "Toutes les 10 s"
+  every_last: "Toutes les 10 s. Dernière : %{time}"
+section:
+  onedrive: "OneDrive"
+  about: "À propos"
