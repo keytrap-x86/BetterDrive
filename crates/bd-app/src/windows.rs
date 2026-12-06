@@ -237,6 +237,9 @@ impl Host for WindowsHost {
     fn updates_available(&self) -> bool {
         false
     }
+    fn manual_updates(&self) -> bool {
+        true
+    }
     fn check_updates(&self) {}
 
     fn launch_at_login(&self) -> bool {

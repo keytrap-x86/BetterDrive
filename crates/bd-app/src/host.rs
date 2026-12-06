@@ -51,6 +51,11 @@ pub trait Host: Send + Sync + 'static {
     fn folder_path(&self) -> Option<PathBuf> {
         None
     }
+    /// Shows the folder in the file manager. False: the host leaves it to the
+    /// window, which opens [`Host::folder_path`].
+    fn open_folder(&self) -> bool {
+        false
+    }
     /// A problem met while serving the folder, reported once.
     fn take_trouble(&self) -> Option<String> {
         None
@@ -90,7 +95,13 @@ pub trait Host: Send + Sync + 'static {
     /// Shows a system notification.
     fn notify(&self, _title: &str, _body: &str) {}
 
+    /// Does the host update the app itself (and offer to check)?
     fn updates_available(&self) -> bool;
+    /// Otherwise: should the window look for a newer version on the project's
+    /// releases page and offer to open it?
+    fn manual_updates(&self) -> bool {
+        false
+    }
     fn check_updates(&self);
 
     fn launch_at_login(&self) -> bool;

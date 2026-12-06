@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use rust_i18n::t;
 
-use crate::host::{Host, MenuLabels};
+use crate::host::{Host, MenuLabels, OneDriveFound};
 
 extern "C" {
     fn bd_host_data_dir() -> *mut c_char;
@@ -20,6 +20,9 @@ extern "C" {
     fn bd_host_menu(summary: *const c_char, alert: i32);
     fn bd_host_menu_labels(show: *const c_char, refresh: *const c_char, updates: *const c_char, quit: *const c_char);
     fn bd_host_ready();
+    fn bd_host_onedrive(action: i32) -> i32;
+    fn bd_host_notify(title: *const c_char, body: *const c_char);
+    fn bd_host_open_folder();
     fn free(pointer: *mut c_void);
 }
 
@@ -42,6 +45,9 @@ fn info(key: &str) -> String {
     let key = c_string(key);
     take(unsafe { bd_host_info(key.as_ptr()) }).unwrap_or_default()
 }
+
+/// Present while OneDrive is stopped at BetterDrive's request.
+const STOPPED_FILE: &str = "onedrive-stopped";
 
 struct MacHost;
 
@@ -76,6 +82,47 @@ impl Host for MacHost {
     fn signal(&self) {
         unsafe { bd_host_signal() }
     }
+    fn open_folder(&self) -> bool {
+        unsafe { bd_host_open_folder() };
+        true
+    }
+
+    // macOS keeps OneDrive's settings out of reach of other apps: only its
+    // presence is known, and only quitting it is possible.
+    fn find_onedrive(&self) -> Option<OneDriveFound> {
+        let state = unsafe { bd_host_onedrive(0) };
+        (state & 1 != 0).then(|| OneDriveFound {
+            running: state & 2 != 0,
+            ..OneDriveFound::default()
+        })
+    }
+    fn stop_onedrive(&self) -> Result<(), String> {
+        let marker = self.data_dir()?.join(STOPPED_FILE);
+        std::fs::write(&marker, b"").map_err(|e| e.to_string())?;
+        if unsafe { bd_host_onedrive(1) } != 1 {
+            return Err(t!("error.onedrive_running").into_owned());
+        }
+        // Its start at login is the person's to switch off: show them where.
+        unsafe { bd_host_onedrive(3) };
+        Ok(())
+    }
+    fn restore_onedrive(&self) -> Result<(), String> {
+        unsafe { bd_host_onedrive(2) };
+        let marker = self.data_dir()?.join(STOPPED_FILE);
+        match std::fs::remove_file(marker) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.to_string()),
+            _ => Ok(()),
+        }
+    }
+    fn onedrive_stopped(&self) -> bool {
+        self.data_dir().is_ok_and(|dir| dir.join(STOPPED_FILE).is_file())
+    }
+
+    fn notify(&self, title: &str, body: &str) {
+        let (title, body) = (c_string(title), c_string(body));
+        unsafe { bd_host_notify(title.as_ptr(), body.as_ptr()) }
+    }
+
     fn updates_available(&self) -> bool {
         info("updates") == "1"
     }

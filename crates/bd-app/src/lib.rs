@@ -44,6 +44,9 @@ pub enum Command {
     Quit,
 }
 
+/// Where the project and its releases live on GitHub.
+pub const REPOSITORY: &str = "keytrap-x86/BetterDrive";
+
 /// BetterDrive's application ID at Microsoft (public, not a secret).
 pub const CLIENT_ID: &str = "d44c265c-4977-4f6f-8a7f-c953f443fa88";
 

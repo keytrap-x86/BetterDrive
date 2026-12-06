@@ -2,6 +2,7 @@ import AppKit
 import FileProvider
 import ServiceManagement
 import Sparkle
+import UserNotifications
 
 /// macOS services for the BetterDrive window (written in Rust, crates/bd-app):
 /// Finder folder, menu bar icon, updates, launch at login.
@@ -149,6 +150,74 @@ final class HostServices: NSObject {
 
     @objc private func quit() { NSApp.terminate(nil) }
 
+    // MARK: Official OneDrive app
+
+    /// The stand-alone app and the one from the Mac App Store.
+    private let oneDriveIdentifiers = ["com.microsoft.OneDrive", "com.microsoft.OneDrive-mac"]
+
+    /// Bit 0: installed. Bit 1: running.
+    func oneDriveState() -> Int32 {
+        var state: Int32 = 0
+        for identifier in oneDriveIdentifiers {
+            if NSWorkspace.shared.urlForApplication(withBundleIdentifier: identifier) != nil { state |= 1 }
+            if !NSRunningApplication.runningApplications(withBundleIdentifier: identifier).isEmpty { state |= 3 }
+        }
+        return state
+    }
+
+    /// Asks OneDrive to quit and waits up to ten seconds. Never call from the main thread.
+    func quitOneDrive() -> Bool {
+        for identifier in oneDriveIdentifiers {
+            for app in NSRunningApplication.runningApplications(withBundleIdentifier: identifier) {
+                app.terminate()
+            }
+        }
+        for _ in 0..<40 {
+            if oneDriveState() & 2 == 0 { return true }
+            Thread.sleep(forTimeInterval: 0.25)
+        }
+        return false
+    }
+
+    func launchOneDrive() -> Bool {
+        for identifier in oneDriveIdentifiers {
+            if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: identifier) {
+                NSWorkspace.shared.openApplication(
+                    at: url, configuration: NSWorkspace.OpenConfiguration(), completionHandler: nil)
+                return true
+            }
+        }
+        return false
+    }
+
+    /// macOS does not let an app change another app's login item: show the list to the person.
+    func openLoginItems() {
+        if let url = URL(string: "x-apple.systempreferences:com.apple.LoginItems-Settings.extension") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    // MARK: Notifications and folder
+
+    func notify(title: String, body: String) {
+        let center = UNUserNotificationCenter.current()
+        center.requestAuthorization(options: [.alert]) { granted, _ in
+            guard granted else { return }
+            let content = UNMutableNotificationContent()
+            content.title = title
+            content.body = body
+            center.add(UNNotificationRequest(identifier: UUID().uuidString, content: content, trigger: nil))
+        }
+    }
+
+    /// Shows the BetterDrive folder in Finder.
+    func openFolder() {
+        NSFileProviderManager(for: domain)?.getUserVisibleURL(for: .rootContainer) { url, _ in
+            guard let url else { return }
+            DispatchQueue.main.async { NSWorkspace.shared.open(url) }
+        }
+    }
+
     // MARK: Launch at login
 
     /// -1: read only; 0 or 1: set. Returns the state in force, or -2 if macOS refuses.
@@ -222,3 +291,25 @@ func bd_host_menu_labels(
 
 @_cdecl("bd_host_ready")
 func bd_host_ready() { onMain { HostServices.shared.ready() } }
+
+/// 0: state (bit 0 installed, bit 1 running). 1: quit, returns 1 when it no
+/// longer runs. 2: launch, returns 1 when found. 3: show the login items.
+@_cdecl("bd_host_onedrive")
+func bd_host_onedrive(_ action: Int32) -> Int32 {
+    switch action {
+    case 1: return HostServices.shared.quitOneDrive() ? 1 : 0
+    case 2: return HostServices.shared.launchOneDrive() ? 1 : 0
+    case 3:
+        onMain { HostServices.shared.openLoginItems() }
+        return 1
+    default: return HostServices.shared.oneDriveState()
+    }
+}
+
+@_cdecl("bd_host_notify")
+func bd_host_notify(_ title: UnsafePointer<CChar>, _ body: UnsafePointer<CChar>) {
+    HostServices.shared.notify(title: String(cString: title), body: String(cString: body))
+}
+
+@_cdecl("bd_host_open_folder")
+func bd_host_open_folder() { HostServices.shared.openFolder() }

@@ -67,6 +67,11 @@ Mac without a warning. The profile is created once:
 `xcrun notarytool store-credentials <name> --apple-id <e-mail> --team-id <team>`.
 Rust's Intel target must be installed: `rustup target add x86_64-apple-darwin`.
 
+`VERSION=<version> NOTARY_PROFILE=<profile> ./dmg.sh` then wraps that app in
+`dist/BetterDrive-<version>.dmg`, a disk image with a shortcut to
+Applications, signed and notarised in turn. The image is for a first install;
+updates keep using the `.zip`.
+
 ## Updates
 
 The app updates itself with [Sparkle](https://sparkle-project.org): it reads

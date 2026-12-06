@@ -176,6 +176,9 @@ pub struct AppState {
     pub onedrive_stopped: bool,
     pub setup: SetupChoices,
     pub on_demand_actions: bool,
+    /// A newer version found on the releases page.
+    pub new_version: Option<SharedString>,
+    pub manual_updates: bool,
     /// When the person was last told that syncing is paused.
     paused_notice: Option<std::time::Instant>,
 }
@@ -251,6 +254,8 @@ impl AppState {
             onedrive_stopped: host.onedrive_stopped(),
             setup: SetupChoices::default(),
             on_demand_actions: host.on_demand_actions(),
+            new_version: None,
+            manual_updates: host.manual_updates(),
             paused_notice: None,
             host,
         };
@@ -276,6 +281,17 @@ impl AppState {
         this.update_menu_labels();
         this.update_menu();
         this.load_account(cx);
+        // Where the host does not update the app itself: look once a day.
+        if this.host.manual_updates() {
+            cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| loop {
+                cx.background_executor().timer(Duration::from_secs(60)).await;
+                if this.update(cx, |this, cx| this.look_for_update(false, cx)).is_err() {
+                    break;
+                }
+                cx.background_executor().timer(Duration::from_secs(24 * 3600)).await;
+            })
+            .detach();
+        }
 
         // Automatic read of OneDrive every 10 seconds, window open or not.
         cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| loop {
@@ -284,22 +300,42 @@ impl AppState {
                 break;
             };
             let Some((bridge, host)) = job else { continue };
+            // `Some(true)`: read. `Some(false)`: the sign-in is no longer valid.
             let done = cx
                 .background_spawn(async move {
-                    let reply = call(&bridge, "refresh", json!({ "min_interval": 8 })).ok()?;
-                    let changed = reply["upserted"].as_u64().unwrap_or(0) + reply["deleted"].as_u64().unwrap_or(0) > 0;
-                    if changed {
-                        host.signal();
+                    match call(&bridge, "refresh", json!({ "min_interval": 8 })) {
+                        Ok(reply) => {
+                            let changed =
+                                reply["upserted"].as_u64().unwrap_or(0) + reply["deleted"].as_u64().unwrap_or(0) > 0;
+                            if changed {
+                                host.signal();
+                            }
+                            Some(true)
+                        }
+                        Err(_) => {
+                            let status = call(&bridge, "status", json!({})).ok()?;
+                            (status["signedIn"].as_bool() == Some(false)).then_some(false)
+                        }
                     }
-                    Some(())
                 })
                 .await;
-            let _ = this.update(cx, |this, cx| {
-                if done.is_some() {
+            let _ = this.update(cx, |this, cx| match done {
+                Some(true) => {
                     this.last_sync = Some(now());
                     this.update_menu();
                     cx.notify();
                 }
+                Some(false) if this.signed_in => {
+                    this.signed_in = false;
+                    this.status = this.idle_status();
+                    if this.settings.notify_sign_in {
+                        this.host
+                            .notify(&t!("notify.sign_in_title"), &t!("notify.sign_in_body"));
+                    }
+                    this.update_menu();
+                    cx.notify();
+                }
+                _ => {}
             });
         })
         .detach();
@@ -404,6 +440,8 @@ impl AppState {
             onedrive_stopped: false,
             setup: SetupChoices::default(),
             on_demand_actions: true,
+            new_version: None,
+            manual_updates: false,
             paused_notice: None,
             host,
         }
@@ -924,6 +962,9 @@ impl AppState {
 
     /// Shows the BetterDrive folder in the file manager.
     pub fn open_folder(&mut self, cx: &mut Context<Self>) {
+        if self.host.open_folder() {
+            return;
+        }
         if let Some(folder) = self.host.folder_path() {
             cx.open_with_system(&folder);
         }
@@ -1000,8 +1041,51 @@ impl AppState {
         cx.notify();
     }
 
-    pub fn check_updates(&self, _: &mut Context<Self>) {
-        self.host.check_updates();
+    pub fn check_updates(&mut self, cx: &mut Context<Self>) {
+        if self.host.updates_available() {
+            self.host.check_updates();
+        } else if self.host.manual_updates() {
+            self.look_for_update(true, cx);
+        }
+    }
+
+    /// Looks at the project's releases for a newer version. `asked`: the
+    /// person clicked, so the answer is shown either way and the page opens.
+    fn look_for_update(&mut self, asked: bool, cx: &mut Context<Self>) {
+        let Some(bridge) = self.bridge.clone() else { return };
+        let current = self.version.to_string();
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let reply = cx
+                .background_spawn(async move { call(&bridge, "latest_release", json!({ "repo": crate::REPOSITORY })) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                match reply {
+                    Ok(release) => {
+                        let version = release["version"].as_str().unwrap_or_default().to_string();
+                        if bd_ffi::is_newer(&version, &current) {
+                            let line = t!("status.update_available", version = version).into_owned();
+                            if asked {
+                                if let Some(page) = release["page"].as_str() {
+                                    cx.open_url(page);
+                                }
+                            } else if this.new_version.as_deref() != Some(version.as_str()) {
+                                this.host.notify("BetterDrive", &line);
+                            }
+                            this.new_version = Some(version.into());
+                            if !this.busy {
+                                this.status = Status::info(line);
+                            }
+                        } else if asked && !this.busy {
+                            this.status = Status::info(t!("status.up_to_date"));
+                        }
+                    }
+                    Err(e) if asked && !this.busy => this.status = Status::error(e),
+                    Err(_) => {}
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// Records the appearance choice. Applying it to the windows is the caller's job.

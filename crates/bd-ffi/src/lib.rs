@@ -57,6 +57,8 @@ pub struct Bridge {
     /// Sign-in in progress: application ID and code issued by Microsoft.
     pending_login: Mutex<Option<(String, DeviceCode)>>,
     data_dir: PathBuf,
+    /// Microsoft refused the stored sign-in: the person must sign in again.
+    needs_sign_in: std::sync::atomic::AtomicBool,
 }
 
 /// The database is open; the account may not be known yet.
@@ -178,6 +180,11 @@ enum Request {
     /// Top-level folders, for choosing which ones this computer shows.
     #[serde(rename = "top_folders")]
     TopFolders,
+    /// Latest published version of the app, from the releases of a GitHub repository.
+    #[serde(rename = "latest_release")]
+    LatestRelease {
+        repo: String,
+    },
     /// Unlinks this computer: forgets the sign-in and everything read from OneDrive.
     #[serde(rename = "sign_out")]
     SignOut,
@@ -229,6 +236,7 @@ impl Bridge {
             refusals_path: data_dir.join(REFUSALS_FILE),
             pending_login: Mutex::new(None),
             data_dir: data_dir.to_owned(),
+            needs_sign_in: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
@@ -294,6 +302,7 @@ impl Bridge {
                 return Ok(json!(*after));
             }
             Request::Account { cached } => return self.account(cached),
+            Request::LatestRelease { repo } => return self.latest_release(&repo),
             _ => {}
         }
         prefs::sync(&self.data_dir);
@@ -309,6 +318,7 @@ impl Bridge {
             | Request::ClearRefusals
             | Request::Prefs
             | Request::SetPrefs { .. }
+            | Request::LatestRelease { .. }
             | Request::Account { .. } => {
                 unreachable!("handled above")
             }
@@ -349,7 +359,8 @@ impl Bridge {
                 Ok(Value::Null)
             }
             Request::Status => Ok(json!({
-                "signedIn": self.auth.is_logged_in(),
+                "signedIn": self.auth.is_logged_in()
+                    && !self.needs_sign_in.load(std::sync::atomic::Ordering::Relaxed),
                 "ready": matches!(*inner, Inner::Ready { .. }),
             })),
             Request::Root => Ok(self
@@ -403,6 +414,10 @@ impl Bridge {
             Request::Refresh { min_interval } => {
                 // The app and the extension both read OneDrive again: a shared
                 // stamp keeps them from doing it back to back.
+                // Paused: timed reads wait. A read someone asked for goes through.
+                if min_interval.is_some() && prefs::current().paused {
+                    return Ok(json!({ "skipped": true, "pages": 0, "upserted": 0, "deleted": 0 }));
+                }
                 let stamp = self.scope_path.with_file_name("refresh.stamp");
                 if let Some(min) = min_interval {
                     let recent = std::fs::metadata(&stamp)
@@ -428,7 +443,17 @@ impl Bridge {
                         *drive,
                         |_| {},
                     ))
-                    .map_err(|e| Failure::new("network", e))?;
+                    .map_err(|e| {
+                        // A sign-in Microsoft no longer accepts is not a network problem.
+                        if let bd_sync::SyncError::Graph(bd_graph::GraphError::Auth(
+                            bd_auth::AuthError::Rejected { .. } | bd_auth::AuthError::NotLoggedIn,
+                        )) = &e
+                        {
+                            self.needs_sign_in.store(true, std::sync::atomic::Ordering::Relaxed);
+                            return Failure::new("not_signed_in", e);
+                        }
+                        Failure::new("network", e)
+                    })?;
                 let anchor = provider.anchor().map_err(provider_failure)?;
                 Ok(json!({ "pages": scan.pages, "upserted": scan.upserted, "deleted": scan.deleted, "anchor": anchor }))
             }
@@ -677,6 +702,7 @@ impl Bridge {
         self.runtime
             .block_on(auth.finish_device_login(&client_id, &code))
             .map_err(|e| Failure::new("sign_in_failed", e))?;
+        self.needs_sign_in.store(false, std::sync::atomic::Ordering::Relaxed);
         // The access token kept in memory may have belonged to another account.
         self.runtime.block_on(bd_auth::TokenSource::invalidate(&*self.auth));
         let graph = self.graph()?;
@@ -723,6 +749,39 @@ impl Bridge {
         }
     }
 
+    /// Asks GitHub for the latest release: its version, its page and its
+    /// files. Nothing about this computer or the account is sent.
+    fn latest_release(&self, repo: &str) -> Reply {
+        let url = format!("https://api.github.com/repos/{repo}/releases/latest");
+        let fetched: Result<Value, reqwest::Error> = self.runtime.block_on(async {
+            reqwest::Client::builder()
+                .user_agent("BetterDrive")
+                .timeout(std::time::Duration::from_secs(20))
+                .build()?
+                .get(&url)
+                .header("Accept", "application/vnd.github+json")
+                .send()
+                .await?
+                .error_for_status()?
+                .json()
+                .await
+        });
+        let release = fetched.map_err(|e| Failure::new("network", e))?;
+        let assets: Vec<Value> = release["assets"]
+            .as_array()
+            .map(|list| {
+                list.iter()
+                    .map(|a| json!({ "name": a["name"], "url": a["browser_download_url"] }))
+                    .collect()
+            })
+            .unwrap_or_default();
+        Ok(json!({
+            "version": release["tag_name"].as_str().unwrap_or_default().trim_start_matches('v'),
+            "page": release["html_url"],
+            "assets": assets,
+        }))
+    }
+
     /// Owner and storage. The last answer is kept in a file, shown while
     /// offline and by the other processes.
     fn account(&self, cached: bool) -> Reply {
@@ -758,6 +817,21 @@ impl Bridge {
         }
         GraphClient::new(self.auth.clone()).map_err(|e| Failure::new("internal", e))
     }
+}
+
+/// Is version `candidate` newer than `current`? Compares the numbers of
+/// `1.2.3`; anything after them (`(dev)`, a build number) is ignored.
+pub fn is_newer(candidate: &str, current: &str) -> bool {
+    let numbers = |text: &str| -> Vec<u64> {
+        text.split(|c: char| !c.is_ascii_digit() && c != '.')
+            .next()
+            .unwrap_or_default()
+            .split('.')
+            .filter_map(|part| part.parse().ok())
+            .collect()
+    };
+    let (candidate, current) = (numbers(candidate), numbers(current));
+    !candidate.is_empty() && candidate > current
 }
 
 fn internal(e: impl std::fmt::Display) -> Failure {

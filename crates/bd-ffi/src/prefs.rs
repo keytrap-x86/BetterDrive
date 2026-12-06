@@ -154,6 +154,16 @@ mod tests {
     }
 
     #[test]
+    fn versions_compare_by_their_numbers() {
+        assert!(crate::is_newer("0.2.0", "0.1.9"));
+        assert!(crate::is_newer("0.10.0", "0.9.0 (dev)"));
+        assert!(crate::is_newer("1.0", "0.9.5 (12)"));
+        assert!(!crate::is_newer("0.1.0", "0.1.0"));
+        assert!(!crate::is_newer("0.0.9", "0.1.0"));
+        assert!(!crate::is_newer("", "0.1.0"));
+    }
+
+    #[test]
     fn saved_preferences_are_read_back() {
         let dir = tempfile::tempdir().unwrap();
         assert_eq!(Prefs::load(dir.path()), Prefs::default());

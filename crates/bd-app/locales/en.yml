@@ -1,5 +1,7 @@
 _version: 1
 status:
+  update_available: "Version %{version} is available."
+  up_to_date: "BetterDrive is up to date."
   ready: "Ready."
   connected: "Connected to OneDrive."
   not_connected: "Not connected to OneDrive."
@@ -30,6 +32,7 @@ status:
   stopping_onedrive: "Stopping OneDrive…"
   onedrive_stopped: "OneDrive is stopped and no longer starts by itself."
 error:
+  onedrive_running: "OneDrive is still running"
   not_on_this_system: "not available on this system"
   prefix: "Error: %{message}"
   no_client_id: "application ID missing (BD_CLIENT_ID)"
@@ -107,6 +110,7 @@ theme:
 language:
   auto: "Automatic"
 about:
+  version_new: "Version %{version}. Version %{new} is available."
   version: "Version %{version}"
   check_updates: "Check for updates…"
   updates_disabled: "Updates are disabled in development builds."
@@ -208,6 +212,7 @@ setup:
   login_detail: "Keeps the folder available and up to date."
   onedrive_title: "Stop the OneDrive app on this computer"
   onedrive_detail: "OneDrive is closed and no longer starts by itself. It stays installed and its folder is left as it is. You can bring it back from About."
+  onedrive_detail_macos: "OneDrive is closed and stays installed, its folder left as it is. System Settings then opens on Login Items: switch OneDrive off there so that it no longer starts by itself."
   redirected: "%{folders} are kept in the OneDrive folder. They stay there and stop syncing once OneDrive is stopped."
   import_title: "Use my OneDrive settings"
   import_download: "download limit %{limit} KB/s"

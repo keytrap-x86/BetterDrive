@@ -462,7 +462,11 @@ impl MainView {
                     "setup-onedrive",
                     choices.stop_onedrive,
                     text(t!("setup.onedrive_title")),
-                    text(t!("setup.onedrive_detail")),
+                    text(if cfg!(target_os = "macos") {
+                        t!("setup.onedrive_detail_macos")
+                    } else {
+                        t!("setup.onedrive_detail")
+                    }),
                     |c, on| c.stop_onedrive = on,
                 ));
                 if choices.stop_onedrive && !found.redirected.is_empty() {
@@ -1305,60 +1309,61 @@ impl MainView {
         let busy = state.busy;
         let mut sections: Vec<AnyElement> = Vec::new();
 
-        let about = card(palette)
-            .child(
-                h_flex()
-                    .px_4()
-                    .py_3()
-                    .gap_3()
-                    .child(logo(30.))
-                    .child(
-                        v_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .gap_0p5()
-                            .child(div().text_sm().font_weight(FontWeight::MEDIUM).child("BetterDrive"))
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(palette.muted)
-                                    .child(text(t!("about.version", version = state.version))),
-                            ),
-                    )
-                    .when(state.updates_available, |row| {
-                        row.child(
-                            Button::new("check-updates")
-                                .small()
-                                .label(text(t!("about.check_updates")))
-                                .on_click(
-                                    cx.listener(|this, _, _, cx| this.state.update(cx, |s, cx| s.check_updates(cx))),
-                                ),
+        let about =
+            card(palette)
+                .child(
+                    h_flex()
+                        .px_4()
+                        .py_3()
+                        .gap_3()
+                        .child(logo(30.))
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .gap_0p5()
+                                .child(div().text_sm().font_weight(FontWeight::MEDIUM).child("BetterDrive"))
+                                .child(div().text_xs().text_color(palette.muted).child(text(
+                                    match &state.new_version {
+                                        Some(new) => t!("about.version_new", version = state.version, new = new),
+                                        None => t!("about.version", version = state.version),
+                                    },
+                                ))),
                         )
-                    }),
-            )
-            .child(divider(palette))
-            .child(
-                row(
-                    IconName::Github,
-                    text(t!("about.source")),
-                    detail(text(t!("about.license")), palette.muted),
-                    palette,
+                        .when(state.updates_available || state.manual_updates, |row| {
+                            row.child(
+                                Button::new("check-updates")
+                                    .small()
+                                    .label(text(t!("about.check_updates")))
+                                    .on_click(
+                                        cx.listener(|this, _, _, cx| {
+                                            this.state.update(cx, |s, cx| s.check_updates(cx))
+                                        }),
+                                    ),
+                            )
+                        }),
                 )
+                .child(divider(palette))
                 .child(
-                    Button::new("report").small().label(text(t!("about.report"))).on_click(
+                    row(
+                        IconName::Github,
+                        text(t!("about.source")),
+                        detail(text(t!("about.license")), palette.muted),
+                        palette,
+                    )
+                    .child(Button::new("report").small().label(text(t!("about.report"))).on_click(
                         cx.listener(|this, _, _, cx| this.state.update(cx, |s, cx| s.open_url(ISSUES_URL, cx))),
+                    ))
+                    .child(
+                        Button::new("source")
+                            .small()
+                            .icon(Icon::new(IconName::ExternalLink))
+                            .label("GitHub")
+                            .on_click(
+                                cx.listener(|this, _, _, cx| this.state.update(cx, |s, cx| s.open_url(SOURCE_URL, cx))),
+                            ),
                     ),
-                )
-                .child(
-                    Button::new("source")
-                        .small()
-                        .icon(Icon::new(IconName::ExternalLink))
-                        .label("GitHub")
-                        .on_click(
-                            cx.listener(|this, _, _, cx| this.state.update(cx, |s, cx| s.open_url(SOURCE_URL, cx))),
-                        ),
-                ),
-            );
+                );
         sections.push(about.into_any_element());
 
         // The official app, when it is on this computer.

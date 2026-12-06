@@ -185,6 +185,59 @@ fn mark_at(path: &Path) -> Option<Vec<u8>> {
     (!info.blob().is_empty()).then(|| info.blob().to_vec())
 }
 
+/// Turns an ordinary file into one of ours, known as sent: it carries the
+/// mark and counts as in sync. Tries the ways Windows offers to open it, and
+/// says what each one answered when none works.
+fn mark_file(path: &Path, blob: Vec<u8>) -> Result<(), String> {
+    let options = || ConvertOptions::default().blob(blob.clone()).mark_in_sync();
+    let mut said = Vec::new();
+    let ways: [(&str, Box<dyn Fn() -> Result<Placeholder, String>>); 3] = [
+        (
+            "write",
+            Box::new(|| {
+                Placeholder::options()
+                    .write_access()
+                    .open(path)
+                    .map_err(|e| e.to_string())
+            }),
+        ),
+        (
+            "exclusive",
+            Box::new(|| {
+                Placeholder::options()
+                    .exclusive()
+                    .write_access()
+                    .open(path)
+                    .map_err(|e| e.to_string())
+            }),
+        ),
+        (
+            "file",
+            Box::new(|| {
+                std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(path)
+                    .map(Placeholder::from)
+                    .map_err(|e| e.to_string())
+            }),
+        ),
+    ];
+    for (way, open) in ways {
+        let converted = open().and_then(|mut placeholder| {
+            placeholder
+                .convert_to_placeholder(options(), None)
+                .map(|_| ())
+                .map_err(|e| e.to_string())
+        });
+        match converted {
+            Ok(()) => return Ok(()),
+            Err(e) => said.push(format!("{way}: {e}")),
+        }
+    }
+    Err(said.join("; "))
+}
+
 /// Names are compared as Windows does: without regard to case.
 fn same_name(a: &str, b: &str) -> bool {
     a.to_lowercase() == b.to_lowercase()
@@ -339,6 +392,19 @@ fn reconcile(dir: &Path, folder_id: &str, filter: &Filter, done: &mut Refreshed)
         }
     }
     for entry in wanted.iter().filter(|e| !present.contains(&e.id)) {
+        // A file sent from here whose mark could not be written: the same
+        // name and size at the source make it that item.
+        let local = dir.join(&entry.name);
+        if !entry.is_folder && std::fs::metadata(&local).is_ok_and(|m| m.is_file() && m.len() == entry.size) {
+            match mark_file(&local, mark(entry)) {
+                Ok(()) => continue,
+                Err(e) => {
+                    filter.note(format!("marking {}: {e}", local.display()));
+                    done.skipped += 1;
+                    continue;
+                }
+            }
+        }
         match placeholder(entry).create(dir) {
             Ok(_) => done.created += 1,
             Err(e) => {
@@ -476,17 +542,7 @@ impl Filter {
                 };
                 match sent {
                     Ok(entry) => {
-                        let converted = Placeholder::options()
-                            .write_access()
-                            .open(path)
-                            .and_then(|mut placeholder| {
-                                placeholder
-                                    .convert_to_placeholder(
-                                        ConvertOptions::default().blob(mark(&entry)).mark_in_sync(),
-                                        None,
-                                    )
-                                    .map(|_| ())
-                            });
+                        let converted = mark_file(path, mark(&entry));
                         if let Err(e) = converted {
                             self.note(format!("marking {}: {e}", path.display()));
                             self.stale.store(true, Ordering::SeqCst);

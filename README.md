@@ -1,104 +1,209 @@
-# BetterDrive
+<p align="center">
+  <img src="docs/icon.png" width="96" alt="BetterDrive">
+</p>
+<h1 align="center">BetterDrive</h1>
+<p align="center">
+  A lightweight OneDrive client for Windows and macOS, written in Rust.
+</p>
+<p align="center">
+  <a href="https://github.com/keytrap-x86/BetterDrive/actions/workflows/ci.yml"><img src="https://github.com/keytrap-x86/BetterDrive/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+  <a href="#licence"><img src="https://img.shields.io/badge/licence-MIT%20or%20Apache--2.0-blue" alt="Licence: MIT or Apache-2.0"></a>
+  <a href="https://github.com/keytrap-x86/BetterDrive/releases/latest"><img src="https://img.shields.io/github/v/release/keytrap-x86/BetterDrive" alt="Latest release"></a>
+</p>
 
-Lightweight OneDrive sync client written in Rust: personal and work accounts
-(SharePoint), files on demand, Windows and macOS first.
+<p align="center">
+  <img src="docs/screenshots/sync-light.png" width="720" alt="The BetterDrive window: sync status, files on demand, excluded files, transfer limits">
+</p>
 
-Status: **prototype**.
+BetterDrive shows your OneDrive in File Explorer and Finder, downloads files
+when you open them, and stays small while doing it: about 30 MB of memory on a
+drive of 67,000 files. The official client was measured at 2 to 4 GB on a
+drive of over a million files, which is why this project exists. It is an
+independent open-source project, not affiliated with Microsoft.
 
-- Reads the remote tree of a real OneDrive through the Microsoft Graph delta
-  feed, stored in SQLite without ever holding the tree in memory
-  (`betterdrive scan`).
-- Two-way sync engine with three trees (remote, local, synced), tested against
-  a simulated OneDrive.
-- Graph client for the engine (streamed downloads, simple and session uploads,
-  folders, deletions guarded by eTag), tested against a fake HTTP server.
-- macOS app with a File Provider extension: the OneDrive appears in Finder,
-  files download when opened, writes are limited to one folder chosen in the
-  app. See [mac/README.md](mac/README.md).
-- App window written with GPUI (GPUI Kit), in English and French.
+> [!IMPORTANT]
+> BetterDrive is young. Reading is complete and safe to try next to the
+> official client. Sending changes to OneDrive works, and is limited to one
+> folder you choose until it has seen more use. See [Status](#status).
 
-## Crates
+## Features
+
+- **Files on demand.** The whole drive is listed at once; a file takes disk
+  space only after it is opened. Free up space or download everything in one
+  click (Windows), or per file from Finder (macOS).
+- **Native integration.** Cloud Files API on Windows, File Provider on macOS:
+  the folder, its status icons and its context menus are the system's own.
+- **Safe by default.** Read-only until you open a folder for writing. A change
+  outside that folder is refused before any network call, and listed in the
+  window with its reason. Nothing is ever renamed behind your back.
+- **Settings you expect.** Pause, excluded names and extensions, download and
+  upload limits, choice of folders shown on this computer, storage gauge,
+  unlink this computer, notifications, launch at sign-in.
+- **Moving from OneDrive.** The first-run setup finds the official app, takes
+  over the settings it can read, stops it and keeps it from starting again.
+  OneDrive stays installed and can be brought back from the About page.
+- **Light.** One small engine in Rust, a SQLite database, no tree held in
+  memory. The window is drawn with [GPUI](https://www.gpui.rs).
+- **English and French**, light and dark, following the system.
+
+<p align="center">
+  <img src="docs/screenshots/setup-light.png" width="420" alt="First-run setup">
+  <img src="docs/screenshots/account-dark.png" width="420" alt="Account page, dark appearance">
+</p>
+
+## Status
+
+| | Windows 10/11 | macOS 13+ |
+| --- | --- | --- |
+| Folder in the file manager, files on demand | Yes | Yes |
+| Changes on OneDrive appear by themselves (10 s) | Yes | Yes |
+| Create, modify, rename, move, delete (in the folder open for writing) | Yes | Yes |
+| Pause, exclusions, transfer limits, choice of folders | Yes | Yes |
+| Free up space, download all | Yes | From Finder |
+| Installer | `BetterDrive-Setup.exe`, per user, silent install | Signed and notarised app |
+| Updates | Notified, one click to the release page | Installed by the app (Sparkle) |
+| Stop the official OneDrive app, reversible | Yes | Quit only: its login item is yours to switch off |
+| Code signing | Not signed yet | Developer ID, notarised |
+
+Not there yet: writing anywhere on the drive without choosing a folder,
+SharePoint libraries and shared folders, sharing dialog, Office co-authoring
+handoff, `odopen://` links, Linux integration (the engine and the window build
+and run on Linux).
+
+What has been verified so far:
+
+- macOS: used on a real personal account (reading, files on demand, writing in
+  one folder, automatic updates).
+- Windows: listing and files on demand on a real personal account; writing,
+  refreshing and freeing space by automated tests against a real Cloud Files
+  folder on the CI. The app window, the installer and the move from OneDrive
+  build on the CI and have not been tried on a real PC yet.
+- Work and school accounts use the same code and have not been tested.
+
+## Install
+
+**Windows.** Download `BetterDrive-Setup-x.y.z.exe` from the
+[latest release](https://github.com/keytrap-x86/BetterDrive/releases/latest)
+and run it. Until a release carries it, the installer is the `BetterDrive-Setup`
+artifact of the latest [CI run](https://github.com/keytrap-x86/BetterDrive/actions/workflows/ci.yml).
+It installs for the current user, without administrator rights, and is not
+code-signed yet: Windows SmartScreen warns on first run. For a fleet (Intune
+and the like):
+
+```
+BetterDrive-Setup-x.y.z.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART
+```
+
+**macOS.** Download `BetterDrive-x.y.z.zip` from the latest release, move
+BetterDrive to Applications and open it. Updates install themselves.
+
+On first launch BetterDrive asks you to sign in with your Microsoft account,
+then proposes what to set up on this computer. Nothing is sent to anyone but
+Microsoft: there is no telemetry and no server of ours.
+
+## How it works
+
+```
+ OneDrive (Microsoft Graph)
+        │  delta feed, range downloads, guarded uploads
+        ▼
+ ┌───────────────────────────────────────────────┐
+ │ engine (Rust)                                 │
+ │  bd-graph   Graph client, Retry-After, limits │
+ │  bd-store   SQLite: the remote tree on disk   │
+ │  bd-sync    observer and reconciliation       │
+ │  bd-ffi     guarded writes, preferences       │
+ └───────────────┬───────────────────┬───────────┘
+                 │                   │
+     bd-mount + bd-cloudfiles    mac/FileProvider
+     Windows Cloud Files API     macOS File Provider
+                 │                   │
+           File Explorer           Finder
+```
+
+The remote tree is read once through the delta feed and kept in SQLite; later
+reads only fetch what changed. The system asks for folder listings and file
+contents when it needs them, and the engine answers from the database or from
+OneDrive. A change made in the folder goes through one guard that checks it
+against the known tree and the folder open for writing before anything is
+sent.
 
 | Crate | Role |
 | --- | --- |
-| `bd-model` | Shared types |
+| `bd-model` | Shared types, OneDrive naming rules |
 | `bd-store` | SQLite state database |
-| `bd-auth` | Microsoft sign-in (device code flow for now) |
-| `bd-graph` | Graph client: delta, `Retry-After`, simulated OneDrive for tests |
+| `bd-auth` | Microsoft sign-in (device code flow) |
+| `bd-graph` | Graph client: delta, transfers, limits; a simulated OneDrive for tests |
 | `bd-hash` | `quickXorHash`, OneDrive's content hash |
-| `bd-sync` | Remote observer and reconciliation engine |
-| `bd-provider` | Answers for system integrations (File Provider, Cloud Files) |
-| `bd-ffi` | C bridge of the engine, and guarded writes |
-| `bd-app` | App window (GPUI) |
+| `bd-sync` | Remote observer and two-way reconciliation engine |
+| `bd-provider` | Answers for the system integrations |
+| `bd-ffi` | The engine behind one C bridge; guarded writes; preferences |
+| `bd-cloudfiles` | Windows Cloud Files adapter |
+| `bd-mount` | The signed-in drive served in File Explorer |
+| `bd-app` | The window (GPUI), setup, tray icon, migration |
 | `betterdrive` | Command-line tool |
 
-## Try it
-
-```sh
-cargo test --workspace --exclude bd-app
-cargo run --release -p betterdrive -- bench --items 1000000   # no network
-cargo run -p bd-app -- --demo                                 # the window, with sample data
-```
-
-`bd-app` needs a recent stable Rust and, on Linux, `libxkbcommon-dev` and
-`libxkbcommon-x11-dev`.
-
-Against a real account, a public Entra ID application is required (accounts in
-any directory and personal accounts, “public client flows” allowed, delegated
-permissions `Files.ReadWrite.All`, `User.Read`, `offline_access`):
-
-```sh
-betterdrive login --client-id <application ID>
-betterdrive scan      # prints peak memory and database size
-betterdrive preview --folder <folder>   # dry run: what a sync would do, changing nothing
-betterdrive status
-```
+The rules the reconciliation engine follows (conflicts, renames, refused
+names) are in [docs/engine.md](docs/engine.md).
 
 ## Measurements
 
-Fake drive, no network, Linux x86_64, `--release` binary:
+Real personal account, 66,923 files in 1,258 folders, 13.9 GB, macOS:
+
+| | BetterDrive |
+| --- | --- |
+| First read of the whole drive | 80 s, 0.9 s of CPU |
+| Peak memory during that read | 37 MB |
+| Database on disk | 24 MB |
+| Window at rest | 30 MB |
+| File Provider extension at rest | 4 to 30 MB |
+
+Simulated drive, no network, Linux x86_64, release build:
 
 | Items | Peak memory | Database on disk | Duration |
 | --- | --- | --- | --- |
 | 100,000 | 25 MB | 31 MB | 0.9 s |
 | 1,000,000 | 25 MB | 291 MB | 7.3 s |
 
-## Engine rules
+## Build from source
 
-When in doubt, both versions are kept; nothing is deleted permanently (files
-removed from the folder go to a BetterDrive trash).
+A recent stable Rust is all the engine needs.
 
-| Situation | Result |
-| --- | --- |
-| Modified on one side only | Propagated to the other |
-| Modified on both sides, same content | Nothing to do |
-| Modified on both sides, different content | The server version keeps the name, the local version becomes `name (conflict PC).ext` |
-| Modified on one side, deleted on the other | The modified version survives |
-| New file in a folder deleted on the other side | The folder is recreated with that file |
-| Folder renamed or moved on the server | Renamed locally, without downloading again |
-| File or folder renamed or moved locally | A single “move” on the server: same item (history, shares), no upload or deletion |
-| Renamed on both sides | The server wins |
-| Renamed locally to a name already taken on the server | Both are kept, the local item takes a conflict name |
-| Name refused by OneDrive (`" * : < > ? / \ \|`, leading or trailing space, trailing dot, `CON`, `.lock`, `_vti_`, more than 255 characters, path longer than 400) | Reported with the reason, left in place, never renamed; the rest continues |
-| Renamed locally to a refused name | Reported; the server keeps the old name |
-| Two names that differ only by case | The second is reported, neither is overwritten |
-| `desktop.ini`, `.DS_Store`, `Thumbs.db`, `*.tmp`, `~$*` | Ignored, like the official client |
-| Identical file already present on both sides | Adopted without a transfer (taking over an existing folder) |
+```sh
+cargo test --workspace --exclude bd-app
+cargo run -p bd-app -- --demo          # the window, with sample data
+cargo run --release -p betterdrive -- bench --items 1000000
+```
 
-A random test (`crates/bd-sync/tests/engine.rs`) applies random changes on
-both sides, syncs, then checks that both trees are identical and that no new
-content disappeared. `BD_SEEDS=50000` for a long run.
+- **Windows app and installer:** `cargo build --release -p bd-app -p betterdrive`,
+  then `ISCC /DAppVersion=x.y.z windows\installer.iss`
+  ([Inno Setup](https://jrsoftware.org/isinfo.php)). The CI does both on every
+  push and keeps the installer as an artifact.
+- **macOS app:** see [mac/README.md](mac/README.md) (`mac/package.sh`,
+  `mac/dmg.sh`).
+- **Linux:** the window needs `libxkbcommon-dev` and `libxkbcommon-x11-dev`.
 
-A local rename is recognised through the system's file identifier (inode on
-Unix, NTFS file index on Windows). When it cannot be (identifier unavailable,
-file modified and renamed between two scans), it falls back to a creation
-followed by a deletion. Within one pass, uploads and moves always go out before
-server-side deletions: the server is never without a copy of the file, and the
-old item goes to the OneDrive recycle bin (recoverable).
+To use your own Microsoft application instead of the project's, register a
+public client in Entra ID (accounts in any directory and personal accounts,
+public client flows allowed, delegated permissions `Files.ReadWrite.All`,
+`User.Read`, `offline_access`) and set `BD_CLIENT_ID`.
 
-Known limits: the disk is scanned in full on each pass; names only the server
-refuses (`forms` at the root of a SharePoint library, `#` and `%` with old
-tenant settings) are not reported cleanly yet.
+### Command line
+
+```sh
+betterdrive login --client-id <application ID>
+betterdrive scan                         # reads the drive; prints peak memory and database size
+betterdrive preview --folder <folder>    # dry run: what a sync would do, changing nothing
+betterdrive mount                        # Windows: serve the drive in File Explorer, read-only
+betterdrive mount --write-folder Notes   # same, sending changes made inside Notes
+```
+
+## Contributing
+
+Issues and pull requests are welcome. The code, its comments and the source
+strings are in English; translations live in `crates/bd-app/locales`. Tests
+run without a Microsoft account: the engine is exercised against a simulated
+OneDrive, the Windows adapter against a real Cloud Files folder on the CI.
 
 ## Licence
 

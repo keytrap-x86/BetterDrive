@@ -501,7 +501,6 @@ fn a_folder_is_listed_downloaded_on_read_and_follows_the_source() {
 
     // Everything sent is known as in sync: a refresh has nothing to do, and
     // keeps the file the source refused.
-    let _ = mounted.take_notes();
     let done = mounted.refresh().expect("refresh after local changes");
     assert_eq!(done, Refreshed::default(), "notes: {:?}", mounted.take_notes());
     assert!(root.join("outside.txt").exists());

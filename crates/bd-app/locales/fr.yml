@@ -1,5 +1,7 @@
 _version: 1
 status:
+  update_available: "La version %{version} est disponible."
+  up_to_date: "BetterDrive est à jour."
   ready: "Prêt."
   connected: "Connecté à OneDrive."
   not_connected: "Pas connecté à OneDrive."
@@ -30,6 +32,7 @@ status:
   stopping_onedrive: "Arrêt de OneDrive…"
   onedrive_stopped: "OneDrive est arrêté et ne se lance plus tout seul."
 error:
+  onedrive_running: "OneDrive est toujours en cours d'exécution"
   not_on_this_system: "indisponible sur ce système"
   prefix: "Erreur : %{message}"
   no_client_id: "identifiant d'application manquant (BD_CLIENT_ID)"
@@ -107,6 +110,7 @@ theme:
 language:
   auto: "Automatique"
 about:
+  version_new: "Version %{version}. La version %{new} est disponible."
   version: "Version %{version}"
   check_updates: "Rechercher des mises à jour…"
   updates_disabled: "Les mises à jour sont désactivées dans les versions de développement."
@@ -208,6 +212,7 @@ setup:
   login_detail: "Garde le dossier disponible et à jour."
   onedrive_title: "Arrêter l'application OneDrive sur cet ordinateur"
   onedrive_detail: "OneDrive est fermé et ne se lance plus tout seul. Il reste installé et son dossier n'est pas modifié. Vous pouvez le rétablir depuis À propos."
+  onedrive_detail_macos: "OneDrive est fermé et reste installé, son dossier n'est pas modifié. Réglages Système s'ouvre ensuite sur les éléments d'ouverture : désactivez-y OneDrive pour qu'il ne se lance plus tout seul."
   redirected: "%{folders} : ces dossiers sont dans le dossier OneDrive. Ils y restent et ne sont plus synchronisés une fois OneDrive arrêté."
   import_title: "Reprendre mes réglages OneDrive"
   import_download: "limite de téléchargement %{limit} Ko/s"
