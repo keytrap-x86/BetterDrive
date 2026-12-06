@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=BetterDrive
+GenericName=OneDrive client
+GenericName[fr]=Client OneDrive
+Comment=Your OneDrive as a folder, files downloaded when opened
+Comment[fr]=Votre OneDrive dans un dossier, fichiers téléchargés à l'ouverture
+Exec=betterdrive-app
+Icon=betterdrive
+Terminal=false
+Categories=Network;FileTransfer;Utility;
+Keywords=onedrive;cloud;sync;
+StartupWMClass=betterdrive-app

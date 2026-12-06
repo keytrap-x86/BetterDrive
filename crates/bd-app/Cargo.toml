@@ -43,3 +43,19 @@ ksni = { version = "0.3", default-features = false, features = ["blocking", "asy
 
 [target.'cfg(windows)'.build-dependencies]
 winresource = "0.1"
+
+# The Debian package: `cargo deb -p bd-app` after a release build of bd-app and betterdrive.
+[package.metadata.deb]
+name = "betterdrive"
+maintainer = "The BetterDrive contributors"
+section = "net"
+priority = "optional"
+depends = "$auto, fuse3, libvulkan1"
+extended-description = "A light OneDrive client: the drive appears as a folder whose files are downloaded when they are opened."
+assets = [
+    ["target/release/betterdrive-app", "usr/bin/betterdrive-app", "755"],
+    ["target/release/betterdrive", "usr/bin/betterdrive", "755"],
+    ["../../linux/betterdrive.desktop", "usr/share/applications/betterdrive.desktop", "644"],
+    ["../../docs/icon.png", "usr/share/icons/hicolor/256x256/apps/betterdrive.png", "644"],
+    ["../../linux/README.md", "usr/share/doc/betterdrive/README.md", "644"],
+]

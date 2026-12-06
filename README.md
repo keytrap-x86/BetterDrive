@@ -3,7 +3,7 @@
 </p>
 <h1 align="center">BetterDrive</h1>
 <p align="center">
-  A lightweight OneDrive client for Windows and macOS, written in Rust.
+  A lightweight OneDrive client for Windows, macOS and Linux, written in Rust.
 </p>
 <p align="center">
   <a href="https://github.com/keytrap-x86/BetterDrive/actions/workflows/ci.yml"><img src="https://github.com/keytrap-x86/BetterDrive/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
@@ -30,9 +30,10 @@ independent open-source project, not affiliated with Microsoft.
 
 - **Files on demand.** The whole drive is listed at once; a file takes disk
   space only after it is opened. Free up space or download everything in one
-  click (Windows), or per file from Finder (macOS).
+  click (Windows, Linux), or per file from Finder (macOS).
 - **Native integration.** Cloud Files API on Windows, File Provider on macOS:
   the folder, its status icons and its context menus are the system's own.
+  On Linux the folder is a FUSE mount that every program and file manager sees.
 - **Safe by default.** Read-only until you open a folder for writing. A change
   outside that folder is refused before any network call, and listed in the
   window with its reason. Nothing is ever renamed behind your back.
@@ -53,22 +54,22 @@ independent open-source project, not affiliated with Microsoft.
 
 ## Status
 
-| | Windows 10/11 | macOS 13+ |
-| --- | --- | --- |
-| Folder in the file manager, files on demand | Yes | Yes |
-| Changes on OneDrive appear by themselves (10 s) | Yes | Yes |
-| Create, modify, rename, move, delete (in the folder open for writing) | Yes | Yes |
-| Pause, exclusions, transfer limits, choice of folders | Yes | Yes |
-| Free up space, download all | Yes | From Finder |
-| Installer | `BetterDrive-Setup.exe`, per user, silent install | Signed and notarised app |
-| Updates | Notified, one click to the release page | Installed by the app (Sparkle) |
-| Stop the official OneDrive app, reversible | Yes | Quit only: its login item is yours to switch off |
-| Code signing | Not signed yet | Developer ID, notarised |
+| | Windows 10/11 | macOS 13+ | Linux |
+| --- | --- | --- | --- |
+| Folder in the file manager, files on demand | Yes | Yes | Yes (FUSE) |
+| Changes on OneDrive appear by themselves (10 s) | Yes | Yes | Yes |
+| Create, modify, rename, move, delete (in the folder open for writing) | Yes | Yes | Yes |
+| Pause, exclusions, transfer limits, choice of folders | Yes | Yes | Yes |
+| Free up space, download all | Yes | From Finder | Yes |
+| Status icons on files | Yes | Yes | No |
+| Installer | `BetterDrive-Setup.exe`, per user, silent install | Signed and notarised app | `.deb`, or an archive with a per-user installer |
+| Updates | Notified, one click to the release page | Installed by the app (Sparkle) | Notified, one click to the release page |
+| Stop the OneDrive client already there, reversible | Yes | Quit only: its login item is yours to switch off | Yes (the open source `onedrive` client's service) |
+| Code signing | Not signed yet | Developer ID, notarised | Not applicable |
 
 Not there yet: writing anywhere on the drive without choosing a folder,
 SharePoint libraries and shared folders, sharing dialog, Office co-authoring
-handoff, `odopen://` links, Linux integration (the engine and the window build
-and run on Linux).
+handoff, `odopen://` links.
 
 What has been verified so far:
 
@@ -78,6 +79,10 @@ What has been verified so far:
   refreshing and freeing space by automated tests against a real Cloud Files
   folder on the CI. The app window, the installer and the move from OneDrive
   build on the CI and have not been tried on a real PC yet.
+- Linux: reading on demand, every kind of change, conflicts, working without
+  network and restarts by automated tests on a real FUSE mount, in front of a
+  simulated OneDrive. Not tried against a real account yet, and the tray icon
+  has not been seen on a real desktop.
 - Work and school accounts use the same code and have not been tested.
 
 ## Install
@@ -93,6 +98,14 @@ and the like):
 ```
 BetterDrive-Setup-x.y.z.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART
 ```
+
+**Linux.** Debian, Ubuntu and relatives: `sudo apt install ./betterdrive_x.y.z_amd64.deb`.
+Any distribution, for the current user and without administrator rights:
+unpack `BetterDrive-linux-x86_64.tar.gz` and run `./install.sh`. Until a
+release carries them, both are artifacts (`BetterDrive-linux-deb`,
+`BetterDrive-linux-archive`) of the latest
+[CI run](https://github.com/keytrap-x86/BetterDrive/actions/workflows/ci.yml).
+Details in [linux/README.md](linux/README.md).
 
 **macOS.** Download `BetterDrive-x.y.z.zip` from the latest release, move
 BetterDrive to Applications and open it. Updates install themselves.
@@ -117,8 +130,9 @@ Microsoft: there is no telemetry and no server of ours.
                  │                   │
      bd-mount + bd-cloudfiles    mac/FileProvider
      Windows Cloud Files API     macOS File Provider
+     bd-mount + bd-fuse (Linux)      │
                  │                   │
-           File Explorer           Finder
+      File Explorer, Linux folder  Finder
 ```
 
 The remote tree is read once through the delta feed and kept in SQLite; later
@@ -139,7 +153,8 @@ sent.
 | `bd-provider` | Answers for the system integrations |
 | `bd-ffi` | The engine behind one C bridge; guarded writes; preferences |
 | `bd-cloudfiles` | Windows Cloud Files adapter |
-| `bd-mount` | The signed-in drive served in File Explorer |
+| `bd-fuse` | Linux adapter: an on-demand folder through FUSE |
+| `bd-mount` | The signed-in drive served as a folder (Windows, Linux) |
 | `bd-app` | The window (GPUI), setup, tray icon, migration |
 | `betterdrive` | Command-line tool |
 
@@ -181,7 +196,9 @@ cargo run --release -p betterdrive -- bench --items 1000000
   push and keeps the installer as an artifact.
 - **macOS app:** see [mac/README.md](mac/README.md) (`mac/package.sh`,
   `mac/dmg.sh`).
-- **Linux:** the window needs `libxkbcommon-dev` and `libxkbcommon-x11-dev`.
+- **Linux app and packages:** see [linux/README.md](linux/README.md). The
+  window needs `libxkbcommon-dev` and `libxkbcommon-x11-dev`, the folder
+  `fuse3`. The CI builds the `.deb` and the archive on every push.
 
 To use your own Microsoft application instead of the project's, register a
 public client in Entra ID (accounts in any directory and personal accounts,
@@ -194,7 +211,7 @@ public client flows allowed, delegated permissions `Files.ReadWrite.All`,
 betterdrive login --client-id <application ID>
 betterdrive scan                         # reads the drive; prints peak memory and database size
 betterdrive preview --folder <folder>    # dry run: what a sync would do, changing nothing
-betterdrive mount                        # Windows: serve the drive in File Explorer, read-only
+betterdrive mount                        # Windows, Linux: serve the drive as a folder, read-only
 betterdrive mount --write-folder Notes   # same, sending changes made inside Notes
 ```
 
@@ -203,7 +220,8 @@ betterdrive mount --write-folder Notes   # same, sending changes made inside Not
 Issues and pull requests are welcome. The code, its comments and the source
 strings are in English; translations live in `crates/bd-app/locales`. Tests
 run without a Microsoft account: the engine is exercised against a simulated
-OneDrive, the Windows adapter against a real Cloud Files folder on the CI.
+OneDrive, the Windows adapter against a real Cloud Files folder and the Linux
+adapter against a real FUSE mount on the CI.
 
 ## Licence
 

@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main, prototype-coeur, "windows-*"]
+    branches: [main, prototype-coeur, "windows-*", "linux-*"]
   pull_request:
 
 concurrency:
@@ -23,9 +23,15 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+      # The Linux folder is tested on a real mount: it needs FUSE.
+      - name: FUSE
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y fuse3
       # The window (bd-app, GPUI) needs graphics libraries: it is built with
       # the app, not here.
       - run: cargo test --workspace --exclude bd-app
+        env:
+          BD_FUSE_REQUIRED: ${{ runner.os == 'Linux' && '1' || '' }}
       - name: Command-line binary
         run: cargo build --release -p betterdrive
       - uses: actions/upload-artifact@v4
@@ -64,3 +70,45 @@ jobs:
         with:
           name: BetterDrive-windows-app
           path: target/release/betterdrive-app.exe
+
+  # The Linux app with its window: a Debian package, and an archive with an
+  # installer for one person on any distribution. Built on the oldest
+  # supported Ubuntu so that it runs on newer systems too.
+  linux-app:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: linux-app
+      - name: Libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y fuse3 pkg-config clang libxkbcommon-dev libxkbcommon-x11-dev \
+            libwayland-dev libxcb1-dev libfontconfig1-dev libfreetype6-dev libvulkan-dev \
+            libssl-dev libzstd-dev libasound2-dev libdbus-1-dev
+      - name: App and command-line tool
+        run: cargo build --release -p bd-app -p betterdrive
+      - name: Tests of the app
+        run: cargo test -p bd-app
+      - name: Debian package
+        run: |
+          cargo install cargo-deb --locked
+          cargo deb -p bd-app --no-build
+      - name: Archive
+        run: |
+          mkdir -p target/archive/BetterDrive
+          cp target/release/betterdrive-app target/release/betterdrive target/archive/BetterDrive/
+          cp linux/betterdrive.desktop linux/install.sh linux/README.md target/archive/BetterDrive/
+          cp docs/icon.png target/archive/BetterDrive/betterdrive.png
+          strip target/archive/BetterDrive/betterdrive-app target/archive/BetterDrive/betterdrive
+          tar -C target/archive -czf target/archive/BetterDrive-linux-x86_64.tar.gz BetterDrive
+      - uses: actions/upload-artifact@v4
+        with:
+          name: BetterDrive-linux-deb
+          path: target/debian/*.deb
+      - uses: actions/upload-artifact@v4
+        with:
+          name: BetterDrive-linux-archive
+          path: target/archive/BetterDrive-linux-x86_64.tar.gz
