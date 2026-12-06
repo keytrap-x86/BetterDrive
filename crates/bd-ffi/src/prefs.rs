@@ -96,31 +96,50 @@ pub fn matches(pattern: &str, name: &str) -> bool {
 }
 
 static CURRENT: RwLock<Option<Arc<Prefs>>> = RwLock::new(None);
-static STAMP: Mutex<Option<SystemTime>> = Mutex::new(None);
+static STAMP: Mutex<Option<(SystemTime, u64)>> = Mutex::new(None);
 
 /// The preferences this process last read.
 pub fn current() -> Arc<Prefs> {
     CURRENT.read().ok().and_then(|slot| slot.clone()).unwrap_or_default()
 }
 
+/// What tells one saved file from the next: its time and its size. The time
+/// alone is not enough, two saves can land on the same clock tick.
+fn stamp_of(data_dir: &Path) -> Option<(SystemTime, u64)> {
+    let meta = std::fs::metadata(data_dir.join(PREFS_FILE)).ok()?;
+    Some((meta.modified().ok()?, meta.len()))
+}
+
+fn adopt(prefs: Prefs) {
+    let prefs = Arc::new(prefs);
+    bd_graph::limits::set(prefs.download_limit_kbps * 1024, prefs.upload_limit_kbps * 1024);
+    if let Ok(mut slot) = CURRENT.write() {
+        *slot = Some(prefs);
+    }
+}
+
+/// Saves the preferences and applies them to this process at once.
+pub fn store(data_dir: &Path, prefs: Prefs) -> std::io::Result<Arc<Prefs>> {
+    prefs.save(data_dir)?;
+    if let Ok(mut stamp) = STAMP.lock() {
+        *stamp = stamp_of(data_dir);
+    }
+    adopt(prefs);
+    Ok(current())
+}
+
 /// Reads the preferences again if the file changed, and applies the transfer
 /// limits. Cheap: call it before work that depends on them.
 pub fn sync(data_dir: &Path) -> Arc<Prefs> {
-    let modified = std::fs::metadata(data_dir.join(PREFS_FILE))
-        .and_then(|m| m.modified())
-        .ok();
+    let seen = stamp_of(data_dir);
     let fresh = {
         let Ok(mut stamp) = STAMP.lock() else { return current() };
-        let unchanged = *stamp == modified && CURRENT.read().is_ok_and(|slot| slot.is_some());
-        *stamp = modified;
+        let unchanged = *stamp == seen && CURRENT.read().is_ok_and(|slot| slot.is_some());
+        *stamp = seen;
         !unchanged
     };
     if fresh {
-        let prefs = Arc::new(Prefs::load(data_dir));
-        bd_graph::limits::set(prefs.download_limit_kbps * 1024, prefs.upload_limit_kbps * 1024);
-        if let Ok(mut slot) = CURRENT.write() {
-            *slot = Some(prefs);
-        }
+        adopt(Prefs::load(data_dir));
     }
     current()
 }

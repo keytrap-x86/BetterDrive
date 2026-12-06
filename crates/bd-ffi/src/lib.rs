@@ -284,8 +284,7 @@ impl Bridge {
                     .collect();
                 wanted.exclude.dedup();
                 let before = prefs::sync(&self.data_dir);
-                wanted.save(&self.data_dir).map_err(internal)?;
-                let after = prefs::sync(&self.data_dir);
+                let after = prefs::store(&self.data_dir, wanted).map_err(internal)?;
                 // Folders shown or left out since: the system must list them again.
                 if let Ok(inner) = self.inner.lock() {
                     if let (Ok(provider), Ok(drive)) = (inner.provider(), inner.drive()) {
