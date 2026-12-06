@@ -18,14 +18,12 @@
 //! - `fetch`    {id, dest}           → downloads the content into the file `dest` (network)
 //!
 //!
-//! Writes (see `write.rs`): refused outside the write folder, and refused
-//! everywhere as long as no write folder is chosen.
-//! - `write_scope`                   → {id, path} or null
+//! Writes (see `write.rs`): allowed across the drive according to the user's
+//! OneDrive and SharePoint permissions.
 //! - `web_url`  {path}              → {url}: the item on the OneDrive website
 //! - `download_update` {repo, name, url, digest} → {path}: a release file, checked against its published SHA-256
 //! - `library_drive` {link}       → {driveId}: the drive of the library a SharePoint "Sync" link names
 //! - `share_link` {path}            → {url, scope}: a view-only link (organization on a work account)
-//! - `set_write_scope` {path?}       → chooses the write folder by its path; without a path, read-only
 //! - `create_folder` {parent, name}  → created item
 //! - `create_file`   {parent, name, src} → created item (never overwrites)
 //! - `replace`       {id, src, base?}    → new content, if version `base` is still the current one
@@ -65,8 +63,6 @@ pub struct Bridge {
     /// One for the whole bridge: the access token is kept in memory and shared
     /// between transfers, instead of being requested again on every call.
     auth: Arc<Authenticator>,
-    /// File holding the identifier of the write folder; absent = read-only.
-    scope_path: PathBuf,
     /// Journal of refused writes, which the app shows to the person.
     refusals_path: PathBuf,
     /// Sign-in in progress: application ID, code issued by Microsoft, and cancel token.
@@ -192,12 +188,6 @@ enum Request {
         id: String,
         dest: PathBuf,
     },
-    #[serde(rename = "write_scope")]
-    WriteScope,
-    #[serde(rename = "set_write_scope")]
-    SetWriteScope {
-        path: Option<String>,
-    },
     #[serde(rename = "create_folder")]
     CreateFolder {
         parent: String,
@@ -316,11 +306,12 @@ impl Bridge {
         };
         // One journal for the app, whatever the number of accounts.
         bd_activity::open(&profiles::shared_dir(data_dir));
+        // Clean up any legacy write-scope file left over from earlier read-only-by-default versions.
+        let _ = std::fs::remove_file(data_dir.join(WRITE_SCOPE_FILE));
         Ok(Self {
             inner: Mutex::new(inner),
             runtime,
             auth: Arc::new(Authenticator::new(library::token_path(data_dir))),
-            scope_path: data_dir.join(WRITE_SCOPE_FILE),
             refusals_path: data_dir.join(REFUSALS_FILE),
             pending_login: Mutex::new(None),
             active_login_cancel: Mutex::new(None),
@@ -536,11 +527,8 @@ impl Bridge {
                     && !self.needs_sign_in.load(Ordering::Relaxed),
                 "ready": matches!(*inner, Inner::Ready { .. }),
             })),
-            Request::Root => Ok(self
-                .rights(&inner)?
-                .json(&inner.provider()?.root().map_err(provider_failure)?)),
+            Request::Root => Ok(item_json(&inner.provider()?.root().map_err(provider_failure)?)),
             Request::Item { id } => {
-                let rights = self.rights(&inner)?;
                 let mut cache = HashMap::new();
                 Ok(inner
                     .provider()?
@@ -548,11 +536,10 @@ impl Bridge {
                     .map_err(provider_failure)?
                     .as_ref()
                     .filter(|i| !self.hidden_cached(&inner, &i.id, &mut cache))
-                    .map(|i| rights.json(i))
+                    .map(item_json)
                     .unwrap_or(Value::Null))
             }
             Request::Child { parent, name } => {
-                let rights = self.rights(&inner)?;
                 let mut cache = HashMap::new();
                 let drive = inner.drive()?;
                 let found = inner
@@ -562,7 +549,7 @@ impl Bridge {
                     .map_err(internal)?
                     .and_then(|row| inner.provider().ok()?.item(&row.id).ok().flatten())
                     .filter(|i| !self.hidden_cached(&inner, &i.id, &mut cache))
-                    .map(|i| rights.json(&i))
+                    .map(|i| item_json(&i))
                     .unwrap_or(Value::Null);
                 Ok(found)
             }
@@ -571,7 +558,6 @@ impl Bridge {
                 if self.hidden_cached(&inner, &parent, &mut cache) {
                     return Ok(json!({ "items": [], "next": Value::Null }));
                 }
-                let rights = self.rights(&inner)?;
                 let hidden = prefs::current();
                 let limit = limit.unwrap_or(500);
                 let mut cur = cursor;
@@ -584,7 +570,7 @@ impl Bridge {
                         .items
                         .iter()
                         .filter(|i| !hidden.hides(&i.id))
-                        .map(|i| rights.json(i))
+                        .map(item_json)
                         .collect();
                     if !items.is_empty() || page.next.is_none() {
                         return Ok(json!({ "items": items, "next": page.next }));
@@ -598,7 +584,6 @@ impl Bridge {
                     .provider()?
                     .changes_since(anchor, limit.unwrap_or(500))
                     .map_err(provider_failure)?;
-                let rights = self.rights(&inner)?;
                 let mut cache = HashMap::new();
                 // What is inside a folder left out of this computer is gone for the system.
                 let (gone, updated): (Vec<_>, Vec<_>) = c
@@ -608,64 +593,13 @@ impl Bridge {
                 let mut deleted = c.deleted.clone();
                 deleted.extend(gone.into_iter().map(|i| i.id.clone()));
                 Ok(json!({
-                    "updated": updated.into_iter().map(|i| rights.json(i)).collect::<Vec<_>>(),
+                    "updated": updated.into_iter().map(item_json).collect::<Vec<_>>(),
                     "deleted": deleted,
                     "anchor": c.anchor,
                     "more": c.more,
                 }))
             }
             Request::Refresh { .. } => unreachable!("handled above"),
-            Request::WriteScope => {
-                let provider = inner.provider()?;
-                Ok(match self.scope() {
-                    Some(id) => match provider.store().remote_get(inner.drive()?, &id).map_err(internal)? {
-                        Some(r) if !r.deleted => {
-                            let path = provider.store().path_of(inner.drive()?, &id).map_err(internal)?;
-                            json!({ "id": id, "path": path })
-                        }
-                        _ => Value::Null,
-                    },
-                    None => Value::Null,
-                })
-            }
-            Request::SetWriteScope { path } => {
-                let path = path.unwrap_or_default();
-                let parts: Vec<&str> = path.split(['/', '\\']).filter(|p| !p.is_empty()).collect();
-                let previous = self.scope();
-                if parts.is_empty() {
-                    // The whole root is never a write folder: go back to read-only.
-                    match std::fs::remove_file(&self.scope_path) {
-                        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(internal(e)),
-                        _ => {}
-                    }
-                    if let (Some(old), Ok(provider), Ok(drive)) = (&previous, inner.provider(), inner.drive()) {
-                        provider.store().remote_touch_subtree(drive, old).map_err(internal)?;
-                    }
-                    return Ok(Value::Null);
-                }
-                // Validate and resolve the target folder BEFORE mutating the DB or scope file.
-                let provider = inner.provider()?;
-                let drive = inner.drive()?;
-                let mut cur = provider.root().map_err(provider_failure)?.id;
-                for part in &parts {
-                    let child = provider.store().remote_child(drive, &cur, part).map_err(internal)?;
-                    match child {
-                        Some(c) if c.is_folder && !c.package => cur = c.id,
-                        _ => {
-                            return Err(Failure::new(
-                                "not_found",
-                                format!("folder not found on OneDrive: {path}"),
-                            ))
-                        }
-                    }
-                }
-                write_atomic_file(&self.scope_path, cur.as_bytes()).map_err(internal)?;
-                if let Some(old) = previous.as_deref().filter(|old| *old != cur) {
-                    provider.store().remote_touch_subtree(drive, old).map_err(internal)?;
-                }
-                provider.store().remote_touch_subtree(drive, &cur).map_err(internal)?;
-                Ok(json!({ "id": cur, "path": parts.join("/") }))
-            }
             Request::CreateFolder { .. }
             | Request::CreateFile { .. }
             | Request::Replace { .. }
@@ -731,7 +665,7 @@ impl Bridge {
         if min_interval.is_some() && prefs::current().paused {
             return Ok(json!({ "skipped": true, "pages": 0, "upserted": 0, "deleted": 0 }));
         }
-        let lock_path = self.scope_path.with_file_name("refresh.lock");
+        let lock_path = self.data_dir.join("refresh.lock");
         let lock_file = std::fs::OpenOptions::new()
             .read(true)
             .write(true)
@@ -750,7 +684,7 @@ impl Bridge {
                 let _ = f.lock();
             }
         }
-        let stamp = self.scope_path.with_file_name("refresh.stamp");
+        let stamp = self.data_dir.join("refresh.stamp");
         if let Some(min) = min_interval {
             let recent = std::fs::metadata(&stamp)
                 .and_then(|m| m.modified())
@@ -789,6 +723,11 @@ impl Bridge {
         let scan_provider = Provider::new(scan_store, drive);
         if let Ok(scan) = &scan {
             self.needs_sign_in.store(false, Ordering::Relaxed);
+            // Explicit user refresh clears cached read-only flags so newly granted
+            // OneDrive/SharePoint permissions take effect immediately.
+            if min_interval.is_none() {
+                let _ = scan_provider.store().remote_clear_read_only(drive);
+            }
             tell_remote_changes(&account, &scan_provider, drive, before, scan.upserted + scan.deleted);
         }
         let scan = scan.map_err(|e| {
@@ -843,14 +782,6 @@ impl Bridge {
         Ok(current)
     }
 
-    /// Identifier of the write folder, read again every time: the app and the
-    /// extension are two processes and share this setting through this file.
-    fn scope(&self) -> Option<String> {
-        let id = std::fs::read_to_string(&self.scope_path).ok()?;
-        let id = id.trim();
-        (!id.is_empty()).then(|| id.to_owned())
-    }
-
     /// Is the item one of the folders left out of this computer, or inside one?
     /// Memoizes ancestor lookups in `cache` so batch change/listing filters stay O(N).
     fn hidden_cached(&self, inner: &Inner, id: &str, cache: &mut HashMap<String, bool>) -> bool {
@@ -888,15 +819,6 @@ impl Bridge {
         found
     }
 
-    fn rights<'a>(&self, inner: &'a Inner) -> Result<Rights<'a>, Failure> {
-        Ok(Rights {
-            store: inner.provider()?.store(),
-            drive: inner.drive()?,
-            scope: self.scope(),
-            seen: RefCell::new(std::collections::HashMap::new()),
-        })
-    }
-
     fn locked(&self) -> Result<std::sync::MutexGuard<'_, Inner>, Failure> {
         let mut inner = self
             .inner
@@ -917,7 +839,11 @@ impl Bridge {
         if current_prefs.paused {
             return Err(Failure::new("paused", "sync is paused"));
         }
-        let scope = self.scope();
+        let ro_target = match &op {
+            write::Op::CreateFolder { parent, .. } | write::Op::CreateFile { parent, .. } => Some(parent.clone()),
+            write::Op::Replace { id, .. } | write::Op::Delete { id, .. } => Some(id.clone()),
+            write::Op::Move { .. } => None,
+        };
         // What the person attempted (full relative path where known), for refusals & Activity.
         let (action, what, kind, activity_size, keyed_src) = {
             let inner = self.locked()?;
@@ -975,8 +901,15 @@ impl Bridge {
                 write::Op::Delete { id, .. } => ("delete", rel_of(id), bd_activity::Kind::Delete, 0, None),
             }
         };
-        let done = self.write_inner(scope.as_deref(), op, kind, &what, activity_size, keyed_src.as_deref());
+        let done = self.write_inner(op, kind, &what, activity_size, keyed_src.as_deref());
         if let Err(e) = &done {
+            if matches!(e, write::WriteError::AccessDenied(_)) {
+                if let (Some(target), Ok(inner)) = (ro_target, self.locked()) {
+                    if let (Ok(provider), Ok(drive)) = (inner.provider(), inner.drive()) {
+                        let _ = provider.store().remote_set_read_only(drive, &target, true);
+                    }
+                }
+            }
             if let write::WriteError::Remote(bd_graph::GraphError::Auth(auth_err)) = e {
                 if auth_err.is_permanent_rejection() {
                     self.needs_sign_in.store(true, Ordering::Relaxed);
@@ -1002,9 +935,8 @@ impl Bridge {
         match done.map_err(write_failure)? {
             Some(item) => {
                 let inner = self.locked()?;
-                let rights = self.rights(&inner)?;
                 let fresh = inner.provider()?.item(&item.id).map_err(provider_failure)?;
-                Ok(fresh.as_ref().map(|i| rights.json(i)).unwrap_or(Value::Null))
+                Ok(fresh.as_ref().map(item_json).unwrap_or(Value::Null))
             }
             None => Ok(Value::Null),
         }
@@ -1012,7 +944,6 @@ impl Bridge {
 
     fn write_inner(
         &self,
-        scope: Option<&str>,
         op: write::Op,
         kind: bd_activity::Kind,
         what: &str,
@@ -1030,7 +961,7 @@ impl Bridge {
                 write::Guard {
                     store: provider.store(),
                     drive,
-                    scope,
+                    scope: write::WriteScope::All,
                 }
                 .check(op)?,
                 drive,
@@ -1059,7 +990,7 @@ impl Bridge {
         write::Guard {
             store: provider.store(),
             drive,
-            scope,
+            scope: write::WriteScope::All,
         }
         .record(done)
     }
@@ -1511,6 +1442,9 @@ pub fn write_code(e: &write::WriteError) -> &'static str {
     match e {
         W::ReadOnly => "read_only",
         W::OutOfScope(_) => "out_of_scope",
+        W::AccessDenied(_) => "access_denied",
+        W::Locked(_) => "locked",
+        W::QuotaExceeded(_) => "quota_exceeded",
         W::BadName(_) => "bad_name",
         W::NotFound(_) => "not_found",
         W::NameTaken => "name_taken",
@@ -1560,64 +1494,22 @@ fn tell_remote_changes(account: &str, provider: &Provider, drive: i64, before: i
     }
 }
 
-/// Write rights of an item: `can_write` (rename, move or delete it, change
-/// its content) and `can_add` (create items in it).
-struct Rights<'a> {
-    store: &'a Store,
-    drive: i64,
-    scope: Option<String>,
-    /// Is this folder the write folder, or inside it?
-    seen: RefCell<std::collections::HashMap<String, bool>>,
-}
-
-impl Rights<'_> {
-    fn within(&self, id: &str) -> bool {
-        let Some(scope) = self.scope.as_deref() else {
-            return false;
-        };
-        let mut chain = Vec::new();
-        let mut cur = Some(id.to_owned());
-        let mut found = false;
-        while let Some(c) = cur {
-            if c == scope {
-                found = true;
-                break;
-            }
-            if let Some(&known) = self.seen.borrow().get(&c) {
-                found = known;
-                break;
-            }
-            if chain.len() > 4096 {
-                break;
-            }
-            cur = self
-                .store
-                .remote_get(self.drive, &c)
-                .ok()
-                .flatten()
-                .filter(|r| !r.deleted)
-                .and_then(|r| r.parent_id);
-            chain.push(c);
-        }
-        self.seen.borrow_mut().extend(chain.into_iter().map(|c| (c, found)));
-        found
-    }
-
-    fn json(&self, i: &Item) -> Value {
-        let parent_in = i.parent_id.as_deref().is_some_and(|p| self.within(p));
-        json!({
-            "id": i.id,
-            "parent": i.parent_id,
-            "name": i.name,
-            "folder": i.is_folder,
-            "size": i.size,
-            "modified": i.modified,
-            "version": i.version,
-            "contentVersion": i.content_version,
-            "canWrite": parent_in,
-            "canAdd": i.is_folder && (parent_in || self.scope.as_deref() == Some(i.id.as_str())),
-        })
-    }
+/// Serializes an item with its effective write rights (`canWrite` and `canAdd`),
+/// reflecting the user's OneDrive/SharePoint permissions (`read_only`).
+fn item_json(i: &Item) -> Value {
+    let writable = !i.read_only;
+    json!({
+        "id": i.id,
+        "parent": i.parent_id,
+        "name": i.name,
+        "folder": i.is_folder,
+        "size": i.size,
+        "modified": i.modified,
+        "version": i.version,
+        "contentVersion": i.content_version,
+        "canWrite": writable && i.parent_id.is_some(),
+        "canAdd": i.is_folder && writable,
+    })
 }
 
 // ----- C surface -----
@@ -1815,30 +1707,32 @@ mod tests {
     }
 
     #[test]
-    fn writes_are_refused_before_any_network_without_a_write_folder() {
+    fn writes_are_enabled_by_default_and_respect_item_permissions() {
         let dir = data_dir();
         let b = Bridge::open(dir.path()).unwrap();
-        assert!(ask(&b, json!({"op": "write_scope"}))["ok"].is_null());
         assert_eq!(
             ask(&b, json!({"op": "share_link", "path": "Nowhere/x"}))["code"],
             "not_found"
         );
-        // No token in this folder: a "read_only" refusal proves nothing was attempted.
-        assert_eq!(ask(&b, json!({"op": "delete", "id": "F"}))["code"], "read_only");
+        // Rights by default: the drive root allows adding items (not deleting root);
+        // normal folders allow both adding and editing/renaming/deleting.
+        let root = ask(&b, json!({"op": "root"}))["ok"].clone();
+        assert_eq!((root["canAdd"].clone(), root["canWrite"].clone()), (json!(true), json!(false)));
+        let docs = ask(&b, json!({"op": "item", "id": "D"}))["ok"].clone();
+        assert_eq!((docs["canAdd"].clone(), docs["canWrite"].clone()), (json!(true), json!(true)));
+        assert_eq!(ask(&b, json!({"op": "item", "id": "A"}))["ok"]["canWrite"], true);
+
+        // No token in this folder: valid writes proceed past local guard and fail with "not_signed_in",
+        // while unknown items fail with "not_found" and invalid names fail with "bad_name".
+        assert_eq!(ask(&b, json!({"op": "delete", "id": "F"}))["code"], "not_found");
         assert_eq!(
-            ask(&b, json!({"op": "create_folder", "parent": "D", "name": "x"}))["code"],
-            "read_only"
+            ask(&b, json!({"op": "create_folder", "parent": "D", "name": "bad:name"}))["code"],
+            "bad_name"
         );
         assert_eq!(
-            ask(&b, json!({"op": "set_write_scope", "path": "Inconnu"}))["code"],
-            "not_found"
+            ask(&b, json!({"op": "create_folder", "parent": "D", "name": "Valid"}))["code"],
+            "not_signed_in"
         );
-        assert_eq!(
-            ask(&b, json!({"op": "set_write_scope", "path": "Docs"}))["ok"]["id"],
-            "D"
-        );
-        assert_eq!(ask(&b, json!({"op": "write_scope"}))["ok"]["id"], "D");
-        // The item is found; there is no token here to go further.
         assert_eq!(
             ask(&b, json!({"op": "share_link", "path": "Docs/a.txt"}))["code"],
             "not_signed_in"
@@ -1847,27 +1741,26 @@ mod tests {
             ask(&b, json!({"op": "web_url", "path": "Docs"}))["code"],
             "not_signed_in"
         );
-        // Rights: one can create in the write folder, not rename it; its content can be modified.
-        let docs = ask(&b, json!({"op": "item", "id": "D"}))["ok"].clone();
+
+        // Marking an item/folder read-only (as learned from Graph 403) updates capabilities
+        // and blocks writes locally with "access_denied".
+        {
+            let store = Store::open(&dir.path().join("state.db")).unwrap();
+            let drive = store.list_drives().unwrap()[0].drive_id;
+            store.remote_set_read_only(drive, "D", true).unwrap();
+        }
+        let docs_ro = ask(&b, json!({"op": "item", "id": "D"}))["ok"].clone();
+        assert_eq!((docs_ro["canAdd"].clone(), docs_ro["canWrite"].clone()), (json!(false), json!(false)));
         assert_eq!(
-            (docs["canAdd"].clone(), docs["canWrite"].clone()),
-            (json!(true), json!(false))
+            ask(&b, json!({"op": "create_folder", "parent": "D", "name": "Blocked"}))["code"],
+            "access_denied"
         );
-        assert_eq!(ask(&b, json!({"op": "item", "id": "A"}))["ok"]["canWrite"], true);
-        assert_eq!(ask(&b, json!({"op": "root"}))["ok"]["canAdd"], false);
-        // The change of rights is announced to the system.
-        let changes = ask(&b, json!({"op": "changes", "anchor": 3}));
-        assert_eq!(changes["ok"]["updated"].as_array().unwrap().len(), 2);
-        // The setting is shared through the file: another bridge (the extension) sees it.
-        let other = Bridge::open(dir.path()).unwrap();
-        assert_eq!(ask(&other, json!({"op": "write_scope"}))["ok"]["id"], "D");
-        assert!(ask(&b, json!({"op": "set_write_scope"}))["ok"].is_null());
-        assert_eq!(ask(&other, json!({"op": "delete", "id": "F"}))["code"], "read_only");
         // Refusals are noted to be shown to the person.
         let refused = ask(&b, json!({"op": "refusals"}))["ok"].clone();
-        assert_eq!(refused.as_array().unwrap().len(), 3);
-        assert_eq!(refused[2]["action"], "delete");
+        assert!(!refused.as_array().unwrap().is_empty());
+        assert_eq!(refused[0]["code"], "access_denied");
         ask(&b, json!({"op": "clear_refusals"}));
+        let other = Bridge::open(dir.path()).unwrap();
         assert_eq!(ask(&other, json!({"op": "refusals"}))["ok"], json!([]));
     }
 
@@ -1931,10 +1824,6 @@ mod tests {
                 .unwrap();
         }
         let b = Bridge::open(dir.path()).unwrap();
-        assert_eq!(
-            ask(&b, json!({"op": "set_write_scope", "path": "Docs"}))["ok"]["id"],
-            "D"
-        );
         // Non-recursive delete on non-empty SUB must fail with not_empty before any network call.
         assert_eq!(
             ask(&b, json!({"op": "delete", "id": "SUB", "recursive": false}))["code"],

@@ -3,6 +3,12 @@
 What changed in each version of BetterDrive. The release notes on GitHub are
 taken from this file.
 
+## [0.3.0]
+
+### Changed
+- **Full read-write sync by default**: Removed the read-only-by-default mode and single-folder write guardrail so BetterDrive works like native OneDrive across the entire drive on macOS, Windows, and Linux (CLI `betterdrive mount` retains optional `--read-only` and `--write-folder` flags).
+- **OneDrive & SharePoint permissions respected**: BetterDrive now honors each user's real file and folder permissions from Microsoft Graph, mapping `403 AccessDenied`, `423 Locked`, and `507 QuotaExceeded` to native Finder/Explorer/FUSE errors and localized refusal messages, tracking read-only items/folders in SQLite (`SCHEMA_V8`), and refreshing permissions automatically on delta updates or manual Refresh.
+
 ## [0.2.1]
 
 ### Fixed

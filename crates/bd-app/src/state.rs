@@ -185,8 +185,6 @@ pub struct AppState {
     login_gen: u64,
     /// Time of the last automatic read of OneDrive.
     pub last_sync: Option<SharedString>,
-    /// Folder where writes are allowed (`None`: read-only everywhere).
-    pub write_scope: Option<SharedString>,
     pub refusals: Vec<Refusal>,
     /// Signature of the newest refusal seen so notifications keep firing past 50 entries.
     last_refusal_sig: Option<(String, String, String, String)>,
@@ -477,7 +475,6 @@ impl AppState {
             login_uri: None,
             login_gen: 0,
             last_sync: None,
-            write_scope: None,
             refusals: Vec::new(),
             last_refusal_sig: None,
             notice: None,
@@ -749,10 +746,9 @@ impl AppState {
             login_uri: None,
             login_gen: 0,
             last_sync: Some("01:23:45".into()),
-            write_scope: Some("BetterDrive-Test".into()),
             refusals: vec![
                 refusal("2", "01:20:11", "create_file", "report?.txt", "bad_name"),
-                refusal("1", "01:19:02", "move", "Notes", "out_of_scope"),
+                refusal("1", "01:19:02", "replace", "Shared/Contract.docx", "access_denied"),
             ],
             last_refusal_sig: None,
             notice: None,
@@ -885,7 +881,7 @@ impl AppState {
             "none"
         };
         let summary = format!(
-            "BetterDrive {}\nOS: {} ({})\nFile manager: {}\nAccount type: {}\nSigned in: {}\nFolder: {}\nPaused: {}\nWrite scope active: {}\nExclusions: {}\nLimits (KB/s): down={}, up={}\nRefusals: {}\nLast sync: {}\nLast error: {}",
+            "BetterDrive {}\nOS: {} ({})\nFile manager: {}\nAccount type: {}\nSigned in: {}\nFolder: {}\nPaused: {}\nExclusions: {}\nLimits (KB/s): down={}, up={}\nRefusals: {}\nLast sync: {}\nLast error: {}",
             self.version,
             std::env::consts::OS,
             std::env::consts::ARCH,
@@ -894,7 +890,6 @@ impl AppState {
             self.signed_in,
             folder_state,
             self.prefs.paused,
-            self.write_scope.is_some(),
             self.prefs.exclude.len(),
             self.prefs.download_limit_kbps,
             self.prefs.upload_limit_kbps,
@@ -979,11 +974,6 @@ impl AppState {
                 self.signed_in =
                     reply["signedIn"].as_bool().unwrap_or(false) && reply["ready"].as_bool().unwrap_or(false);
                 self.status = self.idle_status();
-                if self.signed_in {
-                    self.write_scope = call(&bridge, "write_scope", json!({}))
-                        .ok()
-                        .and_then(|v| v["path"].as_str().map(|s| SharedString::from(s.to_string())));
-                }
             }
             Err(e) => self.status = Status::error(e),
         }
@@ -1470,7 +1460,6 @@ impl AppState {
             |this, ()| {
                 this.signed_in = false;
                 this.account = None;
-                this.write_scope = None;
                 this.top_folders = FolderList::Idle;
                 this.last_sync = None;
                 this.refusals.clear();
@@ -1873,48 +1862,6 @@ impl AppState {
             |this, read| {
                 this.last_sync = Some(now());
                 read_summary(read)
-            },
-        );
-    }
-
-    /// Allows writes in one OneDrive folder; everywhere else stays read-only.
-    pub fn allow_writes(&mut self, folder: &str, cx: &mut Context<Self>) {
-        let path = folder.trim_matches(|c| c == '/' || c == ' ').to_string();
-        if path.is_empty() {
-            self.status = Status::error(t!("error.no_folder_path"));
-            cx.notify();
-            return;
-        }
-        self.run(
-            t!("status.searching").into_owned(),
-            cx,
-            move |bridge, host| {
-                let bridge = engine(bridge)?;
-                // Read OneDrive first: the folder may have just been created.
-                call(&bridge, "refresh", json!({}))?;
-                let reply = call(&bridge, "set_write_scope", json!({ "path": path }))?;
-                host.signal();
-                Ok(reply["path"].as_str().unwrap_or(&path).to_string())
-            },
-            |this, found| {
-                this.write_scope = Some(found.clone().into());
-                t!("status.write_allowed", path = found).into_owned()
-            },
-        );
-    }
-
-    pub fn forbid_writes(&mut self, cx: &mut Context<Self>) {
-        self.run(
-            t!("status.switching_read_only").into_owned(),
-            cx,
-            |bridge, host| {
-                call(engine(bridge)?.as_ref(), "set_write_scope", json!({}))?;
-                host.signal();
-                Ok(())
-            },
-            |this, ()| {
-                this.write_scope = None;
-                t!("status.read_only").into_owned()
             },
         );
     }

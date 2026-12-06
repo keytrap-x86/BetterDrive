@@ -36,6 +36,15 @@ pub enum GraphError {
     NameConflict,
     #[error("item not found (404)")]
     NotFound,
+    /// 403: the signed-in user does not have permission to modify this item.
+    #[error("permission denied (403): {0}")]
+    AccessDenied(String),
+    /// 423 (or 403 itemLocked): the item is locked or checked out on OneDrive/SharePoint.
+    #[error("item is locked (423): {0}")]
+    Locked(String),
+    /// 507: OneDrive storage quota exceeded.
+    #[error("storage quota exceeded (507): {0}")]
+    QuotaExceeded(String),
     #[error("io : {0}")]
     Io(#[from] std::io::Error),
     #[error("Graph response {status}: {body}")]

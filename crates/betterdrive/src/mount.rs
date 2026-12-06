@@ -21,11 +21,18 @@ fn print(event: Event) {
 }
 
 /// Serves `folder` until Ctrl-C.
-pub async fn run(data_dir: &Path, folder: &Path, write_folder: Option<&str>) -> Result<()> {
+pub async fn run(data_dir: &Path, folder: &Path, read_only: bool, write_folder: Option<&str>) -> Result<()> {
+    let write_mode = if read_only {
+        WriteFolder::None
+    } else if let Some(path) = write_folder {
+        WriteFolder::Path(path.to_owned())
+    } else {
+        WriteFolder::All
+    };
     let config = Config {
         data_dir: data_dir.to_owned(),
         folder: folder.to_owned(),
-        write_folder: write_folder.map_or(WriteFolder::None, |path| WriteFolder::Path(path.to_owned())),
+        write_folder: write_mode,
         poll: true,
         icon: r"%SystemRoot%\system32\imageres.dll,-1043".into(),
         on_event: Arc::new(print),
@@ -33,9 +40,12 @@ pub async fn run(data_dir: &Path, folder: &Path, write_folder: Option<&str>) -> 
     // Starting waits for the system: keep it off the async threads.
     let engine = tokio::task::block_in_place(|| Engine::start(config)).map_err(|e| anyhow!(e))?;
     println!("OneDrive is available in {}.", engine.folder().display());
-    match write_folder {
-        Some(path) => println!("Changes are sent to OneDrive inside “{path}” only. Everything else is read-only."),
-        None => println!("Read-only: nothing is sent to OneDrive."),
+    if read_only {
+        println!("Read-only: nothing is sent to OneDrive.");
+    } else if let Some(path) = write_folder {
+        println!("Changes are sent to OneDrive inside “{path}” only. Everything else is read-only.");
+    } else {
+        println!("Changes are synced with OneDrive according to your permissions.");
     }
     println!("Files are downloaded when opened. Press Ctrl-C to stop.");
     tokio::signal::ctrl_c().await?;

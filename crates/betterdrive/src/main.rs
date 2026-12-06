@@ -56,14 +56,16 @@ enum Command {
         path: String,
     },
     /// Windows and Linux: shows the signed-in OneDrive as a folder of
-    /// on-demand files, read-only, until Ctrl-C. Run `scan` first.
+    /// on-demand files until Ctrl-C. Run `scan` first.
     Mount {
         /// Folder to use (empty the first time). Default: BetterDrive in the user's folder.
         #[arg(long)]
         folder: Option<PathBuf>,
-        /// Path in OneDrive of the only folder where changes made in the
-        /// folder are sent to OneDrive, for example "BetterDrive-Test".
-        /// Without it, everything is read-only.
+        /// Mount read-only: nothing is sent to OneDrive.
+        #[arg(long, conflicts_with = "write_folder")]
+        read_only: bool,
+        /// Optional path in OneDrive to restrict writes to a single folder
+        /// (for example "BetterDrive-Test"). By default, the whole drive is writable.
         #[arg(long)]
         write_folder: Option<String>,
     },
@@ -262,12 +264,16 @@ async fn main() -> Result<()> {
             println!("{}", serde_json::to_string_pretty(&children)?);
         }
         #[cfg(any(windows, target_os = "linux"))]
-        Command::Mount { folder, write_folder } => {
+        Command::Mount {
+            folder,
+            read_only,
+            write_folder,
+        } => {
             let folder = match folder {
                 Some(folder) => folder.clone(),
                 None => bd_mount::folder_path(&dir, &dirs::home_dir().context("the user's folder was not found")?),
             };
-            mount::run(&dir, &folder, write_folder.as_deref()).await?;
+            mount::run(&dir, &folder, *read_only, write_folder.as_deref()).await?;
         }
         #[cfg(any(windows, target_os = "linux"))]
         Command::Unmount { all } => {

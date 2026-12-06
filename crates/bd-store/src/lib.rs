@@ -16,7 +16,7 @@ pub enum StoreError {
 
 pub type Result<T> = std::result::Result<T, StoreError>;
 
-const SCHEMA_VERSION: i64 = 7;
+const SCHEMA_VERSION: i64 = 8;
 
 mod trees;
 pub use trees::{clean_name, LocalRow, RemoteRow, SyncedRow};
@@ -114,7 +114,7 @@ impl Store {
         conn.pragma_update(None, "cache_size", -16 * 1024)?;
         let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         // Migrations in order: a database at version N gets steps N.. .
-        let steps: [&str; 7] = [
+        let steps: [&str; 8] = [
             SCHEMA_V1,
             trees::SCHEMA_V2,
             trees::SCHEMA_V3,
@@ -122,6 +122,7 @@ impl Store {
             trees::SCHEMA_V5,
             trees::SCHEMA_V6,
             trees::SCHEMA_V7,
+            trees::SCHEMA_V8,
         ];
         if !(0..=SCHEMA_VERSION).contains(&version) {
             return Err(StoreError::SchemaTooNew(version));
@@ -273,6 +274,7 @@ impl Store {
                     remote_modified  = excluded.remote_modified,
                     package          = excluded.package,
                     remote_deleted   = 0,
+                    read_only        = 0,
                     remote_epoch     = excluded.remote_epoch",
             )?;
             let mut delete = tx.prepare_cached(

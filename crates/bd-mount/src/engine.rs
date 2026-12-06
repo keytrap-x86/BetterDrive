@@ -6,7 +6,7 @@ use bd_auth::Authenticator;
 #[cfg(windows)]
 use bd_cloudfiles::Presentation;
 use bd_cloudfiles::{Entry, Source};
-use bd_ffi::write::{Guard, Op, Plan, WriteError};
+use bd_ffi::write::{self, Guard, Op, Plan, WriteError};
 use bd_graph::GraphClient;
 use bd_provider::Provider;
 use bd_store::Store;
@@ -40,13 +40,12 @@ const POLL_EVERY: u32 = 5;
 /// Where changes made in the folder may be sent to OneDrive.
 #[derive(Debug, Clone)]
 pub enum WriteFolder {
+    /// Full drive access (default — respects OneDrive/SharePoint permissions).
+    All,
     /// Nowhere: everything is read-only.
     None,
     /// The folder at this path in OneDrive, fixed for the whole run.
     Path(String),
-    /// The folder chosen in the app (the `write-scope` file of the data
-    /// folder), read again for every change.
-    Chosen,
 }
 
 /// What the engine reports while it runs.
@@ -187,15 +186,14 @@ impl Drive {
         self.provider.lock().map_err(|_| "engine unavailable".to_string())
     }
 
-    fn scope(&self) -> Option<String> {
+    fn scope(&self) -> write::WriteScope<'_> {
         match self.write_folder {
-            WriteFolder::None => None,
-            WriteFolder::Path(_) => self.fixed.clone(),
-            WriteFolder::Chosen => {
-                let id = std::fs::read_to_string(self.data_dir.join(bd_ffi::WRITE_SCOPE_FILE)).ok()?;
-                let id = id.trim();
-                (!id.is_empty()).then(|| id.to_owned())
-            }
+            WriteFolder::All => write::WriteScope::All,
+            WriteFolder::None => write::WriteScope::ReadOnly,
+            WriteFolder::Path(_) => match self.fixed.as_deref() {
+                Some(id) => write::WriteScope::Folder(id),
+                None => write::WriteScope::ReadOnly,
+            },
         }
     }
 
@@ -205,14 +203,13 @@ impl Drive {
         e.to_string()
     }
 
-    /// Checks a change against the write folder, without any network call.
+    /// Checks a change against permissions and any configured write scope, without any network call.
     fn check(&self, op: Op) -> Result<Plan, String> {
-        let scope = self.scope();
         let provider = self.locked()?;
         let guard = Guard {
             store: provider.store(),
             drive: self.drive_id,
-            scope: scope.as_deref(),
+            scope: self.scope(),
         };
         guard.check(op).map_err(|e| self.fail(e))
     }
@@ -270,24 +267,33 @@ impl Drive {
             return Err("sync is paused".into());
         }
         let (kind, what, total, key) = self.describe(&op);
+        let ro_target = match &op {
+            Op::CreateFolder { parent, .. } | Op::CreateFile { parent, .. } => Some(parent.clone()),
+            Op::Replace { id, .. } | Op::Delete { id, .. } => Some(id.clone()),
+            Op::Move { .. } => None,
+        };
         let plan = self.check(op)?;
         let doing = bd_activity::begin(&self.account, kind, &what, total).keyed(&key);
         // The lock is not held during the network call.
         let done = match self.runtime.block_on(plan.run(&mut self.graph.clone())) {
             Ok(done) => done,
             Err(e) => {
+                if matches!(e, WriteError::AccessDenied(_)) {
+                    if let (Some(target), Ok(provider)) = (ro_target, self.locked()) {
+                        let _ = provider.store().remote_set_read_only(self.drive_id, &target, true);
+                    }
+                }
                 let reason = self.fail(e);
                 doing.failed(&reason);
                 return Err(reason);
             }
         };
         doing.done();
-        let scope = self.scope();
         let provider = self.locked()?;
         let guard = Guard {
             store: provider.store(),
             drive: self.drive_id,
-            scope: scope.as_deref(),
+            scope: self.scope(),
         };
         let Some(item) = guard.record(done).map_err(|e| self.fail(e))? else {
             return Ok(None);
@@ -661,7 +667,10 @@ async fn serve(
     loop {
         tokio::select! {
             _ = stop.notified() => break,
-            _ = nudge.notified() => refresh = true,
+            _ = nudge.notified() => {
+                let _ = updates.remote_clear_read_only(drive_id);
+                refresh = true;
+            }
             _ = ticks.tick() => {}
         }
         let now = bd_ffi::prefs::sync(&config.data_dir);

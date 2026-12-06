@@ -83,6 +83,12 @@ ALTER TABLE drives ADD COLUMN active_epoch INTEGER;
 ALTER TABLE items ADD COLUMN remote_epoch INTEGER NOT NULL DEFAULT 0;
 "#;
 
+pub(crate) const SCHEMA_V8: &str = r#"
+-- Remember items/folders where OneDrive or SharePoint denied write permission (403)
+-- so Finder, Explorer, and FUSE reflect the user's real permissions.
+ALTER TABLE items ADD COLUMN read_only INTEGER NOT NULL DEFAULT 0;
+"#;
+
 pub(crate) const SCHEMA_V3: &str = r#"
 -- Node parked by the engine under a temporary name: not a rename by the user.
 ALTER TABLE local_nodes ADD COLUMN parked INTEGER NOT NULL DEFAULT 0;
@@ -104,6 +110,8 @@ pub struct RemoteRow {
     pub package: bool,
     /// Modification date, ISO 8601 as Graph returns it.
     pub modified: Option<String>,
+    /// True when OneDrive/SharePoint denied write permission on this item or folder.
+    pub read_only: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -143,7 +151,7 @@ pub fn clean_name(name: &str) -> &str {
     name.split('/').next().unwrap_or(name)
 }
 
-const REMOTE_COLS: &str = "local_id, remote_id, remote_parent_id, name, is_folder, remote_size, remote_hash, remote_etag, remote_deleted, package, remote_modified";
+const REMOTE_COLS: &str = "local_id, remote_id, remote_parent_id, name, is_folder, remote_size, remote_hash, remote_etag, remote_deleted, package, remote_modified, read_only";
 const LOCAL_COLS: &str = "node_id, parent_node, name, is_folder, size, mtime_ns, hash, present, file_id, parked";
 const SYNCED_COLS: &str =
     "remote_id, node_id, parent_remote_id, name, is_folder, hash, etag, local_size, local_mtime_ns";
@@ -161,6 +169,7 @@ fn remote_row(r: &Row<'_>) -> rusqlite::Result<RemoteRow> {
         deleted: r.get(8)?,
         package: r.get(9)?,
         modified: r.get(10)?,
+        read_only: r.get(11)?,
     })
 }
 
@@ -350,6 +359,7 @@ impl Store {
                     deleted: r.get(9)?,
                     package: r.get(10)?,
                     modified: r.get(11)?,
+                    read_only: r.get(12)?,
                 },
             ))
         })?;
@@ -585,6 +595,65 @@ impl Store {
             .prepare_cached("UPDATE items SET dirty = ?3 WHERE drive_id = ?1 AND remote_id = ?2")?
             .execute(params![drive, id, dirty])?;
         Ok(())
+    }
+
+    /// Marks an item or folder as read-only (or writable again) and bumps `change_seq`
+    /// so Finder / Explorer / FUSE immediately update its write capabilities.
+    pub fn remote_set_read_only(&self, drive: i64, id: &str, read_only: bool) -> Result<()> {
+        self.immediate_tx(|conn| {
+            let seq: i64 =
+                conn.query_row("SELECT change_seq FROM drives WHERE drive_id = ?1", [drive], |r| {
+                    r.get::<_, i64>(0)
+                })? + 1;
+            let changed = conn.execute(
+                "UPDATE items SET read_only = ?3, change_seq = ?4
+                 WHERE drive_id = ?1 AND remote_id = ?2 AND read_only != ?3",
+                params![drive, id, read_only, seq],
+            )?;
+            if changed > 0 {
+                conn.execute(
+                    "UPDATE drives SET change_seq = ?2 WHERE drive_id = ?1",
+                    params![drive, seq],
+                )?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Clears cached read-only flags on a drive (e.g. on an explicit user refresh)
+    /// so newly granted OneDrive/SharePoint permissions take effect immediately.
+    pub fn remote_clear_read_only(&self, drive: i64) -> Result<usize> {
+        let ids: Vec<i64> = {
+            let mut sel = self.conn.prepare_cached(
+                "SELECT local_id FROM items
+                 WHERE drive_id = ?1 AND remote_deleted = 0 AND read_only = 1
+                 ORDER BY local_id",
+            )?;
+            let rows = sel.query_map([drive], |r| r.get(0))?;
+            rows.collect::<rusqlite::Result<_>>()?
+        };
+        if ids.is_empty() {
+            return Ok(0);
+        }
+        for chunk in ids.chunks(2000) {
+            self.immediate_tx(|conn| {
+                let mut seq: i64 =
+                    conn.query_row("SELECT change_seq FROM drives WHERE drive_id = ?1", [drive], |r| r.get(0))?;
+                let mut upd = conn.prepare_cached(
+                    "UPDATE items SET read_only = 0, change_seq = ?2 WHERE local_id = ?1",
+                )?;
+                for lid in chunk {
+                    seq += 1;
+                    upd.execute(params![lid, seq])?;
+                }
+                conn.execute(
+                    "UPDATE drives SET change_seq = ?2 WHERE drive_id = ?1",
+                    params![drive, seq],
+                )?;
+                Ok(())
+            })?;
+        }
+        Ok(ids.len())
     }
 
     pub fn remote_forget(&self, drive: i64, id: &str) -> Result<()> {

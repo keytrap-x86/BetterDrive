@@ -1,8 +1,8 @@
 import FileProvider
 import UniformTypeIdentifiers
 
-/// A OneDrive item as Finder sees it. Modifiable only in the write folder
-/// chosen in the app (`canWrite`, `canAdd`).
+/// A OneDrive item as Finder sees it. Write capabilities (`canWrite`, `canAdd`)
+/// reflect the user's OneDrive and SharePoint permissions.
 final class Item: NSObject, NSFileProviderItem {
     let itemIdentifier: NSFileProviderItemIdentifier
     let parentItemIdentifier: NSFileProviderItemIdentifier

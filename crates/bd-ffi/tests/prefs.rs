@@ -110,8 +110,7 @@ fn preferences_change_what_the_bridge_shows_and_sends() {
         .count();
     assert_eq!(shown, 1);
 
-    // An excluded name is never sent, even inside the write folder.
-    ask(&bridge, json!({"op": "set_write_scope", "path": "Docs"}));
+    // An excluded name is never sent.
     let local = dir.path().join("shortcut.lnk");
     std::fs::write(&local, b"x").unwrap();
     let refused = ask(

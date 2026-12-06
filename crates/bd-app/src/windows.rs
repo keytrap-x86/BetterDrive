@@ -261,7 +261,7 @@ impl WindowsHost {
         let started = Engine::start(Config {
             data_dir: self.data_dir.clone(),
             folder: self.folder(),
-            write_folder: WriteFolder::Chosen,
+            write_folder: WriteFolder::All,
             // The app reads OneDrive itself and signals after each read.
             poll: false,
             icon,

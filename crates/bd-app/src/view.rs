@@ -66,7 +66,6 @@ pub struct MainView {
     _shown: Subscription,
     focus_handle: FocusHandle,
     page: Page,
-    write_folder: Entity<InputState>,
     folder_name: Entity<InputState>,
     exclusion: Entity<InputState>,
     download_limit: Entity<InputState>,
@@ -87,7 +86,6 @@ pub struct MainView {
     placeholder_language: Language,
     /// Last synced input values so external updates sync cleanly without clobbering active typing.
     synced_folder_name: Option<SharedString>,
-    synced_write_scope: Option<SharedString>,
     synced_download_limit: u64,
     synced_upload_limit: u64,
     /// Cached values so notice banners and device-code panels can animate out cleanly.
@@ -381,14 +379,6 @@ impl MainView {
     pub fn new(accounts: Entity<Accounts>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let state = accounts.read(cx).shown();
         let app = accounts.read(cx).first();
-        let initial_write_scope = state.read(cx).write_scope.clone();
-        let write_folder = cx.new(|cx| {
-            let input = InputState::new(window, cx).placeholder(text(t!("writes.placeholder")));
-            match &initial_write_scope {
-                Some(scope) => input.default_value(scope.clone()),
-                None => input,
-            }
-        });
         let exclusion = cx.new(|cx| InputState::new(window, cx).placeholder(text(t!("exclude.placeholder"))));
         let initial_folder_name = state.read(cx).folder_name.clone();
         let chosen_name = initial_folder_name
@@ -453,14 +443,6 @@ impl MainView {
                         let name = input.read(cx).value().to_string();
                         this.state.update(cx, |s, cx| s.rename_folder(name, cx));
                     }
-                }
-            }),
-        );
-        subscriptions.push(
-            cx.subscribe_in(&write_folder, window, |this, input, event: &InputEvent, _, cx| {
-                if matches!(event, InputEvent::PressEnter { .. }) && !this.state.read(cx).busy {
-                    let folder = input.read(cx).value().to_string();
-                    this.state.update(cx, |s, cx| s.allow_writes(&folder, cx));
                 }
             }),
         );
@@ -534,7 +516,6 @@ impl MainView {
             _shown: shown,
             focus_handle,
             page,
-            write_folder,
             folder_name,
             exclusion,
             download_limit,
@@ -549,7 +530,6 @@ impl MainView {
             activity_this_account: false,
             placeholder_language: settings.language,
             synced_folder_name: initial_folder_name,
-            synced_write_scope: initial_write_scope,
             synced_download_limit: prefs.download_limit_kbps,
             synced_upload_limit: prefs.upload_limit_kbps,
             last_notice_activity: initial_notice_activity,
@@ -565,9 +545,6 @@ impl MainView {
         let language = self.app.read(cx).settings.language;
         if language != self.placeholder_language {
             self.placeholder_language = language;
-            self.write_folder.update(cx, |input, cx| {
-                input.set_placeholder(text(t!("writes.placeholder")), window, cx)
-            });
             self.exclusion.update(cx, |input, cx| {
                 input.set_placeholder(text(t!("exclude.placeholder")), window, cx)
             });
@@ -575,11 +552,10 @@ impl MainView {
     }
 
     fn sync_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let (folder_name, write_scope, dl, ul) = {
+        let (folder_name, dl, ul) = {
             let s = self.state.read(cx);
             (
                 s.folder_name.clone(),
-                s.write_scope.clone(),
                 s.prefs.download_limit_kbps,
                 s.prefs.upload_limit_kbps,
             )
@@ -588,12 +564,6 @@ impl MainView {
             self.synced_folder_name = folder_name.clone();
             let value = folder_name.unwrap_or_default();
             self.folder_name
-                .update(cx, |input, cx| input.set_value(value, window, cx));
-        }
-        if write_scope != self.synced_write_scope {
-            self.synced_write_scope = write_scope.clone();
-            let value = write_scope.unwrap_or_default();
-            self.write_folder
                 .update(cx, |input, cx| input.set_value(value, window, cx));
         }
         if dl != self.synced_download_limit {
@@ -702,11 +672,10 @@ impl MainView {
         self.choosing_folders = false;
         self.editing_exclusions = false;
         self.editing_limits = false;
-        let (name, scope, dl, ul, notice, login_code) = {
+        let (name, dl, ul, notice, login_code) = {
             let s = self.state.read(cx);
             (
                 s.folder_name.clone(),
-                s.write_scope.clone(),
                 s.prefs.download_limit_kbps,
                 s.prefs.upload_limit_kbps,
                 s.notice.clone(),
@@ -718,13 +687,10 @@ impl MainView {
         self.activity_recent_scroll.set_offset(point(px(0.), px(0.)));
         self.folders_scroll.set_offset(point(px(0.), px(0.)));
         self.synced_folder_name = name.clone();
-        self.synced_write_scope = scope.clone();
         self.synced_download_limit = dl;
         self.synced_upload_limit = ul;
         self.folder_name
             .update(cx, |input, cx| input.set_value(name.unwrap_or_default(), window, cx));
-        self.write_folder
-            .update(cx, |input, cx| input.set_value(scope.unwrap_or_default(), window, cx));
         if dl > 0 {
             self.download_limit
                 .update(cx, |input, cx| input.set_value(dl.to_string(), window, cx));
@@ -1629,7 +1595,6 @@ impl MainView {
         let busy = state.busy;
         let paused = state.prefs.paused;
         let folder_enabled = state.folder_enabled;
-        let write_scope = state.write_scope.clone();
         let prefs = state.prefs.clone();
         let file_manager = state.file_manager();
         let folder_place = state.folder_place.clone();
@@ -1802,8 +1767,10 @@ impl MainView {
                                     let code = refusal.code().to_owned();
                                     let can_reveal = has_local
                                         && !what.is_empty()
-                                        && matches!(code.as_str(), "bad_name" | "name_taken" | "changed");
-                                    let scope_issue = matches!(code.as_str(), "out_of_scope" | "read_only");
+                                        && matches!(
+                                            code.as_str(),
+                                            "bad_name" | "name_taken" | "changed" | "access_denied" | "locked"
+                                        );
                                     let entry = h_flex()
                                         .id(refusal.key.clone())
                                         .px_4()
@@ -1833,19 +1800,6 @@ impl MainView {
                                                     .label(text(t!("item.reveal", app = file_manager)))
                                                     .on_click(cx.listener(move |this, _, _, cx| {
                                                         this.state.update(cx, |s, cx| s.reveal_item(&target, cx));
-                                                    })),
-                                            )
-                                        })
-                                        .when(scope_issue, |row| {
-                                            row.child(
-                                                Button::new(("refusal-scope", idx))
-                                                    .small()
-                                                    .ghost()
-                                                    .px_2p5()
-                                                    .label(text(t!("refusals.configure_write")))
-                                                    .on_click(cx.listener(|this, _, window, cx| {
-                                                        let handle = this.write_folder.read(cx).focus_handle(cx);
-                                                        window.focus(&handle, cx);
                                                     })),
                                             )
                                         });
@@ -2050,62 +2004,6 @@ impl MainView {
                 );
         }
         sections.push(section(heading(text(t!("section.files")), palette), folder).into_any_element());
-
-        // Write access sits directly below Files so read-only / write scope stays
-        // above the fold alongside refusals and folder controls.
-        let write_status_row = match &write_scope {
-            Some(path) => tinted_row(
-                IconName::LockOpen,
-                palette.warning,
-                text(t!("writes.allowed", path = path)),
-                detail(text(t!("writes.detail")), palette.muted),
-                palette,
-            ),
-            None => row(
-                IconName::Lock,
-                text(t!("writes.read_only")),
-                detail(text(t!("writes.detail")), palette.muted),
-                palette,
-            ),
-        };
-        let writes = card(palette)
-            .child(write_status_row.when(write_scope.is_some(), |row| {
-                row.child(
-                    Button::new("forbid-writes")
-                        .small()
-                        .label(text(t!("writes.make_read_only")))
-                        .disabled(busy)
-                        .on_click(cx.listener(|this, _, _, cx| this.state.update(cx, |s, cx| s.forbid_writes(cx)))),
-                )
-            }))
-            .child(divider(palette))
-            .child(
-                v_flex()
-                    .px_4()
-                    .py_3()
-                    .gap_1p5()
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(palette.muted)
-                            .child(text(t!("writes.folder_label"))),
-                    )
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .child(div().flex_1().child(Input::new(&self.write_folder).disabled(busy)))
-                            .child(
-                                Button::new("allow-writes")
-                                    .label(text(t!("writes.allow")))
-                                    .disabled(busy)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        let folder = this.write_folder.read(cx).value().to_string();
-                                        this.state.update(cx, |s, cx| s.allow_writes(&folder, cx));
-                                    })),
-                            ),
-                    ),
-            );
-        sections.push(section(heading(text(t!("writes.title")), palette), writes).into_any_element());
 
         // Static transfer policy (exclusions + bandwidth limits) collapsed into one card
         // with live summaries so operational controls stay scannable above the fold.

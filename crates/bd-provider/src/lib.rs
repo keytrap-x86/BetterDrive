@@ -39,6 +39,8 @@ pub struct Item {
     pub version: String,
     /// Changes only when the content changes: tells whether to download again.
     pub content_version: String,
+    /// True when OneDrive/SharePoint denied write permission on this item or folder.
+    pub read_only: bool,
 }
 
 /// One page of a folder's children.
@@ -260,6 +262,7 @@ fn to_item(r: RemoteRow) -> Item {
         modified: r.modified,
         version,
         content_version,
+        read_only: r.read_only,
     }
 }
 

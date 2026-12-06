@@ -134,6 +134,11 @@ final class Enumerator: NSObject, NSFileProviderEnumerator, @unchecked Sendable 
         case "not_empty":
             return NSError(domain: NSFileProviderErrorDomain, code: NSFileProviderError.Code.directoryNotEmpty.rawValue,
                            userInfo: [NSLocalizedDescriptionKey: e.message])
+        case "access_denied", "locked":
+            return NSError(domain: NSCocoaErrorDomain, code: NSFileWriteNoPermissionError,
+                           userInfo: [NSLocalizedDescriptionKey: e.message])
+        case "quota_exceeded":
+            return NSFileProviderError(.insufficientQuota)
         case "read_only", "out_of_scope", "bad_name", "changed", "rejected", "bad_request":
             // Final refusal: retrying would not help.
             return NSError(domain: NSFileProviderErrorDomain, code: NSFileProviderError.Code.cannotSynchronize.rawValue,

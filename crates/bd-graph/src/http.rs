@@ -275,6 +275,21 @@ impl GraphClient {
                 return Err(GraphError::Throttled { attempts: MAX_ATTEMPTS });
             }
             let body = resp.text().await.unwrap_or_default();
+            let (code, message) = parse_graph_error(&body);
+            match status {
+                StatusCode::FORBIDDEN => {
+                    if matches!(code.as_deref(), Some("itemLocked" | "resourceLocked" | "locked")) {
+                        return Err(GraphError::Locked(message));
+                    }
+                    if matches!(code.as_deref(), Some("quotaLimitReached")) {
+                        return Err(GraphError::QuotaExceeded(message));
+                    }
+                    return Err(GraphError::AccessDenied(message));
+                }
+                StatusCode::LOCKED => return Err(GraphError::Locked(message)),
+                StatusCode::INSUFFICIENT_STORAGE => return Err(GraphError::QuotaExceeded(message)),
+                _ => {}
+            }
             return Err(GraphError::Status {
                 status: status.as_u16(),
                 body: body.chars().take(500).collect(),
@@ -577,6 +592,22 @@ impl GraphClient {
             }
         }
     }
+}
+
+/// Extracts `(error.code, error.message)` from a Graph JSON error body, falling back to a bounded slice.
+fn parse_graph_error(body: &str) -> (Option<String>, String) {
+    if let Ok(v) = serde_json::from_str::<serde_json::Value>(body) {
+        let err = &v["error"];
+        let code = err["code"].as_str().map(str::to_owned);
+        if let Some(msg) = err["message"].as_str().filter(|m| !m.is_empty()) {
+            return (code, msg.chars().take(300).collect());
+        }
+        if let Some(c) = &code {
+            return (code.clone(), c.clone());
+        }
+    }
+    let fallback: String = body.trim().chars().take(300).collect();
+    (None, fallback)
 }
 
 /// Parses `Retry-After` headers as integer/decimal seconds or an RFC 7231 IMF-fixdate.

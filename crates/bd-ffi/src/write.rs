@@ -1,9 +1,10 @@
-//! Writes requested by the system integration (Finder, Explorer).
+//! Writes requested by the system integration (Finder, Explorer, FUSE).
 //!
-//! Guard rail: everything happens inside a single folder, the “write
-//! folder”, chosen explicitly by the person. Outside that folder, or as long
-//! as none is chosen, every write is refused before any network call. The
-//! write folder itself can be neither renamed, nor moved, nor deleted.
+//! By default (`WriteScope::All`), writes are allowed across the entire drive
+//! and respect the user's OneDrive/SharePoint permissions (`items.read_only`
+//! and Graph 403/423 responses). Optional CLI scopes (`WriteScope::Folder`,
+//! `WriteScope::ReadOnly`) can still restrict writes to a single folder or
+//! disable them completely.
 
 use std::path::PathBuf;
 
@@ -12,12 +13,30 @@ use bd_model::names::{check_name, is_ignored, NameProblem};
 use bd_model::RemoteItem;
 use bd_store::{RemoteRow, Store};
 
+/// Where local changes may be sent to OneDrive.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WriteScope<'a> {
+    /// Full drive access (default — respects OneDrive/SharePoint permissions).
+    #[default]
+    All,
+    /// Restricted to a single folder subtree.
+    Folder(&'a str),
+    /// Read-only everywhere.
+    ReadOnly,
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum WriteError {
-    #[error("write refused: no write folder is chosen (read-only)")]
+    #[error("write refused: folder is mounted read-only")]
     ReadOnly,
     #[error("write refused: “{0}” is outside the write folder")]
     OutOfScope(String),
+    #[error("permission denied by OneDrive: {0}")]
+    AccessDenied(String),
+    #[error("file is locked on OneDrive: {0}")]
+    Locked(String),
+    #[error("OneDrive storage quota exceeded: {0}")]
+    QuotaExceeded(String),
     #[error("name not allowed by OneDrive: {0}")]
     BadName(NameProblem),
     #[error("“{0}” is one of the files that are not synced")]
@@ -47,6 +66,9 @@ impl From<GraphError> for WriteError {
         match e {
             GraphError::NameConflict => WriteError::NameTaken,
             GraphError::PreconditionFailed => WriteError::Changed,
+            GraphError::AccessDenied(msg) => WriteError::AccessDenied(msg),
+            GraphError::Locked(msg) => WriteError::Locked(msg),
+            GraphError::QuotaExceeded(msg) => WriteError::QuotaExceeded(msg),
             other => WriteError::Remote(other),
         }
     }
@@ -139,40 +161,70 @@ impl Plan {
     }
 }
 
-/// The guard rail: checks a write against the known tree and the write folder.
+/// Checks a write against the known tree, user permissions, and optional write scope.
 pub struct Guard<'a> {
     pub store: &'a Store,
     pub drive: i64,
-    /// OneDrive identifier of the write folder; `None` = read-only.
-    pub scope: Option<&'a str>,
+    pub scope: WriteScope<'a>,
 }
 
 impl Guard<'_> {
-    /// The item, alive, and inside the write folder. With `strict`, the
-    /// write folder itself does not qualify. Nothing inside a OneNote notebook.
+    /// The item, alive, writable, and within `self.scope`. With `strict`,
+    /// the drive root (and any configured write-folder root) cannot be
+    /// renamed, moved, or deleted. Nothing inside a OneNote notebook.
     fn inside(&self, id: &str, strict: bool) -> Result<RemoteRow> {
-        let scope = self.scope.ok_or(WriteError::ReadOnly)?;
+        if matches!(self.scope, WriteScope::ReadOnly) {
+            return Err(WriteError::ReadOnly);
+        }
         let row = self.store.remote_get(self.drive, id)?.filter(|r| !r.deleted);
         let row = row.ok_or_else(|| WriteError::NotFound(id.to_owned()))?;
         let out = || WriteError::OutOfScope(row.name.clone());
-        if row.package || (strict && id == scope) {
+        if row.package {
             return Err(out());
         }
-        let mut cur = row.clone();
-        // Wide bound: a tree deeper than this would be a loop in the database.
-        for _ in 0..4096 {
-            if cur.id == scope {
-                return Ok(row);
+        if strict && row.parent_id.is_none() {
+            return Err(WriteError::AccessDenied("cannot modify the drive root".into()));
+        }
+        if row.read_only {
+            return Err(WriteError::AccessDenied(row.name.clone()));
+        }
+        match self.scope {
+            WriteScope::ReadOnly => Err(WriteError::ReadOnly),
+            WriteScope::All => {
+                // Ensure no ancestor is deleted or a OneNote package.
+                let mut cur = row.clone();
+                for _ in 0..4096 {
+                    let Some(parent) = cur.parent_id.as_deref() else {
+                        return Ok(row);
+                    };
+                    match self.store.remote_get(self.drive, parent)? {
+                        Some(p) if !p.deleted && !p.package => cur = p,
+                        _ => return Err(out()),
+                    }
+                }
+                Err(out())
             }
-            let Some(parent) = cur.parent_id.as_deref() else {
-                return Err(out());
-            };
-            match self.store.remote_get(self.drive, parent)? {
-                Some(p) if !p.deleted && !p.package => cur = p,
-                _ => return Err(out()),
+            WriteScope::Folder(scope) => {
+                if strict && id == scope {
+                    return Err(out());
+                }
+                let mut cur = row.clone();
+                // Wide bound: a tree deeper than this would be a loop in the database.
+                for _ in 0..4096 {
+                    if cur.id == scope {
+                        return Ok(row);
+                    }
+                    let Some(parent) = cur.parent_id.as_deref() else {
+                        return Err(out());
+                    };
+                    match self.store.remote_get(self.drive, parent)? {
+                        Some(p) if !p.deleted && !p.package => cur = p,
+                        _ => return Err(out()),
+                    }
+                }
+                Err(out())
             }
         }
-        Err(out())
     }
 
     fn folder(&self, id: &str) -> Result<RemoteRow> {
@@ -400,7 +452,17 @@ mod tests {
                 guard: Guard {
                     store: &self.store,
                     drive: self.drive,
-                    scope: Some(&self.test),
+                    scope: WriteScope::Folder(&self.test),
+                },
+                remote: &mut self.remote,
+            }
+        }
+        fn full_writer(&mut self) -> Writer<'_> {
+            Writer {
+                guard: Guard {
+                    store: &self.store,
+                    drive: self.drive,
+                    scope: WriteScope::All,
                 },
                 remote: &mut self.remote,
             }
@@ -460,11 +522,41 @@ mod tests {
         assert!(matches!(w.writer().delete(&test).await, Err(WriteError::OutOfScope(_))));
         assert!(matches!(
             w.writer().delete(ROOT_ID).await,
-            Err(WriteError::OutOfScope(_))
+            Err(WriteError::AccessDenied(_))
         ));
 
         assert!(w.remote.log.is_empty(), "no write call may go out: {:?}", w.remote.log);
         assert_eq!(w.remote.snapshot(), before);
+    }
+
+    #[tokio::test]
+    async fn full_scope_writes_anywhere_and_respects_read_only_items() {
+        let mut w = world().await;
+        let (outside, file) = (w.outside.clone(), w.outside_file.clone());
+        let src = w.file(b"updated");
+        // Can create at root and inside any writable folder.
+        let top = w.full_writer().create_folder(ROOT_ID, "NewTop").await.unwrap();
+        let created = w.full_writer().create_file(&top.id, "note.txt", &src).await.unwrap();
+        assert_eq!(w.remote.snapshot()["NewTop/note.txt"].as_deref(), Some(&b"updated"[..]));
+        // Cannot delete or rename the drive root itself.
+        assert!(matches!(
+            w.full_writer().delete(ROOT_ID).await,
+            Err(WriteError::AccessDenied(_))
+        ));
+        // Read-only items/folders (learned from 403) are refused before network calls.
+        w.store.remote_set_read_only(w.drive, &file, true).unwrap();
+        w.store.remote_set_read_only(w.drive, &outside, true).unwrap();
+        assert!(matches!(
+            w.full_writer().delete(&file).await,
+            Err(WriteError::AccessDenied(_))
+        ));
+        assert!(matches!(
+            w.full_writer().create_file(&outside, "blocked.txt", &src).await,
+            Err(WriteError::AccessDenied(_))
+        ));
+        // Clearing read-only restores write access.
+        assert_eq!(w.store.remote_clear_read_only(w.drive).unwrap(), 2);
+        w.full_writer().delete(&created.id).await.unwrap();
     }
 
     #[tokio::test]
@@ -476,7 +568,7 @@ mod tests {
             guard: Guard {
                 store: &w.store,
                 drive: w.drive,
-                scope: None,
+                scope: WriteScope::ReadOnly,
             },
             remote: &mut w.remote,
         };
