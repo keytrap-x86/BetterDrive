@@ -73,7 +73,20 @@ fi
 # rustc only reports the list when it recompiles: if it is missing, force it.
 if [ ! -s "$OUT/${LIB%.a}.ldflags" ]; then
     touch "crates/$CRATE/src/lib.rs"
-    build "${target}"
+    if [ "${CONFIGURATION:-Debug}" = "Release" ]; then
+        for target in aarch64-apple-darwin x86_64-apple-darwin; do
+            build "$target"
+        done
+        lipo -create \
+            "target/aarch64-apple-darwin/release/$LIB" \
+            "target/x86_64-apple-darwin/release/$LIB" \
+            -output "$OUT/$LIB.tmp"
+        mv "$OUT/$LIB.tmp" "$OUT/$LIB"
+    else
+        build "${target}"
+        cp "target/$target/release/$LIB" "$OUT/$LIB.tmp"
+        mv "$OUT/$LIB.tmp" "$OUT/$LIB"
+    fi
     if [ ! -s "$OUT/${LIB%.a}.ldflags" ]; then
         echo "error: list of system libraries not found for $CRATE (see $LOG)." >&2
         exit 1

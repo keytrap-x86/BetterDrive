@@ -55,12 +55,12 @@ impl FakeDrive {
         }
         let group = self.files_per_folder + 1;
         let folder_index = (n - 1) / group;
-        let is_folder = (n - 1) % group == 0;
+        let is_folder = (n - 1).is_multiple_of(group);
         let folder_n = folder_index * group + 1;
         let id = format!("01FAKE{n:012X}");
         if is_folder {
             // One folder in 50 is at the root, the others under the previous “group head”.
-            let parent = if folder_index % 50 == 0 {
+            let parent = if folder_index.is_multiple_of(50) {
                 "root".to_owned()
             } else {
                 format!("01FAKE{:012X}", (folder_index - folder_index % 50) * group + 1)
@@ -118,7 +118,7 @@ impl DeltaSource for FakeDrive {
                 .and_then(|n| n.parse::<u64>().ok())
                 .ok_or_else(|| GraphError::Status {
                     status: 400,
-                    body: format!("lien inconnu {l}"),
+                    body: format!("unknown link {l}"),
                 })?,
         };
         let end = (start + self.page_size).min(self.total);

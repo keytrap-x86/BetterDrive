@@ -92,15 +92,25 @@ fn expand(path: &str) -> PathBuf {
     PathBuf::from(text)
 }
 
+/// Is `path` the folder itself or somewhere inside it? Case is ignored on Windows.
+fn is_inside(path: &Path, folder: &Path) -> bool {
+    let lower = |p: &Path| {
+        p.components()
+            .map(|c| c.as_os_str().to_string_lossy().to_lowercase())
+            .collect::<Vec<_>>()
+    };
+    let (path, folder) = (lower(path), lower(folder));
+    !folder.is_empty() && path.len() >= folder.len() && path[..folder.len()] == folder[..]
+}
+
 pub fn find() -> Option<OneDriveFound> {
-    let exe = exe()?;
+    exe()?;
     let hkcu = RegKey::predef(HKEY_CURRENT_USER);
     let mut found = OneDriveFound {
         running: running(),
         autostart: run_command().is_some(),
         ..OneDriveFound::default()
     };
-    let _ = exe;
     if let Ok(accounts) = hkcu.open_subkey_with_flags(format!(r"{ONEDRIVE_KEY}\Accounts"), KEY_READ) {
         for name in accounts.enum_keys().flatten() {
             let Ok(account) = accounts.open_subkey_with_flags(&name, KEY_READ) else {
@@ -129,25 +139,25 @@ pub fn find() -> Option<OneDriveFound> {
                 continue;
             };
             let path = expand(&path);
-            if found
-                .folders
-                .iter()
-                .any(|folder| crate::migrate::is_inside(&path, folder))
-            {
+            if found.folders.iter().any(|folder| is_inside(&path, folder)) {
                 found.redirected.push(name.to_owned());
             }
         }
     }
-    // Settings an administrator set by policy: the only ones OneDrive documents.
-    for root in [HKEY_LOCAL_MACHINE, HKEY_CURRENT_USER] {
+    // Settings set by policy: evaluate HKCU first so machine policy (HKLM) takes precedence.
+    for root in [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE] {
         let Ok(policy) = RegKey::predef(root).open_subkey_with_flags(POLICY_KEY, KEY_READ) else {
             continue;
         };
         if let Ok(limit) = policy.get_value::<u32, _>("DownloadBandwidthLimit") {
-            found.download_limit_kbps = u64::from(limit);
+            if limit > 0 {
+                found.download_limit_kbps = u64::from(limit);
+            }
         }
         if let Ok(limit) = policy.get_value::<u32, _>("UploadBandwidthLimit") {
-            found.upload_limit_kbps = u64::from(limit);
+            if limit > 0 {
+                found.upload_limit_kbps = u64::from(limit);
+            }
         }
         if let Ok(list) = policy.open_subkey_with_flags("EnableODIgnoreListFromGPO", KEY_READ) {
             for (_, value) in list.enum_values().flatten() {
@@ -167,17 +177,8 @@ pub fn stopped(data_dir: &Path) -> bool {
 
 /// Quits OneDrive and removes its start at sign-in.
 pub fn stop(data_dir: &Path) -> Result<(), String> {
-    let exe = exe().ok_or("OneDrive is not installed")?;
-    let undo_path = data_dir.join(UNDO_FILE);
-    // Keep the first record: a second stop must not forget how it started.
-    if !undo_path.is_file() {
-        let undo = Undo {
-            run: run_command(),
-            exe: exe.clone(),
-        };
-        let text = serde_json::to_vec_pretty(&undo).map_err(|e| e.to_string())?;
-        std::fs::write(&undo_path, text).map_err(|e| e.to_string())?;
-    }
+    let exe = exe().ok_or_else(|| rust_i18n::t!("error.not_on_this_system").into_owned())?;
+    let previous_run = run_command();
     if running() {
         let _ = std::process::Command::new(&exe).arg("/shutdown").status();
         for _ in 0..40 {
@@ -187,14 +188,24 @@ pub fn stop(data_dir: &Path) -> Result<(), String> {
             std::thread::sleep(Duration::from_millis(250));
         }
     }
-    if run_command().is_some() {
+    if running() {
+        return Err(rust_i18n::t!("error.onedrive_running").into_owned());
+    }
+    let undo_path = data_dir.join(UNDO_FILE);
+    // Keep the first record: a second stop must not forget how it started.
+    if !undo_path.is_file() {
+        let undo = Undo {
+            run: previous_run.clone(),
+            exe,
+        };
+        let text = serde_json::to_vec_pretty(&undo).map_err(|e| e.to_string())?;
+        std::fs::write(&undo_path, text).map_err(|e| e.to_string())?;
+    }
+    if previous_run.is_some() {
         RegKey::predef(HKEY_CURRENT_USER)
             .open_subkey_with_flags(RUN_KEY, KEY_SET_VALUE)
             .and_then(|key| key.delete_value(RUN_NAME))
             .map_err(|e| e.to_string())?;
-    }
-    if running() {
-        return Err("OneDrive is still running".into());
     }
     Ok(())
 }

@@ -10,8 +10,10 @@ use bd_mount::{Config, Engine, Event, WriteFolder};
 use rust_i18n::t;
 use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, MouseButton, TrayIcon, TrayIconBuilder, TrayIconEvent};
-use windows_sys::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS, HANDLE};
-use windows_sys::Win32::System::Threading::{CreateEventW, CreateMutexW, SetEvent, WaitForSingleObject, INFINITE};
+use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE};
+use windows_sys::Win32::System::Threading::{
+    CreateEventW, CreateMutexW, OpenProcess, SetEvent, WaitForSingleObject, INFINITE, PROCESS_SYNCHRONIZE,
+};
 use winreg::enums::{HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE};
 use winreg::RegKey;
 
@@ -26,6 +28,9 @@ pub const BACKGROUND_FLAG: &str = "--background";
 /// Passed to a helper copy of the app: read every file of the folder that
 /// follows, which downloads them, then print the bytes read.
 pub const DOWNLOAD_FLAG: &str = "--download-all";
+/// Passed to a helper copy of the app: wait for the parent PID to exit, then
+/// launch the downloaded setup executable directly without any shell.
+pub const APPLY_UPDATE_FLAG: &str = "--apply-update";
 /// Identity of the app for Windows notifications; the installer gives the
 /// same one to the Start menu shortcut.
 const APP_USER_MODEL_ID: &str = "BetterDrive.App";
@@ -46,7 +51,10 @@ pub fn claim_single_instance() -> bool {
         return true;
     }
     if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
-        unsafe { SetEvent(event) };
+        unsafe {
+            SetEvent(event);
+            CloseHandle(event);
+        }
         return false;
     }
     // Held until the app exits: the installer waits for it before replacing files.
@@ -85,6 +93,44 @@ fn tray_icon_image() -> Option<Icon> {
         .ok()
 }
 
+/// Helper entrypoint: waits for `parent_pid` to exit (releasing the single-instance
+/// mutex), then launches the verified installer directly without `cmd.exe`.
+pub fn apply_update(parent_pid: u32, installer: &std::path::Path) {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let Some(updates_dir) = dirs::data_local_dir().map(|d| d.join("BetterDrive").join("updates")) else {
+        return;
+    };
+    let Ok(canonical_dir) = std::fs::canonicalize(&updates_dir) else {
+        return;
+    };
+    let Ok(canonical_file) = std::fs::canonicalize(installer) else {
+        return;
+    };
+    if !canonical_file.starts_with(&canonical_dir) || !canonical_file.is_file() {
+        return;
+    }
+    if parent_pid != 0 {
+        // SAFETY: standard Win32 wait on parent process handle, closed right after.
+        unsafe {
+            let proc = OpenProcess(PROCESS_SYNCHRONIZE, 0, parent_pid);
+            if !proc.is_null() {
+                WaitForSingleObject(proc, 60_000);
+                CloseHandle(proc);
+            }
+        }
+    }
+    let _ = std::process::Command::new(&canonical_file)
+        .args([
+            "/VERYSILENT",
+            "/SUPPRESSMSGBOXES",
+            "/NORESTART",
+            "/relaunch=--background",
+        ])
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn();
+}
+
 /// Shows a Windows notification in the app's name.
 pub fn toast(title: &str, body: &str) {
     let _ = notify_rust::Notification::new()
@@ -101,6 +147,7 @@ pub struct WindowsHost {
     engine: Mutex<Option<Engine>>,
     enabled: AtomicBool,
     labels: Mutex<Option<MenuLabels>>,
+    summary: Mutex<Option<String>>,
     /// The engine reports from its own thread; the app shows it later.
     trouble: Arc<Mutex<Option<String>>>,
     /// False for a further account: the notification area icon, the launch
@@ -118,6 +165,7 @@ impl WindowsHost {
             folder: Mutex::new(folder),
             engine: Mutex::new(None),
             labels: Mutex::new(None),
+            summary: Mutex::new(None),
             trouble: Arc::new(Mutex::new(None)),
             primary,
         })
@@ -137,7 +185,10 @@ impl WindowsHost {
 
     /// Starts serving the folder. Waits for Windows: not for the main thread.
     fn start_engine(&self) -> Result<(), String> {
-        let mut engine = self.engine.lock().map_err(|_| "engine unavailable".to_string())?;
+        let mut engine = self
+            .engine
+            .lock()
+            .map_err(|_| t!("error.engine_unavailable").into_owned())?;
         if engine.is_some() {
             return Ok(());
         }
@@ -173,6 +224,9 @@ impl WindowsHost {
 }
 
 impl Host for WindowsHost {
+    fn supports_multiple_accounts(&self) -> bool {
+        true
+    }
     fn for_account(&self, data_dir: &std::path::Path) -> Option<Arc<dyn Host>> {
         let host = Self::serving(data_dir.to_owned(), false).ok()?;
         Some(Arc::new(host))
@@ -205,11 +259,17 @@ impl Host for WindowsHost {
         if enabled {
             return self.start_engine();
         }
-        let running = self.engine.lock().map_err(|_| "engine unavailable".to_string())?.take();
+        let running = self
+            .engine
+            .lock()
+            .map_err(|_| t!("error.engine_unavailable").into_owned())?
+            .take();
         if let Some(engine) = running {
             engine.stop();
         }
-        bd_mount::unregister(&self.data_dir)?;
+        if bd_mount::is_registered(&self.data_dir) {
+            bd_mount::unregister(&self.data_dir)?;
+        }
         self.enabled.store(false, Ordering::Relaxed);
         crate::explorer_win::refresh();
         Ok(())
@@ -270,17 +330,23 @@ impl Host for WindowsHost {
         Ok(bd_mount::free_space(path).1)
     }
     fn download_all(&self) -> Result<u64, String> {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         // Windows does not call the app for its own reads: a helper process reads the files.
         let exe = std::env::current_exe().map_err(|e| e.to_string())?;
         let output = std::process::Command::new(exe)
             .arg(DOWNLOAD_FLAG)
             .arg(&self.folder())
+            .creation_flags(CREATE_NO_WINDOW)
             .output()
             .map_err(|e| e.to_string())?;
+        if !output.status.success() {
+            return Err(t!("error.engine_unavailable").into_owned());
+        }
         String::from_utf8_lossy(&output.stdout)
             .trim()
             .parse::<u64>()
-            .map_err(|_| "the download helper did not finish".to_string())
+            .map_err(|_| t!("error.engine_unavailable").into_owned())
     }
 
     fn find_onedrive(&self) -> Option<OneDriveFound> {
@@ -323,17 +389,13 @@ impl Host for WindowsHost {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         const DETACHED: u32 = 0x0000_0200; // CREATE_NEW_PROCESS_GROUP
-                                           // Setup refuses to run while the app does: it starts a few seconds
-                                           // after the app has quit, replaces the files without a window and
-                                           // starts the new version in the background.
-        let run = format!(
-            r#"ping -n 6 127.0.0.1 >nul & "{}" /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /relaunch=--background"#,
-            file.display()
-        );
-        std::process::Command::new("cmd")
-            .raw_arg("/d /c \"")
-            .raw_arg(&run)
-            .raw_arg("\"")
+        // Spawn a helper instance of ourselves to wait on our PID and invoke the
+        // installer directly — no `cmd.exe` shell and no arbitrary sleep race.
+        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        std::process::Command::new(exe)
+            .arg(APPLY_UPDATE_FLAG)
+            .arg(std::process::id().to_string())
+            .arg(file)
             .creation_flags(CREATE_NO_WINDOW | DETACHED)
             .spawn()
             .map(|_| ())
@@ -363,6 +425,9 @@ impl Host for WindowsHost {
         if !self.primary {
             return;
         }
+        if let Ok(mut slot) = self.summary.lock() {
+            *slot = Some(summary.to_owned());
+        }
         TRAY.with_borrow(|tray| {
             if let Some(tray) = tray {
                 tray.summary.set_text(summary);
@@ -386,6 +451,20 @@ impl Host for WindowsHost {
             *slot = Some(labels.clone());
         }
     }
+    fn on_language_changed(&self) {
+        if self.primary {
+            crate::explorer_win::refresh();
+        }
+    }
+    fn stop(&self) {
+        let running = self.engine.lock().ok().and_then(|mut engine| engine.take());
+        if let Some(engine) = running {
+            engine.stop();
+        }
+        if self.primary {
+            TRAY.set(None);
+        }
+    }
 
     fn ready(self: Arc<Self>) {
         // The folder enabled earlier is served again, off the main thread.
@@ -407,7 +486,13 @@ impl Host for WindowsHost {
         let label = |pick: fn(&MenuLabels) -> &String, fallback: &str| {
             labels.as_ref().map_or_else(|| fallback.to_owned(), |l| pick(l).clone())
         };
-        let summary = MenuItem::new("BetterDrive", false, None);
+        let initial_summary = self
+            .summary
+            .lock()
+            .ok()
+            .and_then(|slot| slot.clone())
+            .unwrap_or_else(|| "BetterDrive".to_owned());
+        let summary = MenuItem::new(&initial_summary, false, None);
         let show = MenuItem::new(label(|l| &l.show, "Open BetterDrive"), true, None);
         let folder = MenuItem::new(label(|l| &l.folder, "Open folder"), true, None);
         let refresh = MenuItem::new(label(|l| &l.refresh, "Refresh now"), true, None);

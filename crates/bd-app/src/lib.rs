@@ -12,7 +12,7 @@ mod links_win;
 mod linux;
 #[cfg(all(target_os = "macos", feature = "mac-host"))]
 mod mac;
-mod migrate;
+pub(crate) mod motion;
 #[cfg(target_os = "linux")]
 mod onedrive_linux;
 #[cfg(windows)]
@@ -42,7 +42,21 @@ use view::MainView;
 
 rust_i18n::i18n!("locales", fallback = "en");
 
-actions!(betterdrive, [Quit, ShowMain]);
+actions!(
+    betterdrive,
+    [
+        Quit,
+        ShowMain,
+        RefreshAll,
+        NavSync,
+        NavActivity,
+        NavAccount,
+        NavNotifications,
+        NavGeneral,
+        NavAbout,
+        TogglePause
+    ]
+);
 
 /// Commands sent to the app from outside the window (menu bar).
 #[derive(Clone, Copy, Debug)]
@@ -122,6 +136,14 @@ pub fn run_helper() -> bool {
                 println!("{bytes}");
             }
         }
+        windows::APPLY_UPDATE_FLAG => {
+            let pid = target
+                .and_then(|p| p.to_str().and_then(|s| s.parse::<u32>().ok()))
+                .unwrap_or(0);
+            if let Some(installer) = args.next().map(std::path::PathBuf::from) {
+                windows::apply_update(pid, &installer);
+            }
+        }
         links_win::RELEASE_FLAG => links_win::release(),
         explorer_win::COPY_LINK_FLAG | explorer_win::VIEW_ONLINE_FLAG => {
             if let Some(item) = target {
@@ -172,6 +194,7 @@ impl AssetSource for Assets {
     fn load(&self, path: &str) -> gpui_kit::Result<Option<Cow<'static, [u8]>>> {
         match path {
             "bd/cloud.svg" => Ok(Some(Cow::Borrowed(include_bytes!("../assets/cloud.svg")))),
+            "bd/app-icon.png" => Ok(Some(Cow::Borrowed(include_bytes!("../assets/app-icon.png")))),
             _ => match ExtraIcons.load(path) {
                 Ok(Some(bytes)) => Ok(Some(bytes)),
                 _ => gpui_kit::assets::Assets.load(path),
@@ -190,6 +213,15 @@ struct Shell {
 
 impl Global for Shell {}
 
+pub(crate) fn refresh_app_menus(cx: &mut App) {
+    cx.set_menus(vec![Menu::new("BetterDrive").items([
+        MenuItem::action(t!("menu.show").into_owned(), ShowMain),
+        MenuItem::action(t!("menu.refresh").into_owned(), RefreshAll),
+        MenuItem::separator(),
+        MenuItem::action(t!("menu.quit").into_owned(), Quit),
+    ])]);
+}
+
 /// Applies the appearance choice: light, dark, or whatever the system uses now.
 pub(crate) fn apply_appearance(appearance: Appearance, window: Option<&mut Window>, cx: &mut App) {
     match appearance {
@@ -200,30 +232,40 @@ pub(crate) fn apply_appearance(appearance: Appearance, window: Option<&mut Windo
     apply_brand(cx);
 }
 
-/// BetterDrive's accent (the violet of its icon) on top of the stock theme.
+/// BetterDrive's glacial cyan-cobalt accent on top of the stock theme.
 fn apply_brand(cx: &mut App) {
     // `Theme::update` keeps the tokens the components paint from in step with the colours.
     Theme::update(cx, |theme| {
-        let (base, hover, active): (u32, u32, u32) = if theme.is_dark() {
-            (0x8B5CF6, 0x9B72F8, 0x7C3AED)
+        if theme.is_dark() {
+            // Luminous glacial sky for icons, progress bars, and focus rings;
+            // deeper cobalt-sky for solid primary buttons so white labels stay WCAG AA legible.
+            theme.primary = rgb(0x38BDF8).into();
+            theme.primary_hover = rgb(0x7DD3FC).into();
+            theme.primary_active = rgb(0x0EA5E9).into();
+            theme.primary_foreground = gpui_kit::white();
+            theme.button_primary = rgb(0x0284C7).into();
+            theme.button_primary_hover = rgb(0x0EA5E9).into();
+            theme.button_primary_active = rgb(0x0369A1).into();
+            theme.button_primary_foreground = gpui_kit::white();
+            theme.ring = rgb(0x38BDF8).into();
         } else {
-            (0x7C3AED, 0x6D28D9, 0x5B21B6)
-        };
-        theme.primary = rgb(base).into();
-        theme.primary_hover = rgb(hover).into();
-        theme.primary_active = rgb(active).into();
-        theme.primary_foreground = gpui_kit::white();
-        theme.button_primary = rgb(base).into();
-        theme.button_primary_hover = rgb(hover).into();
-        theme.button_primary_active = rgb(active).into();
-        theme.button_primary_foreground = gpui_kit::white();
-        theme.ring = rgb(base).into();
+            theme.primary = rgb(0x0284C7).into();
+            theme.primary_hover = rgb(0x0369A1).into();
+            theme.primary_active = rgb(0x075985).into();
+            theme.primary_foreground = gpui_kit::white();
+            theme.button_primary = rgb(0x0277B5).into();
+            theme.button_primary_hover = rgb(0x0369A1).into();
+            theme.button_primary_active = rgb(0x075985).into();
+            theme.button_primary_foreground = gpui_kit::white();
+            theme.ring = rgb(0x0284C7).into();
+        }
         theme.radius = px(8.);
         theme.radius_lg = px(12.);
     });
 }
 
 fn show_window(cx: &mut App) {
+    gpui_kit::base::apply_system_reduce_motion(cx);
     let shell = cx.global::<Shell>();
     let accounts = shell.accounts.clone();
     if let Some(window) = shell.window {
@@ -273,7 +315,7 @@ pub fn run(host: Arc<dyn Host>, demo: bool) {
         let _ = COMMANDS.set(sender);
         cx.spawn(async move |cx: &mut AsyncApp| {
             while let Some(command) = receiver.next().await {
-                let _ = cx.update(|cx| match command {
+                cx.update(|cx| match command {
                     Command::ShowWindow => {
                         show_window(cx);
                         take_link(cx);
@@ -294,18 +336,31 @@ pub fn run(host: Arc<dyn Host>, demo: bool) {
         })
         .detach();
 
-        // App menu and the usual shortcuts.
+        // App menu and cross-platform shortcuts (`secondary` = Cmd on macOS, Ctrl on Windows/Linux).
         cx.on_action(|_: &Quit, cx| cx.quit());
         cx.on_action(|_: &ShowMain, cx| show_window(cx));
+        cx.on_action(|_: &RefreshAll, cx| {
+            let states = cx.global::<Shell>().accounts.read(cx).list.clone();
+            for state in states {
+                state.update(cx, |state, cx| state.refresh(cx));
+            }
+        });
+        let bind = |keys: &str, action: Box<dyn gpui_kit::Action>| {
+            KeyBinding::load(keys, action, None, false, None, cx).expect("valid static keybinding")
+        };
         cx.bind_keys([
-            KeyBinding::new("cmd-q", Quit, None),
-            KeyBinding::new("cmd-0", ShowMain, None),
+            bind("secondary-q", Box::new(Quit)),
+            bind("secondary-0", Box::new(ShowMain)),
+            bind("secondary-r", Box::new(RefreshAll)),
+            bind("secondary-1", Box::new(NavSync)),
+            bind("secondary-2", Box::new(NavActivity)),
+            bind("secondary-3", Box::new(NavAccount)),
+            bind("secondary-4", Box::new(NavNotifications)),
+            bind("secondary-5", Box::new(NavGeneral)),
+            bind("secondary-6", Box::new(NavAbout)),
+            bind("secondary-p", Box::new(TogglePause)),
         ]);
-        cx.set_menus(vec![Menu::new("BetterDrive").items([
-            MenuItem::action(t!("menu.show").into_owned(), ShowMain),
-            MenuItem::separator(),
-            MenuItem::action(t!("menu.quit").into_owned(), Quit),
-        ])]);
+        refresh_app_menus(cx);
 
         let closing = host.clone();
         cx.on_window_closed(move |cx, _| {

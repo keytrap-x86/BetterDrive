@@ -4,8 +4,9 @@
 //! Prototype: device code flow only, and a token cache in a file with
 //! restricted permissions. The target is PKCE + loopback and the OS keychain.
 
+use std::fmt;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -43,7 +44,7 @@ pub trait TokenSource: Send + Sync {
     async fn invalidate(&self);
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct StoredToken {
     pub client_id: String,
     pub refresh_token: String,
@@ -51,7 +52,17 @@ pub struct StoredToken {
     pub scopes: String,
 }
 
-#[derive(Debug, Deserialize)]
+impl fmt::Debug for StoredToken {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StoredToken")
+            .field("client_id", &self.client_id)
+            .field("refresh_token", &"<redacted>")
+            .field("scopes", &self.scopes)
+            .finish()
+    }
+}
+
+#[derive(Deserialize)]
 pub struct DeviceCode {
     pub device_code: String,
     pub user_code: String,
@@ -63,11 +74,23 @@ pub struct DeviceCode {
     pub message: String,
 }
 
+impl fmt::Debug for DeviceCode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DeviceCode")
+            .field("device_code", &"<redacted>")
+            .field("user_code", &self.user_code)
+            .field("verification_uri", &self.verification_uri)
+            .field("expires_in", &self.expires_in)
+            .field("interval", &self.interval)
+            .finish()
+    }
+}
+
 fn default_interval() -> u64 {
     5
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 struct TokenResponse {
     access_token: String,
     #[serde(default)]
@@ -86,21 +109,25 @@ struct ErrorResponse {
 
 struct Cached {
     access_token: String,
-    expires_at: u64,
+    expires_at: Instant,
 }
 
 pub struct Authenticator {
     http: reqwest::Client,
     authority: String,
     cache_path: PathBuf,
-    cached: Mutex<Option<Cached>>,
+    cached: std::sync::Mutex<Option<Cached>>,
+    refresh_lock: Mutex<()>,
 }
 
-fn now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
+const EXPIRY_MARGIN: Duration = Duration::from_secs(120);
+
+fn build_http() -> reqwest::Client {
+    reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(30))
+        .timeout(Duration::from_secs(60))
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new())
 }
 
 impl Authenticator {
@@ -110,15 +137,26 @@ impl Authenticator {
 
     pub fn with_authority(cache_path: impl Into<PathBuf>, authority: &str) -> Self {
         Self {
-            http: reqwest::Client::new(),
+            http: build_http(),
             authority: authority.trim_end_matches('/').to_owned(),
             cache_path: cache_path.into(),
-            cached: Mutex::new(None),
+            cached: std::sync::Mutex::new(None),
+            refresh_lock: Mutex::new(()),
         }
     }
 
     pub fn is_logged_in(&self) -> bool {
-        self.cache_path.exists()
+        self.load().is_ok_and(|t| !t.refresh_token.is_empty())
+    }
+
+    fn set_cached(&self, value: Option<Cached>) {
+        *self.cached.lock().unwrap_or_else(|p| p.into_inner()) = value;
+    }
+
+    fn fresh_cached(&self) -> Option<String> {
+        let guard = self.cached.lock().unwrap_or_else(|p| p.into_inner());
+        let c = guard.as_ref()?;
+        (c.expires_at > Instant::now() + EXPIRY_MARGIN).then(|| c.access_token.clone())
     }
 
     /// Step 1 of the device code flow: get the code to show the user.
@@ -135,11 +173,11 @@ impl Authenticator {
     /// Step 2: wait for the user to confirm in their browser, then
     /// store the refresh token.
     pub async fn finish_device_login(&self, client_id: &str, code: &DeviceCode) -> Result<()> {
-        let deadline = now() + code.expires_in;
+        let deadline = Instant::now() + Duration::from_secs(code.expires_in);
         let mut interval = code.interval.max(1);
         loop {
             tokio::time::sleep(Duration::from_secs(interval)).await;
-            if now() > deadline {
+            if Instant::now() > deadline {
                 return Err(AuthError::DeviceCodeExpired);
             }
             let resp = self
@@ -163,10 +201,10 @@ impl Authenticator {
                         refresh_token: refresh,
                         scopes: tok.scope.clone(),
                     })?;
-                    *self.cached.lock().await = Some(Cached {
+                    self.set_cached(Some(Cached {
                         access_token: tok.access_token,
-                        expires_at: now() + tok.expires_in,
-                    });
+                        expires_at: Instant::now() + Duration::from_secs(tok.expires_in),
+                    }));
                     return Ok(());
                 }
                 Err(AuthError::Rejected { code, .. }) if code == "authorization_pending" => {}
@@ -180,6 +218,7 @@ impl Authenticator {
     }
 
     pub fn logout(&self) -> Result<()> {
+        self.set_cached(None);
         match std::fs::remove_file(&self.cache_path) {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -211,7 +250,7 @@ impl Authenticator {
         }
         Ok(Cached {
             access_token: tok.access_token,
-            expires_at: now() + tok.expires_in,
+            expires_at: Instant::now() + Duration::from_secs(tok.expires_in),
         })
     }
 
@@ -257,9 +296,9 @@ fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     static SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let serial = SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let tmp = path.with_extension(format!("tmp-{}-{serial}", std::process::id()));
-    {
+    let write_res = (|| -> std::io::Result<()> {
         let mut opts = std::fs::OpenOptions::new();
-        opts.write(true).create(true).truncate(true);
+        opts.write(true).create_new(true);
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
@@ -269,28 +308,37 @@ fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         let mut f = opts.open(&tmp)?;
         f.write_all(bytes)?;
         f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
     }
-    std::fs::rename(&tmp, path)
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(())
 }
 
 #[async_trait]
 impl TokenSource for Authenticator {
     async fn access_token(&self) -> Result<String> {
-        let mut guard = self.cached.lock().await;
-        if let Some(c) = guard.as_ref() {
-            // 2-minute margin so a token does not expire on its way.
-            if c.expires_at > now() + 120 {
-                return Ok(c.access_token.clone());
-            }
+        if let Some(tok) = self.fresh_cached() {
+            return Ok(tok);
+        }
+        let _refresh = self.refresh_lock.lock().await;
+        if let Some(tok) = self.fresh_cached() {
+            return Ok(tok);
         }
         let fresh = self.refresh().await?;
         let token = fresh.access_token.clone();
-        *guard = Some(fresh);
+        self.set_cached(Some(fresh));
         Ok(token)
     }
 
     async fn invalidate(&self) {
-        *self.cached.lock().await = None;
+        self.set_cached(None);
     }
 }
 

@@ -202,8 +202,14 @@ pub fn read_everything(root: &std::path::Path) -> (u64, u64) {
             continue;
         };
         for child in children.flatten() {
+            let Ok(ft) = child.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() {
+                continue;
+            }
             let path = child.path();
-            if path.is_dir() {
+            if ft.is_dir() {
                 folders.push(path);
                 continue;
             }

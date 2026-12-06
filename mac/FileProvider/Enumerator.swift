@@ -108,9 +108,15 @@ final class Enumerator: NSObject, NSFileProviderEnumerator, @unchecked Sendable 
         switch e.code {
         case "not_found": return NSFileProviderError(.noSuchItem)
         case "not_signed_in": return NSFileProviderError(.notAuthenticated)
-        case "network": return NSFileProviderError(.serverUnreachable)
+        case "network", "not_enumerated": return NSFileProviderError(.serverUnreachable)
         case "ignored": return NSFileProviderError(.excludedFromSync)
-        case "read_only", "out_of_scope", "bad_name", "name_taken", "changed", "rejected", "bad_request":
+        case "name_taken":
+            return NSError(domain: NSFileProviderErrorDomain, code: NSFileProviderError.Code.filenameCollision.rawValue,
+                           userInfo: [NSLocalizedDescriptionKey: e.message])
+        case "not_empty":
+            return NSError(domain: NSFileProviderErrorDomain, code: NSFileProviderError.Code.directoryNotEmpty.rawValue,
+                           userInfo: [NSLocalizedDescriptionKey: e.message])
+        case "read_only", "out_of_scope", "bad_name", "changed", "rejected", "bad_request":
             // Final refusal: retrying would not help.
             return NSError(domain: NSFileProviderErrorDomain, code: NSFileProviderError.Code.cannotSynchronize.rawValue,
                            userInfo: [NSLocalizedDescriptionKey: e.message])

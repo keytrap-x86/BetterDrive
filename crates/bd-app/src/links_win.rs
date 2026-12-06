@@ -23,7 +23,8 @@ fn current(hkcu: &RegKey) -> Option<String> {
 }
 
 fn is_ours(command: &str) -> bool {
-    command.to_lowercase().contains(r"\betterdrive.exe")
+    let lower = command.to_lowercase();
+    lower.contains(r"\betterdrive.exe") || lower.contains(r"\betterdrive-app.exe")
 }
 
 /// Makes this copy of the app the one "Sync" links open.

@@ -69,7 +69,11 @@ enum Command {
     },
     /// Windows: removes the registration made by `mount`. Linux: takes away
     /// a folder that a stopped `mount` left behind. Changes nothing on OneDrive.
-    Unmount,
+    Unmount {
+        /// Unregister the main account and every additional account under `accounts/`.
+        #[arg(long)]
+        all: bool,
+    },
     /// Prints what the state database contains.
     Status,
     /// Measures peak memory on a fake drive, without a network.
@@ -178,11 +182,19 @@ async fn run_scan(
     Ok(())
 }
 
+fn log_level() -> tracing::Level {
+    match std::env::var("BETTERDRIVE_LOG").as_deref() {
+        Ok("debug") => tracing::Level::DEBUG,
+        Ok("info") => tracing::Level::INFO,
+        _ => tracing::Level::WARN,
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
-        .with_env_filter_or_default()
+        .with_max_level(log_level())
         .init();
     let cli = Cli::parse();
     let dir = data_dir(&cli)?;
@@ -258,9 +270,15 @@ async fn main() -> Result<()> {
             mount::run(&dir, &folder, write_folder.as_deref()).await?;
         }
         #[cfg(any(windows, target_os = "linux"))]
-        Command::Unmount => mount::unmount(&dir)?,
+        Command::Unmount { all } => {
+            if *all {
+                mount::unmount_all(&dir)?;
+            } else {
+                mount::unmount(&dir)?;
+            }
+        }
         #[cfg(not(any(windows, target_os = "linux")))]
-        Command::Mount { .. } | Command::Unmount => {
+        Command::Mount { .. } | Command::Unmount { .. } => {
             anyhow::bail!("this command exists on Windows and Linux only (on macOS, use the BetterDrive app)");
         }
         Command::Status => {
@@ -375,22 +393,5 @@ fn kind_label(kind: AccountKind) -> &'static str {
     match kind {
         AccountKind::Personal => "personal",
         AccountKind::Business => "work",
-    }
-}
-
-trait EnvFilterExt {
-    fn with_env_filter_or_default(self) -> Self;
-}
-
-impl<N, E, W> EnvFilterExt
-    for tracing_subscriber::fmt::SubscriberBuilder<N, E, tracing_subscriber::filter::LevelFilter, W>
-{
-    fn with_env_filter_or_default(self) -> Self {
-        let level = match std::env::var("BETTERDRIVE_LOG").as_deref() {
-            Ok("debug") => tracing::Level::DEBUG,
-            Ok("info") => tracing::Level::INFO,
-            _ => tracing::Level::WARN,
-        };
-        self.with_max_level(level)
     }
 }

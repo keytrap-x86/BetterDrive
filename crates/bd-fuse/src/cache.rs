@@ -8,6 +8,7 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::os::unix::fs::{FileExt as _, MetadataExt as _};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -37,8 +38,21 @@ pub struct Content {
     /// OneDrive holds another version than the one being read: pieces not
     /// yet on disk can no longer be fetched.
     pub stale: bool,
-    /// Failed attempts to send the modification.
-    pub attempts: u32,
+}
+
+fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    static SERIAL: AtomicU64 = AtomicU64::new(0);
+    let serial = SERIAL.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_extension(format!("tmp-{}-{serial}", std::process::id()));
+    if let Err(e) = std::fs::write(&tmp, data) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(())
 }
 
 /// Stable across versions of the program: the cache outlives upgrades.
@@ -91,7 +105,8 @@ impl Content {
             return;
         }
         let map: String = self.have.iter().map(|&h| if h { '1' } else { '0' }).collect();
-        let _ = std::fs::write(self.meta(), format!("{}\n{}\n{map}\n", self.version, self.size));
+        let data = format!("{}\n{}\n{map}\n", self.version, self.size);
+        let _ = write_atomic(&self.meta(), data.as_bytes());
     }
 
     fn fetch(&mut self, source: &dyn Source, piece: usize) -> Result<(), i32> {
@@ -149,10 +164,9 @@ impl Content {
                 self.hydrate(source)?;
             }
             let note = format!("{}\n{}\n{}\n{}\n", self.id, how.base, how.parent_id, how.name);
-            std::fs::write(self.note(), note).map_err(io)?;
+            write_atomic(&self.note(), note.as_bytes()).map_err(io)?;
             let _ = std::fs::remove_file(self.meta());
             self.dirty = Some(how.clone());
-            self.attempts = 0;
         }
         self.wrote = Instant::now();
         Ok(())
@@ -181,10 +195,9 @@ impl Content {
         self.size = self.file.metadata().map_err(io)?.len();
         self.have = vec![true; pieces(self.size)];
         let note = format!("{}\n{}\n{}\n{}\n", self.id, how.base, how.parent_id, how.name);
-        std::fs::write(self.note(), note).map_err(io)?;
+        write_atomic(&self.note(), note.as_bytes()).map_err(io)?;
         let _ = std::fs::remove_file(self.meta());
         self.dirty = Some(how.clone());
-        self.attempts = 0;
         self.wrote = Instant::now();
         Ok(())
     }
@@ -261,7 +274,6 @@ impl Cache {
                 opens: 0,
                 wrote: Instant::now(),
                 stale: false,
-                attempts: 0,
             };
             live.insert(id.to_owned(), Arc::new(Mutex::new(content)));
         }
@@ -274,19 +286,22 @@ impl Cache {
     /// The content of this file, in step with the version OneDrive holds
     /// unless it is modified here or being read.
     pub fn get(&self, entry: &Entry) -> Result<Arc<Mutex<Content>>, i32> {
-        let mut live = self.live.lock().map_err(|_| libc::EIO)?;
-        if let Some(found) = live.get(&entry.id) {
-            let found = found.clone();
-            {
-                let mut content = found.lock().map_err(|_| libc::EIO)?;
-                if content.dirty.is_none() && content.version != entry.version {
-                    if content.opens == 0 {
-                        content.reset(entry).map_err(io)?;
-                    } else {
-                        content.stale = true;
-                    }
+        // Fast path: check `live` and release it BEFORE locking the per-file `Content`
+        // so slow downloads/uploads on one file never freeze the rest of the filesystem.
+        let existing = {
+            let live = self.live.lock().map_err(|_| libc::EIO)?;
+            live.get(&entry.id).cloned()
+        };
+        if let Some(found) = existing {
+            let mut content = found.lock().map_err(|_| libc::EIO)?;
+            if content.dirty.is_none() && content.version != entry.version {
+                if content.opens == 0 {
+                    content.reset(entry).map_err(io)?;
+                } else {
+                    content.stale = true;
                 }
             }
+            drop(content);
             return Ok(found);
         }
         let path = self.dir.join(key(&entry.id));
@@ -302,7 +317,6 @@ impl Cache {
             opens: 0,
             wrote: Instant::now(),
             stale: false,
-            attempts: 0,
         };
         let known = std::fs::read_to_string(content.meta()).ok().and_then(|text| {
             let mut lines = text.lines();
@@ -320,8 +334,9 @@ impl Cache {
             _ => content.reset(entry).map_err(io)?,
         }
         let content = Arc::new(Mutex::new(content));
-        live.insert(entry.id.clone(), content.clone());
-        Ok(content)
+        let mut live = self.live.lock().map_err(|_| libc::EIO)?;
+        // Another thread may have inserted the same entry while we prepared it.
+        Ok(live.entry(entry.id.clone()).or_insert(content).clone())
     }
 
     /// Size and date of this file if it is modified here. Never waits for
@@ -340,25 +355,40 @@ impl Cache {
 
     /// Called when a file is closed: what nobody uses leaves memory.
     pub fn closed(&self, id: &str) {
-        let Ok(mut live) = self.live.lock() else { return };
-        let idle = live.get(id).is_some_and(|content| {
-            content.lock().is_ok_and(|mut content| {
-                content.opens = content.opens.saturating_sub(1);
-                content.persist();
-                content.opens == 0 && content.dirty.is_none()
-            })
-        });
+        let found = {
+            let Ok(live) = self.live.lock() else { return };
+            live.get(id).cloned()
+        };
+        let Some(entry) = found else { return };
+        let idle = {
+            let Ok(mut content) = entry.lock() else { return };
+            content.opens = content.opens.saturating_sub(1);
+            content.persist();
+            content.opens == 0 && content.dirty.is_none()
+        };
         if idle {
-            live.remove(id);
+            let Ok(mut live) = self.live.lock() else { return };
+            let still_idle = live.get(id).is_some_and(|cur| {
+                Arc::ptr_eq(cur, &entry)
+                    && cur
+                        .try_lock()
+                        .is_ok_and(|c| c.opens == 0 && c.dirty.is_none())
+            });
+            if still_idle {
+                live.remove(id);
+            }
         }
     }
 
     /// The files modified here whose content has not reached OneDrive.
     pub fn dirty(&self) -> Vec<Arc<Mutex<Content>>> {
-        let Ok(live) = self.live.lock() else { return Vec::new() };
-        live.values()
-            .filter(|content| content.lock().is_ok_and(|c| c.dirty.is_some()))
-            .cloned()
+        // Snapshot values and drop `live` BEFORE touching any per-file `Content` lock.
+        let all: Vec<Arc<Mutex<Content>>> = {
+            let Ok(live) = self.live.lock() else { return Vec::new() };
+            live.values().cloned().collect()
+        };
+        all.into_iter()
+            .filter(|content| content.try_lock().is_ok_and(|c| c.dirty.is_some()))
             .collect()
     }
 
@@ -376,11 +406,11 @@ impl Cache {
     /// Frees the disk space of every file that is neither open nor waiting
     /// to be sent. Returns files and bytes freed.
     pub fn free(&self) -> (u64, u64) {
-        let Ok(live) = self.live.lock() else { return (0, 0) };
-        let busy: Vec<PathBuf> = live
-            .values()
-            .filter_map(|content| content.lock().ok().map(|c| c.path.clone()))
-            .collect();
+        // Compute busy paths from keys alone and release `live` before scanning disk.
+        let busy: std::collections::HashSet<PathBuf> = {
+            let Ok(live) = self.live.lock() else { return (0, 0) };
+            live.keys().map(|id| self.dir.join(key(id))).collect()
+        };
         let mut freed = (0, 0);
         let Ok(files) = std::fs::read_dir(&self.dir) else { return freed };
         for file in files.flatten() {

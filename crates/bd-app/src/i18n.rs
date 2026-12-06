@@ -64,4 +64,35 @@ mod tests {
         assert_eq!(detect(locales(&["ja-JP"])), "en");
         assert_eq!(detect(locales(&[])), "en");
     }
+
+    /// Collects flat `group.key` names from our 2-level YAML locale files.
+    fn locale_keys(src: &str) -> std::collections::BTreeSet<String> {
+        let mut keys = std::collections::BTreeSet::new();
+        let mut group = String::new();
+        for line in src.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with("_version:") {
+                continue;
+            }
+            if !line.starts_with(' ') && !line.starts_with('\t') {
+                if let Some(name) = trimmed.strip_suffix(':') {
+                    group = name.to_owned();
+                }
+            } else if let Some((k, _)) = trimmed.split_once(':') {
+                keys.insert(format!("{group}.{}", k.trim()));
+            }
+        }
+        keys
+    }
+
+    #[test]
+    fn english_and_french_locales_have_identical_keys() {
+        let en = locale_keys(include_str!("../locales/en.yml"));
+        let fr = locale_keys(include_str!("../locales/fr.yml"));
+        let missing_in_fr: Vec<_> = en.difference(&fr).collect();
+        let missing_in_en: Vec<_> = fr.difference(&en).collect();
+        assert!(missing_in_fr.is_empty(), "keys missing in fr.yml: {missing_in_fr:?}");
+        assert!(missing_in_en.is_empty(), "keys missing in en.yml: {missing_in_en:?}");
+        assert!(!en.is_empty());
+    }
 }

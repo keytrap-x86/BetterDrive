@@ -15,6 +15,8 @@ pub struct Accounts {
     pub current: usize,
     /// The first account's host: it makes the hosts of the others.
     host: Arc<dyn Host>,
+    /// SharePoint library `list_id`s currently being added (prevents duplicate rapid clicks).
+    adding_links: std::collections::HashSet<String>,
 }
 
 impl Accounts {
@@ -36,7 +38,12 @@ impl Accounts {
                 }
             }
         }
-        Self { list, current: 0, host }
+        Self {
+            list,
+            current: 0,
+            host,
+            adding_links: std::collections::HashSet::new(),
+        }
     }
 
     /// Sample accounts for the demo window.
@@ -45,7 +52,12 @@ impl Accounts {
         if std::env::var_os("BD_ACCOUNTS").is_some() {
             list.push(cx.new(|_| AppState::demo(host.clone(), true)));
         }
-        Self { list, current: 0, host }
+        Self {
+            list,
+            current: 0,
+            host,
+            adding_links: std::collections::HashSet::new(),
+        }
     }
 
     pub fn shown(&self) -> Entity<AppState> {
@@ -59,14 +71,7 @@ impl Accounts {
 
     /// Can this system serve one more account?
     pub fn can_add(&self) -> bool {
-        self.host
-            .data_dir()
-            .ok()
-            .and_then(|root| {
-                self.host
-                    .for_account(&root.join(bd_ffi::profiles::ACCOUNTS_DIR).join("0"))
-            })
-            .is_some()
+        self.host.supports_multiple_accounts()
     }
 
     pub fn show(&mut self, index: usize, cx: &mut Context<Self>) {
@@ -105,12 +110,12 @@ impl Accounts {
 
     /// The "Sync" button of a SharePoint library was pressed: adds the
     /// library, read as the account the link names, with its own folder.
-    pub fn open_link(&mut self, link: &str, cx: &mut Context<Self>) {
+    pub fn open_link(&mut self, raw_link: &str, cx: &mut Context<Self>) {
         use bd_ffi::library;
         use rust_i18n::t;
 
         let shown = self.shown();
-        let Some(link) = library::parse(link) else {
+        let Some(link) = library::parse(raw_link) else {
             shown.update(cx, |state, cx| {
                 state.report(Err(t!("library.bad_link").into_owned()), cx)
             });
@@ -132,7 +137,11 @@ impl Accounts {
                 return;
             }
         }
+        if !self.adding_links.insert(link.list_id.to_lowercase()) {
+            return;
+        }
         if !self.can_add() {
+            self.adding_links.remove(&link.list_id.to_lowercase());
             shown.update(cx, |state, cx| {
                 state.report(Err(t!("error.not_on_this_system").into_owned()), cx)
             });
@@ -167,15 +176,14 @@ impl Accounts {
             link.email.clone()
         };
         let Some((source, email, _, bridge)) = chosen else {
+            self.adding_links.remove(&link.list_id.to_lowercase());
             let told = t!("library.no_account", account = wanted).into_owned();
             shown.update(cx, |state, cx| state.report(Err(told), cx));
             return;
         };
         let title = link.title();
-        let address = format!(
-            "odopen://sync?siteId={}&webId={}&listId={}&webUrl={}",
-            link.site_id, link.web_id, link.list_id, link.web_url
-        );
+        // Forward the already-validated original link so percent-encoding in `webUrl` is preserved.
+        let address = raw_link.to_owned();
         cx.spawn(
             async move |this: gpui_kit::WeakEntity<Self>, cx: &mut gpui_kit::AsyncApp| {
                 let found = cx
@@ -184,6 +192,14 @@ impl Accounts {
                     })
                     .await;
                 let _ = this.update(cx, |this, cx| {
+                    this.adding_links.remove(&link.list_id.to_lowercase());
+                    // Re-check for duplicate after async network lookup.
+                    if library::find(&root, &link.list_id).is_some() {
+                        let told = t!("library.already", name = title.clone()).into_owned();
+                        this.shown().update(cx, |state, cx| state.report(Ok(told), cx));
+                        cx.notify();
+                        return;
+                    }
                     let drive = found.and_then(|reply| {
                         reply["driveId"]
                             .as_str()

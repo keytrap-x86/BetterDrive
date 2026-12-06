@@ -42,6 +42,11 @@ pub trait Host: Send + Sync + 'static {
     /// Name of the system's file manager, as shown to the person.
     fn file_manager(&self) -> &'static str;
 
+    /// Whether this host supports serving multiple accounts side by side.
+    /// Cheap, pure query (called during UI rendering).
+    fn supports_multiple_accounts(&self) -> bool {
+        false
+    }
     /// A host for one more account, kept in `data_dir`: its own folder,
     /// the same app. `None`: this system serves one account only.
     fn for_account(&self, _data_dir: &std::path::Path) -> Option<Arc<dyn Host>> {
@@ -158,6 +163,9 @@ pub trait Host: Send + Sync + 'static {
     fn set_menu(&self, summary: &str, alert: bool);
     /// Sets the titles of the menu bar menu (at launch and when the language changes).
     fn set_menu_labels(&self, _labels: &MenuLabels) {}
+    /// Called after the interface language changes, so platform integrations
+    /// (e.g. Explorer context menu verbs) can refresh their localized labels.
+    fn on_language_changed(&self) {}
     /// The app has launched: the system can install its menu bar icon.
     fn ready(self: std::sync::Arc<Self>) {}
     /// The app is quitting: stop serving what must not outlive it.
@@ -198,6 +206,9 @@ impl Host for StubHost {
     }
     fn set_folder(&self, _: bool) -> Result<(), String> {
         Err(rust_i18n::t!("error.folder_unavailable").into_owned())
+    }
+    fn supports_multiple_accounts(&self) -> bool {
+        true
     }
     fn for_account(&self, data_dir: &std::path::Path) -> Option<Arc<dyn Host>> {
         // For the demo window, and for working on the app without a system host.

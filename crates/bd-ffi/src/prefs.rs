@@ -3,7 +3,8 @@
 //! data folder and shared by every process that runs the engine (the app, the
 //! file manager extension, the command-line tool).
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::SystemTime;
 
@@ -42,10 +43,22 @@ impl Prefs {
     }
 
     pub fn save(&self, data_dir: &Path) -> std::io::Result<()> {
+        static SERIAL: AtomicU64 = AtomicU64::new(0);
         let path = file(data_dir);
-        let temp = path.with_extension(format!("json.{}", std::process::id()));
-        std::fs::write(&temp, serde_json::to_vec_pretty(self).unwrap_or_default())?;
-        std::fs::rename(&temp, &path)
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let serial = SERIAL.fetch_add(1, Ordering::Relaxed);
+        let temp = path.with_extension(format!("json.tmp-{}-{serial}", std::process::id()));
+        if let Err(e) = std::fs::write(&temp, serde_json::to_vec_pretty(self).unwrap_or_default()) {
+            let _ = std::fs::remove_file(&temp);
+            return Err(e);
+        }
+        if let Err(e) = std::fs::rename(&temp, &path) {
+            let _ = std::fs::remove_file(&temp);
+            return Err(e);
+        }
+        Ok(())
     }
 
     pub fn excludes(&self, name: &str) -> bool {
@@ -101,8 +114,10 @@ pub fn matches(pattern: &str, name: &str) -> bool {
     pattern[p..].iter().all(|&c| c == '*')
 }
 
+type StampKey = (PathBuf, Option<(SystemTime, u64)>);
+
 static CURRENT: RwLock<Option<Arc<Prefs>>> = RwLock::new(None);
-static STAMP: Mutex<Option<(SystemTime, u64)>> = Mutex::new(None);
+static STAMP: Mutex<Option<StampKey>> = Mutex::new(None);
 
 /// The preferences this process last read.
 pub fn current() -> Arc<Prefs> {
@@ -111,14 +126,17 @@ pub fn current() -> Arc<Prefs> {
 
 /// What tells one saved file from the next: its time and its size. The time
 /// alone is not enough, two saves can land on the same clock tick.
-fn stamp_of(data_dir: &Path) -> Option<(SystemTime, u64)> {
-    let meta = std::fs::metadata(file(data_dir)).ok()?;
+fn stamp_of(path: &Path) -> Option<(SystemTime, u64)> {
+    let meta = std::fs::metadata(path).ok()?;
     Some((meta.modified().ok()?, meta.len()))
 }
 
 fn adopt(prefs: Prefs) {
     let prefs = Arc::new(prefs);
-    bd_graph::limits::set(prefs.download_limit_kbps * 1024, prefs.upload_limit_kbps * 1024);
+    bd_graph::limits::set(
+        prefs.download_limit_kbps.saturating_mul(1024),
+        prefs.upload_limit_kbps.saturating_mul(1024),
+    );
     if let Ok(mut slot) = CURRENT.write() {
         *slot = Some(prefs);
     }
@@ -126,10 +144,10 @@ fn adopt(prefs: Prefs) {
 
 /// Saves the preferences and applies them to this process at once.
 pub fn store(data_dir: &Path, prefs: Prefs) -> std::io::Result<Arc<Prefs>> {
+    let path = file(data_dir);
+    let mut stamp = STAMP.lock().unwrap_or_else(|p| p.into_inner());
     prefs.save(data_dir)?;
-    if let Ok(mut stamp) = STAMP.lock() {
-        *stamp = stamp_of(data_dir);
-    }
+    *stamp = Some((path.clone(), stamp_of(&path)));
     adopt(prefs);
     Ok(current())
 }
@@ -137,15 +155,26 @@ pub fn store(data_dir: &Path, prefs: Prefs) -> std::io::Result<Arc<Prefs>> {
 /// Reads the preferences again if the file changed, and applies the transfer
 /// limits. Cheap: call it before work that depends on them.
 pub fn sync(data_dir: &Path) -> Arc<Prefs> {
-    let seen = stamp_of(data_dir);
-    let fresh = {
-        let Ok(mut stamp) = STAMP.lock() else { return current() };
-        let unchanged = *stamp == seen && CURRENT.read().is_ok_and(|slot| slot.is_some());
-        *stamp = seen;
-        !unchanged
-    };
-    if fresh {
-        adopt(Prefs::load(data_dir));
+    let path = file(data_dir);
+    let seen = (path.clone(), stamp_of(&path));
+    let mut stamp = STAMP.lock().unwrap_or_else(|p| p.into_inner());
+    let unchanged = stamp.as_ref() == Some(&seen) && CURRENT.read().is_ok_and(|slot| slot.is_some());
+    if !unchanged {
+        // Hold STAMP across load + adopt so concurrent callers never observe stale
+        // preferences, and preserve existing prefs on transient read failures.
+        match std::fs::read(&path) {
+            Ok(bytes) => {
+                if let Ok(parsed) = serde_json::from_slice::<Prefs>(&bytes) {
+                    adopt(parsed);
+                    *stamp = Some(seen);
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                adopt(Prefs::default());
+                *stamp = Some(seen);
+            }
+            Err(_) => {}
+        }
     }
     current()
 }

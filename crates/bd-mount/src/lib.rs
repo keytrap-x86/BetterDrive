@@ -72,7 +72,7 @@ pub fn folder_path(data_dir: &std::path::Path, home: &std::path::Path) -> std::p
 }
 
 /// Chooses the folder that holds this account's folder, while it is not
-/// served. It must exist. Returns the folder's new path.
+/// served. It must exist and not collide with an occupied folder. Returns the folder's new path.
 pub fn set_folder_place(
     data_dir: &std::path::Path,
     home: &std::path::Path,
@@ -81,11 +81,28 @@ pub fn set_folder_place(
     if !place.is_absolute() || !place.is_dir() {
         return Err(NameError::Invalid);
     }
-    // The former folder goes only if nothing is in it.
-    let _ = std::fs::remove_dir(folder_path(data_dir, home));
+    let name = folder_name(data_dir);
+    let former = folder_path(data_dir, home);
+    let wanted = place.join(&name);
+    if wanted != former {
+        let empty_folder = || std::fs::read_dir(&wanted).is_ok_and(|mut entries| entries.next().is_none());
+        if wanted.symlink_metadata().is_ok() && !empty_folder() {
+            return Err(NameError::Taken);
+        }
+        let taken = bd_ffi::profiles::all(&bd_ffi::profiles::shared_dir(data_dir))
+            .iter()
+            .any(|other| other != data_dir && folder_path(other, home) == wanted);
+        if taken {
+            return Err(NameError::Taken);
+        }
+    }
     std::fs::write(data_dir.join(FOLDER_PLACE_FILE), place.to_string_lossy().as_bytes())
         .map_err(|_| NameError::Invalid)?;
-    Ok(folder_path(data_dir, home))
+    // Remove the former folder only AFTER validating and persisting the new place (and only if empty).
+    if wanted != former {
+        let _ = std::fs::remove_dir(&former);
+    }
+    Ok(wanted)
 }
 
 /// A name every system accepts for a folder, without the spaces around it.
@@ -119,14 +136,14 @@ pub fn rename_folder(
     name: &str,
 ) -> Result<std::path::PathBuf, NameError> {
     let name = clean_folder_name(name)?;
-    let home = &folder_place(data_dir, home);
-    let former = home.join(folder_name(data_dir));
-    let wanted = home.join(&name);
-    // Removing a folder that holds something fails, which is what is wanted.
-    let _ = std::fs::remove_dir(&former);
-    let empty_folder = || std::fs::read_dir(&wanted).is_ok_and(|mut entries| entries.next().is_none());
-    if wanted.symlink_metadata().is_ok() && !empty_folder() {
-        return Err(NameError::Taken);
+    let place = folder_place(data_dir, home);
+    let former = place.join(folder_name(data_dir));
+    let wanted = place.join(&name);
+    if wanted != former {
+        let empty_folder = || std::fs::read_dir(&wanted).is_ok_and(|mut entries| entries.next().is_none());
+        if wanted.symlink_metadata().is_ok() && !empty_folder() {
+            return Err(NameError::Taken);
+        }
     }
     // Another account's folder, even while it is not shown.
     let taken = bd_ffi::profiles::all(&bd_ffi::profiles::shared_dir(data_dir))
@@ -136,6 +153,10 @@ pub fn rename_folder(
         return Err(NameError::Taken);
     }
     std::fs::write(data_dir.join(FOLDER_NAME_FILE), &name).map_err(|_| NameError::Invalid)?;
+    // Remove the former empty folder only AFTER validation and write succeed.
+    if wanted != former {
+        let _ = std::fs::remove_dir(&former);
+    }
     Ok(wanted)
 }
 

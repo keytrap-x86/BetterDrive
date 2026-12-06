@@ -1,11 +1,19 @@
 // C bridge between the BetterDrive engine (Rust) and system integrations
-// (File Provider extension in Swift, later Cloud Files on Windows).
+// (File Provider extension in Swift, Cloud Files on Windows).
 //
 // A single call function: request and response are UTF-8 JSON.
 // Request : {"op": "...", ...parameters}
 // Response: {"ok": <result>}  or  {"error": "<message>", "code": "<code>"}
+//
+// Thread safety: `bd_call` may be called concurrently on the same handle from
+// multiple threads. `bd_close` must only be called once all concurrent
+// `bd_call` calls on that handle have returned.
 #ifndef BETTERDRIVE_H
 #define BETTERDRIVE_H
+
+#ifdef __cplusplus
+extern "C" {
+#endif
 
 typedef struct BdHandle BdHandle;
 
@@ -19,7 +27,12 @@ void bd_close(BdHandle *handle);
 char *bd_call(BdHandle *handle, const char *request_json);
 void bd_string_free(char *s);
 
-// Reason of the last `bd_open` failure on this thread; release with `bd_string_free`.
+// Reason of the last `bd_open` failure on this thread (empty string if none).
+// Always returns a heap-allocated string that must be released with `bd_string_free`.
 char *bd_last_error(void);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif

@@ -29,7 +29,7 @@ final class Engine: @unchecked Sendable {
         guard let h = dataDirectory.path.withCString({ bd_open($0) }) else {
             let raw = bd_last_error()
             defer { bd_string_free(raw) }
-            let message = raw.map { String(cString: $0) } ?? "ouverture impossible"
+            let message = raw.map { String(cString: $0) } ?? "could not open engine"
             throw EngineError(code: "open_failed", message: message)
         }
         handle = h
@@ -42,6 +42,9 @@ final class Engine: @unchecked Sendable {
     func call(_ op: String, _ params: [String: Any] = [:]) throws -> Any {
         var request = params
         request["op"] = op
+        guard JSONSerialization.isValidJSONObject(request) else {
+            throw EngineError(code: "bad_request", message: "invalid request parameters")
+        }
         let body = try JSONSerialization.data(withJSONObject: request)
         guard let text = String(data: body, encoding: .utf8) else {
             throw EngineError(code: "bad_request", message: "unreadable request")
@@ -50,7 +53,9 @@ final class Engine: @unchecked Sendable {
             throw EngineError(code: "internal", message: "no response from the engine")
         }
         defer { bd_string_free(raw) }
-        let reply = try JSONSerialization.jsonObject(with: Data(String(cString: raw).utf8), options: [.fragmentsAllowed])
+        // Parse directly from the C buffer without an intermediate Swift String copy.
+        let replyData = Data(bytesNoCopy: raw, count: strlen(raw), deallocator: .none)
+        let reply = try JSONSerialization.jsonObject(with: replyData, options: [.fragmentsAllowed])
         guard let dict = reply as? [String: Any] else {
             throw EngineError(code: "internal", message: "unexpected response from the engine")
         }

@@ -34,7 +34,7 @@ if [ -n "${NOTARY_PROFILE:-}" ]; then
     echo "--- Notarisation (a few minutes)"
     xcrun notarytool submit "$DMG" --keychain-profile "$NOTARY_PROFILE" --wait
     xcrun stapler staple "$DMG"
-    spctl --assess --type open --context context:primary-signature --verbose=2 "$DMG" || true
+    spctl --assess --type open --context context:primary-signature --verbose=2 "$DMG"
 else
     echo "--- Not notarised (NOTARY_PROFILE missing): macOS will warn when the image is opened on another Mac."
 fi

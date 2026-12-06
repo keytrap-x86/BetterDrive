@@ -110,11 +110,31 @@ pub fn run(flag: &str, item: &Path) {
     crate::windows::toast(&name, &told);
 }
 
+fn strip_prefix_ci(item: &Path, folder: &Path) -> Option<std::path::PathBuf> {
+    let item_comps: Vec<_> = item.components().collect();
+    let folder_comps: Vec<_> = folder.components().collect();
+    if folder_comps.is_empty() || item_comps.len() < folder_comps.len() {
+        return None;
+    }
+    let matches = item_comps
+        .iter()
+        .zip(&folder_comps)
+        .all(|(a, b)| a.as_os_str().to_string_lossy().eq_ignore_ascii_case(&b.as_os_str().to_string_lossy()));
+    if !matches {
+        return None;
+    }
+    let mut rel = std::path::PathBuf::new();
+    for comp in &item_comps[folder_comps.len()..] {
+        rel.push(comp.as_os_str());
+    }
+    Some(rel)
+}
+
 fn act(flag: &str, item: &Path) -> Result<Option<String>, String> {
-    // The account whose folder holds the item.
+    // The account whose folder holds the item (case-insensitive on Windows).
     let (data_dir, inside) = accounts()
         .into_iter()
-        .find_map(|(data_dir, folder)| Some((data_dir, item.strip_prefix(&folder).ok()?.to_owned())))
+        .find_map(|(data_dir, folder)| Some((data_dir, strip_prefix_ci(item, &folder)?)))
         .ok_or_else(|| t!("error.folder_unavailable").into_owned())?;
     let path = inside.to_string_lossy().replace('\\', "/");
     let bridge = bd_ffi::Bridge::open(&data_dir).map_err(|e| e.to_string())?;
@@ -126,9 +146,9 @@ fn act(flag: &str, item: &Path) -> Result<Option<String>, String> {
     let reply: serde_json::Value = serde_json::from_str(&bridge.call(&json!({ "op": op, "path": path }).to_string()))
         .map_err(|e| e.to_string())?;
     let url = match reply["ok"]["url"].as_str() {
-        Some(url) if !url.is_empty() => url.to_owned(),
+        Some(url) if url.starts_with("https://") => url.to_owned(),
         _ => {
-            return Err(reply["message"]
+            return Err(reply["error"]
                 .as_str()
                 .unwrap_or("no answer from OneDrive")
                 .to_owned())

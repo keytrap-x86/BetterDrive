@@ -13,10 +13,14 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
     private let log = Logger(subsystem: "betterdrive", category: "fileprovider")
     /// The engine is not reentrant on the database side: one call at a time.
     private let queue = DispatchQueue(label: "betterdrive.engine")
-    /// Uploads and downloads: several at a time, the engine only holds its
-    /// database while checking and then recording.
-    private let transfers = DispatchQueue(label: "betterdrive.transfers", attributes: .concurrent)
-    private let slots = DispatchSemaphore(value: 4)
+    /// Bounded transfer queue: caps concurrent uploads/downloads without blocking GCD threads on a semaphore.
+    private let transfers: OperationQueue = {
+        let q = OperationQueue()
+        q.name = "betterdrive.transfers"
+        q.maxConcurrentOperationCount = 4
+        q.qualityOfService = .userInitiated
+        return q
+    }()
     private var engine: Engine?
     private var rootID: String?
     private var watcher: DispatchSourceTimer?
@@ -34,6 +38,14 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
     func invalidate() {
         watcher?.cancel()
         watcher = nil
+        transfers.cancelAllOperations()
+    }
+
+    /// Enqueues a cancellable transfer operation bound to `progress`.
+    private func enqueueTransfer(progress: Progress, _ work: @escaping () -> Void) {
+        let op = BlockOperation(block: work)
+        progress.cancellationHandler = { op.cancel() }
+        transfers.addOperation(op)
     }
 
     /// While the extension runs, it reads OneDrive again every 10 seconds and
@@ -95,24 +107,34 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
                        request: NSFileProviderRequest,
                        completionHandler: @escaping (URL?, NSFileProviderItem?, Error?) -> Void) -> Progress {
         let progress = Progress(totalUnitCount: 1)
-        transfers.async {
-            self.slots.wait()
-            defer { self.slots.signal() }
+        enqueueTransfer(progress: progress) {
+            if progress.isCancelled {
+                completionHandler(nil, nil, CocoaError(.userCancelled))
+                return
+            }
+            var dest: URL?
             do {
                 let (engine, rootID) = try self.queue.sync { try self.ready() }
                 guard let manager = NSFileProviderManager(for: self.domain) else {
-                    throw EngineError(code: "internal", message: "domaine introuvable")
+                    throw EngineError(code: "internal", message: "domain not found")
                 }
                 // The file must be written in the domain's temporary folder: the
                 // system then moves it into place without copying it.
-                let dest = try manager.temporaryDirectoryURL().appendingPathComponent(UUID().uuidString)
-                try engine.call("fetch", ["id": itemIdentifier.rawValue, "dest": dest.path])
+                let target = try manager.temporaryDirectoryURL().appendingPathComponent(UUID().uuidString)
+                dest = target
+                try engine.call("fetch", ["id": itemIdentifier.rawValue, "dest": target.path])
+                if progress.isCancelled {
+                    try? FileManager.default.removeItem(at: target)
+                    completionHandler(nil, nil, CocoaError(.userCancelled))
+                    return
+                }
                 guard let item = Item(json: try engine.call("item", ["id": itemIdentifier.rawValue]), rootID: rootID) else {
                     throw EngineError(code: "not_found", message: "item gone")
                 }
                 progress.completedUnitCount = 1
-                completionHandler(dest, item, nil)
+                completionHandler(target, item, nil)
             } catch {
+                if let dest { try? FileManager.default.removeItem(at: dest) }
                 self.log.error("fetch: \(error.localizedDescription, privacy: .public)")
                 completionHandler(nil, nil, Enumerator.providerError(error))
             }
@@ -149,9 +171,15 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
         let name = itemTemplate.filename
         let parent = itemTemplate.parentItemIdentifier
         let type = itemTemplate.contentType ?? .data
-        transfers.async {
-            self.slots.wait()
-            defer { self.slots.signal() }
+        enqueueTransfer(progress: progress) {
+            if progress.isCancelled {
+                completionHandler(nil, [], false, CocoaError(.userCancelled))
+                return
+            }
+            var tempEmpty: URL?
+            defer {
+                if let tempEmpty { try? FileManager.default.removeItem(at: tempEmpty) }
+            }
             do {
                 let (engine, rootID) = try self.queue.sync { try self.ready() }
                 let parentID = self.engineID(parent, rootID: rootID)
@@ -159,21 +187,24 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
                 if type == .folder || type.conforms(to: .directory) && !type.conforms(to: .package) {
                     reply = try engine.call("create_folder", ["parent": parentID, "name": name])
                 } else if type == .symbolicLink || type == .aliasFile || type.conforms(to: .package) {
-                    // Links and packages (apps, libraries…): not in this prototype.
+                    // Links and packages (apps, libraries…): not synced.
                     completionHandler(nil, [], false, NSFileProviderError(.excludedFromSync))
                     return
                 } else {
-                    var source = url
-                    if source == nil {
+                    let source: URL
+                    if let url {
+                        source = url
+                    } else {
                         // Empty file: the system provides no content.
                         guard let manager = NSFileProviderManager(for: self.domain) else {
-                            throw EngineError(code: "internal", message: "domaine introuvable")
+                            throw EngineError(code: "internal", message: "domain not found")
                         }
                         let empty = try manager.temporaryDirectoryURL().appendingPathComponent(UUID().uuidString)
                         try Data().write(to: empty)
+                        tempEmpty = empty
                         source = empty
                     }
-                    reply = try engine.call("create_file", ["parent": parentID, "name": name, "src": source!.path])
+                    reply = try engine.call("create_file", ["parent": parentID, "name": name, "src": source.path])
                 }
                 guard let item = Item(json: reply, rootID: rootID) else {
                     throw EngineError(code: "internal", message: "item created but unreadable")
@@ -196,9 +227,11 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
         let identifier = item.itemIdentifier
         let name = item.filename
         let parent = item.parentItemIdentifier
-        transfers.async {
-            self.slots.wait()
-            defer { self.slots.signal() }
+        enqueueTransfer(progress: progress) {
+            if progress.isCancelled {
+                completionHandler(nil, [], false, CocoaError(.userCancelled))
+                return
+            }
             do {
                 let (engine, rootID) = try self.queue.sync { try self.ready() }
                 let id = self.engineID(identifier, rootID: rootID)
@@ -238,12 +271,21 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
                     options: NSFileProviderDeleteItemOptions = [], request: NSFileProviderRequest,
                     completionHandler: @escaping (Error?) -> Void) -> Progress {
         let progress = Progress(totalUnitCount: 1)
-        transfers.async {
-            self.slots.wait()
-            defer { self.slots.signal() }
+        enqueueTransfer(progress: progress) {
+            if progress.isCancelled {
+                completionHandler(CocoaError(.userCancelled))
+                return
+            }
             do {
                 let (engine, rootID) = try self.queue.sync { try self.ready() }
-                try engine.call("delete", ["id": self.engineID(identifier, rootID: rootID)])
+                var params: [String: Any] = [
+                    "id": self.engineID(identifier, rootID: rootID),
+                    "recursive": options.contains(.recursive),
+                ]
+                if let base = Item.engineVersion(of: version), !base.isEmpty {
+                    params["base"] = base
+                }
+                try engine.call("delete", params)
                 progress.completedUnitCount = 1
                 completionHandler(nil)
             } catch let error as EngineError where error.code == "not_found" {

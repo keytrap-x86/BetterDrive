@@ -16,11 +16,25 @@ mod vectors;
 const WIDTH_BITS: usize = 160;
 const SHIFT: usize = 11;
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct QuickXor {
-    reg: [u8; 20],
-    pos: usize,
+    /// Accumulated XOR per byte-position modulo 160. Because bit shifts repeat
+    /// every 160 bytes (`gcd(160, 11) == 1`) and XOR is commutative/associative,
+    /// full 160-byte chunks fold via straight SIMD-friendly XOR and are only
+    /// bit-shifted into the 20-byte register once in `finalize`.
+    lanes: [u8; WIDTH_BITS],
+    offset: usize,
     len: u64,
+}
+
+impl Default for QuickXor {
+    fn default() -> Self {
+        Self {
+            lanes: [0u8; WIDTH_BITS],
+            offset: 0,
+            len: 0,
+        }
+    }
 }
 
 impl QuickXor {
@@ -28,26 +42,53 @@ impl QuickXor {
         Self::default()
     }
 
-    pub fn update(&mut self, data: &[u8]) {
-        for &b in data {
-            let idx = self.pos / 8;
-            let off = self.pos % 8;
-            self.reg[idx] ^= b << off;
-            if off != 0 {
-                // Bits that overflow the byte go to the next one; after the last
-                // byte the register wraps around to the first.
-                self.reg[(idx + 1) % 20] ^= b >> (8 - off);
-            }
-            self.pos = (self.pos + SHIFT) % WIDTH_BITS;
-        }
+    pub fn update(&mut self, mut data: &[u8]) {
         self.len = self.len.wrapping_add(data.len() as u64);
+
+        if self.offset != 0 {
+            let take = (WIDTH_BITS - self.offset).min(data.len());
+            for (dst, &src) in self.lanes[self.offset..self.offset + take].iter_mut().zip(&data[..take]) {
+                *dst ^= src;
+            }
+            self.offset = (self.offset + take) % WIDTH_BITS;
+            data = &data[take..];
+        }
+
+        let (chunks, rem) = data.as_chunks::<WIDTH_BITS>();
+        for chunk in chunks {
+            for (dst, &src) in self.lanes.iter_mut().zip(chunk) {
+                *dst ^= src;
+            }
+        }
+
+        if !rem.is_empty() {
+            for (dst, &src) in self.lanes[..rem.len()].iter_mut().zip(rem) {
+                *dst ^= src;
+            }
+            self.offset = rem.len();
+        }
     }
 
-    pub fn finalize(mut self) -> [u8; 20] {
-        for (i, b) in self.len.to_le_bytes().iter().enumerate() {
-            self.reg[12 + i] ^= b;
+    pub fn finalize(self) -> [u8; 20] {
+        let mut reg = [0u8; 20];
+        let mut pos = 0usize;
+        for b in self.lanes {
+            if b != 0 {
+                let idx = pos / 8;
+                let off = pos % 8;
+                reg[idx] ^= b << off;
+                if off != 0 {
+                    // Bits that overflow the byte go to the next one; after the last
+                    // byte the register wraps around to the first.
+                    reg[(idx + 1) % 20] ^= b >> (8 - off);
+                }
+            }
+            pos = (pos + SHIFT) % WIDTH_BITS;
         }
-        self.reg
+        for (i, b) in self.len.to_le_bytes().iter().enumerate() {
+            reg[12 + i] ^= b;
+        }
+        reg
     }
 
     /// Hash in Graph's format (`file.hashes.quickXorHash`): standard base64.
@@ -64,13 +105,14 @@ pub fn hash_bytes(data: &[u8]) -> String {
 
 pub fn hash_reader(mut reader: impl Read) -> std::io::Result<String> {
     let mut h = QuickXor::new();
-    let mut buf = vec![0u8; 64 * 1024];
+    let mut buf = [0u8; 32 * 1024];
     loop {
-        let n = reader.read(&mut buf)?;
-        if n == 0 {
-            return Ok(h.finalize_base64());
+        match reader.read(&mut buf) {
+            Ok(0) => return Ok(h.finalize_base64()),
+            Ok(n) => h.update(&buf[..n]),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
         }
-        h.update(&buf[..n]);
     }
 }
 

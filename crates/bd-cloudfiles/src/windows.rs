@@ -156,27 +156,65 @@ pub fn mount(path: &Path, presentation: &Presentation, root_id: &str, source: Ar
 }
 
 /// Asks File Explorer to read a folder again, shortly after Windows has
-/// taken what was just given for it. Off the calling thread: Windows waits
-/// for the answer to its request.
+/// taken what was just given for it. Uses a single coalescing worker thread so
+/// traversing many folders never spawns unbounded OS threads.
 fn tell_shell(folder: PathBuf) {
     use std::os::windows::ffi::OsStrExt;
+    use std::sync::{mpsc, OnceLock};
+    use std::time::{Duration, Instant};
     use windows_sys::Win32::UI::Shell::{SHChangeNotify, SHCNE_UPDATEDIR, SHCNF_PATHW};
-    std::thread::spawn(move || {
-        let wide: Vec<u16> = folder.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
-        // Twice: a large folder takes Windows a moment to finish.
-        for wait in [300, 1500] {
-            std::thread::sleep(std::time::Duration::from_millis(wait));
-            // SAFETY: a NUL-terminated path that lives through the call.
-            unsafe {
-                SHChangeNotify(
-                    SHCNE_UPDATEDIR as _,
-                    SHCNF_PATHW,
-                    wide.as_ptr().cast(),
-                    std::ptr::null(),
-                )
-            };
-        }
+
+    static TX: OnceLock<mpsc::Sender<PathBuf>> = OnceLock::new();
+    let tx = TX.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<PathBuf>();
+        let _ = std::thread::Builder::new()
+            .name("betterdrive-shell-notify".into())
+            .spawn(move || {
+                // Pending notifications: (path, fire_at, second_pass_remaining)
+                let mut due: HashMap<PathBuf, (Instant, bool)> = HashMap::new();
+                loop {
+                    let wait = due
+                        .values()
+                        .map(|(at, _)| at.saturating_duration_since(Instant::now()))
+                        .min();
+                    let incoming = match wait {
+                        Some(d) => rx.recv_timeout(d).ok(),
+                        None => match rx.recv() {
+                            Ok(p) => Some(p),
+                            Err(_) => break,
+                        },
+                    };
+                    if let Some(p) = incoming {
+                        due.insert(p, (Instant::now() + Duration::from_millis(300), true));
+                    }
+                    let now = Instant::now();
+                    let ready: Vec<(PathBuf, bool)> = due
+                        .iter()
+                        .filter(|(_, (at, _))| *at <= now)
+                        .map(|(p, (_, again))| (p.clone(), *again))
+                        .collect();
+                    for (path, again) in ready {
+                        let wide: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+                        // SAFETY: a NUL-terminated path that lives through the call.
+                        unsafe {
+                            SHChangeNotify(
+                                SHCNE_UPDATEDIR as _,
+                                SHCNF_PATHW,
+                                wide.as_ptr().cast(),
+                                std::ptr::null(),
+                            )
+                        };
+                        if again {
+                            due.insert(path, (Instant::now() + Duration::from_millis(1500), false));
+                        } else {
+                            due.remove(&path);
+                        }
+                    }
+                }
+            });
+        tx
     });
+    let _ = tx.send(folder);
 }
 
 /// Is the folder of this presentation registered with Windows?
@@ -316,7 +354,7 @@ fn in_sync(path: &Path) -> bool {
 /// Returns how many files were freed and their bytes.
 pub fn free_space(root: &Path) -> (u64, u64) {
     // One file, from its menu.
-    if root.is_file() {
+    if std::fs::symlink_metadata(root).is_ok_and(|m| m.is_file()) {
         return free_file(root).map_or((0, 0), |bytes| (1, bytes));
     }
     let mut freed = (0, 0);
@@ -330,8 +368,14 @@ pub fn free_space(root: &Path) -> (u64, u64) {
             continue;
         };
         for child in children.flatten() {
+            let Ok(ft) = child.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() {
+                continue;
+            }
             let path = child.path();
-            if path.is_dir() {
+            if ft.is_dir() {
                 folders.push(path);
             } else if let Some(bytes) = free_file(&path) {
                 freed.0 += 1;
@@ -371,7 +415,13 @@ fn free_file(path: &Path) -> Option<u64> {
 /// exists here: new files, and files modified since they were downloaded.
 /// True when nothing is left.
 fn remove_synced(path: &Path) -> bool {
-    if !path.is_dir() {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return true;
+    };
+    if meta.file_type().is_symlink() {
+        return false;
+    }
+    if !meta.is_dir() {
         return in_sync(path) && std::fs::remove_file(path).is_ok();
     }
     let mut empty = true;
@@ -476,9 +526,7 @@ fn reconcile(dir: &Path, folder_id: &str, filter: &Filter, done: &mut Refreshed)
 
 /// Windows does not tell paths apart by case.
 fn same_path(a: &Path, b: &Path) -> bool {
-    a.as_os_str()
-        .to_string_lossy()
-        .eq_ignore_ascii_case(&b.as_os_str().to_string_lossy())
+    a.as_os_str().to_string_lossy().to_lowercase() == b.as_os_str().to_string_lossy().to_lowercase()
 }
 
 /// A change Windows was allowed to make, to repeat in the source once done.
@@ -526,7 +574,7 @@ fn busy(path: &Path) -> bool {
 
 impl Filter {
     fn note(&self, text: String) {
-        let mut notes = self.notes.lock().unwrap();
+        let mut notes = self.notes.lock().unwrap_or_else(|p| p.into_inner());
         // A journal, not a log: the oldest lines go first.
         if notes.len() >= 200 {
             notes.remove(0);
@@ -539,13 +587,16 @@ impl Filter {
         let Ok(meta) = std::fs::symlink_metadata(path) else {
             return Outcome::Nothing;
         };
-        if same_path(path, &self.root) {
+        if same_path(path, &self.root) || meta.file_type().is_symlink() {
             return Outcome::Nothing;
         }
         let name = path
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
+        if self.source.stays_local(&name) {
+            return Outcome::Nothing;
+        }
         let found = mark_at(path);
         let known = found.as_deref().and_then(read_mark);
         if meta.is_dir() {
@@ -557,7 +608,7 @@ impl Filter {
             };
             return match self.source.create_folder(&parent_id, &name) {
                 Ok(entry) => {
-                    let converted = Placeholder::open(path).and_then(|mut placeholder| {
+                    let converted = Placeholder::options().write_access().open(path).and_then(|mut placeholder| {
                         placeholder
                             .convert_to_placeholder(ConvertOptions::default().blob(mark(&entry)).mark_in_sync(), None)
                             .map(|_| ())
@@ -654,16 +705,25 @@ impl Filter {
         }
     }
 
-    /// Runs a local change that mirrors the source.
+    /// Runs a local change that mirrors the source, with a Drop guard so
+    /// even a panic cannot leave `id` stuck in `self.own`.
     fn as_own<T>(&self, id: &str, change: impl FnOnce() -> T) -> T {
-        self.own.lock().unwrap().insert(id.to_owned());
-        let result = change();
-        self.own.lock().unwrap().remove(id);
-        result
+        struct OwnGuard<'a>(&'a Mutex<HashSet<String>>, String);
+        impl Drop for OwnGuard<'_> {
+            fn drop(&mut self) {
+                self.0.lock().unwrap_or_else(|p| p.into_inner()).remove(&self.1);
+            }
+        }
+        self.own
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(id.to_owned());
+        let _guard = OwnGuard(&self.own, id.to_owned());
+        change()
     }
 
     fn is_own(&self, request: &Request, id: &str) -> bool {
-        Self::ours(request) || self.own.lock().unwrap().contains(id)
+        Self::ours(request) || self.own.lock().unwrap_or_else(|p| p.into_inner()).contains(id)
     }
 
     fn name_of(request: &Request) -> String {
@@ -685,14 +745,17 @@ impl Filter {
     ) -> CResult<()> {
         match asked {
             Ok(()) => {
-                self.pending.lock().unwrap().insert(id, then);
+                self.pending
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .insert(id, then);
                 Ok(())
             }
             Err(reason) => {
                 // Windows often asks twice for one attempt: tell the source once.
                 let what = Self::name_of(request);
                 let key = format!("{action} {what}");
-                let mut last = self.last_refusal.lock().unwrap();
+                let mut last = self.last_refusal.lock().unwrap_or_else(|p| p.into_inner());
                 let repeated = last.as_ref().is_some_and(|(k, at)| *k == key && at.elapsed() < REPEAT);
                 *last = Some((key, std::time::Instant::now()));
                 drop(last);
@@ -707,7 +770,10 @@ impl Filter {
     /// Windows did what was allowed: repeat it in the source.
     fn finish(&self, request: &Request) {
         let Ok(id) = self.id_of(request) else { return };
-        let Some(pending) = self.pending.lock().unwrap().remove(&id) else {
+        if self.is_own(request, &id) {
+            return;
+        }
+        let Some(pending) = self.pending.lock().unwrap_or_else(|p| p.into_inner()).remove(&id) else {
             return;
         };
         let (action, sent) = match pending {
@@ -815,14 +881,15 @@ impl SyncFilter for Filter {
     fn fetch_data(&self, request: Request, ticket: ticket::FetchData, info: info::FetchData) -> CResult<()> {
         let id = self.id_of(&request)?;
         let range = info.required_file_range();
-        let total = range.end - range.start;
+        let total = range.end.saturating_sub(range.start);
         for (offset, len) in chunks(range.start, range.end) {
             let bytes = self
                 .source
                 .read(&id, offset, len)
                 .map_err(|_| CloudErrorKind::NetworkUnavailable)?;
             if bytes.len() as u64 != len {
-                // The file is not the size Windows was told: it changed in the source.
+                // The file is not the size Windows was told: trigger a refresh.
+                self.stale.store(true, Ordering::SeqCst);
                 return Err(CloudErrorKind::NotInSync);
             }
             ticket
@@ -835,14 +902,22 @@ impl SyncFilter for Filter {
 
     fn delete(&self, request: Request, ticket: ticket::Delete, info: info::Delete) -> CResult<()> {
         let id = self.id_of(&request)?;
+        let mut recorded = false;
         if info.is_undelete() {
             // The deletion is called off: nothing to send any more.
-            self.pending.lock().unwrap().remove(&id);
+            self.pending.lock().unwrap_or_else(|p| p.into_inner()).remove(&id);
         } else if !self.is_own(&request, &id) {
             let asked = self.source.check_delete(&id);
-            self.allow(&request, id, "delete", asked, Pending::Delete)?;
+            self.allow(&request, id.clone(), "delete", asked, Pending::Delete)?;
+            recorded = true;
         }
-        ticket.pass().map_err(|_| CloudErrorKind::Unsuccessful)
+        if ticket.pass().is_err() {
+            if recorded {
+                self.pending.lock().unwrap_or_else(|p| p.into_inner()).remove(&id);
+            }
+            return Err(CloudErrorKind::Unsuccessful);
+        }
+        Ok(())
     }
 
     fn deleted(&self, request: Request, _info: info::Deleted) {
@@ -851,6 +926,7 @@ impl SyncFilter for Filter {
 
     fn rename(&self, request: Request, ticket: ticket::Rename, info: info::Rename) -> CResult<()> {
         let id = self.id_of(&request)?;
+        let mut recorded = false;
         if !self.is_own(&request, &id) {
             if info.target_in_scope() {
                 let target = info.target_path();
@@ -863,14 +939,22 @@ impl SyncFilter for Filter {
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_default();
                 let asked = self.source.check_move(&id, &parent_id, &name);
-                self.allow(&request, id, "move", asked, Pending::Move { parent_id, name })?;
+                self.allow(&request, id.clone(), "move", asked, Pending::Move { parent_id, name })?;
+                recorded = true;
             } else {
                 // Out of the folder (the recycle bin, for one): a deletion for the source.
                 let asked = self.source.check_delete(&id);
-                self.allow(&request, id, "delete", asked, Pending::Delete)?;
+                self.allow(&request, id.clone(), "delete", asked, Pending::Delete)?;
+                recorded = true;
             }
         }
-        ticket.pass().map_err(|_| CloudErrorKind::Unsuccessful)
+        if ticket.pass().is_err() {
+            if recorded {
+                self.pending.lock().unwrap_or_else(|p| p.into_inner()).remove(&id);
+            }
+            return Err(CloudErrorKind::Unsuccessful);
+        }
+        Ok(())
     }
 
     fn renamed(&self, request: Request, _info: info::Renamed) {
@@ -879,7 +963,11 @@ impl SyncFilter for Filter {
 
     fn state_changed(&self, event: StateWatchEvent) {
         match event {
-            StateWatchEvent::Changed(paths) => self.touched.lock().unwrap().extend(paths),
+            StateWatchEvent::Changed(paths) => self
+                .touched
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .extend(paths),
             // The watcher is gone: local changes are no longer seen.
             StateWatchEvent::Stopped(_) => self.stale.store(true, Ordering::SeqCst),
         }

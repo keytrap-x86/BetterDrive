@@ -4,7 +4,7 @@
 use std::path::Path;
 
 use bd_model::{AccountKind, RemoteChange};
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
@@ -16,7 +16,7 @@ pub enum StoreError {
 
 pub type Result<T> = std::result::Result<T, StoreError>;
 
-const SCHEMA_VERSION: i64 = 6;
+const SCHEMA_VERSION: i64 = 7;
 
 mod trees;
 pub use trees::{clean_name, LocalRow, RemoteRow, SyncedRow};
@@ -99,33 +99,41 @@ impl Store {
         Self::init(Connection::open_in_memory()?)
     }
 
-    fn init(conn: Connection) -> Result<Self> {
+    fn init(mut conn: Connection) -> Result<Self> {
+        // Set busy timeout BEFORE journal_mode=WAL: switching journal mode acquires a lock
+        // and would immediately fail with SQLITE_BUSY if another process holds the DB.
+        conn.busy_timeout(std::time::Duration::from_secs(15))?;
         // WAL: concurrent readers (UI, File Provider extension) while writing.
         conn.pragma_update(None, "journal_mode", "WAL")?;
-        // The app and the system extension open the same database: wait for the other rather than fail.
-        conn.busy_timeout(std::time::Duration::from_secs(15))?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
         conn.pragma_update(None, "foreign_keys", true)?;
         // Page cache cap: 16 MiB (a negative value means KiB).
         conn.pragma_update(None, "cache_size", -16 * 1024)?;
         let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         // Migrations in order: a database at version N gets steps N.. .
-        let steps: [&str; 6] = [
+        let steps: [&str; 7] = [
             SCHEMA_V1,
             trees::SCHEMA_V2,
             trees::SCHEMA_V3,
             trees::SCHEMA_V4,
             trees::SCHEMA_V5,
             trees::SCHEMA_V6,
+            trees::SCHEMA_V7,
         ];
-        if version > SCHEMA_VERSION {
+        if !(0..=SCHEMA_VERSION).contains(&version) {
             return Err(StoreError::SchemaTooNew(version));
         }
         if version < SCHEMA_VERSION {
-            let pending = steps[version as usize..].join("\n");
-            conn.execute_batch(&format!(
-                "BEGIN; {pending} PRAGMA user_version = {SCHEMA_VERSION}; COMMIT;"
-            ))?;
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let current: i64 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+            if !(0..=SCHEMA_VERSION).contains(&current) {
+                return Err(StoreError::SchemaTooNew(current));
+            }
+            if current < SCHEMA_VERSION {
+                let pending = steps[current as usize..].join("\n");
+                tx.execute_batch(&format!("{pending}\nPRAGMA user_version = {SCHEMA_VERSION};"))?;
+            }
+            tx.commit()?;
         }
         Ok(Self { conn })
     }
@@ -133,19 +141,13 @@ impl Store {
     /// Forgets every account, drive and item: the state after "unlink this
     /// computer". The file and its schema stay.
     pub fn forget_everything(&self) -> Result<()> {
-        let tables: Vec<String> = {
-            let mut stmt = self
-                .conn
-                .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'")?;
-            let names = stmt.query_map([], |r| r.get(0))?;
-            names.collect::<std::result::Result<_, _>>()?
-        };
-        self.conn.execute_batch("PRAGMA foreign_keys = OFF; BEGIN;")?;
-        for table in &tables {
-            self.conn.execute(&format!("DELETE FROM \"{table}\""), [])?;
-        }
-        self.conn.execute_batch("COMMIT; PRAGMA foreign_keys = ON;")?;
-        Ok(())
+        self.immediate_tx(|conn| {
+            // Delete in child-to-parent order so foreign_keys remains ON and rollback is safe.
+            for table in ["synced", "local_nodes", "items", "drives", "accounts"] {
+                conn.execute(&format!("DELETE FROM \"{table}\""), [])?;
+            }
+            Ok(())
+        })
     }
 
     pub fn upsert_account(&self, kind: AccountKind, tenant_id: Option<&str>, username: &str) -> Result<i64> {
@@ -197,18 +199,60 @@ impl Store {
         next_link: Option<&str>,
         delta_link: Option<&str>,
     ) -> Result<ApplyStats> {
-        let tx = self.conn.transaction()?;
+        let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mut stats = ApplyStats::default();
-        let mut seq: i64 = tx.query_row("SELECT change_seq FROM drives WHERE drive_id = ?1", [drive_id], |r| {
-            r.get(0)
-        })?;
+        let (mut seq, mut remote_epoch, mut active_epoch, prev_delta, prev_resume): (
+            i64,
+            i64,
+            Option<i64>,
+            Option<String>,
+            Option<String>,
+        ) = tx.query_row(
+            "SELECT change_seq, remote_epoch, active_epoch, delta_link, resume_link
+             FROM drives WHERE drive_id = ?1",
+            [drive_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )?;
+        // Starting a fresh full enumeration (first sync or after 410 Gone reset):
+        // bump remote_epoch so items absent from the completed enumeration can be swept.
+        if prev_delta.is_none() && prev_resume.is_none() && active_epoch.is_none() {
+            remote_epoch += 1;
+            active_epoch = Some(remote_epoch);
+            tx.execute(
+                "UPDATE drives SET remote_epoch = ?2, active_epoch = ?2 WHERE drive_id = ?1",
+                params![drive_id, remote_epoch],
+            )?;
+        }
+        let stamp_epoch = active_epoch.unwrap_or(remote_epoch);
         {
             let mut upsert = tx.prepare_cached(
                 "INSERT INTO items (drive_id, remote_id, remote_parent_id, name, is_folder,
                                     remote_size, remote_etag, remote_ctag, remote_hash,
-                                    remote_modified, package, remote_deleted, dirty, change_seq)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 0, 1, ?12)
+                                    remote_modified, package, remote_deleted, dirty, change_seq, remote_epoch)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 0, 1, ?12, ?13)
                  ON CONFLICT (drive_id, remote_id) DO UPDATE SET
+                    dirty = CASE WHEN remote_deleted = 0
+                                      AND remote_parent_id IS excluded.remote_parent_id
+                                      AND name IS excluded.name
+                                      AND is_folder = excluded.is_folder
+                                      AND remote_size = excluded.remote_size
+                                      AND remote_etag IS excluded.remote_etag
+                                      AND remote_ctag IS excluded.remote_ctag
+                                      AND remote_hash IS excluded.remote_hash
+                                      AND remote_modified IS excluded.remote_modified
+                                      AND package = excluded.package
+                                 THEN dirty ELSE 1 END,
+                    change_seq = CASE WHEN remote_deleted = 0
+                                           AND remote_parent_id IS excluded.remote_parent_id
+                                           AND name IS excluded.name
+                                           AND is_folder = excluded.is_folder
+                                           AND remote_size = excluded.remote_size
+                                           AND remote_etag IS excluded.remote_etag
+                                           AND remote_ctag IS excluded.remote_ctag
+                                           AND remote_hash IS excluded.remote_hash
+                                           AND remote_modified IS excluded.remote_modified
+                                           AND package = excluded.package
+                                      THEN change_seq ELSE excluded.change_seq END,
                     remote_parent_id = excluded.remote_parent_id,
                     name             = excluded.name,
                     is_folder        = excluded.is_folder,
@@ -219,8 +263,7 @@ impl Store {
                     remote_modified  = excluded.remote_modified,
                     package          = excluded.package,
                     remote_deleted   = 0,
-                    dirty            = 1,
-                    change_seq       = excluded.change_seq",
+                    remote_epoch     = excluded.remote_epoch",
             )?;
             let mut delete = tx.prepare_cached(
                 "UPDATE items SET remote_deleted = 1, dirty = 1, change_seq = ?3
@@ -245,12 +288,39 @@ impl Store {
                             it.modified,
                             it.package,
                             seq,
+                            stamp_epoch,
                         ])?;
                         stats.upserted += 1;
                     }
                     RemoteChange::Deleted { id } => {
                         seq += 1;
                         stats.deleted += delete.execute(params![drive_id, id, seq])? as u64;
+                    }
+                }
+            }
+            // Final page of a full enumeration: mark any previously known item not seen
+            // in this epoch as deleted (handles deletions missed across a 410 Gone gap).
+            if delta_link.is_some() {
+                if let Some(ep) = active_epoch {
+                    let stale_ids: Vec<i64> = {
+                        let mut sel = tx.prepare_cached(
+                            "SELECT local_id FROM items
+                             WHERE drive_id = ?1 AND remote_deleted = 0
+                               AND remote_epoch < ?2 AND remote_parent_id IS NOT NULL
+                             ORDER BY local_id",
+                        )?;
+                        let rows = sel.query_map(params![drive_id, ep], |r| r.get(0))?;
+                        rows.collect::<rusqlite::Result<_>>()?
+                    };
+                    if !stale_ids.is_empty() {
+                        let mut mark_stale = tx.prepare_cached(
+                            "UPDATE items SET remote_deleted = 1, dirty = 1, change_seq = ?2 WHERE local_id = ?1",
+                        )?;
+                        for lid in stale_ids {
+                            seq += 1;
+                            mark_stale.execute(params![lid, seq])?;
+                            stats.deleted += 1;
+                        }
                     }
                 }
             }
@@ -261,7 +331,7 @@ impl Store {
         )?;
         match delta_link {
             Some(link) => tx.execute(
-                "UPDATE drives SET delta_link = ?2, resume_link = NULL WHERE drive_id = ?1",
+                "UPDATE drives SET delta_link = ?2, resume_link = NULL, active_epoch = NULL WHERE drive_id = ?1",
                 params![drive_id, link],
             )?,
             None => tx.execute(
@@ -274,10 +344,10 @@ impl Store {
     }
 
     /// Forgets the delta cursor (after a 410 Gone): the next request starts from scratch.
-    /// Items stay in the database; reconciliation decides what to do with them.
+    /// Items not seen in the fresh enumeration are marked deleted once it completes.
     pub fn reset_delta(&self, drive_id: i64) -> Result<()> {
         self.conn.execute(
-            "UPDATE drives SET delta_link = NULL, resume_link = NULL WHERE drive_id = ?1",
+            "UPDATE drives SET delta_link = NULL, resume_link = NULL, active_epoch = NULL WHERE drive_id = ?1",
             [drive_id],
         )?;
         Ok(())
@@ -332,13 +402,11 @@ impl Store {
                 None if parts.is_empty() => return Ok(None),
                 // Unknown parent: it is the drive root, which has no row or no parent.
                 None => break,
-                Some((name, parent)) => match parent {
-                    Some(p) => {
-                        parts.push(name);
-                        current = p;
-                    }
-                    None => break, // root: its name (“root”) is not part of the path
-                },
+                Some((name, Some(p))) => {
+                    parts.push(name);
+                    current = p;
+                }
+                Some((_, None)) => break, // root: its name (“root”) is not part of the path
             }
         }
         parts.reverse();
@@ -439,5 +507,68 @@ mod tests {
         s.apply_delta_page(d, &[], None, Some("d1")).unwrap();
         s.reset_delta(d).unwrap();
         assert_eq!(s.next_delta_request(d).unwrap(), None);
+    }
+
+    #[test]
+    fn reset_delta_sweeps_absent_items_on_completed_reenumeration() {
+        let mut s = Store::open_in_memory().unwrap();
+        let d = drive(&s);
+        s.apply_delta_page(
+            d,
+            &[
+                item("root", None, "root", true),
+                item("keep", Some("root"), "keep.txt", false),
+                item("gone", Some("root"), "gone.txt", false),
+            ],
+            None,
+            Some("d1"),
+        )
+        .unwrap();
+        assert_eq!(s.counts(d).unwrap().files, 2);
+
+        // Simulate 410 Gone reset + fresh delta enumeration containing only root & keep.
+        s.reset_delta(d).unwrap();
+        let stats = s
+            .apply_delta_page(
+                d,
+                &[item("root", None, "root", true), item("keep", Some("root"), "keep.txt", false)],
+                None,
+                Some("d2"),
+            )
+            .unwrap();
+        assert_eq!(stats.deleted, 1);
+        assert_eq!(s.counts(d).unwrap().files, 1);
+        assert!(s.remote_get(d, "gone").unwrap().unwrap().deleted);
+        assert!(!s.remote_get(d, "keep").unwrap().unwrap().deleted);
+    }
+
+    #[test]
+    fn bulk_subtree_touch_assigns_unique_change_seqs_for_pagination() {
+        let mut s = Store::open_in_memory().unwrap();
+        let d = drive(&s);
+        let mut page = vec![item("root", None, "root", true), item("dir", Some("root"), "Dir", true)];
+        for i in 0..600 {
+            page.push(item(&format!("f{i}"), Some("dir"), &format!("file-{i}.txt"), false));
+        }
+        s.apply_delta_page(d, &page, None, Some("d1")).unwrap();
+        let before = s.change_anchor(d).unwrap();
+        let touched = s.remote_touch_subtree(d, "dir").unwrap();
+        assert_eq!(touched, 601);
+
+        // Paginate in chunks of 200: every single touched item must be returned without drops.
+        let mut cursor = before;
+        let mut seen = std::collections::HashSet::new();
+        loop {
+            let chunk = s.remote_changes_since(d, cursor, 200).unwrap();
+            if chunk.is_empty() {
+                break;
+            }
+            for (seq, row) in &chunk {
+                assert!(*seq > cursor);
+                cursor = *seq;
+                seen.insert(row.id.clone());
+            }
+        }
+        assert_eq!(seen.len(), 601);
     }
 }

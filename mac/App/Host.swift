@@ -22,6 +22,10 @@ final class HostServices: NSObject {
     private let lock = NSLock()
     /// 1: folder present in Finder, 0: absent, -1: not known yet.
     private var folderState: Int32 = -1
+    private var checkingDomains = false
+    /// Preserves any menu summary/alert set before `ready()` builds the status item.
+    private var currentSummary = "BetterDrive"
+    private var currentAlert = false
 
     private var info: [String: Any] { Bundle.main.infoDictionary ?? [:] }
 
@@ -42,22 +46,32 @@ final class HostServices: NSObject {
 
     // MARK: Finder folder
 
-    /// Last known state; macOS is asked again on every call, without waiting.
+    /// Last known state; refreshes from macOS asynchronously without flooding XPC.
     func currentFolderState() -> Int32 {
-        NSFileProviderManager.getDomainsWithCompletionHandler { [weak self] domains, error in
-            guard let self, error == nil else { return }
-            let present = domains.contains { $0.identifier == self.domain.identifier }
-            self.lock.lock()
-            self.folderState = present ? 1 : 0
-            self.lock.unlock()
-        }
         lock.lock()
-        defer { lock.unlock() }
-        return folderState
+        let state = folderState
+        let shouldCheck = !checkingDomains
+        if shouldCheck { checkingDomains = true }
+        lock.unlock()
+
+        if shouldCheck {
+            NSFileProviderManager.getDomainsWithCompletionHandler { [weak self] domains, error in
+                guard let self else { return }
+                self.lock.lock()
+                self.checkingDomains = false
+                if error == nil {
+                    let present = domains.contains { $0.identifier == self.domain.identifier }
+                    self.folderState = present ? 1 : 0
+                }
+                self.lock.unlock()
+            }
+        }
+        return state
     }
 
     /// Adds or removes the folder and waits for macOS to answer. Never call from the main thread.
     func setFolder(_ enabled: Bool) -> String? {
+        precondition(!Thread.isMainThread, "setFolder must not block the main thread")
         let done = DispatchSemaphore(value: 0)
         var failure: String?
         let completion: (Error?) -> Void = { error in
@@ -69,7 +83,9 @@ final class HostServices: NSObject {
         } else {
             NSFileProviderManager.remove(domain, completionHandler: completion)
         }
-        done.wait()
+        if done.wait(timeout: .now() + 30) == .timedOut {
+            return "Finder did not answer in time"
+        }
         if failure == nil {
             lock.lock()
             folderState = enabled ? 1 : 0
@@ -112,7 +128,7 @@ final class HostServices: NSObject {
         item.menu = menu
         statusItem = item
         summaryItem = summary
-        setMenu(summary: "BetterDrive", alert: false)
+        setMenu(summary: currentSummary, alert: currentAlert)
     }
 
     private func entry(_ title: String, _ action: Selector) -> NSMenuItem {
@@ -132,6 +148,8 @@ final class HostServices: NSObject {
     /// BetterDrive's own icon (filled cloud with a double chevron), as a template
     /// image: macOS tints it for a light or dark menu bar.
     func setMenu(summary: String, alert: Bool) {
+        currentSummary = summary
+        currentAlert = alert
         summaryItem?.title = summary
         let image = NSImage(named: alert ? "MenuIconAlert" : "MenuIcon")
         image?.isTemplate = true
@@ -167,9 +185,11 @@ final class HostServices: NSObject {
 
     /// Asks OneDrive to quit and waits up to ten seconds. Never call from the main thread.
     func quitOneDrive() -> Bool {
-        for identifier in oneDriveIdentifiers {
-            for app in NSRunningApplication.runningApplications(withBundleIdentifier: identifier) {
-                app.terminate()
+        onMain {
+            for identifier in self.oneDriveIdentifiers {
+                for app in NSRunningApplication.runningApplications(withBundleIdentifier: identifier) {
+                    app.terminate()
+                }
             }
         }
         for _ in 0..<40 {
@@ -182,8 +202,10 @@ final class HostServices: NSObject {
     func launchOneDrive() -> Bool {
         for identifier in oneDriveIdentifiers {
             if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: identifier) {
-                NSWorkspace.shared.openApplication(
-                    at: url, configuration: NSWorkspace.OpenConfiguration(), completionHandler: nil)
+                onMain {
+                    NSWorkspace.shared.openApplication(
+                        at: url, configuration: NSWorkspace.OpenConfiguration(), completionHandler: nil)
+                }
                 return true
             }
         }
@@ -247,7 +269,8 @@ func bd_host_data_dir() -> UnsafeMutablePointer<CChar>? {
 }
 
 @_cdecl("bd_host_info")
-func bd_host_info(_ key: UnsafePointer<CChar>) -> UnsafeMutablePointer<CChar>? {
+func bd_host_info(_ key: UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>? {
+    guard let key else { return nil }
     let host = HostServices.shared
     switch String(cString: key) {
     case "client_id": return strdup(host.clientID)
@@ -275,16 +298,18 @@ func bd_host_check_updates() { onMain { HostServices.shared.checkUpdates() } }
 func bd_host_login_item(_ action: Int32) -> Int32 { HostServices.shared.loginItem(action) }
 
 @_cdecl("bd_host_menu")
-func bd_host_menu(_ summary: UnsafePointer<CChar>, _ alert: Int32) {
+func bd_host_menu(_ summary: UnsafePointer<CChar>?, _ alert: Int32) {
+    guard let summary else { return }
     let text = String(cString: summary)
     onMain { HostServices.shared.setMenu(summary: text, alert: alert != 0) }
 }
 
 @_cdecl("bd_host_menu_labels")
 func bd_host_menu_labels(
-    _ show: UnsafePointer<CChar>, _ refresh: UnsafePointer<CChar>,
-    _ updates: UnsafePointer<CChar>, _ quit: UnsafePointer<CChar>
+    _ show: UnsafePointer<CChar>?, _ refresh: UnsafePointer<CChar>?,
+    _ updates: UnsafePointer<CChar>?, _ quit: UnsafePointer<CChar>?
 ) {
+    guard let show, let refresh, let updates, let quit else { return }
     let titles = [show, refresh, updates, quit].map { String(cString: $0) }
     onMain { HostServices.shared.setMenuLabels(titles) }
 }
@@ -307,7 +332,8 @@ func bd_host_onedrive(_ action: Int32) -> Int32 {
 }
 
 @_cdecl("bd_host_notify")
-func bd_host_notify(_ title: UnsafePointer<CChar>, _ body: UnsafePointer<CChar>) {
+func bd_host_notify(_ title: UnsafePointer<CChar>?, _ body: UnsafePointer<CChar>?) {
+    guard let title, let body else { return }
     HostServices.shared.notify(title: String(cString: title), body: String(cString: body))
 }
 

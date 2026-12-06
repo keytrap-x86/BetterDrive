@@ -70,11 +70,13 @@ impl GraphClient {
     }
 
     pub fn with_base(tokens: Arc<dyn TokenSource>, base: &str) -> Result<Self> {
+        // Use read_timeout (per-chunk stall timeout) instead of a total request timeout
+        // so large downloads, slow uploads, and rate-limited transfers are not aborted mid-stream.
         let http = reqwest::Client::builder()
             .user_agent(USER_AGENT)
             .pool_max_idle_per_host(4)
             .connect_timeout(Duration::from_secs(30))
-            .timeout(Duration::from_secs(120))
+            .read_timeout(Duration::from_secs(60))
             .build()?;
         Ok(Self {
             http,
@@ -114,7 +116,7 @@ impl GraphClient {
 
     fn drive_path(&self) -> String {
         match &self.drive_id {
-            Some(id) => format!("{}/drives/{}", self.base, id),
+            Some(id) => format!("{}/drives/{}", self.base, encode(id)),
             None => format!("{}/me/drive", self.base),
         }
     }
@@ -210,32 +212,36 @@ impl GraphClient {
                 StatusCode::UNAUTHORIZED if auth && !refreshed => {
                     refreshed = true;
                     self.tokens.invalidate().await;
-                    continue;
+                    if attempt < MAX_ATTEMPTS {
+                        continue;
+                    }
                 }
                 _ => {}
             }
             let retryable = matches!(
                 status,
                 StatusCode::TOO_MANY_REQUESTS
+                    | StatusCode::REQUEST_TIMEOUT
+                    | StatusCode::INTERNAL_SERVER_ERROR
                     | StatusCode::SERVICE_UNAVAILABLE
                     | StatusCode::BAD_GATEWAY
                     | StatusCode::GATEWAY_TIMEOUT
             );
             if retryable && attempt < MAX_ATTEMPTS {
-                // Retry-After is honoured to the letter: refused requests still
-                // count against the quota.
+                // Retry-After is honoured (clamped to MAX_BACKOFF so a rogue header
+                // cannot overflow Instant or stall the engine indefinitely).
                 let wait = resp
                     .headers()
                     .get(header::RETRY_AFTER)
                     .and_then(|v| v.to_str().ok())
                     .and_then(|v| v.trim().parse::<u64>().ok())
-                    .map(Duration::from_secs)
-                    .unwrap_or(backoff);
+                    .map(|s| Duration::from_secs(s).min(MAX_BACKOFF))
+                    .unwrap_or_else(|| jittered(backoff));
                 tracing::warn!(
                     attempt,
                     status = status.as_u16(),
                     wait_s = wait.as_secs(),
-                    "Graph demande d'attendre"
+                    "Graph requested backoff"
                 );
                 // The person sees why nothing moves, and for how long.
                 bd_activity::waiting(bd_activity::Wait::Throttled, wait);
@@ -263,19 +269,37 @@ impl GraphClient {
         }
         // Same redirect as `download`; the range travels with it.
         let url = format!("{}/content", self.item_url(id));
-        let range = format!("bytes={}-{}", offset, offset + len - 1);
-        let resp = self
+        let end = offset.saturating_add(len - 1);
+        let range = format!("bytes={offset}-{end}");
+        let mut resp = self
             .send(true, || self.http.get(&url).header(header::RANGE, &range))
             .await?;
-        // A server that ignores the range sends the whole file: cut it here.
-        let whole = resp.status() == StatusCode::OK;
+        if resp.status() == StatusCode::OK {
+            // A server that ignores Range sends the whole file: stream and keep only
+            // `[offset, offset + len)` so we never buffer a huge file in RAM.
+            let want = usize::try_from(len).unwrap_or(usize::MAX);
+            let mut out = Vec::with_capacity(want.min(1024 * 1024));
+            let mut skipped = 0u64;
+            while out.len() < want {
+                let Some(chunk) = resp.chunk().await? else {
+                    break;
+                };
+                limits::pace(Direction::Download, chunk.len() as u64).await;
+                let chunk_len = chunk.len() as u64;
+                if skipped.saturating_add(chunk_len) <= offset {
+                    skipped += chunk_len;
+                    continue;
+                }
+                let start_in_chunk = offset.saturating_sub(skipped) as usize;
+                skipped = skipped.saturating_add(chunk_len);
+                let avail = &chunk[start_in_chunk..];
+                let take = avail.len().min(want - out.len());
+                out.extend_from_slice(&avail[..take]);
+            }
+            return Ok(out);
+        }
         let bytes = resp.bytes().await?;
         limits::pace(Direction::Download, bytes.len() as u64).await;
-        if whole {
-            let start = (offset as usize).min(bytes.len());
-            let end = (start + len as usize).min(bytes.len());
-            return Ok(bytes[start..end].to_vec());
-        }
         Ok(bytes.to_vec())
     }
 
@@ -293,16 +317,23 @@ impl GraphClient {
         let item = serde_json::from_slice(&self.get(&format!("{base}?$select={FIELDS}")).await?)?;
         let children = match self.get(&format!("{base}/children?$select={FIELDS}&$top=10")).await {
             Ok(body) => serde_json::from_slice(&body)?,
-            Err(e) => serde_json::json!({ "erreur": e.to_string() }),
+            Err(e) => serde_json::json!({ "error": e.to_string() }),
         };
         Ok((item, children))
     }
 
-    /// The address of an item on the OneDrive website.
     /// The drive of a SharePoint library, from the ids its "Sync" link gives.
     pub async fn library_drive(&self, host: &str, site_id: &str, web_id: &str, list_id: &str) -> Result<String> {
-        let site = format!("{}/sites/{host},{site_id},{web_id}", self.base);
-        let direct = self.get(&format!("{site}/lists/{list_id}/drive?$select=id")).await;
+        let site = format!(
+            "{}/sites/{},{},{}",
+            self.base,
+            encode(host),
+            encode(site_id),
+            encode(web_id)
+        );
+        let direct = self
+            .get(&format!("{site}/lists/{}/drive?$select=id", encode(list_id)))
+            .await;
         if let Ok(body) = &direct {
             let v: serde_json::Value = serde_json::from_slice(body)?;
             if let Some(id) = v["id"].as_str().filter(|id| !id.is_empty()) {
@@ -319,16 +350,24 @@ impl GraphClient {
                 .then(|| drive["id"].as_str().map(str::to_owned))?
         });
         match (found, direct) {
-            (Some(id), _) => Ok(id),
-            (None, Err(e)) => Err(e),
-            (None, Ok(_)) => Ok(String::new()),
+            (Some(id), _) if !id.is_empty() => Ok(id),
+            (_, Err(e)) => Err(e),
+            _ => Err(GraphError::NotFound),
         }
     }
 
+    /// The address of an item on the OneDrive website.
     pub async fn web_url(&self, id: &str) -> Result<String> {
         let body = self.get(&format!("{}?$select=webUrl", self.item_url(id))).await?;
         let v: serde_json::Value = serde_json::from_slice(&body)?;
-        Ok(v["webUrl"].as_str().unwrap_or_default().to_owned())
+        v["webUrl"]
+            .as_str()
+            .filter(|u| !u.is_empty())
+            .map(str::to_owned)
+            .ok_or_else(|| GraphError::Status {
+                status: 502,
+                body: "missing webUrl in Graph response".into(),
+            })
     }
 
     /// A link that lets others view an item, never change it. OneDrive
@@ -339,7 +378,14 @@ impl GraphClient {
         let body = serde_json::json!({ "type": "view", "scope": scope });
         let resp = self.send(true, || self.http.post(&url).json(&body)).await?;
         let v: serde_json::Value = serde_json::from_slice(&resp.bytes().await?)?;
-        Ok(v["link"]["webUrl"].as_str().unwrap_or_default().to_owned())
+        v["link"]["webUrl"]
+            .as_str()
+            .filter(|u| !u.is_empty())
+            .map(str::to_owned)
+            .ok_or_else(|| GraphError::Status {
+                status: 502,
+                body: "missing link.webUrl in Graph response".into(),
+            })
     }
 
     fn item_url(&self, id: &str) -> String {
@@ -383,12 +429,13 @@ impl GraphClient {
 
         let mut file = tokio::fs::File::open(src).await?;
         let mut offset = 0u64;
-        let mut buf = vec![0u8; self.chunk_size];
         loop {
             let want = (size - offset).min(self.chunk_size as u64) as usize;
-            file.read_exact(&mut buf[..want]).await?;
+            let mut buf = vec![0u8; want];
+            file.read_exact(&mut buf).await?;
             let range = format!("bytes {}-{}/{}", offset, offset + want as u64 - 1, size);
-            let chunk = bytes::Bytes::copy_from_slice(&buf[..want]);
+            // Zero-copy conversion from Vec into Bytes (halves peak upload RAM).
+            let chunk = bytes::Bytes::from(buf);
             limits::pace(Direction::Upload, want as u64).await;
             let resp = self
                 .send(false, || {
@@ -420,6 +467,30 @@ fn encode(segment: &str) -> String {
     percent_encoding::utf8_percent_encode(segment, percent_encoding::NON_ALPHANUMERIC).to_string()
 }
 
+/// Adds ±20% jitter derived from subsec nanos so concurrent retries don't synchronize.
+fn jittered(base: Duration) -> Duration {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.subsec_nanos());
+    // Factor in [0.80, 1.20].
+    let pct = 80 + (nanos % 41) as u64;
+    Duration::from_millis((base.as_millis() as u64).saturating_mul(pct) / 100).max(Duration::from_millis(200))
+}
+
+/// Ensures a delta continuation URL points to the same origin as `base` before
+/// attaching the user's Bearer token.
+fn same_origin(base: &str, candidate: &str) -> bool {
+    fn origin(u: &str) -> Option<(&str, &str)> {
+        let (scheme, rest) = u.split_once("://")?;
+        let authority = rest.split(['/', '?', '#']).next()?;
+        Some((scheme, authority))
+    }
+    match (origin(base), origin(candidate)) {
+        (Some((s1, a1)), Some((s2, a2))) => s1.eq_ignore_ascii_case(s2) && a1.eq_ignore_ascii_case(a2),
+        _ => false,
+    }
+}
+
 #[async_trait]
 impl RemoteDrive for GraphClient {
     async fn download(&mut self, id: &str, dest: &Path) -> Result<()> {
@@ -428,24 +499,33 @@ impl RemoteDrive for GraphClient {
         let url = format!("{}/content", self.item_url(id));
         let mut resp = self.send(true, || self.http.get(&url)).await?;
         let mut file = tokio::fs::File::create(dest).await?;
-        while let Some(chunk) = resp.chunk().await? {
-            file.write_all(&chunk).await?;
-            limits::pace(Direction::Download, chunk.len() as u64).await;
+        let write_res: Result<()> = async {
+            while let Some(chunk) = resp.chunk().await? {
+                file.write_all(&chunk).await?;
+                limits::pace(Direction::Download, chunk.len() as u64).await;
+            }
+            file.sync_all().await?;
+            Ok(())
         }
-        file.sync_all().await?;
+        .await;
+        if let Err(e) = write_res {
+            drop(file);
+            let _ = tokio::fs::remove_file(dest).await;
+            return Err(e);
+        }
         Ok(())
     }
 
     async fn upload_new(&mut self, parent_id: &str, name: &str, src: &Path) -> Result<RemoteItem> {
         let size = tokio::fs::metadata(src).await?.len();
         let base = self.child_url(parent_id, name);
-        if size > self.simple_upload_max {
+        if size > 0 && size > self.simple_upload_max {
             return self
                 .upload_session(format!("{base}/createUploadSession"), None, "fail", src, size)
                 .await;
         }
         let content = bytes::Bytes::from(tokio::fs::read(src).await?);
-        limits::pace(Direction::Upload, size).await;
+        limits::pace(Direction::Upload, content.len() as u64).await;
         let url = format!("{base}/content?@microsoft.graph.conflictBehavior=fail");
         let resp = self
             .send(true, || {
@@ -461,11 +541,12 @@ impl RemoteDrive for GraphClient {
     async fn upload_replace(&mut self, id: &str, if_match: &str, src: &Path) -> Result<RemoteItem> {
         let size = tokio::fs::metadata(src).await?.len();
         let base = self.item_url(id);
-        if size > self.simple_upload_max {
+        let etag = (!if_match.is_empty()).then_some(if_match);
+        if size > 0 && size > self.simple_upload_max {
             return self
                 .upload_session(
                     format!("{base}/createUploadSession"),
-                    Some(if_match),
+                    etag,
                     "replace",
                     src,
                     size,
@@ -473,15 +554,19 @@ impl RemoteDrive for GraphClient {
                 .await;
         }
         let content = bytes::Bytes::from(tokio::fs::read(src).await?);
-        limits::pace(Direction::Upload, size).await;
+        limits::pace(Direction::Upload, content.len() as u64).await;
         let url = format!("{base}/content");
         let resp = self
             .send(true, || {
-                self.http
+                let req = self
+                    .http
                     .put(&url)
-                    .header(header::IF_MATCH, if_match)
                     .header(header::CONTENT_TYPE, "application/octet-stream")
-                    .body(content.clone())
+                    .body(content.clone());
+                match etag {
+                    Some(e) => req.header(header::IF_MATCH, e),
+                    None => req,
+                }
             })
             .await?;
         Self::item_from(resp).await
@@ -529,7 +614,15 @@ impl DeltaSource for GraphClient {
     async fn delta_page(&mut self, link: Option<&str>) -> Result<DeltaPage> {
         let mut first;
         let url = match link {
-            Some(l) => l,
+            Some(l) => {
+                if !same_origin(&self.base, l) {
+                    return Err(GraphError::Status {
+                        status: 400,
+                        body: "refusing to send credentials to delta link with unexpected origin".into(),
+                    });
+                }
+                l
+            }
             None => {
                 first = format!("{}/root/delta?$select={}", self.drive_path(), DELTA_SELECT);
                 if let Some(top) = self.delta_top {

@@ -20,15 +20,16 @@ mkdir -p dist
 xcodegen generate
 # Separate build folder: Xcode's default one holds the development build
 # the Finder folder is bound to; leave it alone.
-xcodebuild -project BetterDrive.xcodeproj -scheme BetterDrive -configuration Release \
+set -- -project BetterDrive.xcodeproj -scheme BetterDrive -configuration Release \
     -derivedDataPath "$WORK" \
     ARCHS="arm64 x86_64" ONLY_ACTIVE_ARCH=NO \
     CODE_SIGN_STYLE=Manual CODE_SIGN_IDENTITY="$IDENTITY" PROVISIONING_PROFILE_SPECIFIER= \
     OTHER_CODE_SIGN_FLAGS="--timestamp" \
-    CODE_SIGN_INJECT_BASE_ENTITLEMENTS=NO \
-    ${VERSION:+MARKETING_VERSION="$VERSION"} ${BUILD:+CURRENT_PROJECT_VERSION="$BUILD"} \
-    ${UPDATE_PUBLIC_KEY:+BD_UPDATE_PUBLIC_KEY="$UPDATE_PUBLIC_KEY"} \
-    build
+    CODE_SIGN_INJECT_BASE_ENTITLEMENTS=NO
+[ -n "${VERSION:-}" ] && set -- "$@" "MARKETING_VERSION=$VERSION"
+[ -n "${BUILD:-}" ] && set -- "$@" "CURRENT_PROJECT_VERSION=$BUILD"
+[ -n "${UPDATE_PUBLIC_KEY:-}" ] && set -- "$@" "BD_UPDATE_PUBLIC_KEY=$UPDATE_PUBLIC_KEY"
+xcodebuild "$@" build
 
 APP="$WORK/Build/Products/Release/BetterDrive.app"
 VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP/Contents/Info.plist")"
@@ -76,7 +77,7 @@ if [ -n "${NOTARY_PROFILE:-}" ]; then
     xcrun stapler staple "$APP"
     rm -f "$ZIP"
     ditto -c -k --keepParent "$APP" "$ZIP"
-    spctl --assess --type execute --verbose=2 "$APP" || true
+    spctl --assess --type execute --verbose=2 "$APP"
 else
     echo "--- Not notarised (NOTARY_PROFILE missing): macOS will refuse to open it on another Mac."
 fi

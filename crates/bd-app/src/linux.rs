@@ -21,10 +21,24 @@ pub const BACKGROUND_FLAG: &str = "--background";
 const DESKTOP_ID: &str = "betterdrive";
 
 fn socket_path() -> PathBuf {
-    dirs::runtime_dir()
-        .or_else(dirs::cache_dir)
-        .unwrap_or_else(std::env::temp_dir)
-        .join("betterdrive.sock")
+    let dir = dirs::runtime_dir()
+        .or_else(|| dirs::data_local_dir().map(|d| d.join("BetterDrive")))
+        .unwrap_or_else(|| {
+            let user: String = std::env::var("USER")
+                .unwrap_or_else(|_| "user".into())
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+                .collect();
+            let suffix = if user.is_empty() { "user" } else { &user };
+            std::env::temp_dir().join(format!("betterdrive-{suffix}"))
+        });
+    let _ = std::fs::create_dir_all(&dir);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+    }
+    dir.join("betterdrive.sock")
 }
 
 /// Returns `false` when BetterDrive already runs: that copy is asked to show
@@ -32,6 +46,7 @@ fn socket_path() -> PathBuf {
 pub fn claim_single_instance() -> bool {
     let path = socket_path();
     if let Ok(mut running) = UnixStream::connect(&path) {
+        let _ = running.set_write_timeout(Some(std::time::Duration::from_secs(2)));
         let _ = running.write_all(b"show");
         return false;
     }
@@ -43,6 +58,7 @@ pub fn claim_single_instance() -> bool {
     std::thread::spawn(move || {
         for stream in listener.incoming() {
             let Ok(mut stream) = stream else { break };
+            let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
             let mut word = [0u8; 4];
             if stream.read_exact(&mut word).is_ok() && &word == b"show" {
                 crate::send(Command::ShowWindow);
@@ -122,6 +138,7 @@ pub struct LinuxHost {
     engine: Mutex<Option<Engine>>,
     enabled: AtomicBool,
     labels: Mutex<Option<MenuLabels>>,
+    summary: Mutex<Option<String>>,
     tray: Mutex<Option<ksni::blocking::Handle<Tray>>>,
     /// The engine reports from its own thread; the app shows it later.
     trouble: Arc<Mutex<Option<String>>>,
@@ -148,6 +165,7 @@ impl LinuxHost {
             folder: Mutex::new(folder),
             engine: Mutex::new(None),
             labels: Mutex::new(None),
+            summary: Mutex::new(None),
             tray: Mutex::new(None),
             trouble: Arc::new(Mutex::new(None)),
             primary,
@@ -160,7 +178,10 @@ impl LinuxHost {
 
     /// Starts serving the folder. Waits for the mount: not for the main thread.
     fn start_engine(&self) -> Result<(), String> {
-        let mut engine = self.engine.lock().map_err(|_| "engine unavailable".to_string())?;
+        let mut engine = self
+            .engine
+            .lock()
+            .map_err(|_| t!("error.engine_unavailable").into_owned())?;
         if engine.is_some() {
             return Ok(());
         }
@@ -203,6 +224,9 @@ impl LinuxHost {
 }
 
 impl Host for LinuxHost {
+    fn supports_multiple_accounts(&self) -> bool {
+        true
+    }
     fn for_account(&self, data_dir: &std::path::Path) -> Option<Arc<dyn Host>> {
         let host = Self::serving(data_dir.to_owned(), false).ok()?;
         Some(Arc::new(host))
@@ -220,7 +244,11 @@ impl Host for LinuxHost {
         env!("CARGO_PKG_VERSION").to_owned()
     }
     fn file_manager(&self) -> &'static str {
-        "Files"
+        if rust_i18n::locale().starts_with("fr") {
+            "Fichiers"
+        } else {
+            "Files"
+        }
     }
 
     fn folder_enabled(&self) -> Option<bool> {
@@ -230,7 +258,11 @@ impl Host for LinuxHost {
         if enabled {
             return self.start_engine();
         }
-        let running = self.engine.lock().map_err(|_| "engine unavailable".to_string())?.take();
+        let running = self
+            .engine
+            .lock()
+            .map_err(|_| t!("error.engine_unavailable").into_owned())?
+            .take();
         if let Some(engine) = running {
             engine.stop();
         }
@@ -287,14 +319,17 @@ impl Host for LinuxHost {
         true
     }
     fn free_space(&self) -> Result<u64, String> {
-        let engine = self.engine.lock().map_err(|_| "engine unavailable".to_string())?;
+        let engine = self
+            .engine
+            .lock()
+            .map_err(|_| t!("error.engine_unavailable").into_owned())?;
         let engine = engine
             .as_ref()
             .ok_or_else(|| t!("error.folder_unavailable").into_owned())?;
         Ok(engine.free_space().1)
     }
     fn download_all(&self) -> Result<u64, String> {
-        if self.engine.lock().map_or(true, |engine| engine.is_none()) {
+        if self.engine.lock().is_ok_and(|engine| engine.is_none()) {
             return Err(t!("error.folder_unavailable").into_owned());
         }
         Ok(bd_mount::read_everything(&self.folder()).1)
@@ -339,15 +374,23 @@ impl Host for LinuxHost {
     }
     fn check_updates(&self) {}
     fn update_file(&self) -> Option<&'static str> {
-        // Installed for this person from the archive: the app can replace
-        // itself. A system package is updated by the system.
+        // Only x86_64 user-local archive installs (~/.local/bin/betterdrive-app)
+        // can self-update; system packages and other architectures update manually.
+        if !cfg!(target_arch = "x86_64") {
+            return None;
+        }
         let exe = std::env::current_exe().ok()?;
         let home = dirs::home_dir()?;
-        exe.starts_with(&home).then_some("-linux-x86_64.tar.gz")
+        (exe == home.join(".local/bin/betterdrive-app")).then_some("-linux-x86_64.tar.gz")
     }
     fn install_update(&self, file: &std::path::Path) -> Result<(), String> {
-        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-        let dir = file.parent().ok_or("no folder")?.join("unpacked");
+        let installed_bin = dirs::home_dir()
+            .map(|h| h.join(".local/bin/betterdrive-app"))
+            .ok_or_else(|| t!("error.no_data_dir").into_owned())?;
+        let dir = file
+            .parent()
+            .ok_or_else(|| t!("error.no_data_dir").into_owned())?
+            .join("unpacked");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
         let run = |command: &mut std::process::Command| match command.status() {
@@ -363,11 +406,14 @@ impl Host for LinuxHost {
         run(std::process::Command::new("sh")
             .arg(dir.join("BetterDrive").join("install.sh"))
             .stdout(std::process::Stdio::null()))?;
-        // The new version starts once this one has quit.
+        // Wait for this process to exit cleanly (releasing FUSE & socket) before relaunching.
+        let pid = std::process::id().to_string();
         std::process::Command::new("sh")
             .arg("-c")
-            .arg("sleep 4; exec \"$0\" --background")
-            .arg(exe)
+            .arg("i=0; while kill -0 \"$1\" 2>/dev/null && [ \"$i\" -lt 60 ]; do sleep 0.5; i=$((i+1)); done; exec \"$2\" --background")
+            .arg("betterdrive-relaunch")
+            .arg(pid)
+            .arg(installed_bin)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
@@ -398,6 +444,9 @@ impl Host for LinuxHost {
     }
 
     fn set_menu(&self, summary: &str, _alert: bool) {
+        if let Ok(mut slot) = self.summary.lock() {
+            *slot = Some(summary.to_owned());
+        }
         let summary = summary.to_owned();
         self.update_tray(|tray| tray.summary = summary);
     }
@@ -424,8 +473,14 @@ impl Host for LinuxHost {
                 return;
             }
             let labels = self.labels.lock().ok().and_then(|slot| slot.clone());
+            let initial_summary = self
+                .summary
+                .lock()
+                .ok()
+                .and_then(|slot| slot.clone())
+                .unwrap_or_else(|| "BetterDrive".to_owned());
             let tray = Tray {
-                summary: "BetterDrive".into(),
+                summary: initial_summary,
                 labels: labels.unwrap_or(MenuLabels {
                     show: "Open BetterDrive".into(),
                     folder: "Open folder".into(),
@@ -449,10 +504,13 @@ impl Host for LinuxHost {
         if let Some(engine) = running {
             engine.stop();
         }
+        if self.primary {
+            let _ = std::fs::remove_file(socket_path());
+        }
     }
 
     fn quit_on_close(&self) -> bool {
         // Without a tray icon there would be no way to reach the app again.
-        self.primary && self.tray.lock().map_or(true, |tray| tray.is_none())
+        self.primary && self.tray.lock().is_ok_and(|tray| tray.is_none())
     }
 }

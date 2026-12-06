@@ -525,14 +525,24 @@ impl Shared {
                 }
                 let content = self.cache.get(&entry).map_err(errno)?;
                 {
-                    let mut content = lock(&content)?;
-                    if !content.is_complete() && asked_by_indexer(pid) {
+                    let mut guard = match lock(&content) {
+                        Ok(g) => g,
+                        Err(e) => {
+                            self.cache.closed(&entry.id);
+                            return Err(e);
+                        }
+                    };
+                    if !guard.is_complete() && asked_by_indexer(pid) {
                         // It would download the whole drive, one file after the other.
+                        // Release the cache entry so the FD is not leaked.
+                        drop(guard);
+                        self.cache.closed(&entry.id);
                         return Err(Errno::EACCES);
                     }
-                    content.opens += 1;
+                    guard.opens += 1;
                 }
-                self.register(Handle::Remote {
+                let id = entry.id.clone();
+                let res = self.register(Handle::Remote {
                     content,
                     how: Dirty {
                         base: entry.version,
@@ -541,7 +551,11 @@ impl Shared {
                     },
                     id: entry.id,
                     write,
-                })
+                });
+                if res.is_err() {
+                    self.cache.closed(&id);
+                }
+                res
             }
         }
     }
@@ -631,7 +645,11 @@ impl Shared {
                             name: old.name.clone(),
                         };
                         let content = self.cache.get(&old).map_err(errno)?;
-                        lock(&content)?.take(&path, &how).map_err(errno)?;
+                        let taken = lock(&content).and_then(|mut c| c.take(&path, &how).map_err(errno));
+                        if let Err(e) = taken {
+                            self.cache.closed(&old.id);
+                            return Err(e);
+                        }
                         if let Some(ino) = ino {
                             lock(&self.nodes)?.rebind(ino, Kind::Remote(old), &to);
                         }
@@ -676,7 +694,7 @@ impl Shared {
                         // The content of the moved file becomes a modification of the other one.
                         let copy = self.local_path(&to, &format!(".{new_name}.betterdrive-move"));
                         std::fs::create_dir_all(self.aside_dir(&to)).map_err(Errno::from)?;
-                        {
+                        let copied = (|| -> Result<(), Errno> {
                             let content = self.cache.get(&moved).map_err(errno)?;
                             let mut content = lock(&content)?;
                             if content.opens > 0 {
@@ -684,6 +702,12 @@ impl Shared {
                             }
                             content.hydrate(&*self.source).map_err(errno)?;
                             std::fs::copy(content.path(), &copy).map_err(Errno::from)?;
+                            Ok(())
+                        })();
+                        if let Err(e) = copied {
+                            let _ = std::fs::remove_file(&copy);
+                            self.cache.closed(&moved.id);
+                            return Err(e);
                         }
                         let how = Dirty {
                             base: old.version.clone(),
@@ -691,7 +715,13 @@ impl Shared {
                             name: old.name.clone(),
                         };
                         let content = self.cache.get(&old).map_err(errno)?;
-                        lock(&content)?.take(&copy, &how).map_err(errno)?;
+                        let taken = lock(&content).and_then(|mut c| c.take(&copy, &how).map_err(errno));
+                        if let Err(e) = taken {
+                            let _ = std::fs::remove_file(&copy);
+                            self.cache.closed(&old.id);
+                            self.cache.closed(&moved.id);
+                            return Err(e);
+                        }
                         if let Err(reason) = self.source.delete(&moved.id) {
                             self.refuse("delete", name, &reason);
                         }
@@ -734,6 +764,7 @@ impl Shared {
         let node = self.node(ino)?;
         match node.kind {
             Kind::Local { name } => {
+                let _open = lock(&self.local)?;
                 let file = File::options()
                     .write(true)
                     .open(self.local_path(&node.parent_id, &name))
@@ -751,8 +782,11 @@ impl Shared {
                     name: entry.name.clone(),
                 };
                 let content = self.cache.get(&entry).map_err(errno)?;
-                let mut content = lock(&content)?;
-                content.truncate(&*self.source, size, &how).map_err(errno)
+                let res = lock(&content).and_then(|mut c| c.truncate(&*self.source, size, &how).map_err(errno));
+                if res.is_err() {
+                    self.cache.closed(&entry.id);
+                }
+                res
             }
         }
     }
@@ -812,10 +846,28 @@ impl Shared {
             Err((false, reason)) => {
                 // Both versions are kept: this one beside the file, under another name.
                 let mut name = conflict_name(&how.name, 1);
-                let mut n = 1;
-                while self.find(&how.parent_id, &name).ok().flatten().is_some() {
-                    n += 1;
-                    name = conflict_name(&how.name, n);
+                let mut n = 1u32;
+                let mut free = false;
+                while n <= 1000 {
+                    match self.find(&how.parent_id, &name) {
+                        Ok(None) => {
+                            free = true;
+                            break;
+                        }
+                        Ok(Some(_)) => {
+                            n += 1;
+                            name = conflict_name(&how.name, n);
+                        }
+                        Err(_) => {
+                            // Cannot verify conflict name availability right now: retry later.
+                            sent.waiting += 1;
+                            return;
+                        }
+                    }
+                }
+                if !free {
+                    sent.waiting += 1;
+                    return;
                 }
                 let id = content.id.clone();
                 if content.set_aside(&self.local_path(&how.parent_id, &name)).is_ok() {
@@ -830,21 +882,26 @@ impl Shared {
     }
 
     fn send_created(&self, parent_id: &str, name: &str, path: &Path, sent: &mut Sent) {
-        let Ok(open) = self.local.lock() else { return };
-        let Ok(meta) = std::fs::metadata(path) else { return };
-        if !meta.is_file() {
-            return;
-        }
-        let modified = meta.modified().unwrap_or(UNIX_EPOCH);
-        if open.contains_key(path) || modified.elapsed().is_ok_and(|age| age < SETTLE) {
-            sent.waiting += 1;
-            return;
-        }
+        let modified = {
+            let Ok(open) = self.local.lock() else { return };
+            let Ok(meta) = std::fs::metadata(path) else { return };
+            if !meta.is_file() {
+                return;
+            }
+            let modified = meta.modified().unwrap_or(UNIX_EPOCH);
+            if open.contains_key(path) || modified.elapsed().is_ok_and(|age| age < SETTLE) {
+                sent.waiting += 1;
+                return;
+            }
+            modified
+        };
         if self.refused_local.lock().is_ok_and(|r| r.get(path) == Some(&modified)) {
             return;
         }
+        // Release `self.local` before network upload so other local files stay responsive.
         match self.source.create_file(parent_id, name, path) {
             Ok(entry) => {
+                let _open = self.local.lock();
                 // The file sent is the content of the new item: keep it.
                 let kept = self.cache.get(&entry).and_then(|content| {
                     let mut content = content.lock().map_err(|_| libc::EIO)?;

@@ -80,6 +80,8 @@ Name: "{userdesktop}\BetterDrive"; Filename: "{app}\BetterDrive.exe"; Tasks: des
 
 [Registry]
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "BetterDrive"; ValueData: """{app}\BetterDrive.exe"" --background"; Tasks: autostart; Flags: uninsdeletevalue
+; Also clean up the Run value on uninstall if the user enabled launch-at-login from inside the app.
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: none; ValueName: "BetterDrive"; Flags: uninsdeletevalue
 ; Explorer menu entries the app adds while its folder is shown: gone with the app.
 Root: HKCU; Subkey: "Software\Classes\*\shell\BetterDrive.CopyLink"; Flags: dontcreatekey uninsdeletekey
 Root: HKCU; Subkey: "Software\Classes\*\shell\BetterDrive.ViewOnline"; Flags: dontcreatekey uninsdeletekey
@@ -94,6 +96,6 @@ Filename: "{app}\BetterDrive.exe"; Parameters: "{param:relaunch}"; Description: 
 [UninstallRun]
 ; SharePoint's "Sync" links go back to the program that had them before.
 Filename: "{app}\BetterDrive.exe"; Parameters: "--release-links"; Flags: runhidden; RunOnceId: "ReleaseLinks"
-; Removes the folder's registration with Windows. Files already downloaded
-; stay as ordinary files; nothing changes on OneDrive.
-Filename: "{app}\betterdrive-cli.exe"; Parameters: "unmount"; Flags: runhidden; RunOnceId: "Unmount"
+; Removes the folders' registrations with Windows (primary and any extra accounts).
+; Files already downloaded stay as ordinary files; nothing changes on OneDrive.
+Filename: "{app}\betterdrive-cli.exe"; Parameters: "unmount --all"; Flags: runhidden; RunOnceId: "Unmount"

@@ -27,6 +27,14 @@ pub struct Refusal {
 }
 
 impl Refusal {
+    pub fn what(&self) -> &str {
+        &self.what
+    }
+
+    pub fn code(&self) -> &str {
+        &self.code
+    }
+
     /// The line shown to the person, in the current language.
     pub fn text(&self) -> SharedString {
         let action = translated("action", &self.action).unwrap_or_else(|| self.action.clone());
@@ -108,6 +116,16 @@ pub struct TopFolder {
     pub shown: bool,
 }
 
+/// Loading state of the top-level OneDrive folder list.
+#[derive(Clone, Default)]
+pub enum FolderList {
+    #[default]
+    Idle,
+    Loading,
+    Loaded(Vec<TopFolder>),
+    Failed(SharedString),
+}
+
 /// What the first-run setup will do, as ticked by the person.
 #[derive(Clone, Copy)]
 pub struct SetupChoices {
@@ -154,11 +172,17 @@ pub struct AppState {
     pub signed_in: bool,
     /// Code to type on the Microsoft page during sign-in.
     pub login_code: Option<SharedString>,
+    /// Verification URL for the active device-code sign-in.
+    pub login_uri: Option<SharedString>,
+    /// Generation counter used to cancel or ignore obsolete sign-in attempts.
+    login_gen: u64,
     /// Time of the last automatic read of OneDrive.
     pub last_sync: Option<SharedString>,
     /// Folder where writes are allowed (`None`: read-only everywhere).
     pub write_scope: Option<SharedString>,
     pub refusals: Vec<Refusal>,
+    /// Signature of the newest refusal seen so notifications keep firing past 50 entries.
+    last_refusal_sig: Option<(String, String, String, String)>,
     /// What a file's menu just did ("Link copied"), shown for a few seconds.
     pub notice: Option<Status>,
     /// Can the local copy of one file be removed from its menu?
@@ -182,12 +206,14 @@ pub struct AppState {
     pub library: bool,
     /// The account was just unlinked from this computer.
     pub unlinked: bool,
-    pub file_manager: &'static str,
     pub account: Option<Account>,
     /// Pause, exclusions, limits, folders left out: shared with the engine.
     pub prefs: Prefs,
+    /// Generation counter and in-flight count to avoid racing poller overwrites.
+    prefs_generation: u64,
+    prefs_in_flight: usize,
     /// Loaded when the person opens the choice of folders.
-    pub top_folders: Option<Vec<TopFolder>>,
+    pub top_folders: FolderList,
     /// The official OneDrive app, as found at launch and after each change.
     pub onedrive: Option<OneDriveFound>,
     /// BetterDrive stopped OneDrive here and can bring it back.
@@ -196,6 +222,8 @@ pub struct AppState {
     pub on_demand_actions: bool,
     /// A newer version found on the releases page.
     pub new_version: Option<SharedString>,
+    /// A manual update check is currently querying GitHub.
+    checking_updates: bool,
     /// An update is being downloaded or installed.
     updating: bool,
     /// The person asked for the update now: it does not wait for a quiet moment.
@@ -205,6 +233,8 @@ pub struct AppState {
     pub manual_updates: bool,
     /// When the person was last told that syncing is paused.
     paused_notice: Option<std::time::Instant>,
+    /// Shared app data directory (used by secondary accounts to read notification toggles).
+    shared_dir: Option<std::path::PathBuf>,
 }
 
 /// Calls the engine and returns the value of `ok`.
@@ -306,7 +336,7 @@ fn demo_activity() -> bd_activity::Snapshot {
                 "Projects/report?.txt",
                 Outcome::Refused,
                 0,
-                "name not allowed by OneDrive",
+                &t!("reason.bad_name"),
             ),
             past(
                 900,
@@ -336,7 +366,7 @@ pub fn group_thousands(n: u64) -> String {
     let digits = n.to_string();
     let mut out = String::new();
     for (i, c) in digits.chars().enumerate() {
-        if i > 0 && (digits.len() - i) % 3 == 0 {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
             out.push_str(&separator);
         }
         out.push(c);
@@ -354,8 +384,56 @@ fn read_remote(bridge: &Bridge, host: &dyn Host) -> Result<(u64, u64), String> {
     ))
 }
 
+/// Compares two activity snapshots while ignoring per-second elapsed counters
+/// that the UI does not display, avoiding needless redraws every second.
+fn activity_changed(a: &bd_activity::Snapshot, b: &bd_activity::Snapshot) -> bool {
+    if a.waiting != b.waiting || a.recent != b.recent || a.running.len() != b.running.len() {
+        return true;
+    }
+    a.running.iter().zip(&b.running).any(|(x, y)| {
+        x.id != y.id
+            || x.account != y.account
+            || x.kind != y.kind
+            || x.what != y.what
+            || x.done != y.done
+            || x.total != y.total
+    })
+}
+
+fn parse_refusals(list: &[Value]) -> Vec<Refusal> {
+    let count = list.len();
+    let field = |entry: &Value, name: &str| entry[name].as_str().unwrap_or_default().to_string();
+    list.iter()
+        .enumerate()
+        .map(|(index, entry)| {
+            let time = chrono::DateTime::from_timestamp(entry["when"].as_f64().unwrap_or(0.0) as i64, 0)
+                .map(|t| t.with_timezone(&chrono::Local).format("%H:%M:%S").to_string())
+                .unwrap_or_default();
+            Refusal {
+                key: format!("{}-{}", count - index, time).into(),
+                time: time.into(),
+                action: field(entry, "action"),
+                what: field(entry, "what"),
+                code: field(entry, "code"),
+                reason: field(entry, "reason"),
+            }
+        })
+        .collect()
+}
+
+fn refusal_sig(refusals: &[Refusal]) -> Option<(String, String, String, String)> {
+    refusals
+        .first()
+        .map(|r| (r.time.to_string(), r.action.clone(), r.what.clone(), r.code.clone()))
+}
+
 fn read_summary((items, deleted): (u64, u64)) -> String {
-    t!("status.read", items = items, deleted = deleted).into_owned()
+    t!(
+        "status.read",
+        items = group_thousands(items),
+        deleted = group_thousands(deleted)
+    )
+    .into_owned()
 }
 
 impl AppState {
@@ -374,6 +452,7 @@ impl AppState {
         if !secondary {
             i18n::apply(settings.language);
         }
+        let shared_dir = data_dir.as_deref().ok().map(bd_ffi::profiles::shared_dir);
         let (bridge, data_path, open_error) = match data_dir {
             Ok(dir) => match Bridge::open(&dir) {
                 Ok(bridge) => (Some(Arc::new(bridge)), dir.display().to_string(), None),
@@ -388,9 +467,12 @@ impl AppState {
             busy: false,
             signed_in: false,
             login_code: None,
+            login_uri: None,
+            login_gen: 0,
             last_sync: None,
             write_scope: None,
             refusals: Vec::new(),
+            last_refusal_sig: None,
             notice: None,
             frees_files: host.frees_files(),
             activity: bd_activity::snapshot(),
@@ -408,20 +490,23 @@ impl AppState {
                 .ok()
                 .is_some_and(|dir| bd_ffi::library::load(&dir).is_some()),
             unlinked: false,
-            file_manager: host.file_manager(),
             account: None,
             prefs: Prefs::default(),
-            top_folders: None,
-            onedrive: host.find_onedrive(),
+            prefs_generation: 0,
+            prefs_in_flight: 0,
+            top_folders: FolderList::Idle,
+            onedrive: None,
             onedrive_stopped: host.onedrive_stopped(),
             setup: SetupChoices::default(),
             on_demand_actions: host.on_demand_actions(),
             new_version: None,
+            checking_updates: false,
             updating: false,
             update_asked: false,
             update_note: None,
             manual_updates: host.manual_updates(),
             paused_notice: None,
+            shared_dir,
             host,
         };
         if let Some(bridge) = &this.bridge {
@@ -457,9 +542,24 @@ impl AppState {
             None => this.load_status(),
         }
         this.load_refusals();
+        this.last_refusal_sig = refusal_sig(&this.refusals);
         this.update_menu_labels();
         this.update_menu();
         this.load_account(cx);
+        // Detect the official OneDrive app off the UI thread so launch stays snappy.
+        if !secondary {
+            let host = this.host.clone();
+            cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+                let found = cx.background_spawn(async move { host.find_onedrive() }).await;
+                let _ = this.update(cx, |this, cx| {
+                    if found.is_some() {
+                        this.onedrive = found;
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+        }
         // Where the host does not update the app itself: look at start,
         // then every six hours.
         if this.host.manual_updates() && !secondary {
@@ -473,20 +573,25 @@ impl AppState {
             .detach();
         }
 
-        // What the engine is doing, as it happens.
+        // What the engine is doing, as it happens (sampled off the UI thread).
         cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| loop {
             cx.background_executor().timer(Duration::from_secs(1)).await;
+            let (activity, prefs) = cx
+                .background_spawn(async { (bd_activity::snapshot(), bd_ffi::prefs::current()) })
+                .await;
             let seen = this.update(cx, |this, cx| {
-                let activity = bd_activity::snapshot();
-                if activity != this.activity {
+                let mut changed = false;
+                if activity_changed(&activity, &this.activity) {
                     this.activity = activity;
-                    cx.notify();
+                    changed = true;
                 }
                 // Pause, limits and exclusions are the app's: another account
-                // may have changed them.
-                let prefs = bd_ffi::prefs::current();
-                if !this.busy && *prefs != this.prefs {
+                // may have changed them. Ignore while our own save is in flight.
+                if !this.busy && this.prefs_in_flight == 0 && *prefs != this.prefs {
                     this.prefs = (*prefs).clone();
+                    changed = true;
+                }
+                if changed {
                     cx.notify();
                 }
             });
@@ -531,7 +636,7 @@ impl AppState {
                 Some(false) if this.signed_in => {
                     this.signed_in = false;
                     this.status = this.idle_status();
-                    if this.settings.notify_sign_in {
+                    if this.notification_settings().notify_sign_in {
                         this.host
                             .notify(&t!("notify.sign_in_title"), &t!("notify.sign_in_body"));
                     }
@@ -543,28 +648,61 @@ impl AppState {
         })
         .detach();
 
-        // The extension logs its refusals in a shared file: read it regularly.
+        // The extension logs its refusals in a shared file: read it regularly off the UI thread.
         cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| loop {
             cx.background_executor().timer(Duration::from_secs(4)).await;
+            let Ok((bridge, host)) = this.update(cx, |this, _| (this.bridge.clone(), this.host.clone())) else {
+                break;
+            };
+            let (fetched_refusals, enabled, trouble) = cx
+                .background_spawn(async move {
+                    let refusals = bridge
+                        .as_deref()
+                        .and_then(|b| call(b, "refusals", json!({})).ok())
+                        .and_then(|v| match v {
+                            Value::Array(list) => Some(parse_refusals(&list)),
+                            _ => None,
+                        });
+                    let enabled = host.folder_enabled();
+                    let trouble = host.take_trouble();
+                    (refusals, enabled, trouble)
+                })
+                .await;
             let updated = this.update(cx, |this, cx| {
-                let before = this.refusals.len();
-                this.load_refusals();
-                if this.refusals.len() > before && this.settings.notify_refused {
-                    if let Some(latest) = this.refusals.first() {
-                        this.host.notify(&t!("notify.refused_title"), latest.text().as_ref());
+                let mut changed = false;
+                if let Some(refusals) = fetched_refusals {
+                    let new_sig = refusal_sig(&refusals);
+                    let had_new_refusal = new_sig.is_some() && new_sig != this.last_refusal_sig;
+                    let list_changed = refusals.len() != this.refusals.len() || new_sig != this.last_refusal_sig;
+                    if list_changed {
+                        this.refusals = refusals;
+                        this.last_refusal_sig = new_sig;
+                        this.update_menu();
+                        changed = true;
+                    }
+                    if had_new_refusal && this.notification_settings().notify_refused {
+                        if let Some(latest) = this.refusals.first() {
+                            this.host.notify(&t!("notify.refused_title"), latest.text().as_ref());
+                        }
                     }
                 }
-                this.remind_paused();
-                this.folder_enabled = this.host.folder_enabled().or(this.folder_enabled);
-                if let Some(trouble) = this.host.take_trouble() {
+                if !this.secondary {
+                    this.remind_paused();
+                }
+                let next_enabled = enabled.or(this.folder_enabled);
+                if next_enabled != this.folder_enabled {
+                    this.folder_enabled = next_enabled;
+                    changed = true;
+                }
+                if let Some(trouble) = trouble {
                     if !this.busy {
                         this.status = Status::error(trouble);
+                        changed = true;
                     }
                 }
-                if this.refusals.len() != before {
-                    this.update_menu();
+                if changed {
+                    cx.notify();
                 }
-                cx.notify();
             });
             if updated.is_err() {
                 break;
@@ -595,12 +733,15 @@ impl AppState {
             busy: false,
             signed_in: std::env::var("BD_SETUP").as_deref() != Ok("signin"),
             login_code: None,
+            login_uri: None,
+            login_gen: 0,
             last_sync: Some("01:23:45".into()),
             write_scope: Some("BetterDrive-Test".into()),
             refusals: vec![
                 refusal("2", "01:20:11", "create_file", "report?.txt", "bad_name"),
                 refusal("1", "01:19:02", "move", "Notes", "out_of_scope"),
             ],
+            last_refusal_sig: None,
             notice: None,
             frees_files: host.frees_files(),
             activity: demo_activity(),
@@ -613,11 +754,24 @@ impl AppState {
             launch_at_login: false,
             updates_available: true,
             version: host.version().into(),
-            data_path: "~/Library/Group Containers/…/BetterDrive".into(),
+            data_path: {
+                #[cfg(target_os = "macos")]
+                {
+                    "~/Library/Group Containers/…/BetterDrive"
+                }
+                #[cfg(windows)]
+                {
+                    r"%LOCALAPPDATA%\BetterDrive"
+                }
+                #[cfg(not(any(target_os = "macos", windows)))]
+                {
+                    "~/.local/share/BetterDrive"
+                }
+            }
+            .into(),
             secondary: second,
             library: false,
             unlinked: false,
-            file_manager: host.file_manager(),
             account: Some(Account {
                 name: "Sam Rivera".into(),
                 email: if second {
@@ -635,7 +789,9 @@ impl AppState {
                 upload_limit_kbps: 2048,
                 ..Prefs::default()
             },
-            top_folders: Some(
+            prefs_generation: 0,
+            prefs_in_flight: 0,
+            top_folders: FolderList::Loaded(
                 [
                     ("1", "Documents", true),
                     ("2", "Pictures", true),
@@ -660,13 +816,97 @@ impl AppState {
             setup: SetupChoices::default(),
             on_demand_actions: true,
             new_version: None,
+            checking_updates: false,
             updating: false,
             update_asked: false,
             update_note: None,
             manual_updates: false,
             paused_notice: None,
+            shared_dir: None,
             host,
         }
+    }
+
+    pub fn file_manager(&self) -> &'static str {
+        self.host.file_manager()
+    }
+
+    pub fn folder_path_display(&self) -> Option<SharedString> {
+        self.host.folder_path().map(|p| p.display().to_string().into())
+    }
+
+    pub fn open_data_folder(&self, cx: &mut Context<Self>) {
+        if let Ok(dir) = self.host.data_dir() {
+            cx.open_with_system(&dir);
+        }
+    }
+
+    pub fn copy_data_path(&mut self, cx: &mut Context<Self>) {
+        if !self.data_path.is_empty() {
+            cx.write_to_clipboard(ClipboardItem::new_string(self.data_path.to_string()));
+            self.tell(Status::info(t!("item.path_copied")), cx);
+        }
+    }
+
+    /// Copies a sanitized diagnostic summary (no tokens, emails, or filenames) for IT support tickets.
+    pub fn copy_diagnostics(&mut self, cx: &mut Context<Self>) {
+        let account_kind = if self.library {
+            "sharepoint-library"
+        } else if let Some(a) = &self.account {
+            if a.personal {
+                "personal"
+            } else {
+                "work"
+            }
+        } else {
+            "unknown"
+        };
+        let folder_state = match self.folder_enabled {
+            Some(true) => "enabled",
+            Some(false) => "disabled",
+            None => "unknown",
+        };
+        let last_error = if self.status.failed {
+            self.status.text.as_ref()
+        } else {
+            "none"
+        };
+        let summary = format!(
+            "BetterDrive {}\nOS: {} ({})\nFile manager: {}\nAccount type: {}\nSigned in: {}\nFolder: {}\nPaused: {}\nWrite scope active: {}\nExclusions: {}\nLimits (KB/s): down={}, up={}\nRefusals: {}\nLast sync: {}\nLast error: {}",
+            self.version,
+            std::env::consts::OS,
+            std::env::consts::ARCH,
+            self.file_manager(),
+            account_kind,
+            self.signed_in,
+            folder_state,
+            self.prefs.paused,
+            self.write_scope.is_some(),
+            self.prefs.exclude.len(),
+            self.prefs.download_limit_kbps,
+            self.prefs.upload_limit_kbps,
+            self.refusals.len(),
+            self.last_sync.as_deref().unwrap_or("none"),
+            last_error,
+        );
+        cx.write_to_clipboard(ClipboardItem::new_string(summary));
+        self.tell(Status::info(t!("about.diagnostics_copied")), cx);
+    }
+
+    pub fn is_updating(&self) -> bool {
+        self.updating || self.checking_updates
+    }
+
+    /// Reads the app-wide notification toggles fresh for secondary accounts
+    /// so changes on the Notifications page apply to every account immediately.
+    fn notification_settings(&self) -> Settings {
+        if !self.secondary {
+            return self.settings.clone();
+        }
+        self.shared_dir
+            .as_deref()
+            .map(Settings::load)
+            .unwrap_or_else(|| self.settings.clone())
     }
 
     pub fn menu_summary(&self) -> String {
@@ -736,25 +976,7 @@ impl AppState {
         let Ok(Value::Array(list)) = call(&bridge, "refusals", json!({})) else {
             return;
         };
-        let count = list.len();
-        let field = |entry: &Value, name: &str| entry[name].as_str().unwrap_or_default().to_string();
-        self.refusals = list
-            .iter()
-            .enumerate()
-            .map(|(index, entry)| {
-                let time = chrono::DateTime::from_timestamp(entry["when"].as_f64().unwrap_or(0.0) as i64, 0)
-                    .map(|t| t.with_timezone(&chrono::Local).format("%H:%M:%S").to_string())
-                    .unwrap_or_default();
-                Refusal {
-                    key: format!("{}-{}", count - index, time).into(),
-                    time: time.into(),
-                    action: field(entry, "action"),
-                    what: field(entry, "what"),
-                    code: field(entry, "code"),
-                    reason: field(entry, "reason"),
-                }
-            })
-            .collect();
+        self.refusals = parse_refusals(&list);
     }
 
     fn auto_refresh_job(&self) -> Option<(Arc<Bridge>, Arc<dyn Host>)> {
@@ -801,32 +1023,74 @@ impl AppState {
         let Some(bridge) = self.bridge.clone() else {
             return;
         };
-        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| loop {
-            cx.background_executor().timer(Duration::from_millis(400)).await;
-            let going = this.update(cx, |this, cx| {
-                if !this.busy {
-                    return false;
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let mut last_items = 0u64;
+            loop {
+                cx.background_executor().timer(Duration::from_millis(400)).await;
+                let still_busy = this.update(cx, |this, _| this.busy).unwrap_or(false);
+                if !still_busy {
+                    break;
                 }
-                let items = call(&bridge, "progress", json!({}))
-                    .ok()
-                    .and_then(|reply| reply["reading"].as_u64())
-                    .unwrap_or(0);
-                if items > 0 {
-                    let items = group_thousands(items);
-                    this.status = Status::info(if first {
-                        t!("status.first_read_progress", items = items)
-                    } else {
-                        t!("status.reading_progress", items = items)
-                    });
-                    cx.notify();
+                let engine = bridge.clone();
+                let items = cx
+                    .background_spawn(async move {
+                        call(&engine, "progress", json!({}))
+                            .ok()
+                            .and_then(|reply| reply["reading"].as_u64())
+                            .unwrap_or(0)
+                    })
+                    .await;
+                let going = this.update(cx, |this, cx| {
+                    if !this.busy {
+                        return false;
+                    }
+                    if items > 0 && items != last_items {
+                        last_items = items;
+                        let formatted = group_thousands(items);
+                        this.status = Status::info(if first {
+                            t!("status.first_read_progress", items = formatted)
+                        } else {
+                            t!("status.reading_progress", items = formatted)
+                        });
+                        cx.notify();
+                    }
+                    true
+                });
+                if !matches!(going, Ok(true)) {
+                    break;
                 }
-                true
-            });
-            if !matches!(going, Ok(true)) {
-                break;
             }
         })
         .detach();
+    }
+
+    /// Cancels an in-progress device-code sign-in so the user is never stuck waiting.
+    pub fn cancel_sign_in(&mut self, cx: &mut Context<Self>) {
+        if self.login_code.is_none() && !self.busy {
+            return;
+        }
+        self.login_gen = self.login_gen.wrapping_add(1);
+        self.busy = false;
+        self.login_code = None;
+        self.login_uri = None;
+        self.status = self.idle_status();
+        self.update_menu();
+        cx.notify();
+    }
+
+    pub fn copy_login_code(&mut self, cx: &mut Context<Self>) {
+        if let Some(code) = &self.login_code {
+            cx.write_to_clipboard(ClipboardItem::new_string(code.to_string()));
+        }
+    }
+
+    pub fn open_login_page(&self, cx: &mut Context<Self>) {
+        let uri = self
+            .login_uri
+            .as_deref()
+            .filter(|u| !u.is_empty())
+            .unwrap_or("https://microsoft.com/devicelogin");
+        cx.open_url(uri);
     }
 
     /// Device-code sign-in: the Microsoft page opens and the person types the code shown.
@@ -843,7 +1107,11 @@ impl AppState {
         if self.busy {
             return;
         }
+        self.login_gen = self.login_gen.wrapping_add(1);
+        let gen = self.login_gen;
         self.busy = true;
+        self.login_code = None;
+        self.login_uri = None;
         self.status = Status::info(t!("status.requesting_code"));
         cx.notify();
         let host = self.host.clone();
@@ -857,19 +1125,33 @@ impl AppState {
                 Ok(begin) => {
                     let code = begin["code"].as_str().unwrap_or("").to_string();
                     let uri = begin["uri"].as_str().unwrap_or("").to_string();
-                    let _ = this.update(cx, |this, cx| {
-                        cx.write_to_clipboard(ClipboardItem::new_string(code.clone()));
-                        if !uri.is_empty() {
-                            cx.open_url(&uri);
-                        }
-                        this.login_code = Some(code.clone().into());
-                        this.status = Status::info(t!("status.enter_code", code = code));
-                        cx.notify();
-                    });
+                    let active = this
+                        .update(cx, |this, cx| {
+                            if this.login_gen != gen {
+                                return false;
+                            }
+                            cx.write_to_clipboard(ClipboardItem::new_string(code.clone()));
+                            if !uri.is_empty() {
+                                cx.open_url(&uri);
+                            }
+                            this.login_code = Some(code.clone().into());
+                            this.login_uri = (!uri.is_empty()).then(|| uri.into());
+                            this.status = Status::info(t!("status.enter_code", code = code));
+                            cx.notify();
+                            true
+                        })
+                        .unwrap_or(false);
+                    if !active {
+                        return;
+                    }
                     let engine = bridge.clone();
                     let finish = cx
                         .background_spawn(async move { call(&engine, "login_finish", json!({})) })
                         .await;
+                    let still_active = this.update(cx, |this, _| this.login_gen == gen).unwrap_or(false);
+                    if !still_active {
+                        return;
+                    }
                     // The same account twice would be one folder served twice.
                     let finish = match finish {
                         Ok(reply) => {
@@ -886,7 +1168,11 @@ impl AppState {
                             // the person starts the first sync themselves.
                             let read_now = this
                                 .update(cx, |this, cx| {
+                                    if this.login_gen != gen {
+                                        return None;
+                                    }
                                     this.login_code = None;
+                                    this.login_uri = None;
                                     this.signed_in = true;
                                     let read_now = this.settings.onboarded;
                                     if read_now {
@@ -894,9 +1180,11 @@ impl AppState {
                                         this.watch_read(true, cx);
                                     }
                                     cx.notify();
-                                    read_now
+                                    Some(read_now)
                                 })
-                                .unwrap_or(false);
+                                .ok()
+                                .flatten();
+                            let Some(read_now) = read_now else { return };
                             if read_now {
                                 let engine = bridge.clone();
                                 cx.background_spawn(async move { read_remote(&engine, host.as_ref()).map(Some) })
@@ -909,8 +1197,12 @@ impl AppState {
                 }
             };
             let _ = this.update(cx, |this, cx| {
+                if this.login_gen != gen {
+                    return;
+                }
                 this.busy = false;
                 this.login_code = None;
+                this.login_uri = None;
                 this.status = match outcome {
                     Ok(Some(read)) => Status::info(t!("status.signed_in", summary = read_summary(read))),
                     Ok(None) => Status::info(t!("status.connected")),
@@ -974,9 +1266,12 @@ impl AppState {
     /// Changes the engine's preferences: shown at once, saved off the main thread.
     fn change_prefs(&mut self, cx: &mut Context<Self>, change: impl FnOnce(&mut Prefs)) {
         change(&mut self.prefs);
+        self.prefs_generation = self.prefs_generation.wrapping_add(1);
+        let gen = self.prefs_generation;
         self.update_menu();
         cx.notify();
         let Some(bridge) = self.bridge.clone() else { return };
+        self.prefs_in_flight += 1;
         let wanted = self.prefs.clone();
         let host = self.host.clone();
         cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
@@ -988,8 +1283,10 @@ impl AppState {
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
+                this.prefs_in_flight = this.prefs_in_flight.saturating_sub(1);
                 match saved.map(serde_json::from_value::<Prefs>) {
-                    Ok(Ok(prefs)) => this.prefs = prefs,
+                    Ok(Ok(prefs)) if this.prefs_generation == gen => this.prefs = prefs,
+                    Ok(Ok(_)) => {}
                     Ok(Err(e)) => this.status = Status::error(e),
                     Err(e) => this.status = Status::error(e),
                 }
@@ -1057,24 +1354,30 @@ impl AppState {
     /// Reads the folders at the top of OneDrive, for the choice of folders.
     pub fn load_top_folders(&mut self, cx: &mut Context<Self>) {
         let Some(bridge) = self.bridge.clone() else { return };
+        self.top_folders = FolderList::Loading;
+        cx.notify();
         cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
             let reply = cx
                 .background_spawn(async move { call(&bridge, "top_folders", json!({})) })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                if let Ok(Value::Array(list)) = reply {
-                    let mut folders: Vec<TopFolder> = list
-                        .iter()
-                        .map(|f| TopFolder {
-                            id: f["id"].as_str().unwrap_or_default().to_string().into(),
-                            name: f["name"].as_str().unwrap_or_default().to_string().into(),
-                            shown: f["shown"].as_bool().unwrap_or(true),
-                        })
-                        .collect();
-                    folders.sort_by_key(|f| f.name.to_lowercase());
-                    this.top_folders = Some(folders);
-                    cx.notify();
-                }
+                this.top_folders = match reply {
+                    Ok(Value::Array(list)) => {
+                        let mut folders: Vec<TopFolder> = list
+                            .iter()
+                            .map(|f| TopFolder {
+                                id: f["id"].as_str().unwrap_or_default().to_string().into(),
+                                name: f["name"].as_str().unwrap_or_default().to_string().into(),
+                                shown: f["shown"].as_bool().unwrap_or(true),
+                            })
+                            .collect();
+                        folders.sort_by_key(|f| f.name.to_lowercase());
+                        FolderList::Loaded(folders)
+                    }
+                    Ok(_) => FolderList::Failed(t!("error.engine_unavailable").into_owned().into()),
+                    Err(e) => FolderList::Failed(e.into()),
+                };
+                cx.notify();
             });
         })
         .detach();
@@ -1082,8 +1385,10 @@ impl AppState {
 
     /// Shows a top folder on this computer, or leaves it out. Nothing changes on OneDrive.
     pub fn set_folder_shown(&mut self, id: &str, shown: bool, cx: &mut Context<Self>) {
-        if let Some(folder) = self.top_folders.iter_mut().flatten().find(|f| f.id.as_ref() == id) {
-            folder.shown = shown;
+        if let FolderList::Loaded(folders) = &mut self.top_folders {
+            if let Some(folder) = folders.iter_mut().find(|f| f.id.as_ref() == id) {
+                folder.shown = shown;
+            }
         }
         let id = id.to_owned();
         self.change_prefs(cx, |prefs| {
@@ -1097,25 +1402,33 @@ impl AppState {
     /// Unlinks this computer: the folder leaves the file manager, the sign-in
     /// and everything read from OneDrive are forgotten. Nothing changes on OneDrive.
     pub fn sign_out(&mut self, cx: &mut Context<Self>) {
+        let had_folder = self.folder_enabled == Some(true);
         self.run(
             t!("status.unlinking").into_owned(),
             cx,
-            |bridge, host| {
-                // Without a folder there is nothing to remove: not an error.
-                let _ = host.set_folder(false);
+            move |bridge, host| {
+                // Propagate an error when an active folder could not be removed;
+                // when no folder was enabled, nothing needs to be removed.
+                if had_folder {
+                    host.set_folder(false)?;
+                } else {
+                    let _ = host.set_folder(false);
+                }
                 call(engine(bridge)?.as_ref(), "sign_out", json!({})).map(|_| ())
             },
             |this, ()| {
                 this.signed_in = false;
                 this.account = None;
                 this.write_scope = None;
-                this.top_folders = None;
+                this.top_folders = FolderList::Idle;
                 this.last_sync = None;
                 this.refusals.clear();
+                this.last_refusal_sig = None;
                 this.folder_enabled = this.host.folder_enabled().or(Some(false));
+                let was_onboarded = this.settings.onboarded;
                 this.settings.onboarded = false;
                 this.settings.save();
-                this.unlinked = true;
+                this.unlinked = was_onboarded;
                 t!("status.not_connected").into_owned()
             },
         );
@@ -1200,15 +1513,22 @@ impl AppState {
                     host.launch_at_login()
                 };
                 let saved = call(&bridge, "prefs", json!({}))?;
-                Ok((launch, serde_json::from_value::<Prefs>(saved).unwrap_or_default()))
+                let onedrive = host.find_onedrive();
+                let onedrive_stopped = host.onedrive_stopped();
+                Ok((
+                    launch,
+                    serde_json::from_value::<Prefs>(saved).unwrap_or_default(),
+                    onedrive,
+                    onedrive_stopped,
+                ))
             },
-            |this, (launch, prefs)| {
+            |this, (launch, prefs, onedrive, onedrive_stopped)| {
                 this.launch_at_login = launch;
                 this.prefs = prefs;
                 this.folder_enabled = this.host.folder_enabled().or(this.folder_enabled);
                 this.folder_name = this.host.folder_name().map(Into::into);
-                this.onedrive = this.host.find_onedrive();
-                this.onedrive_stopped = this.host.onedrive_stopped();
+                this.onedrive = onedrive;
+                this.onedrive_stopped = onedrive_stopped;
                 this.settings.onboarded = true;
                 this.settings.save();
                 if !this.secondary {
@@ -1238,6 +1558,10 @@ impl AppState {
             Err(e) => Status::error(e),
         };
         cx.notify();
+    }
+
+    pub fn show_notice(&mut self, text: impl Into<String>, cx: &mut Context<Self>) {
+        self.tell(Status::info(text), cx);
     }
 
     fn tell(&mut self, notice: Status, cx: &mut Context<Self>) {
@@ -1295,7 +1619,10 @@ impl AppState {
                 .background_spawn(async move { call(&bridge, op, json!({ "path": path })) })
                 .await;
             let _ = this.update(cx, |this, cx| match reply {
-                Ok(reply) => then(this, reply["url"].as_str().unwrap_or_default().to_owned(), cx),
+                Ok(reply) => match reply["url"].as_str().filter(|u| !u.is_empty()) {
+                    Some(url) => then(this, url.to_owned(), cx),
+                    None => this.tell(Status::error(t!("error.engine_unavailable")), cx),
+                },
                 Err(e) => this.tell(Status::error(e), cx),
             });
         })
@@ -1387,10 +1714,13 @@ impl AppState {
         self.run(
             t!("status.stopping_onedrive").into_owned(),
             cx,
-            |_, host| host.stop_onedrive(),
-            |this, ()| {
-                this.onedrive = this.host.find_onedrive();
-                this.onedrive_stopped = this.host.onedrive_stopped();
+            |_, host| {
+                host.stop_onedrive()?;
+                Ok((host.find_onedrive(), host.onedrive_stopped()))
+            },
+            |this, (onedrive, stopped)| {
+                this.onedrive = onedrive;
+                this.onedrive_stopped = stopped;
                 t!("status.onedrive_stopped").into_owned()
             },
         );
@@ -1401,10 +1731,13 @@ impl AppState {
         self.run(
             t!("status.restoring_onedrive").into_owned(),
             cx,
-            |_, host| host.restore_onedrive(),
-            |this, ()| {
-                this.onedrive = this.host.find_onedrive();
-                this.onedrive_stopped = this.host.onedrive_stopped();
+            |_, host| {
+                host.restore_onedrive()?;
+                Ok((host.find_onedrive(), host.onedrive_stopped()))
+            },
+            |this, (onedrive, stopped)| {
+                this.onedrive = onedrive;
+                this.onedrive_stopped = stopped;
                 t!("status.onedrive_restored").into_owned()
             },
         );
@@ -1497,6 +1830,7 @@ impl AppState {
             let _ = call(bridge, "clear_refusals", json!({}));
         }
         self.refusals.clear();
+        self.last_refusal_sig = None;
         self.update_menu();
         cx.notify();
     }
@@ -1521,6 +1855,13 @@ impl AppState {
     /// person clicked, so the answer is shown either way and the page opens.
     fn look_for_update(&mut self, asked: bool, cx: &mut Context<Self>) {
         let Some(bridge) = self.bridge.clone() else { return };
+        if self.checking_updates {
+            if asked {
+                self.update_asked = true;
+            }
+            return;
+        }
+        self.checking_updates = true;
         if asked {
             // A download already under way is installed without waiting.
             self.update_asked = true;
@@ -1537,6 +1878,7 @@ impl AppState {
                 .background_spawn(async move { call(&bridge, "latest_release", json!({ "repo": crate::REPOSITORY })) })
                 .await;
             let _ = this.update(cx, |this, cx| {
+                this.checking_updates = false;
                 match reply {
                     Ok(release) => {
                         let version = release["version"].as_str().unwrap_or_default().to_string();
@@ -1638,23 +1980,26 @@ impl AppState {
                     cx.background_executor().timer(Duration::from_secs(10)).await;
                 }
             }
-            let _ = this.update(cx, |this, cx| {
-                let installed = downloaded.and_then(|file| this.host.install_update(&file));
-                match installed {
-                    Ok(()) => {
-                        let line = t!("status.update_installing", version = version).into_owned();
-                        this.host.notify("BetterDrive", &line);
-                        this.update_note = Some(Status::info(line.clone()));
-                        this.status = Status::info(line);
-                        cx.notify();
-                        cx.quit();
-                    }
-                    Err(e) => {
-                        this.updating = false;
-                        this.update_asked = false;
-                        this.update_note = Some(Status::error(e));
-                        cx.notify();
-                    }
+            let host = this.update(cx, |this, _| this.host.clone()).ok();
+            let installed = match (downloaded, host) {
+                (Ok(file), Some(host)) => cx.background_spawn(async move { host.install_update(&file) }).await,
+                (Err(e), _) => Err(e),
+                (Ok(_), None) => return,
+            };
+            let _ = this.update(cx, |this, cx| match installed {
+                Ok(()) => {
+                    let line = t!("status.update_installing", version = version).into_owned();
+                    this.host.notify("BetterDrive", &line);
+                    this.update_note = Some(Status::info(line.clone()));
+                    this.status = Status::info(line);
+                    cx.notify();
+                    cx.quit();
+                }
+                Err(e) => {
+                    this.updating = false;
+                    this.update_asked = false;
+                    this.update_note = Some(Status::error(e));
+                    cx.notify();
                 }
             });
         })
@@ -1675,6 +2020,8 @@ impl AppState {
         if !self.busy {
             self.status = self.idle_status();
         }
+        crate::refresh_app_menus(cx);
+        self.host.on_language_changed();
         self.update_menu_labels();
         self.update_menu();
         cx.refresh_windows();

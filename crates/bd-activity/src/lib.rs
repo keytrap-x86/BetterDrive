@@ -10,7 +10,8 @@
 use std::collections::VecDeque;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{LazyLock, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -131,14 +132,31 @@ struct State {
     journal: Option<PathBuf>,
     /// Size of the journal when it was last read: another process may add to it.
     seen: u64,
+    /// Lines appended since the last compaction or reload, so single-process
+    /// runs also compact the journal instead of growing unboundedly.
+    appended_since_compact: usize,
 }
 
-static STATE: Mutex<Option<State>> = Mutex::new(None);
+static STATE: LazyLock<Mutex<State>> = LazyLock::new(|| Mutex::new(State::default()));
 
-fn state() -> MutexGuard<'static, Option<State>> {
-    let mut guard = STATE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    guard.get_or_insert_with(State::default);
-    guard
+fn state() -> MutexGuard<'static, State> {
+    STATE.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn write_atomic(path: &Path, content: &[u8]) -> std::io::Result<()> {
+    static SERIAL: AtomicU64 = AtomicU64::new(0);
+    let serial = SERIAL.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_extension(format!("jsonl.tmp-{}-{serial}", std::process::id()));
+    let write_res = std::fs::write(&tmp, content);
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(())
 }
 
 fn now() -> u64 {
@@ -162,28 +180,65 @@ impl State {
         if repeated {
             return;
         }
-        if let Some(path) = &self.journal {
+        if let Some(path) = self.journal.clone() {
+            if let Some(parent) = path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
             if let Ok(line) = serde_json::to_string(&past) {
-                if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+                if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
                     let _ = writeln!(file, "{line}");
                     // Our own line is not read back.
                     self.seen = file.metadata().map_or(self.seen, |m| m.len());
+                    self.appended_since_compact += 1;
                 }
             }
+            self.recent.push_front(past);
+            self.recent.truncate(RECENT);
+            if self.appended_since_compact >= JOURNAL_MAX {
+                self.compact(&path);
+            }
+            return;
         }
         self.recent.push_front(past);
         self.recent.truncate(RECENT);
     }
 
+    fn compact(&mut self, path: &Path) {
+        let mut cut = String::new();
+        for item in self.recent.iter().rev() {
+            if let Ok(line) = serde_json::to_string(item) {
+                cut.push_str(&line);
+                cut.push('\n');
+            }
+        }
+        if write_atomic(path, cut.as_bytes()).is_ok() {
+            self.seen = std::fs::metadata(path).map_or(0, |m| m.len());
+            self.appended_since_compact = 0;
+        }
+    }
+
     /// Reads the journal again when another process added to it.
     fn reload(&mut self) {
         let Some(path) = self.journal.clone() else { return };
-        let len = std::fs::metadata(&path).map_or(0, |m| m.len());
+        let meta = match std::fs::metadata(&path) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if self.seen != 0 {
+                    self.recent.clear();
+                    self.seen = 0;
+                    self.appended_since_compact = 0;
+                }
+                return;
+            }
+            Err(_) => return,
+        };
+        let len = meta.len();
         if len == self.seen {
             return;
         }
+        // Keep existing `recent` intact on transient read error (e.g. concurrent atomic rename).
+        let Ok(text) = std::fs::read_to_string(&path) else { return };
         self.seen = len;
-        let text = std::fs::read_to_string(&path).unwrap_or_default();
         let lines: Vec<&str> = text.lines().collect();
         let kept = &lines[lines.len().saturating_sub(RECENT)..];
         self.recent = kept
@@ -191,11 +246,13 @@ impl State {
             .rev()
             .filter_map(|line| serde_json::from_str(line).ok())
             .collect();
+        self.appended_since_compact = lines.len().saturating_sub(RECENT);
         if lines.len() > JOURNAL_MAX {
             let mut cut = kept.join("\n");
             cut.push('\n');
-            if std::fs::write(&path, cut).is_ok() {
+            if write_atomic(&path, cut.as_bytes()).is_ok() {
                 self.seen = std::fs::metadata(&path).map_or(0, |m| m.len());
+                self.appended_since_compact = 0;
             }
         }
     }
@@ -229,8 +286,7 @@ impl State {
 
 /// Keeps the journal in `data_dir` from now on, and reads what it holds.
 pub fn open(data_dir: &Path) {
-    let mut guard = state();
-    let state = guard.as_mut().unwrap();
+    let mut state = state();
     let path = data_dir.join(JOURNAL_FILE);
     if state.journal.as_ref() != Some(&path) {
         state.journal = Some(path);
@@ -247,10 +303,13 @@ pub struct Doing {
 
 /// Starts showing something in progress. `total` is 0 when unknown.
 pub fn begin(account: &str, kind: Kind, what: &str, total: u64) -> Doing {
-    let mut guard = state();
-    let state = guard.as_mut().unwrap();
+    let mut state = state();
+    if state.tasks.len() > 32 {
+        state.settle();
+    }
     state.next += 1;
     let id = state.next;
+    let now = Instant::now();
     state.tasks.push(Task {
         id,
         account: account.to_owned(),
@@ -259,8 +318,8 @@ pub fn begin(account: &str, kind: Kind, what: &str, total: u64) -> Doing {
         what: what.to_owned(),
         done: 0,
         total,
-        began: Instant::now(),
-        touched: Instant::now(),
+        began: now,
+        touched: now,
     });
     Doing { id }
 }
@@ -268,14 +327,8 @@ pub fn begin(account: &str, kind: Kind, what: &str, total: u64) -> Doing {
 /// How far the thing begun under `key` is. For the code that moves the
 /// bytes without knowing what they are shown as.
 pub fn progress(key: &str, done: u64) {
-    let mut guard = state();
-    if let Some(task) = guard
-        .as_mut()
-        .unwrap()
-        .tasks
-        .iter_mut()
-        .find(|t| !t.key.is_empty() && t.key == key)
-    {
+    let mut state = state();
+    if let Some(task) = state.tasks.iter_mut().find(|t| !t.key.is_empty() && t.key == key) {
         task.done = done;
         task.touched = Instant::now();
     }
@@ -284,27 +337,30 @@ pub fn progress(key: &str, done: u64) {
 impl Doing {
     /// The name under which [`progress`] is reported for this.
     pub fn keyed(self, key: &str) -> Self {
-        let mut guard = state();
-        if let Some(task) = guard.as_mut().unwrap().tasks.iter_mut().find(|t| t.id == self.id) {
+        let mut state = state();
+        if let Some(task) = state.tasks.iter_mut().find(|t| t.id == self.id) {
             task.key = key.to_owned();
         }
-        drop(guard);
+        drop(state);
         self
     }
 
     /// How far it is, in bytes or items.
     pub fn at(&self, done: u64) {
-        let mut guard = state();
-        if let Some(task) = guard.as_mut().unwrap().tasks.iter_mut().find(|t| t.id == self.id) {
+        let mut state = state();
+        if let Some(task) = state.tasks.iter_mut().find(|t| t.id == self.id) {
             task.done = done;
             task.touched = Instant::now();
         }
     }
 
-    fn end(self, outcome: Outcome, reason: &str) {
-        let mut guard = state();
-        let state = guard.as_mut().unwrap();
-        if let Some(at) = state.tasks.iter().position(|t| t.id == self.id) {
+    fn end(mut self, outcome: Outcome, reason: &str) {
+        let id = std::mem::replace(&mut self.id, 0);
+        if id == 0 {
+            return;
+        }
+        let mut state = state();
+        if let Some(at) = state.tasks.iter().position(|t| t.id == id) {
             let task = state.tasks.remove(at);
             state.record(Past {
                 time: now(),
@@ -333,8 +389,11 @@ impl Doing {
 
 impl Drop for Doing {
     fn drop(&mut self) {
-        let mut guard = state();
-        guard.as_mut().unwrap().tasks.retain(|t| t.id != self.id);
+        if self.id == 0 {
+            return;
+        }
+        let mut state = state();
+        state.tasks.retain(|t| t.id != self.id);
     }
 }
 
@@ -342,33 +401,38 @@ impl Drop for Doing {
 /// time: the download shows from the first, and is over when the whole file
 /// has been read or when nothing asks for more.
 pub fn downloaded(account: &str, key: &str, what: &str, bytes: u64, total: u64) {
-    let mut guard = state();
-    let state = guard.as_mut().unwrap();
+    let mut state = state();
+    if state.tasks.len() > 32 {
+        state.settle();
+    }
+    let now_inst = Instant::now();
     let at = match state
         .tasks
         .iter()
-        .position(|t| t.kind == Kind::Download && t.key == key)
+        .position(|t| t.kind == Kind::Download && t.account == account && t.key == key)
     {
         Some(at) => at,
         None => {
             state.next += 1;
+            let id = state.next;
             state.tasks.push(Task {
-                id: state.next,
+                id,
                 account: account.to_owned(),
                 key: key.to_owned(),
                 kind: Kind::Download,
                 what: what.to_owned(),
                 done: 0,
                 total,
-                began: Instant::now(),
-                touched: Instant::now(),
+                began: now_inst,
+                touched: now_inst,
             });
             state.tasks.len() - 1
         }
     };
     let task = &mut state.tasks[at];
-    task.done = (task.done + bytes).min(total.max(task.done + bytes));
-    task.touched = Instant::now();
+    let next = task.done.saturating_add(bytes);
+    task.done = if total > 0 { next.min(total) } else { next };
+    task.touched = now_inst;
     if total > 0 && task.done >= total {
         let task = state.tasks.remove(at);
         state.record(Past {
@@ -385,8 +449,8 @@ pub fn downloaded(account: &str, key: &str, what: &str, bytes: u64, total: u64) 
 
 /// Something that is over, said in one go.
 pub fn note(account: &str, kind: Kind, what: &str, outcome: Outcome, amount: u64, reason: &str) {
-    let mut guard = state();
-    guard.as_mut().unwrap().record(Past {
+    let mut state = state();
+    state.record(Past {
         time: now(),
         account: account.to_owned(),
         kind,
@@ -400,8 +464,7 @@ pub fn note(account: &str, kind: Kind, what: &str, outcome: Outcome, amount: u64
 /// A change seen on OneDrive. One that only echoes what this computer just
 /// sent is not told a second time.
 pub fn remote(account: &str, what: &str, deleted: bool) {
-    let mut guard = state();
-    let state = guard.as_mut().unwrap();
+    let mut state = state();
     let time = now();
     let echo = state.recent.iter().take(100).any(|earlier| {
         earlier.outcome == Outcome::Done
@@ -429,11 +492,12 @@ pub fn remote(account: &str, what: &str, deleted: bool) {
 /// Requests are held back for `wait`. A wait Microsoft asked for is also
 /// kept in the journal.
 pub fn waiting(why: Wait, wait: Duration) {
-    let mut guard = state();
-    let state = guard.as_mut().unwrap();
-    let until = Instant::now() + wait;
+    let Some(until) = Instant::now().checked_add(wait) else {
+        return;
+    };
+    let mut state = state();
     // Several requests wait at once: the longest is the one shown.
-    if state.waiting.map_or(true, |(_, current)| current < until) {
+    if state.waiting.is_none_or(|(_, current)| current < until) {
         state.waiting = Some((why, until));
     }
     if why == Wait::Throttled {
@@ -457,10 +521,10 @@ pub fn waiting(why: Wait, wait: Duration) {
 
 /// What is going on now and what happened lately.
 pub fn snapshot() -> Snapshot {
-    let mut guard = state();
-    let state = guard.as_mut().unwrap();
+    let mut state = state();
     state.settle();
     state.reload();
+    let now_inst = Instant::now();
     Snapshot {
         running: state
             .tasks
@@ -472,23 +536,23 @@ pub fn snapshot() -> Snapshot {
                 what: task.what.clone(),
                 done: task.done,
                 total: task.total,
-                seconds: task.began.elapsed().as_secs(),
+                seconds: now_inst.saturating_duration_since(task.began).as_secs(),
             })
             .collect(),
         waiting: state
             .waiting
-            .map(|(why, until)| (why, until.saturating_duration_since(Instant::now()).as_secs().max(1))),
+            .map(|(why, until)| (why, until.saturating_duration_since(now_inst).as_secs().max(1))),
         recent: state.recent.iter().cloned().collect(),
     }
 }
 
 /// Empties the journal.
 pub fn clear() {
-    let mut guard = state();
-    let state = guard.as_mut().unwrap();
+    let mut state = state();
     state.recent.clear();
+    state.appended_since_compact = 0;
     if let Some(path) = &state.journal {
-        let _ = std::fs::write(path, b"");
+        let _ = write_atomic(path, b"");
         state.seen = 0;
     }
 }

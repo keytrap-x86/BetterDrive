@@ -26,7 +26,7 @@ settings:
       BD_DISPLAY_NAME: BetterDrive
   base:
     SWIFT_VERSION: "5.0"
-    MARKETING_VERSION: "0.0.1"
+    MARKETING_VERSION: "0.2.0"
     CURRENT_PROJECT_VERSION: "1"
     ENABLE_HARDENED_RUNTIME: YES
     # The Rust engine, built as a static library by build-rust.sh.
@@ -67,7 +67,7 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: $(BD_BUNDLE_ID)$(BD_ID_SUFFIX).fileprovider
         CODE_SIGN_ENTITLEMENTS: FileProvider/FileProvider.entitlements
         INFOPLIST_FILE: FileProvider/Info.plist
-        OTHER_LDFLAGS: -lbd_ffi -framework Security -framework CoreFoundation -framework SystemConfiguration
+        OTHER_LDFLAGS: -lbd_ffi @$(SRCROOT)/../target/xcode/libbd_ffi.ldflags
     preBuildScripts:
       - name: Rust engine
         script: '"$SRCROOT/build-rust.sh" bd-ffi'

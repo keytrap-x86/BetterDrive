@@ -38,7 +38,11 @@ fn take(raw: *mut c_char) -> Option<String> {
 }
 
 fn c_string(text: &str) -> CString {
-    CString::new(text).unwrap_or_default()
+    if text.as_bytes().contains(&0) {
+        CString::new(text.replace('\0', "")).unwrap_or_default()
+    } else {
+        CString::new(text).unwrap_or_default()
+    }
 }
 
 fn info(key: &str) -> String {
@@ -98,21 +102,25 @@ impl Host for MacHost {
     }
     fn stop_onedrive(&self) -> Result<(), String> {
         let marker = self.data_dir()?.join(STOPPED_FILE);
-        std::fs::write(&marker, b"").map_err(|e| e.to_string())?;
         if unsafe { bd_host_onedrive(1) } != 1 {
             return Err(t!("error.onedrive_running").into_owned());
         }
+        std::fs::write(&marker, b"").map_err(|e| e.to_string())?;
         // Its start at login is the person's to switch off: show them where.
         unsafe { bd_host_onedrive(3) };
         Ok(())
     }
     fn restore_onedrive(&self) -> Result<(), String> {
-        unsafe { bd_host_onedrive(2) };
         let marker = self.data_dir()?.join(STOPPED_FILE);
+        let launched = unsafe { bd_host_onedrive(2) } == 1;
         match std::fs::remove_file(marker) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.to_string()),
-            _ => Ok(()),
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.to_string()),
+            _ => {}
         }
+        if !launched && self.find_onedrive().is_some() {
+            return Err(t!("error.onedrive_running").into_owned());
+        }
+        Ok(())
     }
     fn onedrive_stopped(&self) -> bool {
         self.data_dir().is_ok_and(|dir| dir.join(STOPPED_FILE).is_file())

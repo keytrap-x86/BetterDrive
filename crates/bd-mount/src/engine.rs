@@ -203,8 +203,9 @@ impl Drive {
     }
 
     fn fail(&self, e: WriteError) -> String {
-        LAST.set(bd_ffi::write_code(&e));
-        *self.last_code.lock().unwrap() = bd_ffi::write_code(&e);
+        let code = bd_ffi::write_code(&e);
+        LAST.set(code);
+        *self.last_code.lock().unwrap_or_else(|p| p.into_inner()) = code;
         e.to_string()
     }
 
@@ -251,7 +252,6 @@ impl Drive {
         format!("{}/{name}", self.path_of(parent))
     }
 
-    /// What a change is, in the words of the activity list.
     /// What a change is, in the words of the activity list: kind, path,
     /// size, and the file whose bytes are sent.
     fn describe(&self, op: &Op) -> (bd_activity::Kind, String, u64, String) {
@@ -263,7 +263,7 @@ impl Drive {
             Op::CreateFile { parent, name, src } => (Kind::Upload, self.path_in(parent, name), size(src), key(src)),
             Op::Replace { id, src, .. } => (Kind::Upload, self.path_of(id), size(src), key(src)),
             Op::Move { parent, name, .. } => (Kind::Move, self.path_in(parent, name), 0, String::new()),
-            Op::Delete { id } => (Kind::Delete, self.path_of(id), 0, String::new()),
+            Op::Delete { id, .. } => (Kind::Delete, self.path_of(id), 0, String::new()),
         }
     }
 
@@ -318,16 +318,20 @@ impl Drive {
 impl Source for Drive {
     fn children(&self, folder_id: &str) -> Result<Vec<Entry>, String> {
         let provider = self.locked()?;
+        let is_root = folder_id == self.root_id;
+        let prefs = is_root.then(bd_ffi::prefs::current);
         let mut entries = Vec::new();
         let mut cursor = None;
         loop {
             let page = provider.children(folder_id, cursor, PAGE).map_err(|e| e.to_string())?;
-            entries.extend(page.items.into_iter().map(entry_of));
-            if folder_id == self.root_id {
-                // Folders the person left out of this computer.
-                let prefs = bd_ffi::prefs::current();
-                entries.retain(|e| !(e.is_folder && prefs.hides(&e.id)));
-            }
+            entries.extend(page.items.into_iter().filter_map(|item| {
+                if let Some(p) = &prefs {
+                    if item.is_folder && p.hides(&item.id) {
+                        return None;
+                    }
+                }
+                Some(entry_of(item))
+            }));
             match page.next {
                 Some(next) => cursor = Some(next),
                 None => return Ok(entries),
@@ -359,12 +363,21 @@ impl Source for Drive {
     }
 
     fn check_delete(&self, id: &str) -> Result<(), String> {
-        self.check(Op::Delete { id: id.to_owned() }).map(|_| ())
+        self.check(Op::Delete {
+            id: id.to_owned(),
+            base: None,
+            recursive: true,
+        })
+        .map(|_| ())
     }
 
     fn delete(&self, id: &str) -> Result<(), String> {
         let what = self.name_of(id);
-        self.send(Op::Delete { id: id.to_owned() })?;
+        self.send(Op::Delete {
+            id: id.to_owned(),
+            base: None,
+            recursive: true,
+        })?;
         (self.on_event)(Event::Sent { action: "delete", what });
         Ok(())
     }
@@ -410,14 +423,15 @@ impl Source for Drive {
         self.write("create_file", op)
     }
 
-    fn replace(&self, id: &str, _version: &str, content: &Path) -> Result<Entry, String> {
-        // The guard requires the version the database knows to still be OneDrive's.
+    fn replace(&self, id: &str, version: &str, content: &Path) -> Result<Entry, String> {
+        // Require the version the local folder was based on to still match OneDrive
+        // so concurrent remote edits are never silently overwritten.
         self.write(
             "replace",
             Op::Replace {
                 id: id.to_owned(),
                 src: content.to_owned(),
-                base: None,
+                base: (!version.is_empty()).then(|| version.to_owned()),
             },
         )
     }
@@ -449,7 +463,10 @@ impl Source for Drive {
     }
 
     fn refused(&self, action: &str, what: &str, reason: &str) {
-        let code = std::mem::replace(&mut *self.last_code.lock().unwrap(), "internal");
+        let code = std::mem::replace(
+            &mut *self.last_code.lock().unwrap_or_else(|p| p.into_inner()),
+            "internal",
+        );
         // System and temporary files do not deserve an alert.
         if code != "ignored" {
             let kind = match action {
@@ -520,7 +537,7 @@ fn folder_at(provider: &Provider, drive_id: i64, root_id: &str, path: &str) -> R
             .store()
             .remote_child(drive_id, &id, segment)
             .map_err(|e| e.to_string())?;
-        let child = child.filter(|c| c.is_folder && !c.deleted);
+        let child = child.filter(|c| c.is_folder && !c.deleted && !c.package);
         id = child
             .ok_or_else(|| format!("the folder “{path}” does not exist in OneDrive"))?
             .id;

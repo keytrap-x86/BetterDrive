@@ -20,6 +20,13 @@ pub enum Direction {
 pub fn set(download: u64, upload: u64) {
     DOWNLOAD.store(download, Ordering::Relaxed);
     UPLOAD.store(upload, Ordering::Relaxed);
+    // Drop stale reservations made under a lower previous limit so raising or
+    // removing the cap takes effect immediately.
+    for slot in &NEXT {
+        if let Ok(mut guard) = slot.lock() {
+            *guard = None;
+        }
+    }
 }
 
 /// The limits in force: (download, upload), in bytes per second.
@@ -37,13 +44,17 @@ fn reserve(direction: Direction, bytes: u64, now: Instant) -> Duration {
     if rate == 0 || bytes == 0 {
         return Duration::ZERO;
     }
-    let cost = Duration::from_secs_f64(bytes as f64 / rate as f64);
+    let secs = (bytes as f64 / rate as f64).min(3600.0);
+    let cost = Duration::from_secs_f64(secs);
     let Ok(mut next) = NEXT[direction as usize].lock() else {
         return Duration::ZERO;
     };
     let start = next.map_or(now, |at| at.max(now));
-    *next = Some(start + cost);
-    start + cost - now
+    let Some(end) = start.checked_add(cost) else {
+        return Duration::ZERO;
+    };
+    *next = Some(end);
+    end.saturating_duration_since(now)
 }
 
 /// Waits as long as the limit asks for a piece of `bytes`.

@@ -34,6 +34,8 @@ pub enum WriteError {
     NotAFolder(String),
     #[error("a folder cannot be moved into itself")]
     Cycle,
+    #[error("the folder is not empty")]
+    NotEmpty,
     #[error(transparent)]
     Remote(GraphError),
     #[error(transparent)]
@@ -79,9 +81,12 @@ pub enum Op {
         name: String,
     },
     /// Deletes (OneDrive puts the item in its recycle bin). A file is only
-    /// deleted if it still carries the known version.
+    /// deleted if it still carries the known version (or `base` if provided).
+    /// When `recursive` is `false`, deleting a non-empty folder returns `NotEmpty`.
     Delete {
         id: String,
+        base: Option<String>,
+        recursive: bool,
     },
 }
 
@@ -118,7 +123,7 @@ impl Plan {
                 Done::Wrote(remote.upload_replace(&id, &etag, &src).await?)
             }
             Op::Move { id, parent, name } => Done::Wrote(remote.move_item(&id, &parent, &name).await?),
-            Op::Delete { id } => {
+            Op::Delete { id, .. } => {
                 match remote.delete(&id, self.if_match.as_deref()).await {
                     Ok(()) | Err(GraphError::NotFound) => {}
                     Err(e) => return Err(e.into()),
@@ -181,6 +186,13 @@ impl Guard<'_> {
         if let Some(p) = check_name(name) {
             return Err(WriteError::BadName(p));
         }
+        if let Some(parent_path) = self.store.path_of(self.drive, parent)? {
+            let mut parts: Vec<&str> = parent_path.split('/').filter(|s| !s.is_empty()).collect();
+            parts.push(name);
+            if let Some(p) = bd_model::names::check_path(&parts) {
+                return Err(WriteError::BadName(p));
+            }
+        }
         match self.store.remote_child(self.drive, parent, name)? {
             Some(other) if Some(other.id.as_str()) != except => Err(WriteError::NameTaken),
             _ => Ok(()),
@@ -201,8 +213,13 @@ impl Guard<'_> {
                     return Err(WriteError::OutOfScope(row.name));
                 }
                 let etag = row.etag.ok_or(WriteError::Changed)?;
-                if base.as_deref().is_some_and(|b| b != etag) {
-                    return Err(WriteError::Changed);
+                if let Some(b) = base.as_deref() {
+                    // Callers may supply either the eTag (`version`) or content hash (`content_version`).
+                    let matches_etag = b == etag;
+                    let matches_hash = row.hash.as_deref() == Some(b);
+                    if !matches_etag && !matches_hash {
+                        return Err(WriteError::Changed);
+                    }
                 }
                 if_match = Some(etag);
             }
@@ -212,17 +229,30 @@ impl Guard<'_> {
                 self.free_name(parent, name, Some(id))?;
                 if row.is_folder {
                     let mut cur = Some(parent.clone());
+                    let mut steps = 0usize;
                     while let Some(c) = cur {
-                        if &c == id {
+                        if &c == id || steps > 4096 {
                             return Err(WriteError::Cycle);
                         }
+                        steps += 1;
                         cur = self.store.remote_get(self.drive, &c)?.and_then(|r| r.parent_id);
                     }
                 }
             }
-            Op::Delete { id } => {
+            Op::Delete { id, base, recursive } => {
                 let row = self.inside(id, true)?;
-                if !row.is_folder {
+                if row.is_folder {
+                    if !*recursive && self.store.remote_has_live_children(self.drive, id)? {
+                        return Err(WriteError::NotEmpty);
+                    }
+                } else {
+                    if let Some(b) = base.as_deref() {
+                        let matches_etag = row.etag.as_deref() == Some(b);
+                        let matches_hash = row.hash.as_deref() == Some(b);
+                        if !matches_etag && !matches_hash {
+                            return Err(WriteError::Changed);
+                        }
+                    }
                     if_match = row.etag;
                 }
             }
@@ -304,7 +334,13 @@ mod tests {
                 .unwrap())
         }
         async fn delete(&mut self, id: &str) -> Result<()> {
-            self.apply(Op::Delete { id: id.into() }).await.map(|_| ())
+            self.apply(Op::Delete {
+                id: id.into(),
+                base: None,
+                recursive: true,
+            })
+            .await
+            .map(|_| ())
         }
     }
 

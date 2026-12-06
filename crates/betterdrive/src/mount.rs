@@ -56,3 +56,37 @@ pub fn unmount(data_dir: &Path) -> Result<()> {
     println!("The folder is no longer served.");
     Ok(())
 }
+
+/// Removes registrations for the main account and every additional account under `accounts/`.
+pub fn unmount_all(root: &Path) -> Result<()> {
+    let mut dirs = vec![root.to_owned()];
+    if let Ok(entries) = std::fs::read_dir(root.join("accounts")) {
+        let mut extra: Vec<_> = entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.is_dir())
+            .collect();
+        extra.sort();
+        dirs.extend(extra);
+    }
+    let mut first_err: Option<anyhow::Error> = None;
+    for dir in dirs {
+        if let Err(e) = bd_mount::unregister(&dir) {
+            if first_err.is_none() {
+                first_err = Some(anyhow!("{}: {e}", dir.display()));
+            }
+        }
+    }
+    match first_err {
+        Some(e) => Err(e),
+        None => {
+            #[cfg(windows)]
+            println!(
+                "Registrations removed. Downloaded files stay as ordinary files; the others are gone from the folders."
+            );
+            #[cfg(not(windows))]
+            println!("Folders are no longer served.");
+            Ok(())
+        }
+    }
+}

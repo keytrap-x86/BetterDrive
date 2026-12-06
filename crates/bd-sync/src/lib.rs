@@ -1,5 +1,4 @@
-//! Sync engine. For now: the remote observer only, which keeps the remote
-//! tree up to date in SQLite from the delta feed.
+//! Sync engine: remote delta observer and three-tree local/remote reconciliation.
 
 mod engine;
 pub use engine::{Engine, Kind, Plan, SyncReport, Tally};
@@ -13,7 +12,7 @@ pub enum SyncError {
     Graph(#[from] GraphError),
     #[error(transparent)]
     Store(#[from] bd_store::StoreError),
-    #[error("io : {0}")]
+    #[error("io: {0}")]
     Io(#[from] std::io::Error),
     #[error("“{path}” is unreadable ({why}); {count} unreadable location(s), sync cancelled before any action")]
     Unreadable { path: String, why: String, count: usize },
@@ -48,9 +47,8 @@ pub async fn observe_remote(
             Ok(p) => p,
             Err(GraphError::DeltaTokenExpired) if !scan.resynced => {
                 // The cursor is lost. Start from scratch; existing rows stay in the
-                // database and will be rewritten by the re-enumeration.
-                // TODO(bd-sync): detect items that disappeared during the gap
-                // (phantom tree), without deleting anything locally in the meantime.
+                // database during re-enumeration and any item absent when the final
+                // page commits is marked deleted via `remote_epoch`.
                 tracing::warn!(drive_id, "delta token expired, full re-enumeration");
                 store.reset_delta(drive_id)?;
                 scan.resynced = true;

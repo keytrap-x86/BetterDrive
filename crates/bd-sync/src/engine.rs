@@ -173,9 +173,35 @@ pub struct Engine<R: RemoteDrive> {
 
 struct Stat {
     is_folder: bool,
+    is_regular_or_dir: bool,
     size: u64,
     mtime_ns: i64,
     file_id: u64,
+}
+
+/// Removes a temporary download file on drop unless disarmed after commit.
+struct TempGuard(Option<PathBuf>);
+
+impl TempGuard {
+    fn new(path: PathBuf) -> Self {
+        Self(Some(path))
+    }
+
+    fn path(&self) -> &Path {
+        self.0.as_deref().expect("temp path active")
+    }
+
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for TempGuard {
+    fn drop(&mut self) {
+        if let Some(p) = self.0.take() {
+            let _ = std::fs::remove_file(p);
+        }
+    }
 }
 
 /// Stable identifier of the file on its volume: it survives renames and
@@ -202,18 +228,56 @@ fn file_id(_: &Path, _: &std::fs::Metadata) -> u64 {
 
 fn stat(path: &Path) -> std::io::Result<Stat> {
     let m = std::fs::symlink_metadata(path)?;
+    let ft = m.file_type();
     let mtime_ns = m
         .modified()
         .ok()
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map(|d| d.as_nanos() as i64)
+        .map(|t| match t.duration_since(UNIX_EPOCH) {
+            Ok(d) => i64::try_from(d.as_nanos()).unwrap_or(i64::MAX),
+            Err(e) => -(i64::try_from(e.duration().as_nanos()).unwrap_or(i64::MAX)),
+        })
         .unwrap_or(0);
     Ok(Stat {
-        is_folder: m.is_dir(),
-        size: if m.is_dir() { 0 } else { m.len() },
+        is_folder: ft.is_dir(),
+        is_regular_or_dir: !ft.is_symlink() && (ft.is_dir() || ft.is_file()),
+        size: if ft.is_dir() { 0 } else { m.len() },
         mtime_ns,
         file_id: file_id(path, &m),
     })
+}
+
+/// Removes `dir`, first clearing any OS-ignored junk files (such as `.DS_Store`
+/// or `Thumbs.db`) that would otherwise keep a remotely deleted folder stuck forever.
+fn remove_dir_ignoring_junk(dir: &Path) -> std::io::Result<()> {
+    match std::fs::remove_dir(dir) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(orig) => {
+            let Ok(entries) = std::fs::read_dir(dir) else {
+                return Err(orig);
+            };
+            let mut junk = Vec::new();
+            for entry in entries {
+                let Ok(entry) = entry else { return Err(orig) };
+                let Ok(name) = entry.file_name().into_string() else {
+                    return Err(orig);
+                };
+                if names::is_ignored(&name) || name.starts_with(TMP_PREFIX) {
+                    junk.push(entry.path());
+                } else {
+                    return Err(orig);
+                }
+            }
+            for p in junk {
+                let _ = std::fs::remove_file(p);
+            }
+            match std::fs::remove_dir(dir) {
+                Ok(()) => Ok(()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(e) => Err(e),
+            }
+        }
+    }
 }
 
 impl<R: RemoteDrive> Engine<R> {
@@ -528,37 +592,47 @@ impl<R: RemoteDrive> Engine<R> {
     /// Does this item, or a not-yet-sent folder containing it, carry a name
     /// OneDrive refuses? If so, it is noted and nothing is sent.
     fn name_block(&mut self, l: &LocalRow) -> Result<bool> {
+        // Walk ancestors once to build the relative path and check unchecked names.
+        let mut chain: Vec<LocalRow> = Vec::new();
         let mut cur = Some(l.clone());
         let mut guard = 0;
         while let Some(n) = cur {
             if n.parent_node.is_none() {
                 break;
             }
-            // An ancestor already synced under this name was accepted by the server.
-            if n.node_id != l.node_id {
-                if let Some(s) = self.store.synced_by_node(n.node_id)? {
-                    if s.name == n.name {
-                        break;
-                    }
-                }
-            }
-            if let Some(problem) = names::check_name(&n.name) {
-                self.blocked
-                    .insert(self.store.local_path(n.node_id)?.join("/"), problem);
-                return Ok(true);
-            }
+            let next_parent = n.parent_node;
+            chain.push(n);
             guard += 1;
             if guard > 4096 {
                 break;
             }
-            cur = match n.parent_node {
+            cur = match next_parent {
                 Some(p) => self.store.local_get(p)?,
                 None => None,
             };
         }
-        let path = self.store.local_path(l.node_id)?;
-        if let Some(problem) = names::check_path(&path) {
-            self.blocked.insert(path.join("/"), problem);
+        // `chain` is child -> ... -> top-level; reverse to build path prefixes cheaply.
+        chain.reverse();
+        let mut path_parts: Vec<String> = Vec::with_capacity(chain.len());
+        let mut check_from = 0usize;
+        for (idx, n) in chain.iter().enumerate() {
+            path_parts.push(bd_store::clean_name(&n.name).to_owned());
+            if n.node_id != l.node_id {
+                if let Some(s) = self.store.synced_by_node(n.node_id)? {
+                    if s.name == n.name {
+                        check_from = idx + 1;
+                    }
+                }
+            }
+        }
+        for idx in (check_from..chain.len()).rev() {
+            if let Some(problem) = names::check_name(&chain[idx].name) {
+                self.blocked.insert(path_parts[..=idx].join("/"), problem);
+                return Ok(true);
+            }
+        }
+        if let Some(problem) = names::check_path(&path_parts) {
+            self.blocked.insert(path_parts.join("/"), problem);
             return Ok(true);
         }
         Ok(false)
@@ -656,21 +730,21 @@ impl<R: RemoteDrive> Engine<R> {
                             continue;
                         }
                     }
-                    let st = match stat(&entry.path()) {
+                    let entry_path = entry.path();
+                    let st = match stat(&entry_path) {
                         Ok(st) => st,
                         // Gone between the listing and the read: will be seen as deleted.
                         Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
                         Err(e) => {
                             // Unreadable is not deleted: keep what we knew about it.
-                            self.unreadable.insert(self.rel(&entry.path()), e.to_string());
+                            self.unreadable.insert(self.rel(&entry_path), e.to_string());
                             if let Some(known) = self.store.local_child(self.drive, node, &name)? {
                                 self.store.local_keep_subtree(self.drive, known.node_id, scan)?;
                             }
                             continue;
                         }
                     };
-                    let ft = entry.file_type()?;
-                    if ft.is_symlink() || !(ft.is_dir() || ft.is_file()) {
+                    if !st.is_regular_or_dir {
                         continue;
                     }
                     let child = match self.renamed_from(node, &name, &st, scan)? {
@@ -687,7 +761,7 @@ impl<R: RemoteDrive> Engine<R> {
                         )?,
                     };
                     if st.is_folder {
-                        stack.push((entry.path(), child));
+                        stack.push((entry_path, child));
                     }
                     in_tx += 1;
                     if in_tx >= 2000 {
@@ -700,8 +774,16 @@ impl<R: RemoteDrive> Engine<R> {
             self.store.local_finish_scan(self.drive, scan)?;
             Ok(())
         })();
-        self.store.commit()?;
-        result
+        match result {
+            Ok(()) => {
+                self.store.commit()?;
+                Ok(())
+            }
+            Err(e) => {
+                let _ = self.store.rollback();
+                Err(e)
+            }
+        }
     }
 
     /// Is an unknown entry at this place a known item, renamed or moved?
@@ -739,12 +821,20 @@ impl<R: RemoteDrive> Engine<R> {
             // The drive root matches the root of the local folder.
             if s.is_none() {
                 let root = self.store.local_root(self.drive)?;
-                let l = self.store.local_get(root)?.expect("racine locale");
+                let Some(l) = self.store.local_get(root)? else {
+                    return Ok(Outcome::Deferred);
+                };
                 self.link(&r, &l)?;
             } else {
                 self.store.remote_set_dirty(self.drive, &r.id, false)?;
             }
             return Ok(Outcome::Done);
+        }
+        // Defend against path traversal or malformed remote names before any filesystem operation.
+        if !r.deleted && !names::is_safe_filename(&r.name) {
+            tracing::warn!(id = %r.id, name = %r.name, "ignoring remote item with unsafe filename");
+            self.store.remote_set_dirty(self.drive, &r.id, false)?;
+            return Ok(Outcome::Blocked);
         }
         if s.is_none() && !r.deleted && self.in_package(&r)? {
             self.store.remote_set_dirty(self.drive, &r.id, false)?;
@@ -912,29 +1002,34 @@ impl<R: RemoteDrive> Engine<R> {
                     if self.store.local_has_present_children(l.node_id)? {
                         return Ok(Outcome::Deferred);
                     }
-                    match std::fs::remove_dir(self.path_of(l.node_id)?) {
+                    match remove_dir_ignoring_junk(&self.path_of(l.node_id)?) {
                         Ok(()) => {}
-                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                        // Not empty: files appeared since the scan.
+                        // Not empty: real files appeared since the scan.
                         Err(_) => return Ok(Outcome::Deferred),
                     }
                     self.forget(r_row.as_ref(), Some(&s), Some(l))?;
                     self.report.deleted_local += 1;
                     Ok(Outcome::Done)
-                } else if self.local_changed(l, &s)? {
-                    // Modified here, deleted there: the local content survives, as a new file.
-                    self.store.synced_forget(self.drive, &s.remote_id)?;
-                    self.store.remote_forget(self.drive, &s.remote_id)?;
-                    self.store.local_set_dirty(l.node_id, true)?;
-                    Ok(Outcome::Requeued)
                 } else {
-                    if !self.unchanged_on_disk(l)? {
+                    let Some(changed) = self.local_changed(l, &s)? else {
+                        // Vanished from disk since scan: wait for the next scan.
                         return Ok(Outcome::Deferred);
+                    };
+                    if changed {
+                        // Modified here, deleted there: the local content survives, as a new file.
+                        self.store.synced_forget(self.drive, &s.remote_id)?;
+                        self.store.remote_forget(self.drive, &s.remote_id)?;
+                        self.store.local_set_dirty(l.node_id, true)?;
+                        Ok(Outcome::Requeued)
+                    } else {
+                        if !self.unchanged_on_disk(l)? {
+                            return Ok(Outcome::Deferred);
+                        }
+                        self.move_to_trash(l)?;
+                        self.forget(r_row.as_ref(), Some(&s), Some(l))?;
+                        self.report.deleted_local += 1;
+                        Ok(Outcome::Done)
                     }
-                    self.move_to_trash(l)?;
-                    self.forget(r_row.as_ref(), Some(&s), Some(l))?;
-                    self.report.deleted_local += 1;
-                    Ok(Outcome::Done)
                 }
             }
 
@@ -1022,6 +1117,9 @@ impl<R: RemoteDrive> Engine<R> {
                 }
             }
             let from = self.path_of(l.node_id)?;
+            if !names::is_safe_filename(&r.name) {
+                return Ok(Outcome::Blocked);
+            }
             let to = self.path_of(new_parent.node_id)?.join(&r.name);
             if to != from && to.starts_with(&from) {
                 // The destination is still under the item to move: its new parent
@@ -1029,8 +1127,18 @@ impl<R: RemoteDrive> Engine<R> {
                 return Ok(Outcome::Deferred);
             }
             if to.exists() && from != to {
-                // Appeared on disk since the scan.
-                return Ok(Outcome::Deferred);
+                // On case-insensitive filesystems (macOS APFS, Windows NTFS), a case-only
+                // rename sees `to.exists() == true` because `to` resolves to `from`.
+                let same_file = from.parent() == to.parent()
+                    && l.name.eq_ignore_ascii_case(&r.name)
+                    && stat(&from)
+                        .ok()
+                        .zip(stat(&to).ok())
+                        .is_some_and(|(a, b)| a.file_id != 0 && a.file_id == b.file_id);
+                if !same_file {
+                    // Another item appeared on disk since the scan.
+                    return Ok(Outcome::Deferred);
+                }
             }
             std::fs::rename(&from, &to)?;
             self.store.local_move(l.node_id, new_parent.node_id, &r.name, false)?;
@@ -1056,7 +1164,10 @@ impl<R: RemoteDrive> Engine<R> {
 
         // 2. Content.
         let remote_changed = self.remote_changed(r, &s);
-        let local_changed = self.local_changed(&l, &s)?;
+        let Some(local_changed) = self.local_changed(&l, &s)? else {
+            // File disappeared from disk since the scan: defer until next scan.
+            return Ok(Outcome::Deferred);
+        };
         match (remote_changed, local_changed) {
             (false, false) => {
                 if r.etag != s.etag {
@@ -1071,9 +1182,14 @@ impl<R: RemoteDrive> Engine<R> {
                     return Ok(Outcome::Deferred);
                 }
                 let dest = self.path_of(l.node_id)?;
-                let tmp = self.tmp_beside(&dest, &r.id);
-                self.remote.download(&r.id, &tmp).await?;
-                std::fs::rename(&tmp, &dest)?;
+                let mut tmp = TempGuard::new(self.tmp_beside(&dest, &r.id));
+                self.remote.download(&r.id, tmp.path()).await?;
+                // Re-verify after download: never clobber local edits made while downloading.
+                if !self.unchanged_on_disk(&l)? {
+                    return Ok(Outcome::Deferred);
+                }
+                std::fs::rename(tmp.path(), &dest)?;
+                tmp.disarm();
                 let st = stat(&dest)?;
                 self.store
                     .local_set_stat(l.node_id, st.size, st.mtime_ns, st.file_id, r.hash.as_deref())?;
@@ -1250,7 +1366,9 @@ impl<R: RemoteDrive> Engine<R> {
             // Renamed to a refused name: the server keeps the old name.
             return Ok(Outcome::Blocked);
         }
-        let parent = l.parent_node.expect("the root does not move");
+        let Some(parent) = l.parent_node else {
+            return Ok(Outcome::Deferred);
+        };
         let Some(ps) = self.store.synced_by_node(parent)? else {
             // Moved into a folder not created on the server yet.
             return Ok(Outcome::Deferred);
@@ -1323,6 +1441,9 @@ impl<R: RemoteDrive> Engine<R> {
             }
             self.store.local_forget(occupant.node_id)?;
         }
+        if !names::is_safe_filename(&r.name) {
+            return Ok(Outcome::Blocked);
+        }
         let dest = self.path_of(parent.node_id)?.join(&r.name);
         if r.is_folder {
             match std::fs::create_dir(&dest) {
@@ -1337,13 +1458,35 @@ impl<R: RemoteDrive> Engine<R> {
                 // Appeared on disk since the scan: the next pass will compare.
                 return Ok(Outcome::Deferred);
             }
-            let tmp = self.tmp_beside(&dest, &r.id);
-            match self.remote.download(&r.id, &tmp).await {
+            let mut tmp = TempGuard::new(self.tmp_beside(&dest, &r.id));
+            match self.remote.download(&r.id, tmp.path()).await {
                 Ok(()) => {}
                 Err(GraphError::NotFound) => return Ok(Outcome::Deferred),
                 Err(e) => return Err(e.into()),
             }
-            std::fs::rename(&tmp, &dest)?;
+            // Place without overwriting a file created during the download.
+            #[cfg(unix)]
+            match std::fs::hard_link(tmp.path(), &dest) {
+                Ok(()) => {
+                    // `tmp` will be removed by TempGuard on drop.
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Ok(Outcome::Deferred),
+                Err(_) => {
+                    if dest.exists() {
+                        return Ok(Outcome::Deferred);
+                    }
+                    std::fs::rename(tmp.path(), &dest)?;
+                    tmp.disarm();
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                if dest.exists() {
+                    return Ok(Outcome::Deferred);
+                }
+                std::fs::rename(tmp.path(), &dest)?;
+                tmp.disarm();
+            }
             self.report.downloaded += 1;
         }
         let st = stat(&dest)?;
@@ -1357,7 +1500,9 @@ impl<R: RemoteDrive> Engine<R> {
             st.file_id,
             r.hash.as_deref(),
         )?;
-        let l = self.store.local_get(node)?.expect("inserted node");
+        let Some(l) = self.store.local_get(node)? else {
+            return Ok(Outcome::Deferred);
+        };
         self.link(r, &l)?;
         Ok(Outcome::Done)
     }
@@ -1367,7 +1512,9 @@ impl<R: RemoteDrive> Engine<R> {
         if self.name_block(l)? {
             return Ok(Outcome::Blocked);
         }
-        let parent = l.parent_node.expect("the root is never sent");
+        let Some(parent) = l.parent_node else {
+            return Ok(Outcome::Deferred);
+        };
         let Some(ps) = self.store.synced_by_node(parent)? else {
             return Ok(Outcome::Deferred);
         };
@@ -1434,17 +1581,17 @@ impl<R: RemoteDrive> Engine<R> {
         }
     }
 
-    /// True if the local content differs from the last synced state.
-    ///
-    /// Hashes are compared, not size and date: two files of the same size
-    /// written at the same instant cannot be told apart otherwise. The hash
-    /// is kept in the database and only recomputed if the scan saw a change,
-    /// so a file that was merely “touched” is read only once.
-    fn local_changed(&mut self, l: &LocalRow, s: &SyncedRow) -> Result<bool> {
+    /// `Some(true)` if the local content differs from the last synced state,
+    /// `Some(false)` if unchanged, or `None` if the file disappeared from disk
+    /// since the scan.
+    fn local_changed(&mut self, l: &LocalRow, s: &SyncedRow) -> Result<Option<bool>> {
         if l.is_folder {
-            return Ok(false);
+            return Ok(Some(false));
         }
-        Ok(self.local_hash(l)? != s.hash)
+        let Some(hash) = self.local_hash(l)? else {
+            return Ok(None);
+        };
+        Ok(Some(Some(hash) != s.hash))
     }
 
     fn local_hash(&mut self, l: &LocalRow) -> Result<Option<String>> {
@@ -1513,11 +1660,17 @@ impl<R: RemoteDrive> Engine<R> {
     }
 
     fn after_upload(&mut self, item: &RemoteItem, l: &LocalRow) -> Result<()> {
-        self.store.remote_put(self.drive, item)?;
+        // If Graph omitted `quickXorHash` in the upload response, fall back to the
+        // local hash so `synced.hash` is populated and doesn't trigger a re-upload loop.
+        let mut item = item.clone();
+        if item.quick_xor_hash.is_none() && !item.is_folder {
+            item.quick_xor_hash = self.local_hash(l)?;
+        }
+        self.store.remote_put(self.drive, &item)?;
         if let Some(h) = &item.quick_xor_hash {
             self.store.local_set_hash(l.node_id, h)?;
         }
-        self.link_item(item, l)?;
+        self.link_item(&item, l)?;
         self.report.uploaded += 1;
         Ok(())
     }
@@ -1562,7 +1715,9 @@ impl<R: RemoteDrive> Engine<R> {
             }
         }
         for node in chain.iter().rev() {
-            let parent = node.parent_node.expect("the root is always present");
+            let Some(parent) = node.parent_node else {
+                continue;
+            };
             let name = bd_store::clean_name(&node.name).to_owned();
             let path = self.path_of(parent)?.join(&name);
             // If another item took this name since the deletion, the folder comes
@@ -1570,7 +1725,7 @@ impl<R: RemoteDrive> Engine<R> {
             // “dirty”) will give it the name the server has for it.
             let mut name = name;
             let mut path = path;
-            let mut n = 0;
+            let mut n = 0u32;
             loop {
                 let taken = match self.store.local_child(self.drive, parent, &name)? {
                     Some(o) if o.node_id == node.node_id => false,
@@ -1579,6 +1734,9 @@ impl<R: RemoteDrive> Engine<R> {
                 };
                 if !taken {
                     break;
+                }
+                if n >= 1000 {
+                    return Ok(false);
                 }
                 n += 1;
                 name = format!("{} (move in progress {n})", bd_store::clean_name(&node.name));
@@ -1620,13 +1778,16 @@ impl<R: RemoteDrive> Engine<R> {
             return Ok(Outcome::Deferred);
         }
         let dir = self.path_of(parent)?;
-        let mut n = 1;
-        let parked = loop {
+        let mut parked = None;
+        for n in 1..=1000u32 {
             let candidate = format!("{} (move in progress {n})", occupant.name);
             if !dir.join(&candidate).exists() && self.store.local_child(self.drive, parent, &candidate)?.is_none() {
-                break candidate;
+                parked = Some(candidate);
+                break;
             }
-            n += 1;
+        }
+        let Some(parked) = parked else {
+            return Ok(Outcome::Deferred);
         };
         std::fs::rename(dir.join(&occupant.name), dir.join(&parked))?;
         self.store.local_move(occupant.node_id, parent, &parked, true)?;
@@ -1636,14 +1797,16 @@ impl<R: RemoteDrive> Engine<R> {
     /// Sets a local item aside under a conflict name. It becomes a new local
     /// item, sent to the server on the next pass.
     fn set_aside(&mut self, l: &LocalRow) -> Result<()> {
-        let parent = l.parent_node.expect("the root is not set aside");
+        let Some(parent) = l.parent_node else {
+            return Ok(());
+        };
         let dir = self.path_of(parent)?;
         let (stem, ext) = match l.name.rfind('.') {
             Some(i) if i > 0 && !l.is_folder => (&l.name[..i], &l.name[i..]),
             _ => (l.name.as_str(), ""),
         };
-        let mut n = 1;
-        let new_name = loop {
+        let mut new_name = None;
+        for n in 1..=1000u32 {
             let candidate = if n == 1 {
                 format!("{stem} (conflict {}){ext}", self.conflict_label)
             } else {
@@ -1652,11 +1815,22 @@ impl<R: RemoteDrive> Engine<R> {
             let taken =
                 dir.join(&candidate).exists() || self.store.local_child(self.drive, parent, &candidate)?.is_some();
             if !taken {
-                break candidate;
+                new_name = Some(candidate);
+                break;
             }
-            n += 1;
+        }
+        let Some(new_name) = new_name else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                "could not allocate a free conflict filename",
+            )
+            .into());
         };
-        std::fs::rename(dir.join(&l.name), dir.join(&new_name))?;
+        match std::fs::rename(dir.join(&l.name), dir.join(&new_name)) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e.into()),
+        }
         self.store.local_move(l.node_id, parent, &new_name, false)?;
         self.store.local_set_dirty(l.node_id, true)?;
         self.report.conflicts += 1;
@@ -1666,17 +1840,38 @@ impl<R: RemoteDrive> Engine<R> {
     /// Removes a file from the synced folder without destroying it.
     fn move_to_trash(&mut self, l: &LocalRow) -> Result<()> {
         let from = self.path_of(l.node_id)?;
-        loop {
+        if !from.exists() {
+            return Ok(());
+        }
+        std::fs::create_dir_all(&self.trash)?;
+        let safe_name = l.name.replace(['/', '\\', '\0'], "_");
+        for _ in 0..10_000 {
             self.trash_seq += 1;
-            let to = self.trash.join(format!("{:06}-{}", self.trash_seq, l.name));
+            let to = self.trash.join(format!("{:06}-{safe_name}", self.trash_seq));
             if to.exists() {
                 continue;
             }
             return match std::fs::rename(&from, &to) {
                 Ok(()) => Ok(()),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-                Err(e) => Err(e.into()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound && !from.exists() => Ok(()),
+                Err(_) => {
+                    // Cross-volume move fallback (EXDEV): copy + sync + remove.
+                    std::fs::copy(&from, &to)?;
+                    if let Ok(f) = std::fs::File::open(&to) {
+                        let _ = f.sync_all();
+                    }
+                    match std::fs::remove_file(&from) {
+                        Ok(()) => Ok(()),
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                        Err(e) => Err(e.into()),
+                    }
+                }
             };
         }
+        Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "could not allocate a free trash filename",
+        )
+        .into())
     }
 }

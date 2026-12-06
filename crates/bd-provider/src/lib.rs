@@ -9,7 +9,7 @@
 //! OneNote notebooks and their content are not shown: like the official
 //! client, we leave them to OneNote.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 
 use bd_store::{RemoteRow, Store};
@@ -33,7 +33,7 @@ pub struct Item {
     pub name: String,
     pub is_folder: bool,
     pub size: u64,
-    /// Date de modification, ISO 8601.
+    /// Modification timestamp, ISO 8601.
     pub modified: Option<String>,
     /// Changes whenever the item changes (name, place or content).
     pub version: String,
@@ -65,6 +65,8 @@ pub struct Provider {
     drive: i64,
     /// Is this remote folder a OneNote notebook, or inside one?
     packages: RefCell<HashMap<String, bool>>,
+    /// `change_anchor` when `packages` was last populated; invalidated automatically on change.
+    packages_anchor: Cell<i64>,
 }
 
 impl Provider {
@@ -73,7 +75,17 @@ impl Provider {
             store,
             drive,
             packages: RefCell::new(HashMap::new()),
+            packages_anchor: Cell::new(-1),
         }
+    }
+
+    fn sync_package_cache(&self) -> Result<()> {
+        let anchor = self.store.change_anchor(self.drive)?;
+        if self.packages_anchor.get() != anchor || self.packages.borrow().len() > 4096 {
+            self.packages.borrow_mut().clear();
+            self.packages_anchor.set(anchor);
+        }
+        Ok(())
     }
 
     pub fn store(&self) -> &Store {
@@ -104,6 +116,7 @@ impl Provider {
 
     /// An item by its identifier; `None` if unknown, deleted or hidden.
     pub fn item(&self, id: &str) -> Result<Option<Item>> {
+        self.sync_package_cache()?;
         match self.store.remote_get(self.drive, id)? {
             Some(r) if !r.deleted && !self.hidden(&r)? => Ok(Some(to_item(r))),
             _ => Ok(None),
@@ -113,19 +126,45 @@ impl Provider {
     /// A folder's children, page by page. `cursor` is `None` at first,
     /// then the `next` of the previous page.
     pub fn children(&self, parent_id: &str, cursor: Option<i64>, limit: u32) -> Result<Page> {
-        let rows = self
-            .store
-            .remote_children_page(self.drive, parent_id, cursor.unwrap_or(0), limit)?;
-        let next = (rows.len() as u32 == limit)
-            .then(|| rows.last().map(|r| r.local_id))
-            .flatten();
-        let mut items = Vec::with_capacity(rows.len());
-        for r in rows {
-            if !self.hidden(&r)? {
-                items.push(to_item(r));
+        if limit == 0 {
+            return Ok(Page {
+                items: Vec::new(),
+                next: None,
+            });
+        }
+        self.sync_package_cache()?;
+        // If the parent itself is a OneNote package (or inside one), none of its children are shown.
+        if let Some(parent) = self.store.remote_get(self.drive, parent_id)? {
+            if self.hidden(&parent)? {
+                return Ok(Page {
+                    items: Vec::new(),
+                    next: None,
+                });
             }
         }
-        Ok(Page { items, next })
+        let mut after = cursor.unwrap_or(0);
+        let fetch_limit = limit.saturating_add(1);
+        loop {
+            let mut rows = self
+                .store
+                .remote_children_page(self.drive, parent_id, after, fetch_limit)?;
+            let has_more = rows.len() > limit as usize;
+            if has_more {
+                rows.truncate(limit as usize);
+            }
+            let next = has_more.then(|| rows.last().map(|r| r.local_id)).flatten();
+            let mut items = Vec::with_capacity(rows.len());
+            for r in rows {
+                if !self.hidden(&r)? {
+                    items.push(to_item(r));
+                }
+            }
+            // Never return an empty page with `next: Some(...)` if filtering hid every row.
+            if !items.is_empty() || next.is_none() {
+                return Ok(Page { items, next });
+            }
+            after = next.unwrap();
+        }
     }
 
     /// The current point: everything already stored is “before”.
@@ -135,10 +174,22 @@ impl Provider {
 
     /// Remote changes recorded after `anchor`.
     pub fn changes_since(&self, anchor: i64, limit: u32) -> Result<Changes> {
+        if limit == 0 {
+            return Ok(Changes {
+                updated: Vec::new(),
+                deleted: Vec::new(),
+                anchor,
+                more: false,
+            });
+        }
         // A folder may have become visible or hidden in the meantime.
         self.packages.borrow_mut().clear();
-        let rows = self.store.remote_changes_since(self.drive, anchor, limit)?;
-        let more = rows.len() as u32 == limit;
+        let fetch_limit = limit.saturating_add(1);
+        let mut rows = self.store.remote_changes_since(self.drive, anchor, fetch_limit)?;
+        let more = rows.len() > limit as usize;
+        if more {
+            rows.truncate(limit as usize);
+        }
         let mut out = Changes {
             updated: Vec::new(),
             deleted: Vec::new(),
@@ -190,7 +241,15 @@ impl Provider {
 }
 
 fn to_item(r: RemoteRow) -> Item {
-    let version = r.etag.clone().unwrap_or_else(|| format!("{}:{}", r.name, r.size));
+    let version = r.etag.clone().unwrap_or_else(|| {
+        format!(
+            "{}:{}:{}:{}",
+            r.parent_id.as_deref().unwrap_or(""),
+            r.name,
+            r.size,
+            r.modified.as_deref().unwrap_or("")
+        )
+    });
     let content_version = r.hash.clone().unwrap_or_else(|| version.clone());
     Item {
         id: r.id,
@@ -256,10 +315,10 @@ mod tests {
 
         let first = p.children("D", None, 2).unwrap();
         assert_eq!(names(&first.items), vec!["a.txt", "b.txt"]);
+        assert!(first.next.is_some());
         let second = p.children("D", first.next, 2).unwrap();
         assert_eq!(names(&second.items), vec!["c.txt"], "the notebook is hidden");
-        let third = p.children("D", second.next, 2).unwrap();
-        assert!(third.items.is_empty() && third.next.is_none());
+        assert!(second.next.is_none());
 
         assert!(p.item("N").unwrap().is_none());
         assert!(p.item("S").unwrap().is_none(), "so is the notebook's content");

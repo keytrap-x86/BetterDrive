@@ -8,10 +8,26 @@ version="$1"
 repo="${GITHUB_REPOSITORY:-keytrap-x86/BetterDrive}"
 base="https://github.com/$repo/releases/download/v$version"
 
-awk -v version="$version" '
+notes=$(awk -v version="$version" '
     /^## / { printing = ($2 == "[" version "]" || $2 == version) ; next }
-    printing { print }
-' "$(dirname "$0")/../CHANGELOG.md" | sed -e :a -e '/^\n*$/{$d;N;ba' -e '}'
+    printing {
+        if ($0 ~ /^[[:space:]]*$/) {
+            blank = blank $0 "\n"
+        } else {
+            if (started) printf "%s", blank
+            blank = ""
+            started = 1
+            print
+        }
+    }
+' "$(dirname "$0")/../CHANGELOG.md")
+
+if [ -z "$notes" ]; then
+    echo "error: no CHANGELOG.md section found for version $version" >&2
+    exit 1
+fi
+
+printf '%s\n' "$notes"
 
 cat <<NOTES
 

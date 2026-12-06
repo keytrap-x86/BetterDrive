@@ -111,6 +111,10 @@ impl Inner {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "lowercase")]
 enum Request {
@@ -174,6 +178,10 @@ enum Request {
     },
     Delete {
         id: String,
+        #[serde(default)]
+        base: Option<String>,
+        #[serde(default = "default_true")]
+        recursive: bool,
     },
     Refusals,
     #[serde(rename = "clear_refusals")]
@@ -250,9 +258,9 @@ impl Bridge {
             .map_err(|e| e.to_string())?
             .first()
             .map(|d| d.drive_id);
-        // Several threads call the bridge (including a sign-in that waits a long time).
+        // Several threads call the bridge (including transfers and long sign-in waits).
         let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(1)
+            .worker_threads(2)
             .enable_all()
             .build()
             .map_err(|e| e.to_string())?;
@@ -268,7 +276,7 @@ impl Bridge {
         Ok(Self {
             inner: Mutex::new(inner),
             runtime,
-            auth: Arc::new(Authenticator::new(&data_dir.join("token.json"))),
+            auth: Arc::new(Authenticator::new(data_dir.join("token.json"))),
             scope_path: data_dir.join(WRITE_SCOPE_FILE),
             refusals_path: data_dir.join(REFUSALS_FILE),
             pending_login: Mutex::new(None),
@@ -307,7 +315,10 @@ impl Bridge {
             }
             Request::Replace { id, src, base } => return self.write(write::Op::Replace { id, src, base }),
             Request::Move { id, parent, name } => return self.write(write::Op::Move { id, parent, name }),
-            Request::Delete { id } => return self.write(write::Op::Delete { id }),
+            Request::Delete { id, base, recursive } => {
+                return self.write(write::Op::Delete { id, base, recursive })
+            }
+            Request::Refresh { min_interval } => return self.refresh(min_interval),
             other => other,
         };
         match req {
@@ -320,12 +331,13 @@ impl Bridge {
             Request::LoginFinish => return self.login_finish(),
             Request::Prefs => return Ok(json!(*prefs::sync(&self.data_dir))),
             Request::SetPrefs { prefs: mut wanted } => {
+                let mut seen_patterns = std::collections::HashSet::new();
                 wanted.exclude = wanted
                     .exclude
                     .iter()
                     .filter_map(|p| prefs::normalize_pattern(p))
+                    .filter(|p| seen_patterns.insert(p.to_lowercase()))
                     .collect();
-                wanted.exclude.dedup();
                 let before = prefs::sync(&self.data_dir);
                 let after = prefs::store(&self.data_dir, wanted).map_err(internal)?;
                 // Folders shown or left out since: the system must list them again.
@@ -444,6 +456,10 @@ impl Bridge {
             Request::SignOut => {
                 self.auth.logout().map_err(internal)?;
                 self.runtime.block_on(bd_auth::TokenSource::invalidate(&*self.auth));
+                if let Ok(mut pending) = self.pending_login.lock() {
+                    *pending = None;
+                }
+                self.needs_sign_in.store(false, std::sync::atomic::Ordering::Relaxed);
                 for file in [WRITE_SCOPE_FILE, REFUSALS_FILE, ACCOUNT_FILE, "refresh.stamp"] {
                     let _ = std::fs::remove_file(self.data_dir.join(file));
                 }
@@ -510,68 +526,7 @@ impl Bridge {
                     "more": c.more,
                 }))
             }
-            Request::Refresh { min_interval } => {
-                // The app and the extension both read OneDrive again: a shared
-                // stamp keeps them from doing it back to back.
-                // Paused: timed reads wait. A read someone asked for goes through.
-                if min_interval.is_some() && prefs::current().paused {
-                    return Ok(json!({ "skipped": true, "pages": 0, "upserted": 0, "deleted": 0 }));
-                }
-                let stamp = self.scope_path.with_file_name("refresh.stamp");
-                if let Some(min) = min_interval {
-                    let recent = std::fs::metadata(&stamp)
-                        .and_then(|m| m.modified())
-                        .ok()
-                        .and_then(|t| t.elapsed().ok())
-                        .is_some_and(|age| age.as_secs() < min);
-                    if recent {
-                        return Ok(json!({ "skipped": true, "pages": 0, "upserted": 0, "deleted": 0 }));
-                    }
-                }
-                let _ = std::fs::write(&stamp, b"");
-                let mut graph = self.graph()?;
-                self.attach_account(&mut inner, &graph)?;
-                let Inner::Ready { provider, drive } = &mut *inner else {
-                    return Err(Failure::new("not_signed_in", "no account signed in"));
-                };
-                let before = provider.anchor().map_err(provider_failure)?;
-                // Shown as soon as something comes; the timed reads that find
-                // nothing stay out of the person's sight.
-                let account = self.data_dir.to_string_lossy().into_owned();
-                let mut doing: Option<bd_activity::Doing> = None;
-                let scan = self.runtime.block_on(bd_sync::observe_remote(
-                    &mut graph,
-                    provider.store_mut(),
-                    *drive,
-                    |scan| {
-                        let items = scan.upserted + scan.deleted;
-                        self.reading.store(items, std::sync::atomic::Ordering::Relaxed);
-                        if items > 0 {
-                            doing
-                                .get_or_insert_with(|| bd_activity::begin(&account, bd_activity::Kind::Read, "", 0))
-                                .at(items);
-                        }
-                    },
-                ));
-                drop(doing);
-                self.reading.store(0, std::sync::atomic::Ordering::Relaxed);
-                if let Ok(scan) = &scan {
-                    tell_remote_changes(&account, provider, *drive, before, scan.upserted + scan.deleted);
-                }
-                let scan = scan.map_err(|e| {
-                    // A sign-in Microsoft no longer accepts is not a network problem.
-                    if let bd_sync::SyncError::Graph(bd_graph::GraphError::Auth(
-                        bd_auth::AuthError::Rejected { .. } | bd_auth::AuthError::NotLoggedIn,
-                    )) = &e
-                    {
-                        self.needs_sign_in.store(true, std::sync::atomic::Ordering::Relaxed);
-                        return Failure::new("not_signed_in", e);
-                    }
-                    Failure::new("network", e)
-                })?;
-                let anchor = provider.anchor().map_err(provider_failure)?;
-                Ok(json!({ "pages": scan.pages, "upserted": scan.upserted, "deleted": scan.deleted, "anchor": anchor }))
-            }
+            Request::Refresh { .. } => unreachable!("handled above"),
             Request::WriteScope => {
                 let provider = inner.provider()?;
                 Ok(match self.scope() {
@@ -587,19 +542,20 @@ impl Bridge {
             }
             Request::SetWriteScope { path } => {
                 let path = path.unwrap_or_default();
-                let parts: Vec<&str> = path.split('/').filter(|p| !p.is_empty()).collect();
+                let parts: Vec<&str> = path.split(['/', '\\']).filter(|p| !p.is_empty()).collect();
                 let previous = self.scope();
-                if let (Some(old), Ok(provider), Ok(drive)) = (&previous, inner.provider(), inner.drive()) {
-                    // The rights of the previous folder change: the system must read them again.
-                    provider.store().remote_touch_subtree(drive, old).map_err(internal)?;
-                }
                 if parts.is_empty() {
                     // The whole root is never a write folder: go back to read-only.
                     match std::fs::remove_file(&self.scope_path) {
                         Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(internal(e)),
-                        _ => return Ok(Value::Null),
+                        _ => {}
                     }
+                    if let (Some(old), Ok(provider), Ok(drive)) = (&previous, inner.provider(), inner.drive()) {
+                        provider.store().remote_touch_subtree(drive, old).map_err(internal)?;
+                    }
+                    return Ok(Value::Null);
                 }
+                // Validate and resolve the target folder BEFORE mutating the DB or scope file.
                 let provider = inner.provider()?;
                 let drive = inner.drive()?;
                 let mut cur = provider.root().map_err(provider_failure)?.id;
@@ -615,7 +571,10 @@ impl Bridge {
                         }
                     }
                 }
-                std::fs::write(&self.scope_path, &cur).map_err(internal)?;
+                write_atomic_file(&self.scope_path, cur.as_bytes()).map_err(internal)?;
+                if let Some(old) = previous.as_deref().filter(|old| *old != cur) {
+                    provider.store().remote_touch_subtree(drive, old).map_err(internal)?;
+                }
                 provider.store().remote_touch_subtree(drive, &cur).map_err(internal)?;
                 Ok(json!({ "id": cur, "path": parts.join("/") }))
             }
@@ -640,16 +599,92 @@ impl Bridge {
         }
     }
 
-    /// Identifier of the write folder, read again every time: the app and the
-    /// extension are two processes and share this setting through this file.
+    /// Runs a delta refresh on a dedicated SQLite WAL connection so `self.inner`
+    /// is never held across network I/O (concurrent Finder/Explorer queries stay responsive).
+    fn refresh(&self, min_interval: Option<u64>) -> Reply {
+        prefs::sync(&self.data_dir);
+        if min_interval.is_some() && prefs::current().paused {
+            return Ok(json!({ "skipped": true, "pages": 0, "upserted": 0, "deleted": 0 }));
+        }
+        let stamp = self.scope_path.with_file_name("refresh.stamp");
+        if let Some(min) = min_interval {
+            let recent = std::fs::metadata(&stamp)
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.elapsed().ok())
+                .is_some_and(|age| age.as_secs() < min);
+            if recent {
+                return Ok(json!({ "skipped": true, "pages": 0, "upserted": 0, "deleted": 0 }));
+            }
+        }
+        let _ = std::fs::write(&stamp, b"");
+        let mut graph = self.graph()?;
+        let (drive, before) = self.ensure_attached(&graph)?;
+        // Dedicated WAL connection so listing/item/anchor calls never block on the delta feed.
+        let mut scan_store = Store::open(&self.data_dir.join("state.db")).map_err(internal)?;
+        let account = self.data_dir.to_string_lossy().into_owned();
+        let mut doing: Option<bd_activity::Doing> = None;
+        let scan = self.runtime.block_on(bd_sync::observe_remote(
+            &mut graph,
+            &mut scan_store,
+            drive,
+            |scan| {
+                let items = scan.upserted + scan.deleted;
+                self.reading.store(items, std::sync::atomic::Ordering::Relaxed);
+                if items > 0 {
+                    doing
+                        .get_or_insert_with(|| bd_activity::begin(&account, bd_activity::Kind::Read, "", 0))
+                        .at(items);
+                }
+            },
+        ));
+        drop(doing);
+        self.reading.store(0, std::sync::atomic::Ordering::Relaxed);
+        let scan_provider = Provider::new(scan_store, drive);
+        if let Ok(scan) = &scan {
+            tell_remote_changes(&account, &scan_provider, drive, before, scan.upserted + scan.deleted);
+        }
+        let scan = scan.map_err(|e| {
+            if let bd_sync::SyncError::Graph(bd_graph::GraphError::Auth(
+                bd_auth::AuthError::Rejected { .. } | bd_auth::AuthError::NotLoggedIn,
+            )) = &e
+            {
+                self.needs_sign_in.store(true, std::sync::atomic::Ordering::Relaxed);
+                return Failure::new("not_signed_in", e);
+            }
+            Failure::new("network", e)
+        })?;
+        let anchor = scan_provider.anchor().map_err(provider_failure)?;
+        Ok(json!({ "pages": scan.pages, "upserted": scan.upserted, "deleted": scan.deleted, "anchor": anchor }))
+    }
+
+    /// Ensures the account/drive is attached in `self.inner` without holding the
+    /// lock across the `drive_info()` network call. Returns `(drive_id, current_anchor)`.
+    fn ensure_attached(&self, graph: &GraphClient) -> Result<(i64, i64), Failure> {
+        {
+            let inner = self.locked()?;
+            if let Inner::Ready { provider, drive } = &*inner {
+                let before = provider.anchor().map_err(provider_failure)?;
+                return Ok((*drive, before));
+            }
+        }
+        let info = self
+            .runtime
+            .block_on(graph.drive_info())
+            .map_err(|e| Failure::new("network", e))?;
+        let mut inner = self.locked()?;
+        let _ = attach_info(&mut inner, info)?;
+        let Inner::Ready { provider, drive } = &*inner else {
+            return Err(Failure::new("not_signed_in", "no account signed in"));
+        };
+        let before = provider.anchor().map_err(provider_failure)?;
+        Ok((*drive, before))
+    }
+
     /// The identifier of the item at `path` (segments separated by `/` or
     /// `\\`). The lock is released before any network call.
     fn locate(&self, path: &str) -> Result<String, Failure> {
-        let mut inner = self
-            .inner
-            .lock()
-            .map_err(|_| Failure::new("internal", "poisoned lock"))?;
-        inner.adopt_account();
+        let inner = self.locked()?;
         let provider = inner.provider()?;
         let drive = inner.drive()?;
         let mut current = provider.root().map_err(provider_failure)?.id;
@@ -662,6 +697,8 @@ impl Bridge {
         Ok(current)
     }
 
+    /// Identifier of the write folder, read again every time: the app and the
+    /// extension are two processes and share this setting through this file.
     fn scope(&self) -> Option<String> {
         let id = std::fs::read_to_string(&self.scope_path).ok()?;
         let id = id.trim();
@@ -731,7 +768,7 @@ impl Bridge {
                 write::Op::CreateFile { name, .. } => ("create_file", name.clone()),
                 write::Op::Replace { id, .. } => ("replace", named(id)),
                 write::Op::Move { id, name, .. } => ("move", format!("{} → {name}", named(id))),
-                write::Op::Delete { id } => ("delete", named(id)),
+                write::Op::Delete { id, .. } => ("delete", named(id)),
             }
         };
         let done = self.write_inner(scope.as_deref(), op);
@@ -841,56 +878,33 @@ impl Bridge {
         // The access token kept in memory may have belonged to another account.
         self.runtime.block_on(bd_auth::TokenSource::invalidate(&*self.auth));
         let graph = self.graph()?;
-        let mut inner = self
-            .inner
-            .lock()
-            .map_err(|_| Failure::new("internal", "poisoned lock"))?;
-        let (owner, kind) = self.attach_account(&mut inner, &graph)?;
-        Ok(json!({ "owner": owner, "kind": kind }))
-    }
-
-    /// Records the account and its drive in the database if they are not there yet.
-    /// Returns the owner and the account kind when it has just read them.
-    fn attach_account(
-        &self,
-        inner: &mut Inner,
-        graph: &GraphClient,
-    ) -> Result<(Option<String>, Option<&'static str>), Failure> {
-        if matches!(inner, Inner::Ready { .. }) {
-            return Ok((None, None));
-        }
-        let info = self
-            .runtime
-            .block_on(graph.drive_info())
-            .map_err(|e| Failure::new("network", e))?;
-        let Inner::NoAccount(store) = std::mem::replace(inner, Inner::Moving) else {
-            return Err(Failure::new("internal", "unexpected state"));
+        // Fetch drive info before acquiring `self.inner` so the lock is never held across network I/O.
+        let need_attach = !matches!(*self.locked()?, Inner::Ready { .. });
+        let (owner, kind) = if need_attach {
+            let info = self
+                .runtime
+                .block_on(graph.drive_info())
+                .map_err(|e| Failure::new("network", e))?;
+            let mut inner = self.locked()?;
+            attach_info(&mut inner, info)?
+        } else {
+            (None, None)
         };
-        let attached = store
-            .upsert_account(info.kind, None, &info.owner)
-            .and_then(|acc| store.upsert_drive(acc, &info.id));
-        match attached {
-            Ok(drive) => {
-                *inner = Inner::Ready {
-                    provider: Provider::new(store, drive),
-                    drive,
-                };
-                Ok((Some(info.owner), Some(info.kind.as_str())))
-            }
-            Err(e) => {
-                *inner = Inner::NoAccount(store);
-                Err(Failure::new("internal", e))
-            }
-        }
+        Ok(json!({ "owner": owner, "kind": kind }))
     }
 
     /// Asks GitHub for the latest release: its version, its page and its
     /// files. Nothing about this computer or the account is sent.
     fn latest_release(&self, repo: &str) -> Reply {
+        if !valid_repo(repo) {
+            return Err(Failure::new("bad_request", "invalid repository name"));
+        }
         let url = format!("https://api.github.com/repos/{repo}/releases/latest");
         let fetched: Result<Value, reqwest::Error> = self.runtime.block_on(async {
             reqwest::Client::builder()
                 .user_agent("BetterDrive")
+                .https_only(true)
+                .connect_timeout(std::time::Duration::from_secs(15))
                 .timeout(std::time::Duration::from_secs(20))
                 .build()?
                 .get(&url)
@@ -918,54 +932,92 @@ impl Bridge {
     }
 
     /// Fetches one file of a release of `repo` into `updates/` of the app's
-    /// data folder. Only a file of that repository's releases, and only if
-    /// its content has the SHA-256 the release gives for it.
+    /// data folder. Streams directly to disk while hashing against SHA-256 so
+    /// memory stays constant, enforces HTTPS-only, and renames atomically.
     fn download_update(&self, repo: &str, name: &str, url: &str, digest: &str) -> Reply {
         use sha2::Digest as _;
-        let from_releases = url.to_lowercase().starts_with(&format!(
-            "https://github.com/{}/releases/download/",
-            repo.to_lowercase()
-        ));
+        use tokio::io::AsyncWriteExt as _;
+        const MAX_UPDATE_BYTES: u64 = 512 * 1024 * 1024;
+
         let plain_name = !name.is_empty()
             && name
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
             && !name.starts_with('.');
         let wanted = digest.strip_prefix("sha256:").unwrap_or_default().to_lowercase();
-        if !from_releases || !plain_name || wanted.len() != 64 {
+        let valid_digest = wanted.len() == 64 && wanted.bytes().all(|b| b.is_ascii_hexdigit());
+        let expected_prefix = format!("https://github.com/{}/releases/download/", repo.to_lowercase());
+        let from_releases = valid_repo(repo)
+            && url.to_lowercase().starts_with(&expected_prefix)
+            && !url.contains("..");
+        if !from_releases || !plain_name || !valid_digest {
             return Err(Failure::new("bad_request", "not a checkable file of the releases"));
         }
-        let fetched: Result<Vec<u8>, reqwest::Error> = self.runtime.block_on(async {
-            let bytes = reqwest::Client::builder()
+
+        let dir = profiles::shared_dir(&self.data_dir).join("updates");
+        std::fs::create_dir_all(&dir).map_err(|e| Failure::new("internal", e))?;
+        let tmp = dir.join(format!(".{name}.tmp-{}", std::process::id()));
+
+        let stream_res: Result<String, Failure> = self.runtime.block_on(async {
+            let mut resp = reqwest::Client::builder()
                 .user_agent("BetterDrive")
+                .https_only(true)
                 .connect_timeout(std::time::Duration::from_secs(30))
-                .timeout(std::time::Duration::from_secs(900))
-                .build()?
+                .read_timeout(std::time::Duration::from_secs(60))
+                .build()
+                .map_err(|e| Failure::new("network", e))?
                 .get(url)
                 .send()
-                .await?
-                .error_for_status()?
-                .bytes()
-                .await?;
-            Ok(bytes.to_vec())
+                .await
+                .map_err(|e| Failure::new("network", e))?
+                .error_for_status()
+                .map_err(|e| Failure::new("network", e))?;
+            let mut file = tokio::fs::File::create(&tmp)
+                .await
+                .map_err(|e| Failure::new("internal", e))?;
+            let mut hasher = sha2::Sha256::new();
+            let mut total = 0u64;
+            while let Some(chunk) = resp.chunk().await.map_err(|e| Failure::new("network", e))? {
+                total = total.saturating_add(chunk.len() as u64);
+                if total > MAX_UPDATE_BYTES {
+                    return Err(Failure::new("network", "update file exceeds maximum allowed size"));
+                }
+                hasher.update(&chunk);
+                file.write_all(&chunk)
+                    .await
+                    .map_err(|e| Failure::new("internal", e))?;
+            }
+            file.sync_all().await.map_err(|e| Failure::new("internal", e))?;
+            let found: String = hasher.finalize().iter().map(|b| format!("{b:02x}")).collect();
+            Ok(found)
         });
-        let bytes = fetched.map_err(|e| Failure::new("network", e))?;
-        let found: String = sha2::Sha256::digest(&bytes)
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect();
+        let found = match stream_res {
+            Ok(hash) => hash,
+            Err(e) => {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(e);
+            }
+        };
         if found != wanted {
+            let _ = std::fs::remove_file(&tmp);
             return Err(Failure::new(
                 "internal",
                 "the downloaded update is not the published file",
             ));
         }
-        let dir = profiles::shared_dir(&self.data_dir).join("updates");
-        // Earlier downloads are of no use any more.
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).map_err(|e| Failure::new("internal", e))?;
         let path = dir.join(name);
-        std::fs::write(&path, &bytes).map_err(|e| Failure::new("internal", e))?;
+        if let Err(e) = std::fs::rename(&tmp, &path) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(Failure::new("internal", e));
+        }
+        // Clean up any older update files in the same directory.
+        if let Ok(entries) = std::fs::read_dir(&dir) {
+            for entry in entries.flatten() {
+                if entry.path() != path {
+                    let _ = std::fs::remove_file(entry.path());
+                }
+            }
+        }
         Ok(json!({ "path": path }))
     }
 
@@ -1004,10 +1056,7 @@ impl Bridge {
 
     fn graph(&self) -> Result<GraphClient, Failure> {
         if !self.auth.is_logged_in() {
-            return Err(Failure::new(
-                "not_signed_in",
-                "aucun jeton : lancer `betterdrive login`",
-            ));
+            return Err(Failure::new("not_signed_in", "no account signed in"));
         }
         let graph = GraphClient::new(self.auth.clone()).map_err(|e| Failure::new("internal", e))?;
         Ok(match library::load(&self.data_dir) {
@@ -1017,8 +1066,66 @@ impl Bridge {
     }
 }
 
+fn attach_info(
+    inner: &mut Inner,
+    info: bd_graph::DriveInfo,
+) -> Result<(Option<String>, Option<&'static str>), Failure> {
+    if matches!(inner, Inner::Ready { .. }) {
+        return Ok((None, None));
+    }
+    let Inner::NoAccount(store) = std::mem::replace(inner, Inner::Moving) else {
+        return Err(Failure::new("internal", "unexpected state"));
+    };
+    let attached = store
+        .upsert_account(info.kind, None, &info.owner)
+        .and_then(|acc| store.upsert_drive(acc, &info.id));
+    match attached {
+        Ok(drive) => {
+            *inner = Inner::Ready {
+                provider: Provider::new(store, drive),
+                drive,
+            };
+            Ok((Some(info.owner), Some(info.kind.as_str())))
+        }
+        Err(e) => {
+            *inner = Inner::NoAccount(store);
+            Err(Failure::new("internal", e))
+        }
+    }
+}
+
+fn valid_repo(repo: &str) -> bool {
+    let Some((owner, name)) = repo.split_once('/') else {
+        return false;
+    };
+    let ok_part = |s: &str| {
+        !s.is_empty()
+            && s != "."
+            && s != ".."
+            && s.chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+    };
+    ok_part(owner) && ok_part(name)
+}
+
+fn write_atomic_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    static SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let serial = SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = path.with_extension(format!("tmp-{}-{serial}", std::process::id()));
+    if let Err(e) = std::fs::write(&tmp, bytes) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(())
+}
+
 /// Is version `candidate` newer than `current`? Compares the numbers of
-/// `1.2.3`; anything after them (`(dev)`, a build number) is ignored.
+/// `1.2.3`; anything after them (`(dev)`, a build number) is ignored, and
+/// trailing zeros are normalized (`1.0.0` == `1.0`).
 pub fn is_newer(candidate: &str, current: &str) -> bool {
     let numbers = |text: &str| -> Vec<u64> {
         text.split(|c: char| !c.is_ascii_digit() && c != '.')
@@ -1029,7 +1136,18 @@ pub fn is_newer(candidate: &str, current: &str) -> bool {
             .collect()
     };
     let (candidate, current) = (numbers(candidate), numbers(current));
-    !candidate.is_empty() && candidate > current
+    if candidate.is_empty() {
+        return false;
+    }
+    let len = candidate.len().max(current.len());
+    for i in 0..len {
+        let a = candidate.get(i).copied().unwrap_or(0);
+        let b = current.get(i).copied().unwrap_or(0);
+        if a != b {
+            return a > b;
+        }
+    }
+    false
 }
 
 fn internal(e: impl std::fmt::Display) -> Failure {
@@ -1040,7 +1158,6 @@ fn write_failure(e: write::WriteError) -> Failure {
     Failure::new(write_code(&e), e)
 }
 
-/// Stable code of a write failure, for callers that translate or react to it.
 /// Name of the file that keeps the last known owner and storage of the drive.
 pub const ACCOUNT_FILE: &str = "account.json";
 /// Name of the refusal journal in the data folder.
@@ -1072,6 +1189,7 @@ pub fn write_code(e: &write::WriteError) -> &'static str {
         W::NameTaken => "name_taken",
         W::Changed => "changed",
         W::NotAFolder(_) | W::Cycle => "bad_request",
+        W::NotEmpty => "not_empty",
         W::Ignored(_) => "ignored",
         W::NotSignedIn(_) => "not_signed_in",
         // Unreachable: retrying later makes sense. Refused by the server: it does not.
@@ -1183,66 +1301,99 @@ thread_local! {
 }
 
 fn to_c(s: String) -> *mut c_char {
-    // A NUL byte in the middle is impossible in our JSON; remove it to be safe.
-    CString::new(s.replace('\0', ""))
+    // Fast path: avoid copying when no interior NUL exists (the common case for JSON).
+    let clean = if s.as_bytes().contains(&0) {
+        s.replace('\0', "")
+    } else {
+        s
+    };
+    CString::new(clean)
         .map(CString::into_raw)
         .unwrap_or(std::ptr::null_mut())
+}
+
+fn set_last_error(msg: Option<String>) {
+    let _ = LAST_ERROR.try_with(|e| *e.borrow_mut() = msg);
 }
 
 /// # Safety
 /// `data_dir` must be a valid, NUL-terminated C string.
 #[no_mangle]
 pub unsafe extern "C" fn bd_open(data_dir: *const c_char) -> *mut BdHandle {
-    if data_dir.is_null() {
-        LAST_ERROR.with(|e| *e.borrow_mut() = Some("data_dir nul".into()));
-        return std::ptr::null_mut();
-    }
-    let dir = CStr::from_ptr(data_dir).to_string_lossy().into_owned();
-    match Bridge::open(Path::new(&dir)) {
-        Ok(b) => Box::into_raw(Box::new(BdHandle(b))),
-        Err(msg) => {
-            LAST_ERROR.with(|e| *e.borrow_mut() = Some(msg));
-            std::ptr::null_mut()
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if data_dir.is_null() {
+            set_last_error(Some("null data_dir".into()));
+            return std::ptr::null_mut();
         }
-    }
+        let dir = CStr::from_ptr(data_dir).to_string_lossy().into_owned();
+        match Bridge::open(Path::new(&dir)) {
+            Ok(b) => {
+                set_last_error(None);
+                Box::into_raw(Box::new(BdHandle(b)))
+            }
+            Err(msg) => {
+                set_last_error(Some(msg));
+                std::ptr::null_mut()
+            }
+        }
+    }))
+    .unwrap_or_else(|_| {
+        set_last_error(Some("panic in bd_open".into()));
+        std::ptr::null_mut()
+    })
 }
 
 /// # Safety
 /// `handle` must come from `bd_open` and not be used afterwards.
 #[no_mangle]
 pub unsafe extern "C" fn bd_close(handle: *mut BdHandle) {
-    if !handle.is_null() {
-        drop(Box::from_raw(handle));
-    }
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if !handle.is_null() {
+            let boxed = Box::from_raw(handle);
+            boxed.0.runtime.shutdown_background();
+        }
+    }));
 }
 
 /// # Safety
 /// `handle` must come from `bd_open`; `request_json` must be a valid C string.
 #[no_mangle]
 pub unsafe extern "C" fn bd_call(handle: *mut BdHandle, request_json: *const c_char) -> *mut c_char {
-    if handle.is_null() || request_json.is_null() {
-        return to_c(json!({ "error": "argument nul", "code": "bad_request" }).to_string());
-    }
-    let request = CStr::from_ptr(request_json).to_string_lossy();
-    // A panic must never cross the C boundary.
-    let bridge = &(*handle).0;
-    let reply = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| bridge.call(&request)))
-        .unwrap_or_else(|_| json!({ "error": "panic in the engine", "code": "internal" }).to_string());
-    to_c(reply)
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if handle.is_null() || request_json.is_null() {
+            return to_c(json!({ "error": "null argument", "code": "bad_request" }).to_string());
+        }
+        let Ok(request) = CStr::from_ptr(request_json).to_str() else {
+            return to_c(json!({ "error": "request is not valid UTF-8", "code": "bad_request" }).to_string());
+        };
+        let bridge = &(*handle).0;
+        to_c(bridge.call(request))
+    }))
+    .unwrap_or_else(|_| to_c(r#"{"error":"panic in the engine","code":"internal"}"#.to_owned()))
 }
 
 /// # Safety
 /// `s` must come from `bd_call` or `bd_last_error`, and be released only once.
 #[no_mangle]
 pub unsafe extern "C" fn bd_string_free(s: *mut c_char) {
-    if !s.is_null() {
-        drop(CString::from_raw(s));
-    }
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if !s.is_null() {
+            drop(CString::from_raw(s));
+        }
+    }));
 }
 
 #[no_mangle]
 pub extern "C" fn bd_last_error() -> *mut c_char {
-    to_c(LAST_ERROR.with(|e| e.borrow().clone()).unwrap_or_default())
+    std::panic::catch_unwind(|| {
+        let msg = LAST_ERROR
+            .try_with(|e| e.borrow().clone())
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        to_c(msg)
+    })
+    .unwrap_or(std::ptr::null_mut())
 }
 
 #[cfg(test)]
@@ -1397,8 +1548,23 @@ mod tests {
         let dir = data_dir();
         let path = CString::new(dir.path().to_str().unwrap()).unwrap();
         unsafe {
+            assert!(bd_open(std::ptr::null()).is_null());
+            let err = bd_last_error();
+            assert!(!err.is_null());
+            bd_string_free(err);
+
             let h = bd_open(path.as_ptr());
             assert!(!h.is_null());
+            // LAST_ERROR should be cleared on success.
+            let cleared = bd_last_error();
+            assert_eq!(CStr::from_ptr(cleared).to_str().unwrap(), "");
+            bd_string_free(cleared);
+
+            let null_call = bd_call(h, std::ptr::null());
+            let null_text = CStr::from_ptr(null_call).to_str().unwrap().to_owned();
+            bd_string_free(null_call);
+            assert!(null_text.contains("bad_request"), "{null_text}");
+
             let req = CString::new(r#"{"op":"root"}"#).unwrap();
             let out = bd_call(h, req.as_ptr());
             let text = CStr::from_ptr(out).to_str().unwrap().to_owned();
@@ -1406,5 +1572,45 @@ mod tests {
             bd_close(h);
             assert!(text.contains(r#""id":"R""#), "{text}");
         }
+    }
+
+    #[test]
+    fn is_newer_normalizes_trailing_zeros() {
+        assert!(!is_newer("1.0.0", "1.0"));
+        assert!(!is_newer("1.0", "1.0.0"));
+        assert!(is_newer("1.0.1", "1.0"));
+        assert!(is_newer("0.2.0", "0.1.6 (dev)"));
+        assert!(!is_newer("", "0.1.6"));
+    }
+
+    #[test]
+    fn non_recursive_delete_rejects_non_empty_folder() {
+        let dir = data_dir();
+        // Add a subfolder under Docs (D) that contains a file, then allow writes on Docs (D).
+        {
+            let mut store = Store::open(&dir.path().join("state.db")).unwrap();
+            let drive = store.list_drives().unwrap()[0].drive_id;
+            store
+                .apply_delta_page(
+                    drive,
+                    &[
+                        item("SUB", Some("D"), "Sub", true),
+                        item("F", Some("SUB"), "inside.txt", false),
+                    ],
+                    None,
+                    Some("fin2"),
+                )
+                .unwrap();
+        }
+        let b = Bridge::open(dir.path()).unwrap();
+        assert_eq!(
+            ask(&b, json!({"op": "set_write_scope", "path": "Docs"}))["ok"]["id"],
+            "D"
+        );
+        // Non-recursive delete on non-empty SUB must fail with not_empty before any network call.
+        assert_eq!(
+            ask(&b, json!({"op": "delete", "id": "SUB", "recursive": false}))["code"],
+            "not_empty"
+        );
     }
 }

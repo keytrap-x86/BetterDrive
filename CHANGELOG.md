@@ -3,6 +3,21 @@
 What changed in each version of BetterDrive. The release notes on GitHub are
 taken from this file.
 
+## [0.2.0]
+
+### Added
+- New app icon and glacial cyan-cobalt palette across macOS, Windows, and Linux.
+- Subtle, interruptible animations for inline disclosures (*Excluded files*, *Bandwidth limits*, *Choose folders*), confirmation notices, device-code reveal, and first-run setup — respecting the OS Reduce Motion setting live on macOS, Windows, and Linux.
+- Virtualized scrolling for the Recent Activity list and top-level folder picker so large histories and drives stay responsive.
+- Keyboard shortcuts (`Cmd/Ctrl+1`–`6`, `Cmd/Ctrl+P`, `Cmd/Ctrl+R`, `Cmd/Ctrl+0`, `Cmd/Ctrl+Q`), Activity filters (*All* / *Errors* and per-account), inline confirmation before removing a folder or downloading all files, and one-click *Copy diagnostics* on the About page.
+
+### Changed
+- Redesigned desktop layout with calmer neutral chrome, collapsed *Transfer rules* summaries, clearer first-run setup guidance, and wider sidebar spacing for French and English labels.
+
+### Fixed
+- Hardened SQLite, HTTP/Graph, FUSE, Cloud Files, FFI, and macOS File Provider internals (atomicity, timeout/retry safety, symlink/path checks, and zero Clippy warnings across the workspace).
+- Spinners rotate at constant linear speed and show a clear loading label under Reduce Motion.
+
 ## [0.1.6]
 
 ### Added

@@ -17,7 +17,7 @@ pub const MAX_NAME_UNITS: usize = 255;
 pub const MAX_PATH_UNITS: usize = 400;
 
 const FORBIDDEN: &[char] = &['"', '*', ':', '<', '>', '?', '/', '\\', '|'];
-const RESERVED: &[&str] = &[".lock", "con", "prn", "aux", "nul"];
+const RESERVED_STEMS: &[&str] = &["con", "prn", "aux", "nul"];
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub enum NameProblem {
@@ -27,9 +27,9 @@ pub enum NameProblem {
     EdgeSpace,
     /// Trailing dot (refused by Windows and SharePoint).
     TrailingDot,
-    /// Reserved name: `.lock`, `CON`, `PRN`, `AUX`, `NUL`, `COM0`–`COM9`, `LPT0`–`LPT9`.
+    /// Reserved name: `.lock`, `CON`, `PRN`, `AUX`, `NUL`, `COM0`–`COM9`, `LPT0`–`LPT9` (including with extensions).
     Reserved,
-    /// Contient `_vti_`.
+    /// Contains `_vti_`.
     ContainsVti,
     /// Name longer than 255 characters.
     NameTooLong,
@@ -59,6 +59,9 @@ impl fmt::Display for NameProblem {
 
 /// Does OneDrive refuse this name? `None` if it is acceptable.
 pub fn check_name(name: &str) -> Option<NameProblem> {
+    if name.is_empty() {
+        return Some(NameProblem::Reserved);
+    }
     if let Some(c) = name.chars().find(|c| FORBIDDEN.contains(c) || c.is_control()) {
         return Some(NameProblem::ForbiddenChar(c));
     }
@@ -68,11 +71,10 @@ pub fn check_name(name: &str) -> Option<NameProblem> {
     if name.ends_with('.') {
         return Some(NameProblem::TrailingDot);
     }
-    let lower = name.to_lowercase();
-    if RESERVED.contains(&lower.as_str()) || is_numbered_device(&lower) {
+    if is_reserved(name) {
         return Some(NameProblem::Reserved);
     }
-    if lower.contains("_vti_") {
+    if contains_vti_ascii(name) {
         return Some(NameProblem::ContainsVti);
     }
     if name.encode_utf16().count() > MAX_NAME_UNITS {
@@ -91,14 +93,23 @@ pub fn check_path<S: AsRef<str>>(components: &[S]) -> Option<NameProblem> {
     (units > MAX_PATH_UNITS).then_some(NameProblem::PathTooLong)
 }
 
+/// Returns `true` only if `name` is a single safe local path component
+/// (not empty, not `.` or `..`, and containing no path separators or NUL bytes).
+pub fn is_safe_filename(name: &str) -> bool {
+    if name.is_empty() || name == "." || name == ".." || name.contains(['/', '\\', '\0']) {
+        return false;
+    }
+    let mut comps = std::path::Path::new(name).components();
+    matches!(comps.next(), Some(std::path::Component::Normal(_))) && comps.next().is_none()
+}
+
 /// Files the official client does not sync either: they are left in place
 /// without any report (temporary files, system files, Office locks).
 pub fn is_ignored(name: &str) -> bool {
-    let lower = name.to_lowercase();
-    lower == "desktop.ini"
-        || lower == ".ds_store"
-        || lower == "thumbs.db"
-        || lower.ends_with(".tmp")
+    name.eq_ignore_ascii_case("desktop.ini")
+        || name.eq_ignore_ascii_case(".ds_store")
+        || name.eq_ignore_ascii_case("thumbs.db")
+        || (name.len() >= 4 && name.as_bytes()[name.len() - 4..].eq_ignore_ascii_case(b".tmp"))
         || name.starts_with("~$")
         || is_dot_uuid(name)
 }
@@ -116,9 +127,24 @@ fn is_dot_uuid(name: &str) -> bool {
         })
 }
 
-fn is_numbered_device(lower: &str) -> bool {
-    let b = lower.as_bytes();
-    b.len() == 4 && (lower.starts_with("com") || lower.starts_with("lpt")) && b[3].is_ascii_digit()
+fn is_reserved(name: &str) -> bool {
+    if name.eq_ignore_ascii_case(".lock") {
+        return true;
+    }
+    // Windows/OneDrive also refuse reserved device names with extensions (`CON.txt`, `nul.docx`).
+    let stem = name.split('.').next().unwrap_or(name);
+    RESERVED_STEMS.iter().any(|&r| stem.eq_ignore_ascii_case(r)) || is_numbered_device(stem)
+}
+
+fn contains_vti_ascii(name: &str) -> bool {
+    name.as_bytes().windows(5).any(|w| w.eq_ignore_ascii_case(b"_vti_"))
+}
+
+fn is_numbered_device(stem: &str) -> bool {
+    let b = stem.as_bytes();
+    b.len() == 4
+        && (b[..3].eq_ignore_ascii_case(b"com") || b[..3].eq_ignore_ascii_case(b"lpt"))
+        && b[3].is_ascii_digit()
 }
 
 #[cfg(test)]
@@ -149,12 +175,23 @@ mod tests {
         assert_eq!(check_name(" début"), Some(NameProblem::EdgeSpace));
         assert_eq!(check_name("fin "), Some(NameProblem::EdgeSpace));
         assert_eq!(check_name("fin."), Some(NameProblem::TrailingDot));
-        for reserved in ["CON", "nul", "Com1", "LPT9", ".lock"] {
+        assert_eq!(check_name(""), Some(NameProblem::Reserved));
+        for reserved in ["CON", "nul", "Com1", "LPT9", ".lock", "CON.txt", "nul.docx", "com1.tar.gz"] {
             assert_eq!(check_name(reserved), Some(NameProblem::Reserved), "{reserved}");
         }
         assert_eq!(check_name("mon_VTI_dossier"), Some(NameProblem::ContainsVti));
         assert_eq!(check_name(&"x".repeat(256)), Some(NameProblem::NameTooLong));
         assert_eq!(check_name(&"x".repeat(255)), None);
+    }
+
+    #[test]
+    fn safe_filename_rejects_traversal_and_separators() {
+        for bad in ["", ".", "..", "a/b", "a\\b", "/etc/passwd", "foo\0bar"] {
+            assert!(!is_safe_filename(bad), "expected unsafe: {bad:?}");
+        }
+        for ok in ["report.docx", ".gitignore", "Été 2026", "hello world.txt"] {
+            assert!(is_safe_filename(ok), "expected safe: {ok:?}");
+        }
     }
 
     #[test]

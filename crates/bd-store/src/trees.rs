@@ -71,6 +71,18 @@ ALTER TABLE drives ADD COLUMN change_seq INTEGER NOT NULL DEFAULT 0;
 CREATE INDEX items_seq ON items (drive_id, change_seq);
 "#;
 
+pub(crate) const SCHEMA_V7: &str = r#"
+-- Missing indexes for parent lookups, live children pagination, and unique local root;
+-- drop unused synced_parent; track remote_epoch so 410 Gone full resyncs sweep removed items.
+CREATE INDEX IF NOT EXISTS local_nodes_parent ON local_nodes (parent_node);
+CREATE INDEX IF NOT EXISTS items_parent_live ON items (drive_id, remote_parent_id, local_id) WHERE remote_deleted = 0;
+CREATE UNIQUE INDEX IF NOT EXISTS local_nodes_root ON local_nodes (drive_id) WHERE parent_node IS NULL;
+DROP INDEX IF EXISTS synced_parent;
+ALTER TABLE drives ADD COLUMN remote_epoch INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE drives ADD COLUMN active_epoch INTEGER;
+ALTER TABLE items ADD COLUMN remote_epoch INTEGER NOT NULL DEFAULT 0;
+"#;
+
 pub(crate) const SCHEMA_V3: &str = r#"
 -- Node parked by the engine under a temporary name: not a rename by the user.
 ALTER TABLE local_nodes ADD COLUMN parked INTEGER NOT NULL DEFAULT 0;
@@ -193,7 +205,75 @@ impl Store {
         Ok(())
     }
 
-    // ----- Arbre distant -----
+    pub fn rollback(&self) -> Result<()> {
+        if !self.conn.is_autocommit() {
+            self.conn.execute_batch("ROLLBACK")?;
+        }
+        Ok(())
+    }
+
+    /// Runs `f` inside an IMMEDIATE transaction (or a SAVEPOINT if already
+    /// inside an outer transaction), rolling back automatically on error.
+    pub(crate) fn immediate_tx<T>(&self, f: impl FnOnce(&rusqlite::Connection) -> Result<T>) -> Result<T> {
+        let nested = !self.conn.is_autocommit();
+        if nested {
+            self.conn.execute_batch("SAVEPOINT bd_inner")?;
+        } else {
+            self.conn.execute_batch("BEGIN IMMEDIATE")?;
+        }
+        match f(&self.conn) {
+            Ok(v) => {
+                if nested {
+                    self.conn.execute_batch("RELEASE SAVEPOINT bd_inner")?;
+                } else {
+                    self.conn.execute_batch("COMMIT")?;
+                }
+                Ok(v)
+            }
+            Err(e) => {
+                if nested {
+                    let _ = self
+                        .conn
+                        .execute_batch("ROLLBACK TO SAVEPOINT bd_inner; RELEASE SAVEPOINT bd_inner");
+                } else {
+                    let _ = self.conn.execute_batch("ROLLBACK");
+                }
+                Err(e)
+            }
+        }
+    }
+
+    /// Public scoped transaction helper with automatic rollback on error.
+    pub fn in_transaction<T, E: From<crate::StoreError>>(&self, f: impl FnOnce() -> std::result::Result<T, E>) -> std::result::Result<T, E> {
+        let nested = !self.conn.is_autocommit();
+        if nested {
+            self.conn.execute_batch("SAVEPOINT bd_tx").map_err(crate::StoreError::from)?;
+        } else {
+            self.conn.execute_batch("BEGIN IMMEDIATE").map_err(crate::StoreError::from)?;
+        }
+        match f() {
+            Ok(v) => {
+                if nested {
+                    self.conn.execute_batch("RELEASE SAVEPOINT bd_tx").map_err(crate::StoreError::from)?;
+                } else {
+                    self.conn.execute_batch("COMMIT").map_err(crate::StoreError::from)?;
+                }
+                Ok(v)
+            }
+            Err(e) => {
+                if nested {
+                    let _ = self
+                        .conn
+                        .execute_batch("ROLLBACK TO SAVEPOINT bd_tx; RELEASE SAVEPOINT bd_tx");
+                } else {
+                    let _ = self.conn.execute_batch("ROLLBACK");
+                }
+                Err(e)
+            }
+        }
+    }
+
+    // ----- Remote tree -----
 
     /// Remote items to reconcile, in pages: `after` is the `local_id` of the last one received.
     pub fn dirty_remote(&self, drive: i64, after: i64, limit: u32) -> Result<Vec<RemoteRow>> {
@@ -299,27 +379,54 @@ impl Store {
     /// Marks as deleted the direct children still alive of a deleted folder:
     /// depending on the account type, delta does not always report every descendant.
     pub fn remote_cascade_delete(&self, drive: i64, parent_id: &str) -> Result<usize> {
-        Ok(self.conn.execute(
-            "UPDATE items SET remote_deleted = 1, dirty = 1
-             WHERE drive_id = ?1 AND remote_parent_id = ?2 AND remote_deleted = 0",
-            params![drive, parent_id],
-        )?)
+        self.immediate_tx(|conn| {
+            let ids: Vec<i64> = {
+                let mut sel = conn.prepare_cached(
+                    "SELECT local_id FROM items
+                     WHERE drive_id = ?1 AND remote_parent_id = ?2 AND remote_deleted = 0
+                     ORDER BY local_id",
+                )?;
+                let rows = sel.query_map(params![drive, parent_id], |r| r.get(0))?;
+                rows.collect::<rusqlite::Result<_>>()?
+            };
+            if ids.is_empty() {
+                return Ok(0);
+            }
+            let mut seq: i64 =
+                conn.query_row("SELECT change_seq FROM drives WHERE drive_id = ?1", [drive], |r| r.get(0))?;
+            let mut upd = conn.prepare_cached(
+                "UPDATE items SET remote_deleted = 1, dirty = 1, change_seq = ?2 WHERE local_id = ?1",
+            )?;
+            for lid in &ids {
+                seq += 1;
+                upd.execute(params![lid, seq])?;
+            }
+            conn.execute(
+                "UPDATE drives SET change_seq = ?2 WHERE drive_id = ?1",
+                params![drive, seq],
+            )?;
+            Ok(ids.len())
+        })
     }
 
     /// Records the state of an item we just wrote on the server ourselves.
     pub fn remote_put(&self, drive: i64, it: &RemoteItem) -> Result<()> {
-        self.conn.execute(
-            "INSERT INTO items (drive_id, remote_id, remote_parent_id, name, is_folder, remote_size,
-                                remote_etag, remote_ctag, remote_hash, remote_modified, package, remote_deleted, dirty)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 0, 0)
-             ON CONFLICT (drive_id, remote_id) DO UPDATE SET
-                remote_parent_id = excluded.remote_parent_id, name = excluded.name,
-                is_folder = excluded.is_folder, remote_size = excluded.remote_size,
-                remote_etag = excluded.remote_etag, remote_ctag = excluded.remote_ctag,
-                remote_hash = excluded.remote_hash, remote_modified = excluded.remote_modified,
-                package = excluded.package,
-                remote_deleted = 0, dirty = 0",
-            params![
+        self.conn
+            .prepare_cached(
+                "INSERT INTO items (drive_id, remote_id, remote_parent_id, name, is_folder, remote_size,
+                                    remote_etag, remote_ctag, remote_hash, remote_modified, package,
+                                    remote_deleted, dirty, remote_epoch)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 0, 0,
+                         (SELECT remote_epoch FROM drives WHERE drive_id = ?1))
+                 ON CONFLICT (drive_id, remote_id) DO UPDATE SET
+                    remote_parent_id = excluded.remote_parent_id, name = excluded.name,
+                    is_folder = excluded.is_folder, remote_size = excluded.remote_size,
+                    remote_etag = excluded.remote_etag, remote_ctag = excluded.remote_ctag,
+                    remote_hash = excluded.remote_hash, remote_modified = excluded.remote_modified,
+                    package = excluded.package,
+                    remote_deleted = 0, dirty = 0, remote_epoch = excluded.remote_epoch",
+            )?
+            .execute(params![
                 drive,
                 it.id,
                 it.parent_id,
@@ -331,100 +438,155 @@ impl Store {
                 it.quick_xor_hash,
                 it.modified,
                 it.package
-            ],
-        )?;
+            ])?;
         Ok(())
-    }
-
-    fn next_change_seq(&self, drive: i64) -> Result<i64> {
-        Ok(self.conn.query_row(
-            "UPDATE drives SET change_seq = change_seq + 1 WHERE drive_id = ?1 RETURNING change_seq",
-            [drive],
-            |r| r.get(0),
-        )?)
     }
 
     /// Like `remote_put`, and also lists it among the changes: system
     /// integrations (Finder) will see it at the next “what is new?”.
     pub fn remote_record_write(&self, drive: i64, it: &RemoteItem) -> Result<()> {
-        let seq = self.next_change_seq(drive)?;
-        self.remote_put(drive, it)?;
-        self.conn.execute(
-            "UPDATE items SET change_seq = ?3 WHERE drive_id = ?1 AND remote_id = ?2",
-            params![drive, it.id, seq],
-        )?;
-        Ok(())
+        self.immediate_tx(|conn| {
+            let seq: i64 = conn.query_row(
+                "UPDATE drives SET change_seq = change_seq + 1 WHERE drive_id = ?1 RETURNING change_seq",
+                [drive],
+                |r| r.get(0),
+            )?;
+            conn.prepare_cached(
+                "INSERT INTO items (drive_id, remote_id, remote_parent_id, name, is_folder, remote_size,
+                                    remote_etag, remote_ctag, remote_hash, remote_modified, package,
+                                    remote_deleted, dirty, change_seq, remote_epoch)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 0, 0, ?12,
+                         (SELECT remote_epoch FROM drives WHERE drive_id = ?1))
+                 ON CONFLICT (drive_id, remote_id) DO UPDATE SET
+                    remote_parent_id = excluded.remote_parent_id, name = excluded.name,
+                    is_folder = excluded.is_folder, remote_size = excluded.remote_size,
+                    remote_etag = excluded.remote_etag, remote_ctag = excluded.remote_ctag,
+                    remote_hash = excluded.remote_hash, remote_modified = excluded.remote_modified,
+                    package = excluded.package,
+                    remote_deleted = 0, dirty = 0, change_seq = excluded.change_seq,
+                    remote_epoch = excluded.remote_epoch",
+            )?
+            .execute(params![
+                drive,
+                it.id,
+                it.parent_id,
+                it.name,
+                it.is_folder,
+                it.size as i64,
+                it.etag,
+                it.ctag,
+                it.quick_xor_hash,
+                it.modified,
+                it.package,
+                seq
+            ])?;
+            Ok(())
+        })
     }
 
     /// Marks as deleted an item we just deleted on the server, with all its
-    /// descendants, and lists them among the changes.
+    /// descendants, and lists them among the changes with unique `change_seq` values.
     pub fn remote_record_delete(&self, drive: i64, id: &str) -> Result<usize> {
-        let seq = self.next_change_seq(drive)?;
-        Ok(self.conn.execute(
-            "WITH RECURSIVE sub(rid) AS (
-                 SELECT ?2
-                 UNION ALL
-                 SELECT i.remote_id FROM items i JOIN sub ON i.remote_parent_id = sub.rid
-                 WHERE i.drive_id = ?1 AND i.remote_deleted = 0
-             )
-             UPDATE items SET remote_deleted = 1, dirty = 0, change_seq = ?3
-             WHERE drive_id = ?1 AND remote_deleted = 0 AND remote_id IN (SELECT rid FROM sub)",
-            params![drive, id, seq],
-        )?)
+        self.immediate_tx(|conn| {
+            let ids: Vec<i64> = {
+                let mut sel = conn.prepare_cached(
+                    "WITH RECURSIVE sub(rid) AS (
+                         SELECT ?2
+                         UNION
+                         SELECT i.remote_id FROM items i JOIN sub ON i.remote_parent_id = sub.rid
+                         WHERE i.drive_id = ?1 AND i.remote_deleted = 0
+                     )
+                     SELECT local_id FROM items
+                     WHERE drive_id = ?1 AND remote_deleted = 0 AND remote_id IN (SELECT rid FROM sub)
+                     ORDER BY local_id",
+                )?;
+                let rows = sel.query_map(params![drive, id], |r| r.get(0))?;
+                rows.collect::<rusqlite::Result<_>>()?
+            };
+            if ids.is_empty() {
+                return Ok(0);
+            }
+            let mut seq: i64 =
+                conn.query_row("SELECT change_seq FROM drives WHERE drive_id = ?1", [drive], |r| r.get(0))?;
+            let mut upd = conn.prepare_cached(
+                "UPDATE items SET remote_deleted = 1, dirty = 0, change_seq = ?2 WHERE local_id = ?1",
+            )?;
+            for lid in &ids {
+                seq += 1;
+                upd.execute(params![lid, seq])?;
+            }
+            conn.execute(
+                "UPDATE drives SET change_seq = ?2 WHERE drive_id = ?1",
+                params![drive, seq],
+            )?;
+            Ok(ids.len())
+        })
     }
 
-    /// Lists a folder and all its descendants among the changes, modifying
-    /// nothing else: so that the system reads their rights again.
+    /// Lists a folder and all its descendants among the changes with unique
+    /// `change_seq` values so paginated change queries never drop items.
     pub fn remote_touch_subtree(&self, drive: i64, id: &str) -> Result<usize> {
-        let seq = self.next_change_seq(drive)?;
-        Ok(self.conn.execute(
-            "WITH RECURSIVE sub(rid) AS (
-                 SELECT ?2
-                 UNION ALL
-                 SELECT i.remote_id FROM items i JOIN sub ON i.remote_parent_id = sub.rid
-                 WHERE i.drive_id = ?1 AND i.remote_deleted = 0
-             )
-             UPDATE items SET change_seq = ?3
-             WHERE drive_id = ?1 AND remote_deleted = 0 AND remote_id IN (SELECT rid FROM sub)",
-            params![drive, id, seq],
-        )?)
+        self.immediate_tx(|conn| {
+            let ids: Vec<i64> = {
+                let mut sel = conn.prepare_cached(
+                    "WITH RECURSIVE sub(rid) AS (
+                         SELECT ?2
+                         UNION
+                         SELECT i.remote_id FROM items i JOIN sub ON i.remote_parent_id = sub.rid
+                         WHERE i.drive_id = ?1 AND i.remote_deleted = 0
+                     )
+                     SELECT local_id FROM items
+                     WHERE drive_id = ?1 AND remote_deleted = 0 AND remote_id IN (SELECT rid FROM sub)
+                     ORDER BY local_id",
+                )?;
+                let rows = sel.query_map(params![drive, id], |r| r.get(0))?;
+                rows.collect::<rusqlite::Result<_>>()?
+            };
+            if ids.is_empty() {
+                return Ok(0);
+            }
+            let mut seq: i64 =
+                conn.query_row("SELECT change_seq FROM drives WHERE drive_id = ?1", [drive], |r| r.get(0))?;
+            let mut upd = conn.prepare_cached("UPDATE items SET change_seq = ?2 WHERE local_id = ?1")?;
+            for lid in &ids {
+                seq += 1;
+                upd.execute(params![lid, seq])?;
+            }
+            conn.execute(
+                "UPDATE drives SET change_seq = ?2 WHERE drive_id = ?1",
+                params![drive, seq],
+            )?;
+            Ok(ids.len())
+        })
     }
 
     pub fn remote_set_dirty(&self, drive: i64, id: &str, dirty: bool) -> Result<()> {
-        self.conn.execute(
-            "UPDATE items SET dirty = ?3 WHERE drive_id = ?1 AND remote_id = ?2",
-            params![drive, id, dirty],
-        )?;
+        self.conn
+            .prepare_cached("UPDATE items SET dirty = ?3 WHERE drive_id = ?1 AND remote_id = ?2")?
+            .execute(params![drive, id, dirty])?;
         Ok(())
     }
 
     pub fn remote_forget(&self, drive: i64, id: &str) -> Result<()> {
-        self.conn.execute(
-            "DELETE FROM items WHERE drive_id = ?1 AND remote_id = ?2",
-            params![drive, id],
-        )?;
+        self.conn
+            .prepare_cached("DELETE FROM items WHERE drive_id = ?1 AND remote_id = ?2")?
+            .execute(params![drive, id])?;
         Ok(())
     }
 
-    // ----- Arbre local -----
+    // ----- Local tree -----
 
     pub fn local_root(&self, drive: i64) -> Result<i64> {
-        let existing: Option<i64> = self
+        self.conn
+            .prepare_cached(
+                "INSERT OR IGNORE INTO local_nodes (drive_id, parent_node, name, is_folder, dirty)
+                 VALUES (?1, NULL, '', 1, 0)",
+            )?
+            .execute([drive])?;
+        Ok(self
             .conn
-            .query_row(
-                "SELECT node_id FROM local_nodes WHERE drive_id = ?1 AND parent_node IS NULL",
-                [drive],
-                |r| r.get(0),
-            )
-            .optional()?;
-        if let Some(id) = existing {
-            return Ok(id);
-        }
-        self.conn.execute(
-            "INSERT INTO local_nodes (drive_id, parent_node, name, is_folder, dirty) VALUES (?1, NULL, '', 1, 0)",
-            [drive],
-        )?;
-        Ok(self.conn.last_insert_rowid())
+            .prepare_cached("SELECT node_id FROM local_nodes WHERE drive_id = ?1 AND parent_node IS NULL")?
+            .query_row([drive], |r| r.get(0))?)
     }
 
     pub fn next_scan_id(&self, drive: i64) -> Result<i64> {
@@ -505,7 +667,7 @@ impl Store {
         Ok(self.conn.execute(
             "WITH RECURSIVE sub(id) AS (
                  SELECT ?2
-                 UNION ALL
+                 UNION
                  SELECT n.node_id FROM local_nodes n JOIN sub ON n.drive_id = ?1 AND n.parent_node = sub.id
              )
              UPDATE local_nodes SET seen_scan = ?3 WHERE present = 1 AND node_id IN (SELECT id FROM sub)",
@@ -574,11 +736,13 @@ impl Store {
         file_id: u64,
         hash: Option<&str>,
     ) -> Result<i64> {
-        self.conn.execute(
-            "INSERT INTO local_nodes (drive_id, parent_node, name, is_folder, size, mtime_ns, hash, present, dirty,
-                                      seen_scan, file_id)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 1, 0, (SELECT scan_id FROM drives WHERE drive_id = ?1), ?8)",
-            params![
+        self.conn
+            .prepare_cached(
+                "INSERT INTO local_nodes (drive_id, parent_node, name, is_folder, size, mtime_ns, hash, present, dirty,
+                                          seen_scan, file_id)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 1, 0, (SELECT scan_id FROM drives WHERE drive_id = ?1), ?8)",
+            )?
+            .execute(params![
                 drive,
                 parent,
                 name,
@@ -587,33 +751,31 @@ impl Store {
                 mtime_ns,
                 hash,
                 file_id as i64
-            ],
-        )?;
+            ])?;
         Ok(self.conn.last_insert_rowid())
     }
 
     pub fn local_set_stat(&self, node: i64, size: u64, mtime_ns: i64, file_id: u64, hash: Option<&str>) -> Result<()> {
-        self.conn.execute(
-            "UPDATE local_nodes SET size = ?2, mtime_ns = ?3, hash = ?4, file_id = ?5 WHERE node_id = ?1",
-            params![node, size as i64, mtime_ns, hash, file_id as i64],
-        )?;
+        self.conn
+            .prepare_cached(
+                "UPDATE local_nodes SET size = ?2, mtime_ns = ?3, hash = ?4, file_id = ?5 WHERE node_id = ?1",
+            )?
+            .execute(params![node, size as i64, mtime_ns, hash, file_id as i64])?;
         Ok(())
     }
 
     pub fn local_set_hash(&self, node: i64, hash: &str) -> Result<()> {
-        self.conn.execute(
-            "UPDATE local_nodes SET hash = ?2 WHERE node_id = ?1",
-            params![node, hash],
-        )?;
+        self.conn
+            .prepare_cached("UPDATE local_nodes SET hash = ?2 WHERE node_id = ?1")?
+            .execute(params![node, hash])?;
         Ok(())
     }
 
     /// Changes a node's place. `parked` means a temporary name chosen by the engine.
     pub fn local_move(&self, node: i64, new_parent: i64, new_name: &str, parked: bool) -> Result<()> {
-        self.conn.execute(
-            "UPDATE local_nodes SET parent_node = ?2, name = ?3, parked = ?4 WHERE node_id = ?1",
-            params![node, new_parent, new_name, parked],
-        )?;
+        self.conn
+            .prepare_cached("UPDATE local_nodes SET parent_node = ?2, name = ?3, parked = ?4 WHERE node_id = ?1")?
+            .execute(params![node, new_parent, new_name, parked])?;
         Ok(())
     }
 
@@ -642,42 +804,43 @@ impl Store {
 
     /// The scan recognised this node at a new place: same item, renamed or moved.
     pub fn local_renamed(&self, node: i64, new_parent: i64, new_name: &str, mtime_ns: i64, scan: i64) -> Result<()> {
-        self.conn.execute(
-            "UPDATE local_nodes SET parent_node = ?2, name = ?3, mtime_ns = ?4, parked = 0, dirty = 1, seen_scan = ?5
-             WHERE node_id = ?1",
-            params![node, new_parent, new_name, mtime_ns, scan],
-        )?;
+        self.conn
+            .prepare_cached(
+                "UPDATE local_nodes SET parent_node = ?2, name = ?3, mtime_ns = ?4, parked = 0, dirty = 1, seen_scan = ?5
+                 WHERE node_id = ?1",
+            )?
+            .execute(params![node, new_parent, new_name, mtime_ns, scan])?;
         Ok(())
     }
 
     /// A locally deleted folder that we just recreated on disk.
     pub fn local_revive(&self, node: i64) -> Result<()> {
         self.conn
-            .execute("UPDATE local_nodes SET present = 1 WHERE node_id = ?1", [node])?;
+            .prepare_cached("UPDATE local_nodes SET present = 1 WHERE node_id = ?1")?
+            .execute([node])?;
         Ok(())
     }
 
     /// An item we just removed from disk ourselves.
     pub fn local_mark_absent(&self, node: i64) -> Result<()> {
-        self.conn.execute(
-            "UPDATE local_nodes SET present = 0, dirty = 1 WHERE node_id = ?1",
-            [node],
-        )?;
+        self.conn
+            .prepare_cached("UPDATE local_nodes SET present = 0, dirty = 1 WHERE node_id = ?1")?
+            .execute([node])?;
         Ok(())
     }
 
     pub fn local_set_dirty(&self, node: i64, dirty: bool) -> Result<()> {
-        self.conn.execute(
-            "UPDATE local_nodes SET dirty = ?2 WHERE node_id = ?1",
-            params![node, dirty],
-        )?;
+        self.conn
+            .prepare_cached("UPDATE local_nodes SET dirty = ?2 WHERE node_id = ?1")?
+            .execute(params![node, dirty])?;
         Ok(())
     }
 
     /// Forgets a local node (and, by cascade, its descendants and their links).
     pub fn local_forget(&self, node: i64) -> Result<()> {
         self.conn
-            .execute("DELETE FROM local_nodes WHERE node_id = ?1", [node])?;
+            .prepare_cached("DELETE FROM local_nodes WHERE node_id = ?1")?
+            .execute([node])?;
         Ok(())
     }
 
@@ -720,16 +883,18 @@ impl Store {
     }
 
     pub fn synced_put(&self, drive: i64, s: &SyncedRow) -> Result<()> {
-        self.conn.execute(
-            "INSERT INTO synced (drive_id, remote_id, node_id, parent_remote_id, name, is_folder, hash, etag,
-                                 local_size, local_mtime_ns)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
-             ON CONFLICT (drive_id, remote_id) DO UPDATE SET
-                node_id = excluded.node_id, parent_remote_id = excluded.parent_remote_id,
-                name = excluded.name, is_folder = excluded.is_folder, hash = excluded.hash,
-                etag = excluded.etag, local_size = excluded.local_size,
-                local_mtime_ns = excluded.local_mtime_ns",
-            params![
+        self.conn
+            .prepare_cached(
+                "INSERT INTO synced (drive_id, remote_id, node_id, parent_remote_id, name, is_folder, hash, etag,
+                                     local_size, local_mtime_ns)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                 ON CONFLICT (drive_id, remote_id) DO UPDATE SET
+                    node_id = excluded.node_id, parent_remote_id = excluded.parent_remote_id,
+                    name = excluded.name, is_folder = excluded.is_folder, hash = excluded.hash,
+                    etag = excluded.etag, local_size = excluded.local_size,
+                    local_mtime_ns = excluded.local_mtime_ns",
+            )?
+            .execute(params![
                 drive,
                 s.remote_id,
                 s.node_id,
@@ -740,16 +905,14 @@ impl Store {
                 s.etag,
                 s.local_size as i64,
                 s.local_mtime_ns
-            ],
-        )?;
+            ])?;
         Ok(())
     }
 
     pub fn synced_forget(&self, drive: i64, remote_id: &str) -> Result<()> {
-        self.conn.execute(
-            "DELETE FROM synced WHERE drive_id = ?1 AND remote_id = ?2",
-            params![drive, remote_id],
-        )?;
+        self.conn
+            .prepare_cached("DELETE FROM synced WHERE drive_id = ?1 AND remote_id = ?2")?
+            .execute(params![drive, remote_id])?;
         Ok(())
     }
 

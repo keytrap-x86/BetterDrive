@@ -73,10 +73,10 @@ final class Item: NSObject, NSFileProviderItem {
         return caps
     }
 
+    private static let isoWithFractional = Date.ISO8601FormatStyle(includingFractionalSeconds: true)
+    private static let isoPlain = Date.ISO8601FormatStyle(includingFractionalSeconds: false)
+
     private static func parseDate(_ iso: String) -> Date? {
-        let withFraction = ISO8601DateFormatter()
-        withFraction.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        if let d = withFraction.date(from: iso) { return d }
-        return ISO8601DateFormatter().date(from: iso)
+        (try? isoWithFractional.parse(iso)) ?? (try? isoPlain.parse(iso))
     }
 }

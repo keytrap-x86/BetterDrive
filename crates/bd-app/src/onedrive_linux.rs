@@ -12,8 +12,6 @@ use crate::host::OneDriveFound;
 
 /// What was changed, kept to put it back.
 const UNDO_FILE: &str = "onedrive-stopped.json";
-/// The services the client's packages install for one person.
-const UNITS: [&str; 2] = ["onedrive.service", "onedrive@.service"];
 
 #[derive(Serialize, Deserialize)]
 struct Undo {
@@ -92,10 +90,28 @@ fn is_enabled(unit: &str) -> bool {
 }
 
 /// The client's service that runs or starts at sign-in, if any.
-fn unit() -> Option<(&'static str, bool, bool)> {
-    let unit = UNITS[0];
-    let (enabled, active) = (is_enabled(unit), is_active(unit));
-    (enabled || active).then_some((unit, enabled, active))
+fn unit() -> Option<(String, bool, bool)> {
+    let mut candidates = vec!["onedrive.service".to_owned()];
+    if let Ok(user) = std::env::var("USER") {
+        if !user.is_empty() && user.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.')) {
+            candidates.push(format!("onedrive@{user}.service"));
+        }
+    }
+    for candidate in candidates {
+        let (enabled, active) = (is_enabled(&candidate), is_active(&candidate));
+        if enabled || active {
+            return Some((candidate, enabled, active));
+        }
+    }
+    None
+}
+
+fn is_known_unit(name: &str) -> bool {
+    name == "onedrive.service"
+        || name
+            .strip_prefix("onedrive@")
+            .and_then(|s| s.strip_suffix(".service"))
+            .is_some_and(|u| !u.is_empty() && u.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.')))
 }
 
 pub fn find() -> Option<OneDriveFound> {
@@ -114,8 +130,8 @@ pub fn find() -> Option<OneDriveFound> {
         accounts: Vec::new(),
         folders: if folder.is_dir() { vec![folder] } else { Vec::new() },
         redirected: Vec::new(),
-        download_limit_kbps: config.rate_limit / 1024,
-        upload_limit_kbps: config.rate_limit / 1024,
+        download_limit_kbps: config.rate_limit.saturating_add(1023) / 1024,
+        upload_limit_kbps: config.rate_limit.saturating_add(1023) / 1024,
         exclude: config.exclude,
     })
 }
@@ -129,16 +145,15 @@ pub fn stop(data_dir: &Path) -> Result<(), String> {
     let Some((unit, enabled, active)) = unit() else {
         return Ok(());
     };
-    let undo = Undo {
-        unit: unit.to_owned(),
-        enabled,
-        active,
-    };
-    let note = serde_json::to_string(&undo).map_err(|e| e.to_string())?;
-    std::fs::write(data_dir.join(UNDO_FILE), note).map_err(|e| e.to_string())?;
-    systemctl(&["disable", "--now", unit]).ok_or("systemctl is not available")?;
-    if is_active(unit) {
-        return Err("the OneDrive service is still running".into());
+    systemctl(&["disable", "--now", &unit]).ok_or("systemctl is not available")?;
+    if is_active(&unit) {
+        return Err(rust_i18n::t!("error.onedrive_running").into_owned());
+    }
+    let undo_path = data_dir.join(UNDO_FILE);
+    if !undo_path.exists() {
+        let undo = Undo { unit, enabled, active };
+        let note = serde_json::to_string(&undo).map_err(|e| e.to_string())?;
+        std::fs::write(&undo_path, note).map_err(|e| e.to_string())?;
     }
     Ok(())
 }
@@ -148,7 +163,7 @@ pub fn restore(data_dir: &Path) -> Result<(), String> {
     let file = data_dir.join(UNDO_FILE);
     let text = std::fs::read_to_string(&file).map_err(|e| e.to_string())?;
     let undo: Undo = serde_json::from_str(&text).map_err(|e| e.to_string())?;
-    if !UNITS.contains(&undo.unit.as_str()) {
+    if !is_known_unit(&undo.unit) {
         return Err("unknown service".into());
     }
     if undo.enabled {

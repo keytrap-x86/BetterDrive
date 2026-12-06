@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main, prototype-coeur, "windows-*", "linux-*"]
+    branches: [main, "windows-*", "linux-*"]
     # A version tag also prepares the release (see the `release` job).
     tags: ["v*"]
   pull_request:
@@ -29,6 +29,9 @@ jobs:
       - name: FUSE
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y fuse3
+      - name: Lint
+        if: runner.os == 'Linux'
+        run: cargo clippy --workspace --exclude bd-app --all-targets -- -D warnings
       # The window (bd-app, GPUI) needs graphics libraries: it is built with
       # the app, not here.
       - run: cargo test --workspace --exclude bd-app
@@ -70,6 +73,9 @@ jobs:
           key: app-${{ matrix.arch }}
       - name: App and command-line tool
         run: cargo build --release --target ${{ matrix.target }} -p bd-app -p betterdrive
+      - name: Tests of the app
+        if: matrix.arch == 'x64'
+        run: cargo test --target ${{ matrix.target }} -p bd-app
       - name: Installer
         shell: pwsh
         run: |
@@ -128,6 +134,7 @@ jobs:
         run: cargo test -p bd-app
       - name: Debian package
         run: |
+          rm -f target/debian/*.deb
           cargo install cargo-deb --locked
           cargo deb -p bd-app --no-build
       - name: Archive, and the names of the release
