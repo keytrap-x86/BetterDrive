@@ -511,13 +511,23 @@ impl MainView {
                 ));
             }
             v_flex().gap_3().child(step(2)).child(list).child(
-                h_flex().justify_end().child(
-                    Button::new("setup-finish")
-                        .primary()
-                        .label(text(t!("setup.finish")))
-                        .disabled(busy)
-                        .on_click(cx.listener(|this, _, _, cx| this.state.update(cx, |s, cx| s.finish_setup(cx)))),
-                ),
+                h_flex()
+                    .w_full()
+                    .gap_4()
+                    .items_center()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .children(detail(text(t!("setup.start_detail")), palette.muted)),
+                    )
+                    .child(
+                        Button::new("setup-finish")
+                            .primary()
+                            .label(text(t!("setup.finish")))
+                            .disabled(busy)
+                            .on_click(cx.listener(|this, _, _, cx| this.state.update(cx, |s, cx| s.finish_setup(cx)))),
+                    ),
             )
         };
 

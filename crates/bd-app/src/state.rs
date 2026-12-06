@@ -201,6 +201,20 @@ fn now() -> SharedString {
     chrono::Local::now().format("%H:%M:%S").to_string().into()
 }
 
+/// 12345 → "12,345" in English, "12 345" in French.
+fn group_thousands(n: u64) -> String {
+    let separator = t!("number.thousands");
+    let digits = n.to_string();
+    let mut out = String::new();
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i) % 3 == 0 {
+            out.push_str(&separator);
+        }
+        out.push(c);
+    }
+    out
+}
+
 /// Reads OneDrive again and returns (items, deletions).
 fn read_remote(bridge: &Bridge, host: &dyn Host) -> Result<(u64, u64), String> {
     let reply = call(bridge, "refresh", json!({}))?;
@@ -573,6 +587,39 @@ impl AppState {
         .detach();
     }
 
+    /// Shows how many items the read in progress has received, until it ends.
+    fn watch_read(&self, first: bool, cx: &mut Context<Self>) {
+        let Some(bridge) = self.bridge.clone() else {
+            return;
+        };
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| loop {
+            cx.background_executor().timer(Duration::from_millis(400)).await;
+            let going = this.update(cx, |this, cx| {
+                if !this.busy {
+                    return false;
+                }
+                let items = call(&bridge, "progress", json!({}))
+                    .ok()
+                    .and_then(|reply| reply["reading"].as_u64())
+                    .unwrap_or(0);
+                if items > 0 {
+                    let items = group_thousands(items);
+                    this.status = Status::info(if first {
+                        t!("status.first_read_progress", items = items)
+                    } else {
+                        t!("status.reading_progress", items = items)
+                    });
+                    cx.notify();
+                }
+                true
+            });
+            if !matches!(going, Ok(true)) {
+                break;
+            }
+        })
+        .detach();
+    }
+
     /// Device-code sign-in: the Microsoft page opens and the person types the code shown.
     pub fn sign_in(&mut self, cx: &mut Context<Self>) {
         let client_id = self.host.client_id();
@@ -596,7 +643,7 @@ impl AppState {
             let begin = cx
                 .background_spawn(async move { call(&engine, "login_begin", json!({ "client_id": client_id })) })
                 .await;
-            let outcome: Result<(u64, u64), String> = match begin {
+            let outcome: Result<Option<(u64, u64)>, String> = match begin {
                 Err(e) => Err(e),
                 Ok(begin) => {
                     let code = begin["code"].as_str().unwrap_or("").to_string();
@@ -617,15 +664,28 @@ impl AppState {
                     match finish {
                         Err(e) => Err(e),
                         Ok(_) => {
-                            let _ = this.update(cx, |this, cx| {
-                                this.login_code = None;
-                                this.signed_in = true;
-                                this.status = Status::info(t!("status.first_read"));
-                                cx.notify();
-                            });
-                            let engine = bridge.clone();
-                            cx.background_spawn(async move { read_remote(&engine, host.as_ref()) })
-                                .await
+                            // During the first-run setup nothing is read yet:
+                            // the person starts the first sync themselves.
+                            let read_now = this
+                                .update(cx, |this, cx| {
+                                    this.login_code = None;
+                                    this.signed_in = true;
+                                    let read_now = this.settings.onboarded;
+                                    if read_now {
+                                        this.status = Status::info(t!("status.first_read"));
+                                        this.watch_read(true, cx);
+                                    }
+                                    cx.notify();
+                                    read_now
+                                })
+                                .unwrap_or(false);
+                            if read_now {
+                                let engine = bridge.clone();
+                                cx.background_spawn(async move { read_remote(&engine, host.as_ref()).map(Some) })
+                                    .await
+                            } else {
+                                Ok(None)
+                            }
                         }
                     }
                 }
@@ -634,7 +694,8 @@ impl AppState {
                 this.busy = false;
                 this.login_code = None;
                 this.status = match outcome {
-                    Ok(read) => Status::info(t!("status.signed_in", summary = read_summary(read))),
+                    Ok(Some(read)) => Status::info(t!("status.signed_in", summary = read_summary(read))),
+                    Ok(None) => Status::info(t!("status.connected")),
                     Err(e) => Status::error(e),
                 };
                 this.load_account(cx);
@@ -871,11 +932,16 @@ impl AppState {
         let choices = self.setup;
         let found = self.onedrive.clone();
         let mut prefs = self.prefs.clone();
+        if !self.busy {
+            self.watch_read(false, cx);
+        }
         self.run(
-            t!("status.setting_up").into_owned(),
+            t!("status.reading").into_owned(),
             cx,
             move |bridge, host| {
                 let bridge = engine(bridge)?;
+                // The first sync: the list of files is read before the folder appears.
+                call(&bridge, "refresh", json!({}))?;
                 if let (true, Some(found)) = (choices.import_settings, &found) {
                     if found.download_limit_kbps > 0 {
                         prefs.download_limit_kbps = found.download_limit_kbps;
@@ -971,6 +1037,9 @@ impl AppState {
     }
 
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
+        if !self.busy {
+            self.watch_read(false, cx);
+        }
         self.run(
             t!("status.reading").into_owned(),
             cx,

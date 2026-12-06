@@ -12,6 +12,7 @@
 //! - `status`                        → {signedIn, ready}
 //! - `login_begin` {client_id}       → {uri, code, expiresIn}: code to type in the browser
 //! - `login_finish`                  → waits for the confirmation (network, up to 15 min); {owner, kind}
+//! - `progress`                      → {reading}: items received by the read in progress, 0 when idle
 //! - `refresh`  {min_interval?}      → reads the delta feed (network); {pages, upserted, deleted, anchor},
 //!   or {skipped: true} if a read happened less than `min_interval` seconds ago
 //! - `fetch`    {id, dest}           → downloads the content into the file `dest` (network)
@@ -59,6 +60,8 @@ pub struct Bridge {
     data_dir: PathBuf,
     /// Microsoft refused the stored sign-in: the person must sign in again.
     needs_sign_in: std::sync::atomic::AtomicBool,
+    /// Items received so far by the read of OneDrive in progress; 0 when idle.
+    reading: std::sync::atomic::AtomicU64,
 }
 
 /// The database is open; the account may not be known yet.
@@ -126,6 +129,8 @@ enum Request {
     },
     #[serde(rename = "login_finish")]
     LoginFinish,
+    /// How far the read in progress is. Answered without waiting for it.
+    Progress,
     Refresh {
         /// Do nothing if a read (by this process or another) happened less than this many seconds ago.
         min_interval: Option<u64>,
@@ -237,6 +242,7 @@ impl Bridge {
             pending_login: Mutex::new(None),
             data_dir: data_dir.to_owned(),
             needs_sign_in: std::sync::atomic::AtomicBool::new(false),
+            reading: std::sync::atomic::AtomicU64::new(0),
         })
     }
 
@@ -301,6 +307,10 @@ impl Bridge {
                 return Ok(json!(*after));
             }
             Request::Account { cached } => return self.account(cached),
+            Request::Progress => {
+                let reading = self.reading.load(std::sync::atomic::Ordering::Relaxed);
+                return Ok(json!({ "reading": reading }));
+            }
             Request::LatestRelease { repo } => return self.latest_release(&repo),
             _ => {}
         }
@@ -318,6 +328,7 @@ impl Bridge {
             | Request::Prefs
             | Request::SetPrefs { .. }
             | Request::LatestRelease { .. }
+            | Request::Progress
             | Request::Account { .. } => {
                 unreachable!("handled above")
             }
@@ -434,25 +445,27 @@ impl Bridge {
                 let Inner::Ready { provider, drive } = &mut *inner else {
                     return Err(Failure::new("not_signed_in", "no account signed in"));
                 };
-                let scan = self
-                    .runtime
-                    .block_on(bd_sync::observe_remote(
-                        &mut graph,
-                        provider.store_mut(),
-                        *drive,
-                        |_| {},
-                    ))
-                    .map_err(|e| {
-                        // A sign-in Microsoft no longer accepts is not a network problem.
-                        if let bd_sync::SyncError::Graph(bd_graph::GraphError::Auth(
-                            bd_auth::AuthError::Rejected { .. } | bd_auth::AuthError::NotLoggedIn,
-                        )) = &e
-                        {
-                            self.needs_sign_in.store(true, std::sync::atomic::Ordering::Relaxed);
-                            return Failure::new("not_signed_in", e);
-                        }
-                        Failure::new("network", e)
-                    })?;
+                let scan = self.runtime.block_on(bd_sync::observe_remote(
+                    &mut graph,
+                    provider.store_mut(),
+                    *drive,
+                    |scan| {
+                        self.reading
+                            .store(scan.upserted + scan.deleted, std::sync::atomic::Ordering::Relaxed);
+                    },
+                ));
+                self.reading.store(0, std::sync::atomic::Ordering::Relaxed);
+                let scan = scan.map_err(|e| {
+                    // A sign-in Microsoft no longer accepts is not a network problem.
+                    if let bd_sync::SyncError::Graph(bd_graph::GraphError::Auth(
+                        bd_auth::AuthError::Rejected { .. } | bd_auth::AuthError::NotLoggedIn,
+                    )) = &e
+                    {
+                        self.needs_sign_in.store(true, std::sync::atomic::Ordering::Relaxed);
+                        return Failure::new("not_signed_in", e);
+                    }
+                    Failure::new("network", e)
+                })?;
                 let anchor = provider.anchor().map_err(provider_failure)?;
                 Ok(json!({ "pages": scan.pages, "upserted": scan.upserted, "deleted": scan.deleted, "anchor": anchor }))
             }
@@ -1089,6 +1102,8 @@ mod tests {
         let b = Bridge::open(dir.path()).unwrap();
         assert_eq!(ask(&b, json!({"op": "inexistant"}))["code"], "bad_request");
         assert_eq!(ask(&b, json!({"op": "refresh"}))["code"], "not_signed_in");
+        // No read in progress.
+        assert_eq!(ask(&b, json!({"op": "progress"}))["ok"]["reading"], 0);
         // A very recent read (even a failed one): the next is skipped if asked.
         assert_eq!(
             ask(&b, json!({"op": "refresh", "min_interval": 60}))["ok"]["skipped"],
