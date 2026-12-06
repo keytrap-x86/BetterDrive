@@ -106,6 +106,9 @@ pub trait Host: Send + Sync + 'static {
     fn find_onedrive(&self) -> Option<OneDriveFound> {
         None
     }
+    /// Makes BetterDrive the app that the "Sync" button of a SharePoint
+    /// library opens, where the system lets an app say so itself.
+    fn take_sync_links(&self) {}
     /// Quits OneDrive and keeps it from starting at sign-in. It stays
     /// installed, and what is needed to undo this is kept.
     fn stop_onedrive(&self) -> Result<(), String> {

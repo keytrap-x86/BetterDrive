@@ -98,6 +98,140 @@ impl Accounts {
         Ok(())
     }
 
+    /// The app's data folder.
+    pub fn root(&self) -> Option<std::path::PathBuf> {
+        self.host.data_dir().ok()
+    }
+
+    /// The "Sync" button of a SharePoint library was pressed: adds the
+    /// library, read as the account the link names, with its own folder.
+    pub fn open_link(&mut self, link: &str, cx: &mut Context<Self>) {
+        use bd_ffi::library;
+        use rust_i18n::t;
+
+        let shown = self.shown();
+        let Some(link) = library::parse(link) else {
+            shown.update(cx, |state, cx| {
+                state.report(Err(t!("library.bad_link").into_owned()), cx)
+            });
+            return;
+        };
+        let Some(root) = self.root() else { return };
+        let dir_of = |state: &Entity<AppState>, cx: &Context<Self>| state.read(cx).host.data_dir().ok();
+        // Already here: shown again.
+        if let Some(dir) = library::find(&root, &link.list_id) {
+            if let Some(index) = self
+                .list
+                .iter()
+                .position(|state| dir_of(state, cx).as_ref() == Some(&dir))
+            {
+                self.current = index;
+                cx.notify();
+                let told = t!("library.already", name = link.title()).into_owned();
+                self.shown().update(cx, |state, cx| state.report(Ok(told), cx));
+                return;
+            }
+        }
+        if !self.can_add() {
+            shown.update(cx, |state, cx| {
+                state.report(Err(t!("error.not_on_this_system").into_owned()), cx)
+            });
+            return;
+        }
+        // The account the browser used; failing that, the first one signed in.
+        let accounts: Vec<_> = self
+            .list
+            .iter()
+            .filter(|state| state.read(cx).signed_in)
+            .filter_map(|state| {
+                let dir = dir_of(state, cx)?;
+                let account = state.read(cx);
+                let email = account
+                    .account
+                    .as_ref()
+                    .map(|a| a.email.to_lowercase())
+                    .unwrap_or_default();
+                let personal = account.account.as_ref().is_some_and(|a| a.personal);
+                Some((dir, email, personal, account.bridge()?))
+            })
+            .filter(|(dir, ..)| library::load(dir).is_none())
+            .collect();
+        let chosen = accounts
+            .iter()
+            .find(|(_, email, ..)| !link.email.is_empty() && *email == link.email)
+            .or_else(|| accounts.iter().find(|(_, _, personal, _)| !personal))
+            .cloned();
+        let wanted = if link.email.is_empty() {
+            link.host.clone()
+        } else {
+            link.email.clone()
+        };
+        let Some((source, email, _, bridge)) = chosen else {
+            let told = t!("library.no_account", account = wanted).into_owned();
+            shown.update(cx, |state, cx| state.report(Err(told), cx));
+            return;
+        };
+        let title = link.title();
+        let looking = t!("library.looking", name = title.clone()).into_owned();
+        shown.update(cx, |state, cx| state.report(Ok(looking), cx));
+        let address = format!(
+            "odopen://sync?siteId={}&webId={}&listId={}&webUrl={}",
+            link.site_id, link.web_id, link.list_id, link.web_url
+        );
+        cx.spawn(
+            async move |this: gpui_kit::WeakEntity<Self>, cx: &mut gpui_kit::AsyncApp| {
+                let found = cx
+                    .background_spawn(async move {
+                        crate::state::call(&bridge, "library_drive", serde_json::json!({ "link": address }))
+                    })
+                    .await;
+                let _ = this.update(cx, |this, cx| {
+                    let drive = found.and_then(|reply| {
+                        reply["driveId"]
+                            .as_str()
+                            .filter(|id| !id.is_empty())
+                            .map(str::to_owned)
+                            .ok_or_else(|| t!("library.not_found").into_owned())
+                    });
+                    let added = drive
+                        .map_err(|reason| {
+                            t!("library.no_access", account = email.clone(), reason = reason).into_owned()
+                        })
+                        .and_then(|drive_id| {
+                            let library = library::Library {
+                                drive_id,
+                                list_id: link.list_id.clone(),
+                                title: title.clone(),
+                                web_url: link.web_url.clone(),
+                                email: email.clone(),
+                            };
+                            let dir = library::create(&root, &source, &library)?;
+                            match this.host.for_account(&dir) {
+                                Some(host) => Ok(host),
+                                None => {
+                                    let _ = bd_ffi::profiles::remove(&dir);
+                                    Err(t!("error.not_on_this_system").into_owned())
+                                }
+                            }
+                        });
+                    match added {
+                        Ok(host) => {
+                            // Named like the library; the person can change it before syncing.
+                            let _ = host.set_folder_name(&title);
+                            this.list.push(cx.new(|cx| AppState::new(host, cx)));
+                            this.current = this.list.len() - 1;
+                            let told = t!("library.added", name = title).into_owned();
+                            this.shown().update(cx, |state, cx| state.report(Ok(told), cx));
+                        }
+                        Err(e) => this.shown().update(cx, |state, cx| state.report(Err(e), cx)),
+                    }
+                    cx.notify();
+                });
+            },
+        )
+        .detach();
+    }
+
     /// Takes a further account out of the window and forgets its data. The
     /// caller has already removed its folder and signed it out.
     pub fn forget(&mut self, index: usize, cx: &mut Context<Self>) {

@@ -6,6 +6,8 @@ mod accounts;
 mod explorer_win;
 mod host;
 mod i18n;
+#[cfg(windows)]
+mod links_win;
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(all(target_os = "macos", feature = "mac-host"))]
@@ -61,6 +63,7 @@ pub const CLIENT_ID: &str = "d44c265c-4977-4f6f-8a7f-c953f443fa88";
 /// `Err(true)`: BetterDrive already runs and was asked to show its window.
 #[cfg(windows)]
 pub fn system_host() -> Result<Arc<dyn Host>, bool> {
+    leave_link();
     if !windows::claim_single_instance() {
         return Err(true);
     }
@@ -72,12 +75,34 @@ pub fn system_host() -> Result<Arc<dyn Host>, bool> {
 
 #[cfg(target_os = "linux")]
 pub fn system_host() -> Result<Arc<dyn Host>, bool> {
+    leave_link();
     if !linux::claim_single_instance() {
         return Err(true);
     }
     match linux::LinuxHost::new() {
         Ok(host) => Ok(host),
         Err(_) => Err(false),
+    }
+}
+
+/// A "Sync" link of a SharePoint library given to this copy of the app is
+/// left in the data folder: the copy that runs (this one, or the one that
+/// is asked to show its window) picks it up.
+#[cfg(any(windows, target_os = "linux"))]
+fn leave_link() {
+    let link = std::env::args().skip(1).find(|arg| bd_ffi::library::is_link(arg));
+    if let (Some(link), Some(root)) = (link, dirs::data_local_dir()) {
+        bd_ffi::library::leave(&root.join("BetterDrive"), &link);
+    }
+}
+
+/// Adds the library of a "Sync" link left for the app, if there is one.
+fn take_link(cx: &mut App) {
+    let accounts = cx.global::<Shell>().accounts.clone();
+    let link = accounts.read(cx).root().and_then(|root| bd_ffi::library::take(&root));
+    if let Some(link) = link {
+        show_window(cx);
+        accounts.update(cx, |accounts, cx| accounts.open_link(&link, cx));
     }
 }
 
@@ -97,6 +122,7 @@ pub fn run_helper() -> bool {
                 println!("{bytes}");
             }
         }
+        links_win::RELEASE_FLAG => links_win::release(),
         explorer_win::COPY_LINK_FLAG | explorer_win::VIEW_ONLINE_FLAG => {
             if let Some(item) = target {
                 explorer_win::run(&flag, &item);
@@ -248,7 +274,10 @@ pub fn run(host: Arc<dyn Host>, demo: bool) {
         cx.spawn(async move |cx: &mut AsyncApp| {
             while let Some(command) = receiver.next().await {
                 let _ = cx.update(|cx| match command {
-                    Command::ShowWindow => show_window(cx),
+                    Command::ShowWindow => {
+                        show_window(cx);
+                        take_link(cx);
+                    }
                     Command::Refresh => {
                         let states = cx.global::<Shell>().accounts.read(cx).list.clone();
                         for state in states {
@@ -292,8 +321,22 @@ pub fn run(host: Arc<dyn Host>, demo: bool) {
         })
         .detach();
         host.clone().ready();
+        // Once set up, BetterDrive is what the "Sync" button of a library opens.
+        if !demo
+            && cx
+                .global::<Shell>()
+                .accounts
+                .read(cx)
+                .first()
+                .read(cx)
+                .settings
+                .onboarded
+        {
+            host.take_sync_links();
+        }
         if !started_in_background() {
             show_window(cx);
         }
+        take_link(cx);
     });
 }

@@ -544,6 +544,11 @@ fn prepare(config: &Config) -> Result<(Arc<Drive>, Mounted, Store, GraphClient, 
     };
     let auth = Arc::new(Authenticator::new(&config.data_dir.join("token.json")));
     let graph = GraphClient::new(auth).map_err(|e| e.to_string())?;
+    // A SharePoint library is another drive than the account's own.
+    let graph = match bd_ffi::library::load(&config.data_dir) {
+        Some(library) => graph.for_drive(library.drive_id),
+        None => graph,
+    };
     std::fs::create_dir_all(&config.folder).map_err(|e| format!("creating {}: {e}", config.folder.display()))?;
     let drive = Arc::new(Drive {
         provider: Mutex::new(provider),

@@ -270,10 +270,15 @@ impl Host for WindowsHost {
     fn find_onedrive(&self) -> Option<OneDriveFound> {
         crate::onedrive_win::find()
     }
+    fn take_sync_links(&self) {
+        crate::links_win::take();
+    }
     fn stop_onedrive(&self) -> Result<(), String> {
         crate::onedrive_win::stop(&self.data_dir)
     }
     fn restore_onedrive(&self) -> Result<(), String> {
+        // OneDrive is back: its "Sync" links are its own again.
+        crate::links_win::release();
         crate::onedrive_win::restore(&self.data_dir)
     }
     fn onedrive_stopped(&self) -> bool {

@@ -299,6 +299,32 @@ impl GraphClient {
     }
 
     /// The address of an item on the OneDrive website.
+    /// The drive of a SharePoint library, from the ids its "Sync" link gives.
+    pub async fn library_drive(&self, host: &str, site_id: &str, web_id: &str, list_id: &str) -> Result<String> {
+        let site = format!("{}/sites/{host},{site_id},{web_id}", self.base);
+        let direct = self.get(&format!("{site}/lists/{list_id}/drive?$select=id")).await;
+        if let Ok(body) = &direct {
+            let v: serde_json::Value = serde_json::from_slice(body)?;
+            if let Some(id) = v["id"].as_str().filter(|id| !id.is_empty()) {
+                return Ok(id.to_owned());
+            }
+        }
+        // Some sites only answer through the list of their libraries.
+        let body = self.get(&format!("{site}/drives?$select=id,sharePointIds")).await?;
+        let v: serde_json::Value = serde_json::from_slice(&body)?;
+        let found = v["value"].as_array().into_iter().flatten().find_map(|drive| {
+            let list = drive["sharePointIds"]["listId"].as_str()?;
+            list.trim_matches(|c| c == '{' || c == '}')
+                .eq_ignore_ascii_case(list_id)
+                .then(|| drive["id"].as_str().map(str::to_owned))?
+        });
+        match (found, direct) {
+            (Some(id), _) => Ok(id),
+            (None, Err(e)) => Err(e),
+            (None, Ok(_)) => Ok(String::new()),
+        }
+    }
+
     pub async fn web_url(&self, id: &str) -> Result<String> {
         let body = self.get(&format!("{}?$select=webUrl", self.item_url(id))).await?;
         let v: serde_json::Value = serde_json::from_slice(&body)?;

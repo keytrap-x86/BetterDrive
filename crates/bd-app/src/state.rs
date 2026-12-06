@@ -174,6 +174,8 @@ pub struct AppState {
     pub data_path: SharedString,
     /// A further account: the app-wide choices are made with the first one.
     pub secondary: bool,
+    /// A SharePoint library rather than a OneDrive.
+    pub library: bool,
     /// The account was just unlinked from this computer.
     pub unlinked: bool,
     pub file_manager: &'static str,
@@ -196,7 +198,7 @@ pub struct AppState {
 }
 
 /// Calls the engine and returns the value of `ok`.
-fn call(bridge: &Bridge, op: &str, mut params: Value) -> Result<Value, String> {
+pub(crate) fn call(bridge: &Bridge, op: &str, mut params: Value) -> Result<Value, String> {
     params["op"] = json!(op);
     let reply: Value = serde_json::from_str(&bridge.call(&params.to_string())).map_err(|e| e.to_string())?;
     match reply.get("error").and_then(Value::as_str) {
@@ -227,6 +229,7 @@ fn refuse_duplicate(bridge: &Bridge) -> Result<(), String> {
             .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
             .is_some_and(|other| other["email"].as_str().unwrap_or_default().to_lowercase() == email)
             && dir.join("token.json").exists()
+            && bd_ffi::library::load(dir).is_none()
     };
     let twice = !email.is_empty()
         && bd_ffi::profiles::all(&bd_ffi::profiles::shared_dir(&own))
@@ -381,6 +384,10 @@ impl AppState {
             version: host.version().into(),
             data_path: data_path.into(),
             secondary,
+            library: host
+                .data_dir()
+                .ok()
+                .is_some_and(|dir| bd_ffi::library::load(&dir).is_some()),
             unlinked: false,
             file_manager: host.file_manager(),
             account: None,
@@ -569,6 +576,7 @@ impl AppState {
             version: host.version().into(),
             data_path: "~/Library/Group Containers/…/BetterDrive".into(),
             secondary: second,
+            library: false,
             unlinked: false,
             file_manager: host.file_manager(),
             account: Some(Account {
@@ -1159,6 +1167,9 @@ impl AppState {
                 this.onedrive_stopped = this.host.onedrive_stopped();
                 this.settings.onboarded = true;
                 this.settings.save();
+                if !this.secondary {
+                    this.host.take_sync_links();
+                }
                 t!("status.setup_done").into_owned()
             },
         );
@@ -1172,6 +1183,19 @@ impl AppState {
     }
 
     /// Says what a file's menu did, for a few seconds.
+    pub(crate) fn bridge(&self) -> Option<Arc<Bridge>> {
+        self.bridge.clone()
+    }
+
+    /// Shows the outcome of something asked from outside the window.
+    pub(crate) fn report(&mut self, outcome: Result<String, String>, cx: &mut Context<Self>) {
+        self.status = match outcome {
+            Ok(text) => Status::info(text),
+            Err(e) => Status::error(e),
+        };
+        cx.notify();
+    }
+
     fn tell(&mut self, notice: Status, cx: &mut Context<Self>) {
         let text = notice.text.clone();
         self.notice = Some(notice);

@@ -73,8 +73,9 @@ independent open-source project, not affiliated with Microsoft.
 | Code signing | Not signed yet | Developer ID, notarised | Not applicable |
 
 Not there yet: writing anywhere on the drive without choosing a folder,
-SharePoint libraries and shared folders, sharing dialog, Office co-authoring
-handoff, `odopen://` links.
+shared folders, sharing dialog, Office co-authoring handoff. SharePoint
+libraries: the "Sync" button of a library adds it with its own folder on
+Windows and Linux (not on the Mac yet).
 
 What has been verified so far:
 

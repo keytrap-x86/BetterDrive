@@ -292,3 +292,13 @@ accounts:
   add: "Ajouter un compte"
   new: "Nouveau compte"
   cancel_add: "Annuler l’ajout de ce compte"
+library:
+  add: "Ajouter une bibliothèque"
+  cancel_add: "Annuler l’ajout de cette bibliothèque"
+  bad_link: "ce lien de synchronisation est illisible"
+  already: "%{name} est déjà sur cet ordinateur"
+  looking: "Recherche de %{name}…"
+  added: "%{name} ajoutée : choisissez son dossier et lancez la synchronisation"
+  no_account: "Ajoutez d'abord le compte %{account} dans BetterDrive, puis cliquez de nouveau sur Synchroniser sur le site"
+  no_access: "%{account} ne peut pas ouvrir cette bibliothèque (%{reason})"
+  not_found: "bibliothèque introuvable"

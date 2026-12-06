@@ -292,6 +292,15 @@ impl Host for LinuxHost {
     fn find_onedrive(&self) -> Option<OneDriveFound> {
         crate::onedrive_linux::find()
     }
+    fn take_sync_links(&self) {
+        // Best effort: the desktop file says BetterDrive opens these links;
+        // this makes it the one chosen when another app says so too.
+        let _ = std::process::Command::new("xdg-mime")
+            .args(["default", "betterdrive.desktop", "x-scheme-handler/odopen"])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+    }
     fn stop_onedrive(&self) -> Result<(), String> {
         crate::onedrive_linux::stop(&self.data_dir)
     }

@@ -499,6 +499,7 @@ impl MainView {
         let signed_in = state.signed_in;
         let found = state.onedrive.clone();
         let choices = state.setup;
+        let library = state.library;
         let secondary = state.secondary;
         let nameable = state.folder_name.is_some();
         let file_manager = state.file_manager;
@@ -711,7 +712,9 @@ impl MainView {
                             div()
                                 .text_xl()
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .child(text(if secondary {
+                                .child(text(if library {
+                                    t!("library.add")
+                                } else if secondary {
                                     t!("accounts.add")
                                 } else {
                                     t!("setup.title")
@@ -726,7 +729,11 @@ impl MainView {
                                 Button::new("setup-cancel")
                                     .ghost()
                                     .small()
-                                    .label(text(t!("accounts.cancel_add")))
+                                    .label(text(if library {
+                                        t!("library.cancel_add")
+                                    } else {
+                                        t!("accounts.cancel_add")
+                                    }))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         // Signed in or not, nothing of it is kept.
                                         this.accounts.update(cx, |accounts, cx| {

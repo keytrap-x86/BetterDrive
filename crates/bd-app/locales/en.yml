@@ -292,3 +292,13 @@ accounts:
   add: "Add an account"
   new: "New account"
   cancel_add: "Cancel adding this account"
+library:
+  add: "Add a library"
+  cancel_add: "Cancel adding this library"
+  bad_link: "this sync link cannot be read"
+  already: "%{name} is already on this computer"
+  looking: "Looking for %{name}…"
+  added: "%{name} added: choose its folder and start syncing"
+  no_account: "Add the account %{account} in BetterDrive first, then press Sync again on the site"
+  no_access: "%{account} cannot open this library (%{reason})"
+  not_found: "the library was not found"

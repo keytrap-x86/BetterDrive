@@ -91,6 +91,8 @@ Root: HKCU; Subkey: "Software\Classes\Directory\shell\BetterDrive.ViewOnline"; F
 Filename: "{app}\BetterDrive.exe"; Description: "{cm:LaunchProgram,BetterDrive}"; Flags: nowait postinstall
 
 [UninstallRun]
+; SharePoint's "Sync" links go back to the program that had them before.
+Filename: "{app}\BetterDrive.exe"; Parameters: "--release-links"; Flags: runhidden; RunOnceId: "ReleaseLinks"
 ; Removes the folder's registration with Windows. Files already downloaded
 ; stay as ordinary files; nothing changes on OneDrive.
 Filename: "{app}\betterdrive-cli.exe"; Parameters: "unmount"; Flags: runhidden; RunOnceId: "Unmount"

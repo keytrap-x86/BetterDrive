@@ -22,6 +22,7 @@
 //! everywhere as long as no write folder is chosen.
 //! - `write_scope`                   → {id, path} or null
 //! - `web_url`  {path}              → {url}: the item on the OneDrive website
+//! - `library_drive` {link}       → {driveId}: the drive of the library a SharePoint "Sync" link names
 //! - `share_link` {path}            → {url, scope}: a view-only link (organization on a work account)
 //! - `set_write_scope` {path?}       → chooses the write folder by its path; without a path, read-only
 //! - `create_folder` {parent, name}  → created item
@@ -32,6 +33,7 @@
 //! - `refusals`                      → the last 50 refused writes [{when, action, what, code, reason}]
 //! - `clear_refusals`                → empties that journal
 
+pub mod library;
 pub mod prefs;
 pub mod profiles;
 pub mod write;
@@ -190,6 +192,11 @@ enum Request {
     WebUrl {
         path: String,
     },
+    /// The drive of the SharePoint library a "Sync" link names, as this account sees it.
+    #[serde(rename = "library_drive")]
+    LibraryDrive {
+        link: String,
+    },
     /// A view-only sharing link for an item, by its path.
     #[serde(rename = "share_link")]
     ShareLink {
@@ -341,6 +348,19 @@ impl Bridge {
                     .map_err(|e| Failure::new("network", e))?;
                 return Ok(json!({ "url": url }));
             }
+            Request::LibraryDrive { link } => {
+                let link = library::parse(&link).ok_or_else(|| Failure::new("bad_request", "not a sync link"))?;
+                // Asked as the account itself, whatever drive this folder serves.
+                let graph = GraphClient::new(self.auth.clone()).map_err(|e| Failure::new("internal", e))?;
+                if !self.auth.is_logged_in() {
+                    return Err(Failure::new("not_signed_in", "no account signed in"));
+                }
+                let drive = self
+                    .runtime
+                    .block_on(graph.library_drive(&link.host, &link.site_id, &link.web_id, &link.list_id))
+                    .map_err(|e| Failure::new("network", e))?;
+                return Ok(json!({ "driveId": drive }));
+            }
             Request::ShareLink { path } => {
                 // View-only links may be made for any item (the person's choice):
                 // they are created on a click, one item at a time.
@@ -379,6 +399,7 @@ impl Bridge {
             | Request::LatestRelease { .. }
             | Request::WebUrl { .. }
             | Request::ShareLink { .. }
+            | Request::LibraryDrive { .. }
             | Request::Progress
             | Request::Account { .. } => {
                 unreachable!("handled above")
@@ -890,9 +911,16 @@ impl Bridge {
         let graph = self.graph()?;
         match self.runtime.block_on(graph.account_info()) {
             Ok(info) => {
+                // A library has no owner of its own: it is shown by its title
+                // and the account it is read as.
+                let library = library::load(&self.data_dir);
+                let (name, email) = match library {
+                    Some(library) => (library.title, library.email),
+                    None => (info.name, info.email),
+                };
                 let value = json!({
-                    "name": info.name,
-                    "email": info.email,
+                    "name": name,
+                    "email": email,
                     "driveType": info.drive_type,
                     "quotaTotal": info.quota_total,
                     "quotaUsed": info.quota_used,
@@ -912,7 +940,11 @@ impl Bridge {
                 "aucun jeton : lancer `betterdrive login`",
             ));
         }
-        GraphClient::new(self.auth.clone()).map_err(|e| Failure::new("internal", e))
+        let graph = GraphClient::new(self.auth.clone()).map_err(|e| Failure::new("internal", e))?;
+        Ok(match library::load(&self.data_dir) {
+            Some(library) => graph.for_drive(library.drive_id),
+            None => graph,
+        })
     }
 }
 
