@@ -168,6 +168,10 @@ pub struct AppState {
     pub folder_enabled: Option<bool>,
     /// The folder's name in the file manager; `None` where it cannot be chosen.
     pub folder_name: Option<SharedString>,
+    /// The folder that holds it, where it can be chosen.
+    pub folder_place: Option<SharedString>,
+    /// The place was changed during this setup: the name is checked there.
+    place_changed: bool,
     pub launch_at_login: bool,
     pub updates_available: bool,
     pub version: SharedString,
@@ -209,6 +213,13 @@ pub(crate) fn call(bridge: &Bridge, op: &str, mut params: Value) -> Result<Value
 
 fn engine(bridge: Option<Arc<Bridge>>) -> Result<Arc<Bridge>, String> {
     bridge.ok_or_else(|| t!("error.engine_unavailable").into_owned())
+}
+
+/// The folder that holds the account's folder, as text.
+fn place_of(host: &dyn Host) -> Option<SharedString> {
+    host.folder_name()?;
+    let folder = host.folder_path()?;
+    Some(folder.parent()?.display().to_string().into())
 }
 
 fn now() -> SharedString {
@@ -379,6 +390,8 @@ impl AppState {
             activity: bd_activity::snapshot(),
             folder_enabled: host.folder_enabled(),
             folder_name: host.folder_name().map(Into::into),
+            folder_place: place_of(host.as_ref()),
+            place_changed: false,
             launch_at_login: host.launch_at_login(),
             updates_available: host.updates_available(),
             version: host.version().into(),
@@ -410,6 +423,20 @@ impl AppState {
                 .ok()
                 .as_ref()
                 .and_then(Account::from_json);
+        }
+        // A library added by version 0.1.2 next to the OneDrive of the same
+        // account was taken for a folder already shown: it never got its
+        // name nor its setup. It is set up now.
+        if this.library && this.settings.onboarded && this.folder_enabled == Some(false) {
+            let dir = this.host.data_dir().ok();
+            let unnamed = dir.as_ref().is_some_and(|dir| !dir.join("folder-name").exists());
+            if let (true, Some(library)) = (unnamed, dir.and_then(|dir| bd_ffi::library::load(&dir))) {
+                let _ = this.host.set_folder_name(&library.title);
+                this.folder_name = this.host.folder_name().map(Into::into);
+                this.folder_place = place_of(this.host.as_ref());
+                this.settings.onboarded = false;
+                this.settings.save();
+            }
         }
         // Someone who already uses the app is not asked to set it up again.
         if !this.settings.onboarded && this.folder_enabled == Some(true) {
@@ -568,6 +595,8 @@ impl AppState {
             frees_files: host.frees_files(),
             activity: demo_activity(),
             folder_enabled: Some(true),
+            folder_place: None,
+            place_changed: false,
             folder_name: host
                 .folder_name()
                 .map(|name| if second { "Contoso".into() } else { name.into() }),
@@ -716,7 +745,8 @@ impl AppState {
     }
 
     fn auto_refresh_job(&self) -> Option<(Arc<Bridge>, Arc<dyn Host>)> {
-        if !self.signed_in || self.busy || self.prefs.paused {
+        // Nothing is read before the person starts the first sync.
+        if !self.signed_in || self.busy || self.prefs.paused || !self.settings.onboarded {
             return None;
         }
         Some((self.bridge.clone()?, self.host.clone()))
@@ -1113,6 +1143,7 @@ impl AppState {
             choices.import_settings = false;
         }
         let current_name = self.folder_name.clone();
+        let place_changed = std::mem::take(&mut self.place_changed);
         let found = self.onedrive.clone();
         let mut prefs = self.prefs.clone();
         if !self.busy {
@@ -1144,7 +1175,7 @@ impl AppState {
                 }
                 if choices.folder {
                     if let Some(name) = folder_name.as_deref().map(str::trim) {
-                        if current_name.as_deref() != Some(name) {
+                        if place_changed || current_name.as_deref() != Some(name) {
                             host.set_folder_name(name)?;
                         }
                     }
@@ -1296,6 +1327,32 @@ impl AppState {
     }
 
     /// Gives the folder another name in the file manager.
+    /// Asks where the folder should be, with the system's own dialog.
+    pub fn choose_folder_place(&mut self, cx: &mut Context<Self>) {
+        let asked = cx.prompt_for_paths(gpui_kit::PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some(t!("setup.choose_place").into_owned().into()),
+        });
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let Ok(Ok(Some(paths))) = asked.await else { return };
+            let Some(place) = paths.into_iter().next() else { return };
+            let _ = this.update(cx, |this, cx| {
+                match this.host.set_folder_place(&place) {
+                    Ok(()) => {
+                        this.folder_place = place_of(this.host.as_ref());
+                        this.place_changed = true;
+                        this.status = this.idle_status();
+                    }
+                    Err(e) => this.status = Status::error(e),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     pub fn rename_folder(&mut self, name: String, cx: &mut Context<Self>) {
         self.run(
             t!("status.renaming_folder").into_owned(),

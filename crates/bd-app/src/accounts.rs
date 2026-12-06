@@ -172,8 +172,6 @@ impl Accounts {
             return;
         };
         let title = link.title();
-        let looking = t!("library.looking", name = title.clone()).into_owned();
-        shown.update(cx, |state, cx| state.report(Ok(looking), cx));
         let address = format!(
             "odopen://sync?siteId={}&webId={}&listId={}&webUrl={}",
             link.site_id, link.web_id, link.list_id, link.web_url
@@ -220,8 +218,6 @@ impl Accounts {
                             let _ = host.set_folder_name(&title);
                             this.list.push(cx.new(|cx| AppState::new(host, cx)));
                             this.current = this.list.len() - 1;
-                            let told = t!("library.added", name = title).into_owned();
-                            this.shown().update(cx, |state, cx| state.report(Ok(told), cx));
                         }
                         Err(e) => this.shown().update(cx, |state, cx| state.report(Err(e), cx)),
                     }

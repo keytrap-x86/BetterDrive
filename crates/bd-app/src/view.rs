@@ -499,6 +499,7 @@ impl MainView {
         let signed_in = state.signed_in;
         let found = state.onedrive.clone();
         let choices = state.setup;
+        let place = state.folder_place.clone();
         let library = state.library;
         let secondary = state.secondary;
         let nameable = state.folder_name.is_some();
@@ -605,6 +606,32 @@ impl MainView {
                                     .child(text(t!("setup.folder_name"))),
                             )
                             .child(div().flex_1().child(Input::new(&self.folder_name).disabled(busy))),
+                    )
+                })
+                .when_some(place.filter(|_| nameable && choices.folder), |list, place| {
+                    list.child(
+                        h_flex()
+                            .pl(px(44.))
+                            .pr_4()
+                            .pb_3()
+                            .gap_3()
+                            .items_center()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(palette.muted)
+                                    .child(text(t!("setup.folder_place"))),
+                            )
+                            .child(div().flex_1().min_w_0().text_sm().truncate().child(place))
+                            .child(
+                                Button::new("setup-place")
+                                    .small()
+                                    .label(text(t!("setup.change_place")))
+                                    .disabled(busy)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.state.update(cx, |s, cx| s.choose_folder_place(cx));
+                                    })),
+                            ),
                     )
                 })
                 // The app itself was set up with the first account.

@@ -253,9 +253,7 @@ async fn main() -> Result<()> {
         Command::Mount { folder, write_folder } => {
             let folder = match folder {
                 Some(folder) => folder.clone(),
-                None => dirs::home_dir()
-                    .context("the user's folder was not found")?
-                    .join(bd_mount::folder_name(&dir)),
+                None => bd_mount::folder_path(&dir, &dirs::home_dir().context("the user's folder was not found")?),
             };
             mount::run(&dir, &folder, write_folder.as_deref()).await?;
         }

@@ -487,6 +487,17 @@ fn unix_seconds(iso: &str) -> Option<i64> {
     chrono::DateTime::parse_from_rfc3339(iso).ok().map(|t| t.timestamp())
 }
 
+/// What tells this folder's registration from the others of the same
+/// person: the account, and for a SharePoint library the library too (it is
+/// read as an account that has its own folder already).
+#[cfg(windows)]
+fn registration_account(data_dir: &Path, account: &str) -> String {
+    match bd_ffi::library::load(data_dir) {
+        Some(library) => format!("{account} {}", library.list_id),
+        None => account.to_owned(),
+    }
+}
+
 /// How the folder is registered: one registration per signed-in account.
 #[cfg(windows)]
 fn presentation(account: &str, icon: &str, name: &str) -> Presentation {
@@ -568,7 +579,7 @@ fn prepare(config: &Config) -> Result<(Arc<Drive>, Mounted, Store, GraphClient, 
     let mounted = bd_cloudfiles::mount(
         &config.folder,
         &presentation(
-            &account,
+            &registration_account(&config.data_dir, &account),
             &config.icon,
             &config
                 .folder
@@ -676,6 +687,7 @@ pub fn is_registered(data_dir: &Path) -> bool {
     let Ok((_, account)) = signed_in(&store) else {
         return false;
     };
+    let account = registration_account(data_dir, &account);
     bd_cloudfiles::is_registered(&presentation(&account, "", crate::DEFAULT_FOLDER_NAME)).unwrap_or(false)
 }
 
@@ -685,6 +697,7 @@ pub fn is_registered(data_dir: &Path) -> bool {
 pub fn unregister(data_dir: &Path) -> Result<(), String> {
     let store = Store::open(&data_dir.join("state.db")).map_err(|e| e.to_string())?;
     let (_, account) = signed_in(&store)?;
+    let account = registration_account(data_dir, &account);
     bd_cloudfiles::unregister(&presentation(&account, "", crate::DEFAULT_FOLDER_NAME)).map_err(|e| e.to_string())
 }
 

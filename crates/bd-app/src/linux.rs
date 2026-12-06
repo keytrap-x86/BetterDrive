@@ -140,9 +140,8 @@ impl LinuxHost {
     }
 
     fn serving(data_dir: PathBuf, primary: bool) -> Result<Self, String> {
-        let folder = dirs::home_dir()
-            .ok_or_else(|| t!("error.no_data_dir").into_owned())?
-            .join(bd_mount::folder_name(&data_dir));
+        let home = dirs::home_dir().ok_or_else(|| t!("error.no_data_dir").into_owned())?;
+        let folder = bd_mount::folder_path(&data_dir, &home);
         Ok(Self {
             enabled: AtomicBool::new(bd_mount::is_registered(&data_dir)),
             data_dir,
@@ -260,6 +259,18 @@ impl Host for LinuxHost {
             bd_mount::NameError::Invalid => t!("error.folder_name_invalid").into_owned(),
             bd_mount::NameError::Taken => t!("error.folder_name_taken").into_owned(),
         })?;
+        if let Ok(mut current) = self.folder.lock() {
+            *current = folder;
+        }
+        Ok(())
+    }
+    fn set_folder_place(&self, place: &std::path::Path) -> Result<(), String> {
+        if self.enabled.load(Ordering::Relaxed) {
+            return Err(t!("error.folder_name_in_use").into_owned());
+        }
+        let home = dirs::home_dir().ok_or_else(|| t!("error.no_data_dir").into_owned())?;
+        let folder = bd_mount::set_folder_place(&self.data_dir, &home, place)
+            .map_err(|_| t!("error.folder_place_invalid").into_owned())?;
         if let Ok(mut current) = self.folder.lock() {
             *current = folder;
         }

@@ -53,6 +53,41 @@ pub fn folder_name(data_dir: &std::path::Path) -> String {
         })
 }
 
+/// In the data folder: where the person wants the folder, when not in
+/// their home folder.
+const FOLDER_PLACE_FILE: &str = "folder-location";
+
+/// The folder that holds this account's folder: the one chosen, or `home`.
+pub fn folder_place(data_dir: &std::path::Path, home: &std::path::Path) -> std::path::PathBuf {
+    std::fs::read_to_string(data_dir.join(FOLDER_PLACE_FILE))
+        .ok()
+        .map(|place| std::path::PathBuf::from(place.trim()))
+        .filter(|place| place.is_absolute())
+        .unwrap_or_else(|| home.to_owned())
+}
+
+/// Where this account's folder is on the computer.
+pub fn folder_path(data_dir: &std::path::Path, home: &std::path::Path) -> std::path::PathBuf {
+    folder_place(data_dir, home).join(folder_name(data_dir))
+}
+
+/// Chooses the folder that holds this account's folder, while it is not
+/// served. It must exist. Returns the folder's new path.
+pub fn set_folder_place(
+    data_dir: &std::path::Path,
+    home: &std::path::Path,
+    place: &std::path::Path,
+) -> Result<std::path::PathBuf, NameError> {
+    if !place.is_absolute() || !place.is_dir() {
+        return Err(NameError::Invalid);
+    }
+    // The former folder goes only if nothing is in it.
+    let _ = std::fs::remove_dir(folder_path(data_dir, home));
+    std::fs::write(data_dir.join(FOLDER_PLACE_FILE), place.to_string_lossy().as_bytes())
+        .map_err(|_| NameError::Invalid)?;
+    Ok(folder_path(data_dir, home))
+}
+
 /// A name every system accepts for a folder, without the spaces around it.
 pub fn clean_folder_name(name: &str) -> Result<String, NameError> {
     const RESERVED: [&str; 22] = [
@@ -84,6 +119,7 @@ pub fn rename_folder(
     name: &str,
 ) -> Result<std::path::PathBuf, NameError> {
     let name = clean_folder_name(name)?;
+    let home = &folder_place(data_dir, home);
     let former = home.join(folder_name(data_dir));
     let wanted = home.join(&name);
     // Removing a folder that holds something fails, which is what is wanted.

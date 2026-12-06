@@ -66,6 +66,10 @@ pub trait Host: Send + Sync + 'static {
     fn set_folder_name(&self, _name: &str) -> Result<(), String> {
         Err(rust_i18n::t!("error.folder_unavailable").into_owned())
     }
+    /// Chooses the folder that holds the folder. Only while it is not shown.
+    fn set_folder_place(&self, _place: &std::path::Path) -> Result<(), String> {
+        Err(rust_i18n::t!("error.folder_unavailable").into_owned())
+    }
     /// Where the folder is on disk, when the host knows it.
     fn folder_path(&self) -> Option<PathBuf> {
         None

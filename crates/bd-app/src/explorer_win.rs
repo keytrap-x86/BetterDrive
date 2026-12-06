@@ -46,7 +46,7 @@ fn accounts() -> Vec<(std::path::PathBuf, std::path::PathBuf)> {
     bd_ffi::profiles::all(&root)
         .into_iter()
         .map(|data_dir| {
-            let folder = home.join(bd_mount::folder_name(&data_dir));
+            let folder = bd_mount::folder_path(&data_dir, &home);
             (data_dir, folder)
         })
         .collect()
