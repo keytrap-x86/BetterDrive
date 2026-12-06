@@ -287,35 +287,14 @@ async fn main() -> Result<()> {
         }
         #[cfg(windows)]
         Command::Mount { folder, write_folder } => {
-            let auth = Authenticator::new(&token_path);
-            let graph = GraphClient::new(Arc::new(auth))?;
-            let info = graph.drive_info().await?;
-            let store = Store::open(&db_path)?;
-            let acc = store.upsert_account(info.kind, None, &info.owner)?;
-            let drive = store.upsert_drive(acc, &info.id)?;
             let folder = match folder {
                 Some(folder) => folder.clone(),
-                None => dirs::home_dir()
-                    .context("the user's folder was not found")?
-                    .join("BetterDrive"),
+                None => dirs::home_dir().context("the user's folder was not found")?.join("BetterDrive"),
             };
-            mount::run(
-                &folder,
-                bd_provider::Provider::new(store, drive),
-                Store::open(&db_path)?,
-                drive,
-                graph,
-                &info.id,
-                write_folder.as_deref(),
-            )
-            .await?;
+            mount::run(&dir, &folder, write_folder.as_deref()).await?;
         }
         #[cfg(windows)]
-        Command::Unmount => {
-            let auth = Authenticator::new(&token_path);
-            let info = GraphClient::new(Arc::new(auth))?.drive_info().await?;
-            mount::unmount(&info.id)?;
-        }
+        Command::Unmount => mount::unmount(&dir)?,
         #[cfg(not(windows))]
         Command::Mount { .. } | Command::Unmount => {
             anyhow::bail!(

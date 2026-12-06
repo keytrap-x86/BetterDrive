@@ -135,7 +135,7 @@ pub fn chunks(start: u64, end: u64) -> impl Iterator<Item = (u64, u64)> {
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
-pub use crate::windows::{mount, unregister, Error, Mount};
+pub use crate::windows::{is_registered, mount, unregister, Error, Mount};
 
 /// A file is left alone until it has not been written for this long.
 pub const SETTLE: std::time::Duration = std::time::Duration::from_secs(2);

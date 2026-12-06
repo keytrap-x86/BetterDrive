@@ -1,0 +1,411 @@
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use bd_auth::Authenticator;
+use bd_cloudfiles::{Entry, Presentation, Source};
+use bd_ffi::write::{Guard, Op, Plan, WriteError};
+use bd_graph::GraphClient;
+use bd_provider::Provider;
+use bd_store::Store;
+use bd_sync::observe_remote;
+use tokio::sync::Notify;
+
+/// Children are read from the database this many at a time.
+const PAGE: u32 = 500;
+/// Local changes are looked at this often.
+const TICK: Duration = Duration::from_secs(2);
+/// OneDrive is asked for changes once in this many ticks (every 10 s).
+const POLL_EVERY: u32 = 5;
+
+/// Where changes made in the folder may be sent to OneDrive.
+#[derive(Debug, Clone)]
+pub enum WriteFolder {
+    /// Nowhere: everything is read-only.
+    None,
+    /// The folder at this path in OneDrive, fixed for the whole run.
+    Path(String),
+    /// The folder chosen in the app (the `write-scope` file of the data
+    /// folder), read again for every change.
+    Chosen,
+}
+
+/// What the engine reports while it runs.
+#[derive(Debug, Clone)]
+pub enum Event {
+    /// A change made in the folder reached OneDrive.
+    Sent { action: &'static str, what: String },
+    /// A change made in the folder was not sent.
+    Refused { action: String, what: String, reason: String },
+    /// The folder was brought in line with OneDrive.
+    Refreshed(bd_cloudfiles::Refreshed),
+    /// OneDrive could not be read or the folder could not be refreshed.
+    Trouble(String),
+}
+
+pub struct Config {
+    /// Holds `state.db` and `token.json`.
+    pub data_dir: PathBuf,
+    /// The folder shown in File Explorer (empty the first time).
+    pub folder: PathBuf,
+    pub write_folder: WriteFolder,
+    /// Read OneDrive's changes every 10 s. `false` when someone else keeps
+    /// the database up to date and calls [`Engine::signal`] after each read.
+    pub poll: bool,
+    pub icon: String,
+    pub on_event: Arc<dyn Fn(Event) + Send + Sync>,
+}
+
+/// The folder being served. Dropping it (or [`Engine::stop`]) stops serving;
+/// the folder and its registration stay.
+pub struct Engine {
+    stop: Arc<Notify>,
+    nudge: Arc<Notify>,
+    thread: Option<std::thread::JoinHandle<()>>,
+    folder: PathBuf,
+}
+
+impl Engine {
+    /// Registers the folder if needed and starts serving it. Returns once
+    /// File Explorer can use it.
+    pub fn start(config: Config) -> Result<Self, String> {
+        let (ready, started) = std::sync::mpsc::channel();
+        let stop = Arc::new(Notify::new());
+        let nudge = Arc::new(Notify::new());
+        let folder = config.folder.clone();
+        let (stop_in, nudge_in) = (stop.clone(), nudge.clone());
+        let thread = std::thread::Builder::new()
+            .name("betterdrive-mount".into())
+            .spawn(move || {
+                let runtime = match tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build() {
+                    Ok(runtime) => runtime,
+                    Err(e) => {
+                        let _ = ready.send(Err(e.to_string()));
+                        return;
+                    }
+                };
+                runtime.block_on(serve(config, ready, stop_in, nudge_in));
+            })
+            .map_err(|e| e.to_string())?;
+        match started.recv() {
+            Ok(Ok(())) => Ok(Self { stop, nudge, thread: Some(thread), folder }),
+            Ok(Err(e)) => Err(e),
+            Err(_) => Err("the folder service stopped while starting".into()),
+        }
+    }
+
+    pub fn folder(&self) -> &Path {
+        &self.folder
+    }
+
+    /// The database has news from OneDrive: bring the folder in line now.
+    pub fn signal(&self) {
+        self.nudge.notify_one();
+    }
+
+    pub fn stop(mut self) {
+        self.halt();
+    }
+
+    fn halt(&mut self) {
+        self.stop.notify_one();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+impl Drop for Engine {
+    fn drop(&mut self) {
+        self.halt();
+    }
+}
+
+struct Drive {
+    provider: Mutex<Provider>,
+    graph: GraphClient,
+    runtime: tokio::runtime::Handle,
+    drive_id: i64,
+    write_folder: WriteFolder,
+    /// Identifier of the write folder when it is fixed for the run.
+    fixed: Option<String>,
+    data_dir: PathBuf,
+    on_event: Arc<dyn Fn(Event) + Send + Sync>,
+    /// Code of the last refusal, for the journal line written when the
+    /// adapter reports what was refused.
+    last_code: Mutex<&'static str>,
+}
+
+impl Drive {
+    fn locked(&self) -> Result<std::sync::MutexGuard<'_, Provider>, String> {
+        self.provider.lock().map_err(|_| "engine unavailable".to_string())
+    }
+
+    fn scope(&self) -> Option<String> {
+        match self.write_folder {
+            WriteFolder::None => None,
+            WriteFolder::Path(_) => self.fixed.clone(),
+            WriteFolder::Chosen => {
+                let id = std::fs::read_to_string(self.data_dir.join(bd_ffi::WRITE_SCOPE_FILE)).ok()?;
+                let id = id.trim();
+                (!id.is_empty()).then(|| id.to_owned())
+            }
+        }
+    }
+
+    fn fail(&self, e: WriteError) -> String {
+        *self.last_code.lock().unwrap() = bd_ffi::write_code(&e);
+        e.to_string()
+    }
+
+    /// Checks a change against the write folder, without any network call.
+    fn check(&self, op: Op) -> Result<Plan, String> {
+        let scope = self.scope();
+        let provider = self.locked()?;
+        let guard = Guard { store: provider.store(), drive: self.drive_id, scope: scope.as_deref() };
+        guard.check(op).map_err(|e| self.fail(e))
+    }
+
+    /// Checks, sends to OneDrive, records what OneDrive did.
+    fn send(&self, op: Op) -> Result<Option<Entry>, String> {
+        let plan = self.check(op)?;
+        // The lock is not held during the network call.
+        let done = self.runtime.block_on(plan.run(&mut self.graph.clone())).map_err(|e| self.fail(e))?;
+        let scope = self.scope();
+        let provider = self.locked()?;
+        let guard = Guard { store: provider.store(), drive: self.drive_id, scope: scope.as_deref() };
+        let Some(item) = guard.record(done).map_err(|e| self.fail(e))? else { return Ok(None) };
+        let item = provider.item(&item.id).map_err(|e| e.to_string())?;
+        Ok(item.map(entry_of))
+    }
+
+    fn write(&self, action: &'static str, op: Op) -> Result<Entry, String> {
+        let entry = self.send(op)?.ok_or("the item is not visible")?;
+        (self.on_event)(Event::Sent { action, what: entry.name.clone() });
+        Ok(entry)
+    }
+
+    fn name_of(&self, id: &str) -> String {
+        let name = self.locked().ok().and_then(|p| p.item(id).ok().flatten()).map(|item| item.name);
+        name.unwrap_or_else(|| id.to_owned())
+    }
+}
+
+impl Source for Drive {
+    fn children(&self, folder_id: &str) -> Result<Vec<Entry>, String> {
+        let provider = self.locked()?;
+        let mut entries = Vec::new();
+        let mut cursor = None;
+        loop {
+            let page = provider.children(folder_id, cursor, PAGE).map_err(|e| e.to_string())?;
+            entries.extend(page.items.into_iter().map(entry_of));
+            match page.next {
+                Some(next) => cursor = Some(next),
+                None => return Ok(entries),
+            }
+        }
+    }
+
+    fn read(&self, file_id: &str, offset: u64, len: u64) -> Result<Vec<u8>, String> {
+        // Called from one of Windows' threads, never from the runtime's.
+        self.runtime.block_on(self.graph.download_range(file_id, offset, len)).map_err(|e| e.to_string())
+    }
+
+    fn check_delete(&self, id: &str) -> Result<(), String> {
+        self.check(Op::Delete { id: id.to_owned() }).map(|_| ())
+    }
+
+    fn delete(&self, id: &str) -> Result<(), String> {
+        let what = self.name_of(id);
+        self.send(Op::Delete { id: id.to_owned() })?;
+        (self.on_event)(Event::Sent { action: "delete", what });
+        Ok(())
+    }
+
+    fn check_move(&self, id: &str, parent_id: &str, name: &str) -> Result<(), String> {
+        self.check(Op::Move { id: id.to_owned(), parent: parent_id.to_owned(), name: name.to_owned() }).map(|_| ())
+    }
+
+    fn move_item(&self, id: &str, parent_id: &str, name: &str) -> Result<(), String> {
+        self.send(Op::Move { id: id.to_owned(), parent: parent_id.to_owned(), name: name.to_owned() })?;
+        (self.on_event)(Event::Sent { action: "move", what: name.to_owned() });
+        Ok(())
+    }
+
+    fn create_folder(&self, parent_id: &str, name: &str) -> Result<Entry, String> {
+        self.write("create_folder", Op::CreateFolder { parent: parent_id.to_owned(), name: name.to_owned() })
+    }
+
+    fn create_file(&self, parent_id: &str, name: &str, content: &Path) -> Result<Entry, String> {
+        let op = Op::CreateFile { parent: parent_id.to_owned(), name: name.to_owned(), src: content.to_owned() };
+        self.write("create_file", op)
+    }
+
+    fn replace(&self, id: &str, _version: &str, content: &Path) -> Result<Entry, String> {
+        // The guard requires the version the database knows to still be OneDrive's.
+        self.write("replace", Op::Replace { id: id.to_owned(), src: content.to_owned(), base: None })
+    }
+
+    fn refused(&self, action: &str, what: &str, reason: &str) {
+        let code = std::mem::replace(&mut *self.last_code.lock().unwrap(), "internal");
+        // System and temporary files do not deserve an alert.
+        if code != "ignored" {
+            bd_ffi::append_refusal(&self.data_dir.join(bd_ffi::REFUSALS_FILE), action, what, code, reason);
+        }
+        (self.on_event)(Event::Refused { action: action.to_owned(), what: what.to_owned(), reason: reason.to_owned() });
+    }
+}
+
+fn entry_of(item: bd_provider::Item) -> Entry {
+    Entry {
+        modified: item.modified.as_deref().and_then(unix_seconds),
+        id: item.id,
+        name: item.name,
+        is_folder: item.is_folder,
+        size: item.size,
+        version: item.content_version,
+    }
+}
+
+fn unix_seconds(iso: &str) -> Option<i64> {
+    chrono::DateTime::parse_from_rfc3339(iso).ok().map(|t| t.timestamp())
+}
+
+/// How the folder is registered: one registration per signed-in account.
+fn presentation(account: &str, icon: &str) -> Presentation {
+    Presentation {
+        provider: "BetterDrive".into(),
+        // `!` separates the parts of a registration's identity.
+        account: account.replace('!', "_"),
+        display_name: "BetterDrive".into(),
+        icon: icon.to_owned(),
+        version: env!("CARGO_PKG_VERSION").into(),
+    }
+}
+
+/// The identifier of the folder at `path` (segments separated by `/` or `\`) in OneDrive.
+fn folder_at(provider: &Provider, drive_id: i64, root_id: &str, path: &str) -> Result<String, String> {
+    let mut id = root_id.to_owned();
+    for segment in path.split(['/', '\\']).filter(|s| !s.is_empty()) {
+        let child = provider.store().remote_child(drive_id, &id, segment).map_err(|e| e.to_string())?;
+        let child = child.filter(|c| c.is_folder && !c.deleted);
+        id = child.ok_or_else(|| format!("the folder “{path}” does not exist in OneDrive"))?.id;
+    }
+    if id == root_id {
+        return Err("the write folder cannot be the whole OneDrive".into());
+    }
+    Ok(id)
+}
+
+/// The signed-in drive of the database: its number and the account's name.
+fn signed_in(store: &Store) -> Result<(i64, String), String> {
+    let drives = store.list_drives().map_err(|e| e.to_string())?;
+    let drive = drives.first().ok_or("no account is signed in")?;
+    Ok((drive.drive_id, drive.username.clone()))
+}
+
+/// Everything that can fail before the folder is served.
+fn prepare(config: &Config) -> Result<(Arc<Drive>, bd_cloudfiles::Mount, Store, GraphClient, i64), String> {
+    let db = config.data_dir.join("state.db");
+    let store = Store::open(&db).map_err(|e| e.to_string())?;
+    let (drive_id, account) = signed_in(&store)?;
+    let provider = Provider::new(store, drive_id);
+    let root = provider.root().map_err(|_| "the OneDrive has not been read yet".to_string())?;
+    let fixed = match &config.write_folder {
+        WriteFolder::Path(path) => Some(folder_at(&provider, drive_id, &root.id, path)?),
+        _ => None,
+    };
+    let auth = Arc::new(Authenticator::new(&config.data_dir.join("token.json")));
+    let graph = GraphClient::new(auth).map_err(|e| e.to_string())?;
+    std::fs::create_dir_all(&config.folder).map_err(|e| format!("creating {}: {e}", config.folder.display()))?;
+    let drive = Arc::new(Drive {
+        provider: Mutex::new(provider),
+        graph: graph.clone(),
+        runtime: tokio::runtime::Handle::current(),
+        drive_id,
+        write_folder: config.write_folder.clone(),
+        fixed,
+        data_dir: config.data_dir.clone(),
+        on_event: config.on_event.clone(),
+        last_code: Mutex::new("internal"),
+    });
+    let mounted = bd_cloudfiles::mount(&config.folder, &presentation(&account, &config.icon), &root.id, drive.clone())
+        .map_err(|e| e.to_string())?;
+    // A second connection records OneDrive's changes while the first answers Windows.
+    let updates = Store::open(&db).map_err(|e| e.to_string())?;
+    Ok((drive, mounted, updates, graph, drive_id))
+}
+
+async fn serve(
+    config: Config,
+    ready: std::sync::mpsc::Sender<Result<(), String>>,
+    stop: Arc<Notify>,
+    nudge: Arc<Notify>,
+) {
+    let (_drive, mounted, mut updates, mut delta, drive_id) = match prepare(&config) {
+        Ok(parts) => parts,
+        Err(e) => {
+            let _ = ready.send(Err(e));
+            return;
+        }
+    };
+    let _ = ready.send(Ok(()));
+    let report = config.on_event.clone();
+
+    // The folder may be behind if OneDrive changed while nothing was serving it.
+    let mut refresh = true;
+    let mut ticks = tokio::time::interval(TICK);
+    let mut tick = 0u32;
+    loop {
+        tokio::select! {
+            _ = stop.notified() => break,
+            _ = nudge.notified() => refresh = true,
+            _ = ticks.tick() => {}
+        }
+        // What was created or modified in the folder goes first.
+        tokio::task::block_in_place(|| mounted.send_local_changes());
+        tick += 1;
+        if config.poll && tick % POLL_EVERY == 1 {
+            match observe_remote(&mut delta, &mut updates, drive_id, |_| {}).await {
+                Ok(scan) => refresh |= scan.upserted + scan.deleted > 0,
+                Err(e) => report(Event::Trouble(format!("OneDrive could not be read: {e}"))),
+            }
+        }
+        if !refresh && !mounted.is_stale() {
+            continue;
+        }
+        refresh = false;
+        // The refresh walks the folder: keep it off the async threads.
+        match tokio::task::block_in_place(|| mounted.refresh()) {
+            Ok(done) if done != Default::default() => report(Event::Refreshed(done)),
+            Ok(_) => {}
+            Err(e) => report(Event::Trouble(format!("the folder could not be refreshed: {e}"))),
+        }
+    }
+    drop(mounted);
+}
+
+/// Is a folder registered with Windows for the signed-in account?
+pub fn is_registered(data_dir: &Path) -> bool {
+    let Ok(store) = Store::open(&data_dir.join("state.db")) else { return false };
+    let Ok((_, account)) = signed_in(&store) else { return false };
+    bd_cloudfiles::is_registered(&presentation(&account, "")).unwrap_or(false)
+}
+
+/// Removes the folder's registration with Windows. Files already downloaded
+/// become ordinary files, the others leave the folder. Nothing changes on OneDrive.
+pub fn unregister(data_dir: &Path) -> Result<(), String> {
+    let store = Store::open(&data_dir.join("state.db")).map_err(|e| e.to_string())?;
+    let (_, account) = signed_in(&store)?;
+    bd_cloudfiles::unregister(&presentation(&account, "")).map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn graph_dates_become_unix_seconds() {
+        assert_eq!(super::unix_seconds("2023-11-14T22:13:20Z"), Some(1_700_000_000));
+        assert_eq!(super::unix_seconds("2023-11-14T22:13:20.123Z"), Some(1_700_000_000));
+        assert_eq!(super::unix_seconds("yesterday"), None);
+    }
+}

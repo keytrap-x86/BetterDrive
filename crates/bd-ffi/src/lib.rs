@@ -157,8 +157,8 @@ impl Bridge {
             inner: Mutex::new(inner),
             runtime,
             auth: Arc::new(Authenticator::new(&data_dir.join("token.json"))),
-            scope_path: data_dir.join("write-scope"),
-            refusals_path: data_dir.join("refusals.jsonl"),
+            scope_path: data_dir.join(WRITE_SCOPE_FILE),
+            refusals_path: data_dir.join(REFUSALS_FILE),
             pending_login: Mutex::new(None),
         })
     }
@@ -401,15 +401,7 @@ impl Bridge {
     /// `action` and `code` are stable identifiers the app translates; `reason` is the
     /// engine's own message, kept as a fallback.
     fn note_refusal(&self, action: &str, what: &str, code: &str, reason: &str) {
-        use std::io::Write;
-        let when = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        let line = json!({ "when": when, "action": action, "what": what, "code": code, "reason": reason }).to_string();
-        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&self.refusals_path) {
-            let _ = writeln!(f, "{line}");
-        }
+        append_refusal(&self.refusals_path, action, what, code, reason);
     }
 
     /// The latest refusals, most recent first.
@@ -490,7 +482,23 @@ fn write_failure(e: write::WriteError) -> Failure {
 }
 
 /// Stable code of a write failure, for callers that translate or react to it.
-fn write_code(e: &write::WriteError) -> &'static str {
+/// Name of the refusal journal in the data folder.
+pub const REFUSALS_FILE: &str = "refusals.jsonl";
+/// Name of the file that holds the write folder's identifier in the data folder.
+pub const WRITE_SCOPE_FILE: &str = "write-scope";
+
+/// Adds a line to the journal of changes that were not sent, which the app shows.
+pub fn append_refusal(journal: &Path, action: &str, what: &str, code: &str, reason: &str) {
+    use std::io::Write;
+    let when = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    let line = json!({ "when": when, "action": action, "what": what, "code": code, "reason": reason }).to_string();
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(journal) {
+        let _ = writeln!(f, "{line}");
+    }
+}
+
+/// The stable code of a refused write, which the app translates.
+pub fn write_code(e: &write::WriteError) -> &'static str {
     use write::WriteError as W;
     match e {
         W::ReadOnly => "read_only",

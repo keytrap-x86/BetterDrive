@@ -785,6 +785,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "bd-mount"
+version = "0.0.1"
+dependencies = [
+ "bd-auth",
+ "bd-cloudfiles",
+ "bd-ffi",
+ "bd-graph",
+ "bd-provider",
+ "bd-store",
+ "bd-sync",
+ "chrono",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "bd-provider"
 version = "0.0.1"
 dependencies = [
@@ -826,14 +842,11 @@ version = "0.0.1"
 dependencies = [
  "anyhow",
  "bd-auth",
- "bd-cloudfiles",
- "bd-ffi",
  "bd-graph",
  "bd-model",
- "bd-provider",
+ "bd-mount",
  "bd-store",
  "bd-sync",
- "chrono",
  "clap",
  "dirs",
  "memory-stats",

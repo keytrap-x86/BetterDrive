@@ -149,6 +149,11 @@ pub fn mount(
     Ok(Mount { connection, path: path.to_owned() })
 }
 
+/// Is the folder of this presentation registered with Windows?
+pub fn is_registered(presentation: &Presentation) -> Result<bool, Error> {
+    identity(presentation)?.is_registered().map_err(system("reading the registration"))
+}
+
 /// Removes the registration. Files already downloaded become ordinary
 /// files; the others disappear from the folder. Nothing changes in the source.
 pub fn unregister(presentation: &Presentation) -> Result<(), Error> {
