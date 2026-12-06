@@ -278,7 +278,10 @@ impl Drop for Cleanup {
 #[test]
 fn a_folder_is_listed_downloaded_on_read_and_follows_the_source() {
     // Under target/: Windows refuses on-demand folders in the temporary folder.
-    let base = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("bd-cloudfiles-{}", std::process::id()));
+    // `BD_TEST_DIR` moves it, to run the built test on another computer.
+    let base = std::env::var_os("BD_TEST_DIR")
+        .map_or_else(|| PathBuf::from(env!("CARGO_TARGET_TMPDIR")), PathBuf::from)
+        .join(format!("bd-cloudfiles-{}", std::process::id()));
     let root = base.join("root");
     let out = base.join("out");
     std::fs::create_dir_all(&root).unwrap();

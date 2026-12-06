@@ -79,6 +79,21 @@ jobs:
           if ("${{ matrix.define }}") { $arguments += "${{ matrix.define }}" }
           & $iscc @arguments windows\installer.iss
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      # The runners are Intel/AMD: the test of the folder is built for ARM
+      # here and run on a Windows on ARM computer (BD_TEST_DIR=<folder>).
+      - name: Folder test for Windows on ARM
+        if: matrix.arch == 'arm64'
+        shell: pwsh
+        run: |
+          cargo test --release --target ${{ matrix.target }} -p bd-cloudfiles --test mount --no-run
+          $built = Get-ChildItem target\${{ matrix.target }}\release\deps\mount-*.exe | Select-Object -First 1
+          New-Item -ItemType Directory -Force target\arm-test | Out-Null
+          Copy-Item $built.FullName target\arm-test\bd-cloudfiles-test-arm64.exe
+      - uses: actions/upload-artifact@v4
+        if: matrix.arch == 'arm64'
+        with:
+          name: bd-cloudfiles-test-arm64
+          path: target/arm-test/*.exe
       - uses: actions/upload-artifact@v4
         with:
           name: BetterDrive-Setup${{ matrix.suffix }}
