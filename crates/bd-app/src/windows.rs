@@ -201,6 +201,7 @@ impl Host for WindowsHost {
     fn stop(&self) {
         // The icon goes at once: left to the end of the process it would stay
         // in the notification area until the pointer passes over it.
+        LEAVING.store(true, Ordering::SeqCst);
         TRAY.with_borrow_mut(|tray| *tray = None);
     }
 
@@ -369,6 +370,7 @@ impl Host for WindowsHost {
         if !self.primary {
             return;
         }
+        self.make_tray();
         TRAY.with_borrow(|tray| {
             if let Some(tray) = tray {
                 tray.summary.set_text(summary);
@@ -406,7 +408,23 @@ impl Host for WindowsHost {
             });
         }
 
-        if !self.primary {
+        self.make_tray();
+    }
+}
+
+/// Set once the app is quitting: the icon must not come back.
+static LEAVING: AtomicBool = AtomicBool::new(false);
+/// The menu and icon listeners are started once, whatever happens to the icon.
+static LISTENING: AtomicBool = AtomicBool::new(false);
+/// The items of the menu in place: show, folder, refresh, quit.
+static MENU_IDS: Mutex<Option<[tray_icon::menu::MenuId; 4]>> = Mutex::new(None);
+
+impl WindowsHost {
+    /// Puts the icon in the notification area unless it is there. Called at
+    /// launch and again with every change of the summary: the app never
+    /// stays without its icon because Windows refused it once.
+    fn make_tray(&self) {
+        if !self.primary || LEAVING.load(Ordering::SeqCst) || TRAY.with_borrow(|tray| tray.is_some()) {
             return;
         }
         let labels = self.labels.lock().ok().and_then(|slot| slot.clone());
@@ -439,22 +457,38 @@ impl Host for WindowsHost {
             return;
         };
 
-        let (show_id, folder_id, refresh_id, quit_id) = (
-            show.id().clone(),
-            folder.id().clone(),
-            refresh.id().clone(),
-            quit.id().clone(),
-        );
+        if let Ok(mut ids) = MENU_IDS.lock() {
+            *ids = Some([
+                show.id().clone(),
+                folder.id().clone(),
+                refresh.id().clone(),
+                quit.id().clone(),
+            ]);
+        }
+        TRAY.set(Some(Tray {
+            icon,
+            summary,
+            show,
+            folder,
+            refresh,
+            quit,
+        }));
+        if LISTENING.swap(true, Ordering::SeqCst) {
+            return;
+        }
         std::thread::spawn(move || {
             while let Ok(event) = MenuEvent::receiver().recv() {
-                if event.id == show_id {
-                    crate::send(Command::ShowWindow);
-                } else if event.id == folder_id {
-                    crate::send(Command::OpenFolder);
-                } else if event.id == refresh_id {
-                    crate::send(Command::Refresh);
-                } else if event.id == quit_id {
-                    crate::send(Command::Quit);
+                let Some(ids) = MENU_IDS.lock().ok().and_then(|ids| ids.clone()) else {
+                    continue;
+                };
+                let commands = [
+                    Command::ShowWindow,
+                    Command::OpenFolder,
+                    Command::Refresh,
+                    Command::Quit,
+                ];
+                if let Some(at) = ids.iter().position(|id| *id == event.id) {
+                    crate::send(commands[at]);
                 }
             }
         });
@@ -476,13 +510,5 @@ impl Host for WindowsHost {
                 }
             }
         });
-        TRAY.set(Some(Tray {
-            icon,
-            summary,
-            show,
-            folder,
-            refresh,
-            quit,
-        }));
     }
 }

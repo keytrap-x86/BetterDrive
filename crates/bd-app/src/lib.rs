@@ -232,10 +232,24 @@ fn quit(cx: &mut App) {
     }
     std::thread::spawn(|| {
         std::thread::sleep(std::time::Duration::from_secs(3));
-        std::process::exit(0);
+        end_now();
     });
     cx.global::<Shell>().accounts.read(cx).stop(cx);
     cx.quit();
+}
+
+/// Ends the process without waiting for anything. On Windows an ordinary
+/// exit still runs code of the system libraries, which can wait on a folder
+/// service that is busy: the app must never stay running with no window and
+/// no icon.
+fn end_now() -> ! {
+    #[cfg(windows)]
+    // SAFETY: ends this very process.
+    unsafe {
+        use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
+        TerminateProcess(GetCurrentProcess(), 0);
+    }
+    std::process::exit(0)
 }
 
 fn show_window(cx: &mut App) {

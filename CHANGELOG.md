@@ -13,6 +13,8 @@ taken from this file.
   show on the first visit.
 - "Quit BetterDrive" closes the window at once, even while a large folder is
   being read.
+- Windows: the notification area icon is put back whenever it is missing
+  while the app runs, and Quit never leaves the app running without it.
 
 ## [0.1.6]
 
