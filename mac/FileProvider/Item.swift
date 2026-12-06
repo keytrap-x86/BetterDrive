@@ -1,8 +1,8 @@
 import FileProvider
 import UniformTypeIdentifiers
 
-/// Un élément du OneDrive tel que le Finder le voit. Modifiable seulement dans
-/// le dossier d'écriture choisi dans l'app (`canWrite`, `canAdd`).
+/// A OneDrive item as Finder sees it. Modifiable only in the write folder
+/// chosen in the app (`canWrite`, `canAdd`).
 final class Item: NSObject, NSFileProviderItem {
     let itemIdentifier: NSFileProviderItemIdentifier
     let parentItemIdentifier: NSFileProviderItemIdentifier
@@ -14,8 +14,8 @@ final class Item: NSObject, NSFileProviderItem {
     let canWrite: Bool
     let canAdd: Bool
 
-    /// `rootID` est l'identifiant de la racine du drive : le Finder la désigne
-    /// toujours par `.rootContainer`, jamais par son identifiant OneDrive.
+    /// `rootID` is the identifier of the drive root: Finder always refers to it
+    /// as `.rootContainer`, never by its OneDrive identifier.
     init?(json: Any, rootID: String) {
         guard let d = json as? [String: Any],
               let id = d["id"] as? String,
@@ -37,7 +37,7 @@ final class Item: NSObject, NSFileProviderItem {
         let content = (d["contentVersion"] as? String ?? version)
         canWrite = d["canWrite"] as? Bool ?? false
         canAdd = d["canAdd"] as? Bool ?? false
-        // Les droits font partie de la version : s'ils changent, le Finder relit l'élément.
+        // Rights are part of the version: if they change, Finder reads the item again.
         let rights = (canWrite ? "w" : "") + (canAdd ? "a" : "")
         itemVersion = NSFileProviderItemVersion(
             contentVersion: Data(content.utf8),
@@ -53,7 +53,7 @@ final class Item: NSObject, NSFileProviderItem {
 
     private static let rightsMark = "|bd:"
 
-    /// La version OneDrive (eTag) contenue dans une version vue par le Finder.
+    /// The OneDrive version (eTag) contained in a version Finder saw.
     static func engineVersion(of version: NSFileProviderItemVersion) -> String? {
         guard let text = String(data: version.metadataVersion, encoding: .utf8),
               let mark = text.range(of: rightsMark, options: .backwards)
@@ -61,8 +61,8 @@ final class Item: NSObject, NSFileProviderItem {
         return String(text[..<mark.lowerBound])
     }
 
-    /// Pas de `.allowsTrashing` : il n'y a pas de corbeille locale, une
-    /// suppression part directement dans la corbeille de OneDrive.
+    /// No `.allowsTrashing`: there is no local trash, a deletion goes straight
+    /// to the OneDrive recycle bin.
     var capabilities: NSFileProviderItemCapabilities {
         var caps: NSFileProviderItemCapabilities = isFolder ? [.allowsReading, .allowsContentEnumerating] : [.allowsReading]
         if canWrite {

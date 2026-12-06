@@ -292,7 +292,7 @@ impl Bridge {
                     let child = provider.store().remote_child(drive, &cur, part).map_err(internal)?;
                     match child {
                         Some(c) if c.is_folder && !c.package => cur = c.id,
-                        _ => return Err(Failure::new("not_found", format!("dossier introuvable sur OneDrive : {path}"))),
+                        _ => return Err(Failure::new("not_found", format!("folder not found on OneDrive: {path}"))),
                     }
                 }
                 std::fs::write(&self.scope_path, &cur).map_err(internal)?;
@@ -620,7 +620,7 @@ pub unsafe extern "C" fn bd_call(handle: *mut BdHandle, request_json: *const c_c
     // A panic must never cross the C boundary.
     let bridge = &(*handle).0;
     let reply = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| bridge.call(&request)))
-        .unwrap_or_else(|_| json!({ "error": "panique dans le moteur", "code": "internal" }).to_string());
+        .unwrap_or_else(|_| json!({ "error": "panic in the engine", "code": "internal" }).to_string());
     to_c(reply)
 }
 

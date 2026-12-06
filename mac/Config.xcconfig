@@ -1,25 +1,25 @@
-// Réglages propres à la personne qui construit l'app. À adapter avant le premier build.
+// Settings specific to the person building the app. Adapt before the first build.
 
-// Équipe Apple Developer (identifiant à 10 caractères).
+// Apple Developer team (10-character identifier).
 DEVELOPMENT_TEAM = 5547MCNU8G
 
-// Identifiant de l'app, de la forme domaine-inversé.betterdrive. Difficile à
-// changer ensuite : c'est lui que macOS retient pour le dossier dans le Finder.
+// App identifier, of the form reverse-domain.betterdrive. Hard to change
+// later: macOS remembers it for the folder in Finder.
 BD_BUNDLE_ID = io.github.keytrap-x86.betterdrive
 
-// Groupe d'apps partagé entre l'app et son extension (base d'état, jeton).
-// Préfixé par l'équipe : sous macOS cette forme ne demande pas de profil.
+// App group shared by the app and its extension (state database, token).
+// Prefixed by the team: on macOS this form needs no provisioning profile.
 BD_APP_GROUP = $(DEVELOPMENT_TEAM).betterdrive$(BD_ID_SUFFIX)
 
-// Identifiant (public, non secret) de l'app enregistrée dans Microsoft Entra,
-// utilisé pour la connexion à OneDrive.
+// ID (public, not a secret) of the app registered in Microsoft Entra,
+// used to sign in to OneDrive.
 BD_CLIENT_ID = d44c265c-4977-4f6f-8a7f-c953f443fa88
 
-// Mises à jour (Sparkle). Le flux est le fichier appcast.xml de la dernière
-// « release » du dépôt (public). `$()` évite que `//` soit pris
-// pour un commentaire.
+// Updates (Sparkle). The feed is the appcast.xml file of the latest
+// release of the (public) repository. `$()` keeps `//` from being
+// read as a comment.
 BD_UPDATE_REPO = keytrap-x86/betterdrive
 BD_UPDATE_FEED = https:/$()/github.com/$(BD_UPDATE_REPO)/releases/latest/download/appcast.xml
-// Clé publique EdDSA affichée par `generate_keys` (la clé privée reste dans le
-// trousseau de la personne qui publie). Vide : pas de mises à jour.
+// EdDSA public key printed by `generate_keys` (the private key stays in the
+// keychain of the person who publishes). Empty: no updates.
 BD_UPDATE_PUBLIC_KEY = N2bFewekB853ARNVnQiN/5sEsWAwAnf1cAeUNrByFhU=

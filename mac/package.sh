@@ -1,14 +1,14 @@
 #!/bin/sh
-# Fabrique BetterDrive.app pour la distribution : version optimisée, universelle
-# (Apple silicon + Intel), signée « Developer ID », puis notarisée si un profil
-# notarytool est fourni. Résultat : mac/dist/BetterDrive-<version>.zip
+# Builds BetterDrive.app for distribution: optimised, universal (Apple silicon
+# + Intel), signed with “Developer ID”, then notarised if a notarytool profile
+# is given. Result: mac/dist/BetterDrive-<version>.zip
 #
-#   ./package.sh                      signe seulement
-#   NOTARY_PROFILE=nom ./package.sh   signe, notarise et agrafe le ticket
+#   ./package.sh                       signs only
+#   NOTARY_PROFILE=name ./package.sh   signs, notarises and staples the ticket
 #
-# Le profil se crée une fois, par la personne titulaire du compte Apple :
-#   xcrun notarytool store-credentials nom --apple-id <e-mail> --team-id <équipe>
-# (un mot de passe d'app est demandé ; il reste dans le trousseau, jamais ici).
+# The profile is created once, by the person who holds the Apple account:
+#   xcrun notarytool store-credentials name --apple-id <e-mail> --team-id <team>
+# (an app-specific password is asked; it stays in the keychain, never here).
 set -eu
 cd "$(dirname "$0")"
 export DEVELOPER_DIR="${DEVELOPER_DIR:-/Applications/Xcode.app/Contents/Developer}"
@@ -18,8 +18,8 @@ rm -rf "$WORK"
 mkdir -p dist
 
 xcodegen generate
-# Dossier de build à part : celui par défaut de Xcode porte la version de
-# développement à laquelle le dossier du Finder est lié, on n'y touche pas.
+# Separate build folder: Xcode's default one holds the development build
+# the Finder folder is bound to; leave it alone.
 xcodebuild -project BetterDrive.xcodeproj -scheme BetterDrive -configuration Release \
     -derivedDataPath "$WORK" \
     ARCHS="arm64 x86_64" ONLY_ACTIVE_ARCH=NO \
@@ -33,9 +33,9 @@ xcodebuild -project BetterDrive.xcodeproj -scheme BetterDrive -configuration Rel
 APP="$WORK/Build/Products/Release/BetterDrive.app"
 VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP/Contents/Info.plist")"
 
-# Sparkle : ses services internes doivent porter notre signature, l'exécution
-# renforcée et un horodatage, sinon Apple refuse la notarisation. Jamais --deep
-# (source connue d'erreurs de bac à sable) : chaque pièce, de l'intérieur vers l'extérieur.
+# Sparkle: its internal services must carry our signature, the hardened
+# runtime and a timestamp, or Apple refuses to notarise. Never --deep (a
+# known source of sandbox errors): each piece, from the inside out.
 SPARKLE="$APP/Contents/Frameworks/Sparkle.framework"
 if [ -d "$SPARKLE" ]; then
     sign() { codesign -f -s "$IDENTITY" -o runtime --timestamp "$@"; }
@@ -44,10 +44,10 @@ if [ -d "$SPARKLE" ]; then
     sign "$SPARKLE/Versions/B/Autoupdate"
     sign "$SPARKLE/Versions/B/Updater.app"
     sign "$SPARKLE"
-    # Le contenu de l'app a changé : on la resigne avec ses propres droits.
+    # The app's content changed: sign it again with its own entitlements.
     codesign -d --entitlements "$WORK/app.entitlements" --xml "$APP"
     sign --entitlements "$WORK/app.entitlements" "$APP"
-    # Les outils de Sparkle (clés, flux) servent à publier : on les garde.
+    # Sparkle's tools (keys, feed) are used to publish: keep them.
     TOOLS="$WORK/SourcePackages/artifacts/sparkle/Sparkle/bin"
     if [ -d "$TOOLS" ]; then
         rm -rf dist/tools
@@ -56,14 +56,14 @@ if [ -d "$SPARKLE" ]; then
 fi
 ZIP="dist/BetterDrive-$VERSION.zip"
 
-echo "--- Vérifications"
+echo "--- Checks"
 lipo -archs "$APP/Contents/MacOS/BetterDrive"
 lipo -archs "$APP/Contents/PlugIns/BetterDriveFileProvider.appex/Contents/MacOS/BetterDriveFileProvider"
 codesign --verify --deep --strict --verbose=2 "$APP"
 codesign -dv "$APP" 2>&1 | grep -E "Authority|TeamIdentifier|flags" || true
-# Xcode ajoute ce droit de débogage par défaut ; Apple refuse de notariser avec.
+# Xcode adds this debugging entitlement by default; Apple refuses to notarise with it.
 if codesign -d --entitlements - "$APP" 2>/dev/null | grep -q get-task-allow; then
-    echo "error: le droit get-task-allow est encore présent dans la signature." >&2
+    echo "error: the get-task-allow entitlement is still in the signature." >&2
     exit 1
 fi
 
@@ -71,17 +71,17 @@ rm -f "$ZIP"
 ditto -c -k --keepParent "$APP" "$ZIP"
 
 if [ -n "${NOTARY_PROFILE:-}" ]; then
-    echo "--- Notarisation (quelques minutes)"
+    echo "--- Notarisation (a few minutes)"
     xcrun notarytool submit "$ZIP" --keychain-profile "$NOTARY_PROFILE" --wait
     xcrun stapler staple "$APP"
     rm -f "$ZIP"
     ditto -c -k --keepParent "$APP" "$ZIP"
     spctl --assess --type execute --verbose=2 "$APP" || true
 else
-    echo "--- Non notarisé (NOTARY_PROFILE absent) : macOS refusera de l'ouvrir sur un autre Mac."
+    echo "--- Not notarised (NOTARY_PROFILE missing): macOS will refuse to open it on another Mac."
 fi
 
-# On ne garde pas l'app de travail : une seconde copie avec le même identifiant
-# peut troubler macOS sur le poste de développement.
+# The working app is not kept: a second copy with the same identifier can
+# confuse macOS on the development machine.
 rm -rf "$WORK"
-echo "Prêt : mac/$ZIP"
+echo "Ready: mac/$ZIP"

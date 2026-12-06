@@ -1,83 +1,83 @@
-# BetterDrive pour macOS (prototype)
+# BetterDrive for macOS (prototype)
 
-Une app hôte minimale et une extension File Provider : BetterDrive apparaît
-dans le Finder sous « Emplacements », liste le OneDrive sans rien télécharger,
-et récupère un fichier quand on l'ouvre.
+An app and a File Provider extension: BetterDrive appears in Finder under
+“Locations”, lists the OneDrive without downloading anything, and fetches a
+file when it is opened.
 
-**Lecture seule par défaut.** Les écritures (créer, modifier, renommer,
-déplacer, supprimer depuis le Finder) ne sont possibles que dans un seul
-dossier, le « dossier d'écriture », que l'on autorise dans l'app par son chemin
-dans OneDrive. Le moteur (`crates/bd-ffi/src/write.rs`) refuse tout le reste
-avant le moindre appel réseau, et le dossier d'écriture lui-même ne peut être
-ni renommé, ni déplacé, ni supprimé. Garde-fous : jamais d'écrasement d'une
-version non vue (eTag), noms refusés par OneDrive signalés, `.DS_Store` et
-fichiers `._*` jamais envoyés. Une suppression va dans la corbeille de OneDrive.
+**Read-only by default.** Writes (create, modify, rename, move, delete from
+Finder) are only possible in a single folder, the “write folder”, allowed in
+the app by its path in OneDrive. The engine (`crates/bd-ffi/src/write.rs`)
+refuses everything else before any network call, and the write folder itself
+can be neither renamed, nor moved, nor deleted. Guard rails: an unseen version
+is never overwritten (eTag), names refused by OneDrive are reported,
+`.DS_Store` and `._*` files are never sent. A deletion goes to the OneDrive
+recycle bin.
 
-Limite connue : le périmètre est jugé d'après l'arbre connu en base. Un dossier
-sorti du dossier d'écriture depuis un autre appareil, et pas encore relu, peut
-encore être supprimé ou déplacé depuis le Finder.
+Known limit: the scope is judged from the tree known in the database. A folder
+moved out of the write folder from another device, and not read again yet, can
+still be deleted or moved from Finder.
 
-## Construire
+## Build
 
-1. Renseigner `Config.xcconfig` (équipe, identifiant de l'app).
-2. `xcodegen generate` dans ce dossier (ou créer le projet à la main avec les
-   mêmes réglages que `project.yml`).
-3. Construire le schéma `BetterDrive`. Le script `build-rust.sh` compile le
-   moteur (`crates/bd-ffi`) en bibliothèque statique.
+1. Fill in `Config.xcconfig` (team, app identifier, Entra application ID).
+2. `xcodegen generate` in this folder.
+3. Build the `BetterDrive` scheme. `build-rust.sh` builds the Rust libraries:
+   `bd-ffi` (the engine) for the extension, `bd-app` (the window and the
+   engine) for the app. A recent stable Rust is required.
 
-## Premier lancement
+The Debug build has its own identifier (`.dev`), its own data and no updates:
+it can run next to the installed app.
 
-L'app et l'extension partagent un dossier de données dans le conteneur du
-groupe d'apps (son chemin s'affiche dans la fenêtre). Il doit contenir
-`state.db` et `token.json`, produits par `betterdrive login` puis
-`betterdrive scan` avec `--data-dir <ce dossier>`.
+On the development machine, build with `xcodebuild` without
+`-derivedDataPath`: macOS binds the Finder folder to the location of the
+extension that created it, and deleting that copy makes the folder unusable.
 
-Puis : « Activer le dossier dans le Finder ». « Actualiser depuis OneDrive »
-relit les changements et prévient le Finder.
+## First launch
 
-## État
+Sign in from the app (device code: the Microsoft page opens and the code is
+already copied), then enable the folder. If the folder stays empty, allow
+BetterDrive in System Settings > General > Login Items & Extensions > File
+Providers. The app and the extension share a data folder in the app group
+container (`state.db`, `token.json`, `settings.json`).
 
-Le moteur se compile et ses tests passent sur macOS (Apple silicon). Les
-sources Swift passent la vérification de types avec Xcode 27.2. L'app n'a pas
-encore été construite, signée ni lancée.
+## App window
 
-Pour inspecter la bibliothèque statique : `nm -gU --no-llvm-bc libbd_ffi.a`
-(le `nm` d'Apple ne lit pas le bitcode que rustc y joint).
+The window is written in Rust with GPUI (GPUI Kit), in `crates/bd-app`: the
+same code will serve Windows and Linux. The macOS app only keeps the system
+services in Swift (`App/Host.swift`): Finder folder, menu bar icon, updates,
+launch at login. Interface strings are in `crates/bd-app/locales` (English and
+French); the language follows the system unless one is chosen. Appearance
+follows the system, or is set to light or dark.
 
-## Distribuer
+`build-rust.sh bd-app` builds the window and the engine into
+`target/xcode/libbd_app.a` and writes the system libraries to link into
+`libbd_app.ldflags`.
 
-`./package.sh` fabrique `dist/BetterDrive-<version>.zip` : version optimisée,
-universelle (Apple silicon + Intel), signée « Developer ID ». Avec
-`NOTARY_PROFILE=<nom>`, l'app est aussi notarisée par Apple, ce qui permet de
-l'ouvrir sur n'importe quel Mac sans avertissement. Le profil se crée une fois :
-`xcrun notarytool store-credentials <nom> --apple-id <e-mail> --team-id <équipe>`.
-La cible Intel de Rust doit être installée : `rustup target add x86_64-apple-darwin`.
+To see the window alone, without Xcode: `cargo run -p bd-app -- --demo`.
 
-Sur le poste de développement, construire avec `xcodebuild` sans
-`-derivedDataPath` : macOS lie le dossier du Finder à l'emplacement de
-l'extension qui l'a créé, et supprimer cette copie le rend inutilisable.
+To inspect a static library: `nm -gU --no-llvm-bc libbd_ffi.a` (Apple's `nm`
+does not read the bitcode rustc adds to it).
 
-## Mises à jour
+## Distribute
 
-L'app se met à jour avec [Sparkle](https://sparkle-project.org) : elle lit
-`appcast.xml` dans la dernière « release » du dépôt `BD_UPDATE_REPO`, vérifie la
-signature EdDSA de l'archive, puis se remplace (l'extension du Finder est dans
-l'app, elle suit). Ce dépôt doit être public.
+`./package.sh` builds `dist/BetterDrive-<version>.zip`: optimised, universal
+(Apple silicon + Intel), signed with “Developer ID”. With
+`NOTARY_PROFILE=<name>`, the app is also notarised by Apple, so it opens on any
+Mac without a warning. The profile is created once:
+`xcrun notarytool store-credentials <name> --apple-id <e-mail> --team-id <team>`.
+Rust's Intel target must be installed: `rustup target add x86_64-apple-darwin`.
 
-Une seule fois : `./package.sh` (pour récupérer les outils dans `dist/tools`),
-puis `dist/tools/generate_keys`, et reporter la clé publique affichée dans
-`BD_UPDATE_PUBLIC_KEY` (`Config.xcconfig`). La clé privée reste dans le trousseau.
+## Updates
 
-Chaque version : `VERSION=0.0.2 BUILD=2 NOTARY_PROFILE=<profil> PUBLISH=1 ./release.sh`.
-Sans `PUBLISH=1`, les deux fichiers à publier sont préparés dans `dist/feed`.
+The app updates itself with [Sparkle](https://sparkle-project.org): it reads
+`appcast.xml` in the latest release of the `BD_UPDATE_REPO` repository, checks
+the EdDSA signature of the archive, then replaces itself (the Finder extension
+is inside the app and follows). That repository must be public.
 
-## Fenêtre de l'app
+Once: `./package.sh` (to get the tools in `dist/tools`), then
+`dist/tools/generate_keys`, and copy the public key it prints into
+`BD_UPDATE_PUBLIC_KEY` (`Config.xcconfig`). The private key stays in the
+keychain.
 
-La fenêtre est écrite en Rust avec GPUI (GPUI Kit), dans `crates/bd-app` : le
-même code servira sous Windows et Linux. L'app macOS ne garde en Swift que les
-services du système (`App/Host.swift`) : dossier du Finder, icône de la barre
-des menus, mises à jour, ouverture de session. `build-rust.sh bd-app` compile
-la fenêtre et le moteur en `target/xcode/libbd_app.a`, et note dans
-`libbd_app.ldflags` les bibliothèques du système à lier.
-
-Pour voir la fenêtre seule, sans Xcode : `cargo run -p bd-app -- --demo`.
+Each version: `VERSION=0.0.2 BUILD=2 NOTARY_PROFILE=<profile> PUBLISH=1 ./release.sh`.
+Without `PUBLISH=1`, the two files to publish are prepared in `dist/feed`.

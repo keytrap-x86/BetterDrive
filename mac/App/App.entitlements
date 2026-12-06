@@ -10,7 +10,7 @@
     <array>
         <string>$(BD_APP_GROUP)</string>
     </array>
-    <!-- Sparkle : l'app, dans son bac à sable, parle à ses services d'installation. -->
+    <!-- Sparkle: the sandboxed app talks to its installer services. -->
     <key>com.apple.security.temporary-exception.mach-lookup.global-name</key>
     <array>
         <string>$(PRODUCT_BUNDLE_IDENTIFIER)-spks</string>

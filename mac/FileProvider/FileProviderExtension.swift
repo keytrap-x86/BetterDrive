@@ -2,19 +2,19 @@
 import os.log
 import UniformTypeIdentifiers
 
-/// L'extension que macOS charge pour montrer BetterDrive dans le Finder.
+/// The extension macOS loads to show BetterDrive in Finder.
 ///
-/// On liste le OneDrive et on télécharge un fichier quand il est ouvert.
-/// Créer, modifier et supprimer ne sont possibles que dans le dossier
-/// d'écriture choisi dans l'app ; sans lui, tout reste en lecture seule.
+/// It lists the OneDrive and downloads a file when it is opened.
+/// Creating, modifying and deleting are only possible in the write folder
+/// chosen in the app; without it, everything stays read-only.
 final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, @unchecked Sendable {
-    // @unchecked Sendable : tout l'état mutable n'est touché que sur `queue`.
+    // @unchecked Sendable: all mutable state is only touched on `queue`.
     private let domain: NSFileProviderDomain
     private let log = Logger(subsystem: "betterdrive", category: "fileprovider")
-    /// Le moteur n'est pas réentrant côté base : un seul appel à la fois.
+    /// The engine is not reentrant on the database side: one call at a time.
     private let queue = DispatchQueue(label: "betterdrive.engine")
-    /// Envois et téléchargements : plusieurs à la fois, le moteur ne tient sa
-    /// base que le temps de vérifier puis d'enregistrer.
+    /// Uploads and downloads: several at a time, the engine only holds its
+    /// database while checking and then recording.
     private let transfers = DispatchQueue(label: "betterdrive.transfers", attributes: .concurrent)
     private let slots = DispatchSemaphore(value: 4)
     private var engine: Engine?
@@ -24,9 +24,9 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
     required init(domain: NSFileProviderDomain) {
         self.domain = domain
         super.init()
-        // Les droits ont pu changer pendant que l'extension était arrêtée
-        // (dossier d'écriture choisi dans l'app) : on demande au système de
-        // relire les changements dès le démarrage.
+        // Rights may have changed while the extension was stopped (write
+        // folder chosen in the app): ask the system to read the changes
+        // again as soon as we start.
         NSFileProviderManager(for: domain)?.signalEnumerator(for: .workingSet) { _ in }
         startWatching()
     }
@@ -36,9 +36,9 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
         watcher = nil
     }
 
-    /// Tant que l'extension tourne, elle relit OneDrive toutes les 10 secondes
-    /// et prévient le système s'il y a du nouveau. Une relecture sans changement
-    /// est une seule petite requête. L'app fait de même : le moteur évite les doublons.
+    /// While the extension runs, it reads OneDrive again every 10 seconds and
+    /// tells the system when something is new. A read with no change is a
+    /// single small request. The app does the same: the engine avoids duplicates.
     private func startWatching() {
         let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
         timer.schedule(deadline: .now() + 5, repeating: 10, leeway: .seconds(2))
@@ -55,12 +55,12 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
         watcher = timer
     }
 
-    /// Ouvre le moteur à la première demande. À appeler sur `queue`.
+    /// Opens the engine on first use. Call on `queue`.
     private func ready() throws -> (Engine, String) {
         if let engine, let rootID { return (engine, rootID) }
         let opened = try Engine(dataDirectory: try Engine.dataDirectory())
         guard let root = try opened.call("root") as? [String: Any], let id = root["id"] as? String else {
-            throw EngineError(code: "not_enumerated", message: "Le OneDrive n'a pas encore été lu.")
+            throw EngineError(code: "not_enumerated", message: "The OneDrive has not been read yet.")
         }
         engine = opened
         rootID = id
@@ -103,12 +103,12 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
                 guard let manager = NSFileProviderManager(for: self.domain) else {
                     throw EngineError(code: "internal", message: "domaine introuvable")
                 }
-                // Le fichier doit être écrit dans le dossier temporaire du domaine :
-                // le système le déplace ensuite à sa place sans le recopier.
+                // The file must be written in the domain's temporary folder: the
+                // system then moves it into place without copying it.
                 let dest = try manager.temporaryDirectoryURL().appendingPathComponent(UUID().uuidString)
                 try engine.call("fetch", ["id": itemIdentifier.rawValue, "dest": dest.path])
                 guard let item = Item(json: try engine.call("item", ["id": itemIdentifier.rawValue]), rootID: rootID) else {
-                    throw EngineError(code: "not_found", message: "élément disparu")
+                    throw EngineError(code: "not_found", message: "item gone")
                 }
                 progress.completedUnitCount = 1
                 completionHandler(dest, item, nil)
@@ -123,7 +123,7 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
     func enumerator(for containerItemIdentifier: NSFileProviderItemIdentifier,
                     request: NSFileProviderRequest) throws -> NSFileProviderEnumerator {
         if containerItemIdentifier == .trashContainer {
-            // Pas de corbeille dans ce prototype : macOS la demande quand même à l'activation.
+            // No trash in this prototype: macOS still asks for it on activation.
             return EmptyEnumerator()
         }
         let (engine, rootID) = try queue.sync { try self.ready() }
@@ -132,10 +132,10 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
         return Enumerator(engine: engine, rootID: rootID, containerID: container, queue: queue)
     }
 
-    // ----- Écritures -----
+    // ----- Writes -----
     //
-    // Le moteur refuse tout ce qui sort du dossier d'écriture choisi dans l'app,
-    // et tout tant qu'aucun n'est choisi : l'extension ne décide de rien ici.
+    // The engine refuses everything outside the write folder chosen in the app,
+    // and everything while none is chosen: the extension decides nothing here.
 
     private func refused(_ message: String) -> Error {
         NSError(domain: NSFileProviderErrorDomain, code: NSFileProviderError.Code.cannotSynchronize.rawValue,
@@ -159,13 +159,13 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
                 if type == .folder || type.conforms(to: .directory) && !type.conforms(to: .package) {
                     reply = try engine.call("create_folder", ["parent": parentID, "name": name])
                 } else if type == .symbolicLink || type == .aliasFile || type.conforms(to: .package) {
-                    // Liens et paquets (apps, bibliothèques…) : pas dans ce prototype.
+                    // Links and packages (apps, libraries…): not in this prototype.
                     completionHandler(nil, [], false, NSFileProviderError(.excludedFromSync))
                     return
                 } else {
                     var source = url
                     if source == nil {
-                        // Fichier vide : le système ne fournit pas de contenu.
+                        // Empty file: the system provides no content.
                         guard let manager = NSFileProviderManager(for: self.domain) else {
                             throw EngineError(code: "internal", message: "domaine introuvable")
                         }
@@ -176,7 +176,7 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
                     reply = try engine.call("create_file", ["parent": parentID, "name": name, "src": source!.path])
                 }
                 guard let item = Item(json: reply, rootID: rootID) else {
-                    throw EngineError(code: "internal", message: "élément créé mais illisible")
+                    throw EngineError(code: "internal", message: "item created but unreadable")
                 }
                 progress.completedUnitCount = 1
                 completionHandler(item, [], false, nil)
@@ -206,7 +206,7 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
                 var moved = false
                 if changedFields.contains(.parentItemIdentifier) || changedFields.contains(.filename) {
                     if parent == .trashContainer {
-                        completionHandler(nil, [], false, self.refused("BetterDrive n'a pas de corbeille locale."))
+                        completionHandler(nil, [], false, self.refused("BetterDrive has no local trash."))
                         return
                     }
                     reply = try engine.call("move", ["id": id, "parent": self.engineID(parent, rootID: rootID), "name": name])
@@ -214,11 +214,11 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
                 }
                 if changedFields.contains(.contents), let newContents {
                     var params: [String: Any] = ["id": id, "src": newContents.path]
-                    // Après un déplacement, la version a changé par notre fait : on ne la compare plus.
+                    // After a move, the version changed because of us: stop comparing it.
                     if !moved, let base = Item.engineVersion(of: version) { params["base"] = base }
                     reply = try engine.call("replace", params)
                 }
-                // Les autres champs (étiquettes, date d'ouverture…) ne vont pas sur OneDrive.
+                // Other fields (tags, last opened date…) do not go to OneDrive.
                 let current = try reply ?? engine.call("item", ["id": id])
                 guard let result = Item(json: current, rootID: rootID) else {
                     completionHandler(nil, [], false, NSFileProviderError(.noSuchItem))
@@ -247,7 +247,7 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
                 progress.completedUnitCount = 1
                 completionHandler(nil)
             } catch let error as EngineError where error.code == "not_found" {
-                // Déjà supprimé ailleurs : le résultat voulu est atteint.
+                // Already deleted elsewhere: the wanted result is reached.
                 completionHandler(nil)
             } catch {
                 self.log.error("delete: \(error.localizedDescription, privacy: .public)")

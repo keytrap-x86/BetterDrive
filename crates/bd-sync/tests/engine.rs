@@ -292,15 +292,15 @@ async fn new_file_in_a_folder_deleted_on_the_other_side_survives() {
 #[tokio::test]
 async fn file_replaced_by_folder_keeps_both() {
     let mut h = Harness::new();
-    let x = h.remote().put_file(ROOT, "x", b"fichier").unwrap();
+    let x = h.remote().put_file(ROOT, "x", b"file").unwrap();
     h.sync().await;
     h.remote().remove(&x).unwrap();
     let d = h.remote().put_folder(ROOT, "x").unwrap();
     h.remote().put_file(&d, "dedans", b"dedans").unwrap();
-    h.write_local("x", b"fichier modifie");
+    h.write_local("x", b"modified file");
     h.sync().await;
     h.assert_same();
-    assert!(contents(&h.local_tree()).contains(&b"fichier modifie".to_vec()));
+    assert!(contents(&h.local_tree()).contains(&b"modified file".to_vec()));
 }
 
 #[tokio::test]
@@ -338,7 +338,7 @@ async fn local_folder_rename_moves_the_whole_tree_without_transfer() {
 #[tokio::test]
 async fn file_moved_into_a_new_folder_of_the_same_name_keeps_its_identity() {
     let mut h = Harness::new();
-    let projet = h.remote().put_file(ROOT, "Projet", b"le contenu").unwrap();
+    let projet = h.remote().put_file(ROOT, "Projet", b"the content").unwrap();
     h.sync().await;
 
     // “Projet” becomes “Projet/Projet”.
@@ -359,7 +359,7 @@ async fn folder_renamed_then_replaced_by_a_file_is_still_one_move() {
     h.sync().await;
 
     std::fs::rename(h.root.join("Docs"), h.root.join("Papiers")).unwrap();
-    std::fs::write(h.root.join("Docs"), b"un fichier a pris le nom").unwrap();
+    std::fs::write(h.root.join("Docs"), b"a file took the name").unwrap();
     let r = h.sync().await;
     assert_eq!((r.moved_remote, r.uploaded, r.deleted_remote, r.downloaded), (1, 1, 0, 0));
     h.assert_same();
@@ -394,7 +394,7 @@ async fn names_refused_by_onedrive_are_reported_and_left_alone() {
     std::fs::write(h.root.join("quoi?.txt"), b"point d'interrogation").unwrap();
     std::fs::write(h.root.join("fin."), b"point final").unwrap();
     std::fs::create_dir(h.root.join("CON")).unwrap();
-    std::fs::write(h.root.join("CON/dedans.txt"), b"dans un dossier refuse").unwrap();
+    std::fs::write(h.root.join("CON/dedans.txt"), b"in a refused folder").unwrap();
     std::fs::write(h.root.join("~$verrou.docx"), b"verrou Office").unwrap();
     std::fs::write(h.root.join("bon.txt"), b"celui-ci part").unwrap();
     let r = h.sync().await;
@@ -465,7 +465,7 @@ async fn preview_describes_the_sync_and_changes_nothing() {
     let mut h = Harness::new();
     let docs = h.remote().put_folder(ROOT, "Docs").unwrap();
     let keep = h.remote().put_file(&docs, "garde.txt", b"inchange").unwrap();
-    let gone = h.remote().put_file(&docs, "part.txt", b"sera supprime la-bas").unwrap();
+    let gone = h.remote().put_file(&docs, "part.txt", b"will be deleted there").unwrap();
     let edited = h.remote().put_file(&docs, "modif.txt", b"v1").unwrap();
     h.remote().put_file(ROOT, "renomme.txt", b"change de nom ici").unwrap();
     h.remote().put_file(ROOT, "efface.txt", b"efface ici").unwrap();
@@ -606,7 +606,7 @@ async fn ignored_files_already_recorded_are_dropped_too() {
 async fn onenote_notebooks_are_left_to_onenote() {
     let mut h = Harness::new();
     let docs = h.remote().put_folder(ROOT, "Documents").unwrap();
-    h.remote().put_file(&docs, "lettre.txt", b"une lettre").unwrap();
+    h.remote().put_file(&docs, "lettre.txt", b"a letter").unwrap();
     let carnet = h.remote().put_package(&docs, "Mon carnet").unwrap();
     h.remote().put_file(&carnet, "Notes rapides.one", b"section").unwrap();
     let bin = h.remote().put_folder(&carnet, "OneNote_RecycleBin").unwrap();
@@ -658,11 +658,11 @@ async fn local_rename_onto_a_name_taken_on_the_server_keeps_both() {
     let a = h.remote().put_file(ROOT, "a.txt", b"alpha").unwrap();
     h.sync().await;
     std::fs::rename(h.root.join("a.txt"), h.root.join("b.txt")).unwrap();
-    h.remote().put_file(ROOT, "b.txt", b"autre fichier").unwrap();
+    h.remote().put_file(ROOT, "b.txt", b"another file").unwrap();
     h.sync().await;
     h.assert_same();
     let tree = h.local_tree();
-    assert_eq!(tree["b.txt"].as_deref(), Some(&b"autre fichier"[..]));
+    assert_eq!(tree["b.txt"].as_deref(), Some(&b"another file"[..]));
     assert_eq!(tree["b (conflict PC).txt"].as_deref(), Some(&b"alpha"[..]));
     assert_eq!(h.remote().id_at("b (conflict PC).txt").as_deref(), Some(a.as_str()));
 }
@@ -673,11 +673,11 @@ async fn rename_then_edit_on_the_server_brings_the_new_content() {
     let a = h.remote().put_file(ROOT, "a.txt", b"v1").unwrap();
     h.sync().await;
     std::fs::rename(h.root.join("a.txt"), h.root.join("b.txt")).unwrap();
-    h.remote().write(&a, b"v2 du serveur").unwrap();
+    h.remote().write(&a, b"server v2").unwrap();
     let r = h.sync().await;
     assert_eq!((r.moved_remote, r.downloaded, r.conflicts), (1, 1, 0));
     h.assert_same();
-    assert_eq!(h.local_tree()["b.txt"].as_deref(), Some(&b"v2 du serveur"[..]));
+    assert_eq!(h.local_tree()["b.txt"].as_deref(), Some(&b"server v2"[..]));
 }
 
 // ----- Random convergence test -----

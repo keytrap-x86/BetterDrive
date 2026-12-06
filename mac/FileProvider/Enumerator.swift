@@ -1,10 +1,10 @@
 @preconcurrency import FileProvider
 
-/// Répond au Finder : « que contient ce dossier ? » et « quoi de neuf ? ».
+/// Answers Finder: “what does this folder contain?” and “what is new?”.
 final class Enumerator: NSObject, NSFileProviderEnumerator, @unchecked Sendable {
     private let engine: Engine
     private let rootID: String
-    /// Identifiant OneDrive du dossier énuméré ; `nil` pour l'ensemble de travail.
+    /// OneDrive identifier of the enumerated folder; `nil` for the working set.
     private let containerID: String?
     private let queue: DispatchQueue
 
@@ -20,7 +20,7 @@ final class Enumerator: NSObject, NSFileProviderEnumerator, @unchecked Sendable 
     func enumerateItems(for observer: NSFileProviderEnumerationObserver, startingAt page: NSFileProviderPage) {
         queue.async {
             guard let container = self.containerID else {
-                // Ensemble de travail : rien à lister d'emblée, seulement des changements.
+                // Working set: nothing to list up front, only changes.
                 observer.finishEnumerating(upTo: nil)
                 return
             }
@@ -28,7 +28,7 @@ final class Enumerator: NSObject, NSFileProviderEnumerator, @unchecked Sendable 
                 var params: [String: Any] = ["parent": container, "limit": 500]
                 if let cursor = Enumerator.cursor(from: page) { params["cursor"] = cursor }
                 guard let reply = try self.engine.call("children", params) as? [String: Any] else {
-                    throw EngineError(code: "internal", message: "réponse inattendue")
+                    throw EngineError(code: "internal", message: "unexpected response")
                 }
                 let items = (reply["items"] as? [Any] ?? []).compactMap { Item(json: $0, rootID: self.rootID) }
                 observer.didEnumerate(items)
@@ -47,12 +47,12 @@ final class Enumerator: NSObject, NSFileProviderEnumerator, @unchecked Sendable 
         queue.async {
             do {
                 guard let from = Enumerator.number(from: anchor) else {
-                    // Ancre illisible : le Finder repart d'une énumération complète.
+                    // Unreadable anchor: Finder starts again from a full enumeration.
                     observer.finishEnumeratingWithError(NSFileProviderError(.syncAnchorExpired))
                     return
                 }
                 guard let reply = try self.engine.call("changes", ["anchor": from, "limit": 500]) as? [String: Any] else {
-                    throw EngineError(code: "internal", message: "réponse inattendue")
+                    throw EngineError(code: "internal", message: "unexpected response")
                 }
                 var updated = (reply["updated"] as? [Any] ?? []).compactMap { Item(json: $0, rootID: self.rootID) }
                 if let container = self.containerID {
@@ -79,7 +79,7 @@ final class Enumerator: NSObject, NSFileProviderEnumerator, @unchecked Sendable 
         }
     }
 
-    // Les ancres et les curseurs de page sont des nombres, écrits en texte.
+    // Anchors and page cursors are numbers, written as text.
 
     static func anchor(for value: Int64) -> NSFileProviderSyncAnchor {
         NSFileProviderSyncAnchor(Data("bd:\(value)".utf8))
@@ -93,7 +93,7 @@ final class Enumerator: NSObject, NSFileProviderEnumerator, @unchecked Sendable 
         NSFileProviderPage(Data("bd:\(value)".utf8))
     }
 
-    /// `nil` pour les pages initiales du système, qui ne sont pas les nôtres.
+    /// `nil` for the system's initial pages, which are not ours.
     static func cursor(from page: NSFileProviderPage) -> Int64? {
         decode(page.rawValue)
     }
@@ -111,7 +111,7 @@ final class Enumerator: NSObject, NSFileProviderEnumerator, @unchecked Sendable 
         case "network": return NSFileProviderError(.serverUnreachable)
         case "ignored": return NSFileProviderError(.excludedFromSync)
         case "read_only", "out_of_scope", "bad_name", "name_taken", "changed", "rejected", "bad_request":
-            // Refus définitif : réessayer ne servirait à rien.
+            // Final refusal: retrying would not help.
             return NSError(domain: NSFileProviderErrorDomain, code: NSFileProviderError.Code.cannotSynchronize.rawValue,
                            userInfo: [NSLocalizedDescriptionKey: e.message])
         default: return NSError(domain: NSCocoaErrorDomain, code: NSFileReadUnknownError,
@@ -120,7 +120,7 @@ final class Enumerator: NSObject, NSFileProviderEnumerator, @unchecked Sendable 
     }
 }
 
-/// Conteneur toujours vide et sans changement (la corbeille, dans ce prototype).
+/// Container that is always empty and never changes (the trash, in this prototype).
 final class EmptyEnumerator: NSObject, NSFileProviderEnumerator, @unchecked Sendable {
     private static let anchor = NSFileProviderSyncAnchor(Data([0]))
 

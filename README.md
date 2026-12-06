@@ -1,98 +1,105 @@
 # BetterDrive
 
-Client de synchronisation OneDrive léger, écrit en Rust : comptes personnels et
-professionnels (SharePoint), fichiers à la demande, Windows et macOS d'abord.
+Lightweight OneDrive sync client written in Rust: personal and work accounts
+(SharePoint), files on demand, Windows and macOS first.
 
-État : **prototype du cœur**, en ligne de commande.
+Status: **prototype**.
 
-- Lecture de l'arbre distant d'un vrai OneDrive par le flux delta de Microsoft
-  Graph, rangé dans SQLite sans jamais tenir l'arbre en mémoire (`betterdrive scan`).
-- Moteur de synchro bidirectionnel à trois arbres (distant, local, synchronisé),
-  testé contre un OneDrive simulé.
-- Client Graph complet pour le moteur (téléchargement en flux, envois simples
-  et par session, dossiers, suppressions gardées par eTag), testé contre un
-  faux serveur HTTP. Aucune commande ne lance encore le moteur sur un vrai
-  compte : aucune écriture n'est envoyée à OneDrive.
+- Reads the remote tree of a real OneDrive through the Microsoft Graph delta
+  feed, stored in SQLite without ever holding the tree in memory
+  (`betterdrive scan`).
+- Two-way sync engine with three trees (remote, local, synced), tested against
+  a simulated OneDrive.
+- Graph client for the engine (streamed downloads, simple and session uploads,
+  folders, deletions guarded by eTag), tested against a fake HTTP server.
+- macOS app with a File Provider extension: the OneDrive appears in Finder,
+  files download when opened, writes are limited to one folder chosen in the
+  app. See [mac/README.md](mac/README.md).
+- App window written with GPUI (GPUI Kit), in English and French.
 
 ## Crates
 
-| Crate | Rôle |
+| Crate | Role |
 | --- | --- |
-| `bd-model` | Types partagés |
-| `bd-store` | Base d'état SQLite |
-| `bd-auth` | Connexion Microsoft (flux device code pour l'instant) |
-| `bd-graph` | Client Graph : delta, `Retry-After`, OneDrive simulé pour les tests |
-| `bd-hash` | `quickXorHash`, le hash de contenu de OneDrive |
-| `bd-sync` | Observateur distant et moteur de réconciliation |
-| `betterdrive` | Ligne de commande |
+| `bd-model` | Shared types |
+| `bd-store` | SQLite state database |
+| `bd-auth` | Microsoft sign-in (device code flow for now) |
+| `bd-graph` | Graph client: delta, `Retry-After`, simulated OneDrive for tests |
+| `bd-hash` | `quickXorHash`, OneDrive's content hash |
+| `bd-sync` | Remote observer and reconciliation engine |
+| `bd-provider` | Answers for system integrations (File Provider, Cloud Files) |
+| `bd-ffi` | C bridge of the engine, and guarded writes |
+| `bd-app` | App window (GPUI) |
+| `betterdrive` | Command-line tool |
 
-## Essayer
+## Try it
 
 ```sh
-cargo test --workspace
-cargo run --release -p betterdrive -- bench --items 1000000   # sans réseau
+cargo test --workspace --exclude bd-app
+cargo run --release -p betterdrive -- bench --items 1000000   # no network
+cargo run -p bd-app -- --demo                                 # the window, with sample data
 ```
 
-Contre un vrai compte, il faut une application Entra ID publique (comptes de
-tout annuaire et comptes personnels, « flux de client public » autorisé,
-permissions déléguées `Files.ReadWrite.All`, `User.Read`, `offline_access`) :
+`bd-app` needs a recent stable Rust and, on Linux, `libxkbcommon-dev` and
+`libxkbcommon-x11-dev`.
+
+Against a real account, a public Entra ID application is required (accounts in
+any directory and personal accounts, “public client flows” allowed, delegated
+permissions `Files.ReadWrite.All`, `User.Read`, `offline_access`):
 
 ```sh
-betterdrive login --client-id <identifiant de l'application>
-betterdrive scan      # affiche le pic de mémoire et la taille de la base
-betterdrive preview --folder <dossier>   # aperçu à blanc : ce qu'une synchro ferait, sans rien modifier
+betterdrive login --client-id <application ID>
+betterdrive scan      # prints peak memory and database size
+betterdrive preview --folder <folder>   # dry run: what a sync would do, changing nothing
 betterdrive status
 ```
 
-## Mesures
+## Measurements
 
-Faux drive, sans réseau, Linux x86_64, binaire `--release` :
+Fake drive, no network, Linux x86_64, `--release` binary:
 
-| Éléments | Pic de mémoire | Base sur disque | Durée |
+| Items | Peak memory | Database on disk | Duration |
 | --- | --- | --- | --- |
-| 100 000 | 25 Mo | 31 Mo | 0,9 s |
-| 1 000 000 | 25 Mo | 291 Mo | 7,3 s |
+| 100,000 | 25 MB | 31 MB | 0.9 s |
+| 1,000,000 | 25 MB | 291 MB | 7.3 s |
 
-## Règles du moteur
+## Engine rules
 
-En cas de doute, on garde les deux versions ; rien n'est supprimé définitivement
-(les fichiers retirés du dossier vont dans une corbeille BetterDrive).
+When in doubt, both versions are kept; nothing is deleted permanently (files
+removed from the folder go to a BetterDrive trash).
 
-| Situation | Résultat |
+| Situation | Result |
 | --- | --- |
-| Modifié d'un seul côté | Propagé à l'autre |
-| Modifié des deux côtés, contenu identique | Rien à faire |
-| Modifié des deux côtés, contenu différent | La version du serveur garde le nom, la version locale devient `nom (conflit PC).ext` |
-| Modifié d'un côté, supprimé de l'autre | La version modifiée survit |
-| Nouveau fichier dans un dossier supprimé de l'autre côté | Le dossier est recréé avec ce fichier |
-| Dossier renommé ou déplacé sur le serveur | Renommé localement, sans retéléchargement |
-| Fichier ou dossier renommé ou déplacé localement | Un seul « déplacer » sur le serveur : même élément (historique, partages), aucun envoi ni suppression |
-| Renommé des deux côtés | Le serveur l'emporte |
-| Renommé localement vers un nom déjà pris sur le serveur | Les deux sont gardés, l'élément local prend un nom de conflit |
-| Nom refusé par OneDrive (`" * : < > ? / \ \|`, espace ou point en bord de nom, `CON`, `.lock`, `_vti_`, plus de 255 caractères, chemin de plus de 400) | Signalé avec la raison, laissé en place, jamais renommé ; le reste continue |
-| Renommé localement vers un nom refusé | Signalé ; le serveur garde l'ancien nom |
-| Deux noms qui ne diffèrent que par les majuscules | Le second est signalé, aucun n'est écrasé |
-| `desktop.ini`, `.DS_Store`, `Thumbs.db`, `*.tmp`, `~$*` | Ignorés, comme le client officiel |
-| Fichier identique déjà présent des deux côtés | Adopté sans transfert (reprise d'un dossier existant) |
+| Modified on one side only | Propagated to the other |
+| Modified on both sides, same content | Nothing to do |
+| Modified on both sides, different content | The server version keeps the name, the local version becomes `name (conflict PC).ext` |
+| Modified on one side, deleted on the other | The modified version survives |
+| New file in a folder deleted on the other side | The folder is recreated with that file |
+| Folder renamed or moved on the server | Renamed locally, without downloading again |
+| File or folder renamed or moved locally | A single “move” on the server: same item (history, shares), no upload or deletion |
+| Renamed on both sides | The server wins |
+| Renamed locally to a name already taken on the server | Both are kept, the local item takes a conflict name |
+| Name refused by OneDrive (`" * : < > ? / \ \|`, leading or trailing space, trailing dot, `CON`, `.lock`, `_vti_`, more than 255 characters, path longer than 400) | Reported with the reason, left in place, never renamed; the rest continues |
+| Renamed locally to a refused name | Reported; the server keeps the old name |
+| Two names that differ only by case | The second is reported, neither is overwritten |
+| `desktop.ini`, `.DS_Store`, `Thumbs.db`, `*.tmp`, `~$*` | Ignored, like the official client |
+| Identical file already present on both sides | Adopted without a transfer (taking over an existing folder) |
 
-Un test aléatoire (`crates/bd-sync/tests/engine.rs`) applique des modifications
-au hasard des deux côtés, synchronise, puis vérifie que les deux arbres sont
-identiques et qu'aucun contenu nouveau n'a disparu. `BD_SEEDS=50000` pour une
-longue campagne.
+A random test (`crates/bd-sync/tests/engine.rs`) applies random changes on
+both sides, syncs, then checks that both trees are identical and that no new
+content disappeared. `BD_SEEDS=50000` for a long run.
 
-Un renommage local est reconnu par l'identifiant de fichier du système (inode).
-S'il ne peut pas l'être (identifiant indisponible, fichier modifié et renommé
-entre deux parcours), on retombe sur une création suivie d'une suppression.
-Dans une même passe, les envois et déplacements partent toujours avant les
-suppressions côté serveur : le serveur n'est jamais sans copie du fichier, et
-l'ancien élément va dans la corbeille OneDrive (récupérable).
+A local rename is recognised through the system's file identifier (inode on
+Unix, NTFS file index on Windows). When it cannot be (identifier unavailable,
+file modified and renamed between two scans), it falls back to a creation
+followed by a deletion. Within one pass, uploads and moves always go out before
+server-side deletions: the server is never without a copy of the file, and the
+old item goes to the OneDrive recycle bin (recoverable).
 
-Limites connues : l'identifiant de fichier n'est lu que sous Unix pour
-l'instant (identifiant NTFS à brancher pour Windows) ; le disque est parcouru
-en entier à chaque passe ; les noms que seul le serveur refuse (`forms` à la
-racine d'une bibliothèque SharePoint, `#` et `%` sur d'anciens réglages) ne
-sont pas encore signalés proprement.
+Known limits: the disk is scanned in full on each pass; names only the server
+refuses (`forms` at the root of a SharePoint library, `#` and `%` with old
+tenant settings) are not reported cleanly yet.
 
 ## Licence
 
-MIT ou Apache-2.0, au choix.
+MIT or Apache-2.0, at your option.

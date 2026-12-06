@@ -1,4 +1,4 @@
-//! Prototype en ligne de commande du cœur de BetterDrive.
+//! Command-line prototype of the BetterDrive core.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -13,9 +13,9 @@ use bd_sync::{observe_remote, Engine, Kind, Plan};
 use clap::{Parser, Subcommand};
 
 #[derive(Parser)]
-#[command(name = "betterdrive", version, about = "Prototype du cœur de synchro BetterDrive")]
+#[command(name = "betterdrive", version, about = "Prototype of the BetterDrive sync core")]
 struct Cli {
-    /// Dossier des données (base d'état, jeton). Par défaut : dossier de données de l'utilisateur.
+    /// Data folder (state database, token). Default: the user's data folder.
     #[arg(long, global = true, env = "BETTERDRIVE_DATA_DIR")]
     data_dir: Option<PathBuf>,
     #[command(subcommand)]
@@ -24,42 +24,42 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Connecte un compte Microsoft personnel ou professionnel (flux « device code »).
+    /// Signs in a personal or work Microsoft account (device code flow).
     Login {
-        /// Identifiant de l'application enregistrée dans Entra ID.
+        /// ID of the application registered in Entra ID.
         #[arg(long, env = "BETTERDRIVE_CLIENT_ID")]
         client_id: String,
     },
-    /// Oublie le compte connecté.
+    /// Forgets the signed-in account.
     Logout,
-    /// Met à jour l'arbre distant du OneDrive connecté et affiche la mémoire utilisée.
+    /// Updates the remote tree of the signed-in OneDrive and prints the memory used.
     Scan {
-        /// Nombre d'éléments demandés par page du flux delta (1000 par défaut, le maximum servi).
+        /// Number of items requested per page of the delta feed (1000 by default, the maximum served).
         #[arg(long)]
         page_size: Option<u32>,
     },
-    /// Aperçu « à blanc » : compare le OneDrive connecté à un dossier local et
-    /// affiche ce qu'une synchronisation ferait. Ne modifie ni le OneDrive ni le dossier.
+    /// Dry-run preview: compares the signed-in OneDrive with a local folder and
+    /// prints what a sync would do. Changes neither the OneDrive nor the folder.
     Preview {
-        /// Dossier local à comparer (par exemple le dossier OneDrive existant).
+        /// Local folder to compare (for example the existing OneDrive folder).
         #[arg(long)]
         folder: PathBuf,
     },
-    /// Diagnostic en lecture seule : montre comment OneDrive décrit un élément
-    /// (dossier, fichier, carnet OneNote…) et ses premiers enfants.
+    /// Read-only diagnostic: shows how OneDrive describes an item
+    /// (folder, file, OneNote notebook…) and its first children.
     Inspect {
-        /// Chemin dans le OneDrive, par exemple "Documents/Mon carnet".
+        /// Path in the OneDrive, for example "Documents/My notebook".
         #[arg(long)]
         path: String,
     },
-    /// Affiche ce que contient la base d'état.
+    /// Prints what the state database contains.
     Status,
-    /// Mesure le pic de mémoire sur un faux drive, sans réseau.
+    /// Measures peak memory on a fake drive, without a network.
     Bench {
-        /// Nombre d'éléments du faux drive.
+        /// Number of items in the fake drive.
         #[arg(long, default_value_t = 1_000_000)]
         items: u64,
-        /// Garder la base produite au lieu de la supprimer.
+        /// Keep the database produced instead of deleting it.
         #[arg(long)]
         keep: bool,
     },
@@ -69,14 +69,14 @@ fn data_dir(cli: &Cli) -> Result<PathBuf> {
     let dir = match &cli.data_dir {
         Some(d) => d.clone(),
         None => dirs::data_local_dir()
-            .context("dossier de données de l'utilisateur introuvable")?
+            .context("the user's data folder was not found")?
             .join("BetterDrive"),
     };
-    std::fs::create_dir_all(&dir).with_context(|| format!("création de {}", dir.display()))?;
+    std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
     Ok(dir)
 }
 
-/// Suit le pic de mémoire résidente du processus.
+/// Tracks the peak resident memory of the process.
 struct PeakRss(usize);
 
 impl PeakRss {
@@ -91,7 +91,7 @@ impl PeakRss {
         now
     }
     fn peak_mb(&self) -> f64 {
-        // Sous Linux le noyau connaît le vrai pic (VmHWM), plus fiable que l'échantillonnage.
+        // On Linux the kernel knows the real peak (VmHWM), more reliable than sampling.
         #[cfg(target_os = "linux")]
         if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
             if let Some(kb) = status
@@ -124,7 +124,7 @@ async fn run_scan(
         if last_print.elapsed().as_secs() >= 2 {
             last_print = Instant::now();
             eprintln!(
-                "  {} pages, {} éléments, mémoire {:.0} Mo",
+                "  {} pages, {} items, memory {:.0} MB",
                 s.pages,
                 s.upserted,
                 mb(now)
@@ -142,14 +142,14 @@ async fn run_scan(
             std::fs::metadata(p).ok().map(|m| m.len())
         })
         .sum();
-    println!("Changements reçus  : {} ajouts ou mises à jour, {} suppressions, {} pages", scan.upserted, scan.deleted, scan.pages);
+    println!("Changes received : {} additions or updates, {} deletions, {} pages", scan.upserted, scan.deleted, scan.pages);
     if scan.resynced {
-        println!("Réénumération      : oui (jeton delta expiré)");
+        println!("Re-enumeration   : yes (delta token expired)");
     }
-    println!("Arbre distant      : {} fichiers, {} dossiers, {:.1} Go", counts.files, counts.folders, counts.bytes as f64 / 1e9);
-    println!("Durée              : {:.1} s ({:.0} éléments/s)", secs, scan.upserted as f64 / secs.max(0.001));
-    println!("Pic de mémoire     : {:.0} Mo", rss.peak_mb());
-    println!("Base sur disque    : {:.0} Mo", db_size as f64 / (1024.0 * 1024.0));
+    println!("Remote tree      : {} files, {} folders, {:.1} GB", counts.files, counts.folders, counts.bytes as f64 / 1e9);
+    println!("Duration         : {:.1} s ({:.0} items/s)", secs, scan.upserted as f64 / secs.max(0.001));
+    println!("Peak memory      : {:.0} MB", rss.peak_mb());
+    println!("Database on disk : {:.0} MB", db_size as f64 / (1024.0 * 1024.0));
     Ok(())
 }
 
@@ -168,19 +168,19 @@ async fn main() -> Result<()> {
         Command::Login { client_id } => {
             let auth = Authenticator::new(&token_path);
             let code = auth.begin_device_login(client_id, DEFAULT_SCOPES).await?;
-            println!("Ouvre {} et saisis le code {}", code.verification_uri, code.user_code);
-            println!("En attente de la validation…");
+            println!("Open {} and enter the code {}", code.verification_uri, code.user_code);
+            println!("Waiting for confirmation…");
             auth.finish_device_login(client_id, &code).await?;
             let graph = GraphClient::new(Arc::new(auth))?;
             let info = graph.drive_info().await?;
             let store = Store::open(&db_path)?;
             let acc = store.upsert_account(info.kind, None, &info.owner)?;
             store.upsert_drive(acc, &info.id)?;
-            println!("Connecté : {} (compte {})", info.owner, kind_label(info.kind));
+            println!("Signed in: {} ({} account)", info.owner, kind_label(info.kind));
         }
         Command::Logout => {
             Authenticator::new(&token_path).logout()?;
-            println!("Compte oublié. La base d'état est conservée dans {}", dir.display());
+            println!("Account forgotten. The state database is kept in {}", dir.display());
         }
         Command::Scan { page_size } => {
             let auth = Authenticator::new(&token_path);
@@ -192,51 +192,51 @@ async fn main() -> Result<()> {
             let mut store = Store::open(&db_path)?;
             let acc = store.upsert_account(info.kind, None, &info.owner)?;
             let drive = store.upsert_drive(acc, &info.id)?;
-            eprintln!("Lecture du OneDrive de {}…", info.owner);
+            eprintln!("Reading the OneDrive of {}…", info.owner);
             run_scan(&mut graph, &mut store, drive, &db_path).await?;
         }
         Command::Preview { folder } => {
-            anyhow::ensure!(folder.is_dir(), "{} n'est pas un dossier", folder.display());
+            anyhow::ensure!(folder.is_dir(), "{} is not a folder", folder.display());
             let auth = Authenticator::new(&token_path);
             let graph = GraphClient::new(Arc::new(auth))?;
             let info = graph.drive_info().await?;
             let store = Store::open(&db_path)?;
             let acc = store.upsert_account(info.kind, None, &info.owner)?;
             let drive = store.upsert_drive(acc, &info.id)?;
-            eprintln!("Lecture du OneDrive de {} et de {}…", info.owner, folder.display());
-            eprintln!("Aperçu seulement : rien ne sera modifié, ni sur OneDrive ni dans le dossier.");
+            eprintln!("Reading the OneDrive of {} and {}…", info.owner, folder.display());
+            eprintln!("Preview only: nothing will be changed, neither on OneDrive nor in the folder.");
             let start = Instant::now();
-            // ReadOnly refuse toute écriture vers Graph, quoi que fasse le moteur.
-            let mut engine = Engine::new(store, ReadOnly(graph), drive, folder, dir.join("corbeille"), "aperçu");
+            // ReadOnly refuses every write to Graph, whatever the engine does.
+            let mut engine = Engine::new(store, ReadOnly(graph), drive, folder, dir.join("trash"), "preview");
             let plan = engine.preview().await?;
             print_plan(&plan);
-            // Hors Linux c'est la mémoire en fin de traitement, pas le pic exact.
-            println!("Durée : {:.1} s, mémoire : {:.0} Mo", start.elapsed().as_secs_f64(), PeakRss::new().peak_mb());
+            // Outside Linux this is the memory at the end of the run, not the exact peak.
+            println!("Duration: {:.1} s, memory: {:.0} MB", start.elapsed().as_secs_f64(), PeakRss::new().peak_mb());
         }
         Command::Inspect { path } => {
             let graph = GraphClient::new(Arc::new(Authenticator::new(&token_path)))?;
             let (item, children) = graph.inspect_path(path).await?;
             println!("{}", serde_json::to_string_pretty(&item)?);
-            println!("Premiers enfants :");
+            println!("First children:");
             println!("{}", serde_json::to_string_pretty(&children)?);
         }
         Command::Status => {
             let store = Store::open(&db_path)?;
             let drives = store.list_drives()?;
             if drives.is_empty() {
-                println!("Aucun compte. Lancer `betterdrive login --client-id <id>`.");
+                println!("No account. Run `betterdrive login --client-id <id>`.");
             }
             for d in drives {
                 let c = store.counts(d.drive_id)?;
                 println!(
-                    "{} ({}) : {} fichiers, {} dossiers, {:.1} Go, {} en attente de traitement, delta {}",
+                    "{} ({}): {} files, {} folders, {:.1} GB, {} pending, delta {}",
                     d.username,
                     d.kind,
                     c.files,
                     c.folders,
                     c.bytes as f64 / 1e9,
                     c.dirty,
-                    if d.has_delta_link { "à jour" } else { "à faire ou interrompu" }
+                    if d.has_delta_link { "up to date" } else { "to do or interrupted" }
                 );
             }
         }
@@ -247,11 +247,11 @@ async fn main() -> Result<()> {
                 let acc = store.upsert_account(AccountKind::Business, None, "bench@example.invalid")?;
                 let drive = store.upsert_drive(acc, "bench")?;
                 let mut fake = FakeDrive::new(*items);
-                eprintln!("Faux drive de {items} éléments, sans réseau…");
+                eprintln!("Fake drive of {items} items, without a network…");
                 run_scan(&mut fake, &mut store, drive, &bench_db).await?;
             }
             if *keep {
-                println!("Base conservée : {}", bench_db.display());
+                println!("Database kept: {}", bench_db.display());
             } else {
                 for suffix in ["", "-wal", "-shm"] {
                     let mut p = bench_db.as_os_str().to_owned();
@@ -266,60 +266,60 @@ async fn main() -> Result<()> {
 
 fn print_plan(plan: &Plan) {
     if plan.is_empty() {
-        println!("Tout est à jour : une synchronisation ne ferait rien.");
+        println!("Everything is up to date: a sync would do nothing.");
         return;
     }
     let labels = [
-        (Kind::Compare, "Présents des deux côtés, à comparer (aucun transfert si identiques)"),
-        (Kind::Download, "À télécharger"),
-        (Kind::Upload, "À envoyer"),
-        (Kind::FolderLocal, "Dossiers à créer ici"),
-        (Kind::FolderRemote, "Dossiers à créer sur OneDrive"),
-        (Kind::MoveLocal, "Renommages ou déplacements à rejouer ici"),
-        (Kind::MoveRemote, "Renommages ou déplacements à envoyer"),
-        (Kind::TrashLocal, "Supprimés sur OneDrive, iraient dans la corbeille BetterDrive"),
-        (Kind::DeleteRemote, "Supprimés ici, iraient dans la corbeille OneDrive"),
-        (Kind::Conflict, "Modifiés des deux côtés, les deux versions seraient gardées"),
+        (Kind::Compare, "Present on both sides, to compare (no transfer if identical)"),
+        (Kind::Download, "To download"),
+        (Kind::Upload, "To upload"),
+        (Kind::FolderLocal, "Folders to create here"),
+        (Kind::FolderRemote, "Folders to create on OneDrive"),
+        (Kind::MoveLocal, "Renames or moves to replay here"),
+        (Kind::MoveRemote, "Renames or moves to send"),
+        (Kind::TrashLocal, "Deleted on OneDrive, would go to the BetterDrive trash"),
+        (Kind::DeleteRemote, "Deleted here, would go to the OneDrive recycle bin"),
+        (Kind::Conflict, "Modified on both sides, both versions would be kept"),
     ];
     for (kind, label) in labels {
         let Some(t) = plan.totals.get(&kind) else { continue };
         if t.bytes > 0 {
-            println!("{label} : {} ({:.1} Mo)", t.count, t.bytes as f64 / 1e6);
+            println!("{label}: {} ({:.1} MB)", t.count, t.bytes as f64 / 1e6);
         } else {
-            println!("{label} : {}", t.count);
+            println!("{label}: {}", t.count);
         }
         let samples = &plan.samples[&kind];
         for path in samples {
             println!("    {path}");
         }
         if t.count as usize > samples.len() {
-            println!("    … et {} autres", t.count as usize - samples.len());
+            println!("    … and {} more", t.count as usize - samples.len());
         }
     }
     if !plan.unreadable.is_empty() {
         println!(
-            "Dossiers qui n'ont pas répondu, non comptés ci-dessus (une vraie synchro refuserait de partir) : {}",
+            "Folders that did not answer, not counted above (a real sync would refuse to start): {}",
             plan.unreadable.len()
         );
         for (path, why) in plan.unreadable.iter().take(50) {
-            println!("    {path} : {why}");
+            println!("    {path}: {why}");
         }
     }
     if !plan.blocked.is_empty() {
-        println!("Noms refusés par OneDrive, laissés tels quels : {}", plan.blocked.len());
+        println!("Names refused by OneDrive, left as they are: {}", plan.blocked.len());
         for (path, why) in plan.blocked.iter().take(50) {
-            println!("    {path} : {why}");
+            println!("    {path}: {why}");
         }
         if plan.blocked.len() > 50 {
-            println!("    … et {} autres", plan.blocked.len() - 50);
+            println!("    … and {} more", plan.blocked.len() - 50);
         }
     }
 }
 
 fn kind_label(kind: AccountKind) -> &'static str {
     match kind {
-        AccountKind::Personal => "personnel",
-        AccountKind::Business => "professionnel",
+        AccountKind::Personal => "personal",
+        AccountKind::Business => "work",
     }
 }
 
