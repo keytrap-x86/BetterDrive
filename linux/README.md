@@ -6,9 +6,9 @@ is kept in a cache that the app can empty ("Free up space").
 
 ## Install
 
-- Debian, Ubuntu and relatives: `sudo apt install ./betterdrive_<version>_amd64.deb`
+- Debian, Ubuntu and relatives: `sudo apt install ./BetterDrive-<version>-linux-amd64.deb`
 - Any distribution, for the current user and without administrator rights:
-  unpack `BetterDrive-linux-x86_64.tar.gz` and run `./install.sh`
+  unpack `BetterDrive-<version>-linux-x86_64.tar.gz` and run `./install.sh`
   (`./install.sh --remove` undoes it). The folder needs the `fuse3` package.
 
 Both come out of the `linux-app` job of the CI workflow.

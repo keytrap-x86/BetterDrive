@@ -312,9 +312,12 @@ impl Host for WindowsHost {
         true
     }
     fn check_updates(&self) {}
-    fn update_file(&self, version: &str) -> Option<String> {
-        let suffix = if cfg!(target_arch = "aarch64") { "-arm64" } else { "" };
-        Some(format!("BetterDrive-Setup-{version}{suffix}.exe"))
+    fn update_file(&self) -> Option<&'static str> {
+        Some(if cfg!(target_arch = "aarch64") {
+            "-windows-arm64-setup.exe"
+        } else {
+            "-windows-x64-setup.exe"
+        })
     }
     fn install_update(&self, file: &std::path::Path) -> Result<(), String> {
         use std::os::windows::process::CommandExt;

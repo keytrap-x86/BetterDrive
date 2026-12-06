@@ -338,13 +338,12 @@ impl Host for LinuxHost {
         true
     }
     fn check_updates(&self) {}
-    fn update_file(&self, _version: &str) -> Option<String> {
+    fn update_file(&self) -> Option<&'static str> {
         // Installed for this person from the archive: the app can replace
         // itself. A system package is updated by the system.
         let exe = std::env::current_exe().ok()?;
         let home = dirs::home_dir()?;
-        exe.starts_with(&home)
-            .then(|| "BetterDrive-linux-x86_64.tar.gz".to_owned())
+        exe.starts_with(&home).then_some("-linux-x86_64.tar.gz")
     }
     fn install_update(&self, file: &std::path::Path) -> Result<(), String> {
         let exe = std::env::current_exe().map_err(|e| e.to_string())?;

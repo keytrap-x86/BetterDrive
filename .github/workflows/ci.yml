@@ -3,6 +3,8 @@ name: CI
 on:
   push:
     branches: [main, prototype-coeur, "windows-*", "linux-*"]
+    # A version tag also prepares the release (see the `release` job).
+    tags: ["v*"]
   pull_request:
 
 concurrency:
@@ -51,7 +53,7 @@ jobs:
         include:
           - arch: x64
             target: x86_64-pc-windows-msvc
-            suffix: ""
+            suffix: "-x64"
             define: ""
           - arch: arm64
             target: aarch64-pc-windows-msvc
@@ -96,11 +98,11 @@ jobs:
           path: target/arm-test/*.exe
       - uses: actions/upload-artifact@v4
         with:
-          name: BetterDrive-Setup${{ matrix.suffix }}
+          name: BetterDrive-windows${{ matrix.suffix }}-setup
           path: target/installer/*.exe
       - uses: actions/upload-artifact@v4
         with:
-          name: BetterDrive-windows-app${{ matrix.suffix }}
+          name: BetterDrive-windows${{ matrix.suffix }}-app
           path: target/${{ matrix.target }}/release/betterdrive-app.exe
 
   # The Linux app with its window: a Debian package, and an archive with an
@@ -128,19 +130,46 @@ jobs:
         run: |
           cargo install cargo-deb --locked
           cargo deb -p bd-app --no-build
-      - name: Archive
+      - name: Archive, and the names of the release
         run: |
-          mkdir -p target/archive/BetterDrive
+          version=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "bd-app") | .version')
+          mkdir -p target/archive/BetterDrive target/dist
           cp target/release/betterdrive-app target/release/betterdrive target/archive/BetterDrive/
           cp linux/betterdrive.desktop linux/install.sh linux/README.md target/archive/BetterDrive/
           cp docs/icon.png target/archive/BetterDrive/betterdrive.png
           strip target/archive/BetterDrive/betterdrive-app target/archive/BetterDrive/betterdrive
-          tar -C target/archive -czf target/archive/BetterDrive-linux-x86_64.tar.gz BetterDrive
+          tar -C target/archive -czf "target/dist/BetterDrive-$version-linux-x86_64.tar.gz" BetterDrive
+          cp target/debian/*.deb "target/dist/BetterDrive-$version-linux-amd64.deb"
       - uses: actions/upload-artifact@v4
         with:
           name: BetterDrive-linux-deb
-          path: target/debian/*.deb
+          path: target/dist/*.deb
       - uses: actions/upload-artifact@v4
         with:
           name: BetterDrive-linux-archive
-          path: target/archive/BetterDrive-linux-x86_64.tar.gz
+          path: target/dist/*.tar.gz
+
+  # On a version tag: a draft release with the Windows and Linux files and
+  # the notes of that version from CHANGELOG.md. The Mac files are signed
+  # and notarised on a Mac (mac/release.sh), which then publishes the draft.
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [test, windows-app, linux-app]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          pattern: "BetterDrive-{windows-x64-setup,windows-arm64-setup,linux-deb,linux-archive}"
+          merge-multiple: true
+      - name: Draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          sh .github/release-notes.sh "${TAG#v}" > notes.md
+          ls -l dist
+          gh release create "$TAG" dist/* --draft --verify-tag --title "BetterDrive ${TAG#v}" --notes-file notes.md

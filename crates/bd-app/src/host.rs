@@ -138,9 +138,10 @@ pub trait Host: Send + Sync + 'static {
         false
     }
     fn check_updates(&self);
-    /// The file of a release this copy of the app can install by itself;
-    /// `None` where the person installs updates (a system package).
-    fn update_file(&self, _version: &str) -> Option<String> {
+    /// How the name of the release file this copy of the app can install by
+    /// itself ends, in lower case; `None` where the person installs updates
+    /// (a system package).
+    fn update_file(&self) -> Option<&'static str> {
         None
     }
     /// Installs a downloaded update and starts the new version. The app

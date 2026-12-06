@@ -1,6 +1,7 @@
 #!/bin/sh
-# Publishes a version: signed and notarised app, signed update feed, then a
-# GitHub release in the public repository.
+# The Mac part of a version: signed and notarised app in a disk image, and
+# the signed update feed. With PUBLISH=1 they are added to the draft release
+# the CI made for the tag, which is then published.
 #
 #   VERSION=0.0.2 BUILD=2 NOTARY_PROFILE=betterdrive-notary ./release.sh
 #
@@ -22,21 +23,29 @@ fi
 
 VERSION="$VERSION" BUILD="$BUILD" UPDATE_PUBLIC_KEY="$KEY" NOTARY_PROFILE="$NOTARY_PROFILE" ./package.sh
 
-ZIP="BetterDrive-$VERSION.zip"
+# The release carries one Mac file: a notarised disk image, which is also
+# what the app downloads to update itself.
+VERSION="$VERSION" NOTARY_PROFILE="$NOTARY_PROFILE" ./dmg.sh
+DMG="BetterDrive-$VERSION-macos-universal.dmg"
 FEED=dist/feed
 rm -rf "$FEED"
 mkdir -p "$FEED"
-cp "dist/$ZIP" "$FEED/"
-# Signs the archive with the keychain key and writes appcast.xml.
+cp "dist/BetterDrive-$VERSION.dmg" "$FEED/$DMG"
+# Signs the image with the keychain key and writes appcast.xml.
 dist/tools/generate_appcast \
     --download-url-prefix "https://github.com/$REPO/releases/download/v$VERSION/" \
     "$FEED"
 
-echo "--- Ready: $FEED/$ZIP and $FEED/appcast.xml"
+echo "--- Ready: $FEED/$DMG and $FEED/appcast.xml"
+# Pushing the tag v$VERSION makes the CI prepare a draft release with the
+# Windows and Linux files and the notes. This adds the Mac files to it and
+# publishes it.
 if [ "${PUBLISH:-0}" = "1" ]; then
-    gh release create "v$VERSION" "$FEED/$ZIP" "$FEED/appcast.xml" \
-        --repo "$REPO" --target "$(git rev-parse HEAD)" --title "BetterDrive $VERSION" --notes "${NOTES:-Version $VERSION}"
+    gh release upload "v$VERSION" "$FEED/$DMG" "$FEED/appcast.xml" --repo "$REPO" --clobber
+    gh release edit "v$VERSION" --repo "$REPO" --draft=false --latest
     echo "Published: https://github.com/$REPO/releases/tag/v$VERSION"
 else
-    echo "Not published (PUBLISH=1 to create the GitHub release in $REPO)."
+    echo "Not published. Once the draft release v$VERSION exists (CI, on the tag):"
+    echo "  gh release upload v$VERSION $FEED/$DMG $FEED/appcast.xml --repo $REPO --clobber"
+    echo "  gh release edit v$VERSION --repo $REPO --draft=false --latest"
 fi

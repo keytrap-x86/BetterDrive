@@ -724,7 +724,7 @@ checksum = "ac07cdecf99051d9a5238b80f35af32cdeba5b336e55d957b318b50137e18da5"
 
 [[package]]
 name = "bd-activity"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "serde",
  "serde_json",
@@ -733,7 +733,7 @@ dependencies = [
 
 [[package]]
 name = "bd-app"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "bd-activity",
  "bd-ffi",
@@ -756,7 +756,7 @@ dependencies = [
 
 [[package]]
 name = "bd-auth"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "async-trait",
  "reqwest",
@@ -769,7 +769,7 @@ dependencies = [
 
 [[package]]
 name = "bd-cloudfiles"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "cloud-filter",
  "windows-sys 0.61.2",
@@ -777,7 +777,7 @@ dependencies = [
 
 [[package]]
 name = "bd-ffi"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "bd-activity",
  "bd-auth",
@@ -798,7 +798,7 @@ dependencies = [
 
 [[package]]
 name = "bd-fuse"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "bd-cloudfiles",
  "fuser",
@@ -807,7 +807,7 @@ dependencies = [
 
 [[package]]
 name = "bd-graph"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "async-trait",
  "bd-activity",
@@ -828,21 +828,21 @@ dependencies = [
 
 [[package]]
 name = "bd-hash"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "base64 0.22.1",
 ]
 
 [[package]]
 name = "bd-model"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "bd-mount"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "bd-activity",
  "bd-auth",
@@ -861,7 +861,7 @@ dependencies = [
 
 [[package]]
 name = "bd-provider"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "bd-model",
  "bd-store",
@@ -871,7 +871,7 @@ dependencies = [
 
 [[package]]
 name = "bd-store"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "bd-model",
  "rusqlite",
@@ -880,7 +880,7 @@ dependencies = [
 
 [[package]]
 name = "bd-sync"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "async-trait",
  "bd-graph",
@@ -897,7 +897,7 @@ dependencies = [
 
 [[package]]
 name = "betterdrive"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "anyhow",
  "bd-auth",

@@ -6,7 +6,7 @@
 ;   ISCC /DAppVersion=0.1.0 /DArm64 /DBinDir=..\target\aarch64-pc-windows-msvc\release windows\installer.iss
 ;
 ; Silent install, for Intune and other deployment tools:
-;   BetterDrive-Setup-x.y.z.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART
+;   BetterDrive-x.y.z-windows-x64-setup.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART
 ; Silent uninstall:
 ;   "%LOCALAPPDATA%\Programs\BetterDrive\unins000.exe" /VERYSILENT
 
@@ -45,9 +45,9 @@ Compression=lzma2/max
 SolidCompression=yes
 OutputDir=..\target\installer
 #ifdef Arm64
-OutputBaseFilename=BetterDrive-Setup-{#AppVersion}-arm64
+OutputBaseFilename=BetterDrive-{#AppVersion}-windows-arm64-setup
 #else
-OutputBaseFilename=BetterDrive-Setup-{#AppVersion}
+OutputBaseFilename=BetterDrive-{#AppVersion}-windows-x64-setup
 #endif
 ; The running app holds this mutex: setup closes it before replacing files.
 AppMutex=BetterDrive.Running

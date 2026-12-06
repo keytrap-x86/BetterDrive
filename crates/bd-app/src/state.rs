@@ -198,6 +198,10 @@ pub struct AppState {
     pub new_version: Option<SharedString>,
     /// An update is being downloaded or installed.
     updating: bool,
+    /// The person asked for the update now: it does not wait for a quiet moment.
+    update_asked: bool,
+    /// What the update check is doing or found, shown next to the version.
+    pub update_note: Option<Status>,
     pub manual_updates: bool,
     /// When the person was last told that syncing is paused.
     paused_notice: Option<std::time::Instant>,
@@ -414,6 +418,8 @@ impl AppState {
             on_demand_actions: host.on_demand_actions(),
             new_version: None,
             updating: false,
+            update_asked: false,
+            update_note: None,
             manual_updates: host.manual_updates(),
             paused_notice: None,
             host,
@@ -655,6 +661,8 @@ impl AppState {
             on_demand_actions: true,
             new_version: None,
             updating: false,
+            update_asked: false,
+            update_note: None,
             manual_updates: false,
             paused_notice: None,
             host,
@@ -1513,6 +1521,14 @@ impl AppState {
     /// person clicked, so the answer is shown either way and the page opens.
     fn look_for_update(&mut self, asked: bool, cx: &mut Context<Self>) {
         let Some(bridge) = self.bridge.clone() else { return };
+        if asked {
+            // A download already under way is installed without waiting.
+            self.update_asked = true;
+            if !self.updating {
+                self.update_note = Some(Status::info(t!("status.update_checking")));
+            }
+            cx.notify();
+        }
         // `BD_VERSION=0.1.0` makes this copy take itself for an older one,
         // to try an update without waiting for the next release.
         let current = std::env::var("BD_VERSION").unwrap_or_else(|_| self.version.to_string());
@@ -1528,13 +1544,14 @@ impl AppState {
                             let line = t!("status.update_available", version = version).into_owned();
                             // The file this copy can install by itself, with
                             // the checksum its release publishes.
-                            let file = this.host.update_file(&version).and_then(|name| {
-                                let asset = release["assets"]
-                                    .as_array()?
-                                    .iter()
-                                    .find(|a| a["name"] == name.as_str())?;
+                            let file = this.host.update_file().and_then(|ending| {
+                                let asset = release["assets"].as_array()?.iter().find(|a| {
+                                    a["name"]
+                                        .as_str()
+                                        .is_some_and(|name| name.to_lowercase().ends_with(ending))
+                                })?;
                                 Some((
-                                    name,
+                                    asset["name"].as_str()?.to_owned(),
                                     asset["url"].as_str()?.to_owned(),
                                     asset["digest"].as_str()?.to_owned(),
                                 ))
@@ -1550,17 +1567,21 @@ impl AppState {
                                     } else {
                                         this.host.notify("BetterDrive", &line);
                                     }
+                                    this.update_note = Some(Status::info(line.clone()));
                                     if !this.busy {
                                         this.status = Status::info(line);
                                     }
                                 }
                             }
-                        } else if asked && !this.busy {
-                            this.status = Status::info(t!("status.up_to_date"));
+                        } else if asked {
+                            this.update_note = Some(Status::info(t!("status.up_to_date")));
                         }
                     }
-                    Err(e) if asked && !this.busy => this.status = Status::error(e),
+                    Err(e) if asked => this.update_note = Some(Status::error(e)),
                     Err(_) => {}
+                }
+                if !this.updating {
+                    this.update_asked = false;
                 }
                 cx.notify();
             });
@@ -1582,9 +1603,8 @@ impl AppState {
             return;
         }
         self.updating = true;
-        if !self.busy {
-            self.status = Status::info(t!("status.update_downloading", version = version.clone()));
-        }
+        self.update_asked |= asked;
+        self.update_note = Some(Status::info(t!("status.update_downloading", version = version.clone())));
         cx.notify();
         cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
             let request = json!({ "repo": crate::REPOSITORY, "name": name, "url": url, "digest": digest });
@@ -1598,10 +1618,21 @@ impl AppState {
                         .ok_or_else(|| t!("error.engine_unavailable").into_owned())
                 });
             // Transfers in progress are left to finish, for up to an hour.
-            if downloaded.is_ok() && !asked {
+            if downloaded.is_ok() {
                 for _ in 0..360 {
                     let quiet = bd_activity::snapshot().running.is_empty();
-                    if quiet && this.update(cx, |this, _| !this.busy).unwrap_or(true) {
+                    let go = this
+                        .update(cx, |this, cx| {
+                            if this.update_asked || (quiet && !this.busy) {
+                                return true;
+                            }
+                            let waiting = t!("status.update_waiting", version = version.clone());
+                            this.update_note = Some(Status::info(waiting));
+                            cx.notify();
+                            false
+                        })
+                        .unwrap_or(true);
+                    if go {
                         break;
                     }
                     cx.background_executor().timer(Duration::from_secs(10)).await;
@@ -1613,15 +1644,15 @@ impl AppState {
                     Ok(()) => {
                         let line = t!("status.update_installing", version = version).into_owned();
                         this.host.notify("BetterDrive", &line);
+                        this.update_note = Some(Status::info(line.clone()));
                         this.status = Status::info(line);
                         cx.notify();
                         cx.quit();
                     }
                     Err(e) => {
                         this.updating = false;
-                        if asked && !this.busy {
-                            this.status = Status::error(e);
-                        }
+                        this.update_asked = false;
+                        this.update_note = Some(Status::error(e));
                         cx.notify();
                     }
                 }

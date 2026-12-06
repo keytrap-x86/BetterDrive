@@ -4,6 +4,8 @@ status:
   folder_renamed: "The folder is now named %{name}."
   update_available: "Version %{version} is available."
   update_downloading: "Downloading version %{version}…"
+  update_checking: "Checking for updates…"
+  update_waiting: "Version %{version} is downloaded: it installs when the transfers in progress are done"
   update_installing: "Installing version %{version}: BetterDrive restarts by itself"
   up_to_date: "BetterDrive is up to date."
   ready: "Ready."

@@ -1980,7 +1980,15 @@ impl MainView {
                                         Some(new) => t!("about.version_new", version = state.version, new = new),
                                         None => t!("about.version", version = state.version),
                                     },
-                                ))),
+                                )))
+                                .when_some(state.update_note.clone(), |column, note| {
+                                    column.child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(if note.failed { palette.danger } else { palette.primary })
+                                            .child(note.text),
+                                    )
+                                }),
                         )
                         .when(state.updates_available || state.manual_updates, |row| {
                             row.child(

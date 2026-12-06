@@ -67,7 +67,7 @@ independent open-source project, not affiliated with Microsoft.
 | Pause, exclusions, transfer limits, choice of folders | Yes | Yes | Yes |
 | Free up space, download all | Yes | From Finder | Yes |
 | Status icons on files | Yes | Yes | No |
-| Installer | `BetterDrive-Setup.exe`, per user, silent install | Signed and notarised app | `.deb`, or an archive with a per-user installer |
+| Installer | Setup program, per user, silent install | Signed and notarised disk image | `.deb`, or an archive with a per-user installer |
 | Updates | Installed by the app (checked against the release's SHA-256) | Installed by the app (Sparkle) | Installed by the app from the archive; the `.deb` is notified |
 | Stop the OneDrive client already there, reversible | Yes | Quit only: its login item is yours to switch off | Yes (the open source `onedrive` client's service) |
 | Code signing | Not signed yet | Developer ID, notarised | Not applicable |
@@ -93,29 +93,32 @@ What has been verified so far:
 
 ## Install
 
-**Windows.** Download `BetterDrive-Setup-x.y.z.exe` from the
-[latest release](https://github.com/keytrap-x86/BetterDrive/releases/latest)
-and run it. Until a release carries it, the installer is the `BetterDrive-Setup`
-artifact of the latest [CI run](https://github.com/keytrap-x86/BetterDrive/actions/workflows/ci.yml).
-For Windows on ARM, take `BetterDrive-Setup-x.y.z-arm64.exe` (artifact
-`BetterDrive-Setup-arm64`). It installs for the current user, without administrator rights, and is not
-code-signed yet: Windows SmartScreen warns on first run. For a fleet (Intune
-and the like):
+Take the file for your computer from the
+[latest release](https://github.com/keytrap-x86/BetterDrive/releases/latest).
+BetterDrive updates itself afterwards.
+
+| Your computer | File |
+| --- | --- |
+| Mac (Apple silicon or Intel) | `BetterDrive-x.y.z-macos-universal.dmg` |
+| Windows 10 or 11 (Intel or AMD) | `BetterDrive-x.y.z-windows-x64-setup.exe` |
+| Windows on ARM | `BetterDrive-x.y.z-windows-arm64-setup.exe` |
+| Linux, any distribution | `BetterDrive-x.y.z-linux-x86_64.tar.gz` |
+| Debian or Ubuntu | `BetterDrive-x.y.z-linux-amd64.deb` |
+
+**Windows.** Run the setup program. It installs for the current user,
+without administrator rights, and is not code-signed yet: Windows SmartScreen
+warns on first run. For a fleet (Intune and the like):
 
 ```
-BetterDrive-Setup-x.y.z.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART
+BetterDrive-x.y.z-windows-x64-setup.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART
 ```
 
-**Linux.** Debian, Ubuntu and relatives: `sudo apt install ./betterdrive_x.y.z_amd64.deb`.
-Any distribution, for the current user and without administrator rights:
-unpack `BetterDrive-linux-x86_64.tar.gz` and run `./install.sh`. Until a
-release carries them, both are artifacts (`BetterDrive-linux-deb`,
-`BetterDrive-linux-archive`) of the latest
-[CI run](https://github.com/keytrap-x86/BetterDrive/actions/workflows/ci.yml).
+**Linux.** Debian, Ubuntu and relatives: `sudo apt install ./BetterDrive-x.y.z-linux-amd64.deb`
+(updated by hand). Any distribution, for the current user and without
+administrator rights: unpack the archive and run `./install.sh`.
 Details in [linux/README.md](linux/README.md).
 
-**macOS.** Download `BetterDrive-x.y.z.zip` from the latest release, move
-BetterDrive to Applications and open it. Updates install themselves.
+**macOS.** Open the disk image and drag BetterDrive to Applications.
 
 On first launch BetterDrive asks you to sign in with your Microsoft account,
 then proposes what to set up on this computer. Nothing is sent to anyone but
