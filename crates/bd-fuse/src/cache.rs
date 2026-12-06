@@ -1,0 +1,406 @@
+//! Contents of files kept on this computer.
+//!
+//! One sparse file per OneDrive file, filled a piece at a time as it is
+//! read. A file modified here is complete and carries a `.dirty` note until
+//! its new content reached OneDrive, so that nothing is lost across a restart.
+
+use std::collections::HashMap;
+use std::fs::File;
+use std::os::unix::fs::{FileExt as _, MetadataExt as _};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+use bd_cloudfiles::{Entry, Source, CHUNK};
+
+/// What a modified file needs to be sent, or to be set aside on a conflict.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Dirty {
+    /// The version the modification started from.
+    pub base: String,
+    pub parent_id: String,
+    pub name: String,
+}
+
+pub struct Content {
+    pub id: String,
+    path: PathBuf,
+    file: File,
+    pub version: String,
+    pub size: u64,
+    /// Which pieces of `CHUNK` bytes are on disk.
+    have: Vec<bool>,
+    pub dirty: Option<Dirty>,
+    /// How many times the file is open in the folder.
+    pub opens: u32,
+    pub wrote: Instant,
+    /// OneDrive holds another version than the one being read: pieces not
+    /// yet on disk can no longer be fetched.
+    pub stale: bool,
+    /// Failed attempts to send the modification.
+    pub attempts: u32,
+}
+
+/// Stable across versions of the program: the cache outlives upgrades.
+fn fnv(text: &str) -> u64 {
+    text.bytes()
+        .fold(0xcbf2_9ce4_8422_2325, |h, b| (h ^ b as u64).wrapping_mul(0x0000_0100_0000_01b3))
+}
+
+fn key(id: &str) -> String {
+    let readable: String = id.chars().filter(char::is_ascii_alphanumeric).take(32).collect();
+    format!("{readable}-{:016x}", fnv(id))
+}
+
+fn pieces(size: u64) -> usize {
+    size.div_ceil(CHUNK) as usize
+}
+
+fn io(e: std::io::Error) -> i32 {
+    e.raw_os_error().unwrap_or(libc::EIO)
+}
+
+impl Content {
+    fn meta(&self) -> PathBuf {
+        self.path.with_extension("meta")
+    }
+
+    fn note(&self) -> PathBuf {
+        self.path.with_extension("dirty")
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Forgets what is on disk and takes the shape of this version.
+    fn reset(&mut self, entry: &Entry) -> std::io::Result<()> {
+        self.file.set_len(0)?;
+        self.file.set_len(entry.size)?;
+        self.version = entry.version.clone();
+        self.size = entry.size;
+        self.have = vec![false; pieces(entry.size)];
+        self.stale = false;
+        let _ = std::fs::remove_file(self.meta());
+        Ok(())
+    }
+
+    /// Remembers which pieces are on disk for the next run.
+    pub fn persist(&self) {
+        if self.dirty.is_some() {
+            return;
+        }
+        let map: String = self.have.iter().map(|&h| if h { '1' } else { '0' }).collect();
+        let _ = std::fs::write(self.meta(), format!("{}\n{}\n{map}\n", self.version, self.size));
+    }
+
+    fn fetch(&mut self, source: &dyn Source, piece: usize) -> Result<(), i32> {
+        if self.have[piece] {
+            return Ok(());
+        }
+        if self.stale {
+            return Err(libc::ESTALE);
+        }
+        let start = piece as u64 * CHUNK;
+        let len = CHUNK.min(self.size - start);
+        let data = source.read(&self.id, start, len).map_err(|_| libc::EIO)?;
+        if data.len() as u64 != len {
+            return Err(libc::EIO);
+        }
+        self.file.write_all_at(&data, start).map_err(io)?;
+        self.have[piece] = true;
+        Ok(())
+    }
+
+    /// Downloads every piece that is not on disk yet.
+    pub fn hydrate(&mut self, source: &dyn Source) -> Result<(), i32> {
+        if self.dirty.is_some() {
+            return Ok(());
+        }
+        for piece in 0..self.have.len() {
+            self.fetch(source, piece)?;
+        }
+        Ok(())
+    }
+
+    pub fn read(&mut self, source: &dyn Source, offset: u64, len: u64) -> Result<Vec<u8>, i32> {
+        let end = self.size.min(offset.saturating_add(len));
+        if offset >= end {
+            return Ok(Vec::new());
+        }
+        if self.dirty.is_none() {
+            for piece in (offset / CHUNK) as usize..=((end - 1) / CHUNK) as usize {
+                self.fetch(source, piece)?;
+            }
+        }
+        let mut data = vec![0; (end - offset) as usize];
+        self.file.read_exact_at(&mut data, offset).map_err(io)?;
+        Ok(data)
+    }
+
+    fn mark_dirty(&mut self, source: &dyn Source, keep: bool, how: &Dirty) -> Result<(), i32> {
+        if self.dirty.is_none() {
+            if keep {
+                self.hydrate(source)?;
+            }
+            let note = format!("{}\n{}\n{}\n{}\n", self.id, how.base, how.parent_id, how.name);
+            std::fs::write(self.note(), note).map_err(io)?;
+            let _ = std::fs::remove_file(self.meta());
+            self.dirty = Some(how.clone());
+            self.attempts = 0;
+        }
+        self.wrote = Instant::now();
+        Ok(())
+    }
+
+    pub fn write(&mut self, source: &dyn Source, offset: u64, data: &[u8], how: &Dirty) -> Result<(), i32> {
+        self.mark_dirty(source, true, how)?;
+        self.file.write_all_at(data, offset).map_err(io)?;
+        self.size = self.size.max(offset + data.len() as u64);
+        Ok(())
+    }
+
+    pub fn truncate(&mut self, source: &dyn Source, size: u64, how: &Dirty) -> Result<(), i32> {
+        self.mark_dirty(source, size > 0, how)?;
+        self.file.set_len(size).map_err(io)?;
+        self.size = size;
+        Ok(())
+    }
+
+    /// Takes the content of another file of this computer as a modification.
+    pub fn take(&mut self, from: &Path, how: &Dirty) -> Result<(), i32> {
+        std::fs::rename(from, &self.path)
+            .or_else(|_| std::fs::copy(from, &self.path).and_then(|_| std::fs::remove_file(from)))
+            .map_err(io)?;
+        self.file = open(&self.path).map_err(io)?;
+        self.size = self.file.metadata().map_err(io)?.len();
+        self.have = vec![true; pieces(self.size)];
+        let note = format!("{}\n{}\n{}\n{}\n", self.id, how.base, how.parent_id, how.name);
+        std::fs::write(self.note(), note).map_err(io)?;
+        let _ = std::fs::remove_file(self.meta());
+        self.dirty = Some(how.clone());
+        self.attempts = 0;
+        self.wrote = Instant::now();
+        Ok(())
+    }
+
+    /// The modification reached OneDrive as this version.
+    pub fn sent(&mut self, entry: &Entry) {
+        self.version = entry.version.clone();
+        self.size = self.file.metadata().map(|m| m.len()).unwrap_or(self.size);
+        self.have = vec![true; pieces(self.size)];
+        self.dirty = None;
+        self.stale = false;
+        let _ = std::fs::remove_file(self.note());
+        self.persist();
+    }
+
+    /// Gives the modified content away (to be kept beside the file after a
+    /// conflict) and goes back to holding nothing.
+    pub fn set_aside(&mut self, to: &Path) -> std::io::Result<()> {
+        if let Some(dir) = to.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        std::fs::rename(&self.path, to)?;
+        self.file = open(&self.path)?;
+        self.dirty = None;
+        self.size = 0;
+        self.version = String::new();
+        self.have = Vec::new();
+        let _ = std::fs::remove_file(self.note());
+        Ok(())
+    }
+
+    pub fn modified(&self) -> Option<std::time::SystemTime> {
+        self.file.metadata().ok()?.modified().ok()
+    }
+}
+
+fn open(path: &Path) -> std::io::Result<File> {
+    File::options().read(true).write(true).create(true).truncate(false).open(path)
+}
+
+pub struct Cache {
+    dir: PathBuf,
+    live: Mutex<HashMap<String, Arc<Mutex<Content>>>>,
+}
+
+impl Cache {
+    /// Opens the cache and takes back the modifications that were not sent.
+    pub fn open(dir: &Path) -> std::io::Result<Self> {
+        std::fs::create_dir_all(dir)?;
+        let mut live = HashMap::new();
+        for file in std::fs::read_dir(dir)?.flatten() {
+            let note = file.path();
+            if note.extension().is_none_or(|e| e != "dirty") {
+                continue;
+            }
+            let Ok(text) = std::fs::read_to_string(&note) else { continue };
+            let mut lines = text.lines();
+            let (Some(id), Some(base), Some(parent_id), Some(name)) =
+                (lines.next(), lines.next(), lines.next(), lines.next())
+            else {
+                continue;
+            };
+            let path = note.with_extension("");
+            let Ok(file) = open(&path) else { continue };
+            let size = file.metadata().map(|m| m.len()).unwrap_or(0);
+            let content = Content {
+                id: id.to_owned(),
+                path,
+                file,
+                version: base.to_owned(),
+                size,
+                have: vec![true; pieces(size)],
+                dirty: Some(Dirty {
+                    base: base.to_owned(),
+                    parent_id: parent_id.to_owned(),
+                    name: name.to_owned(),
+                }),
+                opens: 0,
+                wrote: Instant::now(),
+                stale: false,
+                attempts: 0,
+            };
+            live.insert(id.to_owned(), Arc::new(Mutex::new(content)));
+        }
+        Ok(Self {
+            dir: dir.to_owned(),
+            live: Mutex::new(live),
+        })
+    }
+
+    /// The content of this file, in step with the version OneDrive holds
+    /// unless it is modified here or being read.
+    pub fn get(&self, entry: &Entry) -> Result<Arc<Mutex<Content>>, i32> {
+        let mut live = self.live.lock().map_err(|_| libc::EIO)?;
+        if let Some(found) = live.get(&entry.id) {
+            let found = found.clone();
+            {
+                let mut content = found.lock().map_err(|_| libc::EIO)?;
+                if content.dirty.is_none() && content.version != entry.version {
+                    if content.opens == 0 {
+                        content.reset(entry).map_err(io)?;
+                    } else {
+                        content.stale = true;
+                    }
+                }
+            }
+            return Ok(found);
+        }
+        let path = self.dir.join(key(&entry.id));
+        let file = open(&path).map_err(io)?;
+        let mut content = Content {
+            id: entry.id.clone(),
+            path,
+            file,
+            version: String::new(),
+            size: 0,
+            have: Vec::new(),
+            dirty: None,
+            opens: 0,
+            wrote: Instant::now(),
+            stale: false,
+            attempts: 0,
+        };
+        let known = std::fs::read_to_string(content.meta()).ok().and_then(|text| {
+            let mut lines = text.lines();
+            let version = lines.next()?;
+            let size: u64 = lines.next()?.parse().ok()?;
+            let have: Vec<bool> = lines.next().unwrap_or("").chars().map(|c| c == '1').collect();
+            (version == entry.version && size == entry.size && have.len() == pieces(size)).then_some(have)
+        });
+        match known {
+            Some(have) if content.file.metadata().map_err(io)?.len() == entry.size => {
+                content.version = entry.version.clone();
+                content.size = entry.size;
+                content.have = have;
+            }
+            _ => content.reset(entry).map_err(io)?,
+        }
+        let content = Arc::new(Mutex::new(content));
+        live.insert(entry.id.clone(), content.clone());
+        Ok(content)
+    }
+
+    /// The content of this file if it is open or modified here.
+    pub fn live(&self, id: &str) -> Option<Arc<Mutex<Content>>> {
+        self.live.lock().ok()?.get(id).cloned()
+    }
+
+    /// Size and date of this file if it is modified here. Never waits for
+    /// the file itself, which may be busy being sent.
+    pub fn modified(&self, id: &str) -> Option<(u64, Option<std::time::SystemTime>)> {
+        if !self.live.lock().ok()?.contains_key(id) {
+            return None;
+        }
+        let path = self.dir.join(key(id));
+        if !path.with_extension("dirty").exists() {
+            return None;
+        }
+        let meta = std::fs::metadata(path).ok()?;
+        Some((meta.len(), meta.modified().ok()))
+    }
+
+    /// Called when a file is closed: what nobody uses leaves memory.
+    pub fn closed(&self, id: &str) {
+        let Ok(mut live) = self.live.lock() else { return };
+        let idle = live.get(id).is_some_and(|content| {
+            content.lock().is_ok_and(|mut content| {
+                content.opens = content.opens.saturating_sub(1);
+                content.persist();
+                content.opens == 0 && content.dirty.is_none()
+            })
+        });
+        if idle {
+            live.remove(id);
+        }
+    }
+
+    /// The files modified here whose content has not reached OneDrive.
+    pub fn dirty(&self) -> Vec<Arc<Mutex<Content>>> {
+        let Ok(live) = self.live.lock() else { return Vec::new() };
+        live.values()
+            .filter(|content| content.lock().is_ok_and(|c| c.dirty.is_some()))
+            .cloned()
+            .collect()
+    }
+
+    /// Drops what is kept of a file that no longer exists.
+    pub fn forget(&self, id: &str) {
+        if let Ok(mut live) = self.live.lock() {
+            live.remove(id);
+        }
+        let path = self.dir.join(key(id));
+        for path in [path.with_extension("meta"), path.with_extension("dirty"), path] {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+
+    /// Frees the disk space of every file that is neither open nor waiting
+    /// to be sent. Returns files and bytes freed.
+    pub fn free(&self) -> (u64, u64) {
+        let Ok(live) = self.live.lock() else { return (0, 0) };
+        let busy: Vec<PathBuf> = live
+            .values()
+            .filter_map(|content| content.lock().ok().map(|c| c.path.clone()))
+            .collect();
+        let mut freed = (0, 0);
+        let Ok(files) = std::fs::read_dir(&self.dir) else { return freed };
+        for file in files.flatten() {
+            let path = file.path();
+            if path.extension().is_some() || busy.contains(&path) || path.with_extension("dirty").exists() {
+                continue;
+            }
+            let Ok(meta) = file.metadata() else { continue };
+            if std::fs::remove_file(&path).is_ok() {
+                let _ = std::fs::remove_file(path.with_extension("meta"));
+                if meta.blocks() > 0 {
+                    freed.0 += 1;
+                    freed.1 += meta.blocks() * 512;
+                }
+            }
+        }
+        freed
+    }
+}

@@ -99,6 +99,25 @@ pub trait Source: Send + Sync + 'static {
     fn replace(&self, _id: &str, _version: &str, _content: &std::path::Path) -> Result<Entry, String> {
         Err("read-only".into())
     }
+    /// May a file or folder with this name be created in this folder? For
+    /// adapters that can refuse a creation before it happens.
+    fn check_create(&self, _parent_id: &str, _name: &str) -> Result<(), String> {
+        Err("read-only".into())
+    }
+    /// May this file receive new content?
+    fn check_replace(&self, _id: &str) -> Result<(), String> {
+        Err("read-only".into())
+    }
+    /// Is this the name of a file that stays on this computer and is never
+    /// sent (system and temporary files, the person's exclusions)?
+    fn stays_local(&self, _name: &str) -> bool {
+        false
+    }
+    /// Was the last error of this thread's last call a passing trouble (no
+    /// network…), worth trying again later, rather than a refusal?
+    fn passing(&self) -> bool {
+        false
+    }
     /// Told when a change is refused, or fails after Windows applied it.
     fn refused(&self, _action: &str, _what: &str, _reason: &str) {}
 }

@@ -1,0 +1,117 @@
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use bd_cloudfiles::{Sent, Source};
+use fuser::{BackgroundSession, Config, MountOption};
+
+use crate::cache::Cache;
+use crate::fs::{Fs, Shared};
+
+pub struct Options {
+    /// Where the drive appears. Created if missing; must be empty.
+    pub folder: PathBuf,
+    /// Where contents read and files waiting to be sent are kept.
+    pub data: PathBuf,
+    /// Identifier of the folder of the source shown at the top.
+    pub root_id: String,
+}
+
+/// The folder being served. Dropping it takes the folder away; what was
+/// read and what waits to be sent stay in the data folder.
+pub struct Mount {
+    shared: Arc<Shared>,
+    folder: PathBuf,
+    session: Option<BackgroundSession>,
+}
+
+/// Takes away a mount that a stopped program left behind.
+pub fn release(folder: &Path) {
+    for tool in ["fusermount3", "fusermount"] {
+        let done = std::process::Command::new(tool)
+            .args(["-u", "-z"])
+            .arg(folder)
+            .stderr(std::process::Stdio::null())
+            .status();
+        if done.is_ok_and(|status| status.success()) {
+            return;
+        }
+    }
+}
+
+/// Is a file system left behind at this path ("transport endpoint is not connected")?
+fn is_broken(folder: &Path) -> bool {
+    std::fs::metadata(folder).is_err_and(|e| e.raw_os_error() == Some(libc::ENOTCONN))
+}
+
+pub fn mount(options: &Options, source: Arc<dyn Source>) -> Result<Mount, String> {
+    let folder = &options.folder;
+    if is_broken(folder) {
+        release(folder);
+    }
+    std::fs::create_dir_all(folder).map_err(|e| format!("creating {}: {e}", folder.display()))?;
+    let occupied = std::fs::read_dir(folder)
+        .map_err(|e| format!("reading {}: {e}", folder.display()))?
+        .next()
+        .is_some();
+    if occupied {
+        return Err(format!("{} is not empty: the drive needs an empty folder", folder.display()));
+    }
+    let cache = Cache::open(&options.data.join("contents")).map_err(|e| format!("opening the cache: {e}"))?;
+    let aside = options.data.join("aside");
+    std::fs::create_dir_all(&aside).map_err(|e| format!("creating {}: {e}", aside.display()))?;
+    let shared = Arc::new(Shared::new(source, &options.root_id, cache, aside));
+    let mut config = Config::default();
+    config.mount_options = vec![
+        MountOption::FSName("betterdrive".into()),
+        MountOption::Subtype("betterdrive".into()),
+        MountOption::NoDev,
+        MountOption::NoSuid,
+        MountOption::NoAtime,
+    ];
+    // Several programs read at once, and a download must not hold a listing.
+    config.n_threads = Some(8);
+    let session = fuser::spawn_mount(Fs(shared.clone()), folder, &config).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            "FUSE is not installed: install the fuse3 package".to_owned()
+        } else {
+            format!("mounting {}: {e}", folder.display())
+        }
+    })?;
+    Ok(Mount {
+        shared,
+        folder: folder.clone(),
+        session: Some(session),
+    })
+}
+
+impl Mount {
+    pub fn folder(&self) -> &Path {
+        &self.folder
+    }
+
+    /// Sends what was created or modified in the folder and has settled.
+    pub fn send_local_changes(&self) -> Sent {
+        self.shared.send_local_changes()
+    }
+
+    /// The source changed: folders are listed again at their next use.
+    pub fn refresh(&self) {
+        self.shared.refresh();
+    }
+
+    /// Frees the disk space of the contents that are safely in the source.
+    /// Returns files and bytes freed.
+    pub fn free_space(&self) -> (u64, u64) {
+        self.shared.cache().free()
+    }
+}
+
+impl Drop for Mount {
+    fn drop(&mut self) {
+        if let Some(session) = self.session.take() {
+            if session.umount_and_join().is_err() {
+                release(&self.folder);
+            }
+        }
+    }
+}
