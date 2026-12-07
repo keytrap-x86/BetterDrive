@@ -132,6 +132,7 @@ pub struct SetupChoices {
     pub folder: bool,
     pub launch_at_login: bool,
     pub stop_onedrive: bool,
+    pub migrate_folders: bool,
     pub import_settings: bool,
 }
 
@@ -141,9 +142,28 @@ impl Default for SetupChoices {
             folder: true,
             launch_at_login: true,
             stop_onedrive: true,
+            migrate_folders: true,
             import_settings: true,
         }
     }
+}
+
+/// Localized display label for a Windows profile folder identifier.
+pub fn profile_folder_label(id: &str) -> String {
+    match id.to_ascii_lowercase().as_str() {
+        "desktop" => t!("profile_folder.desktop").into_owned(),
+        "documents" => t!("profile_folder.documents").into_owned(),
+        "pictures" => t!("profile_folder.pictures").into_owned(),
+        "music" => t!("profile_folder.music").into_owned(),
+        "videos" => t!("profile_folder.videos").into_owned(),
+        "downloads" => t!("profile_folder.downloads").into_owned(),
+        _ => id.to_owned(),
+    }
+}
+
+/// Formats a list of Windows profile folder identifiers in the current language.
+pub fn format_profile_folders(ids: &[String]) -> String {
+    ids.iter().map(|id| profile_folder_label(id)).collect::<Vec<_>>().join(", ")
 }
 
 /// A size for people, in the units of the current language: 1.5 GB, 320 MB.
@@ -223,6 +243,10 @@ pub struct AppState {
     pub onedrive: Option<OneDriveFound>,
     /// BetterDrive stopped OneDrive here and can bring it back.
     pub onedrive_stopped: bool,
+    /// This platform can migrate redirected profile folders (Desktop, Documents, …).
+    pub supports_profile_migration: bool,
+    /// Identifiers of profile folders currently migrated into BetterDrive.
+    pub migrated_folders: Vec<String>,
     pub setup: SetupChoices,
     pub on_demand_actions: bool,
     /// A newer version found on the releases page.
@@ -501,6 +525,8 @@ impl AppState {
             top_folders: FolderList::Idle,
             onedrive: None,
             onedrive_stopped: host.onedrive_stopped(),
+            supports_profile_migration: host.supports_profile_migration(),
+            migrated_folders: Vec::new(),
             setup: SetupChoices::default(),
             on_demand_actions: host.on_demand_actions(),
             new_version: None,
@@ -550,16 +576,24 @@ impl AppState {
         this.update_menu_labels();
         this.update_menu();
         this.load_account(cx);
-        // Detect the official OneDrive app off the UI thread so launch stays snappy.
+        // Detect the official OneDrive app and migrated profile folders off the UI thread.
         if !secondary {
             let host = this.host.clone();
             cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
-                let found = cx.background_spawn(async move { host.find_onedrive() }).await;
+                let (found, stopped, migrated) = cx
+                    .background_spawn(async move {
+                        (
+                            host.find_onedrive(),
+                            host.onedrive_stopped(),
+                            host.migrated_folders(),
+                        )
+                    })
+                    .await;
                 let _ = this.update(cx, |this, cx| {
-                    if found.is_some() {
-                        this.onedrive = found;
-                        cx.notify();
-                    }
+                    this.onedrive = found;
+                    this.onedrive_stopped = stopped;
+                    this.migrated_folders = migrated;
+                    cx.notify();
                 });
             })
             .detach();
@@ -822,6 +856,8 @@ impl AppState {
                 ..OneDriveFound::default()
             }),
             onedrive_stopped: false,
+            supports_profile_migration: cfg!(windows),
+            migrated_folders: Vec::new(),
             setup: SetupChoices::default(),
             on_demand_actions: true,
             new_version: None,
@@ -1509,6 +1545,7 @@ impl AppState {
             // The app itself was set up with the first account.
             choices.launch_at_login = false;
             choices.stop_onedrive = false;
+            choices.migrate_folders = false;
             choices.import_settings = false;
         }
         let current_name = self.folder_name.clone();
@@ -1531,6 +1568,16 @@ impl AppState {
         let found = self.onedrive.clone();
         // Only stop OneDrive when the checkbox was actually shown (running or autostart).
         let stop_onedrive = choices.stop_onedrive && found.as_ref().is_some_and(|f| f.running || f.autostart);
+        let migrate_folders = choices.migrate_folders
+            && choices.folder
+            && !self.library
+            && self.supports_profile_migration
+            && found.as_ref().is_some_and(|f| !f.redirected.is_empty());
+        let account_email = self
+            .account
+            .as_ref()
+            .map(|a| a.email.to_string())
+            .filter(|e| !e.is_empty());
         let mut prefs = self.prefs.clone();
         // Enter the main window immediately so progress streams in the Hero card
         // and Activity feed instead of trapping the user on Setup Step 2.
@@ -1556,13 +1603,6 @@ impl AppState {
                     }
                     call(&bridge, "set_prefs", json!({ "prefs": prefs }))?;
                 }
-                // Stopping the official OneDrive app is best-effort: never abort initial
-                // sync or folder registration if the OS sandbox prevents terminating it.
-                let onedrive_err = if stop_onedrive {
-                    host.stop_onedrive().err()
-                } else {
-                    None
-                };
                 let launch = if choices.launch_at_login {
                     host.set_launch_at_login(true).unwrap_or(false)
                 } else {
@@ -1573,29 +1613,51 @@ impl AppState {
                 if choices.folder {
                     host.set_folder(true)?;
                 }
+                // Migrate Windows profile folders AFTER the BetterDrive folder is ready
+                // and BEFORE stopping OneDrive so Explorer stops touching OneDrive's root.
+                let migrate_err = if migrate_folders {
+                    match host.folder_path() {
+                        Some(folder) => host
+                            .migrate_profile_folders(&folder, account_email.as_deref())
+                            .err(),
+                        None => Some(t!("error.folder_unavailable").into_owned()),
+                    }
+                } else {
+                    None
+                };
+                // Stopping the official OneDrive app is best-effort: never abort initial
+                // sync or folder registration if the OS prevents terminating it.
+                let onedrive_err = if stop_onedrive {
+                    host.stop_onedrive().err()
+                } else {
+                    None
+                };
                 let saved = call(&bridge, "prefs", json!({}))?;
                 let onedrive = host.find_onedrive();
                 let onedrive_stopped = host.onedrive_stopped();
+                let migrated_folders = host.migrated_folders();
                 Ok((
                     launch,
                     serde_json::from_value::<Prefs>(saved).unwrap_or_default(),
                     onedrive,
                     onedrive_stopped,
-                    onedrive_err,
+                    migrated_folders,
+                    migrate_err.or(onedrive_err),
                 ))
             },
-            |this, (launch, prefs, onedrive, onedrive_stopped, onedrive_err)| {
+            |this, (launch, prefs, onedrive, onedrive_stopped, migrated_folders, setup_err)| {
                 this.launch_at_login = launch;
                 this.prefs = prefs;
                 this.folder_enabled = this.host.folder_enabled().or(this.folder_enabled);
                 this.folder_name = this.host.folder_name().map(Into::into);
                 this.onedrive = onedrive;
                 this.onedrive_stopped = onedrive_stopped;
+                this.migrated_folders = migrated_folders;
                 this.last_sync = Some(now());
                 if !this.secondary {
                     this.host.take_sync_links();
                 }
-                if let Some(err) = onedrive_err {
+                if let Some(err) = setup_err {
                     this.notice = Some(Status::error(err));
                 }
                 this.idle_status().text.to_string()
@@ -1791,6 +1853,34 @@ impl AppState {
         );
     }
 
+    /// Re-reads the live OneDrive and migrated profile-folder state off the UI thread.
+    pub fn refresh_onedrive(&mut self, cx: &mut Context<Self>) {
+        if self.secondary {
+            return;
+        }
+        let host = self.host.clone();
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let (found, stopped, migrated) = cx
+                .background_spawn(async move {
+                    (
+                        host.find_onedrive(),
+                        host.onedrive_stopped(),
+                        host.migrated_folders(),
+                    )
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.onedrive != found || this.onedrive_stopped != stopped || this.migrated_folders != migrated {
+                    this.onedrive = found;
+                    this.onedrive_stopped = stopped;
+                    this.migrated_folders = migrated;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
     /// Quits OneDrive and keeps it from starting by itself. It stays installed.
     pub fn stop_onedrive(&mut self, cx: &mut Context<Self>) {
         self.run(
@@ -1798,14 +1888,22 @@ impl AppState {
             cx,
             |_, host| {
                 host.stop_onedrive()?;
-                Ok((host.find_onedrive(), host.onedrive_stopped()))
+                Ok((host.find_onedrive(), host.onedrive_stopped(), host.migrated_folders()))
             },
-            |this, (onedrive, stopped)| {
+            |this, (onedrive, stopped, migrated)| {
                 this.onedrive = onedrive;
                 this.onedrive_stopped = stopped;
+                this.migrated_folders = migrated;
                 t!("status.onedrive_stopped").into_owned()
             },
         );
+        // Re-verify shortly afterwards so if Windows/Office relaunches OneDrive
+        // behind our back, the UI reflects the live process state instead of lying.
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            cx.background_executor().timer(Duration::from_secs(3)).await;
+            let _ = this.update(cx, |this, cx| this.refresh_onedrive(cx));
+        })
+        .detach();
     }
 
     /// Starts OneDrive again and lets it start at sign-in, as before the setup.
@@ -1815,12 +1913,85 @@ impl AppState {
             cx,
             |_, host| {
                 host.restore_onedrive()?;
-                Ok((host.find_onedrive(), host.onedrive_stopped()))
+                Ok((host.find_onedrive(), host.onedrive_stopped(), host.migrated_folders()))
             },
-            |this, (onedrive, stopped)| {
+            |this, (onedrive, stopped, migrated)| {
                 this.onedrive = onedrive;
                 this.onedrive_stopped = stopped;
+                this.migrated_folders = migrated;
                 t!("status.onedrive_restored").into_owned()
+            },
+        );
+    }
+
+    /// Migrates Windows profile folders (Desktop, Documents, …) from OneDrive into
+    /// `target_folder`. Non-destructive and reversible via [`Self::restore_profile_folders`].
+    pub fn migrate_profile_folders(
+        &mut self,
+        target_folder: std::path::PathBuf,
+        account_email: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.run(
+            t!("status.migrating_folders").into_owned(),
+            cx,
+            move |_, host| {
+                let report = host.migrate_profile_folders(&target_folder, account_email.as_deref())?;
+                Ok((
+                    report,
+                    host.find_onedrive(),
+                    host.onedrive_stopped(),
+                    host.migrated_folders(),
+                ))
+            },
+            |this, (report, onedrive, stopped, migrated)| {
+                this.onedrive = onedrive;
+                this.onedrive_stopped = stopped;
+                this.migrated_folders = migrated;
+                if let Some((folder, reason)) = report.skipped.first() {
+                    this.notice = Some(Status::error(format!("{}: {reason}", profile_folder_label(folder))));
+                }
+                if report.migrated.is_empty() {
+                    return this.idle_status().text.to_string();
+                }
+                let names = format_profile_folders(&report.migrated);
+                if report.copied_files > 0 {
+                    t!(
+                        "status.folders_migrated_copied",
+                        folders = names,
+                        copied = report.copied_files
+                    )
+                    .into_owned()
+                } else {
+                    t!("status.folders_migrated", folders = names).into_owned()
+                }
+            },
+        );
+    }
+
+    /// Restores profile folders previously migrated into BetterDrive back to their
+    /// previous Windows locations.
+    pub fn restore_profile_folders(&mut self, cx: &mut Context<Self>) {
+        self.run(
+            t!("status.restoring_folders").into_owned(),
+            cx,
+            |_, host| {
+                let restored = host.restore_profile_folders()?;
+                Ok((
+                    restored,
+                    host.find_onedrive(),
+                    host.onedrive_stopped(),
+                    host.migrated_folders(),
+                ))
+            },
+            |this, (restored, onedrive, stopped, migrated)| {
+                this.onedrive = onedrive;
+                this.onedrive_stopped = stopped;
+                this.migrated_folders = migrated;
+                if restored.is_empty() {
+                    return this.idle_status().text.to_string();
+                }
+                t!("status.folders_restored", folders = format_profile_folders(&restored)).into_owned()
             },
         );
     }

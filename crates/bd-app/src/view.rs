@@ -706,6 +706,9 @@ impl MainView {
         self.confirming_unlink = false;
         self.confirming_remove = false;
         self.confirming_download_all = false;
+        if page == Page::About {
+            self.app.update(cx, |s, cx| s.refresh_onedrive(cx));
+        }
         cx.notify();
     }
 
@@ -951,6 +954,7 @@ impl MainView {
         let place = state.folder_place.clone();
         let library = state.library;
         let secondary = state.secondary;
+        let supports_profile_migration = state.supports_profile_migration;
         let nameable = state.folder_name.is_some();
         let account = state.account.clone();
         let file_manager = state.file_manager();
@@ -1140,6 +1144,11 @@ impl MainView {
                         |c, on| c.launch_at_login = on,
                     ))
                 });
+            let can_migrate_setup = supports_profile_migration
+                && !secondary
+                && !library
+                && choices.folder
+                && found.as_ref().is_some_and(|f| !f.redirected.is_empty());
             if let Some(found) = replaceable {
                 list = list.child(divider(palette).ml(px(44.))).child(check(
                     "setup-onedrive",
@@ -1152,7 +1161,7 @@ impl MainView {
                     }),
                     |c, on| c.stop_onedrive = on,
                 ));
-                if choices.stop_onedrive && !found.redirected.is_empty() {
+                if choices.stop_onedrive && !found.redirected.is_empty() && !(can_migrate_setup && choices.migrate_folders) {
                     list = list.child(
                         h_flex()
                             .mx_4()
@@ -1169,9 +1178,24 @@ impl MainView {
                                 div()
                                     .flex_1()
                                     .min_w_0()
-                                    .child(text(t!("setup.redirected", folders = found.redirected.join(", ")))),
+                                    .child(text(t!(
+                                        "setup.redirected",
+                                        folders = crate::state::format_profile_folders(&found.redirected)
+                                    ))),
                             ),
                     );
+                }
+            }
+            if can_migrate_setup {
+                if let Some(found) = &found {
+                    let folders = crate::state::format_profile_folders(&found.redirected);
+                    list = list.child(divider(palette).ml(px(44.))).child(check(
+                        "setup-migrate-folders",
+                        choices.migrate_folders,
+                        text(t!("setup.migrate_title", folders = folders)),
+                        text(t!("setup.migrate_detail")),
+                        |c, on| c.migrate_folders = on,
+                    ));
                 }
             }
             if let Some(found) = importable {
@@ -3344,61 +3368,178 @@ impl MainView {
                 );
         sections.push(about.into_any_element());
 
-        // The official app, when it is on this computer.
-        if let Some(found) = &state.onedrive {
+        // The official app, when it is on this computer (or when folders were migrated from it).
+        let has_migrated = !state.migrated_folders.is_empty();
+        if state.onedrive.is_some() || has_migrated {
             let stopped = state.onedrive_stopped;
-            let active = found.running || found.autostart;
-            let onedrive = card(palette).child(
-                row(
-                    IconName::Replace,
-                    text(t!("onedrive.title")),
-                    if stopped && !active {
-                        if cfg!(target_os = "macos") {
-                            detail(text(t!("onedrive.stopped_macos")), palette.muted)
+            let supports_migration = state.supports_profile_migration;
+            let migrated_folders = state.migrated_folders.clone();
+            let found_cloned = state.onedrive.clone();
+            let mut onedrive_card = card(palette);
+
+            if let Some(found) = &found_cloned {
+                let active = found.running || found.autostart;
+                onedrive_card = onedrive_card.child(
+                    row(
+                        IconName::Replace,
+                        text(t!("onedrive.title")),
+                        if stopped && !active {
+                            if cfg!(target_os = "macos") {
+                                detail(text(t!("onedrive.stopped_macos")), palette.muted)
+                            } else {
+                                state_detail(text(t!("onedrive.stopped")), palette.muted.opacity(0.6), palette)
+                            }
+                        } else if stopped && active {
+                            state_detail(text(t!("onedrive.restarted")), palette.warning, palette)
+                        } else if active {
+                            state_detail(text(t!("onedrive.active")), palette.warning, palette)
                         } else {
-                            state_detail(text(t!("onedrive.stopped")), palette.muted.opacity(0.6), palette)
-                        }
-                    } else if active {
-                        state_detail(text(t!("onedrive.active")), palette.warning, palette)
-                    } else {
-                        state_detail(text(t!("onedrive.idle")), palette.muted.opacity(0.6), palette)
-                    },
-                    palette,
-                )
-                .when(stopped && cfg!(target_os = "macos"), |row| {
-                    row.child(
-                        Button::new("onedrive-login-items")
-                            .small()
-                            .ghost()
-                            .px_2p5()
-                            .label(text(t!("onedrive.login_items")))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.app.read(cx).open_login_items();
-                            })),
+                            state_detail(text(t!("onedrive.idle")), palette.muted.opacity(0.6), palette)
+                        },
+                        palette,
                     )
-                })
-                .when(stopped, |row| {
-                    row.child(
-                        Button::new("restore-onedrive")
+                    .when(stopped && cfg!(target_os = "macos"), |row| {
+                        row.child(
+                            Button::new("onedrive-login-items")
+                                .small()
+                                .ghost()
+                                .px_2p5()
+                                .label(text(t!("onedrive.login_items")))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.app.read(cx).open_login_items();
+                                })),
+                        )
+                    })
+                    .when(active, |row| {
+                        row.child(
+                            Button::new("stop-onedrive")
+                                .small()
+                                .label(text(t!("onedrive.stop")))
+                                .disabled(busy)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.app.update(cx, |s, cx| s.stop_onedrive(cx));
+                                })),
+                        )
+                    })
+                    .when(stopped, |row| {
+                        let btn = Button::new("restore-onedrive")
                             .small()
                             .label(text(t!("onedrive.restore")))
                             .disabled(busy)
-                            .on_click(
-                                cx.listener(|this, _, _, cx| this.app.update(cx, |s, cx| s.restore_onedrive(cx))),
-                            ),
-                    )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.app.update(cx, |s, cx| s.restore_onedrive(cx));
+                            }));
+                        row.child(if active { btn.ghost() } else { btn })
+                    }),
+                );
+            }
+
+            let redirected = found_cloned
+                .as_ref()
+                .map(|f| f.redirected.clone())
+                .unwrap_or_default();
+            let redirected_owners: Vec<String> = found_cloned
+                .as_ref()
+                .map(|f| {
+                    f.redirected_folders
+                        .iter()
+                        .filter_map(|pf| pf.account.clone())
+                        .collect()
                 })
-                .when(active && !stopped, |row| {
-                    row.child(
-                        Button::new("stop-onedrive")
-                            .small()
-                            .label(text(t!("onedrive.stop")))
-                            .disabled(busy)
-                            .on_click(cx.listener(|this, _, _, cx| this.app.update(cx, |s, cx| s.stop_onedrive(cx)))),
+                .unwrap_or_default();
+
+            if supports_migration && (!redirected.is_empty() || !migrated_folders.is_empty()) {
+                // Find the best enabled non-library BetterDrive account folder to migrate into.
+                let accounts = self.accounts.read(cx);
+                let mut exact_target: Option<(std::path::PathBuf, Option<String>)> = None;
+                let mut fallback_target: Option<(std::path::PathBuf, Option<String>)> = None;
+                for entity in &accounts.list {
+                    let s = entity.read(cx);
+                    if s.library || s.folder_enabled != Some(true) {
+                        continue;
+                    }
+                    let Some(path) = s.host.folder_path() else {
+                        continue;
+                    };
+                    let email = s.account.as_ref().map(|a| a.email.to_string()).filter(|e| !e.is_empty());
+                    if let Some(em) = &email {
+                        if redirected_owners.iter().any(|owner| owner.eq_ignore_ascii_case(em)) {
+                            exact_target = Some((path, email));
+                            break;
+                        }
+                    }
+                    if fallback_target.is_none() {
+                        fallback_target = Some((path, email));
+                    }
+                }
+                let migration_target = exact_target.or(fallback_target);
+
+                if found_cloned.is_some() {
+                    onedrive_card = onedrive_card.child(divider(palette));
+                }
+                let profile_row = if !redirected.is_empty() {
+                    let folders_text = crate::state::format_profile_folders(&redirected);
+                    let desc = if migration_target.is_some() {
+                        t!("onedrive.profile_in_onedrive", folders = folders_text)
+                    } else {
+                        t!("onedrive.profile_enable_folder", folders = folders_text)
+                    };
+                    row(
+                        IconName::Folder,
+                        text(t!("onedrive.profile_title")),
+                        state_detail(text(desc), palette.warning, palette),
+                        palette,
                     )
-                }),
-            );
-            sections.push(section(heading(text(t!("onedrive.heading")), palette), onedrive).into_any_element());
+                    .child(
+                        Button::new("migrate-profile-folders")
+                            .small()
+                            .label(text(t!("onedrive.profile_migrate")))
+                            .disabled(busy || migration_target.is_none())
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if let Some((folder, email)) = migration_target.clone() {
+                                    this.app
+                                        .update(cx, |s, cx| s.migrate_profile_folders(folder, email, cx));
+                                }
+                            })),
+                    )
+                    .when(!migrated_folders.is_empty(), |r| {
+                        r.child(
+                            Button::new("restore-profile-folders")
+                                .small()
+                                .ghost()
+                                .label(text(t!("onedrive.profile_restore")))
+                                .disabled(busy)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.app.update(cx, |s, cx| s.restore_profile_folders(cx));
+                                })),
+                        )
+                    })
+                } else {
+                    let folders_text = crate::state::format_profile_folders(&migrated_folders);
+                    row(
+                        IconName::Folder,
+                        text(t!("onedrive.profile_title")),
+                        state_detail(
+                            text(t!("onedrive.profile_in_betterdrive", folders = folders_text)),
+                            palette.success,
+                            palette,
+                        ),
+                        palette,
+                    )
+                    .child(
+                        Button::new("restore-profile-folders")
+                            .small()
+                            .label(text(t!("onedrive.profile_restore")))
+                            .disabled(busy)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.app.update(cx, |s, cx| s.restore_profile_folders(cx));
+                            })),
+                    )
+                };
+                onedrive_card = onedrive_card.child(profile_row);
+            }
+
+            sections.push(section(heading(text(t!("onedrive.heading")), palette), onedrive_card).into_any_element());
         }
 
         if !state.data_path.is_empty() {

@@ -14,6 +14,30 @@ pub struct MenuLabels {
     pub quit: String,
 }
 
+/// A user profile folder (Desktop, Documents, …) kept inside a OneDrive folder.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProfileFolder {
+    /// Stable identifier: `"Desktop"`, `"Documents"`, `"Pictures"`, `"Music"`, `"Videos"`, `"Downloads"`.
+    pub id: String,
+    /// Relative path inside the OneDrive / BetterDrive root (e.g. `"Bureau"`, `"Documents"`).
+    pub relative: PathBuf,
+    /// Current path on disk.
+    pub current: PathBuf,
+    /// OneDrive account email owning this folder, if known.
+    pub account: Option<String>,
+}
+
+/// Outcome of migrating Windows profile folders from OneDrive into BetterDrive.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MigrationReport {
+    /// Stable identifiers of folders migrated (e.g. `["Desktop", "Documents"]`).
+    pub migrated: Vec<String>,
+    /// Local-only unsynced files copied from the old OneDrive folder so nothing was lost.
+    pub copied_files: u64,
+    /// Folders that could not be migrated, with the reason.
+    pub skipped: Vec<(String, String)>,
+}
+
 /// The official OneDrive app as found on this computer.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct OneDriveFound {
@@ -27,6 +51,8 @@ pub struct OneDriveFound {
     /// Desktop, Documents or Pictures kept inside its folder (names of the
     /// ones that are): they stay where they are and stop syncing with it.
     pub redirected: Vec<String>,
+    /// Detailed profile folders currently kept inside OneDrive folders.
+    pub redirected_folders: Vec<ProfileFolder>,
     /// Settings BetterDrive can take over. 0: no limit.
     pub download_limit_kbps: u64,
     pub upload_limit_kbps: u64,
@@ -143,6 +169,29 @@ pub trait Host: Send + Sync + 'static {
     /// Did BetterDrive stop OneDrive on this computer (and can bring it back)?
     fn onedrive_stopped(&self) -> bool {
         false
+    }
+    /// Can this system migrate redirected user profile folders (Desktop, Documents, …)
+    /// from OneDrive into BetterDrive?
+    fn supports_profile_migration(&self) -> bool {
+        false
+    }
+    /// Identifiers of user profile folders currently migrated into BetterDrive by us.
+    fn migrated_folders(&self) -> Vec<String> {
+        Vec::new()
+    }
+    /// Redirects user profile folders currently inside OneDrive into `target_folder`,
+    /// copying any local-only unsynced files first. Non-destructive and reversible.
+    fn migrate_profile_folders(
+        &self,
+        _target_folder: &std::path::Path,
+        _account_email: Option<&str>,
+    ) -> Result<MigrationReport, String> {
+        Err(rust_i18n::t!("error.not_on_this_system").into_owned())
+    }
+    /// Restores profile folders previously migrated by [`Host::migrate_profile_folders`]
+    /// back to their previous locations.
+    fn restore_profile_folders(&self) -> Result<Vec<String>, String> {
+        Err(rust_i18n::t!("error.not_on_this_system").into_owned())
     }
     /// Opens the OS Login Items settings screen when the user explicitly asks
     /// (macOS does not let an app disable another app's login item programmatically).

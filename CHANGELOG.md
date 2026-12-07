@@ -3,6 +3,14 @@
 What changed in each version of BetterDrive. The release notes on GitHub are
 taken from this file.
 
+## [0.3.1]
+
+### Added
+- **Windows profile folder migration**: Automatically detects Windows Known Folders (Desktop, Documents, Pictures, Music, Videos, Downloads) redirected into the official OneDrive folder and offers one-click reversible migration into BetterDrive (during first-run setup and on the *About* page), safely copying any local-only unsynced files without touching cloud-only placeholders or deleting the old folders.
+
+### Fixed
+- **Windows OneDrive stop & live status detection**: Stopping the official OneDrive app now also disables per-user OneDrive scheduled tasks (Startup, Standalone Update, Reporting) and terminates lingering helper processes (`OneDrive.Sync.Service.exe`, `FileCoAuth.exe`, `OneDriveFileSyncHelper.exe`, `OneDriveStandaloneUpdater.exe`), restoring them cleanly on *Bring OneDrive back*. The *About* page now re-checks live OneDrive status on open and shortly after stopping, and shows *Stop OneDrive* again if Windows or Office relaunches it.
+
 ## [0.3.0]
 
 ### Changed

@@ -428,6 +428,22 @@ impl Host for WindowsHost {
     fn onedrive_stopped(&self) -> bool {
         crate::onedrive_win::stopped(&self.data_dir)
     }
+    fn supports_profile_migration(&self) -> bool {
+        true
+    }
+    fn migrated_folders(&self) -> Vec<String> {
+        crate::onedrive_win::migrated_folders(&self.data_dir)
+    }
+    fn migrate_profile_folders(
+        &self,
+        target_folder: &std::path::Path,
+        account_email: Option<&str>,
+    ) -> Result<crate::host::MigrationReport, String> {
+        crate::onedrive_win::migrate_profile_folders(&self.data_dir, target_folder, account_email)
+    }
+    fn restore_profile_folders(&self) -> Result<Vec<String>, String> {
+        crate::onedrive_win::restore_profile_folders(&self.data_dir)
+    }
 
     fn notify(&self, title: &str, body: &str) {
         toast(title, body);

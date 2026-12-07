@@ -133,6 +133,7 @@ pub fn find() -> Option<OneDriveFound> {
         accounts: Vec::new(),
         folders: if folder.is_dir() { vec![folder] } else { Vec::new() },
         redirected: Vec::new(),
+        redirected_folders: Vec::new(),
         download_limit_kbps: config.rate_limit.saturating_add(1023) / 1024,
         upload_limit_kbps: config.rate_limit.saturating_add(1023) / 1024,
         exclude: config.exclude,
