@@ -573,8 +573,16 @@ fn signed_in(store: &Store) -> Result<(i64, String), String> {
     Ok((drive.drive_id, drive.username.clone()))
 }
 
+struct Prepared {
+    drive: Arc<Drive>,
+    mounted: Mounted,
+    updates: Option<Store>,
+    delta: GraphClient,
+    drive_id: i64,
+}
+
 /// Everything that can fail before the folder is served.
-fn prepare(config: &Config) -> Result<(Arc<Drive>, Mounted, Option<Store>, GraphClient, i64), String> {
+fn prepare(config: &Config) -> Result<Prepared, String> {
     let db = config.data_dir.join("state.db");
     let store = Store::open(&db).map_err(|e| e.to_string())?;
     let (drive_id, account) = signed_in(&store)?;
@@ -649,7 +657,13 @@ fn prepare(config: &Config) -> Result<(Arc<Drive>, Mounted, Option<Store>, Graph
     } else {
         None
     };
-    Ok((drive, mounted, updates, graph, drive_id))
+    Ok(Prepared {
+        drive,
+        mounted,
+        updates,
+        delta: graph,
+        drive_id,
+    })
 }
 
 async fn serve(
@@ -663,7 +677,13 @@ async fn serve(
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| config.folder.display().to_string());
-    let (drive, mounted, mut updates, mut delta, drive_id) = match prepare(&config) {
+    let Prepared {
+        drive,
+        mounted,
+        mut updates,
+        mut delta,
+        drive_id,
+    } = match prepare(&config) {
         Ok(parts) => parts,
         Err(e) => {
             bd_activity::log_error("folder", &folder_label, format!("Could not start folder engine: {e}"));
