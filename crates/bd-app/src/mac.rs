@@ -34,6 +34,7 @@ extern "C" {
     fn bd_host_open_folder();
     fn bd_host_open_item(rel_path: *const c_char) -> i32;
     fn bd_host_reveal_item(rel_path: *const c_char) -> i32;
+    fn bd_host_disk_usage(files: *mut u64, bytes: *mut u64) -> i32;
     fn free(pointer: *mut c_void);
 }
 
@@ -118,6 +119,12 @@ impl Host for MacHost {
     }
     fn set_window_visible(&self, visible: bool) {
         unsafe { bd_host_window_visible(visible as i32) }
+    }
+    fn local_disk_usage(&self) -> Option<(u64, u64)> {
+        let (mut files, mut bytes) = (0u64, 0u64);
+        // SAFETY: both pointers are valid writable locals.
+        let ok = unsafe { bd_host_disk_usage(&mut files, &mut bytes) };
+        (ok != 0).then_some((files, bytes))
     }
 
     // macOS keeps OneDrive's settings out of reach of other apps: only its

@@ -454,6 +454,46 @@ impl Store {
         )?)
     }
 
+    /// File/folder counts and total remote bytes, excluding any subtrees rooted
+    /// at `hidden_folders`.
+    pub fn visible_counts(&self, drive_id: i64, hidden_folders: &[String]) -> Result<DriveCounts> {
+        if hidden_folders.is_empty() {
+            return self.counts(drive_id);
+        }
+        let placeholders: String = (0..hidden_folders.len())
+            .map(|i| format!("?{}", i + 2))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let sql = format!(
+            "WITH RECURSIVE hidden_tree(remote_id) AS (
+                SELECT remote_id FROM items
+                WHERE drive_id = ?1 AND remote_deleted = 0 AND remote_id IN ({placeholders})
+                UNION
+                SELECT i.remote_id FROM items i
+                JOIN hidden_tree h ON i.remote_parent_id = h.remote_id
+                WHERE i.drive_id = ?1 AND i.remote_deleted = 0
+            )
+            SELECT COALESCE(SUM(is_folder = 0), 0), COALESCE(SUM(is_folder = 1), 0),
+                   COALESCE(SUM(CASE WHEN is_folder = 0 THEN remote_size END), 0), COALESCE(SUM(dirty), 0)
+            FROM items
+            WHERE drive_id = ?1 AND remote_deleted = 0
+              AND remote_id NOT IN (SELECT remote_id FROM hidden_tree)"
+        );
+        let mut bound: Vec<rusqlite::types::Value> = Vec::with_capacity(1 + hidden_folders.len());
+        bound.push(drive_id.into());
+        for id in hidden_folders {
+            bound.push(id.clone().into());
+        }
+        Ok(self.conn.query_row(&sql, rusqlite::params_from_iter(bound), |r| {
+            Ok(DriveCounts {
+                files: r.get::<_, i64>(0)? as u64,
+                folders: r.get::<_, i64>(1)? as u64,
+                bytes: r.get::<_, i64>(2)? as u64,
+                dirty: r.get::<_, i64>(3)? as u64,
+            })
+        })?)
+    }
+
     pub fn list_drives(&self) -> Result<Vec<DriveSummary>> {
         let mut stmt = self.conn.prepare(
             "SELECT d.drive_id, a.username, a.kind, d.delta_link IS NOT NULL
@@ -681,5 +721,48 @@ mod tests {
         assert!(s.remote_get(d, "sub").unwrap().unwrap().deleted);
         assert!(s.remote_get(d, "leaf").unwrap().unwrap().deleted);
         assert_eq!(s.counts(d).unwrap().files, 0);
+    }
+
+    #[test]
+    fn visible_counts_excludes_hidden_subtrees() {
+        let mut s = Store::open_in_memory().unwrap();
+        let d = drive(&s);
+        let sized = |id: &str, parent: Option<&str>, name: &str, size: u64| {
+            RemoteChange::Upsert(RemoteItem {
+                id: id.into(),
+                parent_id: parent.map(str::to_owned),
+                name: name.into(),
+                is_folder: false,
+                size,
+                etag: None,
+                ctag: None,
+                quick_xor_hash: None,
+                modified: None,
+                package: false,
+            })
+        };
+        s.apply_delta_page(
+            d,
+            &[
+                item("root", None, "root", true),
+                item("docs", Some("root"), "Documents", true),
+                sized("f1", Some("docs"), "report.pdf", 1_000),
+                item("vid", Some("root"), "Videos", true),
+                item("vid_sub", Some("vid"), "Raw", true),
+                sized("f2", Some("vid"), "clip.mp4", 50_000),
+                sized("f3", Some("vid_sub"), "raw.mov", 200_000),
+            ],
+            None,
+            Some("d1"),
+        )
+        .unwrap();
+
+        let all = s.visible_counts(d, &[]).unwrap();
+        assert_eq!(all.files, 3);
+        assert_eq!(all.bytes, 251_000);
+
+        let visible = s.visible_counts(d, &["vid".to_owned()]).unwrap();
+        assert_eq!(visible.files, 1);
+        assert_eq!(visible.bytes, 1_000);
     }
 }

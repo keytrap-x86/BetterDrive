@@ -154,7 +154,9 @@ pub fn chunks(start: u64, end: u64) -> impl Iterator<Item = (u64, u64)> {
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
-pub use crate::windows::{free_space, is_registered, mount, unregister, Error, Mount};
+pub use crate::windows::{
+    disk_usage, free_space, free_space_with_progress, is_registered, mount, unregister, Error, Mount,
+};
 
 /// A file is left alone until it has not been written for this long.
 pub const SETTLE: std::time::Duration = std::time::Duration::from_secs(2);
@@ -163,15 +165,41 @@ pub const SETTLE: std::time::Duration = std::time::Duration::from_secs(2);
 /// online only. Must run in another process than the one serving the folder:
 /// Windows does not call a provider for its own reads. Returns files and bytes read.
 pub fn read_everything(root: &std::path::Path) -> (u64, u64) {
+    let never = std::sync::atomic::AtomicBool::new(false);
+    read_everything_with_progress(root, &never, |_, _, _| {})
+}
+
+/// Like [`read_everything`], stopping promptly between chunks/files when `cancel` becomes `true`.
+pub fn read_everything_cancellable(
+    root: &std::path::Path,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> (u64, u64) {
+    read_everything_with_progress(root, cancel, |_, _, _| {})
+}
+
+/// Like [`read_everything_cancellable`], reporting `(files_done, bytes_done, current_file_name)`
+/// as files and chunks are read.
+pub fn read_everything_with_progress(
+    root: &std::path::Path,
+    cancel: &std::sync::atomic::AtomicBool,
+    mut on_progress: impl FnMut(u64, u64, &str),
+) -> (u64, u64) {
     use std::io::Read as _;
-    let mut done = (0, 0);
+    use std::sync::atomic::Ordering;
+    let mut done = (0u64, 0u64);
     let mut folders = vec![root.to_owned()];
     let mut buffer = vec![0u8; 1 << 20];
     while let Some(dir) = folders.pop() {
+        if cancel.load(Ordering::Relaxed) {
+            break;
+        }
         let Ok(children) = std::fs::read_dir(&dir) else {
             continue;
         };
         for child in children.flatten() {
+            if cancel.load(Ordering::Relaxed) {
+                return done;
+            }
             let Ok(ft) = child.file_type() else {
                 continue;
             };
@@ -183,18 +211,31 @@ pub fn read_everything(root: &std::path::Path) -> (u64, u64) {
                 folders.push(path);
                 continue;
             }
+            let name = path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            on_progress(done.0, done.1, &name);
             let Ok(mut file) = std::fs::File::open(&path) else {
                 continue;
             };
             let mut read = 0u64;
             loop {
+                if cancel.load(Ordering::Relaxed) {
+                    done.1 += read;
+                    return done;
+                }
                 match file.read(&mut buffer) {
                     Ok(0) => {
                         done.0 += 1;
                         done.1 += read;
+                        on_progress(done.0, done.1, &name);
                         break;
                     }
-                    Ok(n) => read += n as u64,
+                    Ok(n) => {
+                        read += n as u64;
+                        on_progress(done.0, done.1 + read, &name);
+                    }
                     Err(_) => break,
                 }
             }
@@ -230,5 +271,21 @@ mod tests {
             chunks(4096, CHUNK * 2 + 4096 + 5).collect::<Vec<_>>(),
             [(4096, CHUNK), (4096 + CHUNK, CHUNK), (4096 + 2 * CHUNK, 5)]
         );
+    }
+
+    #[test]
+    fn read_everything_cancellable_stops_when_cancelled() {
+        let dir = std::env::temp_dir().join(format!("bd-cloudfiles-cancel-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.bin"), vec![1u8; 64]).unwrap();
+
+        let cancel = std::sync::atomic::AtomicBool::new(true);
+        assert_eq!(read_everything_cancellable(&dir, &cancel), (0, 0));
+
+        let active = std::sync::atomic::AtomicBool::new(false);
+        assert_eq!(read_everything_cancellable(&dir, &active), (1, 64));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

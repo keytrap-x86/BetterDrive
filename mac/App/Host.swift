@@ -203,13 +203,18 @@ final class HostServices: NSObject, UNUserNotificationCenterDelegate {
     /// BetterDrive's own icon (filled cloud with a double chevron), as a template
     /// image: macOS tints it for a light or dark menu bar.
     func setMenu(summary: String, alert: Bool) {
+        if summary == currentSummary && alert == currentAlert && statusItem?.button?.toolTip != nil {
+            return
+        }
         currentSummary = summary
         currentAlert = alert
         summaryItem?.title = summary
         let image = NSImage(named: alert ? "MenuIconAlert" : "MenuIcon")
         image?.isTemplate = true
         statusItem?.button?.image = image
-        statusItem?.button?.setAccessibilityLabel("BetterDrive")
+        let label = "BetterDrive — \(summary)"
+        statusItem?.button?.toolTip = label
+        statusItem?.button?.setAccessibilityLabel(label)
     }
 
     @objc private func openWindow() {
@@ -232,7 +237,16 @@ final class HostServices: NSObject, UNUserNotificationCenterDelegate {
                 NSApp.setActivationPolicy(policy)
             }
             if visible {
+                if NSApp.isHidden {
+                    NSApp.unhide(nil)
+                }
+                for window in NSApp.windows where window.isMiniaturized {
+                    window.deminiaturize(nil)
+                }
                 NSApp.activate(ignoringOtherApps: true)
+                for window in NSApp.windows where window.canBecomeMain {
+                    window.makeKeyAndOrderFront(nil)
+                }
             }
         }
     }
@@ -398,6 +412,64 @@ final class HostServices: NSObject, UNUserNotificationCenterDelegate {
         return true
     }
 
+    /// Measures physical on-disk bytes of materialized files inside the File Provider folder
+    /// without hydrating dataless cloud-only items (`SF_DATALESS`). Never call on the main thread.
+    func diskUsage() -> (UInt64, UInt64)? {
+        precondition(!Thread.isMainThread, "diskUsage must not block the main thread")
+        guard let manager = NSFileProviderManager(for: domain) else { return nil }
+        let done = DispatchSemaphore(value: 0)
+        var rootURL: URL?
+        manager.getUserVisibleURL(for: .rootContainer) { url, _ in
+            rootURL = url
+            done.signal()
+        }
+        if done.wait(timeout: .now() + 10) == .timedOut {
+            return nil
+        }
+        guard let root = rootURL else { return nil }
+        let accessing = root.startAccessingSecurityScopedResource()
+        defer { if accessing { root.stopAccessingSecurityScopedResource() } }
+
+        let sfDataless: UInt32 = 0x4000_0000
+        var files: UInt64 = 0
+        var bytes: UInt64 = 0
+        var dirs: [URL] = [root]
+        let fm = FileManager.default
+        while let dir = dirs.popLast() {
+            var dirStat = stat()
+            if dir.withUnsafeFileSystemRepresentation({ $0.map { lstat($0, &dirStat) } }) != 0 {
+                continue
+            }
+            if (dirStat.st_flags & sfDataless) != 0 {
+                continue
+            }
+            guard let children = try? fm.contentsOfDirectory(
+                at: dir,
+                includingPropertiesForKeys: nil,
+                options: [.skipsHiddenFiles]
+            ) else { continue }
+            for child in children {
+                var st = stat()
+                if child.withUnsafeFileSystemRepresentation({ $0.map { lstat($0, &st) } }) != 0 {
+                    continue
+                }
+                let kind = st.st_mode & S_IFMT
+                if kind == S_IFLNK { continue }
+                if (st.st_flags & sfDataless) != 0 { continue }
+                if kind == S_IFDIR {
+                    dirs.append(child)
+                } else if kind == S_IFREG {
+                    let allocated = UInt64(max(0, st.st_blocks)) * 512
+                    if allocated > 0 {
+                        files += 1
+                        bytes += allocated
+                    }
+                }
+            }
+        }
+        return (files, bytes)
+    }
+
     // MARK: Launch at login
 
     /// -1: read only; 0 or 1: set. Returns the state in force, or -2 if macOS refuses.
@@ -520,4 +592,12 @@ func bd_host_open_item(_ relPath: UnsafePointer<CChar>?) -> Int32 {
 func bd_host_reveal_item(_ relPath: UnsafePointer<CChar>?) -> Int32 {
     guard let relPath else { return 0 }
     return HostServices.shared.openOrRevealItem(relativePath: String(cString: relPath), reveal: true) ? 1 : 0
+}
+
+@_cdecl("bd_host_disk_usage")
+func bd_host_disk_usage(_ files: UnsafeMutablePointer<UInt64>?, _ bytes: UnsafeMutablePointer<UInt64>?) -> Int32 {
+    guard let (f, b) = HostServices.shared.diskUsage() else { return 0 }
+    files?.pointee = f
+    bytes?.pointee = b
+    return 1
 }

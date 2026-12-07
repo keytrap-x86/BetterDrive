@@ -13,11 +13,13 @@ use tray_icon::{Icon, MouseButton, TrayIcon, TrayIconBuilder, TrayIconEvent};
 use windows_sys::core::BOOL;
 use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, HWND, LPARAM};
 use windows_sys::Win32::System::Threading::{
-    CreateEventW, CreateMutexW, OpenProcess, SetEvent, WaitForSingleObject, INFINITE, PROCESS_SYNCHRONIZE,
+    AttachThreadInput, CreateEventW, CreateMutexW, GetCurrentThreadId, OpenProcess, SetEvent, WaitForSingleObject,
+    INFINITE, PROCESS_SYNCHRONIZE,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    AllowSetForegroundWindow, BringWindowToTop, EnumWindows, GetWindow, GetWindowThreadProcessId, IsIconic,
-    IsWindowVisible, SetForegroundWindow, ShowWindow, ASFW_ANY, GW_OWNER, SW_RESTORE, SW_SHOW,
+    AllowSetForegroundWindow, BringWindowToTop, EnumWindows, GetForegroundWindow, GetWindow, GetWindowThreadProcessId,
+    IsIconic, IsWindowVisible, SetForegroundWindow, SetWindowPos, ShowWindow, ASFW_ANY, GW_OWNER, HWND_NOTOPMOST,
+    HWND_TOPMOST, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_RESTORE, SW_SHOW,
 };
 use winreg::enums::{HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE};
 use winreg::RegKey;
@@ -110,14 +112,34 @@ pub(crate) fn focus_existing_window() -> bool {
         if search.found.is_null() {
             return false;
         }
-        let cmd = if IsIconic(search.found) != 0 {
+        let hwnd = search.found;
+        let cmd = if IsIconic(hwnd) != 0 {
             SW_RESTORE
         } else {
             SW_SHOW
         };
-        ShowWindow(search.found, cmd);
-        BringWindowToTop(search.found);
-        SetForegroundWindow(search.found);
+        let fg = GetForegroundWindow();
+        let fg_tid = if !fg.is_null() {
+            GetWindowThreadProcessId(fg, std::ptr::null_mut())
+        } else {
+            0
+        };
+        let cur_tid = GetCurrentThreadId();
+        let attached = fg_tid != 0 && fg_tid != cur_tid && AttachThreadInput(cur_tid, fg_tid, 1) != 0;
+
+        ShowWindow(hwnd, cmd);
+        BringWindowToTop(hwnd);
+        let focused = SetForegroundWindow(hwnd) != 0;
+
+        if attached {
+            AttachThreadInput(cur_tid, fg_tid, 0);
+        }
+        if !focused {
+            let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW;
+            SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, flags);
+            SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, flags);
+            let _ = SetForegroundWindow(hwnd);
+        }
     }
     true
 }
@@ -409,8 +431,11 @@ impl Host for WindowsHost {
     fn on_demand_actions(&self) -> bool {
         true
     }
-    fn free_space(&self) -> Result<u64, String> {
-        Ok(bd_mount::free_space(&self.folder()).1)
+    fn free_space(&self, progress: &crate::host::TaskProgress) -> Result<u64, String> {
+        Ok(bd_mount::free_space_with_progress(&self.folder(), |files, bytes| {
+            progress.update(files, bytes, "");
+        })
+        .1)
     }
     fn frees_files(&self) -> bool {
         true
@@ -418,24 +443,80 @@ impl Host for WindowsHost {
     fn free_file(&self, path: &std::path::Path) -> Result<u64, String> {
         Ok(bd_mount::free_space(path).1)
     }
-    fn download_all(&self) -> Result<u64, String> {
+    fn download_all(&self, cancel: &AtomicBool, progress: &crate::host::TaskProgress) -> Result<u64, String> {
+        use std::io::{BufRead as _, BufReader};
         use std::os::windows::process::CommandExt;
+        use std::process::Stdio;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         // Windows does not call the app for its own reads: a helper process reads the files.
         let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-        let output = std::process::Command::new(exe)
+        let mut child = std::process::Command::new(exe)
             .arg(DOWNLOAD_FLAG)
             .arg(&self.folder())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
             .creation_flags(CREATE_NO_WINDOW)
-            .output()
+            .spawn()
             .map_err(|e| e.to_string())?;
-        if !output.status.success() {
-            return Err(t!("error.engine_unavailable").into_owned());
+        let (tx, rx) = std::sync::mpsc::channel::<String>();
+        let reader_handle = child.stdout.take().map(|stdout| {
+            std::thread::spawn(move || {
+                let reader = BufReader::new(stdout);
+                for line in reader.lines().map_while(Result::ok) {
+                    if tx.send(line).is_err() {
+                        break;
+                    }
+                }
+            })
+        });
+        let mut final_bytes: Option<u64> = None;
+        let apply_line = |line: &str, final_bytes: &mut Option<u64>| {
+            if let Some(rest) = line.strip_prefix("P\t") {
+                let mut parts = rest.splitn(3, '\t');
+                let files = parts.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+                let bytes = parts.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+                let name = parts.next().unwrap_or("");
+                progress.update(files, bytes, name);
+            } else if let Some(rest) = line.strip_prefix("D\t") {
+                if let Ok(bytes) = rest.trim().parse::<u64>() {
+                    *final_bytes = Some(bytes);
+                }
+            } else if let Ok(bytes) = line.trim().parse::<u64>() {
+                *final_bytes = Some(bytes);
+            }
+        };
+        loop {
+            while let Ok(line) = rx.try_recv() {
+                apply_line(&line, &mut final_bytes);
+            }
+            if cancel.load(Ordering::Relaxed) {
+                let _ = child.kill();
+                let _ = child.wait();
+                if let Some(h) = reader_handle {
+                    let _ = h.join();
+                }
+                return Ok(0);
+            }
+            match child.try_wait().map_err(|e| e.to_string())? {
+                Some(status) => {
+                    if let Some(h) = reader_handle {
+                        let _ = h.join();
+                    }
+                    while let Ok(line) = rx.try_recv() {
+                        apply_line(&line, &mut final_bytes);
+                    }
+                    if !status.success() {
+                        return Err(t!("error.engine_unavailable").into_owned());
+                    }
+                    return final_bytes.ok_or_else(|| t!("error.engine_unavailable").into_owned());
+                }
+                None => std::thread::sleep(std::time::Duration::from_millis(100)),
+            }
         }
-        String::from_utf8_lossy(&output.stdout)
-            .trim()
-            .parse::<u64>()
-            .map_err(|_| t!("error.engine_unavailable").into_owned())
+    }
+    fn local_disk_usage(&self) -> Option<(u64, u64)> {
+        let folder = self.folder();
+        folder.is_dir().then(|| bd_mount::disk_usage(&folder))
     }
 
     fn find_onedrive(&self) -> Option<OneDriveFound> {
@@ -537,10 +618,26 @@ impl Host for WindowsHost {
             }
             *slot = Some(summary.to_owned());
         }
+        // Win32 NOTIFYICONDATAW.szTip holds at most 127 UTF-16 code units.
+        let mut tooltip = format!("BetterDrive\n{summary}");
+        if tooltip.encode_utf16().count() > 127 {
+            let mut truncated = String::new();
+            let mut units = 0usize;
+            for ch in tooltip.chars() {
+                let len = ch.len_utf16();
+                if units + len > 126 {
+                    break;
+                }
+                truncated.push(ch);
+                units += len;
+            }
+            truncated.push('…');
+            tooltip = truncated;
+        }
         TRAY.with_borrow(|tray| {
             if let Some(tray) = tray {
                 tray.summary.set_text(summary);
-                let _ = tray.icon.set_tooltip(Some(format!("BetterDrive\n{summary}")));
+                let _ = tray.icon.set_tooltip(Some(tooltip));
             }
         });
     }

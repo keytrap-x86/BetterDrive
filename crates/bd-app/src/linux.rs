@@ -318,7 +318,7 @@ impl Host for LinuxHost {
     fn on_demand_actions(&self) -> bool {
         true
     }
-    fn free_space(&self) -> Result<u64, String> {
+    fn free_space(&self, progress: &crate::host::TaskProgress) -> Result<u64, String> {
         let engine = self
             .engine
             .lock()
@@ -326,13 +326,35 @@ impl Host for LinuxHost {
         let engine = engine
             .as_ref()
             .ok_or_else(|| t!("error.folder_unavailable").into_owned())?;
-        Ok(engine.free_space().1)
+        let (files, bytes) = engine.free_space();
+        progress.update(files, bytes, "");
+        Ok(bytes)
     }
-    fn download_all(&self) -> Result<u64, String> {
+    fn download_all(&self, cancel: &AtomicBool, progress: &crate::host::TaskProgress) -> Result<u64, String> {
         if self.engine.lock().is_ok_and(|engine| engine.is_none()) {
             return Err(t!("error.folder_unavailable").into_owned());
         }
-        Ok(bd_mount::read_everything(&self.folder()).1)
+        Ok(bd_mount::read_everything_with_progress(&self.folder(), cancel, |files, bytes, name| {
+            progress.update(files, bytes, name);
+        })
+        .1)
+    }
+    fn available_disk_space(&self) -> Option<u64> {
+        // On Linux, FUSE stores downloaded file contents in `data_dir/contents`.
+        crate::host::available_disk_space_at(&self.data_dir)
+    }
+    fn local_disk_usage(&self) -> Option<(u64, u64)> {
+        let mut files = 0u64;
+        let mut bytes = 0u64;
+        for subdir in ["contents", "aside"] {
+            let dir = self.data_dir.join(subdir);
+            if dir.is_dir() {
+                let (f, b) = crate::host::dir_disk_usage(&dir);
+                files += f;
+                bytes = bytes.saturating_add(b);
+            }
+        }
+        Some((files, bytes))
     }
 
     fn find_onedrive(&self) -> Option<OneDriveFound> {
@@ -448,7 +470,13 @@ impl Host for LinuxHost {
     }
 
     fn set_menu(&self, summary: &str, _alert: bool) {
+        if !self.primary {
+            return;
+        }
         if let Ok(mut slot) = self.summary.lock() {
+            if slot.as_deref() == Some(summary) {
+                return;
+            }
             *slot = Some(summary.to_owned());
         }
         let summary = summary.to_owned();

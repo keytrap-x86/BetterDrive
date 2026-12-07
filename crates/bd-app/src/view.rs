@@ -13,7 +13,6 @@ use gpui_kit::component::{
     menu::{ContextMenuExt, DropdownMenu, PopupMenu, PopupMenuItem},
     progress::Progress,
     scroll::ScrollableElement as _,
-    spinner::Spinner,
     switch::Switch,
     v_flex, v_virtual_list, ActiveTheme, Disableable as _, Icon, Sizable as _, TitleBar,
     VirtualListScrollHandle,
@@ -28,22 +27,13 @@ use rust_i18n::t;
 use crate::accounts::Accounts;
 use crate::i18n::Language;
 use crate::settings::Appearance;
-use crate::state::{human_size, AppState, FolderList, Status};
+use crate::state::{group_thousands, human_size, AppState, DiskUsage, DownloadCheck, FolderList, Status};
 use crate::theme::Tokens;
 use crate::ui::{
-    actions, alert_card, btn_danger, btn_ghost, btn_icon, btn_primary, btn_primary_lg, btn_secondary, card,
-    checkbox_control, detail, divider, empty_state, filter_toggle, focus_handle, heading, hero_card, icon_tile, row,
-    section, segmented, state_detail, status_pill, switch_control, tinted_row, ButtonCursorExt as _,
+    actions, alert_card, btn_danger, btn_ghost, btn_icon, btn_primary, btn_primary_lg, btn_secondary, btn_secondary_lg,
+    card, checkbox_control, detail, divider, empty_state, filter_toggle, focus_handle, heading, hero_card, icon_tile,
+    row, section, segmented, state_detail, status_pill, switch_control, tinted_row, ButtonCursorExt as _,
 };
-
-/// Formats a platform-native keyboard shortcut hint (e.g. `⌘P` on macOS, `Ctrl+P` elsewhere).
-fn shortcut_hint(key: &str) -> String {
-    if cfg!(target_os = "macos") {
-        format!("⌘{key}")
-    } else {
-        format!("Ctrl+{key}")
-    }
-}
 
 /// Concise, localized recovery guidance shown inline beneath a write refusal.
 fn refusal_hint(code: &str) -> Option<SharedString> {
@@ -125,7 +115,6 @@ fn issues_url() -> String {
 enum Page {
     Sync,
     Activity,
-    Account,
     Notifications,
     General,
     About,
@@ -526,17 +515,9 @@ impl MainView {
             }
         }));
         subscriptions.push(
-            cx.subscribe_in(&folder_name, window, |this, input, event: &InputEvent, _, cx| {
-                match event {
-                    InputEvent::Change => cx.notify(),
-                    InputEvent::PressEnter { .. } => {
-                        let s = this.state.read(cx);
-                        if !s.needs_setup() && s.folder_enabled != Some(true) && !s.busy {
-                            let name = input.read(cx).value().to_string();
-                            this.state.update(cx, |s, cx| s.rename_folder(name, cx));
-                        }
-                    }
-                    _ => {}
+            cx.subscribe_in(&folder_name, window, |_, _, event: &InputEvent, _, cx| {
+                if matches!(event, InputEvent::Change) {
+                    cx.notify();
                 }
             }),
         );
@@ -639,7 +620,6 @@ impl MainView {
         let env_page = std::env::var("BD_PAGE").ok();
         let page = match env_page.as_deref() {
             Some("activity" | "logs") => Page::Activity,
-            Some("account") => Page::Account,
             Some("notifications") => Page::Notifications,
             Some("general") => Page::General,
             Some("about") => Page::About,
@@ -777,31 +757,6 @@ impl MainView {
         }
     }
 
-    /// Cancels active inline confirmations, closes open disclosures, and dismisses banners on Escape.
-    fn dismiss(&mut self, cx: &mut Context<Self>) {
-        let mut changed = false;
-        for flag in [
-            &mut self.confirming_unlink,
-            &mut self.confirming_remove,
-            &mut self.confirming_download_all,
-            &mut self.confirming_free_space,
-            &mut self.editing_exclusions,
-            &mut self.editing_limits,
-            &mut self.choosing_folders,
-        ] {
-            if *flag {
-                *flag = false;
-                changed = true;
-            }
-        }
-        self.download_limit_invalid = false;
-        self.upload_limit_invalid = false;
-        self.clear_notices(cx);
-        if changed {
-            cx.notify();
-        }
-    }
-
     fn add_exclusion(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let typed = self.exclusion.read(cx).value().to_string();
         if self.state.update(cx, |s, cx| s.add_exclusion(&typed, cx)) {
@@ -929,72 +884,79 @@ impl MainView {
 
     fn status_line_for(&self, source: &Entity<AppState>, tokens: Tokens, cx: &Context<Self>) -> Div {
         let state = source.read(cx);
-        h_flex()
+        let overview = state.busy.then(|| state.sync_overview()).flatten();
+        v_flex()
             .gap_1p5()
-            .items_start()
-            .text_sm()
-            .text_color(if state.status.failed {
-                tokens.danger
-            } else {
-                tokens.muted
-            })
-            .when(state.busy, |line| {
-                line.child(
-                    div()
-                        .h(px(20.))
-                        .flex()
-                        .flex_none()
-                        .items_center()
-                        .justify_center()
-                        .child(Spinner::new().small().color(tokens.muted).ease(gpui_kit::linear)),
-                )
-            })
-            .when(state.status.failed, |line| {
-                line.child(
-                    div()
-                        .h(px(20.))
-                        .flex()
-                        .flex_none()
-                        .items_center()
-                        .justify_center()
-                        .child(Icon::new(IconName::CircleAlert).small()),
-                )
-            })
-            // The idle status only repeats the title above it.
-            .children(
-                match (&state.last_sync, state.is_idle()) {
-                    _ if state.prefs.paused && !state.busy && !state.status.failed => {
-                        Some(text(t!("sync.paused_detail")))
-                    }
-                    // Which files, not how many (scoped to the currently viewed account).
-                    (_, true)
-                        if state.activity.running.iter().any(|task| {
-                            !task.what.is_empty()
-                                && (task.account.is_empty() || task.account == state.data_path.as_ref())
-                        }) =>
-                    {
-                        let named: Vec<&str> = state
-                            .activity
-                            .running
-                            .iter()
-                            .filter(|task| {
-                                !task.what.is_empty()
-                                    && (task.account.is_empty() || task.account == state.data_path.as_ref())
-                            })
-                            .map(|task| task.what.rsplit('/').next().unwrap_or(&task.what))
-                            .collect();
-                        Some(text(if named.len() == 1 {
-                            t!("activity.summary", what = named[0])
-                        } else {
-                            t!("activity.summary_more", what = named[0], count = named.len() - 1)
-                        }))
-                    }
-                    (Some(at), true) => Some(text(t!("menu.up_to_date", time = at))),
-                    (None, true) => None,
-                    _ => Some(state.status.text.clone()),
-                }
-                .map(|line| div().flex_1().min_w_0().child(line)),
+            .child(
+                h_flex()
+                    .gap_1p5()
+                    .items_start()
+                    .text_sm()
+                    .text_color(if state.status.failed {
+                        tokens.danger
+                    } else {
+                        tokens.muted
+                    })
+                    .when(state.status.failed, |line| {
+                        line.child(
+                            div()
+                                .h(px(20.))
+                                .flex()
+                                .flex_none()
+                                .items_center()
+                                .justify_center()
+                                .child(Icon::new(IconName::CircleAlert).small()),
+                        )
+                    })
+                    // The idle status only repeats the title above it.
+                    .children(
+                        match (&state.last_sync, state.is_idle()) {
+                            _ if state.prefs.paused && !state.busy && !state.status.failed => {
+                                Some(text(t!("sync.paused_detail")))
+                            }
+                            // Which files, not how many (scoped to the currently viewed account).
+                            (_, true)
+                                if state.activity.running.iter().any(|task| {
+                                    !task.what.is_empty()
+                                        && (task.account.is_empty() || task.account == state.data_path.as_ref())
+                                }) =>
+                            {
+                                let named: Vec<&str> = state
+                                    .activity
+                                    .running
+                                    .iter()
+                                    .filter(|task| {
+                                        !task.what.is_empty()
+                                            && (task.account.is_empty() || task.account == state.data_path.as_ref())
+                                    })
+                                    .map(|task| task.what.rsplit('/').next().unwrap_or(&task.what))
+                                    .collect();
+                                Some(text(if named.len() == 1 {
+                                    t!("activity.summary", what = named[0])
+                                } else {
+                                    t!("activity.summary_more", what = named[0], count = named.len() - 1)
+                                }))
+                            }
+                            (Some(at), true) => Some(text(t!("menu.up_to_date", time = at))),
+                            (None, true) => None,
+                            _ => Some(state.status.text.clone()),
+                        }
+                        .map(|line| div().flex_1().min_w_0().child(line)),
+                    ),
             )
+            .when(state.busy, |col| {
+                let bar = match overview.and_then(|o| o.percent) {
+                    Some(pct) => Progress::new("status-line-progress")
+                        .xsmall()
+                        .value(pct)
+                        .color(tokens.primary),
+                    None => Progress::new("status-line-progress")
+                        .xsmall()
+                        .loading(true)
+                        .color(tokens.primary),
+                };
+                col.child(bar)
+            })
     }
 
     fn login_box(&self, prompt: LoginPrompt, tokens: Tokens, cx: &mut Context<Self>) -> Div {
@@ -1585,14 +1547,13 @@ impl MainView {
             return None;
         }
         let multiple = account_list.len() > 1;
-        let mut list = v_flex().gap_1().pb_2().mb_1().border_b_1().border_color(tokens.border);
+        let mut list = v_flex().gap_1().pb_2p5().mb_1().border_b_1().border_color(tokens.border);
         if multiple || can_add {
             list = list.child(
                 h_flex()
                     .px_2p5()
                     .pb_0p5()
                     .items_center()
-                    .justify_between()
                     .child(
                         div()
                             .text_xs()
@@ -1603,19 +1564,7 @@ impl MainView {
                             } else {
                                 t!("nav.drive")
                             })),
-                    )
-                    .when(can_add, |hdr| {
-                        hdr.child(
-                            btn_icon("switcher-add-account", IconName::Plus)
-                                .tooltip(text(t!("accounts.add")))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    let added = this.accounts.update(cx, |accounts, cx| accounts.add(cx));
-                                    if let Err(e) = added {
-                                        this.state.update(cx, |s, cx| s.report(Err(e), cx));
-                                    }
-                                })),
-                        )
-                    }),
+                    ),
             );
         }
         // Group SharePoint libraries directly beneath their owning OneDrive account
@@ -1661,7 +1610,7 @@ impl MainView {
             }
         }
         for (index, nested_library) in ordered {
-            let (is_library, primary, subtitle, status_dot) = {
+            let (is_library, primary, subtitle, status_dot, sync_overview) = {
                 let account = account_list[index].read(cx);
                 let is_library = account.library;
                 let who = account
@@ -1696,17 +1645,18 @@ impl MainView {
                 } else {
                     None
                 };
-                (is_library, primary, subtitle, status_dot)
+                let overview = account.sync_overview();
+                (is_library, primary, subtitle, status_dot, overview)
             };
             let active = index == shown;
             let item_id = SharedString::from(format!("account-{index}"));
             let fh = focus_handle(item_id.clone(), window, cx);
             list = list.child(
-                h_flex()
+                v_flex()
                     .id(item_id)
                     .px_2p5()
                     .py_1p5()
-                    .gap_2p5()
+                    .gap_1p5()
                     .rounded(px(8.))
                     .cursor_pointer()
                     .track_focus(&fh)
@@ -1723,25 +1673,56 @@ impl MainView {
                             .active(|style| style.bg(tokens.active_subtle))
                     })
                     .focus_visible(|style| style.border_color(tokens.ring))
-                    .child(service_icon(is_library, 20.))
                     .child(
-                        v_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .child(div().text_sm().font_weight(FontWeight::MEDIUM).truncate().child(primary))
-                            .children(
-                                subtitle
-                                    .map(|sub| div().text_xs().text_color(tokens.muted).truncate().child(sub)),
-                            ),
+                        h_flex()
+                            .gap_2p5()
+                            .items_center()
+                            .child(service_icon(is_library, 20.))
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(div().text_sm().font_weight(FontWeight::MEDIUM).truncate().child(primary))
+                                    .children(
+                                        subtitle
+                                            .map(|sub| div().text_xs().text_color(tokens.muted).truncate().child(sub)),
+                                    ),
+                            )
+                            .when_some(status_dot, |item, color| {
+                                item.child(div().size(px(7.)).flex_none().rounded_full().bg(color))
+                            }),
                     )
-                    .when_some(status_dot, |item, color| {
-                        item.child(div().size(px(7.)).flex_none().rounded_full().bg(color))
+                    .when_some(sync_overview, |item, overview| {
+                        let bar = match overview.percent {
+                            Some(pct) => Progress::new(("sidebar-account-progress", index))
+                                .xsmall()
+                                .value(pct)
+                                .color(tokens.primary),
+                            None => Progress::new(("sidebar-account-progress", index))
+                                .xsmall()
+                                .loading(true)
+                                .color(tokens.primary),
+                        };
+                        item.child(
+                            v_flex()
+                                .gap_1()
+                                .pt_0p5()
+                                .child(
+                                    div()
+                                        .text_size(px(11.))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(tokens.active_text)
+                                        .truncate()
+                                        .child(overview.sidebar_label),
+                                )
+                                .child(bar),
+                        )
                     })
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if multiple {
                             this.accounts.update(cx, |accounts, cx| accounts.show(index, cx));
                         } else {
-                            this.show(Page::Account, cx);
+                            this.show(Page::Sync, cx);
                         }
                     }))
                     .on_key_down(cx.listener(move |this, ev: &gpui_kit::KeyDownEvent, _, cx| {
@@ -1749,8 +1730,23 @@ impl MainView {
                             if multiple {
                                 this.accounts.update(cx, |accounts, cx| accounts.show(index, cx));
                             } else {
-                                this.show(Page::Account, cx);
+                                this.show(Page::Sync, cx);
                             }
+                        }
+                    })),
+            );
+        }
+        if can_add {
+            list = list.child(
+                btn_secondary_lg("switcher-add-account")
+                    .mt_1()
+                    .w_full()
+                    .icon(Icon::new(IconName::Plus))
+                    .label(text(t!("accounts.add")))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        let added = this.accounts.update(cx, |accounts, cx| accounts.add(cx));
+                        if let Err(e) = added {
+                            this.state.update(cx, |s, cx| s.report(Err(e), cx));
                         }
                     })),
             );
@@ -1774,7 +1770,6 @@ impl MainView {
                         page: Page,
                         icon: IconName,
                         label: SharedString,
-                        shortcut: &'static str,
                         count: usize,
                         badge_color: Hsla| {
             let active = current == page;
@@ -1785,9 +1780,7 @@ impl MainView {
                     SharedString::from(count.to_string())
                 }
             });
-            let has_badge = badge.is_some();
             let fh = focus_handle(id, window, cx);
-            let key_hint = shortcut_hint(shortcut);
             h_flex()
                 .id(id)
                 .px_2p5()
@@ -1836,16 +1829,6 @@ impl MainView {
                             .child(count_text),
                     )
                 })
-                .when(!has_badge && !layout.compact, |item| {
-                    item.child(
-                        div()
-                            .flex_none()
-                            .text_size(px(11.))
-                            .font_family(Tokens::mono_font())
-                            .text_color(tokens.muted.opacity(0.65))
-                            .child(key_hint),
-                    )
-                })
                 .on_click(cx.listener(move |this, _, _, cx| this.show(page, cx)))
                 .on_key_down(cx.listener(move |this, ev: &gpui_kit::KeyDownEvent, _, cx| {
                     if matches!(ev.keystroke.key.as_str(), "enter" | "space") {
@@ -1858,17 +1841,7 @@ impl MainView {
             Page::Sync,
             IconName::RefreshCw,
             text(t!("page.sync")),
-            "1",
             refusal_count,
-            tokens.danger,
-        );
-        let nav_account = item(
-            "nav-account",
-            Page::Account,
-            IconName::CircleUser,
-            text(t!("page.account")),
-            "3",
-            0,
             tokens.danger,
         );
         let nav_activity = item(
@@ -1876,7 +1849,6 @@ impl MainView {
             Page::Activity,
             IconName::Activity,
             text(t!("page.activity")),
-            "2",
             activity_error_count,
             tokens.warning,
         );
@@ -1885,7 +1857,6 @@ impl MainView {
             Page::Notifications,
             IconName::Bell,
             text(t!("page.notifications")),
-            "4",
             0,
             tokens.danger,
         );
@@ -1894,7 +1865,6 @@ impl MainView {
             Page::General,
             IconName::Settings,
             text(t!("page.general")),
-            "5",
             0,
             tokens.danger,
         );
@@ -1903,12 +1873,11 @@ impl MainView {
             Page::About,
             IconName::Info,
             text(t!("page.about")),
-            "6",
             0,
             tokens.danger,
         );
         let storage_fh = focus_handle("sidebar-storage-link", window, cx);
-        let storage = (current != Page::Account)
+        let storage = (current != Page::Sync)
             .then_some(account)
             .flatten()
             .filter(|a| a.quota_total > 0)
@@ -1928,10 +1897,10 @@ impl MainView {
                     .hover(|style| style.bg(tokens.surface).border_color(tokens.border_strong))
                     .active(|style| style.bg(tokens.row_hover))
                     .focus_visible(|style| style.border_color(tokens.ring))
-                    .on_click(cx.listener(|this, _, _, cx| this.show(Page::Account, cx)))
+                    .on_click(cx.listener(|this, _, _, cx| this.show(Page::Sync, cx)))
                     .on_key_down(cx.listener(|this, ev: &gpui_kit::KeyDownEvent, _, cx| {
                         if matches!(ev.keystroke.key.as_str(), "enter" | "space") {
-                            this.show(Page::Account, cx);
+                            this.show(Page::Sync, cx);
                         }
                     }))
                     .child(
@@ -1977,9 +1946,7 @@ impl MainView {
             .border_r_1()
             .border_color(tokens.border)
             .children(switcher)
-            .child(group_label(text(t!("nav.drive"))))
             .child(nav_sync)
-            .child(nav_account)
             .child(div().h(px(1.)).mx_2().my_1p5().bg(tokens.border_subtle))
             .child(group_label(text(t!("nav.app"))))
             .child(nav_activity)
@@ -2027,7 +1994,14 @@ impl MainView {
         let signed_in = state.signed_in;
         let is_library = state.library;
         let has_local = state.folder_path_display().is_some();
-        let quota_used = state.account.as_ref().map(|a| a.quota_used).unwrap_or(0);
+        let download_check = state.download_check.clone();
+        let downloading_all = state.downloading_all;
+        let cancelling_download_all = state.cancelling_download_all;
+        let freeing_space = state.freeing_space;
+        let op_progress = state.op_progress.clone();
+        let disk_usage = state.disk_usage;
+        let account_info = state.account.clone().unwrap_or_default();
+        let sync_overview = state.sync_overview();
         let mut sections: Vec<AnyElement> = Vec::new();
 
         // What is going on, and the two things done most often.
@@ -2082,19 +2056,14 @@ impl MainView {
                                 .child(text(t!("hero.session_expired_detail"))),
                         )
                     })
-                    .when(signed_in || busy || state.status.failed, |col| {
-                        col.child(self.status_line(palette, cx))
-                    })
+                    .when(
+                        (signed_in || busy || state.status.failed) && (sync_overview.is_none() || state.status.failed),
+                        |col| col.child(self.status_line(palette, cx)),
+                    )
                     .when_some(account_identity, |col, identity| {
                         col.child(div().text_xs().text_color(palette.muted).truncate().child(identity))
                     }),
             );
-        let pause_tooltip = format!(
-            "{} ({})",
-            if paused { t!("sync.resume") } else { t!("sync.pause") },
-            shortcut_hint("P")
-        );
-        let refresh_tooltip = format!("{} ({})", t!("folder.refresh"), shortcut_hint("R"));
         let hero_actions: Div = if !signed_in {
             let requesting_code = busy && login_prompt_now.is_none();
             actions()
@@ -2130,7 +2099,6 @@ impl MainView {
                     btn_secondary("pause")
                         .icon(Icon::new(if paused { IconName::Play } else { IconName::Pause }))
                         .label(text(if paused { t!("sync.resume") } else { t!("sync.pause") }))
-                        .tooltip(pause_tooltip)
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.state.update(cx, |s, cx| s.set_paused(!paused, cx))
                         })),
@@ -2139,7 +2107,6 @@ impl MainView {
                     btn_secondary("refresh")
                         .icon(Icon::new(IconName::RefreshCw))
                         .label(text(t!("folder.refresh")))
-                        .tooltip(refresh_tooltip)
                         .disabled_cursor(busy || paused)
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.state.update(cx, |s, cx| s.refresh(cx))
@@ -2161,7 +2128,6 @@ impl MainView {
                             btn_secondary("pause")
                                 .icon(Icon::new(if paused { IconName::Play } else { IconName::Pause }))
                                 .label(text(if paused { t!("sync.resume") } else { t!("sync.pause") }))
-                                .tooltip(pause_tooltip)
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.state.update(cx, |s, cx| s.set_paused(!paused, cx))
                                 })),
@@ -2170,7 +2136,6 @@ impl MainView {
                             btn_secondary("refresh")
                                 .icon(Icon::new(IconName::RefreshCw))
                                 .label(text(t!("folder.refresh")))
-                                .tooltip(refresh_tooltip)
                                 .disabled_cursor(busy || paused)
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.state.update(cx, |s, cx| s.refresh(cx))
@@ -2201,10 +2166,82 @@ impl MainView {
                 .child(hero_actions)
                 .into_any_element()
         };
+        // Live sync progress bar inside the hero card for every active sync action (no dumb spinners).
+        let sync_progress_strip: Option<AnyElement> = sync_overview.map(|overview| {
+            let bar = match overview.percent {
+                Some(pct) => Progress::new("hero-sync-progress")
+                    .small()
+                    .value(pct)
+                    .color(palette.primary),
+                None => Progress::new("hero-sync-progress")
+                    .small()
+                    .loading(true)
+                    .color(palette.primary),
+            };
+            v_flex()
+                .pt_3()
+                .border_t_1()
+                .border_color(palette.border_subtle)
+                .gap_2()
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(palette.fg)
+                                .truncate()
+                                .child(overview.title),
+                        )
+                        .child(
+                            h_flex()
+                                .flex_none()
+                                .gap_2()
+                                .items_center()
+                                .when_some(overview.detail, |row, detail_text| {
+                                    row.child(
+                                        div()
+                                            .text_xs()
+                                            .font_family(Tokens::mono_font())
+                                            .text_color(palette.muted)
+                                            .child(detail_text),
+                                    )
+                                })
+                                .when(overview.cancellable, |row| {
+                                    row.child(
+                                        btn_secondary("hero-cancel-download-all")
+                                            .label(text(t!("action.cancel")))
+                                            .disabled_cursor(cancelling_download_all)
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.state.update(cx, |s, cx| s.cancel_download_all(cx));
+                                            })),
+                                    )
+                                })
+                                .when(overview.show_activity_link, |row| {
+                                    row.child(
+                                        btn_ghost("hero-sync-activity", palette, cx)
+                                            .label(text(t!("sync.view_activity")))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.activity_tab = ActivityTab::Feed;
+                                                this.show(Page::Activity, cx);
+                                            })),
+                                    )
+                                }),
+                        ),
+                )
+                .child(bar)
+                .into_any_element()
+        });
         let hero = hero_card(palette)
             .p_4()
             .gap_4()
             .child(hero_body)
+            .children(sync_progress_strip)
             .children(self.render_login_box(
                 "sync-login-code-presence",
                 login_prompt_now,
@@ -2337,6 +2374,270 @@ impl MainView {
         };
         sections.extend(refusals.map(IntoElement::into_any_element));
 
+        // Storage card: OneDrive cloud storage + local disk space actually used on this computer.
+        {
+            let has_cloud = account_info.quota_total > 0;
+            let show_disk = folder_enabled == Some(true) || matches!(disk_usage, DiskUsage::Ready { .. });
+            if has_cloud || show_disk {
+                let mut storage_card = card(palette);
+                if has_cloud {
+                    let fraction = account_info.used_fraction();
+                    storage_card = storage_card.child(
+                        v_flex()
+                            .px_4()
+                            .py_3()
+                            .gap_2()
+                            .child(
+                                h_flex()
+                                    .gap_x_3()
+                                    .gap_y_2()
+                                    .items_center()
+                                    .flex_wrap()
+                                    .child(
+                                        h_flex()
+                                            .flex_1()
+                                            .min_w(px(200.))
+                                            .gap_3()
+                                            .items_center()
+                                            .child(icon_tile(
+                                                IconName::Globe,
+                                                palette.primary,
+                                                palette.primary_soft,
+                                                32.,
+                                            ))
+                                            .child(
+                                                v_flex()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .gap_0p5()
+                                                    .child(
+                                                        div()
+                                                            .text_sm()
+                                                            .font_weight(FontWeight::MEDIUM)
+                                                            .child(text(t!("storage.cloud_title"))),
+                                                    )
+                                                    .child(div().text_xs().text_color(palette.muted).child(format!(
+                                                        "{} · {}",
+                                                        t!(
+                                                            "storage.used_of",
+                                                            used = human_size(account_info.quota_used),
+                                                            total = human_size(account_info.quota_total)
+                                                        ),
+                                                        t!(
+                                                            "storage.free",
+                                                            free = human_size(
+                                                                account_info
+                                                                    .quota_total
+                                                                    .saturating_sub(account_info.quota_used)
+                                                            )
+                                                        )
+                                                    ))),
+                                            ),
+                                    )
+                                    .when(account_info.personal, |row| {
+                                        row.child(
+                                            btn_secondary("manage-storage")
+                                                .icon(Icon::new(IconName::ExternalLink))
+                                                .label(text(t!("storage.manage")))
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.state.update(cx, |s, cx| s.manage_storage(cx))
+                                                })),
+                                        )
+                                    }),
+                            )
+                            .child(
+                                Progress::new("sync-cloud-storage")
+                                    .value(fraction * 100.)
+                                    .color(if fraction > 0.9 {
+                                        palette.danger
+                                    } else {
+                                        palette.primary
+                                    }),
+                            ),
+                    );
+                }
+                if show_disk {
+                    if has_cloud {
+                        storage_card = storage_card.child(divider(palette));
+                    }
+                    let disk_block: AnyElement = match disk_usage {
+                        DiskUsage::Ready { files, bytes } => {
+                            let detail_line: SharedString = if bytes == 0 {
+                                text(t!("storage.disk_online_only"))
+                            } else {
+                                let files_part = if files == 1 {
+                                    t!("storage.disk_files_one").into_owned()
+                                } else {
+                                    t!("storage.disk_files_many", count = group_thousands(files)).into_owned()
+                                };
+                                if account_info.quota_used > bytes {
+                                    let saved = human_size(account_info.quota_used.saturating_sub(bytes));
+                                    format!("{files_part} · {}", t!("storage.disk_saved", saved = saved)).into()
+                                } else {
+                                    files_part.into()
+                                }
+                            };
+                            let local_fraction = (account_info.quota_used > 0).then(|| {
+                                (bytes as f64 / account_info.quota_used as f64).clamp(0.0, 1.0) as f32
+                            });
+                            v_flex()
+                                .px_4()
+                                .py_3()
+                                .gap_2()
+                                .child(
+                                    h_flex()
+                                        .gap_x_3()
+                                        .gap_y_2()
+                                        .items_center()
+                                        .child(
+                                            h_flex()
+                                                .flex_1()
+                                                .min_w(px(200.))
+                                                .gap_3()
+                                                .items_center()
+                                                .child(icon_tile(
+                                                    IconName::HardDrive,
+                                                    palette.icon,
+                                                    palette.surface_subtle,
+                                                    32.,
+                                                ))
+                                                .child(
+                                                    v_flex()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .gap_0p5()
+                                                        .child(
+                                                            h_flex()
+                                                                .gap_2()
+                                                                .items_baseline()
+                                                                .flex_wrap()
+                                                                .child(
+                                                                    div()
+                                                                        .text_sm()
+                                                                        .font_weight(FontWeight::MEDIUM)
+                                                                        .child(text(t!("storage.disk_title"))),
+                                                                )
+                                                                .child(
+                                                                    div()
+                                                                        .text_xs()
+                                                                        .font_family(Tokens::mono_font())
+                                                                        .font_weight(FontWeight::MEDIUM)
+                                                                        .text_color(palette.active_text)
+                                                                        .child(text(t!(
+                                                                            "storage.disk_used",
+                                                                            size = human_size(bytes)
+                                                                        ))),
+                                                                ),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .text_xs()
+                                                                .text_color(palette.muted)
+                                                                .child(detail_line),
+                                                        ),
+                                                ),
+                                        )
+                                        .child(
+                                            btn_icon("refresh-disk-usage", IconName::RefreshCw)
+                                                .tooltip(text(t!("storage.disk_refresh")))
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.state.update(cx, |s, cx| s.refresh_disk_usage(cx));
+                                                })),
+                                        ),
+                                )
+                                .when_some(local_fraction, |col, frac| {
+                                    col.child(
+                                        Progress::new("sync-disk-usage")
+                                            .value(frac * 100.)
+                                            .color(palette.success),
+                                    )
+                                })
+                                .into_any_element()
+                        }
+                        DiskUsage::Idle | DiskUsage::Loading => v_flex()
+                            .px_4()
+                            .py_3()
+                            .gap_2()
+                            .child(
+                                h_flex()
+                                    .gap_3()
+                                    .items_center()
+                                    .child(icon_tile(
+                                        IconName::HardDrive,
+                                        palette.icon,
+                                        palette.surface_subtle,
+                                        32.,
+                                    ))
+                                    .child(
+                                        v_flex()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .gap_0p5()
+                                            .child(
+                                                div()
+                                                    .text_sm()
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .child(text(t!("storage.disk_title"))),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(palette.muted)
+                                                    .child(text(t!("storage.disk_calculating"))),
+                                            ),
+                                    ),
+                            )
+                            .child(
+                                Progress::new("disk-usage-loading")
+                                    .xsmall()
+                                    .loading(true)
+                                    .color(palette.primary),
+                            )
+                            .into_any_element(),
+                        DiskUsage::Unavailable => h_flex()
+                            .px_4()
+                            .py_3()
+                            .gap_3()
+                            .items_center()
+                            .child(icon_tile(
+                                IconName::HardDrive,
+                                palette.icon,
+                                palette.surface_subtle,
+                                32.,
+                            ))
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap_0p5()
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .child(text(t!("storage.disk_title"))),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(palette.muted)
+                                            .child(text(t!("ondemand.download_size_unknown"))),
+                                    ),
+                            )
+                            .child(
+                                btn_icon("refresh-disk-usage", IconName::RefreshCw)
+                                    .tooltip(text(t!("storage.disk_refresh")))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.state.update(cx, |s, cx| s.refresh_disk_usage(cx));
+                                    })),
+                            )
+                            .into_any_element(),
+                    };
+                    storage_card = storage_card.child(disk_block);
+                }
+                sections.push(section(heading(text(t!("storage.title")), palette), storage_card).into_any_element());
+            }
+        }
+
         let confirming_remove = self.confirming_remove;
         let confirming_download_all = self.confirming_download_all;
         let confirming_free_space = self.confirming_free_space;
@@ -2410,43 +2711,8 @@ impl MainView {
                 )
             }),
         );
-        if let Some(current) = state.folder_name.clone() {
-            // The name can change only while the folder is out of the file manager.
-            let shown = folder_enabled == Some(true);
-            folder = folder.child(divider(palette)).child(
-                row(
-                    IconName::Folder,
-                    text(t!("folder.name_title", app = file_manager)),
-                    detail(
-                        if shown {
-                            text(t!("folder.name_locked", name = current))
-                        } else {
-                            text(t!("folder.name_detail"))
-                        },
-                        palette.muted,
-                    ),
-                    palette,
-                )
-                .when(!shown, |row| {
-                    let typed_name = self.folder_name.read(cx).value();
-                    let trimmed = typed_name.trim();
-                    let can_rename = !busy && !trimmed.is_empty() && trimmed != current.as_ref();
-                    row.child(
-                        actions()
-                            .child(div().w(px(180.)).child(Input::new(&self.folder_name).disabled(busy)))
-                            .child(
-                                btn_secondary("folder-rename")
-                                    .label(text(t!("folder.rename")))
-                                    .disabled_cursor(!can_rename)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        let name = this.folder_name.read(cx).value().to_string();
-                                        this.state.update(cx, |s, cx| s.rename_folder(name, cx));
-                                    })),
-                            ),
-                    )
-                }),
-            );
-            if let Some(place) = folder_place.filter(|_| !shown) {
+        if state.folder_name.is_some() && folder_enabled != Some(true) {
+            if let Some(place) = folder_place {
                 folder = folder.child(divider(palette)).child(
                     row(
                         IconName::FolderOpen,
@@ -2475,7 +2741,7 @@ impl MainView {
                         detail(text(t!("ondemand.free_detail")), palette.muted),
                         palette,
                     )
-                    .when(!confirming_free_space, |row| {
+                    .when(!freeing_space && !confirming_free_space, |row| {
                         row.child(
                             btn_secondary("free-space")
                                 .label(text(t!("ondemand.free")))
@@ -2486,7 +2752,7 @@ impl MainView {
                                 })),
                         )
                     })
-                    .when(confirming_free_space, |row| {
+                    .when(!freeing_space && confirming_free_space, |row| {
                         row.child(
                             actions()
                                 .child(
@@ -2509,6 +2775,19 @@ impl MainView {
                         )
                     }),
                 )
+                .when(freeing_space, |card| {
+                    let bar = match op_progress.percent() {
+                        Some(pct) => Progress::new("row-free-space-progress")
+                            .small()
+                            .value(pct)
+                            .color(palette.primary),
+                        None => Progress::new("row-free-space-progress")
+                            .small()
+                            .loading(true)
+                            .color(palette.primary),
+                    };
+                    card.child(div().pl(px(60.)).pr_4().pb_3().child(bar))
+                })
                 .child(divider(palette))
                 .child(
                     row(
@@ -2517,45 +2796,406 @@ impl MainView {
                         detail(text(t!("ondemand.download_detail")), palette.muted),
                         palette,
                     )
-                    .when(!confirming_download_all, |row| {
+                    .when(downloading_all, |row| {
+                        row.child(
+                            btn_secondary("cancel-download-all")
+                                .label(text(t!("action.cancel")))
+                                .disabled_cursor(cancelling_download_all)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.state.update(cx, |s, cx| s.cancel_download_all(cx));
+                                })),
+                        )
+                    })
+                    .when(!downloading_all && !confirming_download_all, |row| {
                         row.child(
                             btn_secondary("download-all")
                                 .label(text(t!("ondemand.download")))
                                 .disabled_cursor(busy || paused)
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.confirming_download_all = true;
+                                    this.state.update(cx, |s, cx| s.check_download_all(cx));
                                     cx.notify();
                                 })),
                         )
-                    })
-                    .when(confirming_download_all, |row| {
-                        let confirm_label = if quota_used > 0 {
-                            text(t!("ondemand.download_confirm_size", size = human_size(quota_used)))
-                        } else {
-                            text(t!("ondemand.download_confirm"))
-                        };
-                        row.child(
-                            actions()
-                                .child(
-                                    btn_secondary("download-all-cancel")
-                                        .label(text(t!("action.cancel")))
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.confirming_download_all = false;
-                                            cx.notify();
-                                        })),
-                                )
-                                .child(
-                                    btn_primary("download-all-confirm")
-                                        .label(confirm_label)
-                                        .disabled_cursor(busy || paused)
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.confirming_download_all = false;
-                                            this.state.update(cx, |s, cx| s.download_all(cx));
-                                        })),
-                                ),
-                        )
                     }),
-                );
+                )
+                .when(downloading_all, |card| {
+                    let bar = match op_progress.percent() {
+                        Some(pct) => Progress::new("row-download-all-progress")
+                            .small()
+                            .value(pct)
+                            .color(palette.primary),
+                        None => Progress::new("row-download-all-progress")
+                            .small()
+                            .loading(true)
+                            .color(palette.primary),
+                    };
+                    card.child(div().pl(px(60.)).pr_4().pb_3().child(bar))
+                })
+                .when(!downloading_all && confirming_download_all, |card| {
+                    let estimate = match &download_check {
+                        DownloadCheck::Ready(est) => Some(*est),
+                        _ => None,
+                    };
+                    let loading_check = matches!(download_check, DownloadCheck::Loading | DownloadCheck::Idle);
+                    let fits = estimate.and_then(|e| e.fits());
+                    let wont_fit = fits == Some(false);
+                    let tight = estimate.is_some_and(|e| e.low_margin());
+                    let tone = if wont_fit { palette.danger } else { palette.warning };
+                    let headline = if wont_fit {
+                        text(t!("ondemand.download_warning_no_space"))
+                    } else if tight {
+                        text(t!("ondemand.download_warning_tight"))
+                    } else {
+                        text(t!("ondemand.download_warning_title"))
+                    };
+                    let confirm_label = if wont_fit {
+                        text(t!("ondemand.download_anyway"))
+                    } else if let Some(est) = estimate.filter(|e| e.total_bytes > 0) {
+                        text(t!("ondemand.download_confirm_size", size = human_size(est.total_bytes)))
+                    } else {
+                        text(t!("ondemand.download_confirm"))
+                    };
+                    let confirm_btn: AnyElement = if wont_fit {
+                        btn_danger("download-all-confirm")
+                            .label(confirm_label)
+                            .disabled_cursor(busy || paused || loading_check)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.confirming_download_all = false;
+                                this.state.update(cx, |s, cx| s.download_all(cx));
+                            }))
+                            .into_any_element()
+                    } else {
+                        btn_primary("download-all-confirm")
+                            .label(confirm_label)
+                            .disabled_cursor(busy || paused || loading_check)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.confirming_download_all = false;
+                                this.state.update(cx, |s, cx| s.download_all(cx));
+                            }))
+                            .into_any_element()
+                    };
+                    let check_details: AnyElement = if let Some(est) = estimate {
+                        let size_value: SharedString = if est.total_bytes == 0 && est.file_count == 0 {
+                            text(t!("ondemand.download_size_unknown"))
+                        } else if est.file_count > 0 {
+                            text(t!(
+                                "ondemand.download_size_files",
+                                size = human_size(est.total_bytes),
+                                count = group_thousands(est.file_count)
+                            ))
+                        } else {
+                            SharedString::from(human_size(est.total_bytes))
+                        };
+                        let disk_value: SharedString = match est.disk_free {
+                            Some(free) => SharedString::from(human_size(free)),
+                            None => text(t!("ondemand.download_size_unknown")),
+                        };
+                        let (verdict_icon, verdict_color, verdict_text) = match est.fits() {
+                            Some(false) => {
+                                let missing = human_size(est.shortage().unwrap_or(0));
+                                (
+                                    IconName::CircleAlert,
+                                    palette.danger,
+                                    text(t!("ondemand.download_wont_fit", missing = missing)),
+                                )
+                            }
+                            Some(true) if est.low_margin() => {
+                                let remaining = human_size(est.remaining_after().unwrap_or(0));
+                                (
+                                    IconName::TriangleAlert,
+                                    palette.warning,
+                                    text(t!("ondemand.download_fits_tight", remaining = remaining)),
+                                )
+                            }
+                            Some(true) => match est.remaining_after() {
+                                Some(rem) => (
+                                    IconName::CircleCheck,
+                                    palette.success,
+                                    text(t!("ondemand.download_fits", remaining = human_size(rem))),
+                                ),
+                                None => (
+                                    IconName::TriangleAlert,
+                                    palette.muted,
+                                    text(t!("ondemand.download_disk_unknown")),
+                                ),
+                            },
+                            None => (
+                                IconName::TriangleAlert,
+                                palette.muted,
+                                text(t!("ondemand.download_disk_unknown")),
+                            ),
+                        };
+                        v_flex()
+                            .gap_2()
+                            .child(
+                                h_flex()
+                                    .gap_4()
+                                    .flex_wrap()
+                                    .px_3()
+                                    .py_2()
+                                    .rounded(px(8.))
+                                    .bg(palette.surface.opacity(if palette.dark { 0.7 } else { 0.85 }))
+                                    .border_1()
+                                    .border_color(palette.border_subtle)
+                                    .child(
+                                        v_flex()
+                                            .gap_0p5()
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(palette.muted)
+                                                    .child(text(t!("ondemand.download_size_label"))),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_family(Tokens::mono_font())
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(palette.fg)
+                                                    .child(size_value),
+                                            ),
+                                    )
+                                    .child(
+                                        v_flex()
+                                            .gap_0p5()
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(palette.muted)
+                                                    .child(text(t!("ondemand.download_disk_label"))),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_family(Tokens::mono_font())
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(if wont_fit { palette.danger } else { palette.fg })
+                                                    .child(disk_value),
+                                            ),
+                                    ),
+                            )
+                            .child(
+                                h_flex()
+                                    .gap_1p5()
+                                    .items_start()
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(verdict_color)
+                                    .child(Icon::new(verdict_icon).xsmall().mt_0p5().flex_none())
+                                    .child(div().flex_1().min_w_0().child(verdict_text)),
+                            )
+                            .into_any_element()
+                    } else {
+                        v_flex()
+                            .gap_1p5()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(palette.muted)
+                                    .child(text(t!("ondemand.download_checking"))),
+                            )
+                            .child(
+                                Progress::new("download-check-loading")
+                                    .xsmall()
+                                    .loading(true)
+                                    .color(palette.warning),
+                            )
+                            .into_any_element()
+                    };
+                    card.child(
+                        v_flex()
+                            .mx_4()
+                            .mb_3p5()
+                            .p_3p5()
+                            .gap_3()
+                            .rounded(px(10.))
+                            .border_1()
+                            .border_color(tone.opacity(if palette.dark { 0.45 } else { 0.35 }))
+                            .bg(tone.opacity(if palette.dark { 0.11 } else { 0.06 }))
+                            .child(
+                                h_flex()
+                                    .gap_2p5()
+                                    .items_start()
+                                    .child(Icon::new(IconName::TriangleAlert).small().mt_0p5().flex_none().text_color(tone))
+                                    .child(
+                                        v_flex()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .gap_1()
+                                            .child(
+                                                div()
+                                                    .text_sm()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(if wont_fit { palette.danger } else { palette.fg })
+                                                    .child(headline),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(palette.muted)
+                                                    .child(text(t!("ondemand.download_warning_detail"))),
+                                            ),
+                                    ),
+                            )
+                            .child(check_details)
+                            .child(
+                                h_flex()
+                                    .justify_end()
+                                    .child(
+                                        actions()
+                                            .child(
+                                                btn_secondary("download-all-cancel")
+                                                    .label(text(t!("action.cancel")))
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.confirming_download_all = false;
+                                                        this.state.update(cx, |s, cx| s.clear_download_check(cx));
+                                                        cx.notify();
+                                                    })),
+                                            )
+                                            .child(confirm_btn),
+                                    ),
+                            ),
+                    )
+                });
+        }
+        let choosing_folders = self.choosing_folders;
+        folder = folder.child(divider(palette)).child(
+            row(
+                IconName::FolderOpen,
+                text(t!("folders.title")),
+                detail(text(t!("folders.detail")), palette.muted),
+                palette,
+            )
+            .child(
+                btn_secondary("choose-folders")
+                    .label(text(if choosing_folders {
+                        t!("action.done")
+                    } else {
+                        t!("folders.choose")
+                    }))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.choosing_folders = !this.choosing_folders;
+                        if this.choosing_folders {
+                            this.state.update(cx, |s, cx| s.load_top_folders(cx));
+                        }
+                        cx.notify();
+                    })),
+            ),
+        );
+        if let Some(panel) = animated_disclosure("disclosure-folders", choosing_folders, window, cx, |cx| {
+            let body = match &self.state.read(cx).top_folders {
+                FolderList::Idle | FolderList::Loading => v_flex()
+                    .px_4()
+                    .py_3()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(palette.muted)
+                            .child(text(t!("folders.loading"))),
+                    )
+                    .child(
+                        Progress::new("folders-loading")
+                            .xsmall()
+                            .loading(true)
+                            .color(palette.primary),
+                    )
+                    .into_any_element(),
+                FolderList::Failed(err) => h_flex()
+                    .px_4()
+                    .py_3()
+                    .gap_3()
+                    .items_center()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_xs()
+                            .text_color(palette.danger)
+                            .child(err.clone()),
+                    )
+                    .child(
+                        btn_secondary("retry-folders")
+                            .label(text(t!("folders.retry")))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.state.update(cx, |s, cx| s.load_top_folders(cx));
+                            })),
+                    )
+                    .into_any_element(),
+                FolderList::Loaded(list) if list.is_empty() => div()
+                    .px_4()
+                    .py_3()
+                    .text_xs()
+                    .text_color(palette.muted)
+                    .child(text(t!("folders.none")))
+                    .into_any_element(),
+                FolderList::Loaded(list) => {
+                    const FOLDER_ROW_H: f32 = 34.;
+                    let count = list.len();
+                    let item_sizes: Rc<Vec<Size<Pixels>>> = Rc::new(vec![size(px(0.), px(FOLDER_ROW_H)); count]);
+                    let viewport_h = ((count as f32) * FOLDER_ROW_H).min(252.);
+                    let view_entity = cx.entity().clone();
+                    let vlist = v_virtual_list(
+                        view_entity,
+                        "account-folders-list",
+                        item_sizes,
+                        move |this, range, _, cx| {
+                            let FolderList::Loaded(list) = &this.state.read(cx).top_folders else {
+                                return Vec::new();
+                            };
+                            range
+                                .filter_map(|index| {
+                                    let folder = list.get(index)?;
+                                    let id = folder.id.clone();
+                                    let shown = folder.shown;
+                                    let name = folder.name.clone();
+                                    Some(
+                                        h_flex()
+                                            .w_full()
+                                            .h(px(FOLDER_ROW_H))
+                                            .px_4()
+                                            .min_w_0()
+                                            .items_center()
+                                            .hover(|s| s.bg(palette.row_hover))
+                                            .child(checkbox_control(
+                                                Checkbox::new(("top-folder", index))
+                                                    .checked(shown)
+                                                    .label(name)
+                                                    .on_click(cx.listener(move |this, shown: &bool, _, cx| {
+                                                        let shown = *shown;
+                                                        this.state
+                                                            .update(cx, |s, cx| s.set_folder_shown(&id, shown, cx));
+                                                    })),
+                                                false,
+                                            ))
+                                            .into_any_element(),
+                                    )
+                                })
+                                .collect()
+                        },
+                    )
+                    .track_scroll(&self.folders_scroll);
+                    div()
+                        .py_1()
+                        .child(
+                            div()
+                                .id("account-folders-viewport")
+                                .relative()
+                                .w_full()
+                                .h(px(viewport_h))
+                                .child(vlist)
+                                .vertical_scrollbar(&self.folders_scroll),
+                        )
+                        .into_any_element()
+                }
+            };
+            v_flex()
+                .child(divider(palette).ml_0())
+                .child(body)
+                .into_any_element()
+        }) {
+            folder = folder.child(panel);
         }
         sections.push(section(heading(text(t!("section.files")), palette), folder).into_any_element());
 
@@ -2790,6 +3430,79 @@ impl MainView {
             rules = rules.child(panel);
         }
         sections.push(section(heading(text(t!("section.transfer_rules")), palette), rules).into_any_element());
+
+        // Account management card (re-sign-in and unlink; adding accounts lives in the sidebar).
+        let confirming_unlink = self.confirming_unlink;
+        let account_display_name = if account_info.name.is_empty() {
+            text(t!("account.title"))
+        } else {
+            account_info.name.clone()
+        };
+        let account_card = card(palette)
+            .child(
+                row(
+                    IconName::CircleUser,
+                    account_display_name,
+                    if account_info.email.is_empty() {
+                        state_detail(text(t!("header.connected")), palette.success, palette)
+                    } else {
+                        detail(account_info.email.clone(), palette.muted)
+                    },
+                    palette,
+                )
+                .child(
+                    btn_secondary("sign-in-again")
+                        .label(text(t!("account.sign_in_again")))
+                        .disabled_cursor(busy)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.state.update(cx, |s, cx| s.sign_in(cx));
+                        })),
+                ),
+            )
+            .child(divider(palette))
+            .child(
+                tinted_row(
+                    IconName::CircleX,
+                    palette.danger,
+                    text(t!("account.unlink_title")),
+                    detail(text(t!("account.unlink_detail")), palette.muted),
+                    palette,
+                )
+                .when(!confirming_unlink, |row| {
+                    row.child(
+                        btn_secondary("unlink")
+                            .label(text(t!("account.unlink")))
+                            .disabled_cursor(busy)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.confirming_unlink = true;
+                                cx.notify();
+                            })),
+                    )
+                })
+                .when(confirming_unlink, |row| {
+                    row.child(
+                        actions()
+                            .child(
+                                btn_secondary("unlink-cancel")
+                                    .label(text(t!("action.cancel")))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.confirming_unlink = false;
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                btn_danger("unlink-confirm")
+                                    .label(text(t!("account.unlink_confirm")))
+                                    .disabled_cursor(busy)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.confirming_unlink = false;
+                                        this.state.update(cx, |s, cx| s.sign_out(cx));
+                                    })),
+                            ),
+                    )
+                }),
+            );
+        sections.push(section(heading(text(t!("section.account")), palette), account_card).into_any_element());
         sections
     }
 
@@ -2999,16 +3712,19 @@ impl MainView {
                             .map(|menu| menu.button(format!("task-menu-{}", task.id).into())),
                     ),
             );
-            if task.total > 0 && matches!(task.kind, Kind::Download | Kind::Upload) {
+            let bar = if task.total > 0 && matches!(task.kind, Kind::Download | Kind::Upload) {
                 let pct = (task.done as f32 / task.total as f32 * 100.).clamp(0.0, 100.0);
-                line = line.child(
-                    div().pl(px(60.)).pr_4().pb_3().child(
-                        Progress::new(SharedString::from(format!("task-{}", task.id)))
-                            .value(pct)
-                            .color(palette.primary),
-                    ),
-                );
-            }
+                Progress::new(SharedString::from(format!("task-{}", task.id)))
+                    .small()
+                    .value(pct)
+                    .color(palette.primary)
+            } else {
+                Progress::new(SharedString::from(format!("task-{}", task.id)))
+                    .small()
+                    .loading(true)
+                    .color(palette.primary)
+            };
+            line = line.child(div().pl(px(60.)).pr_4().pb_3().child(bar));
             now = add(
                 now,
                 match menu {
@@ -3819,303 +4535,6 @@ impl MainView {
         ]
     }
 
-    fn page_account(&mut self, palette: Tokens, window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        let state = self.state.read(cx);
-        let busy = state.busy;
-        let account = state.account.clone().unwrap_or_default();
-        let confirming = self.confirming_unlink;
-        let mut sections: Vec<AnyElement> = Vec::new();
-
-        let name = if account.name.is_empty() {
-            text(t!("account.title"))
-        } else {
-            account.name.clone()
-        };
-        let who = card(palette)
-            .child(
-                row(
-                    IconName::CircleUser,
-                    name,
-                    if account.email.is_empty() {
-                        state_detail(text(t!("header.connected")), palette.success, palette)
-                    } else {
-                        detail(account.email.clone(), palette.muted)
-                    },
-                    palette,
-                )
-                .child(
-                    btn_secondary("sign-in-again")
-                        .label(text(t!("account.sign_in_again")))
-                        .disabled_cursor(busy)
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.show(Page::Sync, cx);
-                            this.state.update(cx, |s, cx| s.sign_in(cx));
-                        })),
-                ),
-            )
-            .child(divider(palette))
-            .child(
-                tinted_row(
-                    IconName::CircleX,
-                    palette.danger,
-                    text(t!("account.unlink_title")),
-                    detail(text(t!("account.unlink_detail")), palette.muted),
-                    palette,
-                )
-                .when(!confirming, |row| {
-                    row.child(
-                        btn_secondary("unlink")
-                            .label(text(t!("account.unlink")))
-                            .disabled_cursor(busy)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.confirming_unlink = true;
-                                cx.notify();
-                            })),
-                    )
-                })
-                .when(confirming, |row| {
-                    row.child(
-                        actions()
-                            .child(
-                                btn_secondary("unlink-cancel")
-                                    .label(text(t!("action.cancel")))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.confirming_unlink = false;
-                                        cx.notify();
-                                    })),
-                            )
-                            .child(
-                                btn_danger("unlink-confirm")
-                                    .label(text(t!("account.unlink_confirm")))
-                                    .disabled_cursor(busy)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.confirming_unlink = false;
-                                        this.state.update(cx, |s, cx| s.sign_out(cx));
-                                    })),
-                            ),
-                    )
-                }),
-            );
-        let can_add = self.accounts.read(cx).can_add();
-        let who = who.when(can_add, |card| {
-            card.child(divider(palette)).child(
-                row(
-                    IconName::UserRound,
-                    text(t!("accounts.add_title")),
-                    detail(text(t!("accounts.add_detail")), palette.muted),
-                    palette,
-                )
-                .child(
-                    btn_secondary("add-account")
-                        .label(text(t!("accounts.add")))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            let added = this.accounts.update(cx, |accounts, cx| accounts.add(cx));
-                            if let Err(e) = added {
-                                this.state.update(cx, |s, cx| s.report(Err(e), cx));
-                            }
-                        })),
-                ),
-            )
-        });
-        sections.push(who.into_any_element());
-
-        if account.quota_total > 0 {
-            let fraction = account.used_fraction();
-            let storage = card(palette).child(
-                v_flex()
-                    .px_4()
-                    .py_3()
-                    .gap_2()
-                    .child(
-                        h_flex()
-                            .gap_x_3()
-                            .gap_y_2()
-                            .items_center()
-                            .flex_wrap()
-                            .child(
-                                v_flex()
-                                    .flex_1()
-                                    .min_w(px(200.))
-                                    .child(div().text_sm().font_weight(FontWeight::MEDIUM).child(text(t!(
-                                        "storage.used_of",
-                                        used = human_size(account.quota_used),
-                                        total = human_size(account.quota_total)
-                                    ))))
-                                    .child(div().text_xs().text_color(palette.muted).child(text(t!(
-                                        "storage.free",
-                                        free = human_size(account.quota_total.saturating_sub(account.quota_used))
-                                    )))),
-                            )
-                            .when(account.personal, |row| {
-                                row.child(
-                                    btn_secondary("manage-storage")
-                                        .icon(Icon::new(IconName::ExternalLink))
-                                        .label(text(t!("storage.manage")))
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.state.update(cx, |s, cx| s.manage_storage(cx))
-                                        })),
-                                )
-                            }),
-                    )
-                    .child(
-                        Progress::new("account-storage")
-                            .value(fraction * 100.)
-                            .color(if fraction > 0.9 {
-                                palette.danger
-                            } else {
-                                palette.primary
-                            }),
-                    ),
-            );
-            sections.push(section(heading(text(t!("storage.title")), palette), storage).into_any_element());
-        }
-
-        let choosing = self.choosing_folders;
-        let mut folders = card(palette).child(
-            row(
-                IconName::FolderOpen,
-                text(t!("folders.title")),
-                detail(text(t!("folders.detail")), palette.muted),
-                palette,
-            )
-            .child(
-                btn_secondary("choose-folders")
-                    .label(text(if choosing {
-                        t!("action.done")
-                    } else {
-                        t!("folders.choose")
-                    }))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.choosing_folders = !this.choosing_folders;
-                        if this.choosing_folders {
-                            this.state.update(cx, |s, cx| s.load_top_folders(cx));
-                        }
-                        cx.notify();
-                    })),
-            ),
-        );
-        if let Some(panel) = animated_disclosure("disclosure-folders", choosing, window, cx, |cx| {
-            let body = match &self.state.read(cx).top_folders {
-                FolderList::Idle | FolderList::Loading => h_flex()
-                    .px_4()
-                    .py_3()
-                    .gap_2()
-                    .items_center()
-                    .child(
-                        div()
-                            .size(px(16.))
-                            .flex()
-                            .flex_none()
-                            .items_center()
-                            .justify_center()
-                            .child(Spinner::new().small().color(palette.muted).ease(gpui_kit::linear)),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(palette.muted)
-                            .child(text(t!("folders.loading"))),
-                    )
-                    .into_any_element(),
-                FolderList::Failed(err) => h_flex()
-                    .px_4()
-                    .py_3()
-                    .gap_3()
-                    .items_center()
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .text_xs()
-                            .text_color(palette.danger)
-                            .child(err.clone()),
-                    )
-                    .child(
-                        btn_secondary("retry-folders")
-                            .label(text(t!("folders.retry")))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.state.update(cx, |s, cx| s.load_top_folders(cx));
-                            })),
-                    )
-                    .into_any_element(),
-                FolderList::Loaded(list) if list.is_empty() => div()
-                    .px_4()
-                    .py_3()
-                    .text_xs()
-                    .text_color(palette.muted)
-                    .child(text(t!("folders.none")))
-                    .into_any_element(),
-                FolderList::Loaded(list) => {
-                    const FOLDER_ROW_H: f32 = 34.;
-                    let count = list.len();
-                    let item_sizes: Rc<Vec<Size<Pixels>>> = Rc::new(vec![size(px(0.), px(FOLDER_ROW_H)); count]);
-                    let viewport_h = ((count as f32) * FOLDER_ROW_H).min(252.);
-                    let view_entity = cx.entity().clone();
-                    let vlist = v_virtual_list(
-                        view_entity,
-                        "account-folders-list",
-                        item_sizes,
-                        move |this, range, _, cx| {
-                            let FolderList::Loaded(list) = &this.state.read(cx).top_folders else {
-                                return Vec::new();
-                            };
-                            range
-                                .filter_map(|index| {
-                                    let folder = list.get(index)?;
-                                    let id = folder.id.clone();
-                                    let shown = folder.shown;
-                                    let name = folder.name.clone();
-                                    Some(
-                                        h_flex()
-                                            .w_full()
-                                            .h(px(FOLDER_ROW_H))
-                                            .px_4()
-                                            .min_w_0()
-                                            .items_center()
-                                            .hover(|s| s.bg(palette.row_hover))
-                                            .child(checkbox_control(
-                                                Checkbox::new(("top-folder", index))
-                                                    .checked(shown)
-                                                    .label(name)
-                                                    .on_click(cx.listener(move |this, shown: &bool, _, cx| {
-                                                        let shown = *shown;
-                                                        this.state
-                                                            .update(cx, |s, cx| s.set_folder_shown(&id, shown, cx));
-                                                    })),
-                                                false,
-                                            ))
-                                            .into_any_element(),
-                                    )
-                                })
-                                .collect()
-                        },
-                    )
-                    .track_scroll(&self.folders_scroll);
-                    div()
-                        .py_1()
-                        .child(
-                            div()
-                                .id("account-folders-viewport")
-                                .relative()
-                                .w_full()
-                                .h(px(viewport_h))
-                                .child(vlist)
-                                .vertical_scrollbar(&self.folders_scroll),
-                        )
-                        .into_any_element()
-                }
-            };
-            v_flex()
-                .child(divider(palette).ml_0())
-                .child(body)
-                .into_any_element()
-        }) {
-            folders = folders.child(panel);
-        }
-        sections.push(section(heading(text(t!("section.folders")), palette), folders).into_any_element());
-        sections
-    }
-
     fn page_notifications(&mut self, palette: Tokens, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let settings = self.app.read(cx).settings.clone();
         let toggle = |id: &'static str,
@@ -4619,7 +5038,6 @@ impl Render for MainView {
                     };
                     (t!("page.activity"), body)
                 }
-                Page::Account => (t!("page.account"), self.page_account(palette, window, cx)),
                 Page::Notifications => (t!("page.notifications"), self.page_notifications(palette, cx)),
                 Page::General => (t!("page.general"), self.page_general(palette, window, cx)),
                 Page::About => (t!("page.about"), self.page_about(palette, cx)),
@@ -4752,54 +5170,6 @@ impl Render for MainView {
         v_flex()
             .size_full()
             .track_focus(&self.focus_handle)
-            .on_action(cx.listener(|this, _: &crate::NavSync, _, cx| {
-                if !this.state.read(cx).needs_setup() {
-                    this.show(Page::Sync, cx);
-                }
-            }))
-            .on_action(cx.listener(|this, _: &crate::NavActivity, _, cx| {
-                if !this.state.read(cx).needs_setup() {
-                    this.activity_tab = ActivityTab::Feed;
-                    this.show(Page::Activity, cx);
-                }
-            }))
-            .on_action(cx.listener(|this, _: &crate::NavLogs, _, cx| {
-                if !this.state.read(cx).needs_setup() {
-                    this.activity_tab = ActivityTab::Logs;
-                    this.show(Page::Activity, cx);
-                }
-            }))
-            .on_action(cx.listener(|this, _: &crate::NavAccount, _, cx| {
-                if !this.state.read(cx).needs_setup() {
-                    this.show(Page::Account, cx);
-                }
-            }))
-            .on_action(cx.listener(|this, _: &crate::NavNotifications, _, cx| {
-                if !this.state.read(cx).needs_setup() {
-                    this.show(Page::Notifications, cx);
-                }
-            }))
-            .on_action(cx.listener(|this, _: &crate::NavGeneral, _, cx| {
-                if !this.state.read(cx).needs_setup() {
-                    this.show(Page::General, cx);
-                }
-            }))
-            .on_action(cx.listener(|this, _: &crate::NavAbout, _, cx| {
-                if !this.state.read(cx).needs_setup() {
-                    this.show(Page::About, cx);
-                }
-            }))
-            .on_action(cx.listener(|this, _: &crate::TogglePause, _, cx| {
-                if !this.state.read(cx).needs_setup() {
-                    this.state.update(cx, |s, cx| {
-                        let paused = s.prefs.paused;
-                        s.set_paused(!paused, cx);
-                    });
-                }
-            }))
-            .on_action(cx.listener(|this, _: &crate::Dismiss, _, cx| {
-                this.dismiss(cx);
-            }))
             .font_family(Tokens::sans_font())
             .bg(palette.canvas)
             .text_color(palette.fg)

@@ -1,6 +1,7 @@
 //! App state and its actions. The engine is called off the main thread: its
 //! calls can wait on the network.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -11,7 +12,7 @@ use serde_json::{json, Value};
 
 use bd_ffi::prefs::Prefs;
 
-use crate::host::{Host, MenuLabels, OneDriveFound};
+use crate::host::{Host, MenuLabels, OneDriveFound, TaskProgress, TaskProgressSnapshot};
 use crate::i18n::{self, Language};
 use crate::settings::{Appearance, Settings};
 
@@ -186,6 +187,85 @@ pub enum FolderList {
     Failed(SharedString),
 }
 
+/// Pre-flight size & disk-space check before downloading all files locally.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DownloadEstimate {
+    /// Total size of synced files in this drive (bytes). `0` if empty or unknown.
+    pub total_bytes: u64,
+    /// Number of files counted in the local database (`0` when using quota fallback).
+    pub file_count: u64,
+    /// Available free space on the target disk volume (bytes), if readable.
+    pub disk_free: Option<u64>,
+}
+
+impl DownloadEstimate {
+    /// Warn about tight margin when fewer than 5 GiB would remain free after download.
+    const LOW_MARGIN_BYTES: u64 = 5 * 1024 * 1024 * 1024;
+
+    /// Whether the total download fits in available disk space (`None` if disk space is unknown).
+    pub fn fits(&self) -> Option<bool> {
+        if self.total_bytes == 0 {
+            return Some(true);
+        }
+        self.disk_free.map(|free| free >= self.total_bytes)
+    }
+
+    /// Bytes remaining free on disk if the entire drive is downloaded.
+    pub fn remaining_after(&self) -> Option<u64> {
+        self.disk_free?.checked_sub(self.total_bytes)
+    }
+
+    /// Additional bytes needed when the total exceeds available disk space.
+    pub fn shortage(&self) -> Option<u64> {
+        let free = self.disk_free?;
+        self.total_bytes.checked_sub(free).filter(|&missing| missing > 0)
+    }
+
+    /// True when the download fits on disk but leaves very little breathing room.
+    pub fn low_margin(&self) -> bool {
+        self.total_bytes > 0
+            && self
+                .remaining_after()
+                .is_some_and(|rem| rem < Self::LOW_MARGIN_BYTES)
+    }
+}
+
+/// State of the pre-download disk-space check.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum DownloadCheck {
+    #[default]
+    Idle,
+    Loading,
+    Ready(DownloadEstimate),
+}
+
+/// Actual local disk space used by BetterDrive's synced/downloaded files on this computer.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DiskUsage {
+    #[default]
+    Idle,
+    Loading,
+    Ready { files: u64, bytes: u64 },
+    Unavailable,
+}
+
+/// Unified live progress view-model for the Hero card, Sidebar account cards, and task rows.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SyncOverview {
+    /// Primary label (e.g. "Synchronizing 2 files · Budget 2027.xlsx +1").
+    pub title: SharedString,
+    /// Compact label for the sidebar account card (e.g. "2 files · 26%").
+    pub sidebar_label: SharedString,
+    /// Optional right-aligned monospace readout (e.g. "4.5 MB / 17.4 MB · 26%").
+    pub detail: Option<SharedString>,
+    /// `Some(0..=100)` for a determinate progress bar; `None` for an animated indeterminate bar.
+    pub percent: Option<f32>,
+    /// Show a link to the Activity page (when file transfers are running).
+    pub show_activity_link: bool,
+    /// Show a Cancel button (when "Download all" is running).
+    pub cancellable: bool,
+}
+
 /// What the first-run setup will do, as ticked by the person.
 #[derive(Clone, Copy)]
 pub struct SetupChoices {
@@ -302,6 +382,25 @@ pub struct AppState {
     prefs_in_flight: usize,
     /// Loaded when the person opens the choice of folders.
     pub top_folders: FolderList,
+    /// Pre-flight size & available disk space check for "Download all".
+    pub download_check: DownloadCheck,
+    download_check_gen: u64,
+    /// True while a "Download all" task is running (enables Cancel button).
+    pub downloading_all: bool,
+    /// True after the user clicked Cancel on an active "Download all" task.
+    pub cancelling_download_all: bool,
+    download_all_cancel: Option<Arc<AtomicBool>>,
+    /// True while a "Free up disk space" task is running.
+    pub freeing_space: bool,
+    /// Live sampled progress for the active bulk task (`download_all` or `free_space`).
+    pub op_progress: TaskProgressSnapshot,
+    /// Items received during the current file-list read (`watch_read`).
+    pub reading_items: u64,
+    /// Previously known total item count in this drive (used to estimate refresh progress).
+    pub known_item_count: u64,
+    /// Actual local disk space used by downloaded files on this computer.
+    pub disk_usage: DiskUsage,
+    disk_usage_gen: u64,
     /// The official OneDrive app, as found at launch and after each change.
     pub onedrive: Option<OneDriveFound>,
     /// BetterDrive stopped OneDrive here and can bring it back.
@@ -605,6 +704,17 @@ impl AppState {
             prefs_generation: 0,
             prefs_in_flight: 0,
             top_folders: FolderList::Idle,
+            download_check: DownloadCheck::Idle,
+            download_check_gen: 0,
+            downloading_all: false,
+            cancelling_download_all: false,
+            download_all_cancel: None,
+            freeing_space: false,
+            op_progress: TaskProgressSnapshot::default(),
+            reading_items: 0,
+            known_item_count: 0,
+            disk_usage: DiskUsage::Idle,
+            disk_usage_gen: 0,
             onedrive: None,
             onedrive_stopped: host.onedrive_stopped(),
             supports_profile_migration: host.supports_profile_migration(),
@@ -658,6 +768,9 @@ impl AppState {
         this.update_menu_labels();
         this.update_menu();
         this.load_account(cx);
+        if this.signed_in && this.folder_enabled == Some(true) {
+            this.refresh_disk_usage(cx);
+        }
         // Detect the official OneDrive app and migrated profile folders off the UI thread.
         if !secondary {
             let host = this.host.clone();
@@ -725,7 +838,13 @@ impl AppState {
                     let mut changed = false;
                     if let Some((activity, prefs)) = activity_and_prefs {
                         if activity_changed(&activity, &this.activity) {
+                            let finished_transfers =
+                                !this.activity.running.is_empty() && activity.running.is_empty();
                             this.activity = activity;
+                            if finished_transfers && this.folder_enabled == Some(true) {
+                                this.refresh_disk_usage(cx);
+                            }
+                            this.update_menu();
                             changed = true;
                         }
                         // Pause, limits and exclusions are the app's: another account
@@ -966,6 +1085,20 @@ impl AppState {
                 })
                 .to_vec(),
             ),
+            download_check: DownloadCheck::Idle,
+            download_check_gen: 0,
+            downloading_all: false,
+            cancelling_download_all: false,
+            download_all_cancel: None,
+            freeing_space: false,
+            op_progress: TaskProgressSnapshot::default(),
+            reading_items: 0,
+            known_item_count: 0,
+            disk_usage: DiskUsage::Ready {
+                files: 1_420,
+                bytes: 18_400_000_000,
+            },
+            disk_usage_gen: 0,
             onedrive: Some(OneDriveFound {
                 running: true,
                 autostart: true,
@@ -1080,21 +1213,60 @@ impl AppState {
             .unwrap_or_else(|| self.settings.clone())
     }
 
-    pub fn menu_summary(&self) -> String {
+    /// Concise live status line + alert flag for the system tray / menu bar.
+    pub fn tray_status(&self) -> (String, bool) {
+        let has_refusals = !self.refusals.is_empty();
+        let has_error = self.status.failed;
+        if let Some(overview) = self.sync_overview() {
+            let line = match overview.detail {
+                Some(detail) => format!("{} ({})", overview.title, detail),
+                None => overview.title.to_string(),
+            };
+            return (line, has_refusals || has_error);
+        }
+        if let Some((why, seconds)) = self.activity.waiting {
+            return match why {
+                bd_activity::Wait::Throttled => (
+                    t!("menu.throttled", seconds = seconds).into_owned(),
+                    has_refusals || has_error,
+                ),
+                bd_activity::Wait::Network => (t!("menu.network", seconds = seconds).into_owned(), true),
+            };
+        }
         if !self.signed_in {
-            return t!("menu.not_connected").into_owned();
+            return (t!("menu.not_connected").into_owned(), self.settings.onboarded);
+        }
+        if has_error {
+            return (self.status.text.to_string(), true);
+        }
+        if has_refusals {
+            return (t!("refusals.title", count = self.refusals.len()).into_owned(), true);
         }
         if self.prefs.paused {
-            return t!("menu.paused").into_owned();
+            return (t!("menu.paused").into_owned(), false);
         }
-        match &self.last_sync {
+        let line = match &self.last_sync {
             Some(at) => t!("menu.up_to_date", time = &at[..at.len().min(5)]).into_owned(),
             None => t!("menu.connected").into_owned(),
+        };
+        (line, false)
+    }
+
+    /// Short display label for this account when disambiguating multi-account tray summaries.
+    pub fn tray_label(&self) -> Option<String> {
+        if let Some(folder) = self.folder_name.as_deref().filter(|s| !s.is_empty()) {
+            return Some(folder.to_owned());
         }
+        self.account
+            .as_ref()
+            .map(|a| if a.email.is_empty() { a.name.as_ref() } else { a.email.as_ref() })
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
     }
 
     fn update_menu(&self) {
-        self.host.set_menu(&self.menu_summary(), !self.refusals.is_empty());
+        let (summary, alert) = self.tray_status();
+        self.host.set_menu(&summary, alert);
     }
 
     fn update_menu_labels(&self) {
@@ -1166,6 +1338,7 @@ impl AppState {
         }
         self.busy = true;
         self.status = Status::info(label);
+        self.update_menu();
         cx.notify();
         let bridge = self.bridge.clone();
         let host = self.host.clone();
@@ -1212,12 +1385,14 @@ impl AppState {
                     }
                     if items > 0 && items != last_items {
                         last_items = items;
+                        this.reading_items = items;
                         let formatted = group_thousands(items);
                         this.status = Status::info(if first {
                             t!("status.first_read_progress", items = formatted)
                         } else {
                             t!("status.reading_progress", items = formatted)
                         });
+                        this.update_menu();
                         cx.notify();
                     }
                     true
@@ -1226,6 +1401,13 @@ impl AppState {
                     break;
                 }
             }
+            let _ = this.update(cx, |this, cx| {
+                if this.reading_items > 0 {
+                    this.known_item_count = this.known_item_count.max(this.reading_items);
+                    this.reading_items = 0;
+                    cx.notify();
+                }
+            });
         })
         .detach();
     }
@@ -1303,6 +1485,7 @@ impl AppState {
             let begin = cx
                 .background_spawn(async move { call(&engine, "login_begin", params) })
                 .await;
+            let mut restore_after_error = false;
             let outcome: Result<Option<(u64, u64)>, String> = match begin {
                 Err(e) => Err(e),
                 Ok(begin) => {
@@ -1342,6 +1525,7 @@ impl AppState {
                     if !still_active {
                         return;
                     }
+                    let browser_completed = finish.is_ok();
                     // The same account twice would be one folder served twice.
                     let finish = match finish {
                         Ok(reply) => {
@@ -1352,7 +1536,10 @@ impl AppState {
                         failed => failed,
                     };
                     match finish {
-                        Err(e) => Err(e),
+                        Err(e) => {
+                            restore_after_error = browser_completed;
+                            Err(e)
+                        }
                         Ok(_) => {
                             // During the first-run setup nothing is read yet:
                             // the person starts the first sync themselves.
@@ -1375,6 +1562,7 @@ impl AppState {
                                 .ok()
                                 .flatten();
                             let Some(read_now) = read_now else { return };
+                            cx.update(crate::show_window);
                             if read_now {
                                 let engine = bridge.clone();
                                 cx.background_spawn(async move { read_remote(&engine, host.as_ref()).map(Some) })
@@ -1386,22 +1574,28 @@ impl AppState {
                     }
                 }
             };
-            let _ = this.update(cx, |this, cx| {
-                if this.login_gen != gen {
-                    return;
-                }
-                this.busy = false;
-                this.login_code = None;
-                this.login_uri = None;
-                this.status = match outcome {
-                    Ok(Some(read)) => Status::info(t!("status.signed_in", summary = read_summary(read))),
-                    Ok(None) => Status::info(t!("status.connected")),
-                    Err(e) => Status::error(e),
-                };
-                this.load_account(cx);
-                this.update_menu();
-                cx.notify();
-            });
+            let updated = this
+                .update(cx, |this, cx| {
+                    if this.login_gen != gen {
+                        return false;
+                    }
+                    this.busy = false;
+                    this.login_code = None;
+                    this.login_uri = None;
+                    this.status = match outcome {
+                        Ok(Some(read)) => Status::info(t!("status.signed_in", summary = read_summary(read))),
+                        Ok(None) => Status::info(t!("status.connected")),
+                        Err(e) => Status::error(e),
+                    };
+                    this.load_account(cx);
+                    this.update_menu();
+                    cx.notify();
+                    true
+                })
+                .unwrap_or(false);
+            if updated && restore_after_error {
+                cx.update(crate::show_window);
+            }
         })
         .detach();
     }
@@ -1415,9 +1609,20 @@ impl AppState {
         self.run(
             label.into_owned(),
             cx,
-            move |_, host| host.set_folder(enabled),
-            move |this, ()| {
+            move |_, host| {
+                host.set_folder(enabled)?;
+                let usage = if enabled {
+                    host.local_disk_usage()
+                } else {
+                    Some((0, 0))
+                };
+                Ok(usage)
+            },
+            move |this, usage| {
                 this.folder_enabled = this.host.folder_enabled().or(Some(enabled));
+                if let Some((files, bytes)) = usage {
+                    this.disk_usage = DiskUsage::Ready { files, bytes };
+                }
                 match (enabled, cfg!(target_os = "macos")) {
                     (true, true) => t!("status.enabled_macos"),
                     (true, false) => t!("status.enabled"),
@@ -1646,22 +1851,469 @@ impl AppState {
         );
     }
 
+    /// Recomputes actual local disk space used by synced/downloaded files off the UI thread.
+    pub fn refresh_disk_usage(&mut self, cx: &mut Context<Self>) {
+        if self.bridge.is_none() {
+            return;
+        }
+        self.disk_usage_gen = self.disk_usage_gen.wrapping_add(1);
+        let gen = self.disk_usage_gen;
+        if self.folder_enabled == Some(false) {
+            self.disk_usage = DiskUsage::Ready { files: 0, bytes: 0 };
+            cx.notify();
+            return;
+        }
+        if matches!(self.disk_usage, DiskUsage::Idle | DiskUsage::Unavailable) {
+            self.disk_usage = DiskUsage::Loading;
+            cx.notify();
+        }
+        let host = self.host.clone();
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let measured = cx.background_spawn(async move { host.local_disk_usage() }).await;
+            let _ = this.update(cx, |this, cx| {
+                if this.disk_usage_gen == gen {
+                    this.disk_usage = match measured {
+                        Some((files, bytes)) => DiskUsage::Ready { files, bytes },
+                        None => DiskUsage::Unavailable,
+                    };
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Unified progress view for any active sync operation on this account
+    /// (bulk Download all, Free up space, file transfers, file-list read, or other busy task).
+    pub fn sync_overview(&self) -> Option<SyncOverview> {
+        use bd_activity::Kind;
+        let account_tasks: Vec<&bd_activity::Running> = self
+            .activity
+            .running
+            .iter()
+            .filter(|task| task.account.is_empty() || task.account == self.data_path.as_ref())
+            .collect();
+        let file_tasks: Vec<&bd_activity::Running> = account_tasks
+            .iter()
+            .copied()
+            .filter(|t| t.kind != Kind::Read)
+            .collect();
+        let read_task = account_tasks.iter().copied().find(|t| t.kind == Kind::Read);
+
+        if self.downloading_all {
+            let snap = &self.op_progress;
+            let pct = snap.percent();
+            let base_title = if self.cancelling_download_all {
+                t!("status.cancelling_download_all")
+            } else {
+                t!("status.downloading_all")
+            };
+            let title: SharedString = if !self.cancelling_download_all && !snap.current_name.is_empty() {
+                format!("{base_title} · {}", snap.current_name).into()
+            } else {
+                base_title.into_owned().into()
+            };
+            let mut detail_parts = Vec::new();
+            if snap.total_files > 0 {
+                detail_parts.push(format!(
+                    "{} / {}",
+                    group_thousands(snap.files_done.min(snap.total_files)),
+                    group_thousands(snap.total_files)
+                ));
+            } else if snap.files_done > 0 {
+                detail_parts.push(group_thousands(snap.files_done));
+            }
+            if snap.total_bytes > 0 {
+                detail_parts.push(format!(
+                    "{} / {}",
+                    human_size(snap.bytes_done.min(snap.total_bytes)),
+                    human_size(snap.total_bytes)
+                ));
+            } else if snap.bytes_done > 0 {
+                detail_parts.push(human_size(snap.bytes_done));
+            }
+            if let Some(p) = pct {
+                detail_parts.push(format!("{p:.0}%"));
+            }
+            let detail = (!detail_parts.is_empty()).then(|| SharedString::from(detail_parts.join(" · ")));
+            let sidebar_label: SharedString = if self.cancelling_download_all {
+                t!("status.cancelling_download_all").into_owned().into()
+            } else if let Some(p) = pct {
+                t!("sync.sidebar_downloading_pct", pct = format!("{p:.0}%"))
+                    .into_owned()
+                    .into()
+            } else {
+                t!("sync.sidebar_downloading").into_owned().into()
+            };
+            return Some(SyncOverview {
+                title,
+                sidebar_label,
+                detail,
+                percent: pct,
+                show_activity_link: !file_tasks.is_empty(),
+                cancellable: true,
+            });
+        }
+
+        if self.freeing_space {
+            let snap = &self.op_progress;
+            let pct = snap.percent();
+            let mut detail_parts = Vec::new();
+            if snap.total_files > 0 {
+                detail_parts.push(format!(
+                    "{} / {}",
+                    group_thousands(snap.files_done.min(snap.total_files)),
+                    group_thousands(snap.total_files)
+                ));
+            }
+            if snap.bytes_done > 0 {
+                detail_parts.push(human_size(snap.bytes_done));
+            }
+            if let Some(p) = pct {
+                detail_parts.push(format!("{p:.0}%"));
+            }
+            let detail = (!detail_parts.is_empty()).then(|| SharedString::from(detail_parts.join(" · ")));
+            let sidebar_label: SharedString = if let Some(p) = pct {
+                t!("sync.sidebar_freeing_pct", pct = format!("{p:.0}%"))
+                    .into_owned()
+                    .into()
+            } else {
+                t!("sync.sidebar_freeing").into_owned().into()
+            };
+            return Some(SyncOverview {
+                title: t!("status.freeing").into_owned().into(),
+                sidebar_label,
+                detail,
+                percent: pct,
+                show_activity_link: false,
+                cancellable: false,
+            });
+        }
+
+        if !file_tasks.is_empty() {
+            let count = file_tasks.len();
+            let count_label = if count == 1 {
+                t!("sync.progress_one").into_owned()
+            } else {
+                t!("sync.progress_many", count = group_thousands(count as u64)).into_owned()
+            };
+            let current_name = file_tasks
+                .first()
+                .and_then(|t| t.what.rsplit(['/', '\\']).next())
+                .filter(|n| !n.is_empty());
+            let (done_bytes, total_bytes) = file_tasks.iter().fold((0u64, 0u64), |(d, tot), t| {
+                if t.total > 0 {
+                    (d.saturating_add(t.done.min(t.total)), tot.saturating_add(t.total))
+                } else {
+                    (d, tot)
+                }
+            });
+            let pct = (total_bytes > 0)
+                .then(|| ((done_bytes as f64 / total_bytes as f64) * 100.0).clamp(0.0, 100.0) as f32);
+            let title: SharedString = match current_name {
+                Some(name) if count > 1 => format!("{count_label} · {name} +{}", count - 1).into(),
+                Some(name) => format!("{count_label} · {name}").into(),
+                None => count_label.into(),
+            };
+            let detail = pct.map(|p| {
+                SharedString::from(format!(
+                    "{} / {} · {:.0}%",
+                    human_size(done_bytes),
+                    human_size(total_bytes),
+                    p
+                ))
+            });
+            let sidebar_label: SharedString = match (count, pct) {
+                (1, Some(p)) => t!("sync.sidebar_one_pct", pct = format!("{p:.0}%"))
+                    .into_owned()
+                    .into(),
+                (n, Some(p)) => t!(
+                    "sync.sidebar_many_pct",
+                    count = group_thousands(n as u64),
+                    pct = format!("{p:.0}%")
+                )
+                .into_owned()
+                .into(),
+                (1, None) => t!("sync.sidebar_one").into_owned().into(),
+                (n, None) => t!("sync.sidebar_many", count = group_thousands(n as u64))
+                    .into_owned()
+                    .into(),
+            };
+            return Some(SyncOverview {
+                title,
+                sidebar_label,
+                detail,
+                percent: pct,
+                show_activity_link: true,
+                cancellable: false,
+            });
+        }
+
+        let read_items = read_task.map(|r| r.done).unwrap_or(self.reading_items);
+        if read_task.is_some() || self.reading_items > 0 {
+            let pct = (self.known_item_count > 0 && read_items > 0).then(|| {
+                ((read_items as f64 / self.known_item_count as f64) * 100.0).clamp(2.0, 98.0) as f32
+            });
+            let title: SharedString = if read_items > 0 {
+                t!("sync.progress_reading", items = group_thousands(read_items))
+                    .into_owned()
+                    .into()
+            } else {
+                t!("sync.progress_reading_start").into_owned().into()
+            };
+            let detail = (self.known_item_count > 0 && read_items > 0).then(|| {
+                SharedString::from(format!(
+                    "{} / {}",
+                    group_thousands(read_items),
+                    group_thousands(self.known_item_count)
+                ))
+            });
+            let sidebar_label: SharedString = match pct {
+                Some(p) => t!("sync.sidebar_reading_pct", pct = format!("{p:.0}%"))
+                    .into_owned()
+                    .into(),
+                None => t!("sync.sidebar_reading").into_owned().into(),
+            };
+            return Some(SyncOverview {
+                title,
+                sidebar_label,
+                detail,
+                percent: pct,
+                show_activity_link: false,
+                cancellable: false,
+            });
+        }
+
+        if self.busy {
+            return Some(SyncOverview {
+                title: self.status.text.clone(),
+                sidebar_label: self.status.text.clone(),
+                detail: None,
+                percent: None,
+                show_activity_link: false,
+                cancellable: false,
+            });
+        }
+
+        None
+    }
+
     pub fn free_space(&mut self, cx: &mut Context<Self>) {
-        self.run(
-            t!("status.freeing").into_owned(),
-            cx,
-            |_, host| host.free_space(),
-            |_, bytes| t!("status.freed", size = human_size(bytes)).into_owned(),
-        );
+        if self.busy {
+            return;
+        }
+        let (total_files, total_bytes) = match self.disk_usage {
+            DiskUsage::Ready { files, bytes } => (files, bytes),
+            _ => (0, 0),
+        };
+        let progress = Arc::new(TaskProgress::with_totals(total_files, total_bytes));
+        self.busy = true;
+        self.freeing_space = true;
+        self.op_progress = progress.snapshot();
+        self.status = Status::info(t!("status.freeing"));
+        cx.notify();
+
+        let host = self.host.clone();
+        let progress_poll = progress.clone();
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| loop {
+            cx.background_executor().timer(Duration::from_millis(180)).await;
+            let snap = progress_poll.snapshot();
+            let keep_going = this
+                .update(cx, |this, cx| {
+                    if !this.freeing_space {
+                        return false;
+                    }
+                    if this.op_progress != snap {
+                        this.op_progress = snap;
+                        this.update_menu();
+                        cx.notify();
+                    }
+                    true
+                })
+                .unwrap_or(false);
+            if !keep_going {
+                break;
+            }
+        })
+        .detach();
+
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let result = cx
+                .background_spawn(async move {
+                    let bytes = host.free_space(&progress);
+                    let usage = host.local_disk_usage();
+                    (bytes, usage)
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.busy = false;
+                this.freeing_space = false;
+                this.op_progress = TaskProgressSnapshot::default();
+                let (res, usage) = result;
+                if let Some((files, used)) = usage {
+                    this.disk_usage = DiskUsage::Ready { files, bytes: used };
+                }
+                this.status = match res {
+                    Ok(bytes) => Status::info(t!("status.freed", size = human_size(bytes))),
+                    Err(e) => Status::error(e),
+                };
+                this.update_menu();
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Checks total drive file size (respecting hidden folders) against available disk space
+    /// before the user confirms "Download all".
+    pub fn check_download_all(&mut self, cx: &mut Context<Self>) {
+        self.download_check_gen = self.download_check_gen.wrapping_add(1);
+        let gen = self.download_check_gen;
+        self.download_check = DownloadCheck::Loading;
+        cx.notify();
+        let bridge = self.bridge.clone();
+        let host = self.host.clone();
+        let quota_fallback = self.account.as_ref().map(|a| a.quota_used).unwrap_or(0);
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let estimate = cx
+                .background_spawn(async move {
+                    let (mut file_count, mut total_bytes) = bridge
+                        .as_ref()
+                        .and_then(|b| call(b, "drive_stats", json!({})).ok())
+                        .map(|reply| {
+                            (
+                                reply["files"].as_u64().unwrap_or(0),
+                                reply["bytes"].as_u64().unwrap_or(0),
+                            )
+                        })
+                        .unwrap_or((0, 0));
+                    if total_bytes == 0 && file_count == 0 && quota_fallback > 0 {
+                        total_bytes = quota_fallback;
+                        file_count = 0;
+                    }
+                    let disk_free = host.available_disk_space();
+                    DownloadEstimate {
+                        total_bytes,
+                        file_count,
+                        disk_free,
+                    }
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.download_check_gen == gen {
+                    this.download_check = DownloadCheck::Ready(estimate);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub fn clear_download_check(&mut self, cx: &mut Context<Self>) {
+        self.download_check_gen = self.download_check_gen.wrapping_add(1);
+        if self.download_check != DownloadCheck::Idle {
+            self.download_check = DownloadCheck::Idle;
+            cx.notify();
+        }
     }
 
     pub fn download_all(&mut self, cx: &mut Context<Self>) {
-        self.run(
-            t!("status.downloading_all").into_owned(),
-            cx,
-            |_, host| host.download_all(),
-            |_, bytes| t!("status.downloaded_all", size = human_size(bytes)).into_owned(),
-        );
+        if self.busy {
+            return;
+        }
+        let (init_files, init_bytes) = match &self.download_check {
+            DownloadCheck::Ready(est) => (est.file_count, est.total_bytes),
+            _ => (0, self.account.as_ref().map(|a| a.quota_used).unwrap_or(0)),
+        };
+        self.download_check_gen = self.download_check_gen.wrapping_add(1);
+        self.download_check = DownloadCheck::Idle;
+        let cancel = Arc::new(AtomicBool::new(false));
+        let progress = Arc::new(TaskProgress::with_totals(init_files, init_bytes));
+        self.busy = true;
+        self.downloading_all = true;
+        self.cancelling_download_all = false;
+        self.download_all_cancel = Some(cancel.clone());
+        self.op_progress = progress.snapshot();
+        self.status = Status::info(t!("status.downloading_all"));
+        cx.notify();
+
+        let progress_poll = progress.clone();
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| loop {
+            cx.background_executor().timer(Duration::from_millis(180)).await;
+            let snap = progress_poll.snapshot();
+            let keep_going = this
+                .update(cx, |this, cx| {
+                    if !this.downloading_all {
+                        return false;
+                    }
+                    if this.op_progress != snap {
+                        this.op_progress = snap;
+                        this.update_menu();
+                        cx.notify();
+                    }
+                    true
+                })
+                .unwrap_or(false);
+            if !keep_going {
+                break;
+            }
+        })
+        .detach();
+
+        let host = self.host.clone();
+        let bridge = self.bridge.clone();
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let cancel_bg = cancel.clone();
+            let result = cx
+                .background_spawn(async move {
+                    if init_files == 0 && init_bytes == 0 {
+                        if let Some(reply) = bridge.as_ref().and_then(|b| call(b, "drive_stats", json!({})).ok()) {
+                            progress.set_totals(
+                                reply["files"].as_u64().unwrap_or(0),
+                                reply["bytes"].as_u64().unwrap_or(0),
+                            );
+                        }
+                    }
+                    let res = host.download_all(&cancel_bg, &progress);
+                    let usage = host.local_disk_usage();
+                    (res, usage)
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                let cancelled = cancel.load(Ordering::Relaxed);
+                this.busy = false;
+                this.downloading_all = false;
+                this.cancelling_download_all = false;
+                this.download_all_cancel = None;
+                this.op_progress = TaskProgressSnapshot::default();
+                let (res, usage) = result;
+                if let Some((files, used)) = usage {
+                    this.disk_usage = DiskUsage::Ready { files, bytes: used };
+                }
+                this.status = if cancelled {
+                    Status::info(t!("status.download_all_cancelled"))
+                } else {
+                    match res {
+                        Ok(bytes) => Status::info(t!("status.downloaded_all", size = human_size(bytes))),
+                        Err(e) => Status::error(e),
+                    }
+                };
+                this.update_menu();
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Cancels an active "Download all" task promptly.
+    pub fn cancel_download_all(&mut self, cx: &mut Context<Self>) {
+        if let Some(cancel) = &self.download_all_cancel {
+            cancel.store(true, Ordering::Relaxed);
+            self.cancelling_download_all = true;
+            self.status = Status::info(t!("status.cancelling_download_all"));
+            self.update_menu();
+            cx.notify();
+        }
     }
 
     pub fn toggle_setup(&mut self, change: impl FnOnce(&mut SetupChoices), cx: &mut Context<Self>) {
@@ -1929,11 +2581,15 @@ impl AppState {
         cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
             let freed = cx.background_spawn(async move { host.free_file(&path) }).await;
             let _ = this.update(cx, |this, cx| {
+                let freed_any = matches!(freed, Ok(b) if b > 0);
                 let notice = match freed {
                     Ok(0) => Status::info(t!("item.nothing_to_free")),
                     Ok(bytes) => Status::info(t!("item.freed", size = human_size(bytes))),
                     Err(e) => Status::error(e),
                 };
+                if freed_any {
+                    this.refresh_disk_usage(cx);
+                }
                 this.tell(notice, cx);
             });
         })
@@ -2004,22 +2660,6 @@ impl AppState {
             });
         })
         .detach();
-    }
-
-    pub fn rename_folder(&mut self, name: String, cx: &mut Context<Self>) {
-        self.run(
-            t!("status.renaming_folder").into_owned(),
-            cx,
-            move |_, host| host.set_folder_name(&name),
-            |this, ()| {
-                this.folder_name = this.host.folder_name().map(Into::into);
-                t!(
-                    "status.folder_renamed",
-                    name = this.folder_name.clone().unwrap_or_default()
-                )
-                .into_owned()
-            },
-        );
     }
 
     /// Re-reads the live OneDrive and migrated profile-folder state off the UI thread.
@@ -2432,7 +3072,7 @@ impl AppState {
 
 #[cfg(test)]
 mod tests {
-    use super::clean_reason_detail;
+    use super::{clean_reason_detail, DownloadEstimate};
 
     #[test]
     fn cleans_graph_html_and_json_error_details() {
@@ -2446,5 +3086,67 @@ mod tests {
         );
 
         assert_eq!(clean_reason_detail("   "), None);
+    }
+
+    #[test]
+    fn download_estimate_reports_fit_margin_and_shortage() {
+        const GB: u64 = 1024 * 1024 * 1024;
+
+        let comfortable = DownloadEstimate {
+            total_bytes: 20 * GB,
+            file_count: 100,
+            disk_free: Some(100 * GB),
+        };
+        assert_eq!(comfortable.fits(), Some(true));
+        assert_eq!(comfortable.remaining_after(), Some(80 * GB));
+        assert_eq!(comfortable.shortage(), None);
+        assert!(!comfortable.low_margin());
+
+        let tight = DownloadEstimate {
+            total_bytes: 20 * GB,
+            file_count: 100,
+            disk_free: Some(22 * GB),
+        };
+        assert_eq!(tight.fits(), Some(true));
+        assert_eq!(tight.remaining_after(), Some(2 * GB));
+        assert!(tight.low_margin());
+
+        let too_big = DownloadEstimate {
+            total_bytes: 120 * GB,
+            file_count: 500,
+            disk_free: Some(80 * GB),
+        };
+        assert_eq!(too_big.fits(), Some(false));
+        assert_eq!(too_big.remaining_after(), None);
+        assert_eq!(too_big.shortage(), Some(40 * GB));
+        assert!(!too_big.low_margin());
+
+        let unknown_disk = DownloadEstimate {
+            total_bytes: 20 * GB,
+            file_count: 50,
+            disk_free: None,
+        };
+        assert_eq!(unknown_disk.fits(), None);
+        assert_eq!(unknown_disk.remaining_after(), None);
+        assert_eq!(unknown_disk.shortage(), None);
+
+        // Current temp dir should yield a positive available disk size on supported OSes.
+        assert!(crate::host::available_disk_space_at(&std::env::temp_dir()).is_some());
+    }
+
+    #[test]
+    fn task_progress_prefers_bytes_then_files_then_indeterminate() {
+        let p = crate::host::TaskProgress::with_totals(10, 1_000);
+        p.update(2, 250, "report.pdf");
+        let snap = p.snapshot();
+        assert_eq!(snap.percent(), Some(25.0));
+        assert_eq!(snap.current_name, "report.pdf");
+
+        let by_files = crate::host::TaskProgress::with_totals(4, 0);
+        by_files.update(3, 0, "");
+        assert_eq!(by_files.snapshot().percent(), Some(75.0));
+
+        let unknown = crate::host::TaskProgress::default();
+        assert_eq!(unknown.snapshot().percent(), None);
     }
 }

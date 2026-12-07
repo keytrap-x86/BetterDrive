@@ -2,7 +2,82 @@
 //! window itself knows neither Finder nor Explorer.
 
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
+/// Immutable point-in-time snapshot of a bulk host operation's progress.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TaskProgressSnapshot {
+    pub files_done: u64,
+    pub bytes_done: u64,
+    pub total_files: u64,
+    pub total_bytes: u64,
+    pub current_name: String,
+}
+
+impl TaskProgressSnapshot {
+    /// Percentage complete in `0.0..=100.0`, or `None` when no total is known yet.
+    pub fn percent(&self) -> Option<f32> {
+        if self.total_bytes > 0 {
+            Some(((self.bytes_done.min(self.total_bytes) as f64 / self.total_bytes as f64) * 100.0) as f32)
+        } else if self.total_files > 0 {
+            Some(((self.files_done.min(self.total_files) as f64 / self.total_files as f64) * 100.0) as f32)
+        } else {
+            None
+        }
+    }
+}
+
+/// Shared progress reporter updated off the UI thread by long-running Host tasks
+/// (`download_all`, `free_space`) and sampled by the UI.
+#[derive(Default)]
+pub struct TaskProgress {
+    files_done: AtomicU64,
+    bytes_done: AtomicU64,
+    total_files: AtomicU64,
+    total_bytes: AtomicU64,
+    current_name: Mutex<String>,
+}
+
+impl TaskProgress {
+    pub fn with_totals(total_files: u64, total_bytes: u64) -> Self {
+        Self {
+            files_done: AtomicU64::new(0),
+            bytes_done: AtomicU64::new(0),
+            total_files: AtomicU64::new(total_files),
+            total_bytes: AtomicU64::new(total_bytes),
+            current_name: Mutex::new(String::new()),
+        }
+    }
+
+    pub fn set_totals(&self, total_files: u64, total_bytes: u64) {
+        self.total_files.store(total_files, Ordering::Relaxed);
+        self.total_bytes.store(total_bytes, Ordering::Relaxed);
+    }
+
+    pub fn update(&self, files: u64, bytes: u64, name: &str) {
+        self.files_done.store(files, Ordering::Relaxed);
+        self.bytes_done.store(bytes, Ordering::Relaxed);
+        if !name.is_empty() {
+            if let Ok(mut slot) = self.current_name.lock() {
+                if slot.as_str() != name {
+                    slot.clear();
+                    slot.push_str(name);
+                }
+            }
+        }
+    }
+
+    pub fn snapshot(&self) -> TaskProgressSnapshot {
+        TaskProgressSnapshot {
+            files_done: self.files_done.load(Ordering::Relaxed),
+            bytes_done: self.bytes_done.load(Ordering::Relaxed),
+            total_files: self.total_files.load(Ordering::Relaxed),
+            total_bytes: self.total_bytes.load(Ordering::Relaxed),
+            current_name: self.current_name.lock().map(|s| s.clone()).unwrap_or_default(),
+        }
+    }
+}
 
 /// Titles of the menu bar (tray) menu, already translated.
 #[derive(Clone)]
@@ -133,7 +208,7 @@ pub trait Host: Send + Sync + 'static {
         false
     }
     /// Removes the local copy of every file that is safely on OneDrive. May take long.
-    fn free_space(&self) -> Result<u64, String> {
+    fn free_space(&self, _progress: &TaskProgress) -> Result<u64, String> {
         Err(rust_i18n::t!("error.not_on_this_system").into_owned())
     }
     /// Can the local copy of one file be removed ([`Host::free_file`])?
@@ -145,9 +220,27 @@ pub trait Host: Send + Sync + 'static {
     fn free_file(&self, _path: &std::path::Path) -> Result<u64, String> {
         Err(rust_i18n::t!("error.not_on_this_system").into_owned())
     }
-    /// Downloads every file of the folder. May take very long.
-    fn download_all(&self) -> Result<u64, String> {
+    /// Downloads every file of the folder. May take very long. Stops early when `cancel` becomes `true`.
+    fn download_all(
+        &self,
+        _cancel: &std::sync::atomic::AtomicBool,
+        _progress: &TaskProgress,
+    ) -> Result<u64, String> {
         Err(rust_i18n::t!("error.not_on_this_system").into_owned())
+    }
+    /// Free bytes available to the user on the disk volume where downloaded files are stored.
+    fn available_disk_space(&self) -> Option<u64> {
+        self.folder_path()
+            .and_then(|p| available_disk_space_at(&p))
+            .or_else(|| self.data_dir().ok().and_then(|p| available_disk_space_at(&p)))
+    }
+    /// Actual local disk space used by synced/downloaded files for this drive:
+    /// `Some((files_on_disk, bytes_on_disk))`, or `None` if unavailable.
+    /// May walk the folder or cache; call off the main thread.
+    fn local_disk_usage(&self) -> Option<(u64, u64)> {
+        self.folder_path()
+            .filter(|p| p.is_dir())
+            .map(|p| dir_disk_usage(&p))
     }
 
     /// Looks for the official OneDrive app. `None`: not installed, or unknown here.
@@ -314,4 +407,90 @@ impl Host for StubHost {
     fn quit_on_close(&self) -> bool {
         true
     }
+}
+
+/// Free bytes available to the caller on the filesystem holding `path`
+/// (walking up to the nearest existing ancestor if `path` does not exist yet).
+#[cfg(unix)]
+pub(crate) fn available_disk_space_at(path: &std::path::Path) -> Option<u64> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt as _;
+    let mut current = Some(path);
+    while let Some(p) = current {
+        if p.exists() {
+            let c_path = CString::new(p.as_os_str().as_bytes()).ok()?;
+            let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+            // SAFETY: `c_path` is a valid NUL-terminated path and `stat` is a writable out-param.
+            if unsafe { libc::statvfs(c_path.as_ptr(), &mut stat) } == 0 {
+                let unit = if stat.f_frsize > 0 { stat.f_frsize } else { stat.f_bsize };
+                return Some((stat.f_bavail as u64).saturating_mul(unit as u64));
+            }
+            return None;
+        }
+        current = p.parent();
+    }
+    None
+}
+
+/// Free bytes available to the caller on the volume holding `path`.
+#[cfg(windows)]
+pub(crate) fn available_disk_space_at(path: &std::path::Path) -> Option<u64> {
+    use std::os::windows::ffi::OsStrExt as _;
+    use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+    let mut current = Some(path);
+    while let Some(p) = current {
+        if p.exists() {
+            let wide: Vec<u16> = p.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+            let mut free_bytes: u64 = 0;
+            // SAFETY: `wide` is NUL-terminated and `free_bytes` is a valid out-pointer.
+            let ok = unsafe {
+                GetDiskFreeSpaceExW(
+                    wide.as_ptr(),
+                    &mut free_bytes,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                )
+            };
+            return (ok != 0).then_some(free_bytes);
+        }
+        current = p.parent();
+    }
+    None
+}
+
+#[cfg(not(any(unix, windows)))]
+pub(crate) fn available_disk_space_at(_path: &std::path::Path) -> Option<u64> {
+    None
+}
+
+/// Recursively sums regular file count and logical byte size under `root` (skipping symlinks).
+pub(crate) fn dir_disk_usage(root: &std::path::Path) -> (u64, u64) {
+    let mut files = 0u64;
+    let mut bytes = 0u64;
+    let mut dirs = vec![root.to_owned()];
+    while let Some(dir) = dirs.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() {
+                continue;
+            }
+            if ft.is_dir() {
+                dirs.push(entry.path());
+            } else if ft.is_file() {
+                if let Ok(meta) = entry.metadata() {
+                    let len = meta.len();
+                    if len > 0 {
+                        files += 1;
+                        bytes = bytes.saturating_add(len);
+                    }
+                }
+            }
+        }
+    }
+    (files, bytes)
 }

@@ -3,6 +3,19 @@
 What changed in each version of BetterDrive. The release notes on GitHub are
 taken from this file.
 
+## [0.3.12]
+
+### Added
+- **Local disk space used (*Espace utilisé sur le disque*)**: The Storage section now shows how much physical disk space your synced/downloaded files actually occupy on this computer (skipping cloud-only placeholders without hydrating them on Windows, macOS APFS File Provider, and Linux FUSE), alongside file count, space saved online-only, and a manual refresh button.
+- **Pre-flight disk space warning & cancellation for *Download all* (*Tout télécharger*)**: Clicking *Download all* now opens a warning confirmation showing the total visible drive size (respecting hidden folders), available space on the target disk, and whether it will fit (with exact remaining space or shortage). Once started, *Download all* can be cancelled at any time from both the Hero bar and the *Download all* row.
+- **Live progress bars everywhere (including sidebar account cards)**: Every account card in the sidebar now displays a compact live sync status and progress bar whenever it is active, and all sync actions (*Download all*, *Free up disk space*, uploads/downloads, OneDrive file-list refreshes, and *Activity* tasks) visualize real determinate or smooth animated progress bars instead of spinners.
+- **Live system tray / menu bar status**: The tray menu and hover tooltip now continuously reflect whatever is happening across all accounts (active file transfers with progress, *Download all*, *Free up disk space*, refreshes, Microsoft throttling/network waits, refusals, or errors) instead of staying stuck on *Connected* / *Up to date*.
+
+### Improved
+- **Unified *Sync* & *Account* page**: Merged *Account* into *Sync* in a clear top-to-bottom order (Status hero → Write refusals → Storage & local disk usage → Files & folders with *Choose folders* → Transfer rules → Account), moved *Add an account* to a full-width button directly beneath the sidebar accounts list, and removed the redundant *Add an account* card and *Name in Explorer/Finder* row.
+- **Restore & focus window after browser sign-in**: Automatically restores (including un-minimizing/unhiding) and brings the BetterDrive window back to the front on macOS, Windows, and Linux as soon as OneDrive browser sign-in completes.
+- **Removed unused custom keyboard shortcuts**: Removed custom navigation/action shortcuts (`Cmd/Ctrl+1..6`, `P`, `R`, `L`, `0`, `Escape`) and their UI hints while keeping standard macOS `⌘Q` to quit.
+
 ## [0.3.11]
 
 ### Improved

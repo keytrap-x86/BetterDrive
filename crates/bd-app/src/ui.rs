@@ -65,6 +65,15 @@ pub fn btn_secondary(id: impl Into<ElementId>) -> Button {
         .cursor_pointer()
 }
 
+/// Full-height bordered secondary button (e.g. sidebar "Add an account" CTA).
+pub fn btn_secondary_lg(id: impl Into<ElementId>) -> Button {
+    Button::new(id)
+        .px_3()
+        .rounded(px(8.))
+        .font_weight(FontWeight::MEDIUM)
+        .cursor_pointer()
+}
+
 /// Returns a stable per-element keyboard [`FocusHandle`] keyed by `id`.
 pub fn focus_handle(id: impl Into<ElementId>, window: &mut Window, cx: &mut App) -> FocusHandle {
     window

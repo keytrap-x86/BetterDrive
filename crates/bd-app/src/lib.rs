@@ -31,9 +31,11 @@ use std::sync::{Arc, OnceLock};
 use futures::channel::mpsc::{unbounded, UnboundedSender};
 use futures::StreamExt as _;
 use gpui_kit::component::{Theme, ThemeMode, TitleBar};
+#[cfg(target_os = "macos")]
+use gpui_kit::KeyBinding;
 use gpui_kit::{
-    actions, px, size, AnyWindowHandle, App, AppContext as _, AssetSource, AsyncApp, Bounds, Entity, Global,
-    KeyBinding, Menu, MenuItem, QuitMode, SharedString, Window, WindowBounds, WindowOptions,
+    actions, px, size, AnyWindowHandle, App, AppContext as _, AssetSource, AsyncApp, Bounds, Entity, Global, Menu,
+    MenuItem, QuitMode, SharedString, Window, WindowBounds, WindowOptions,
 };
 use rust_i18n::t;
 
@@ -44,23 +46,7 @@ use view::MainView;
 
 rust_i18n::i18n!("locales", fallback = "en");
 
-actions!(
-    betterdrive,
-    [
-        Quit,
-        ShowMain,
-        RefreshAll,
-        NavSync,
-        NavActivity,
-        NavLogs,
-        NavAccount,
-        NavNotifications,
-        NavGeneral,
-        NavAbout,
-        TogglePause,
-        Dismiss
-    ]
-);
+actions!(betterdrive, [Quit, ShowMain, RefreshAll]);
 
 /// Commands sent to the app from outside the window (menu bar).
 #[derive(Clone, Copy, Debug)]
@@ -136,8 +122,21 @@ pub fn run_helper() -> bool {
     match flag.as_str() {
         windows::DOWNLOAD_FLAG => {
             if let Some(folder) = target {
-                let (_, bytes) = bd_mount::read_everything(&folder);
-                println!("{bytes}");
+                use std::io::Write as _;
+                let never = std::sync::atomic::AtomicBool::new(false);
+                let mut last = std::time::Instant::now()
+                    .checked_sub(std::time::Duration::from_secs(1))
+                    .unwrap_or_else(std::time::Instant::now);
+                let (_, bytes) = bd_mount::read_everything_with_progress(&folder, &never, |files, done_bytes, name| {
+                    if last.elapsed() >= std::time::Duration::from_millis(120) {
+                        last = std::time::Instant::now();
+                        let clean = name.replace(['\t', '\r', '\n'], " ");
+                        println!("P\t{files}\t{done_bytes}\t{clean}");
+                        let _ = std::io::stdout().flush();
+                    }
+                });
+                println!("D\t{bytes}");
+                let _ = std::io::stdout().flush();
             }
         }
         windows::APPLY_UPDATE_FLAG => {
@@ -268,7 +267,7 @@ pub(crate) fn apply_appearance(appearance: Appearance, window: Option<&mut Windo
     theme::apply_theme(cx);
 }
 
-fn show_window(cx: &mut App) {
+pub(crate) fn show_window(cx: &mut App) {
     gpui_kit::base::apply_system_reduce_motion(cx);
     let shell = cx.global::<Shell>();
     let accounts = shell.accounts.clone();
@@ -306,7 +305,16 @@ fn show_window(cx: &mut App) {
     match opened {
         Ok((window, _)) => {
             cx.global_mut::<Shell>().window = Some(window);
-            cx.activate(true);
+            #[cfg(windows)]
+            {
+                let _ = windows::focus_existing_window();
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = window.update(cx, |_, window, _| window.activate_window());
+                cx.activate(true);
+                host.set_window_visible(true);
+            }
         }
         Err(e) => eprintln!("BetterDrive: cannot open the window: {e}"),
     }
@@ -364,7 +372,7 @@ pub fn run(host: Arc<dyn Host>, demo: bool) {
         })
         .detach();
 
-        // App menu and cross-platform shortcuts (`secondary` = Cmd on macOS, Ctrl on Windows/Linux).
+        // App menu actions.
         cx.on_action(|_: &Quit, cx| cx.quit());
         cx.on_action(|_: &ShowMain, cx| show_window(cx));
         cx.on_action(|_: &RefreshAll, cx| {
@@ -373,23 +381,8 @@ pub fn run(host: Arc<dyn Host>, demo: bool) {
                 state.update(cx, |state, cx| state.refresh(cx));
             }
         });
-        let bind = |keys: &str, action: Box<dyn gpui_kit::Action>| {
-            KeyBinding::load(keys, action, None, false, None, cx).expect("valid static keybinding")
-        };
-        cx.bind_keys([
-            bind("secondary-q", Box::new(Quit)),
-            bind("secondary-0", Box::new(ShowMain)),
-            bind("secondary-r", Box::new(RefreshAll)),
-            bind("secondary-1", Box::new(NavSync)),
-            bind("secondary-2", Box::new(NavActivity)),
-            bind("secondary-l", Box::new(NavLogs)),
-            bind("secondary-3", Box::new(NavAccount)),
-            bind("secondary-4", Box::new(NavNotifications)),
-            bind("secondary-5", Box::new(NavGeneral)),
-            bind("secondary-6", Box::new(NavAbout)),
-            bind("secondary-p", Box::new(TogglePause)),
-            bind("escape", Box::new(Dismiss)),
-        ]);
+        #[cfg(target_os = "macos")]
+        cx.bind_keys([KeyBinding::new("cmd-q", Quit, None)]);
         refresh_app_menus(cx);
 
         let closing = host.clone();

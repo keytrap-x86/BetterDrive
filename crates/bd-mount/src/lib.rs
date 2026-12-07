@@ -19,11 +19,43 @@ pub fn free_space(folder: &std::path::Path) -> (u64, u64) {
     bd_cloudfiles::free_space(folder)
 }
 
+/// Like [`free_space`], invoking `on_progress(files_freed, bytes_freed)` as each file is freed.
+#[cfg(windows)]
+pub fn free_space_with_progress(folder: &std::path::Path, on_progress: impl FnMut(u64, u64)) -> (u64, u64) {
+    bd_cloudfiles::free_space_with_progress(folder, on_progress)
+}
+
+/// Measures the actual on-disk bytes of hydrated/local files in `folder` without
+/// triggering hydration. Returns `(files_on_disk, bytes_on_disk)`.
+#[cfg(windows)]
+pub fn disk_usage(folder: &std::path::Path) -> (u64, u64) {
+    bd_cloudfiles::disk_usage(folder)
+}
+
 /// Reads every file of `folder`, which downloads those kept online only.
 /// On Windows, for a helper process, never the one serving the folder.
 #[cfg(any(windows, target_os = "linux"))]
 pub fn read_everything(folder: &std::path::Path) -> (u64, u64) {
     bd_cloudfiles::read_everything(folder)
+}
+
+/// Like [`read_everything`], stopping promptly when `cancel` becomes `true`.
+#[cfg(any(windows, target_os = "linux"))]
+pub fn read_everything_cancellable(
+    folder: &std::path::Path,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> (u64, u64) {
+    bd_cloudfiles::read_everything_cancellable(folder, cancel)
+}
+
+/// Like [`read_everything_cancellable`], reporting `(files_done, bytes_done, current_file_name)`.
+#[cfg(any(windows, target_os = "linux"))]
+pub fn read_everything_with_progress(
+    folder: &std::path::Path,
+    cancel: &std::sync::atomic::AtomicBool,
+    on_progress: impl FnMut(u64, u64, &str),
+) -> (u64, u64) {
+    bd_cloudfiles::read_everything_with_progress(folder, cancel, on_progress)
 }
 
 /// The folder's name when the person has not chosen one.

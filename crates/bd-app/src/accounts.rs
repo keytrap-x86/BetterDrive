@@ -26,8 +26,8 @@ impl Accounts {
     /// account that never signed in (an addition given up) is forgotten.
     pub fn new(host: Arc<dyn Host>, cx: &mut Context<Self>) -> Self {
         let first = cx.new(|cx| AppState::new(host.clone(), cx));
+        let mut watchers = vec![Self::watch_account(&first, cx)];
         let mut list = vec![first];
-        let mut watchers = Vec::new();
         if let Ok(root) = host.data_dir() {
             for dir in bd_ffi::profiles::all(&root).into_iter().skip(1) {
                 if !bd_ffi::library::token_path(&dir).exists() {
@@ -38,21 +38,23 @@ impl Accounts {
                     // Its folder is served again, as the first one's is.
                     account.clone().ready();
                     let entity = cx.new(|cx| AppState::new(account, cx));
-                    watchers.push(Self::watch_secondary(&entity, cx));
+                    watchers.push(Self::watch_account(&entity, cx));
                     list.push(entity);
                 }
             }
         }
-        Self {
+        let accounts = Self {
             list,
             current: 0,
             host,
             adding_links: std::collections::HashSet::new(),
             _watchers: watchers,
-        }
+        };
+        accounts.sync_tray(cx);
+        accounts
     }
 
-    fn watch_secondary(entity: &Entity<AppState>, cx: &mut Context<Self>) -> Subscription {
+    fn watch_account(entity: &Entity<AppState>, cx: &mut Context<Self>) -> Subscription {
         cx.observe(entity, |this, state, cx| {
             let gone = {
                 let s = state.read(cx);
@@ -63,7 +65,53 @@ impl Accounts {
                     this.forget(index, cx);
                 }
             }
+            this.sync_tray(cx);
         })
+    }
+
+    /// Aggregates live status across all accounts so the system tray always shows
+    /// active transfers, bulk actions, waits, or alerts even on secondary accounts/libraries.
+    fn sync_tray(&self, cx: &gpui_kit::App) {
+        if self.list.is_empty() {
+            return;
+        }
+        let multiple = self.list.len() > 1;
+        let any_alert = self.list.iter().any(|acc| acc.read(cx).tray_status().1);
+
+        // 1. Prefer any account actively syncing / downloading / freeing / refreshing.
+        for acc in &self.list {
+            let s = acc.read(cx);
+            if let Some(overview) = s.sync_overview() {
+                let base = match overview.detail {
+                    Some(detail) => format!("{} ({})", overview.title, detail),
+                    None => overview.title.to_string(),
+                };
+                let summary = match s.tray_label().filter(|_| multiple) {
+                    Some(label) => format!("{label} — {base}"),
+                    None => base,
+                };
+                self.host.set_menu(&summary, any_alert);
+                return;
+            }
+        }
+
+        // 2. Otherwise surface any account with an error/refusal/wait/expired sign-in.
+        for acc in &self.list {
+            let s = acc.read(cx);
+            let (status, alert) = s.tray_status();
+            if alert || s.activity.waiting.is_some() {
+                let summary = match s.tray_label().filter(|_| multiple) {
+                    Some(label) => format!("{label} — {status}"),
+                    None => status,
+                };
+                self.host.set_menu(&summary, any_alert);
+                return;
+            }
+        }
+
+        // 3. All quiet: fall back to the primary account's calm status.
+        let (summary, alert) = self.list[0].read(cx).tray_status();
+        self.host.set_menu(&summary, alert || any_alert);
     }
 
     /// Sample accounts for the demo window.
@@ -120,9 +168,10 @@ impl Accounts {
             return Err(rust_i18n::t!("error.not_on_this_system").into_owned());
         };
         let entity = cx.new(|cx| AppState::new(account, cx));
-        self._watchers.push(Self::watch_secondary(&entity, cx));
+        self._watchers.push(Self::watch_account(&entity, cx));
         self.list.push(entity);
         self.current = self.list.len() - 1;
+        self.sync_tray(cx);
         cx.notify();
         Ok(())
     }
@@ -277,9 +326,10 @@ impl Accounts {
                             // Named like the library; the person can change it before syncing.
                             let _ = host.set_folder_name(&title);
                             let entity = cx.new(|cx| AppState::new(host, cx));
-                            this._watchers.push(Self::watch_secondary(&entity, cx));
+                            this._watchers.push(Self::watch_account(&entity, cx));
                             this.list.push(entity);
                             this.current = this.list.len() - 1;
+                            this.sync_tray(cx);
                         }
                         Err(e) => this.shown().update(cx, |state, cx| state.report(Err(e), cx)),
                     }
@@ -316,6 +366,7 @@ impl Accounts {
         } else if self.current > index {
             self.current -= 1;
         }
+        self.sync_tray(cx);
         cx.notify();
     }
 

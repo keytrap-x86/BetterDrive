@@ -269,6 +269,9 @@ enum Request {
     /// Top-level folders, for choosing which ones this computer shows.
     #[serde(rename = "top_folders")]
     TopFolders,
+    /// Visible file/folder counts and total remote bytes (respecting hidden folders).
+    #[serde(rename = "drive_stats")]
+    DriveStats,
     /// Latest published version of the app, from the releases of a GitHub repository.
     #[serde(rename = "latest_release")]
     LatestRelease {
@@ -506,6 +509,21 @@ impl Bridge {
                     .map(|row| json!({ "id": row.id, "name": row.name, "shown": !hidden.hides(&row.id) }))
                     .collect();
                 Ok(json!(folders))
+            }
+            Request::DriveStats => {
+                let prefs = prefs::current();
+                let counts = match &*inner {
+                    Inner::Ready { provider, drive } => provider
+                        .store()
+                        .visible_counts(*drive, &prefs.hidden_folders)
+                        .map_err(internal)?,
+                    _ => bd_store::DriveCounts::default(),
+                };
+                Ok(json!({
+                    "files": counts.files,
+                    "folders": counts.folders,
+                    "bytes": counts.bytes,
+                }))
             }
             Request::SignOut => {
                 // A SharePoint library shares its owning work account's token.json:

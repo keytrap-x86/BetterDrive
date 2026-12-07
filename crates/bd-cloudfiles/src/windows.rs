@@ -566,9 +566,18 @@ fn in_sync(path: &Path) -> bool {
 /// Files changed here and not sent, and files in use, are left alone.
 /// Returns how many files were freed and their bytes.
 pub fn free_space(root: &Path) -> (u64, u64) {
+    free_space_with_progress(root, |_, _| {})
+}
+
+/// Like [`free_space`], invoking `on_progress(files_freed, bytes_freed)` as each file is freed.
+pub fn free_space_with_progress(root: &Path, mut on_progress: impl FnMut(u64, u64)) -> (u64, u64) {
     // One file, from its menu.
     if std::fs::symlink_metadata(root).is_ok_and(|m| m.is_file()) {
-        return free_file(root).map_or((0, 0), |bytes| (1, bytes));
+        let res = free_file(root).map_or((0, 0), |bytes| (1, bytes));
+        if res.0 > 0 {
+            on_progress(res.0, res.1);
+        }
+        return res;
     }
     let mut freed = (0, 0);
     let mut folders = vec![root.to_owned()];
@@ -593,6 +602,7 @@ pub fn free_space(root: &Path) -> (u64, u64) {
             } else if let Some(bytes) = free_file(&path) {
                 freed.0 += 1;
                 freed.1 += bytes;
+                on_progress(freed.0, freed.1);
             }
         }
     }
@@ -608,6 +618,54 @@ pub fn free_space(root: &Path) -> (u64, u64) {
         );
     }
     freed
+}
+
+/// Measures the actual on-disk bytes of hydrated and local files under `root`
+/// without triggering Cloud Files hydration or populating unpopulated folders.
+/// Returns `(files_on_disk, bytes_on_disk)`.
+pub fn disk_usage(root: &Path) -> (u64, u64) {
+    const FILE_ATTRIBUTE_OFFLINE: u32 = 0x0000_1000;
+    let mut files = 0u64;
+    let mut bytes = 0u64;
+    let mut folders = vec![root.to_owned()];
+    while let Some(dir) = folders.pop() {
+        // An unpopulated folder holds nothing on disk; never force-list it.
+        if !listed(&dir) {
+            continue;
+        }
+        let Ok(children) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for child in children.flatten() {
+            let Ok(ft) = child.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() {
+                continue;
+            }
+            let path = child.path();
+            if ft.is_dir() {
+                folders.push(path);
+            } else if ft.is_file() {
+                let Ok(meta) = child.metadata() else {
+                    continue;
+                };
+                let attrs = meta.file_attributes();
+                let on_disk = if attrs & (FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS | FILE_ATTRIBUTE_OFFLINE) == 0 {
+                    meta.len()
+                } else {
+                    placeholder_info(&path)
+                        .map(|info| info.on_disk_data_size().max(0) as u64)
+                        .unwrap_or(0)
+                };
+                if on_disk > 0 {
+                    files += 1;
+                    bytes = bytes.saturating_add(on_disk);
+                }
+            }
+        }
+    }
+    (files, bytes)
 }
 
 /// Dehydrates an in-sync placeholder file and clears `PinState::Unpinned`.
