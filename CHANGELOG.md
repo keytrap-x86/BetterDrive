@@ -3,6 +3,21 @@
 What changed in each version of BetterDrive. The release notes on GitHub are
 taken from this file.
 
+## [0.3.9]
+
+### Improved
+- **Color-coded file-type icons in Activity**: *In progress* and *Recent* activity rows now display distinct file-type icons (PDF, Word, Excel, PowerPoint, images, video, audio, archives, code, installers, folders) inside softly tinted tiles.
+- **Full SharePoint error messages & readable copied logs**: Raised Graph error message truncation from 300 to 800 characters so long SharePoint path-limit errors retain the actual reason at the end, and resolved internal `AppData\...\accounts\N` paths to folder names when copying logs.
+
+### Fixed
+- **Windows RAM bloat (~420 MB) & constant single-core CPU usage**:
+  - Guarded `SyncFilter::fetch_placeholders` against self-triggered directory scans (`Self::ours`) and replaced `cloud-filter`'s 16 KiB polling watcher with a dedicated event-driven (`WaitForMultipleObjects`, 64 KiB buffer) `RootWatcher` that never hydrates unopened folders on overflow and bounds/shrinks pending path sets.
+  - Fast-pathed untouched cloud-only files and partial folders in `send_one` / `enqueue_dirty_under` before opening Win32 placeholder handles, and released per-directory tables in `reconcile` before recursing.
+  - Cached the HTTP/TLS `GraphClient` and reused the dedicated refresh SQLite connection in `Bridge` instead of recreating TLS cert stores and DB connections every 10 seconds per account.
+  - Lowered SQLite `cache_size` from 16 MiB to 2 MiB, added `PRAGMA shrink_memory` after delta scans and folder reconciles, and dropped the redundant second SQLite connection in `bd-mount` when polling is owned by the app.
+- **Activity & Logs scrolling**: Removed the nested outer scroll container on the *Activity* page so mouse-wheel scrolling works inside *Recent* and *Logs* instead of scrolling the outer pane.
+- **"Show in File Explorer" & "Open" on Windows**: Implemented `WindowsHost::reveal_item` (`explorer.exe /select,"<path>"` via `CommandExt::raw_arg`) and `WindowsHost::open_item` (`explorer.exe "<path>"`), fixing GPUI's silent uninitialized-COM failure and letting Explorer populate/hydrate Cloud Files items on demand.
+
 ## [0.3.8]
 
 ### Improved

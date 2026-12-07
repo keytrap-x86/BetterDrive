@@ -375,6 +375,33 @@ impl Host for WindowsHost {
     fn folder_path(&self) -> Option<PathBuf> {
         Some(self.folder())
     }
+    fn open_item(&self, what: &str) -> bool {
+        let mut path = self.folder();
+        path.extend(what.split(['/', '\\']).filter(|part| !part.is_empty()));
+        // Delegate to `explorer.exe` (an external PID) so Windows Cloud Files populates
+        // unpopulated ancestor folders and hydrates cloud-only files cleanly on demand.
+        std::process::Command::new("explorer.exe").arg(&path).spawn().is_ok()
+    }
+    fn reveal_item(&self, what: &str) -> bool {
+        use std::os::windows::process::CommandExt as _;
+        let mut path = self.folder();
+        let mut has_segments = false;
+        for part in what.split(['/', '\\']).filter(|part| !part.is_empty()) {
+            path.push(part);
+            has_segments = true;
+        }
+        if !has_segments {
+            return std::process::Command::new("explorer.exe").arg(&path).spawn().is_ok();
+        }
+        // `explorer.exe` expects `/select,"<path>"` without quoting `/select,`, and running
+        // externally avoids GPUI's uninitialized-COM `SHOpenFolderAndSelectItems` failure
+        // while allowing Cloud Files to populate unpopulated ancestor folders on demand.
+        let clean = path.display().to_string().replace('"', "");
+        std::process::Command::new("explorer.exe")
+            .raw_arg(format!("/select,\"{clean}\""))
+            .spawn()
+            .is_ok()
+    }
     fn take_trouble(&self) -> Option<String> {
         self.trouble.lock().ok()?.take()
     }
@@ -505,6 +532,9 @@ impl Host for WindowsHost {
             return;
         }
         if let Ok(mut slot) = self.summary.lock() {
+            if slot.as_deref() == Some(summary) {
+                return;
+            }
             *slot = Some(summary.to_owned());
         }
         TRAY.with_borrow(|tray| {

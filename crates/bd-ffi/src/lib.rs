@@ -63,6 +63,11 @@ pub struct Bridge {
     /// One for the whole bridge: the access token is kept in memory and shared
     /// between transfers, instead of being requested again on every call.
     auth: Arc<Authenticator>,
+    /// Cached HTTP/TLS Graph client (shared connection pool, rate-limit semaphore & Retry-After state).
+    graph: Mutex<Option<GraphClient>>,
+    /// Dedicated WAL connection reused by `refresh()` so periodic delta polls neither
+    /// block `self.inner` nor churn SQLite connections/caches every 10 seconds.
+    refresh_provider: Mutex<Option<(i64, Provider)>>,
     /// Journal of refused writes, which the app shows to the person.
     refusals_path: PathBuf,
     /// Sign-in in progress: application ID, code issued by Microsoft, and cancel token.
@@ -312,6 +317,8 @@ impl Bridge {
             inner: Mutex::new(inner),
             runtime,
             auth: Arc::new(Authenticator::new(library::token_path(data_dir))),
+            graph: Mutex::new(None),
+            refresh_provider: Mutex::new(None),
             refusals_path: data_dir.join(REFUSALS_FILE),
             pending_login: Mutex::new(None),
             active_login_cancel: Mutex::new(None),
@@ -415,10 +422,7 @@ impl Bridge {
             Request::LibraryDrive { link } => {
                 let link = library::parse(&link).ok_or_else(|| Failure::new("bad_request", "not a sync link"))?;
                 // Asked as the account itself, whatever drive this folder serves.
-                let graph = GraphClient::new(self.auth.clone()).map_err(|e| Failure::new("internal", e))?;
-                if !self.auth.is_logged_in() {
-                    return Err(Failure::new("not_signed_in", "no account signed in"));
-                }
+                let graph = self.base_graph()?;
                 // Upgrade the work account token silently to include Sites.ReadWrite.All if possible.
                 if let Err(e) = self.runtime.block_on(self.auth.ensure_scopes(SHAREPOINT_SCOPES)) {
                     if e.is_permanent_rejection() {
@@ -509,6 +513,12 @@ impl Bridge {
                     }
                 }
                 self.needs_sign_in.store(false, Ordering::Relaxed);
+                if let Ok(mut cached) = self.graph.lock() {
+                    *cached = None;
+                }
+                if let Ok(mut cached) = self.refresh_provider.lock() {
+                    *cached = None;
+                }
                 for file in [WRITE_SCOPE_FILE, REFUSALS_FILE, ACCOUNT_FILE, "refresh.stamp"] {
                     let _ = std::fs::remove_file(self.data_dir.join(file));
                 }
@@ -698,15 +708,24 @@ impl Bridge {
         let _ = std::fs::write(&stamp, b"");
         let mut graph = self.graph()?;
         let (drive, before) = self.ensure_attached(&graph)?;
-        // Dedicated WAL connection so listing/item/anchor calls never block on the delta feed.
-        let mut scan_store = Store::open(&self.data_dir.join("state.db")).map_err(internal)?;
+        // Dedicated WAL connection reused across refreshes so listing/item/anchor calls
+        // never block on the delta feed and periodic polls never churn SQLite caches.
+        let mut cached_provider = self
+            .refresh_provider
+            .lock()
+            .map_err(|_| Failure::new("internal", "poisoned lock"))?;
+        if cached_provider.as_ref().is_none_or(|(d, _)| *d != drive) {
+            let store = Store::open(&self.data_dir.join("state.db")).map_err(internal)?;
+            *cached_provider = Some((drive, Provider::new(store, drive)));
+        }
+        let (_, scan_provider) = cached_provider.as_mut().expect("initialized above");
         let account = self.data_dir.to_string_lossy().into_owned();
         let mut doing: Option<bd_activity::Doing> = min_interval
             .is_none()
             .then(|| bd_activity::begin(&account, bd_activity::Kind::Read, "", 0));
         let scan = self.runtime.block_on(bd_sync::observe_remote(
             &mut graph,
-            &mut scan_store,
+            scan_provider.store_mut(),
             drive,
             |scan| {
                 let items = scan.upserted + scan.deleted;
@@ -722,7 +741,6 @@ impl Bridge {
         drop(doing);
         self.reading.store(0, Ordering::Relaxed);
         let _ = std::fs::write(&stamp, b"");
-        let scan_provider = Provider::new(scan_store, drive);
         if let Ok(scan) = &scan {
             self.needs_sign_in.store(false, Ordering::Relaxed);
             // Explicit user refresh clears cached read-only flags so newly granted
@@ -730,8 +748,9 @@ impl Bridge {
             if min_interval.is_none() {
                 let _ = scan_provider.store().remote_clear_read_only(drive);
             }
-            tell_remote_changes(&account, &scan_provider, drive, before, scan.upserted, scan.deleted);
+            tell_remote_changes(&account, scan_provider, drive, before, scan.upserted, scan.deleted);
         }
+        scan_provider.store().shrink_memory();
         let scan = scan.map_err(|e| {
             if let bd_sync::SyncError::Graph(bd_graph::GraphError::Auth(auth_err)) = &e {
                 if auth_err.is_permanent_rejection() {
@@ -1290,11 +1309,24 @@ impl Bridge {
         }
     }
 
-    fn graph(&self) -> Result<GraphClient, Failure> {
+    fn base_graph(&self) -> Result<GraphClient, Failure> {
         if !self.auth.is_logged_in() {
             return Err(Failure::new("not_signed_in", "no account signed in"));
         }
-        let graph = GraphClient::new(self.auth.clone()).map_err(|e| Failure::new("internal", e))?;
+        let mut cached = self
+            .graph
+            .lock()
+            .map_err(|_| Failure::new("internal", "poisoned lock"))?;
+        if let Some(existing) = cached.as_ref() {
+            return Ok(existing.clone());
+        }
+        let client = GraphClient::new(self.auth.clone()).map_err(|e| Failure::new("internal", e))?;
+        *cached = Some(client.clone());
+        Ok(client)
+    }
+
+    fn graph(&self) -> Result<GraphClient, Failure> {
+        let graph = self.base_graph()?;
         Ok(match library::load(&self.data_dir) {
             Some(library) => graph.for_drive(library.drive_id),
             None => graph,

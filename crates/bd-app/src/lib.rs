@@ -207,7 +207,17 @@ gpui_kit::assets::icon_assets!(
         ScrollText,
         Trash,
         Link,
-        HardDriveDownload
+        HardDriveDownload,
+        File,
+        FileText,
+        FileSpreadsheet,
+        Presentation,
+        FileImage,
+        FileVideoCamera,
+        FileMusic,
+        FileArchive,
+        FileCode,
+        Package
     ]
 );
 

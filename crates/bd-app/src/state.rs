@@ -749,6 +749,9 @@ impl AppState {
                 .background_spawn(async move {
                     match call(&bridge, "refresh", json!({ "min_interval": 8 })) {
                         Ok(reply) => {
+                            if reply["skipped"].as_bool() == Some(true) {
+                                return None;
+                            }
                             let changed =
                                 reply["upserted"].as_u64().unwrap_or(0) + reply["deleted"].as_u64().unwrap_or(0) > 0;
                             if changed {

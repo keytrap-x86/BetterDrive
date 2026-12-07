@@ -9,4 +9,11 @@ description = "Windows adapter: the OneDrive tree as on-demand files in File Exp
 bd-activity.workspace = true
 bd-hash.workspace = true
 cloud-filter = "0.1"
-windows-sys = { version = "0.61", features = ["Win32_UI_Shell"] }
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_Threading",
+    "Win32_UI_Shell",
+] }

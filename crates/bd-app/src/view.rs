@@ -206,6 +206,81 @@ fn service_icon(library: bool, side: f32) -> impl IntoElement {
         .child(img(asset).size_full())
 }
 
+/// Picks a color-coded file-type icon for an activity entry based on its filename/extension,
+/// falling back to the operation icon for system/drive-level events (`what` empty).
+fn activity_item_icon(
+    what: &str,
+    kind: bd_activity::Kind,
+    outcome: bd_activity::Outcome,
+    dark: bool,
+    palette: Palette,
+) -> (IconName, Hsla) {
+    use bd_activity::{Kind, Outcome};
+    let wrong = outcome != Outcome::Done;
+    if what.is_empty() {
+        let icon = match kind {
+            Kind::Download => IconName::ArrowDown,
+            Kind::Upload => IconName::ArrowUp,
+            Kind::CreateFolder => IconName::Folder,
+            Kind::Move => IconName::Replace,
+            Kind::Delete | Kind::RemoteDeleted => IconName::Trash,
+            Kind::Read | Kind::Remote => IconName::RefreshCw,
+            Kind::Throttled => IconName::Timer,
+        };
+        return (icon, if wrong { palette.danger } else { palette.muted });
+    }
+    let name = what.rsplit(['/', '\\']).next().unwrap_or(what);
+    let color = |light_hex: u32, dark_hex: u32| -> Hsla {
+        rgb(if dark { dark_hex } else { light_hex }).into()
+    };
+    let (icon, mut tint) = if kind == Kind::CreateFolder
+        || (!name.contains('.')
+            && matches!(
+                kind,
+                Kind::Remote | Kind::Move | Kind::Delete | Kind::RemoteDeleted
+            ))
+    {
+        (IconName::Folder, color(0xD97706, 0xFBBF24))
+    } else {
+        let ext = name
+            .rsplit_once('.')
+            .map(|(_, e)| e.to_ascii_lowercase())
+            .unwrap_or_default();
+        match ext.as_str() {
+            "pdf" => (IconName::FileText, color(0xDC2626, 0xF87171)),
+            "doc" | "docx" | "docm" | "odt" | "rtf" | "pages" | "txt" | "md" | "markdown" => {
+                (IconName::FileText, color(0x2563EB, 0x60A5FA))
+            }
+            "xls" | "xlsx" | "xlsm" | "xlsb" | "csv" | "tsv" | "ods" | "numbers" => {
+                (IconName::FileSpreadsheet, color(0x16A34A, 0x4ADE80))
+            }
+            "ppt" | "pptx" | "pptm" | "odp" | "key" => (IconName::Presentation, color(0xEA580C, 0xFB923C)),
+            "png" | "jpg" | "jpeg" | "gif" | "webp" | "svg" | "bmp" | "ico" | "tif" | "tiff" | "heic" | "heif"
+            | "avif" | "psd" | "ai" | "fig" => (IconName::FileImage, color(0x7C3AED, 0xA78BFA)),
+            "mp4" | "mov" | "mkv" | "avi" | "webm" | "wmv" | "m4v" | "flv" | "mpg" | "mpeg" => {
+                (IconName::FileVideoCamera, color(0xDB2777, 0xF472B6))
+            }
+            "mp3" | "wav" | "flac" | "aac" | "ogg" | "m4a" | "wma" | "opus" => {
+                (IconName::FileMusic, color(0x0891B2, 0x22D3EE))
+            }
+            "zip" | "rar" | "7z" | "tar" | "gz" | "tgz" | "bz2" | "xz" | "iso" | "dmg" | "cab" => {
+                (IconName::FileArchive, color(0xB45309, 0xF59E0B))
+            }
+            "rs" | "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" | "py" | "kt" | "kts" | "java" | "class" | "c"
+            | "cc" | "cpp" | "h" | "hpp" | "cs" | "go" | "rb" | "php" | "swift" | "html" | "htm" | "css" | "scss"
+            | "less" | "json" | "yml" | "yaml" | "toml" | "xml" | "sql" | "sh" | "bash" | "zsh" | "ps1" | "bat"
+            | "cmd" | "ini" | "cfg" | "env" | "lock" => (IconName::FileCode, color(0x0D9488, 0x2DD4BF)),
+            "exe" | "msi" | "msix" | "appx" | "apk" | "ipa" | "deb" | "rpm" | "pkg" | "appimage" | "dll" | "so"
+            | "dylib" => (IconName::Package, color(0x4F46E5, 0x818CF8)),
+            _ => (IconName::File, palette.icon),
+        }
+    };
+    if wrong {
+        tint = palette.danger;
+    }
+    (icon, tint)
+}
+
 /// Framed OneDrive or SharePoint hero badge for the Sync status card.
 fn service_hero_badge(library: bool, side: f32, palette: Palette) -> impl IntoElement {
     let radius = px(side * 0.224);
@@ -2392,17 +2467,9 @@ impl MainView {
     fn page_activity(&mut self, palette: Palette, window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
         use bd_activity::{Kind, Outcome, Wait};
         let state = self.state.read(cx);
+        let dark = cx.theme().is_dark();
         let activity = state.activity.clone();
         let paused = state.prefs.paused;
-        let icon_of = |kind: Kind| match kind {
-            Kind::Download => IconName::ArrowDown,
-            Kind::Upload => IconName::ArrowUp,
-            Kind::CreateFolder => IconName::Folder,
-            Kind::Move => IconName::Replace,
-            Kind::Delete | Kind::RemoteDeleted => IconName::Trash,
-            Kind::Read | Kind::Remote => IconName::RefreshCw,
-            Kind::Throttled => IconName::Timer,
-        };
 
         // Each entry belongs to an account: its menu acts in that account's
         // folder, and with several accounts the folder is named.
@@ -2557,6 +2624,7 @@ impl MainView {
                 None => (full_title, None),
             };
             let menu = (!task.what.is_empty()).then(|| item_menu(&task.account, &task.what, true));
+            let (task_icon, task_color) = activity_item_icon(&task.what, task.kind, Outcome::Done, dark, palette);
             let mut line = v_flex().child(
                 h_flex()
                     .px_4()
@@ -2567,11 +2635,15 @@ impl MainView {
                             .size(px(30.))
                             .flex_none()
                             .rounded(px(8.))
-                            .bg(palette.neutral_tile)
+                            .bg(if task.what.is_empty() {
+                                palette.neutral_tile
+                            } else {
+                                task_color.opacity(palette.tile.a)
+                            })
                             .flex()
                             .items_center()
                             .justify_center()
-                            .child(Icon::new(icon_of(task.kind)).small().text_color(palette.icon)),
+                            .child(Icon::new(task_icon).small().text_color(task_color)),
                     )
                     .child(
                         v_flex()
@@ -2702,8 +2774,6 @@ impl MainView {
                     })
                     .collect(),
             );
-            let total_h: f32 = item_sizes.iter().map(|s| f32::from(s.height)).sum();
-            let viewport_h = total_h.min(420.);
             let filtered_indices = Rc::new(filtered_indices);
             let view_entity = cx.entity().clone();
             let vlist = v_virtual_list(
@@ -2751,19 +2821,16 @@ impl MainView {
                             (_, Kind::Throttled) => t!("activity.was_throttled", seconds = past.amount),
                         };
                         let wrong = past.outcome != Outcome::Done;
+                        let deleted = matches!(past.kind, Kind::Delete | Kind::RemoteDeleted);
                         let said = if wrong && !past.reason.is_empty() {
                             format!("{said} · {}", past.reason)
                         } else {
                             said.into_owned()
                         };
                         let tint = if wrong { palette.danger } else { palette.muted };
-                        let menu = (!past.what.is_empty()).then(|| {
-                            item_menu(
-                                &past.account,
-                                &past.what,
-                                !matches!(past.kind, Kind::Delete | Kind::RemoteDeleted),
-                            )
-                        });
+                        let (item_icon, item_color) =
+                            activity_item_icon(&past.what, past.kind, past.outcome, dark, palette);
+                        let menu = (!past.what.is_empty()).then(|| item_menu(&past.account, &past.what, !deleted));
                         let full_label = (!past.what.is_empty()).then(|| named(&past.account, &past.what));
                         let (file_name, parent_prefix) = match &full_label {
                             Some(label) => match label.rsplit_once('/') {
@@ -2774,6 +2841,37 @@ impl MainView {
                                 None => (Some(label.clone()), None),
                             },
                             None => (None, None),
+                        };
+                        let icon_el: AnyElement = if past.what.is_empty() {
+                            div()
+                                .w(px(28.))
+                                .flex_none()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(Icon::new(item_icon).small().text_color(item_color))
+                                .into_any_element()
+                        } else {
+                            let bg = if deleted && !wrong {
+                                palette.neutral_tile
+                            } else {
+                                item_color.opacity(palette.tile.a)
+                            };
+                            let fg = if deleted && !wrong {
+                                item_color.opacity(0.65)
+                            } else {
+                                item_color
+                            };
+                            div()
+                                .size(px(28.))
+                                .flex_none()
+                                .rounded(px(7.))
+                                .bg(bg)
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(Icon::new(item_icon).small().text_color(fg))
+                                .into_any_element()
                         };
                         let entry = h_flex()
                             .flex_1()
@@ -2792,7 +2890,7 @@ impl MainView {
                                     .text_color(palette.muted)
                                     .child(when),
                             )
-                            .child(Icon::new(icon_of(past.kind)).small().text_color(tint))
+                            .child(icon_el)
                             .child(
                                 v_flex()
                                     .flex_1()
@@ -2848,12 +2946,13 @@ impl MainView {
                 },
             )
             .track_scroll(&self.activity_recent_scroll);
-            recent = recent.child(
+            recent = recent.flex_1().min_h_0().child(
                 div()
                     .id("activity-recent-viewport")
                     .relative()
                     .w_full()
-                    .h(px(viewport_h))
+                    .flex_1()
+                    .min_h_0()
                     .child(vlist)
                     .vertical_scrollbar(&self.activity_recent_scroll),
             );
@@ -3016,9 +3115,16 @@ impl MainView {
         ) {
             sections.push(banner);
         }
+        let recent_section = if has_filtered {
+            section(recent_heading, recent).flex_1().min_h_0()
+        } else {
+            section(recent_heading, recent).flex_none()
+        };
         sections.extend([
-            section(heading(text(t!("activity.now")), palette), now).into_any_element(),
-            section(recent_heading, recent).into_any_element(),
+            section(heading(text(t!("activity.now")), palette), now)
+                .flex_none()
+                .into_any_element(),
+            recent_section.into_any_element(),
         ]);
         sections
     }
@@ -3074,7 +3180,33 @@ impl MainView {
             text(t!("logs.filter_errors"))
         };
 
-        let copy_entries = filtered.clone();
+        let account_names: Rc<Vec<(SharedString, SharedString)>> = Rc::new(
+            self.accounts
+                .read(cx)
+                .list
+                .iter()
+                .filter_map(|acc| {
+                    let read = acc.read(cx);
+                    let folder = read.folder_name.clone().filter(|f| !f.is_empty())?;
+                    Some((read.data_path.clone(), folder))
+                })
+                .collect(),
+        );
+        let resolve_account = |raw: &str| -> String {
+            account_names
+                .iter()
+                .find(|(data_path, _)| data_path.as_ref() == raw)
+                .map(|(_, folder)| folder.to_string())
+                .unwrap_or_else(|| raw.to_owned())
+        };
+        let copy_entries: Vec<bd_activity::LogEntry> = filtered
+            .iter()
+            .cloned()
+            .map(|mut e| {
+                e.account = resolve_account(&e.account);
+                e
+            })
+            .collect();
         let freeze_snapshot = all_entries.clone();
         let live_badge = h_flex()
             .gap_1p5()
@@ -3198,20 +3330,7 @@ impl MainView {
                     .map(|_| size(px(0.), px(row_h)))
                     .collect(),
             );
-            let viewport_h = (filtered.len() as f32 * row_h).min(460.0).max(row_h);
             let entries = Rc::new(filtered);
-            let account_names: Rc<Vec<(SharedString, SharedString)>> = Rc::new(
-                self.accounts
-                    .read(cx)
-                    .list
-                    .iter()
-                    .filter_map(|acc| {
-                        let read = acc.read(cx);
-                        let folder = read.folder_name.clone().filter(|f| !f.is_empty())?;
-                        Some((read.data_path.clone(), folder))
-                    })
-                    .collect(),
-            );
             let mono = mono_font.clone();
             let vlist = v_virtual_list(
                 cx.entity().clone(),
@@ -3244,7 +3363,8 @@ impl MainView {
                             format!("{area} · {account_label}").into()
                         };
                         let msg: SharedString = entry.message.clone().into();
-                        let click_entry = entry.clone();
+                        let mut click_entry = entry.clone();
+                        click_entry.account = account_label.to_owned();
                         let row = v_flex()
                             .id(SharedString::from(format!("log-row-{}", entry.id)))
                             .w_full()
@@ -3314,12 +3434,13 @@ impl MainView {
                 },
             )
             .track_scroll(&self.logs_scroll);
-            list_card = list_card.child(
+            list_card = list_card.flex_1().min_h_0().child(
                 div()
                     .id("live-logs-viewport")
                     .relative()
                     .w_full()
-                    .h(px(viewport_h))
+                    .flex_1()
+                    .min_h_0()
                     .child(vlist)
                     .vertical_scrollbar(&self.logs_scroll),
             );
@@ -3392,10 +3513,18 @@ impl MainView {
         }
         sections.push(
             v_flex()
+                .when(has_filtered, |col| col.flex_1().min_h_0())
                 .gap_3()
-                .child(toolbar)
+                .child(toolbar.flex_none())
                 .child(list_card)
-                .child(div().px_1().text_xs().text_color(palette.muted).child(text(t!("logs.hint"))))
+                .child(
+                    div()
+                        .flex_none()
+                        .px_1()
+                        .text_xs()
+                        .text_color(palette.muted)
+                        .child(text(t!("logs.hint"))),
+                )
                 .into_any_element(),
         );
         sections
@@ -4199,39 +4328,66 @@ impl Render for MainView {
             };
             let source_state = status_source.read(cx);
             let show_status = self.page != Page::Sync && (source_state.busy || source_state.status.failed);
+            let header_row = h_flex()
+                .flex_none()
+                .items_center()
+                .justify_between()
+                .gap_3()
+                .child(div().text_xl().font_weight(FontWeight::SEMIBOLD).child(text(title)))
+                .children(activity_tabs);
+            let page_body = if self.page == Page::Activity {
+                // Activity & Logs host full-height virtualized lists: keep the header pinned
+                // and let the list own 100% of vertical scrolling instead of nesting scrollbars.
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .overflow_hidden()
+                    .child(
+                        v_flex()
+                            .w_full()
+                            .max_w(px(760.))
+                            .flex_1()
+                            .min_h_0()
+                            .px_6()
+                            .pt_4()
+                            .pb_5()
+                            .gap_4()
+                            .child(header_row)
+                            .when(show_status, |page| {
+                                page.child(self.status_line_for(&status_source, palette, cx).flex_none().px_1())
+                            })
+                            .children(sections),
+                    )
+                    .into_any_element()
+            } else {
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .overflow_y_scrollbar()
+                    .child(
+                        v_flex()
+                            .w_full()
+                            .max_w(px(760.))
+                            .px_6()
+                            .pt_4()
+                            .pb_8()
+                            .gap_6()
+                            .child(header_row)
+                            .when(show_status, |page| {
+                                page.child(self.status_line_for(&status_source, palette, cx).px_1())
+                            })
+                            .children(sections),
+                    )
+                    .into_any_element()
+            };
             h_flex()
                 .flex_1()
                 .min_h_0()
                 .items_start()
                 .child(self.render_sidebar(palette, cx))
-                .child(
-                    v_flex()
-                        .flex_1()
-                        .min_w_0()
-                        .h_full()
-                        .overflow_y_scrollbar()
-                        .child(
-                            v_flex()
-                                .w_full()
-                                .max_w(px(760.))
-                                .px_6()
-                                .pt_4()
-                                .pb_8()
-                                .gap_6()
-                                .child(
-                                    h_flex()
-                                        .items_center()
-                                        .justify_between()
-                                        .gap_3()
-                                        .child(div().text_xl().font_weight(FontWeight::SEMIBOLD).child(text(title)))
-                                        .children(activity_tabs),
-                                )
-                                .when(show_status, |page| {
-                                    page.child(self.status_line_for(&status_source, palette, cx).px_1())
-                                })
-                                .children(sections),
-                        ),
-                )
+                .child(page_body)
                 .into_any_element()
         };
 

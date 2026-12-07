@@ -574,7 +574,7 @@ fn signed_in(store: &Store) -> Result<(i64, String), String> {
 }
 
 /// Everything that can fail before the folder is served.
-fn prepare(config: &Config) -> Result<(Arc<Drive>, Mounted, Store, GraphClient, i64), String> {
+fn prepare(config: &Config) -> Result<(Arc<Drive>, Mounted, Option<Store>, GraphClient, i64), String> {
     let db = config.data_dir.join("state.db");
     let store = Store::open(&db).map_err(|e| e.to_string())?;
     let (drive_id, account) = signed_in(&store)?;
@@ -642,8 +642,13 @@ fn prepare(config: &Config) -> Result<(Arc<Drive>, Mounted, Store, GraphClient, 
         );
         mounted
     };
-    // A second connection records OneDrive's changes while the first answers Windows.
-    let updates = Store::open(&db).map_err(|e| e.to_string())?;
+    // Only open a second SQLite connection when this engine polls OneDrive itself;
+    // when the host app owns delta polling (`poll: false`), `drive.provider` suffices.
+    let updates = if config.poll {
+        Some(Store::open(&db).map_err(|e| e.to_string())?)
+    } else {
+        None
+    };
     Ok((drive, mounted, updates, graph, drive_id))
 }
 
@@ -658,7 +663,7 @@ async fn serve(
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| config.folder.display().to_string());
-    let (_drive, mounted, mut updates, mut delta, drive_id) = match prepare(&config) {
+    let (drive, mounted, mut updates, mut delta, drive_id) = match prepare(&config) {
         Ok(parts) => parts,
         Err(e) => {
             bd_activity::log_error("folder", &folder_label, format!("Could not start folder engine: {e}"));
@@ -689,7 +694,11 @@ async fn serve(
         tokio::select! {
             _ = stop.notified() => break,
             _ = nudge.notified() => {
-                let _ = updates.remote_clear_read_only(drive_id);
+                if let Some(updates) = updates.as_ref() {
+                    let _ = updates.remote_clear_read_only(drive_id);
+                } else if let Ok(provider) = drive.locked() {
+                    let _ = provider.store().remote_clear_read_only(drive_id);
+                }
                 refresh = true;
             }
             _ = ticks.tick() => {}
@@ -710,11 +719,13 @@ async fn serve(
         tokio::task::block_in_place(|| mounted.send_local_changes());
         tick += 1;
         if config.poll && tick % POLL_EVERY == 1 {
-            match observe_remote(&mut delta, &mut updates, drive_id, |_| {}).await {
-                Ok(scan) => refresh |= scan.upserted + scan.deleted > 0,
-                Err(e) => {
-                    bd_activity::log_error("sync", &folder_label, format!("OneDrive could not be read: {e}"));
-                    report(Event::Trouble(format!("OneDrive could not be read: {e}")));
+            if let Some(updates) = updates.as_mut() {
+                match observe_remote(&mut delta, updates, drive_id, |_| {}).await {
+                    Ok(scan) => refresh |= scan.upserted + scan.deleted > 0,
+                    Err(e) => {
+                        bd_activity::log_error("sync", &folder_label, format!("OneDrive could not be read: {e}"));
+                        report(Event::Trouble(format!("OneDrive could not be read: {e}")));
+                    }
                 }
             }
         }
@@ -725,7 +736,10 @@ async fn serve(
             if !refresh && !stale && !skipped_due && !force_refresh {
                 continue;
             }
-            let current_anchor = updates.change_anchor(drive_id).ok();
+            let current_anchor = match updates.as_ref() {
+                Some(updates) => updates.change_anchor(drive_id).ok(),
+                None => drive.locked().ok().and_then(|p| p.store().change_anchor(drive_id).ok()),
+            };
             // Skip redundant full folder walks when a nudge fired with no new remote changes.
             if !force_refresh && !stale && !skipped_due && current_anchor.is_some() && current_anchor == last_reconciled_anchor {
                 refresh = false;
@@ -735,7 +749,11 @@ async fn serve(
             force_refresh = false;
             retry_skipped_at = None;
             // The refresh walks the folder: keep it off the async threads.
-            match tokio::task::block_in_place(|| mounted.refresh()) {
+            let refresh_result = tokio::task::block_in_place(|| mounted.refresh());
+            if let Ok(provider) = drive.locked() {
+                provider.store().shrink_memory();
+            }
+            match refresh_result {
                 Ok(done) => {
                     if done.skipped > 0 {
                         // Retry skipped (e.g. temporarily in-use) items in ~30 s.

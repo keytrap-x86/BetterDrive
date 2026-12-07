@@ -633,7 +633,7 @@ fn parse_graph_error(body: &str) -> (Option<String>, String) {
         let err = &v["error"];
         let code = err["code"].as_str().map(str::to_owned);
         if let Some(msg) = err["message"].as_str().filter(|m| !m.is_empty()) {
-            return (code, msg.chars().take(300).collect());
+            return (code, msg.chars().take(800).collect());
         }
         if let Some(c) = &code {
             return (code.clone(), c.clone());

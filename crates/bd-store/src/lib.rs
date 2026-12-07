@@ -110,8 +110,8 @@ impl Store {
         // Cap WAL file growth and checkpoint every 1000 pages (~4 MiB).
         conn.pragma_update(None, "journal_size_limit", 64 * 1024 * 1024_i64)?;
         conn.pragma_update(None, "wal_autocheckpoint", 1000_i64)?;
-        // Page cache cap: 16 MiB (a negative value means KiB).
-        conn.pragma_update(None, "cache_size", -16 * 1024)?;
+        // Page cache cap: 2 MiB (a negative value means KiB) to keep RSS small across multiple accounts/connections.
+        conn.pragma_update(None, "cache_size", -2 * 1024)?;
         let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         // Migrations in order: a database at version N gets steps N.. .
         let steps: [&str; 8] = [
@@ -159,6 +159,11 @@ impl Store {
     /// Best-effort passive WAL checkpoint so long-running syncs never leave a giant WAL file.
     pub fn checkpoint_wal(&self) {
         let _ = self.conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
+    }
+
+    /// Asks SQLite to release non-essential cached pages and scratch buffers back to the allocator.
+    pub fn shrink_memory(&self) {
+        let _ = self.conn.execute_batch("PRAGMA shrink_memory;");
     }
 
     pub fn upsert_account(&self, kind: AccountKind, tenant_id: Option<&str>, username: &str) -> Result<i64> {
@@ -374,6 +379,7 @@ impl Store {
         }
         if delta_link.is_some() {
             self.checkpoint_wal();
+            self.shrink_memory();
         }
         Ok(stats)
     }

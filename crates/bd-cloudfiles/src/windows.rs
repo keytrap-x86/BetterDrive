@@ -74,6 +74,7 @@ fn system<E: std::fmt::Display>(step: &'static str) -> impl FnOnce(E) -> Error {
 /// and its placeholders stay, and files not yet downloaded cannot be opened
 /// until the next [`mount`].
 pub struct Mount {
+    watcher: Option<RootWatcher>,
     connection: Option<Connection<Filter>>,
     deletes: Arc<DeleteQueue>,
     delete_worker: Option<std::thread::JoinHandle<()>>,
@@ -82,7 +83,9 @@ pub struct Mount {
 
 impl Drop for Mount {
     fn drop(&mut self) {
-        // Disconnect first so Windows stops delivering new callbacks, then stop the delete worker.
+        // Stop watching first, then disconnect so Windows stops delivering new callbacks,
+        // and finally stop the delete worker.
+        self.watcher.take();
         self.connection.take();
         self.deletes.close();
         if let Some(worker) = self.delete_worker.take() {
@@ -150,12 +153,14 @@ impl Mount {
         if filter.scan_dirty.swap(false, Ordering::SeqCst) {
             filter.enqueue_dirty_under(&self.path);
         }
-        let mut touched: Vec<PathBuf> = filter
-            .touched
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .drain()
-            .collect();
+        let mut touched: Vec<PathBuf> = {
+            let mut set = filter.touched.lock().unwrap_or_else(|p| p.into_inner());
+            let items: Vec<PathBuf> = set.drain().collect();
+            if set.capacity() > 512 {
+                set.shrink_to(128);
+            }
+            items
+        };
         // A folder before what it contains.
         touched.sort_by_key(|path| path.components().count());
         let mut sent = Sent::default();
@@ -233,6 +238,8 @@ pub fn mount(path: &Path, presentation: &Presentation, root_id: &str, source: Ar
         .map_err(system("registering the folder"))?;
     }
     let stale = Arc::new(AtomicBool::new(false));
+    let scan_dirty = Arc::new(AtomicBool::new(true));
+    let touched = Arc::new(Mutex::new(HashSet::new()));
     let deletes = Arc::new(DeleteQueue::new());
     let filter = Filter {
         source: source.clone(),
@@ -241,10 +248,10 @@ pub fn mount(path: &Path, presentation: &Presentation, root_id: &str, source: Ar
         own: Mutex::new(HashSet::new()),
         pending: Mutex::new(HashMap::new()),
         stale: stale.clone(),
-        scan_dirty: AtomicBool::new(true),
+        scan_dirty: scan_dirty.clone(),
         last_refusal: Mutex::new(None),
         notes: Mutex::new(Vec::new()),
-        touched: Mutex::new(HashSet::new()),
+        touched: touched.clone(),
         refused_dirs: Mutex::new(HashSet::new()),
         pin_retries: Mutex::new(HashMap::new()),
         deletes: deletes.clone(),
@@ -253,6 +260,13 @@ pub fn mount(path: &Path, presentation: &Presentation, root_id: &str, source: Ar
         .block_implicit_hydration()
         .connect(path, filter)
         .map_err(system("connecting to the folder"))?;
+    let watcher = spawn_root_watcher(
+        path.to_owned(),
+        touched,
+        scan_dirty,
+        presentation.display_name.clone(),
+    )
+    .map_err(system("watching the folder"))?;
     let delete_worker = spawn_delete_worker(
         deletes.clone(),
         source,
@@ -269,6 +283,7 @@ pub fn mount(path: &Path, presentation: &Presentation, root_id: &str, source: Ar
         },
     );
     Ok(Mount {
+        watcher: Some(watcher),
         connection: Some(connection),
         deletes,
         delete_worker,
@@ -330,6 +345,9 @@ fn tell_shell(folder: PathBuf) {
                         } else {
                             due.remove(&path);
                         }
+                    }
+                    if due.is_empty() && due.capacity() > 256 {
+                        due.shrink_to(64);
                     }
                 }
             });
@@ -746,144 +764,151 @@ fn reconcile(dir: &Path, folder_id: &str, filter: &Filter, done: &mut Refreshed)
     if !listed(dir) {
         return Ok(());
     }
-    let source = filter.source.as_ref();
-    let wanted = source.children(folder_id).map_err(Error::Source)?;
-    let by_id: HashMap<&str, &Entry> = wanted.iter().map(|e| (e.id.as_str(), e)).collect();
-    let mut present = HashSet::new();
-    for item in std::fs::read_dir(dir).map_err(system("reading the folder"))? {
-        let item = item.map_err(system("reading the folder"))?;
-        let mut path = item.path();
-        // Anything without a mark was put there by someone else: leave it.
-        let Some(found) = mark_at(&path) else { continue };
-        let Some((id, version)) = read_mark(&found) else {
-            continue;
-        };
-        let Some(entry) = by_id.get(id).copied() else {
-            // Gone from the source. What was changed here and not sent stays.
-            if filter.as_own(id, || remove_synced(&path)) {
-                done.removed += 1;
-            } else {
-                filter.note(format!("kept {}: changed here and gone from OneDrive", path.display()));
-                done.skipped += 1;
-            }
-            continue;
-        };
-        present.insert(id.to_owned());
-        if item.file_name().to_string_lossy() != entry.name.as_str() {
-            let target = dir.join(&entry.name);
-            // `std::fs::rename` uses MOVEFILE_REPLACE_EXISTING on Windows: never clobber
-            // another existing file (which may hold unsent local edits). Case-only renames
-            // share the same path on Windows and are safe.
-            if !same_path(&path, &target) && target.symlink_metadata().is_ok() {
-                filter.note(format!(
-                    "skipped renaming {} to {}: destination already exists locally",
-                    path.display(),
-                    entry.name
-                ));
-                done.skipped += 1;
+    let mut subdirs: Vec<(PathBuf, String)> = Vec::new();
+    {
+        let source = filter.source.as_ref();
+        let wanted = source.children(folder_id).map_err(Error::Source)?;
+        let by_id: HashMap<&str, &Entry> = wanted.iter().map(|e| (e.id.as_str(), e)).collect();
+        let mut present = HashSet::new();
+        for item in std::fs::read_dir(dir).map_err(system("reading the folder"))? {
+            let item = item.map_err(system("reading the folder"))?;
+            let mut path = item.path();
+            // Anything without a mark was put there by someone else: leave it.
+            let Some(found) = mark_at(&path) else { continue };
+            let Some((id, version)) = read_mark(&found) else {
                 continue;
-            }
-            if let Err(e) = filter.as_own(id, || std::fs::rename(&path, &target)) {
-                filter.note(format!("renaming {}: {e}", path.display()));
-                done.skipped += 1;
-                continue;
-            }
-            done.renamed += 1;
-            path = target;
-        }
-        if entry.is_folder {
-            reconcile(&path, &entry.id, filter, done)?;
-        } else if version != entry.version {
-            let new_mark = mark(entry);
-            let is_pinned = std::fs::symlink_metadata(&path)
-                .is_ok_and(|m| m.file_attributes() & FILE_ATTRIBUTE_PINNED != 0);
-            let changed: Result<(), String> = if is_pinned {
-                update_pinned(&path, entry, &new_mark, filter)
-            } else {
-                // Dropping the local copy needs the file for ourselves alone.
-                Placeholder::options()
-                    .write_access()
-                    .exclusive()
-                    .open(&path)
-                    .and_then(|mut placeholder| {
-                        let options =
-                        // Never over a local change that was not sent.
-                        UpdateOptions::default()
-                            .metadata(metadata(entry))
-                            .blob(&new_mark)
-                            .dehydrate()
-                            .mark_in_sync()
-                            .update_if_in_sync();
-                        placeholder.update(options, None).map(|_| ())
-                    })
-                    .map_err(|e| e.to_string())
             };
-            match changed {
-                Ok(()) => done.updated += 1,
-                Err(e) => {
-                    filter.note(format!("updating {}: {e}", path.display()));
-                    done.skipped += 1
+            let Some(entry) = by_id.get(id).copied() else {
+                // Gone from the source. What was changed here and not sent stays.
+                if filter.as_own(id, || remove_synced(&path)) {
+                    done.removed += 1;
+                } else {
+                    filter.note(format!("kept {}: changed here and gone from OneDrive", path.display()));
+                    done.skipped += 1;
                 }
-            }
-        }
-    }
-    for entry in wanted.iter().filter(|e| !present.contains(&e.id)) {
-        // Never resurrect an item whose local deletion is still being sent to OneDrive.
-        if filter.is_deleting(&entry.id) {
-            continue;
-        }
-        let local = dir.join(&entry.name);
-        // Adopt an existing unmarked local directory that matches a remote folder
-        // instead of failing placeholder creation with ERROR_ALREADY_EXISTS.
-        if entry.is_folder && std::fs::symlink_metadata(&local).is_ok_and(|m| m.is_dir()) {
-            let converted = Placeholder::options().write_access().open(&local).and_then(|mut p| {
-                p.convert_to_placeholder(ConvertOptions::default().blob(mark(entry)).mark_in_sync(), None)
-                    .map(|_| ())
-            });
-            match converted {
-                Ok(()) => {
-                    reconcile(&local, &entry.id, filter, done)?;
-                    continue;
-                }
-                Err(e) => {
-                    filter.note(format!("marking folder {}: {e}", local.display()));
+                continue;
+            };
+            present.insert(id.to_owned());
+            if item.file_name().to_string_lossy() != entry.name.as_str() {
+                let target = dir.join(&entry.name);
+                // `std::fs::rename` uses MOVEFILE_REPLACE_EXISTING on Windows: never clobber
+                // another existing file (which may hold unsent local edits). Case-only renames
+                // share the same path on Windows and are safe.
+                if !same_path(&path, &target) && target.symlink_metadata().is_ok() {
+                    filter.note(format!(
+                        "skipped renaming {} to {}: destination already exists locally",
+                        path.display(),
+                        entry.name
+                    ));
                     done.skipped += 1;
                     continue;
                 }
+                if let Err(e) = filter.as_own(id, || std::fs::rename(&path, &target)) {
+                    filter.note(format!("renaming {}: {e}", path.display()));
+                    done.skipped += 1;
+                    continue;
+                }
+                done.renamed += 1;
+                path = target;
+            }
+            if entry.is_folder {
+                subdirs.push((path, entry.id.clone()));
+            } else if version != entry.version {
+                let new_mark = mark(entry);
+                let is_pinned = std::fs::symlink_metadata(&path)
+                    .is_ok_and(|m| m.file_attributes() & FILE_ATTRIBUTE_PINNED != 0);
+                let changed: Result<(), String> = if is_pinned {
+                    update_pinned(&path, entry, &new_mark, filter)
+                } else {
+                    // Dropping the local copy needs the file for ourselves alone.
+                    Placeholder::options()
+                        .write_access()
+                        .exclusive()
+                        .open(&path)
+                        .and_then(|mut placeholder| {
+                            let options =
+                            // Never over a local change that was not sent.
+                            UpdateOptions::default()
+                                .metadata(metadata(entry))
+                                .blob(&new_mark)
+                                .dehydrate()
+                                .mark_in_sync()
+                                .update_if_in_sync();
+                            placeholder.update(options, None).map(|_| ())
+                        })
+                        .map_err(|e| e.to_string())
+                };
+                match changed {
+                    Ok(()) => done.updated += 1,
+                    Err(e) => {
+                        filter.note(format!("updating {}: {e}", path.display()));
+                        done.skipped += 1
+                    }
+                }
             }
         }
-        // A file sent from here whose mark could not be written: only adopt it
-        // as in-sync if BOTH its size AND its QuickXorHash match OneDrive, so an
-        // unrelated equal-length local file is never converted and dehydrated.
-        if !entry.is_folder && std::fs::metadata(&local).is_ok_and(|m| m.is_file() && m.len() == entry.size) {
-            let hash_matches = !entry.version.is_empty()
-                && bd_hash::hash_file(&local)
-                    .ok()
-                    .is_some_and(|h| h == entry.version);
-            if hash_matches {
-                match mark_file(&local, mark(entry)) {
-                    Ok(()) => continue,
+        for entry in wanted.iter().filter(|e| !present.contains(&e.id)) {
+            // Never resurrect an item whose local deletion is still being sent to OneDrive.
+            if filter.is_deleting(&entry.id) {
+                continue;
+            }
+            let local = dir.join(&entry.name);
+            // Adopt an existing unmarked local directory that matches a remote folder
+            // instead of failing placeholder creation with ERROR_ALREADY_EXISTS.
+            if entry.is_folder && std::fs::symlink_metadata(&local).is_ok_and(|m| m.is_dir()) {
+                let converted = Placeholder::options().write_access().open(&local).and_then(|mut p| {
+                    p.convert_to_placeholder(ConvertOptions::default().blob(mark(entry)).mark_in_sync(), None)
+                        .map(|_| ())
+                });
+                match converted {
+                    Ok(()) => {
+                        subdirs.push((local, entry.id.clone()));
+                        continue;
+                    }
                     Err(e) => {
-                        filter.note(format!("marking {}: {e}", local.display()));
+                        filter.note(format!("marking folder {}: {e}", local.display()));
                         done.skipped += 1;
                         continue;
                     }
                 }
             }
-            filter.note(format!(
-                "kept {}: local file differs from OneDrive",
-                local.display()
-            ));
-            done.skipped += 1;
-            continue;
-        }
-        match placeholder(entry).create(dir) {
-            Ok(_) => done.created += 1,
-            Err(e) => {
-                filter.note(format!("creating {} in {}: {e}", entry.name, dir.display()));
-                done.skipped += 1
+            // A file sent from here whose mark could not be written: only adopt it
+            // as in-sync if BOTH its size AND its QuickXorHash match OneDrive, so an
+            // unrelated equal-length local file is never converted and dehydrated.
+            if !entry.is_folder && std::fs::metadata(&local).is_ok_and(|m| m.is_file() && m.len() == entry.size) {
+                let hash_matches = !entry.version.is_empty()
+                    && bd_hash::hash_file(&local)
+                        .ok()
+                        .is_some_and(|h| h == entry.version);
+                if hash_matches {
+                    match mark_file(&local, mark(entry)) {
+                        Ok(()) => continue,
+                        Err(e) => {
+                            filter.note(format!("marking {}: {e}", local.display()));
+                            done.skipped += 1;
+                            continue;
+                        }
+                    }
+                }
+                filter.note(format!(
+                    "kept {}: local file differs from OneDrive",
+                    local.display()
+                ));
+                done.skipped += 1;
+                continue;
+            }
+            match placeholder(entry).create(dir) {
+                Ok(_) => done.created += 1,
+                Err(e) => {
+                    filter.note(format!("creating {} in {}: {e}", entry.name, dir.display()));
+                    done.skipped += 1
+                }
             }
         }
+    }
+    // Drop `wanted`, `by_id` and `present` before recursing so peak RAM stays O(single dir).
+    for (sub_path, sub_id) in subdirs {
+        reconcile(&sub_path, &sub_id, filter, done)?;
     }
     Ok(())
 }
@@ -1111,6 +1136,223 @@ enum Pending {
     Move { parent_id: String, name: String },
 }
 
+/// Maximum pending paths buffered before switching to a `listed(&dir)`-safe dirty rescan.
+const MAX_TOUCHED_PATHS: usize = 4096;
+
+/// Event-driven `ReadDirectoryChangesW` watcher that replaces `cloud-filter`'s
+/// built-in watcher (which uses a 16 KiB buffer and runs an unbounded recursive
+/// `fs::read_dir` scan on overflow, hydrating unpopulated Cloud Files folders).
+struct RootWatcher {
+    stop_event: usize,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for RootWatcher {
+    fn drop(&mut self) {
+        use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+        use windows_sys::Win32::System::Threading::SetEvent;
+        let handle = self.stop_event as HANDLE;
+        // SAFETY: `stop_event` is owned by `RootWatcher` until `Drop` completes.
+        unsafe {
+            SetEvent(handle);
+        }
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+        unsafe {
+            CloseHandle(handle);
+        }
+    }
+}
+
+fn parse_notify_changes(root: &Path, mut bytes: &[u8]) -> Option<Vec<PathBuf>> {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt as _;
+    let mut paths = Vec::new();
+    loop {
+        if bytes.len() < 12 {
+            return None;
+        }
+        let next = u32::from_le_bytes(bytes[0..4].try_into().ok()?) as usize;
+        let length = u32::from_le_bytes(bytes[8..12].try_into().ok()?) as usize;
+        if length == 0 || !length.is_multiple_of(2) || length > bytes.len() - 12 {
+            return None;
+        }
+        let wide: Vec<u16> = bytes[12..12 + length]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&c| u16::from_le_bytes(c))
+            .collect();
+        paths.push(root.join(OsString::from_wide(&wide)));
+        if next == 0 {
+            return Some(paths);
+        }
+        if !next.is_multiple_of(4) || next < 12 + length || next >= bytes.len() {
+            return None;
+        }
+        bytes = &bytes[next..];
+    }
+}
+
+fn spawn_root_watcher(
+    root: PathBuf,
+    touched: Arc<Mutex<HashSet<PathBuf>>>,
+    scan_dirty: Arc<AtomicBool>,
+    folder_label: String,
+) -> std::io::Result<RootWatcher> {
+    use std::os::windows::io::AsRawHandle as _;
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, GetLastError, ERROR_IO_PENDING, ERROR_NOTIFY_ENUM_DIR, ERROR_OPERATION_ABORTED, HANDLE,
+        WAIT_OBJECT_0,
+    };
+    use windows_sys::Win32::Storage::FileSystem::{
+        ReadDirectoryChangesW, FILE_FLAG_OVERLAPPED, FILE_LIST_DIRECTORY, FILE_NOTIFY_CHANGE_ATTRIBUTES,
+        FILE_NOTIFY_CHANGE_DIR_NAME, FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_WRITE,
+        FILE_NOTIFY_CHANGE_SIZE,
+    };
+    use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
+    use windows_sys::Win32::System::Threading::{
+        CreateEventW, ResetEvent, WaitForMultipleObjects, WaitForSingleObject, INFINITE,
+    };
+
+    let directory = std::fs::OpenOptions::new()
+        .access_mode(FILE_LIST_DIRECTORY)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED)
+        .open(&root)?;
+    // SAFETY: standard Win32 manual-reset events.
+    let stop_event: HANDLE = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
+    if stop_event.is_null() {
+        return Err(std::io::Error::last_os_error());
+    }
+    let io_event: HANDLE = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
+    if io_event.is_null() {
+        unsafe { CloseHandle(stop_event) };
+        return Err(std::io::Error::last_os_error());
+    }
+    let stop_raw = stop_event as usize;
+    let io_raw = io_event as usize;
+    let thread = std::thread::Builder::new()
+        .name("betterdrive-root-watch".into())
+        .spawn(move || {
+            let stop_h = stop_raw as HANDLE;
+            let io_h = io_raw as HANDLE;
+            let dir_h = directory.as_raw_handle() as HANDLE;
+            // 64 KiB DWORD-aligned heap buffer so address stays pinned across overlapped I/O.
+            let mut buffer = vec![0u32; 16 * 1024].into_boxed_slice();
+            let mut overlapped = Box::new(OVERLAPPED {
+                hEvent: io_h,
+                ..unsafe { std::mem::zeroed() }
+            });
+            let notify_filter = FILE_NOTIFY_CHANGE_ATTRIBUTES
+                | FILE_NOTIFY_CHANGE_FILE_NAME
+                | FILE_NOTIFY_CHANGE_DIR_NAME
+                | FILE_NOTIFY_CHANGE_SIZE
+                | FILE_NOTIFY_CHANGE_LAST_WRITE;
+            loop {
+                *overlapped = OVERLAPPED {
+                    hEvent: io_h,
+                    ..unsafe { std::mem::zeroed() }
+                };
+                unsafe {
+                    ResetEvent(io_h);
+                }
+                let ok = unsafe {
+                    ReadDirectoryChangesW(
+                        dir_h,
+                        buffer.as_mut_ptr().cast(),
+                        std::mem::size_of_val(&*buffer) as u32,
+                        1,
+                        notify_filter,
+                        std::ptr::null_mut(),
+                        &mut *overlapped,
+                        None,
+                    )
+                };
+                if ok == 0 {
+                    let err = unsafe { GetLastError() };
+                    if err != ERROR_IO_PENDING {
+                        scan_dirty.store(true, Ordering::SeqCst);
+                        if err == ERROR_NOTIFY_ENUM_DIR {
+                            if unsafe { WaitForSingleObject(stop_h, 200) } == WAIT_OBJECT_0 {
+                                break;
+                            }
+                            continue;
+                        }
+                        bd_activity::log_warn(
+                            "folder",
+                            &folder_label,
+                            format!("Folder watcher failed to start (win32={err}) — falling back to rescan"),
+                        );
+                        break;
+                    }
+                }
+                let handles = [stop_h, io_h];
+                let wait = unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, INFINITE) };
+                if wait != WAIT_OBJECT_0 + 1 {
+                    let mut drained = 0u32;
+                    unsafe {
+                        CancelIoEx(dir_h, &*overlapped);
+                        GetOverlappedResult(dir_h, &*overlapped, &mut drained, 1);
+                    }
+                    break;
+                }
+                let mut bytes = 0u32;
+                let completed = unsafe { GetOverlappedResult(dir_h, &*overlapped, &mut bytes, 0) };
+                if completed == 0 {
+                    let err = unsafe { GetLastError() };
+                    if err == ERROR_OPERATION_ABORTED {
+                        break;
+                    }
+                    scan_dirty.store(true, Ordering::SeqCst);
+                    if err == ERROR_NOTIFY_ENUM_DIR {
+                        continue;
+                    }
+                    bd_activity::log_warn(
+                        "folder",
+                        &folder_label,
+                        format!("Folder watcher stopped (win32={err}) — rescanning folder"),
+                    );
+                    break;
+                }
+                if bytes == 0 || bytes as usize > std::mem::size_of_val(&*buffer) {
+                    // Kernel buffer overflow: let `enqueue_dirty_under` walk only `listed` dirs.
+                    scan_dirty.store(true, Ordering::SeqCst);
+                    continue;
+                }
+                let slice = unsafe { std::slice::from_raw_parts(buffer.as_ptr().cast::<u8>(), bytes as usize) };
+                let Some(paths) = parse_notify_changes(&root, slice) else {
+                    scan_dirty.store(true, Ordering::SeqCst);
+                    continue;
+                };
+                let mut set = touched.lock().unwrap_or_else(|p| p.into_inner());
+                if set.len().saturating_add(paths.len()) > MAX_TOUCHED_PATHS {
+                    set.clear();
+                    set.shrink_to(128);
+                    scan_dirty.store(true, Ordering::SeqCst);
+                } else {
+                    set.extend(paths);
+                }
+            }
+            unsafe {
+                CloseHandle(io_h);
+            }
+        });
+    match thread {
+        Ok(handle) => Ok(RootWatcher {
+            stop_event: stop_raw,
+            thread: Some(handle),
+        }),
+        Err(e) => {
+            unsafe {
+                CloseHandle(io_event);
+                CloseHandle(stop_event);
+            }
+            Err(e)
+        }
+    }
+}
+
 struct Filter {
     source: Arc<dyn Source>,
     root_id: String,
@@ -1121,12 +1363,12 @@ struct Filter {
     /// Changes allowed and not yet reported as done, by item.
     pending: Mutex<HashMap<String, Pending>>,
     stale: Arc<AtomicBool>,
-    /// Set on startup and when the OS watcher stops so unsent local edits are rescanned.
-    scan_dirty: AtomicBool,
+    /// Set on startup and on watcher overflow so unsent local edits are rescanned safely.
+    scan_dirty: Arc<AtomicBool>,
     last_refusal: Mutex<Option<(String, Instant)>>,
     notes: Mutex<Vec<String>>,
     /// Paths where something changed locally, to look at.
-    touched: Mutex<HashSet<PathBuf>>,
+    touched: Arc<Mutex<HashSet<PathBuf>>>,
     /// Local directories whose creation was permanently refused (avoids 2s spin loops on children).
     refused_dirs: Mutex<HashSet<PathBuf>>,
     /// Per-path backoff for transient pin/dehydrate/hydrate failures.
@@ -1256,6 +1498,19 @@ impl Filter {
                 let attrs = std::fs::symlink_metadata(&path)
                     .map(|m| m.file_attributes())
                     .unwrap_or(0);
+                // Fast-path untouched cloud-only files and unpopulated directories without
+                // opening a placeholder handle on every item in the tree.
+                if ft.is_dir() {
+                    if attrs & FILE_ATTRIBUTE_RECALL_ON_OPEN != 0
+                        && attrs & (FILE_ATTRIBUTE_PINNED | FILE_ATTRIBUTE_UNPINNED) == 0
+                    {
+                        continue;
+                    }
+                } else if attrs & FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS != 0
+                    && attrs & (FILE_ATTRIBUTE_PINNED | FILE_ATTRIBUTE_UNPINNED) == 0
+                {
+                    continue;
+                }
                 let info = placeholder_info(&path);
                 let has_mark = info.as_ref().is_some_and(|i| !i.blob().is_empty());
                 if ft.is_dir() {
@@ -1330,8 +1585,24 @@ impl Filter {
         if self.has_refused_ancestor(path) {
             return Outcome::Refused;
         }
-        let what = self.rel_what(path);
         let attrs = meta.file_attributes();
+        // Fast-path untouched dehydrated cloud-only files and unpopulated folders before
+        // opening any Win32 handle (`placeholder_info`).
+        if meta.is_file()
+            && attrs & FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS != 0
+            && attrs & (FILE_ATTRIBUTE_PINNED | FILE_ATTRIBUTE_UNPINNED) == 0
+        {
+            self.clear_pin_retry(&path_key(path));
+            return Outcome::Nothing;
+        }
+        if meta.is_dir()
+            && attrs & FILE_ATTRIBUTE_RECALL_ON_OPEN != 0
+            && attrs & (FILE_ATTRIBUTE_PINNED | FILE_ATTRIBUTE_UNPINNED) == 0
+        {
+            self.clear_pin_retry(&path_key(path));
+            return Outcome::Nothing;
+        }
+        let what = self.rel_what(path);
         let info = placeholder_info(path);
         let known = info
             .as_ref()
@@ -1854,6 +2125,11 @@ impl SyncFilter for Filter {
         ticket: ticket::FetchPlaceholders,
         _info: info::FetchPlaceholders,
     ) -> CResult<()> {
+        // Never let our own process (in particular `cloud-filter`'s internal overflow `Scan`)
+        // populate unpopulated Cloud Files directory placeholders via `fs::read_dir`.
+        if Self::ours(&request) {
+            return Err(CloudErrorKind::NotSupported);
+        }
         let id = self.id_of(&request)?;
         let entries = self
             .source
@@ -1995,24 +2271,9 @@ impl SyncFilter for Filter {
         self.finish(&request);
     }
 
-    fn state_changed(&self, event: StateWatchEvent) {
-        match event {
-            StateWatchEvent::Changed(paths) => self
-                .touched
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .extend(paths),
-            // The watcher is gone: trigger both a reconcile and a dirty rescan.
-            StateWatchEvent::Stopped(err) => {
-                bd_activity::log_warn(
-                    "folder",
-                    &self.folder_label(),
-                    format!("Windows folder watcher stopped ({err}) — rescanning folder"),
-                );
-                self.stale.store(true, Ordering::SeqCst);
-                self.scan_dirty.store(true, Ordering::SeqCst);
-            }
-        }
+    fn state_changed(&self, _event: StateWatchEvent) {
+        // Handled by our own `RootWatcher` (64 KiB buffer, event-driven `WaitForMultipleObjects`,
+        // bounded `touched`, and `listed(&dir)`-safe overflow rescan).
     }
 }
 
@@ -2038,5 +2299,17 @@ mod tests {
         assert_eq!(dropped, 3);
         let ids: Vec<&str> = kept.iter().map(|i| i.id.as_str()).collect();
         assert_eq!(ids, vec!["root", "sibling"]);
+    }
+
+    #[test]
+    fn parse_notify_changes_decodes_records_and_rejects_malformed_buffers() {
+        let root = Path::new(r"C:\Sync");
+        assert!(parse_notify_changes(root, &[0; 11]).is_none());
+        let mut bytes = vec![0u8; 16];
+        bytes[8..12].copy_from_slice(&2u32.to_le_bytes());
+        bytes[12..14].copy_from_slice(&(b'a' as u16).to_le_bytes());
+        assert_eq!(parse_notify_changes(root, &bytes), Some(vec![root.join("a")]));
+        bytes[8..12].copy_from_slice(&100u32.to_le_bytes());
+        assert!(parse_notify_changes(root, &bytes).is_none());
     }
 }
