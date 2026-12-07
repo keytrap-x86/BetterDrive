@@ -6,6 +6,9 @@
     <true/>
     <key>com.apple.security.network.client</key>
     <true/>
+    <!-- OAuth 2.0 PKCE loopback callback listener on localhost. -->
+    <key>com.apple.security.network.server</key>
+    <true/>
     <key>com.apple.security.application-groups</key>
     <array>
         <string>$(BD_APP_GROUP)</string>

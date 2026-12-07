@@ -3,6 +3,13 @@
 What changed in each version of BetterDrive. The release notes on GitHub are
 taken from this file.
 
+## [0.3.11]
+
+### Improved
+- **OAuth 2.0 PKCE browser sign-in (`http://localhost`)**: Replaced Device Code Flow as the primary sign-in method with Authorization Code + PKCE over an ephemeral loopback listener (dual IPv4/IPv6), avoiding Conditional Access device-code blocks and eliminating manual code copy-paste while keeping Device Code Flow as an automatic fallback (and via `betterdrive login --device-code`).
+- **Least-privilege default scopes (`Files.ReadWrite`)**: Narrowed initial sign-in scopes from `Files.ReadWrite.All` to `Files.ReadWrite` so standard OneDrive sign-in avoids Microsoft Entra ID's default admin-consent block on `.All` permissions.
+- **Incremental SharePoint consent**: `Files.ReadWrite.All` and `Sites.ReadWrite.All` are now requested only when adding a SharePoint library, automatically prompting re-consent on the matching account if needed.
+
 ## [0.3.10]
 
 ### Added

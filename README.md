@@ -212,8 +212,10 @@ cargo run --release -p betterdrive -- bench --items 1000000
 
 To use your own Microsoft application instead of the project's, register a
 public client in Entra ID (accounts in any directory and personal accounts,
-public client flows allowed, delegated permissions `Files.ReadWrite.All`,
-`User.Read`, `offline_access`) and set `BD_CLIENT_ID`.
+Mobile and desktop redirect URI `http://localhost`, public client flows allowed
+for device-code fallback, delegated permissions `Files.ReadWrite`, `User.Read`,
+`offline_access`, and optionally `Files.ReadWrite.All` + `Sites.ReadWrite.All`
+for SharePoint libraries) and set `BD_CLIENT_ID`.
 
 ### Command line
 

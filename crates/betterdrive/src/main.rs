@@ -27,11 +27,14 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Signs in a personal or work Microsoft account (device code flow).
+    /// Signs in a personal or work Microsoft account (browser PKCE by default).
     Login {
         /// ID of the application registered in Entra ID.
         #[arg(long, env = "BETTERDRIVE_CLIENT_ID")]
         client_id: String,
+        /// Use device code flow instead of a local browser callback (for headless machines).
+        #[arg(long)]
+        device_code: bool,
     },
     /// Forgets the signed-in account.
     Logout,
@@ -204,12 +207,32 @@ async fn main() -> Result<()> {
     let db_path = dir.join("state.db");
 
     match &cli.command {
-        Command::Login { client_id } => {
+        Command::Login {
+            client_id,
+            device_code,
+        } => {
             let auth = Authenticator::new(&token_path);
-            let code = auth.begin_device_login(client_id, DEFAULT_SCOPES).await?;
-            println!("Open {} and enter the code {}", code.verification_uri, code.user_code);
-            println!("Waiting for confirmation…");
-            auth.finish_device_login(client_id, &code).await?;
+            if *device_code {
+                let code = auth.begin_device_login(client_id, DEFAULT_SCOPES).await?;
+                println!("Open {} and enter the code {}", code.verification_uri, code.user_code);
+                println!("Waiting for confirmation…");
+                auth.finish_device_login(client_id, &code).await?;
+            } else {
+                match auth.begin_browser_login(client_id, DEFAULT_SCOPES).await {
+                    Ok(login) => {
+                        println!("Open this URL in your browser to sign in:\n{}", login.authorize_url);
+                        println!("Waiting for confirmation…");
+                        auth.finish_browser_login(client_id, login).await?;
+                    }
+                    Err(e) => {
+                        eprintln!("Local browser callback unavailable ({e}); falling back to device code.");
+                        let code = auth.begin_device_login(client_id, DEFAULT_SCOPES).await?;
+                        println!("Open {} and enter the code {}", code.verification_uri, code.user_code);
+                        println!("Waiting for confirmation…");
+                        auth.finish_device_login(client_id, &code).await?;
+                    }
+                }
+            }
             let graph = GraphClient::new(Arc::new(auth))?;
             let info = graph.drive_info().await?;
             let store = Store::open(&db_path)?;

@@ -175,8 +175,9 @@ impl Accounts {
         let accounts: Vec<_> = self
             .list
             .iter()
-            .filter(|state| state.read(cx).signed_in)
-            .filter_map(|state| {
+            .enumerate()
+            .filter(|(_, state)| state.read(cx).signed_in)
+            .filter_map(|(idx, state)| {
                 let dir = dir_of(state, cx)?;
                 let account = state.read(cx);
                 let email = account
@@ -185,21 +186,21 @@ impl Accounts {
                     .map(|a| a.email.to_lowercase())
                     .unwrap_or_default();
                 let personal = account.account.as_ref().is_some_and(|a| a.personal);
-                Some((dir, email, personal, account.bridge()?))
+                Some((idx, dir, email, personal, account.bridge()?))
             })
-            .filter(|(dir, ..)| library::load(dir).is_none())
+            .filter(|(_, dir, ..)| library::load(dir).is_none())
             .collect();
         let chosen = accounts
             .iter()
-            .find(|(_, email, ..)| !link.email.is_empty() && *email == link.email)
-            .or_else(|| accounts.iter().find(|(_, _, personal, _)| !personal))
+            .find(|(_, _, email, ..)| !link.email.is_empty() && *email == link.email)
+            .or_else(|| accounts.iter().find(|(_, _, _, personal, _)| !personal))
             .cloned();
         let wanted = if link.email.is_empty() {
             link.host.clone()
         } else {
             link.email.clone()
         };
-        let Some((source, email, _, bridge)) = chosen else {
+        let Some((account_idx, source, email, _, bridge)) = chosen else {
             self.adding_links.remove(&link.list_id.to_lowercase());
             let told = t!("library.no_account", account = wanted).into_owned();
             shown.update(cx, |state, cx| state.report(Err(told), cx));
@@ -212,7 +213,11 @@ impl Accounts {
             async move |this: gpui_kit::WeakEntity<Self>, cx: &mut gpui_kit::AsyncApp| {
                 let found = cx
                     .background_spawn(async move {
-                        crate::state::call(&bridge, "library_drive", serde_json::json!({ "link": address }))
+                        crate::state::call_detailed(
+                            &bridge,
+                            "library_drive",
+                            serde_json::json!({ "link": address }),
+                        )
                     })
                     .await;
                 let _ = this.update(cx, |this, cx| {
@@ -224,7 +229,21 @@ impl Accounts {
                         cx.notify();
                         return;
                     }
-                    let drive = found.and_then(|reply| {
+                    if let Err((code, _)) = &found {
+                        if code == "needs_sharepoint_consent" {
+                            if account_idx < this.list.len() {
+                                this.current = account_idx;
+                            }
+                            let told = t!("library.needs_consent", account = email.clone()).into_owned();
+                            this.shown().update(cx, |state, cx| {
+                                state.report(Ok(told), cx);
+                                state.sign_in_with_scopes(Some(bd_ffi::SHAREPOINT_SCOPES), cx);
+                            });
+                            cx.notify();
+                            return;
+                        }
+                    }
+                    let drive = found.map_err(|(_, msg)| msg).and_then(|reply| {
                         reply["driveId"]
                             .as_str()
                             .filter(|id| !id.is_empty())

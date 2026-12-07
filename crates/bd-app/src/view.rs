@@ -195,14 +195,30 @@ pub struct MainView {
     synced_folder_name: Option<SharedString>,
     synced_download_limit: u64,
     synced_upload_limit: u64,
-    /// Cached values so notice banners and device-code panels can animate out cleanly.
+    /// Cached values so notice banners and sign-in panels can animate out cleanly.
     last_notice: Option<Status>,
-    last_login_code: Option<SharedString>,
+    last_login_prompt: Option<LoginPrompt>,
     /// Scroll handles for virtualized lists (Recent Activity, Live Logs & Choose folders).
     activity_recent_scroll: VirtualListScrollHandle,
     logs_scroll: VirtualListScrollHandle,
     folders_scroll: VirtualListScrollHandle,
     _subscriptions: Vec<Subscription>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+enum LoginPrompt {
+    Browser,
+    DeviceCode(SharedString),
+}
+
+fn login_prompt(state: &AppState) -> Option<LoginPrompt> {
+    if let Some(code) = &state.login_code {
+        Some(LoginPrompt::DeviceCode(code.clone()))
+    } else if state.login_uri.is_some() {
+        Some(LoginPrompt::Browser)
+    } else {
+        None
+    }
 }
 
 impl Focusable for MainView {
@@ -618,7 +634,7 @@ impl MainView {
 
         let settings = app.read(cx).settings.clone();
         let initial_notice = state.read(cx).notice.clone().or_else(|| app.read(cx).notice.clone());
-        let initial_login_code = state.read(cx).login_code.clone();
+        let initial_login_prompt = login_prompt(state.read(cx));
         crate::apply_appearance(settings.appearance, Some(window), cx);
         let env_page = std::env::var("BD_PAGE").ok();
         let page = match env_page.as_deref() {
@@ -668,7 +684,7 @@ impl MainView {
             synced_download_limit: prefs.download_limit_kbps,
             synced_upload_limit: prefs.upload_limit_kbps,
             last_notice: initial_notice,
-            last_login_code: initial_login_code,
+            last_login_prompt: initial_login_prompt,
             activity_recent_scroll: VirtualListScrollHandle::new(),
             logs_scroll: VirtualListScrollHandle::new(),
             folders_scroll: VirtualListScrollHandle::new(),
@@ -728,8 +744,8 @@ impl MainView {
         if let Some(notice) = &s.notice {
             self.last_notice = Some(notice.clone());
         }
-        if let Some(code) = &s.login_code {
-            self.last_login_code = Some(code.clone());
+        if let Some(prompt) = login_prompt(s) {
+            self.last_login_prompt = Some(prompt);
         }
     }
 
@@ -863,20 +879,20 @@ impl MainView {
         self.editing_limits = false;
         self.download_limit_invalid = false;
         self.upload_limit_invalid = false;
-        let (name, dl, ul, notice, login_code) = {
+        let (name, dl, ul, notice, login_prompt_now) = {
             let s = self.state.read(cx);
             (
                 s.folder_name.clone(),
                 s.prefs.download_limit_kbps,
                 s.prefs.upload_limit_kbps,
                 s.notice.clone(),
-                s.login_code.clone(),
+                login_prompt(s),
             )
         };
         if notice.is_some() {
             self.last_notice = notice;
         }
-        self.last_login_code = login_code;
+        self.last_login_prompt = login_prompt_now;
         self.activity_recent_scroll.set_offset(point(px(0.), px(0.)));
         self.folders_scroll.set_offset(point(px(0.), px(0.)));
         self.synced_folder_name = name.clone();
@@ -981,8 +997,8 @@ impl MainView {
             )
     }
 
-    fn code_box(&self, code: SharedString, tokens: Tokens, cx: &mut Context<Self>) -> Div {
-        v_flex()
+    fn login_box(&self, prompt: LoginPrompt, tokens: Tokens, cx: &mut Context<Self>) -> Div {
+        let mut panel = v_flex()
             .py_3()
             .px_4()
             .gap_2()
@@ -990,48 +1006,59 @@ impl MainView {
             .rounded(px(10.))
             .border_1()
             .border_color(tokens.border)
-            .bg(tokens.surface_subtle)
-            .child(
-                div()
-                    .text_3xl()
-                    .font_weight(FontWeight::BOLD)
-                    .font_family(Tokens::mono_font())
-                    .child(code),
-            )
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(tokens.muted)
-                    .child(text(t!("account.code_hint"))),
-            )
-            .child(
-                h_flex()
-                    .gap_2()
-                    .pt_1()
+            .bg(tokens.surface_subtle);
+        let mut buttons = h_flex().gap_2().pt_1();
+        match prompt {
+            LoginPrompt::DeviceCode(code) => {
+                panel = panel
                     .child(
-                        btn_secondary("login-copy-code")
-                            .icon(Icon::new(IconName::Copy))
-                            .label(text(t!("account.copy_code")))
-                            .on_click(
-                                cx.listener(|this, _, _, cx| this.state.update(cx, |s, cx| s.copy_login_code(cx))),
-                            ),
+                        div()
+                            .text_3xl()
+                            .font_weight(FontWeight::BOLD)
+                            .font_family(Tokens::mono_font())
+                            .child(code),
                     )
                     .child(
-                        btn_secondary("login-open-page")
-                            .icon(Icon::new(IconName::ExternalLink))
-                            .label(text(t!("account.open_page")))
-                            .on_click(
-                                cx.listener(|this, _, _, cx| this.state.update(cx, |s, cx| s.open_login_page(cx))),
-                            ),
-                    )
-                    .child(
-                        btn_ghost("login-cancel", tokens, cx)
-                            .label(text(t!("action.cancel")))
-                            .on_click(
-                                cx.listener(|this, _, _, cx| this.state.update(cx, |s, cx| s.cancel_sign_in(cx))),
-                            ),
+                        div()
+                            .text_xs()
+                            .text_color(tokens.muted)
+                            .child(text(t!("account.code_hint"))),
+                    );
+                buttons = buttons.child(
+                    btn_secondary("login-copy-code")
+                        .icon(Icon::new(IconName::Copy))
+                        .label(text(t!("account.copy_code")))
+                        .on_click(
+                            cx.listener(|this, _, _, cx| this.state.update(cx, |s, cx| s.copy_login_code(cx))),
+                        ),
+                );
+            }
+            LoginPrompt::Browser => {
+                panel = panel.child(
+                    div()
+                        .text_xs()
+                        .text_color(tokens.muted)
+                        .child(text(t!("account.browser_hint"))),
+                );
+            }
+        }
+        buttons = buttons
+            .child(
+                btn_secondary("login-open-page")
+                    .icon(Icon::new(IconName::ExternalLink))
+                    .label(text(t!("account.open_page")))
+                    .on_click(
+                        cx.listener(|this, _, _, cx| this.state.update(cx, |s, cx| s.open_login_page(cx))),
                     ),
             )
+            .child(
+                btn_ghost("login-cancel", tokens, cx)
+                    .label(text(t!("action.cancel")))
+                    .on_click(
+                        cx.listener(|this, _, _, cx| this.state.update(cx, |s, cx| s.cancel_sign_in(cx))),
+                    ),
+            );
+        panel.child(buttons)
     }
 
     fn render_notice(
@@ -1100,10 +1127,10 @@ impl MainView {
         }
     }
 
-    fn render_code_box(
+    fn render_login_box(
         &self,
         id: &'static str,
-        active: Option<SharedString>,
+        active: Option<LoginPrompt>,
         tokens: Tokens,
         padded: bool,
         window: &mut Window,
@@ -1123,8 +1150,8 @@ impl MainView {
         if !(sample.should_render() || opacity > 0.001) {
             return None;
         }
-        let code = active.or_else(|| self.last_login_code.clone())?;
-        let content = self.code_box(code, tokens, cx);
+        let prompt = active.or_else(|| self.last_login_prompt.clone())?;
+        let content = self.login_box(prompt, tokens, cx);
         let wrapped = if padded {
             div().px_4().pb_4().opacity(opacity).child(content).into_any_element()
         } else {
@@ -1159,7 +1186,7 @@ impl MainView {
         let nameable = state.folder_name.is_some();
         let account = state.account.clone();
         let file_manager = state.file_manager();
-        let login_code = state.login_code.clone();
+        let login_prompt_now = login_prompt(state);
         let show_status = busy || state.status.failed;
 
         let step_opacity = gpui_kit::base::transition(
@@ -1190,7 +1217,7 @@ impl MainView {
                 .as_ref()
                 .and_then(|f| f.accounts.first())
                 .map(|account| text(t!("setup.onedrive_account", account = account)));
-            let requesting_code = busy && login_code.is_none();
+            let requesting_code = busy && login_prompt_now.is_none();
             v_flex()
                 .gap_3()
                 .child(step(1))
@@ -1221,9 +1248,9 @@ impl MainView {
                                     ),
                             ),
                         )
-                        .children(self.render_code_box(
+                        .children(self.render_login_box(
                             "setup-login-code-presence",
-                            login_code,
+                            login_prompt_now,
                             palette,
                             true,
                             window,
@@ -1979,7 +2006,7 @@ impl MainView {
         let file_manager = state.file_manager();
         let folder_place = state.folder_place.clone();
         let folder_path = state.folder_path_display();
-        let login_code = state.login_code.clone();
+        let login_prompt_now = login_prompt(state);
         let account_identity: Option<SharedString> = state.account.as_ref().and_then(|a| {
             let who = if !a.email.is_empty() {
                 a.email.as_ref()
@@ -2069,7 +2096,7 @@ impl MainView {
         );
         let refresh_tooltip = format!("{} ({})", t!("folder.refresh"), shortcut_hint("R"));
         let hero_actions: Div = if !signed_in {
-            let requesting_code = busy && login_code.is_none();
+            let requesting_code = busy && login_prompt_now.is_none();
             actions()
                 .when(requesting_code, |bar| {
                     bar.child(
@@ -2178,9 +2205,9 @@ impl MainView {
             .p_4()
             .gap_4()
             .child(hero_body)
-            .children(self.render_code_box(
+            .children(self.render_login_box(
                 "sync-login-code-presence",
-                login_code,
+                login_prompt_now,
                 palette,
                 false,
                 window,

@@ -10,8 +10,8 @@
 //! - `anchor`                        → number of the last known change
 //! - `changes`  {anchor, limit?}     → {updated, deleted, anchor, more}
 //! - `status`                        → {signedIn, ready}
-//! - `login_begin` {client_id}       → {uri, code, expiresIn}: code to type in the browser
-//! - `login_finish`                  → waits for the confirmation (network, up to 15 min); {owner, kind}
+//! - `login_begin` {client_id, scopes?, mode?} → {uri, code, expiresIn, mode}: PKCE browser URL (or device code fallback)
+//! - `login_finish`                  → waits for the confirmation (network, up to 10-15 min); {owner, kind}
 //! - `progress`                      → {reading}: items received by the read in progress, 0 when idle
 //! - `refresh`  {min_interval?}      → reads the delta feed (network); {pages, upserted, deleted, anchor},
 //!   or {skipped: true} if a read happened less than `min_interval` seconds ago
@@ -44,16 +44,22 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use bd_auth::{Authenticator, DeviceCode, DEFAULT_SCOPES, SHAREPOINT_SCOPES};
+pub use bd_auth::SHAREPOINT_SCOPES;
+use bd_auth::{Authenticator, BrowserLogin, DeviceCode, DEFAULT_SCOPES};
 use bd_graph::{GraphClient, RemoteDrive};
 use bd_provider::{Item, Provider, ProviderError};
 use bd_store::Store;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
+enum PendingLoginFlow {
+    Browser(BrowserLogin),
+    Device(DeviceCode),
+}
+
 struct PendingLogin {
     client_id: String,
-    code: DeviceCode,
+    flow: PendingLoginFlow,
     cancel: Arc<AtomicBool>,
 }
 
@@ -178,6 +184,8 @@ enum Request {
         client_id: String,
         #[serde(default)]
         scopes: Option<String>,
+        #[serde(default)]
+        mode: Option<String>,
     },
     #[serde(rename = "login_finish")]
     LoginFinish,
@@ -369,7 +377,11 @@ impl Bridge {
                 let _ = std::fs::remove_file(&self.refusals_path);
                 return Ok(Value::Null);
             }
-            Request::LoginBegin { client_id, scopes } => return self.login_begin(client_id, scopes),
+            Request::LoginBegin {
+                client_id,
+                scopes,
+                mode,
+            } => return self.login_begin(client_id, scopes, mode),
             Request::LoginFinish => return self.login_finish(),
             Request::LoginCancel => return self.login_cancel(),
             Request::Prefs => return Ok(json!(*prefs::sync(&self.data_dir))),
@@ -1035,14 +1047,48 @@ impl Bridge {
         json!(lines)
     }
 
-    fn login_begin(&self, client_id: String, scopes: Option<String>) -> Reply {
+    fn login_begin(&self, client_id: String, scopes: Option<String>, mode: Option<String>) -> Reply {
         let auth = &self.auth;
         let requested = scopes.as_deref().unwrap_or(DEFAULT_SCOPES);
-        let code = self
-            .runtime
-            .block_on(auth.begin_device_login(&client_id, requested))
-            .map_err(|e| Failure::new("network", e))?;
-        let reply = json!({ "uri": code.verification_uri, "code": code.user_code, "expiresIn": code.expires_in });
+        let force_device = mode.as_deref() == Some("device_code");
+        let (flow, reply) = if !force_device {
+            match self.runtime.block_on(auth.begin_browser_login(&client_id, requested)) {
+                Ok(login) => {
+                    let reply = json!({
+                        "uri": login.authorize_url,
+                        "code": "",
+                        "expiresIn": login.expires_in,
+                        "mode": "pkce",
+                    });
+                    (PendingLoginFlow::Browser(login), reply)
+                }
+                Err(_e) => {
+                    let code = self
+                        .runtime
+                        .block_on(auth.begin_device_login(&client_id, requested))
+                        .map_err(|e| Failure::new("network", e))?;
+                    let reply = json!({
+                        "uri": code.verification_uri,
+                        "code": code.user_code,
+                        "expiresIn": code.expires_in,
+                        "mode": "device_code",
+                    });
+                    (PendingLoginFlow::Device(code), reply)
+                }
+            }
+        } else {
+            let code = self
+                .runtime
+                .block_on(auth.begin_device_login(&client_id, requested))
+                .map_err(|e| Failure::new("network", e))?;
+            let reply = json!({
+                "uri": code.verification_uri,
+                "code": code.user_code,
+                "expiresIn": code.expires_in,
+                "mode": "device_code",
+            });
+            (PendingLoginFlow::Device(code), reply)
+        };
         let cancel = Arc::new(AtomicBool::new(false));
         if let Ok(mut active) = self.active_login_cancel.lock() {
             if let Some(prev) = active.take() {
@@ -1055,7 +1101,7 @@ impl Bridge {
             .map_err(|_| Failure::new("internal", "poisoned lock"))?;
         if let Some(prev) = pending.replace(PendingLogin {
             client_id,
-            code,
+            flow,
             cancel,
         }) {
             prev.cancel.store(true, Ordering::Relaxed);
@@ -1085,7 +1131,7 @@ impl Bridge {
             .take();
         let Some(PendingLogin {
             client_id,
-            code,
+            flow,
             cancel,
         }) = pending
         else {
@@ -1098,9 +1144,14 @@ impl Bridge {
             *active = Some(cancel.clone());
         }
         let auth = &self.auth;
-        let finished = self
-            .runtime
-            .block_on(auth.finish_device_login_cancellable(&client_id, &code, &cancel));
+        let finished = match flow {
+            PendingLoginFlow::Browser(login) => self
+                .runtime
+                .block_on(auth.finish_browser_login_cancellable(&client_id, login, &cancel)),
+            PendingLoginFlow::Device(code) => self
+                .runtime
+                .block_on(auth.finish_device_login_cancellable(&client_id, &code, &cancel)),
+        };
         if let Ok(mut active) = self.active_login_cancel.lock() {
             *active = None;
         }
@@ -1750,6 +1801,17 @@ mod tests {
             json!({"signedIn": false, "ready": false})
         );
         assert_eq!(ask(&b, json!({"op": "root"}))["code"], "not_signed_in");
+        assert_eq!(ask(&b, json!({"op": "login_finish"}))["code"], "bad_request");
+
+        // PKCE browser login begins with least-privilege Files.ReadWrite (not .All) and can be cancelled.
+        let begin = ask(&b, json!({"op": "login_begin", "client_id": "cid-demo"}))["ok"].clone();
+        assert_eq!(begin["mode"], "pkce");
+        assert_eq!(begin["code"], "");
+        let uri = begin["uri"].as_str().unwrap();
+        assert!(uri.contains("code_challenge_method=S256"), "{uri}");
+        assert!(uri.contains("Files.ReadWrite+User.Read+offline_access") || uri.contains("Files.ReadWrite%20User.Read%20offline_access"), "{uri}");
+        assert!(!uri.contains("Files.ReadWrite.All"), "{uri}");
+        assert_eq!(ask(&b, json!({"op": "login_cancel"}))["ok"], Value::Null);
         assert_eq!(ask(&b, json!({"op": "login_finish"}))["code"], "bad_request");
     }
 

@@ -1,23 +1,33 @@
 //! Microsoft identity platform authentication for a public application
 //! (no secret), personal and work accounts through the `common` endpoint.
 //!
-//! Prototype: device code flow only, and a token cache in a file with
-//! restricted permissions. The target is PKCE + loopback and the OS keychain.
+//! Supports OAuth 2.0 Authorization Code flow with PKCE over a loopback
+//! listener (`http://localhost:<port>`) as the primary sign-in method, with
+//! device code flow kept as a fallback for headless or restricted environments.
 
 use std::fmt;
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine as _;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Mutex;
+use url::Url;
 
 pub const DEFAULT_AUTHORITY: &str = "https://login.microsoftonline.com/common/oauth2/v2.0";
 
-/// `Sites.ReadWrite.All` does not exist for personal accounts: it is only
-/// requested when a SharePoint library is added.
-pub const DEFAULT_SCOPES: &str = "Files.ReadWrite.All User.Read offline_access";
+/// `Files.ReadWrite` covers the signed-in user's own OneDrive (`/me/drive`)
+/// without triggering Entra ID's default admin-consent block on `.All` scopes.
+/// `Files.ReadWrite.All` and `Sites.ReadWrite.All` are only requested
+/// incrementally when a SharePoint library is added.
+pub const DEFAULT_SCOPES: &str = "Files.ReadWrite User.Read offline_access";
 /// Scopes required for work/school accounts accessing SharePoint libraries.
 pub const SHAREPOINT_SCOPES: &str = "Files.ReadWrite.All Sites.ReadWrite.All User.Read offline_access";
 
@@ -35,6 +45,8 @@ pub enum AuthError {
     Transient { status: u16, description: String },
     #[error("the sign-in code expired before it was confirmed")]
     DeviceCodeExpired,
+    #[error("sign-in timed out before it was completed")]
+    LoginExpired,
     #[error("sign-in was cancelled")]
     Cancelled,
     #[error("no account signed in: run `betterdrive login`")]
@@ -106,6 +118,44 @@ impl fmt::Debug for DeviceCode {
             .field("interval", &self.interval)
             .finish()
     }
+}
+
+/// Active OAuth 2.0 Authorization Code + PKCE sign-in waiting on a loopback callback.
+pub struct BrowserLogin {
+    pub authorize_url: String,
+    pub redirect_uri: String,
+    pub expires_in: u64,
+    code_verifier: String,
+    state: String,
+    scopes: String,
+    listeners: Vec<TcpListener>,
+}
+
+impl fmt::Debug for BrowserLogin {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BrowserLogin")
+            .field("authorize_url", &self.authorize_url)
+            .field("redirect_uri", &self.redirect_uri)
+            .field("expires_in", &self.expires_in)
+            .field("code_verifier", &"<redacted>")
+            .field("state", &"<redacted>")
+            .field("scopes", &self.scopes)
+            .finish()
+    }
+}
+
+const BROWSER_LOGIN_TIMEOUT_SECS: u64 = 600;
+
+fn random_b64url(len: usize) -> Result<String> {
+    let mut buf = vec![0u8; len];
+    getrandom::getrandom(&mut buf)
+        .map_err(|e| std::io::Error::other(format!("OS randomness unavailable: {e}")))?;
+    Ok(URL_SAFE_NO_PAD.encode(&buf))
+}
+
+fn pkce_challenge(verifier: &str) -> String {
+    let digest = Sha256::digest(verifier.as_bytes());
+    URL_SAFE_NO_PAD.encode(digest)
 }
 
 fn default_interval() -> u64 {
@@ -230,6 +280,138 @@ impl Authenticator {
         })
     }
 
+    /// Step 1 of the PKCE + loopback flow: binds a local callback port and builds
+    /// the Microsoft authorization URL to open in the user's system browser.
+    pub async fn begin_browser_login(&self, client_id: &str, scopes: &str) -> Result<BrowserLogin> {
+        let code_verifier = random_b64url(32)?;
+        let code_challenge = pkce_challenge(&code_verifier);
+        let state = random_b64url(16)?;
+
+        let v4 = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).await?;
+        let port = v4.local_addr()?.port();
+        let mut listeners = vec![v4];
+        // Also bind IPv6 loopback on the same port when available so browsers
+        // resolving `localhost` to `::1` connect without fallback delay.
+        if let Ok(v6) = TcpListener::bind(SocketAddr::from((Ipv6Addr::LOCALHOST, port))).await {
+            listeners.push(v6);
+        }
+
+        let redirect_uri = format!("http://localhost:{port}");
+        let mut url = Url::parse(&format!("{}/authorize", self.authority))
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+        url.query_pairs_mut()
+            .append_pair("client_id", client_id)
+            .append_pair("response_type", "code")
+            .append_pair("redirect_uri", &redirect_uri)
+            .append_pair("response_mode", "query")
+            .append_pair("scope", scopes)
+            .append_pair("state", &state)
+            .append_pair("code_challenge", &code_challenge)
+            .append_pair("code_challenge_method", "S256")
+            .append_pair("prompt", "select_account");
+
+        Ok(BrowserLogin {
+            authorize_url: url.into(),
+            redirect_uri,
+            expires_in: BROWSER_LOGIN_TIMEOUT_SECS,
+            code_verifier,
+            state,
+            scopes: scopes.to_owned(),
+            listeners,
+        })
+    }
+
+    /// Step 2 of the PKCE + loopback flow: waits for the browser redirect and
+    /// exchanges the authorization code for tokens.
+    pub async fn finish_browser_login(&self, client_id: &str, login: BrowserLogin) -> Result<()> {
+        let never = AtomicBool::new(false);
+        self.finish_browser_login_cancellable(client_id, login, &never).await
+    }
+
+    /// Step 2 (cancellable): waits on the loopback listener until Microsoft redirects
+    /// back, the timeout elapses, or `cancel` becomes `true`.
+    pub async fn finish_browser_login_cancellable(
+        &self,
+        client_id: &str,
+        login: BrowserLogin,
+        cancel: &AtomicBool,
+    ) -> Result<()> {
+        let deadline = now_unix().saturating_add(login.expires_in);
+        let auth_code = loop {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(AuthError::Cancelled);
+            }
+            if now_unix() > deadline {
+                return Err(AuthError::LoginExpired);
+            }
+            let accepted = tokio::time::timeout(
+                Duration::from_millis(250),
+                accept_any(&login.listeners),
+            )
+            .await;
+            let mut stream = match accepted {
+                Ok(Ok(stream)) => stream,
+                Ok(Err(e)) => return Err(e.into()),
+                Err(_) => continue,
+            };
+            match handle_loopback_request(&mut stream, &login.state).await {
+                CallbackOutcome::Code(code) => break code,
+                CallbackOutcome::Rejected { code, description } => {
+                    return Err(AuthError::Rejected { code, description });
+                }
+                CallbackOutcome::Ignore => continue,
+            }
+        };
+
+        if cancel.load(Ordering::Relaxed) {
+            return Err(AuthError::Cancelled);
+        }
+
+        let resp = self
+            .http
+            .post(format!("{}/token", self.authority))
+            .form(&[
+                ("grant_type", "authorization_code"),
+                ("client_id", client_id),
+                ("code", auth_code.as_str()),
+                ("redirect_uri", login.redirect_uri.as_str()),
+                ("code_verifier", login.code_verifier.as_str()),
+                ("scope", login.scopes.as_str()),
+            ])
+            .send()
+            .await?;
+        let tok: TokenResponse = Self::parse(resp).await?;
+        if cancel.load(Ordering::Relaxed) {
+            return Err(AuthError::Cancelled);
+        }
+        self.persist_token(client_id, tok).await
+    }
+
+    async fn persist_token(&self, client_id: &str, tok: TokenResponse) -> Result<()> {
+        let refresh = tok.refresh_token.clone().ok_or_else(|| AuthError::Rejected {
+            code: "no_refresh_token".into(),
+            description: "the offline_access scope was not granted".into(),
+        })?;
+        let expires_at = now_unix().saturating_add(tok.expires_in);
+        let stored = StoredToken {
+            client_id: client_id.to_owned(),
+            refresh_token: refresh,
+            scopes: tok.scope.clone(),
+            access_token: Some(tok.access_token.clone()),
+            access_expires_at: Some(expires_at),
+        };
+        let lock_path = self.cache_path.clone();
+        let _file_lock = tokio::task::spawn_blocking(move || lock_token_file(&lock_path))
+            .await
+            .map_err(std::io::Error::other)??;
+        self.save(&stored)?;
+        self.set_cached(Some(Cached {
+            access_token: tok.access_token,
+            expires_at,
+        }));
+        Ok(())
+    }
+
     /// Step 1 of the device code flow: get the code to show the user.
     pub async fn begin_device_login(&self, client_id: &str, scopes: &str) -> Result<DeviceCode> {
         let resp = self
@@ -288,27 +470,7 @@ impl Authenticator {
                     if cancel.load(Ordering::Relaxed) {
                         return Err(AuthError::Cancelled);
                     }
-                    let refresh = tok.refresh_token.clone().ok_or_else(|| AuthError::Rejected {
-                        code: "no_refresh_token".into(),
-                        description: "the offline_access scope was not granted".into(),
-                    })?;
-                    let expires_at = now_unix().saturating_add(tok.expires_in);
-                    let stored = StoredToken {
-                        client_id: client_id.to_owned(),
-                        refresh_token: refresh,
-                        scopes: tok.scope.clone(),
-                        access_token: Some(tok.access_token.clone()),
-                        access_expires_at: Some(expires_at),
-                    };
-                    let lock_path = self.cache_path.clone();
-                    let _file_lock = tokio::task::spawn_blocking(move || lock_token_file(&lock_path))
-                        .await
-                        .map_err(std::io::Error::other)??;
-                    self.save(&stored)?;
-                    self.set_cached(Some(Cached {
-                        access_token: tok.access_token,
-                        expires_at,
-                    }));
+                    self.persist_token(client_id, tok).await?;
                     return Ok(());
                 }
                 Err(AuthError::Rejected { code, .. }) if code == "authorization_pending" => {}
@@ -547,4 +709,332 @@ impl TokenSource for StaticToken {
         Ok(self.0.clone())
     }
     async fn invalidate(&self) {}
+}
+
+enum CallbackOutcome {
+    Code(String),
+    Rejected { code: String, description: String },
+    Ignore,
+}
+
+async fn accept_any(listeners: &[TcpListener]) -> std::io::Result<TcpStream> {
+    match listeners {
+        [v4] => Ok(v4.accept().await?.0),
+        [v4, v6, ..] => tokio::select! {
+            r = v4.accept() => Ok(r?.0),
+            r = v6.accept() => Ok(r?.0),
+        },
+        [] => Err(std::io::Error::other("no loopback listener available")),
+    }
+}
+
+async fn handle_loopback_request(stream: &mut TcpStream, expected_state: &str) -> CallbackOutcome {
+    let mut buf = vec![0u8; 16 * 1024];
+    let mut filled = 0usize;
+    let read_result = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if filled >= buf.len() {
+                break;
+            }
+            let n = stream.read(&mut buf[filled..]).await?;
+            if n == 0 {
+                break;
+            }
+            filled += n;
+            if buf[..filled].windows(4).any(|w| w == b"\r\n\r\n") {
+                break;
+            }
+        }
+        Ok::<(), std::io::Error>(())
+    })
+    .await;
+    if read_result.is_err() || filled == 0 {
+        return CallbackOutcome::Ignore;
+    }
+
+    let request = String::from_utf8_lossy(&buf[..filled]);
+    let Some(first_line) = request.lines().next() else {
+        return CallbackOutcome::Ignore;
+    };
+    let mut parts = first_line.split_whitespace();
+    let method = parts.next().unwrap_or("");
+    let target = parts.next().unwrap_or("");
+    if method != "GET" || !target.starts_with('/') {
+        let _ = write_http_response(stream, "405 Method Not Allowed", "text/plain; charset=utf-8", "Method not allowed").await;
+        return CallbackOutcome::Ignore;
+    }
+
+    let Ok(parsed) = Url::parse(&format!("http://localhost{target}")) else {
+        let _ = write_http_response(stream, "400 Bad Request", "text/plain; charset=utf-8", "Invalid request").await;
+        return CallbackOutcome::Ignore;
+    };
+    if parsed.path() != "/" {
+        let _ = write_http_response(stream, "404 Not Found", "text/plain; charset=utf-8", "Not found").await;
+        return CallbackOutcome::Ignore;
+    }
+
+    let mut code = None;
+    let mut state = None;
+    let mut error = None;
+    let mut error_description = None;
+    for (k, v) in parsed.query_pairs() {
+        match k.as_ref() {
+            "code" => code = Some(v.into_owned()),
+            "state" => state = Some(v.into_owned()),
+            "error" => error = Some(v.into_owned()),
+            "error_description" => error_description = Some(v.into_owned()),
+            _ => {}
+        }
+    }
+
+    if state.as_deref() != Some(expected_state) {
+        let _ = write_http_response(
+            stream,
+            "400 Bad Request",
+            "text/html; charset=utf-8",
+            &callback_html(
+                "Sign-in mismatch",
+                "This sign-in response did not match an active BetterDrive request. You can close this tab and try again from BetterDrive.",
+                false,
+            ),
+        )
+        .await;
+        return CallbackOutcome::Ignore;
+    }
+
+    if let Some(err_code) = error {
+        let desc = error_description.unwrap_or_else(|| err_code.clone());
+        let _ = write_http_response(
+            stream,
+            "200 OK",
+            "text/html; charset=utf-8",
+            &callback_html(
+                "Sign-in was not completed",
+                &format!("Microsoft returned an error ({err_code}). You can close this tab and return to BetterDrive."),
+                false,
+            ),
+        )
+        .await;
+        return CallbackOutcome::Rejected {
+            code: err_code,
+            description: desc,
+        };
+    }
+
+    if let Some(auth_code) = code.filter(|c| !c.is_empty()) {
+        let _ = write_http_response(
+            stream,
+            "200 OK",
+            "text/html; charset=utf-8",
+            &callback_html(
+                "Signed in to BetterDrive",
+                "You can close this tab and return to BetterDrive.",
+                true,
+            ),
+        )
+        .await;
+        return CallbackOutcome::Code(auth_code);
+    }
+
+    let _ = write_http_response(
+        stream,
+        "400 Bad Request",
+        "text/html; charset=utf-8",
+        &callback_html(
+            "Sign-in incomplete",
+            "No authorization code was returned. You can close this tab and try again from BetterDrive.",
+            false,
+        ),
+    )
+    .await;
+    CallbackOutcome::Ignore
+}
+
+async fn write_http_response(stream: &mut TcpStream, status: &str, content_type: &str, body: &str) -> std::io::Result<()> {
+    let response = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: no-store\r\n\r\n{body}",
+        body.len()
+    );
+    stream.write_all(response.as_bytes()).await?;
+    stream.shutdown().await
+}
+
+fn escape_html(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
+fn callback_html(title: &str, message: &str, ok: bool) -> String {
+    let title = escape_html(title);
+    let message = escape_html(message);
+    let accent = if ok { "#16a34a" } else { "#dc2626" };
+    let symbol = if ok { "&#10003;" } else { "!" };
+    format!(
+        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">\
+         <meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\
+         <title>{title}</title><style>\
+         body{{margin:0;min-height:100vh;display:grid;place-items:center;\
+         font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;\
+         background:#f5f5f7;color:#111827}}\
+         @media(prefers-color-scheme:dark){{body{{background:#111318;color:#f3f4f6}}\
+         .card{{background:#1c1f26;border-color:#2d323e}}.msg{{color:#9ca3af}}}}\
+         .card{{max-width:420px;margin:24px;padding:32px;border-radius:14px;\
+         background:#fff;border:1px solid #e5e7eb;text-align:center;\
+         box-shadow:0 8px 24px rgba(0,0,0,.06)}}\
+         .badge{{width:44px;height:44px;margin:0 auto 16px;border-radius:999px;\
+         display:grid;place-items:center;font-size:22px;font-weight:700;\
+         color:#fff;background:{accent}}}\
+         h1{{margin:0 0 8px;font-size:19px;font-weight:600}}\
+         .msg{{margin:0;font-size:14px;line-height:1.5;color:#4b5563}}\
+         </style></head><body><div class=\"card\">\
+         <div class=\"badge\">{symbol}</div>\
+         <h1>{title}</h1><p class=\"msg\">{message}</p>\
+         </div></body></html>"
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_scopes_avoid_admin_only_all_scopes() {
+        let scopes: Vec<&str> = DEFAULT_SCOPES.split_whitespace().collect();
+        assert!(scopes.contains(&"Files.ReadWrite"));
+        assert!(scopes.contains(&"User.Read"));
+        assert!(scopes.contains(&"offline_access"));
+        assert!(!scopes.contains(&"Files.ReadWrite.All"));
+        assert!(!scopes.contains(&"Sites.ReadWrite.All"));
+    }
+
+    #[test]
+    fn pkce_challenge_matches_rfc7636_vector() {
+        // RFC 7636 Appendix B test vector.
+        let verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
+        assert_eq!(
+            pkce_challenge(verifier),
+            "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+        );
+    }
+
+    #[tokio::test]
+    async fn browser_login_pkce_loopback_round_trip() {
+        // Start a mock OAuth token server on localhost.
+        let token_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let token_port = token_listener.local_addr().unwrap().port();
+        let captured = std::sync::Arc::new(tokio::sync::Mutex::new(String::new()));
+        let captured_srv = captured.clone();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = token_listener.accept().await.unwrap();
+            let mut req = vec![0u8; 8192];
+            let n = sock.read(&mut req).await.unwrap();
+            let text = String::from_utf8_lossy(&req[..n]).into_owned();
+            *captured_srv.lock().await = text;
+            let body = r#"{"access_token":"acc-123","refresh_token":"ref-456","expires_in":3600,"scope":"Files.ReadWrite User.Read offline_access"}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+        });
+
+        let cache = std::env::temp_dir().join(format!("bd-auth-pkce-test-{}.json", std::process::id()));
+        let _ = std::fs::remove_file(&cache);
+        let auth = Authenticator::with_authority(&cache, &format!("http://127.0.0.1:{token_port}"));
+        let login = auth.begin_browser_login("cid-test", DEFAULT_SCOPES).await.unwrap();
+
+        let parsed = Url::parse(&login.authorize_url).unwrap();
+        let params: std::collections::HashMap<String, String> = parsed
+            .query_pairs()
+            .map(|(k, v)| (k.into_owned(), v.into_owned()))
+            .collect();
+        assert_eq!(params.get("client_id").map(String::as_str), Some("cid-test"));
+        assert_eq!(params.get("response_type").map(String::as_str), Some("code"));
+        assert_eq!(params.get("code_challenge_method").map(String::as_str), Some("S256"));
+        assert_eq!(
+            params.get("code_challenge").map(String::as_str),
+            Some(pkce_challenge(&login.code_verifier).as_str())
+        );
+        assert_eq!(params.get("scope").map(String::as_str), Some(DEFAULT_SCOPES));
+        let state = params.get("state").unwrap().clone();
+        let redirect_uri = login.redirect_uri.clone();
+        let port = Url::parse(&redirect_uri).unwrap().port().unwrap();
+
+        let client_task = tokio::spawn(async move {
+            // 1. Browser fetches /favicon.ico first — must be ignored.
+            let mut fav = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+            fav.write_all(b"GET /favicon.ico HTTP/1.1\r\nHost: localhost\r\n\r\n").await.unwrap();
+            let mut sink = Vec::new();
+            let _ = fav.read_to_end(&mut sink).await;
+            assert!(String::from_utf8_lossy(&sink).starts_with("HTTP/1.1 404"));
+
+            // 2. Stray request with wrong state — must be ignored.
+            let mut bad = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+            bad.write_all(b"GET /?code=evil&state=wrong HTTP/1.1\r\nHost: localhost\r\n\r\n").await.unwrap();
+            sink.clear();
+            let _ = bad.read_to_end(&mut sink).await;
+            assert!(String::from_utf8_lossy(&sink).starts_with("HTTP/1.1 400"));
+
+            // 3. Valid callback from Microsoft.
+            let mut ok = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+            let req = format!("GET /?code=auth-code-789&state={state} HTTP/1.1\r\nHost: localhost\r\n\r\n");
+            ok.write_all(req.as_bytes()).await.unwrap();
+            sink.clear();
+            let _ = ok.read_to_end(&mut sink).await;
+            let reply = String::from_utf8_lossy(&sink);
+            assert!(reply.starts_with("HTTP/1.1 200 OK"));
+            assert!(reply.contains("Signed in to BetterDrive"));
+        });
+
+        auth.finish_browser_login("cid-test", login).await.unwrap();
+        client_task.await.unwrap();
+        server.await.unwrap();
+
+        let token_req = captured.lock().await.clone();
+        assert!(token_req.contains("grant_type=authorization_code"));
+        assert!(token_req.contains("code=auth-code-789"));
+        assert!(token_req.contains("code_verifier="));
+        assert_eq!(auth.access_token().await.unwrap(), "acc-123");
+
+        let _ = std::fs::remove_file(&cache);
+        let _ = std::fs::remove_file(lock_file_path(&cache));
+    }
+
+    #[tokio::test]
+    async fn browser_login_surfaces_oauth_error_from_callback() {
+        let cache = std::env::temp_dir().join(format!("bd-auth-pkce-err-{}.json", std::process::id()));
+        let auth = Authenticator::with_authority(&cache, "http://127.0.0.1:1");
+        let login = auth.begin_browser_login("cid-test", DEFAULT_SCOPES).await.unwrap();
+        let state = Url::parse(&login.authorize_url)
+            .unwrap()
+            .query_pairs()
+            .find(|(k, _)| k == "state")
+            .unwrap()
+            .1
+            .into_owned();
+        let port = Url::parse(&login.redirect_uri).unwrap().port().unwrap();
+
+        let client_task = tokio::spawn(async move {
+            let mut s = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+            let req = format!(
+                "GET /?error=access_denied&error_description=Admin+approval+required&state={state} HTTP/1.1\r\nHost: localhost\r\n\r\n"
+            );
+            s.write_all(req.as_bytes()).await.unwrap();
+            let mut sink = Vec::new();
+            let _ = s.read_to_end(&mut sink).await;
+            assert!(String::from_utf8_lossy(&sink).contains("access_denied"));
+        });
+
+        let err = auth.finish_browser_login("cid-test", login).await.unwrap_err();
+        client_task.await.unwrap();
+        match err {
+            AuthError::Rejected { code, description } => {
+                assert_eq!(code, "access_denied");
+                assert!(description.contains("Admin approval required"));
+            }
+            other => panic!("expected Rejected, got {other:?}"),
+        }
+    }
 }

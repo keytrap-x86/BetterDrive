@@ -329,14 +329,27 @@ pub struct AppState {
     shared_dir: Option<std::path::PathBuf>,
 }
 
-/// Calls the engine and returns the value of `ok`.
-pub(crate) fn call(bridge: &Bridge, op: &str, mut params: Value) -> Result<Value, String> {
+/// Calls the engine and returns the value of `ok`, or `(code, message)` on failure.
+pub(crate) fn call_detailed(bridge: &Bridge, op: &str, mut params: Value) -> Result<Value, (String, String)> {
     params["op"] = json!(op);
-    let reply: Value = serde_json::from_str(&bridge.call(&params.to_string())).map_err(|e| e.to_string())?;
+    let reply: Value = serde_json::from_str(&bridge.call(&params.to_string()))
+        .map_err(|e| ("internal".to_owned(), e.to_string()))?;
     match reply.get("error").and_then(Value::as_str) {
-        Some(message) => Err(message.to_string()),
+        Some(message) => {
+            let code = reply
+                .get("code")
+                .and_then(Value::as_str)
+                .unwrap_or("internal")
+                .to_owned();
+            Err((code, message.to_string()))
+        }
         None => Ok(reply.get("ok").cloned().unwrap_or(Value::Null)),
     }
+}
+
+/// Calls the engine and returns the value of `ok`.
+pub(crate) fn call(bridge: &Bridge, op: &str, params: Value) -> Result<Value, String> {
+    call_detailed(bridge, op, params).map_err(|(_, message)| message)
 }
 
 fn engine(bridge: Option<Arc<Bridge>>) -> Result<Arc<Bridge>, String> {
@@ -1217,9 +1230,9 @@ impl AppState {
         .detach();
     }
 
-    /// Cancels an in-progress device-code sign-in so the user is never stuck waiting.
+    /// Cancels an in-progress sign-in so the user is never stuck waiting.
     pub fn cancel_sign_in(&mut self, cx: &mut Context<Self>) {
-        if self.login_code.is_none() && !self.busy {
+        if self.login_code.is_none() && self.login_uri.is_none() && !self.busy {
             return;
         }
         self.login_gen = self.login_gen.wrapping_add(1);
@@ -1253,8 +1266,13 @@ impl AppState {
         cx.open_url(uri);
     }
 
-    /// Device-code sign-in: the Microsoft page opens and the person types the code shown.
+    /// Browser PKCE sign-in (falling back to device code if loopback binding is unavailable).
     pub fn sign_in(&mut self, cx: &mut Context<Self>) {
+        self.sign_in_with_scopes(None, cx);
+    }
+
+    /// Sign-in requesting optional custom OAuth scopes (e.g. incremental SharePoint consent).
+    pub fn sign_in_with_scopes(&mut self, scopes: Option<&str>, cx: &mut Context<Self>) {
         let client_id = self.host.client_id();
         let Some(bridge) = self.bridge.clone() else {
             return;
@@ -1275,10 +1293,15 @@ impl AppState {
         self.status = Status::info(t!("status.requesting_code"));
         cx.notify();
         let host = self.host.clone();
+        let scopes = scopes.map(str::to_owned);
         cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
             let engine = bridge.clone();
+            let mut params = json!({ "client_id": client_id });
+            if let Some(s) = scopes {
+                params["scopes"] = json!(s);
+            }
             let begin = cx
-                .background_spawn(async move { call(&engine, "login_begin", json!({ "client_id": client_id })) })
+                .background_spawn(async move { call(&engine, "login_begin", params) })
                 .await;
             let outcome: Result<Option<(u64, u64)>, String> = match begin {
                 Err(e) => Err(e),
@@ -1290,13 +1313,20 @@ impl AppState {
                             if this.login_gen != gen {
                                 return false;
                             }
-                            cx.write_to_clipboard(ClipboardItem::new_string(code.clone()));
+                            if !code.is_empty() {
+                                cx.write_to_clipboard(ClipboardItem::new_string(code.clone()));
+                            }
                             if !uri.is_empty() {
                                 cx.open_url(&uri);
                             }
-                            this.login_code = Some(code.clone().into());
                             this.login_uri = (!uri.is_empty()).then(|| uri.into());
-                            this.status = Status::info(t!("status.enter_code", code = code));
+                            if !code.is_empty() {
+                                this.login_code = Some(code.clone().into());
+                                this.status = Status::info(t!("status.enter_code", code = code));
+                            } else {
+                                this.login_code = None;
+                                this.status = Status::info(t!("status.waiting_browser"));
+                            }
                             cx.notify();
                             true
                         })
