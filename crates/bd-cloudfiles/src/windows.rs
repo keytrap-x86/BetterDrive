@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use cloud_filter::error::{CResult, CloudErrorKind};
 use cloud_filter::filter::{info, ticket, Request, StateWatchEvent, SyncFilter};
 use cloud_filter::metadata::Metadata;
-use cloud_filter::placeholder::{ConvertOptions, Placeholder, UpdateOptions};
+use cloud_filter::placeholder::{ConvertOptions, PinOptions, PinState, Placeholder, UpdateOptions};
 use cloud_filter::placeholder_create_info::PlaceholderCreateInfo;
 use cloud_filter::root::{
     Connection, HydrationType, PopulationType, SecurityId, Session, SyncRootId, SyncRootIdBuilder, SyncRootInfo,
@@ -24,6 +24,10 @@ const REPEAT: std::time::Duration = std::time::Duration::from_secs(2);
 const FILE_ATTRIBUTE_RECALL_ON_OPEN: u32 = 0x0004_0000;
 /// Set on a file the user marked "Always keep on this device".
 const FILE_ATTRIBUTE_PINNED: u32 = 0x0008_0000;
+/// Set on a file or folder the user marked "Free up space".
+const FILE_ATTRIBUTE_UNPINNED: u32 = 0x0010_0000;
+/// Set on a file whose bytes are currently cloud-only (dehydrated).
+const FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS: u32 = 0x0040_0000;
 /// `ERROR_FILE_EXISTS` and `ERROR_ALREADY_EXISTS`, as HRESULTs.
 const ALREADY_THERE: [u32; 2] = [0x8007_0050, 0x8007_00B7];
 
@@ -426,7 +430,7 @@ fn free_file(path: &Path) -> Option<u64> {
         return None;
     }
     let blob = info.blob().to_vec();
-    Placeholder::options()
+    let freed = Placeholder::options()
         .exclusive()
         .write_access()
         .open(path)
@@ -436,10 +440,18 @@ fn free_file(path: &Path) -> Option<u64> {
                 .dehydrate()
                 .mark_in_sync()
                 .update_if_in_sync();
-            placeholder.update(options, None).map(|_| ())
+            placeholder.update(options, None)?;
+            let _ = placeholder.mark_pin(PinState::Unspecified, PinOptions::default());
+            Ok(())
         })
         .ok()
-        .map(|()| on_disk)
+        .map(|()| on_disk);
+    if freed.is_some() {
+        if let Some(parent) = path.parent() {
+            tell_shell(parent.to_owned());
+        }
+    }
+    freed
 }
 
 /// Removes an item that is gone from the source, keeping anything that only
@@ -751,13 +763,21 @@ impl Filter {
                     continue;
                 }
                 let mark = mark_at(&path);
+                let attrs = std::fs::symlink_metadata(&path)
+                    .map(|m| m.file_attributes())
+                    .unwrap_or(0);
                 if ft.is_dir() {
-                    if mark.is_none() {
-                        found.push(path);
-                    } else if listed(&path) {
+                    if mark.is_none() || attrs & FILE_ATTRIBUTE_UNPINNED != 0 {
+                        found.push(path.clone());
+                    }
+                    if mark.is_some() && listed(&path) {
                         stack.push(path);
                     }
-                } else if mark.is_none() || (!in_sync(&path) && !unmodified(&path)) {
+                } else if mark.is_none()
+                    || (!in_sync(&path) && !unmodified(&path))
+                    || attrs & FILE_ATTRIBUTE_UNPINNED != 0
+                    || (attrs & FILE_ATTRIBUTE_PINNED != 0 && attrs & FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS != 0)
+                {
                     found.push(path);
                 }
             }
@@ -823,6 +843,33 @@ impl Filter {
         let known = found.as_deref().and_then(read_mark);
         if meta.is_dir() {
             if known.is_some() {
+                if let Some(info) = Placeholder::open(path).ok().and_then(|p| p.info().ok().flatten()) {
+                    match info.pin_state() {
+                        PinState::Unpinned => {
+                            if listed(path) {
+                                if let Ok(children) = std::fs::read_dir(path) {
+                                    queue.extend(children.flatten().map(|child| child.path()));
+                                }
+                            }
+                            let _ = Placeholder::options()
+                                .write_access()
+                                .open(path)
+                                .and_then(|mut p| p.mark_pin(PinState::Unspecified, PinOptions::default()).map(|_| ()));
+                            tell_shell(path.to_owned());
+                            if let Some(parent) = path.parent() {
+                                tell_shell(parent.to_owned());
+                            }
+                        }
+                        PinState::Pinned => {
+                            if listed(path) {
+                                if let Ok(children) = std::fs::read_dir(path) {
+                                    queue.extend(children.flatten().map(|child| child.path()));
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
                 return Outcome::Nothing;
             }
             let Some(parent_id) = path.parent().and_then(|p| self.folder_id(p)) else {
@@ -950,12 +997,12 @@ impl Filter {
                 let info = Placeholder::open(path).ok().and_then(|p| p.info().ok().flatten());
                 let Some(info) = info else { return Outcome::Nothing };
                 if info.is_in_sync() {
-                    return Outcome::Nothing;
+                    return self.apply_pin_intent(path, &meta, &info);
                 }
                 if info.modified_data_size() == 0 {
-                    // Marked as changed by a rename or an attribute: no byte differs.
+                    // Marked as changed by a rename or an attribute (including pin/unpin): no byte differs.
                     let _ = with_mark(path, |p| p.mark_in_sync(true, None).map(|_| ()));
-                    return Outcome::Nothing;
+                    return self.apply_pin_intent(path, &meta, &info);
                 }
                 if busy(path) {
                     return Outcome::Wait;
@@ -992,6 +1039,58 @@ impl Filter {
                     }
                 }
             }
+        }
+    }
+
+    /// Honors Explorer's "Free up space" (`PinState::Unpinned`) and "Always keep
+    /// on this device" (`PinState::Pinned`) requests on an in-sync file placeholder.
+    fn apply_pin_intent(
+        &self,
+        path: &Path,
+        meta: &std::fs::Metadata,
+        info: &cloud_filter::placeholder::PlaceholderInfo,
+    ) -> Outcome {
+        match info.pin_state() {
+            PinState::Unpinned => {
+                let on_disk = info.on_disk_data_size().max(0) as u64;
+                if on_disk > 0 {
+                    if busy(path) {
+                        return Outcome::Wait;
+                    }
+                    if free_file(path).is_none() {
+                        self.note(format!("dehydrating {}: file could not be freed", path.display()));
+                    }
+                } else {
+                    let _ = with_mark(path, |p| {
+                        p.mark_pin(PinState::Unspecified, PinOptions::default()).map(|_| ())
+                    });
+                    if let Some(parent) = path.parent() {
+                        tell_shell(parent.to_owned());
+                    }
+                }
+                Outcome::Nothing
+            }
+            PinState::Pinned => {
+                let on_disk = info.on_disk_data_size().max(0) as u64;
+                if meta.len() > 0 && on_disk < meta.len() {
+                    let hydrated = std::fs::File::open(path)
+                        .map_err(|e| e.to_string())
+                        .and_then(|file| {
+                            let mut placeholder = Placeholder::from(file);
+                            placeholder.hydrate(..).map_err(|e| e.to_string())
+                        });
+                    match hydrated {
+                        Ok(()) => {
+                            if let Some(parent) = path.parent() {
+                                tell_shell(parent.to_owned());
+                            }
+                        }
+                        Err(e) => self.note(format!("hydrating {}: {e}", path.display())),
+                    }
+                }
+                Outcome::Nothing
+            }
+            _ => Outcome::Nothing,
         }
     }
 
@@ -1188,6 +1287,14 @@ impl SyncFilter for Filter {
             let _ = ticket.report_progress(total, offset + len - range.start);
         }
         Ok(())
+    }
+
+    fn dehydrate(&self, request: Request, ticket: ticket::Dehydrate, _info: info::Dehydrate) -> CResult<()> {
+        if in_sync(&request.path()) {
+            ticket.pass().map_err(|_| CloudErrorKind::Unsuccessful)
+        } else {
+            Err(CloudErrorKind::NotInSync)
+        }
     }
 
     fn delete(&self, request: Request, ticket: ticket::Delete, info: info::Delete) -> CResult<()> {

@@ -31,7 +31,7 @@ use futures::StreamExt as _;
 use gpui_kit::component::{Theme, ThemeMode, TitleBar};
 use gpui_kit::{
     actions, px, rgb, size, AnyWindowHandle, App, AppContext as _, AssetSource, AsyncApp, Bounds, Entity, Global,
-    KeyBinding, Menu, MenuItem, SharedString, Window, WindowBounds, WindowOptions,
+    KeyBinding, Menu, MenuItem, QuitMode, SharedString, Window, WindowBounds, WindowOptions,
 };
 use rust_i18n::t;
 
@@ -334,6 +334,9 @@ pub fn run(host: Arc<dyn Host>, demo: bool) {
     app.on_reopen(show_window);
     app.run(move |cx| {
         gpui_kit::init(cx);
+        // Stay alive in the system tray / menu bar when the main window is closed;
+        // `on_window_closed` below explicitly quits when `host.quit_on_close()` is true.
+        cx.set_quit_mode(QuitMode::Explicit);
         let accounts = cx.new(|cx| {
             if demo {
                 Accounts::demo(host.clone(), cx)
@@ -403,6 +406,7 @@ pub fn run(host: Arc<dyn Host>, demo: bool) {
         let closing = host.clone();
         cx.on_window_closed(move |cx, _| {
             if cx.windows().is_empty() {
+                cx.global_mut::<Shell>().window = None;
                 closing.set_window_visible(false);
             }
             // Asked each time: on Linux it depends on the desktop having a tray.

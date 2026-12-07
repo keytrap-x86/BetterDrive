@@ -3,6 +3,12 @@
 What changed in each version of BetterDrive. The release notes on GitHub are
 taken from this file.
 
+## [0.3.4]
+
+### Fixed
+- **Stay in system tray when closing the main window**: Set GPUI's `QuitMode::Explicit` so closing the main window on Windows and Linux (with a tray icon) hides BetterDrive to the system tray instead of quitting the app, while still allowing *Quit BetterDrive* from the tray or `Ctrl+Q` to exit cleanly.
+- **Windows File Explorer "Free up space" & "Always keep on this device"**: Honor `PinState::Unpinned` (dehydrating files/folders, clearing the pending pin state, and notifying Explorer) and `PinState::Pinned` (hydrating cloud-only files via `CfHydratePlaceholder`), implement the `SyncFilter::dehydrate` callback, and recover already-pending items on startup so files no longer remain stuck on *Sync pending*.
+
 ## [0.3.3]
 
 ### Fixed
