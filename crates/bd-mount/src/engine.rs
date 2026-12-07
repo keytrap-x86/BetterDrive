@@ -676,6 +676,10 @@ async fn serve(
     // The folder may be behind if OneDrive changed while nothing was serving it.
     let mut refresh = true;
     #[cfg(windows)]
+    let mut force_refresh = true;
+    #[cfg(windows)]
+    let mut last_reconciled_anchor: Option<i64> = None;
+    #[cfg(windows)]
     let mut retry_skipped_at: Option<u32> = None;
     let mut ticks = tokio::time::interval(TICK);
     ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -693,6 +697,10 @@ async fn serve(
         let now = bd_ffi::prefs::sync(&config.data_dir);
         if now.hidden_folders != prefs.hidden_folders || now.paused != prefs.paused {
             refresh = true;
+            #[cfg(windows)]
+            {
+                force_refresh = true;
+            }
         }
         prefs = now;
         if prefs.paused {
@@ -713,10 +721,18 @@ async fn serve(
         #[cfg(windows)]
         {
             let skipped_due = retry_skipped_at.is_some_and(|at| tick >= at);
-            if !refresh && !mounted.is_stale() && !skipped_due {
+            let stale = mounted.is_stale();
+            if !refresh && !stale && !skipped_due && !force_refresh {
+                continue;
+            }
+            let current_anchor = updates.change_anchor(drive_id).ok();
+            // Skip redundant full folder walks when a nudge fired with no new remote changes.
+            if !force_refresh && !stale && !skipped_due && current_anchor.is_some() && current_anchor == last_reconciled_anchor {
+                refresh = false;
                 continue;
             }
             refresh = false;
+            force_refresh = false;
             retry_skipped_at = None;
             // The refresh walks the folder: keep it off the async threads.
             match tokio::task::block_in_place(|| mounted.refresh()) {
@@ -724,6 +740,8 @@ async fn serve(
                     if done.skipped > 0 {
                         // Retry skipped (e.g. temporarily in-use) items in ~30 s.
                         retry_skipped_at = Some(tick + 15);
+                    } else if current_anchor.is_some() {
+                        last_reconciled_anchor = current_anchor;
                     }
                     if done != Default::default() {
                         report(Event::Refreshed(done));

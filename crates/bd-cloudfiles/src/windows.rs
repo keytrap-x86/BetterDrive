@@ -118,13 +118,26 @@ impl Mount {
         let mut done = Refreshed::default();
         reconcile(&self.path, &filter.root_id, filter, &mut done)?;
         if done != Refreshed::default() {
+            let mut parts = Vec::new();
+            if done.created > 0 {
+                parts.push(format!("+{} created", done.created));
+            }
+            if done.updated > 0 {
+                parts.push(format!("~{} updated", done.updated));
+            }
+            if done.renamed > 0 {
+                parts.push(format!("{} renamed", done.renamed));
+            }
+            if done.removed > 0 {
+                parts.push(format!("-{} removed", done.removed));
+            }
+            if done.skipped > 0 {
+                parts.push(format!("{} skipped", done.skipped));
+            }
             bd_activity::log_info(
                 "folder",
                 &filter.folder_label(),
-                format!(
-                    "Refreshed folder: +{} created, ~{} updated, {} renamed, -{} removed, {} skipped",
-                    done.created, done.updated, done.renamed, done.removed, done.skipped
-                ),
+                format!("Refreshed folder: {}", parts.join(", ")),
             );
         }
         Ok(done)
@@ -342,11 +355,28 @@ pub fn unregister(presentation: &Presentation) -> Result<(), Error> {
     Ok(())
 }
 
-/// Has Windows already asked for this folder's content?
+/// Has Windows already populated this folder's children?
+///
+/// Checks `CF_PLACEHOLDER_STATE_PARTIAL` via `CfGetPlaceholderStateFromFileInfo`
+/// (with `PHCM_EXPOSE_PLACEHOLDERS`) in addition to `FILE_ATTRIBUTE_RECALL_ON_OPEN`,
+/// because Windows marks unpopulated directory placeholders as partial and can hide
+/// placeholder attributes from `symlink_metadata()` under default compatibility mode.
 fn listed(path: &Path) -> bool {
-    std::fs::symlink_metadata(path)
-        .map(|m| m.file_attributes() & FILE_ATTRIBUTE_RECALL_ON_OPEN == 0)
-        .unwrap_or(false)
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    if meta.file_attributes() & FILE_ATTRIBUTE_RECALL_ON_OPEN != 0 {
+        return false;
+    }
+    let Ok(placeholder) = open_attr_placeholder(path, false) else {
+        return false;
+    };
+    match placeholder.state() {
+        Ok(Some(state)) => !state.partial(),
+        // Plain local directory (not a placeholder): already locally populated.
+        Ok(None) => true,
+        Err(_) => false,
+    }
 }
 
 /// Opens a file or directory for placeholder metadata/attribute operations
@@ -365,13 +395,16 @@ fn open_attr_placeholder(path: &Path, write_attrs: bool) -> std::io::Result<Plac
 }
 
 /// Reads a placeholder's metadata without hydrating it or acquiring an oplock.
+/// Uses a compact 512-byte identity buffer first (covering normal `id\0version` marks)
+/// and falls back to the full 4 KiB buffer only if needed.
 fn placeholder_info(path: &Path) -> Option<PlaceholderInfo> {
-    open_attr_placeholder(path, false)
+    let placeholder = open_attr_placeholder(path, false)
         .ok()
-        .or_else(|| Placeholder::open(path).ok())?
-        .info()
-        .ok()
-        .flatten()
+        .or_else(|| Placeholder::open(path).ok())?;
+    match placeholder.fixed_size_info(512) {
+        Ok(info) => info,
+        Err(_) => placeholder.info().ok().flatten(),
+    }
 }
 
 /// The mark of a placeholder, or `None` for anything that is not one of ours.
@@ -636,10 +669,15 @@ fn remove_synced(path: &Path) -> bool {
     if !meta.is_dir() {
         return in_sync(path) && std::fs::remove_file(path).is_ok();
     }
-    // Never call `read_dir` on an unlisted placeholder directory: that would
-    // trigger `fetch_placeholders` for an already-deleted remote folder.
+    // An unpopulated partial directory is normally empty: remove it directly
+    // without `read_dir`. If an older build left placeholders inside it, fall
+    // through only on `DirectoryNotEmpty` to clean up already-present entries.
     if !listed(path) {
-        return std::fs::remove_dir(path).is_ok();
+        match std::fs::remove_dir(path) {
+            Ok(()) => return true,
+            Err(e) if e.kind() == std::io::ErrorKind::DirectoryNotEmpty => {}
+            Err(_) => return false,
+        }
     }
     let mut empty = true;
     if let Ok(children) = std::fs::read_dir(path) {

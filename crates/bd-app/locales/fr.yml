@@ -159,9 +159,11 @@ section:
   excluded: "Fichiers exclus"
   transfer_rules: "Règles de transfert"
   folders: "Dossiers"
+nav:
+  drive: "Cet espace"
+  app: "Application"
 page:
   activity: "Activité"
-  logs: "Journaux"
   sync: "Synchronisation"
   account: "Compte"
   notifications: "Notifications"
@@ -278,6 +280,8 @@ number:
   thousands: "\u202F"
   decimal: ","
 activity:
+  tab_feed: "Transferts"
+  tab_logs: "Journaux"
   summary: "En cours : %{what}"
   summary_more: "En cours : %{what} et %{count} de plus"
   now: "En cours"

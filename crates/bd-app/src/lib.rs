@@ -205,6 +205,8 @@ gpui_kit::assets::icon_assets!(
         Languages,
         Activity,
         ScrollText,
+        Cloud,
+        Building2,
         Trash,
         Link,
         HardDriveDownload
@@ -311,10 +313,10 @@ fn show_window(cx: &mut App) {
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
             None,
-            size(px(900.), px(660.)),
+            size(px(940.), px(660.)),
             cx,
         ))),
-        window_min_size: Some(size(px(720.), px(480.))),
+        window_min_size: Some(size(px(760.), px(480.))),
         ..TitleBar::window_options()
     };
     let opened = gpui_kit::open_window(options, cx, |window, cx| {

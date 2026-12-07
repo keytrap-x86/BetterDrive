@@ -159,9 +159,11 @@ section:
   excluded: "Excluded files"
   transfer_rules: "Transfer rules"
   folders: "Folders"
+nav:
+  drive: "This drive"
+  app: "App"
 page:
   activity: "Activity"
-  logs: "Logs"
   sync: "Sync"
   account: "Account"
   notifications: "Notifications"
@@ -278,6 +280,8 @@ number:
   thousands: ","
   decimal: "."
 activity:
+  tab_feed: "Transfers"
+  tab_logs: "Logs"
   summary: "In progress: %{what}"
   summary_more: "In progress: %{what} and %{count} more"
   now: "In progress"

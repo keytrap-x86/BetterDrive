@@ -43,11 +43,16 @@ fn issues_url() -> String {
 enum Page {
     Sync,
     Activity,
-    Logs,
     Account,
     Notifications,
     General,
     About,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ActivityTab {
+    Feed,
+    Logs,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -87,7 +92,8 @@ pub struct MainView {
     confirming_unlink: bool,
     confirming_remove: bool,
     confirming_download_all: bool,
-    /// Activity page filters (errors vs all, and optional current-account filter).
+    /// Activity page tab and filters (errors vs all, and optional current-account filter).
+    activity_tab: ActivityTab,
     activity_filter: ActivityFilter,
     activity_this_account: bool,
     /// Live logs panel filter and pause/freeze state.
@@ -515,14 +521,19 @@ impl MainView {
         let initial_notice_about = app.read(cx).notice.clone();
         let initial_login_code = state.read(cx).login_code.clone();
         crate::apply_appearance(settings.appearance, Some(window), cx);
-        let page = match std::env::var("BD_PAGE").as_deref() {
-            Ok("activity") => Page::Activity,
-            Ok("logs") => Page::Logs,
-            Ok("account") => Page::Account,
-            Ok("notifications") => Page::Notifications,
-            Ok("general") => Page::General,
-            Ok("about") => Page::About,
+        let env_page = std::env::var("BD_PAGE").ok();
+        let page = match env_page.as_deref() {
+            Some("activity" | "logs") => Page::Activity,
+            Some("account") => Page::Account,
+            Some("notifications") => Page::Notifications,
+            Some("general") => Page::General,
+            Some("about") => Page::About,
             _ => Page::Sync,
+        };
+        let activity_tab = if env_page.as_deref() == Some("logs") {
+            ActivityTab::Logs
+        } else {
+            ActivityTab::Feed
         };
         Self {
             accounts,
@@ -535,12 +546,13 @@ impl MainView {
             exclusion,
             download_limit,
             upload_limit,
-            choosing_folders: std::env::var("BD_PAGE").as_deref() == Ok("account"),
+            choosing_folders: env_page.as_deref() == Some("account"),
             editing_exclusions: false,
             editing_limits: false,
             confirming_unlink: false,
             confirming_remove: false,
             confirming_download_all: false,
+            activity_tab,
             activity_filter: ActivityFilter::All,
             activity_this_account: false,
             log_filter: LogFilter::All,
@@ -1412,8 +1424,51 @@ impl MainView {
                         ),
                 );
             }
+            // Group SharePoint libraries directly beneath their owning OneDrive account
+            // (matched by email) so ownership is clear without repeating the email address.
+            let mut placed = vec![false; accounts.list.len()];
+            let mut ordered: Vec<(usize, bool)> = Vec::with_capacity(accounts.list.len());
             for (index, account) in accounts.list.iter().enumerate() {
-                let account = account.read(cx);
+                if placed[index] {
+                    continue;
+                }
+                let read = account.read(cx);
+                if read.library {
+                    continue;
+                }
+                placed[index] = true;
+                ordered.push((index, false));
+                let owner_email = read
+                    .account
+                    .as_ref()
+                    .map(|a| a.email.clone())
+                    .filter(|e| !e.is_empty());
+                if let Some(email) = owner_email {
+                    for (lib_index, candidate) in accounts.list.iter().enumerate() {
+                        if placed[lib_index] {
+                            continue;
+                        }
+                        let cand = candidate.read(cx);
+                        if cand.library
+                            && cand
+                                .account
+                                .as_ref()
+                                .is_some_and(|a| a.email.eq_ignore_ascii_case(&email))
+                        {
+                            placed[lib_index] = true;
+                            ordered.push((lib_index, true));
+                        }
+                    }
+                }
+            }
+            for (index, was_placed) in placed.into_iter().enumerate() {
+                if !was_placed {
+                    ordered.push((index, false));
+                }
+            }
+            for (index, nested_library) in ordered {
+                let account = accounts.list[index].read(cx);
+                let is_library = account.library;
                 let who = account
                     .account
                     .as_ref()
@@ -1428,7 +1483,22 @@ impl MainView {
                     .unwrap_or_else(|| text(t!("accounts.new")));
                 let folder = account.folder_name.clone().unwrap_or_default();
                 let primary = if folder.is_empty() { who.clone() } else { folder };
-                let subtitle = (primary != who).then_some(who);
+                let subtitle: Option<SharedString> = if nested_library {
+                    Some(text(t!("account.type_library")))
+                } else if is_library {
+                    if primary != who {
+                        Some(format!("{} · {who}", t!("account.type_library")).into())
+                    } else {
+                        Some(text(t!("account.type_library")))
+                    }
+                } else {
+                    (primary != who).then_some(who)
+                };
+                let icon = if is_library {
+                    IconName::Building2
+                } else {
+                    IconName::Cloud
+                };
                 let status_dot = if !account.refusals.is_empty() || account.status.failed {
                     Some(palette.danger)
                 } else if account.prefs.paused {
@@ -1440,7 +1510,8 @@ impl MainView {
                 list = list.child(
                     h_flex()
                         .id(SharedString::from(format!("account-{index}")))
-                        .px_3()
+                        .when(nested_library, |item| item.ml_3())
+                        .px_2p5()
                         .py_1p5()
                         .gap_2p5()
                         .rounded(px(8.))
@@ -1450,7 +1521,7 @@ impl MainView {
                         .when(active, |item| item.bg(palette.card))
                         .when(!active, |item| item.hover(|style| style.bg(palette.line.opacity(0.5))))
                         .focus_visible(|style| style.border_color(palette.ring))
-                        .child(Icon::new(IconName::Folder).small().text_color(if active {
+                        .child(Icon::new(icon).small().flex_none().text_color(if active {
                             palette.primary
                         } else {
                             palette.muted
@@ -1577,8 +1648,18 @@ impl MainView {
                         total = human_size(account.quota_total)
                     ))))
             });
+        let group_label = |label: SharedString| {
+            div()
+                .px_2p5()
+                .pt_1p5()
+                .pb_0p5()
+                .text_xs()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(palette.muted)
+                .child(label)
+        };
         v_flex()
-            .w(px(224.))
+            .w(px(264.))
             .flex_none()
             .h_full()
             .p_3()
@@ -1587,6 +1668,7 @@ impl MainView {
             .border_r_1()
             .border_color(palette.line)
             .children(switcher)
+            .child(group_label(text(t!("nav.drive"))))
             .child(item(
                 "nav-sync",
                 Page::Sync,
@@ -1595,24 +1677,19 @@ impl MainView {
                 refusal_count,
             ))
             .child(item(
-                "nav-activity",
-                Page::Activity,
-                IconName::Activity,
-                text(t!("page.activity")),
-                0,
-            ))
-            .child(item(
-                "nav-logs",
-                Page::Logs,
-                IconName::ScrollText,
-                text(t!("page.logs")),
-                0,
-            ))
-            .child(item(
                 "nav-account",
                 Page::Account,
                 IconName::CircleUser,
                 text(t!("page.account")),
+                0,
+            ))
+            .child(div().h(px(1.)).mx_2().my_1p5().bg(palette.line.opacity(0.6)))
+            .child(group_label(text(t!("nav.app"))))
+            .child(item(
+                "nav-activity",
+                Page::Activity,
+                IconName::Activity,
+                text(t!("page.activity")),
                 0,
             ))
             .child(item(
@@ -3079,6 +3156,18 @@ impl MainView {
             );
             let viewport_h = (filtered.len() as f32 * row_h).min(460.0).max(row_h);
             let entries = Rc::new(filtered);
+            let account_names: Rc<Vec<(SharedString, SharedString)>> = Rc::new(
+                self.accounts
+                    .read(cx)
+                    .list
+                    .iter()
+                    .filter_map(|acc| {
+                        let read = acc.read(cx);
+                        let folder = read.folder_name.clone().filter(|f| !f.is_empty())?;
+                        Some((read.data_path.clone(), folder))
+                    })
+                    .collect(),
+            );
             let mono = mono_font.clone();
             let vlist = v_virtual_list(
                 cx.entity().clone(),
@@ -3100,10 +3189,15 @@ impl MainView {
                             LogLevel::Error => ("ERR", palette.danger),
                         };
                         let area = area_label(&entry.area);
-                        let source_label: SharedString = if entry.account.is_empty() {
+                        let account_label: &str = account_names
+                            .iter()
+                            .find(|(data_path, _)| data_path.as_ref() == entry.account)
+                            .map(|(_, folder)| folder.as_ref())
+                            .unwrap_or(&entry.account);
+                        let source_label: SharedString = if account_label.is_empty() {
                             area
                         } else {
-                            format!("{area} · {}", entry.account).into()
+                            format!("{area} · {account_label}").into()
                         };
                         let msg: SharedString = entry.message.clone().into();
                         let click_entry = entry.clone();
@@ -4003,7 +4097,7 @@ impl Render for MainView {
                     .items_start()
                     .child(
                         v_flex()
-                            .w(px(224.))
+                            .w(px(264.))
                             .flex_none()
                             .h_full()
                             .p_3()
@@ -4019,13 +4113,40 @@ impl Render for MainView {
         } else {
             let (title, sections) = match self.page {
                 Page::Sync => (t!("page.sync"), self.page_sync(palette, window, cx)),
-                Page::Activity => (t!("page.activity"), self.page_activity(palette, window, cx)),
-                Page::Logs => (t!("page.logs"), self.page_logs(palette, window, cx)),
+                Page::Activity => {
+                    let body = match self.activity_tab {
+                        ActivityTab::Feed => self.page_activity(palette, window, cx),
+                        ActivityTab::Logs => self.page_logs(palette, window, cx),
+                    };
+                    (t!("page.activity"), body)
+                }
                 Page::Account => (t!("page.account"), self.page_account(palette, window, cx)),
                 Page::Notifications => (t!("page.notifications"), self.page_notifications(palette, cx)),
                 Page::General => (t!("page.general"), self.page_general(palette, cx)),
                 Page::About => (t!("page.about"), self.page_about(palette, window, cx)),
             };
+            let activity_tabs = (self.page == Page::Activity).then(|| {
+                let tab = self.activity_tab;
+                ButtonGroup::new("activity-tab-switch")
+                    .small()
+                    .child(
+                        Button::new("activity-tab-feed")
+                            .label(text(t!("activity.tab_feed")))
+                            .when(tab == ActivityTab::Feed, |b| b.primary()),
+                    )
+                    .child(
+                        Button::new("activity-tab-logs")
+                            .label(text(t!("activity.tab_logs")))
+                            .when(tab == ActivityTab::Logs, |b| b.primary()),
+                    )
+                    .on_click(cx.listener(|this, clicks: &Vec<usize>, _, cx| {
+                        this.activity_tab = match clicks.first() {
+                            Some(1) => ActivityTab::Logs,
+                            _ => ActivityTab::Feed,
+                        };
+                        cx.notify();
+                    }))
+            });
             // The status is on the first page; elsewhere it shows only while something happens.
             // App-wide pages display status from the primary app state.
             let status_source = match self.page {
@@ -4053,7 +4174,14 @@ impl Render for MainView {
                                 .pt_4()
                                 .pb_8()
                                 .gap_6()
-                                .child(div().text_xl().font_weight(FontWeight::SEMIBOLD).child(text(title)))
+                                .child(
+                                    h_flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap_3()
+                                        .child(div().text_xl().font_weight(FontWeight::SEMIBOLD).child(text(title)))
+                                        .children(activity_tabs),
+                                )
                                 .when(show_status, |page| {
                                     page.child(self.status_line_for(&status_source, palette, cx).px_1())
                                 })
@@ -4073,12 +4201,14 @@ impl Render for MainView {
             }))
             .on_action(cx.listener(|this, _: &crate::NavActivity, _, cx| {
                 if !this.state.read(cx).needs_setup() {
+                    this.activity_tab = ActivityTab::Feed;
                     this.show(Page::Activity, cx);
                 }
             }))
             .on_action(cx.listener(|this, _: &crate::NavLogs, _, cx| {
                 if !this.state.read(cx).needs_setup() {
-                    this.show(Page::Logs, cx);
+                    this.activity_tab = ActivityTab::Logs;
+                    this.show(Page::Activity, cx);
                 }
             }))
             .on_action(cx.listener(|this, _: &crate::NavAccount, _, cx| {

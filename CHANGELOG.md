@@ -3,6 +3,16 @@
 What changed in each version of BetterDrive. The release notes on GitHub are
 taken from this file.
 
+## [0.3.7]
+
+### Improved
+- **Cleaner sidebar navigation**: Grouped OneDrive accounts and their SharePoint libraries hierarchically (with distinct Cloud and SharePoint icons instead of repeating emails), split navigation into *This drive* (*Sync*, *Account*) and *App* (*Activity*, *Notifications*, *General*, *About*), merged *Activity* and *Logs* into a single page with *Transfers | Logs* segmented tabs (`Ctrl+L` / `Cmd+L` still opens *Logs* directly), and widened the sidebar to `264 px` so library names no longer truncate.
+- **More readable live logs**: Sync log entries now display the folder name instead of the internal `AppData\...\accounts\N` path, and folder refresh summaries omit zero counters.
+
+### Fixed
+- **Prevented mass placeholder creation (`+xxxx created`) and CPU/RAM spikes on Windows**: Fixed `listed(path)` in `bd-cloudfiles` to check `CF_PLACEHOLDER_STATE_PARTIAL` via `CfGetPlaceholderStateFromFileInfo` (`PHCM_EXPOSE_PLACEHOLDERS`) instead of relying solely on `FILE_ATTRIBUTE_RECALL_ON_OPEN`, stopping `reconcile()` from descending into unopened placeholder directories and creating thousands of placeholders on every remote sync.
+- **Lower refresh overhead on large drives**: Skip redundant folder walks when a refresh signal arrives without new remote changes (`change_anchor`), use a compact 512-byte placeholder metadata buffer during walks, and cleanly remove legacy non-empty partial directories when deleted remotely.
+
 ## [0.3.6]
 
 ### Fixed
