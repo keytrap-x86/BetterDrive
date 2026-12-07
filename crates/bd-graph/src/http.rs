@@ -292,7 +292,11 @@ impl GraphClient {
             }
             return Err(GraphError::Status {
                 status: status.as_u16(),
-                body: body.chars().take(500).collect(),
+                body: if message.is_empty() {
+                    body.trim().chars().take(300).collect()
+                } else {
+                    message
+                },
             });
         }
         Err(GraphError::Throttled { attempts: MAX_ATTEMPTS })
@@ -594,7 +598,8 @@ impl GraphClient {
     }
 }
 
-/// Extracts `(error.code, error.message)` from a Graph JSON error body, falling back to a bounded slice.
+/// Extracts `(error.code, error.message)` from a Graph JSON or HTML error body,
+/// falling back to a bounded single-line slice.
 fn parse_graph_error(body: &str) -> (Option<String>, String) {
     if let Ok(v) = serde_json::from_str::<serde_json::Value>(body) {
         let err = &v["error"];
@@ -606,8 +611,19 @@ fn parse_graph_error(body: &str) -> (Option<String>, String) {
             return (code.clone(), c.clone());
         }
     }
-    let fallback: String = body.trim().chars().take(300).collect();
+    if let Some(title) = extract_html_title(body) {
+        return (None, title);
+    }
+    let fallback: String = body.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(300).collect();
     (None, fallback)
+}
+
+fn extract_html_title(body: &str) -> Option<String> {
+    let lower = body.to_ascii_lowercase();
+    let start = lower.find("<title>")? + "<title>".len();
+    let end = lower[start..].find("</title>")? + start;
+    let title = body[start..end].split_whitespace().collect::<Vec<_>>().join(" ");
+    (!title.is_empty()).then(|| title.chars().take(200).collect())
 }
 
 /// Parses `Retry-After` headers as integer/decimal seconds or an RFC 7231 IMF-fixdate.
@@ -745,6 +761,7 @@ impl RemoteDrive for GraphClient {
                 self.http
                     .put(&url)
                     .header(header::CONTENT_TYPE, "application/octet-stream")
+                    .header(header::CONTENT_LENGTH, content.len())
                     .body(content.clone())
             })
             .await?;
@@ -775,6 +792,7 @@ impl RemoteDrive for GraphClient {
                     .http
                     .put(&url)
                     .header(header::CONTENT_TYPE, "application/octet-stream")
+                    .header(header::CONTENT_LENGTH, content.len())
                     .body(content.clone());
                 match etag {
                     Some(e) => req.header(header::IF_MATCH, e),

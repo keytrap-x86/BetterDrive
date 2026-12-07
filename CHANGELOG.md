@@ -3,6 +3,12 @@
 What changed in each version of BetterDrive. The release notes on GitHub are
 taken from this file.
 
+## [0.3.3]
+
+### Fixed
+- **Empty (0-byte) file uploads on SharePoint & OneDrive for Business**: Always send an explicit `Content-Length` header on simple `PUT .../content` uploads and replacements so SharePoint/IIS no longer rejects empty files (such as *New → Text Document*) with `HTTP 411 Length Required`.
+- **Readable refusal details**: Parse Microsoft Graph JSON and IIS HTML error responses into concise details and show them alongside generic refusal labels (e.g. *refused by OneDrive (HTTP 411: Length Required)*) instead of hiding the underlying server error.
+
 ## [0.3.2]
 
 ### Fixed

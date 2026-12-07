@@ -38,11 +38,71 @@ impl Refusal {
     /// The line shown to the person, in the current language.
     pub fn text(&self) -> SharedString {
         let action = translated("action", &self.action).unwrap_or_else(|| self.action.clone());
-        let reason = translated("reason", &self.code).unwrap_or_else(|| self.reason.clone());
+        let base = translated("reason", &self.code).unwrap_or_else(|| self.reason.clone());
+        let reason = if matches!(self.code.as_str(), "rejected" | "internal") {
+            match clean_reason_detail(&self.reason) {
+                Some(detail) if !detail.eq_ignore_ascii_case(&base) => format!("{base} ({detail})"),
+                _ => base,
+            }
+        } else {
+            base
+        };
         t!("refusals.line", action = action, what = self.what, reason = reason)
             .into_owned()
             .into()
     }
+}
+
+/// Turns a raw backend/Graph error string (which may wrap JSON or an IIS HTML
+/// error page) into a concise single-line detail suitable for the UI.
+fn clean_reason_detail(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let (prefix, body) = if let Some(rest) = trimmed.strip_prefix("Graph response ") {
+        match rest.split_once(':') {
+            Some((status, tail)) if status.trim().chars().all(|c| c.is_ascii_digit()) => {
+                (Some(format!("HTTP {}", status.trim())), tail.trim())
+            }
+            _ => (None, rest.trim()),
+        }
+    } else {
+        (None, trimmed)
+    };
+    let extracted = if let Ok(v) = serde_json::from_str::<Value>(body) {
+        v.get("error")
+            .and_then(|e| e.get("message").or_else(|| e.get("code")))
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .unwrap_or_else(|| body.to_owned())
+    } else if let Some(title) = extract_html_title(body) {
+        title
+    } else {
+        body.to_owned()
+    };
+    let collapsed = extracted.split_whitespace().collect::<Vec<_>>().join(" ");
+    let combined = match (prefix, collapsed.is_empty()) {
+        (Some(p), false) => format!("{p}: {collapsed}"),
+        (Some(p), true) => p,
+        (None, false) => collapsed,
+        (None, true) => return None,
+    };
+    let mut chars = combined.chars();
+    let short: String = chars.by_ref().take(160).collect();
+    if chars.next().is_some() {
+        Some(format!("{short}…"))
+    } else {
+        Some(short)
+    }
+}
+
+fn extract_html_title(body: &str) -> Option<String> {
+    let lower = body.to_ascii_lowercase();
+    let start = lower.find("<title>")? + "<title>".len();
+    let end = lower[start..].find("</title>")? + start;
+    let title = body[start..end].split_whitespace().collect::<Vec<_>>().join(" ");
+    (!title.is_empty()).then_some(title)
 }
 
 /// Translation of `group.code`, or `None` when the code is not a known key.
@@ -2258,5 +2318,24 @@ impl AppState {
         self.update_menu();
         cx.refresh_windows();
         cx.notify();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::clean_reason_detail;
+
+    #[test]
+    fn cleans_graph_html_and_json_error_details() {
+        let html = "Graph response 411: <!DOCTYPE HTML><HTML><HEAD><TITLE>Length Required</TITLE></HEAD></HTML>";
+        assert_eq!(clean_reason_detail(html).as_deref(), Some("HTTP 411: Length Required"));
+
+        let json = r#"Graph response 400: {"error":{"code":"invalidRequest","message":"The name is invalid"}}"#;
+        assert_eq!(
+            clean_reason_detail(json).as_deref(),
+            Some("HTTP 400: The name is invalid")
+        );
+
+        assert_eq!(clean_reason_detail("   "), None);
     }
 }

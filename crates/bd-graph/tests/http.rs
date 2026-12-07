@@ -313,3 +313,32 @@ async fn a_ranged_download_asks_for_the_bytes_and_cuts_a_whole_answer() {
     assert_eq!(c.download_range("B", 8, 50).await.unwrap(), b"ij");
     assert_eq!(c.download_range("B", 0, 0).await.unwrap(), b"");
 }
+
+#[tokio::test]
+async fn empty_file_uploads_send_explicit_content_length() {
+    let server = MockServer::start().await;
+    Mock::given(method("PUT"))
+        .and(path("/me/drive/items/P:/empty%2Etxt:/content"))
+        .and(header("content-length", "0"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(item_json("E1", "empty.txt", "e1")))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("PUT"))
+        .and(path("/me/drive/items/E1/content"))
+        .and(header("content-length", "0"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(item_json("E1", "empty.txt", "e2")))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let empty = dir.path().join("empty.txt");
+    std::fs::write(&empty, b"").unwrap();
+
+    let mut c = client(&server);
+    let created = c.upload_new("P", "empty.txt", &empty).await.unwrap();
+    assert_eq!(created.id, "E1");
+    let replaced = c.upload_replace("E1", "e1", &empty).await.unwrap();
+    assert_eq!(replaced.etag.as_deref(), Some("e2"));
+}
