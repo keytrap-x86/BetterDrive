@@ -19,6 +19,8 @@ mod onedrive_linux;
 mod onedrive_win;
 mod settings;
 mod state;
+pub(crate) mod theme;
+pub(crate) mod ui;
 mod view;
 #[cfg(windows)]
 mod windows;
@@ -30,7 +32,7 @@ use futures::channel::mpsc::{unbounded, UnboundedSender};
 use futures::StreamExt as _;
 use gpui_kit::component::{Theme, ThemeMode, TitleBar};
 use gpui_kit::{
-    actions, px, rgb, size, AnyWindowHandle, App, AppContext as _, AssetSource, AsyncApp, Bounds, Entity, Global,
+    actions, px, size, AnyWindowHandle, App, AppContext as _, AssetSource, AsyncApp, Bounds, Entity, Global,
     KeyBinding, Menu, MenuItem, QuitMode, SharedString, Window, WindowBounds, WindowOptions,
 };
 use rust_i18n::t;
@@ -55,7 +57,8 @@ actions!(
         NavNotifications,
         NavGeneral,
         NavAbout,
-        TogglePause
+        TogglePause,
+        Dismiss
     ]
 );
 
@@ -262,39 +265,7 @@ pub(crate) fn apply_appearance(appearance: Appearance, window: Option<&mut Windo
         Appearance::Light => Theme::change(ThemeMode::Light, window, cx),
         Appearance::Dark => Theme::change(ThemeMode::Dark, window, cx),
     }
-    apply_brand(cx);
-}
-
-/// BetterDrive's glacial cyan-cobalt accent on top of the stock theme.
-fn apply_brand(cx: &mut App) {
-    // `Theme::update` keeps the tokens the components paint from in step with the colours.
-    Theme::update(cx, |theme| {
-        if theme.is_dark() {
-            // Luminous glacial sky for icons, progress bars, and focus rings;
-            // deeper cobalt-sky for solid primary buttons so white labels stay WCAG AA legible.
-            theme.primary = rgb(0x38BDF8).into();
-            theme.primary_hover = rgb(0x7DD3FC).into();
-            theme.primary_active = rgb(0x0EA5E9).into();
-            theme.primary_foreground = gpui_kit::white();
-            theme.button_primary = rgb(0x0284C7).into();
-            theme.button_primary_hover = rgb(0x0EA5E9).into();
-            theme.button_primary_active = rgb(0x0369A1).into();
-            theme.button_primary_foreground = gpui_kit::white();
-            theme.ring = rgb(0x38BDF8).into();
-        } else {
-            theme.primary = rgb(0x0284C7).into();
-            theme.primary_hover = rgb(0x0369A1).into();
-            theme.primary_active = rgb(0x075985).into();
-            theme.primary_foreground = gpui_kit::white();
-            theme.button_primary = rgb(0x0277B5).into();
-            theme.button_primary_hover = rgb(0x0369A1).into();
-            theme.button_primary_active = rgb(0x075985).into();
-            theme.button_primary_foreground = gpui_kit::white();
-            theme.ring = rgb(0x0284C7).into();
-        }
-        theme.radius = px(8.);
-        theme.radius_lg = px(12.);
-    });
+    theme::apply_theme(cx);
 }
 
 fn show_window(cx: &mut App) {
@@ -326,7 +297,7 @@ fn show_window(cx: &mut App) {
             size(px(940.), px(660.)),
             cx,
         ))),
-        window_min_size: Some(size(px(760.), px(480.))),
+        window_min_size: Some(size(px(680.), px(480.))),
         ..TitleBar::window_options()
     };
     let opened = gpui_kit::open_window(options, cx, |window, cx| {
@@ -347,7 +318,9 @@ pub fn run(host: Arc<dyn Host>, demo: bool) {
     // Click on the Dock icon while the window is closed.
     app.on_reopen(show_window);
     app.run(move |cx| {
+        theme::register_fonts(cx);
         gpui_kit::init(cx);
+        theme::apply_theme(cx);
         // Stay alive in the system tray / menu bar when the main window is closed;
         // `on_window_closed` below explicitly quits when `host.quit_on_close()` is true.
         cx.set_quit_mode(QuitMode::Explicit);
@@ -415,6 +388,7 @@ pub fn run(host: Arc<dyn Host>, demo: bool) {
             bind("secondary-5", Box::new(NavGeneral)),
             bind("secondary-6", Box::new(NavAbout)),
             bind("secondary-p", Box::new(TogglePause)),
+            bind("escape", Box::new(Dismiss)),
         ]);
         refresh_app_menus(cx);
 

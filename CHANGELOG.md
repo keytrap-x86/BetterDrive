@@ -3,6 +3,21 @@
 What changed in each version of BetterDrive. The release notes on GitHub are
 taken from this file.
 
+## [0.3.10]
+
+### Added
+- **Unified Design System & Bundled IBM Plex Typography**: Created a dedicated theme and UI kit (`theme.rs`, `ui.rs`, `DESIGN.md`) with bundled **IBM Plex Sans** (Regular–Bold) and **IBM Plex Mono** (Regular–Medium) fonts, glacial-slate Light/Dark tokens (WCAG AA ≥ 5:1 muted text contrast), a strict 5-role button taxonomy, recessed segmented controls, and soft-tinted filter pills.
+- **Live search in Activity & Logs**: Added inline search fields to filter *Activity* transfers by filename/path/reason and *Logs* entries by message, area, or account.
+- **Localized inline recovery hints on write refusals**: Each refusal row now shows concrete, localized guidance right under the error (e.g. forbidden OneDrive filename characters, locked file, full quota) instead of requiring an external GitHub doc lookup.
+
+### Improved
+- **Visible hover plates & pointer cursors everywhere**: Synchronized `gpui-component` theme tokens so ghost, secondary, icon, segmented, switch, checkbox, context-menu, and list-row hovers always have clear contrast in both Light and Dark modes, with pointer cursors on every enabled control (`default` when disabled) and crisper `4 px` context-menu item hover corners.
+- **Responsive layout down to 680 px**: The *Sync* hero card switches cleanly into a two-tier layout with a bottom action bar below `980 px`, the sidebar adapts from `248 px` to `212 px` below `860 px`, and multi-action rows, headings, refusals, and footers wrap automatically without crushing text.
+- **Visual hierarchy, feedback & keyboard accessibility**:
+  - Anchored the *Sync* hero card with subtle elevation and descending type scale (`18 px → 14 px → 12 px`), tinted the *Refusals* alert card with per-row alert icons, muted resting ghost buttons, and unified the dismissible notice banner across all 6 pages (plus inline `Copied` feedback on clicked log rows).
+  - Added `FocusHandle`, Tab stops, `Enter`/`Space` activation, and `:focus-visible` rings to segmented controls, filter toggles, sidebar items, account/storage cards, and log rows; bound `Escape` to dismiss inline confirmations, disclosures, and notices.
+  - Added 2-step confirmation for *Free up space*, live inline validation for bandwidth limits, disabled unchanged folder renames, always-visible current-space sidebar card, *Activity* error badge, visible keyboard shortcut hints, humanized status copy (*Up to date · N items*), localized log lines, and platform-aware file manager labels in empty logs.
+
 ## [0.3.9]
 
 ### Improved

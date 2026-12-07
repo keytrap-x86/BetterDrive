@@ -520,12 +520,16 @@ fn refusal_sig(refusals: &[Refusal]) -> Option<(String, String, String, String)>
 }
 
 fn read_summary((items, deleted): (u64, u64)) -> String {
-    t!(
-        "status.read",
-        items = group_thousands(items),
-        deleted = group_thousands(deleted)
-    )
-    .into_owned()
+    if deleted == 0 {
+        t!("status.read_only_items", items = group_thousands(items)).into_owned()
+    } else {
+        t!(
+            "status.read",
+            items = group_thousands(items),
+            deleted = group_thousands(deleted)
+        )
+        .into_owned()
+    }
 }
 
 impl AppState {

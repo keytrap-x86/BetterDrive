@@ -7,7 +7,6 @@ use std::rc::Rc;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
-    button::{Button, ButtonGroup, ButtonVariants as _},
     checkbox::Checkbox,
     h_flex,
     input::{Input, InputEvent, InputState},
@@ -16,7 +15,7 @@ use gpui_kit::component::{
     scroll::ScrollableElement as _,
     spinner::Spinner,
     switch::Switch,
-    v_flex, v_virtual_list, ActiveTheme, Disableable as _, Icon, Sizable as _, Theme, TitleBar,
+    v_flex, v_virtual_list, ActiveTheme, Disableable as _, Icon, Sizable as _, TitleBar,
     VirtualListScrollHandle,
 };
 use gpui_kit::{
@@ -30,6 +29,89 @@ use crate::accounts::Accounts;
 use crate::i18n::Language;
 use crate::settings::Appearance;
 use crate::state::{human_size, AppState, FolderList, Status};
+use crate::theme::Tokens;
+use crate::ui::{
+    actions, alert_card, btn_danger, btn_ghost, btn_icon, btn_primary, btn_primary_lg, btn_secondary, card,
+    checkbox_control, detail, divider, empty_state, filter_toggle, focus_handle, heading, hero_card, icon_tile, row,
+    section, segmented, state_detail, status_pill, switch_control, tinted_row, ButtonCursorExt as _,
+};
+
+/// Formats a platform-native keyboard shortcut hint (e.g. `⌘P` on macOS, `Ctrl+P` elsewhere).
+fn shortcut_hint(key: &str) -> String {
+    if cfg!(target_os = "macos") {
+        format!("⌘{key}")
+    } else {
+        format!("Ctrl+{key}")
+    }
+}
+
+/// Concise, localized recovery guidance shown inline beneath a write refusal.
+fn refusal_hint(code: &str) -> Option<SharedString> {
+    let key = match code {
+        "bad_name" => "hint.bad_name",
+        "name_taken" => "hint.name_taken",
+        "locked" => "hint.locked",
+        "quota_exceeded" => "hint.quota_exceeded",
+        "access_denied" => "hint.access_denied",
+        "changed" => "hint.changed",
+        "read_only" => "hint.read_only",
+        "out_of_scope" => "hint.out_of_scope",
+        _ => return None,
+    };
+    Some(text(t!(key)))
+}
+
+/// Translates common structured English engine log lines for French UI display while
+/// leaving the underlying raw entry untouched when copied for diagnostics.
+fn localize_log_message(raw: &str, fr: bool) -> SharedString {
+    if !fr {
+        if let Some(rest) = raw.strip_prefix("Refreshed folder: -") {
+            return format!("Refreshed folder: {rest}").into();
+        }
+        return SharedString::from(raw.to_owned());
+    }
+    if let Some(inner) = raw
+        .strip_prefix("Refreshed file list (")
+        .and_then(|s| s.strip_suffix(" items)"))
+    {
+        return format!("Liste des fichiers actualisée ({inner} éléments)").into();
+    }
+    if let Some(rest) = raw.strip_prefix("Refreshed folder: ") {
+        let cleaned = rest
+            .trim_start_matches('-')
+            .replace(" added", " ajouté(s)")
+            .replace(" removed", " supprimé(s)")
+            .replace(" updated", " mis à jour");
+        return format!("Dossier actualisé : {cleaned}").into();
+    }
+    if let Some(rest) = raw.strip_prefix("Move/rename failed: ") {
+        return format!("Déplacement/renommage impossible : {rest}").into();
+    }
+    SharedString::from(raw.to_owned())
+}
+
+/// Responsive layout metrics derived from the current window width.
+#[derive(Clone, Copy)]
+struct Layout {
+    /// Narrow desktop / half-screen split (< 860 px).
+    compact: bool,
+    /// Wide enough for a single-line status hero with 3 trailing actions (>= 980 px).
+    wide_hero: bool,
+    /// Sidebar rail width.
+    sidebar_w: f32,
+}
+
+impl Layout {
+    fn from_window(window: &Window) -> Self {
+        let w: f32 = window.viewport_size().width.into();
+        let compact = w < 860.;
+        Self {
+            compact,
+            wide_hero: w >= 980.,
+            sidebar_w: if compact { 212. } else { 248. },
+        }
+    }
+}
 
 fn source_url() -> String {
     format!("https://github.com/{}", crate::REPOSITORY)
@@ -83,23 +165,30 @@ pub struct MainView {
     exclusion: Entity<InputState>,
     download_limit: Entity<InputState>,
     upload_limit: Entity<InputState>,
+    activity_search: Entity<InputState>,
+    logs_search: Entity<InputState>,
     /// The list of top folders is open on the account page.
     choosing_folders: bool,
     /// Transfer rule editors expanded on the Sync page.
     editing_exclusions: bool,
     editing_limits: bool,
+    /// Live validation flags for bandwidth limit inputs.
+    download_limit_invalid: bool,
+    upload_limit_invalid: bool,
     /// Inline confirmation states for high-impact actions.
     confirming_unlink: bool,
     confirming_remove: bool,
     confirming_download_all: bool,
+    confirming_free_space: bool,
     /// Activity page tab and filters (errors vs all, and optional current-account filter).
     activity_tab: ActivityTab,
     activity_filter: ActivityFilter,
     activity_this_account: bool,
-    /// Live logs panel filter and pause/freeze state.
+    /// Live logs panel filter, pause/freeze state, and most recently copied row.
     log_filter: LogFilter,
     logs_paused: bool,
     logs_frozen: Vec<bd_activity::LogEntry>,
+    copied_log_id: Option<u64>,
     /// Language the placeholders were last written in.
     placeholder_language: Language,
     /// Last synced input values so external updates sync cleanly without clobbering active typing.
@@ -107,9 +196,7 @@ pub struct MainView {
     synced_download_limit: u64,
     synced_upload_limit: u64,
     /// Cached values so notice banners and device-code panels can animate out cleanly.
-    last_notice_activity: Option<Status>,
-    last_notice_logs: Option<Status>,
-    last_notice_about: Option<Status>,
+    last_notice: Option<Status>,
     last_login_code: Option<SharedString>,
     /// Scroll handles for virtualized lists (Recent Activity, Live Logs & Choose folders).
     activity_recent_scroll: VirtualListScrollHandle,
@@ -126,55 +213,6 @@ impl Focusable for MainView {
 
 fn text(value: std::borrow::Cow<'_, str>) -> SharedString {
     value.into_owned().into()
-}
-
-/// The colours the window derives from the theme.
-#[derive(Clone, Copy)]
-struct Palette {
-    page: Hsla,
-    side: Hsla,
-    card: Hsla,
-    line: Hsla,
-    tile: Hsla,
-    neutral_tile: Hsla,
-    icon: Hsla,
-    ring: Hsla,
-    muted: Hsla,
-    primary: Hsla,
-    active_text: Hsla,
-    danger: Hsla,
-    success: Hsla,
-    warning: Hsla,
-}
-
-impl Palette {
-    fn new(theme: &Theme) -> Self {
-        let dark = theme.is_dark();
-        Self {
-            page: if dark { theme.background } else { theme.muted },
-            side: if dark {
-                theme.foreground.opacity(0.025)
-            } else {
-                theme.foreground.opacity(0.035)
-            },
-            card: if dark {
-                theme.foreground.opacity(0.068)
-            } else {
-                theme.background
-            },
-            line: theme.border.opacity(if dark { 0.85 } else { 0.8 }),
-            tile: theme.primary.opacity(if dark { 0.16 } else { 0.10 }),
-            neutral_tile: theme.foreground.opacity(if dark { 0.075 } else { 0.055 }),
-            icon: theme.foreground.opacity(if dark { 0.78 } else { 0.68 }),
-            ring: theme.ring,
-            muted: theme.muted_foreground,
-            primary: theme.primary,
-            active_text: if dark { theme.foreground } else { rgb(0x0369A1).into() },
-            danger: theme.danger,
-            success: theme.success,
-            warning: theme.warning,
-        }
-    }
 }
 
 /// The BetterDrive app icon mark clipped analytically by GPUI's rounded-rect shader (zero alpha fringe).
@@ -212,8 +250,7 @@ fn activity_item_icon(
     what: &str,
     kind: bd_activity::Kind,
     outcome: bd_activity::Outcome,
-    dark: bool,
-    palette: Palette,
+    tokens: Tokens,
 ) -> (IconName, Hsla) {
     use bd_activity::{Kind, Outcome};
     let wrong = outcome != Outcome::Done;
@@ -227,11 +264,11 @@ fn activity_item_icon(
             Kind::Read | Kind::Remote => IconName::RefreshCw,
             Kind::Throttled => IconName::Timer,
         };
-        return (icon, if wrong { palette.danger } else { palette.muted });
+        return (icon, if wrong { tokens.danger } else { tokens.muted });
     }
     let name = what.rsplit(['/', '\\']).next().unwrap_or(what);
     let color = |light_hex: u32, dark_hex: u32| -> Hsla {
-        rgb(if dark { dark_hex } else { light_hex }).into()
+        rgb(if tokens.dark { dark_hex } else { light_hex }).into()
     };
     let (icon, mut tint) = if kind == Kind::CreateFolder
         || (!name.contains('.')
@@ -272,132 +309,30 @@ fn activity_item_icon(
             | "cmd" | "ini" | "cfg" | "env" | "lock" => (IconName::FileCode, color(0x0D9488, 0x2DD4BF)),
             "exe" | "msi" | "msix" | "appx" | "apk" | "ipa" | "deb" | "rpm" | "pkg" | "appimage" | "dll" | "so"
             | "dylib" => (IconName::Package, color(0x4F46E5, 0x818CF8)),
-            _ => (IconName::File, palette.icon),
+            _ => (IconName::File, tokens.icon),
         }
     };
     if wrong {
-        tint = palette.danger;
+        tint = tokens.danger;
     }
     (icon, tint)
 }
 
 /// Framed OneDrive or SharePoint hero badge for the Sync status card.
-fn service_hero_badge(library: bool, side: f32, palette: Palette) -> impl IntoElement {
+fn service_hero_badge(library: bool, side: f32, tokens: Tokens) -> impl IntoElement {
     let radius = px(side * 0.224);
     let inner = (side * 0.68).round();
     div()
         .size(px(side))
         .flex_none()
         .rounded(radius)
-        .bg(palette.neutral_tile)
+        .bg(tokens.surface_subtle)
         .border_1()
-        .border_color(palette.line.opacity(0.65))
+        .border_color(tokens.border)
         .flex()
         .items_center()
         .justify_center()
         .child(service_icon(library, inner))
-}
-
-/// A small heading above a card.
-fn heading(title: SharedString, palette: Palette) -> Div {
-    h_flex()
-        .px_1()
-        .gap_2()
-        .items_center()
-        .text_xs()
-        .font_weight(FontWeight::SEMIBOLD)
-        .text_color(palette.muted)
-        .child(title)
-}
-
-fn card(palette: Palette) -> Div {
-    v_flex()
-        .rounded(px(12.))
-        .border_1()
-        .border_color(palette.line)
-        .bg(palette.card)
-        .overflow_hidden()
-}
-
-/// A heading and its card: tighter below the heading than between sections.
-fn section(heading: Div, card: Div) -> Div {
-    v_flex().gap_1p5().child(heading).child(card)
-}
-
-/// One line of a card: a calm neutral icon, a title, a detail, and room for a control.
-fn row(icon: IconName, title: SharedString, detail: Option<AnyElement>, palette: Palette) -> Div {
-    h_flex()
-        .px_4()
-        .py_3()
-        .gap_3()
-        .child(
-            div()
-                .size(px(30.))
-                .flex_none()
-                .rounded(px(8.))
-                .bg(palette.neutral_tile)
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(Icon::new(icon).small().text_color(palette.icon)),
-        )
-        .child(
-            v_flex()
-                .flex_1()
-                .min_w_0()
-                .gap_0p5()
-                .child(div().text_sm().font_weight(FontWeight::MEDIUM).child(title))
-                .children(detail),
-        )
-}
-
-/// A row whose icon carries semantic state colour (warning, danger, active).
-fn tinted_row(icon: IconName, tint: Hsla, title: SharedString, detail: Option<AnyElement>, palette: Palette) -> Div {
-    h_flex()
-        .px_4()
-        .py_3()
-        .gap_3()
-        .child(
-            div()
-                .size(px(30.))
-                .flex_none()
-                .rounded(px(8.))
-                .bg(tint.opacity(palette.tile.a))
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(Icon::new(icon).small().text_color(tint)),
-        )
-        .child(
-            v_flex()
-                .flex_1()
-                .min_w_0()
-                .gap_0p5()
-                .child(div().text_sm().font_weight(FontWeight::MEDIUM).child(title))
-                .children(detail),
-        )
-}
-
-fn detail(value: impl Into<SharedString>, color: Hsla) -> Option<AnyElement> {
-    Some(div().text_xs().text_color(color).child(value.into()).into_any_element())
-}
-
-/// A detail with a coloured dot in front of it.
-fn state_detail(value: SharedString, dot: Hsla, palette: Palette) -> Option<AnyElement> {
-    Some(
-        h_flex()
-            .min_w_0()
-            .gap_1p5()
-            .text_xs()
-            .text_color(palette.muted)
-            .child(div().size(px(7.)).flex_none().rounded_full().bg(dot))
-            .child(div().flex_1().min_w_0().truncate().child(value))
-            .into_any_element(),
-    )
-}
-
-fn divider(palette: Palette) -> Div {
-    div().h(px(1.)).ml(px(58.)).bg(palette.line)
 }
 
 /// Interruptible height + opacity reveal for inline disclosure panels.
@@ -447,9 +382,20 @@ impl ItemMenu {
         let entry =
             |label: std::borrow::Cow<'_, str>, icon: IconName, act: fn(&mut AppState, &str, &mut Context<AppState>)| {
                 let (state, what) = (self.state.clone(), self.what.clone());
-                PopupMenuItem::new(text(label))
-                    .icon(icon)
-                    .on_click(move |_, _, cx| state.update(cx, |s, cx| act(s, &what, cx)))
+                let title = text(label);
+                let accessible = title.clone();
+                PopupMenuItem::element(move |_, _| {
+                    h_flex()
+                        .h(px(26.))
+                        .flex_1()
+                        .items_center()
+                        .whitespace_nowrap()
+                        .cursor_pointer()
+                        .child(title.clone())
+                })
+                .accessibility_label(accessible)
+                .icon(icon)
+                .on_click(move |_, _, cx| state.update(cx, |s, cx| act(s, &what, cx)))
             };
         if !self.exists {
             return menu.item(entry(t!("item.copy_path"), IconName::Copy, |s, what, cx| {
@@ -491,10 +437,7 @@ impl ItemMenu {
     /// The "…" button of a row.
     fn button(&self, id: SharedString) -> impl IntoElement {
         let menu = self.clone();
-        Button::new(id)
-            .ghost()
-            .xsmall()
-            .icon(Icon::new(IconName::Ellipsis))
+        btn_icon(id, IconName::Ellipsis)
             .tooltip(text(t!(
                 "item.more",
                 name = self.what.rsplit('/').next().unwrap_or_default()
@@ -531,6 +474,9 @@ impl MainView {
                 .placeholder("1–10000000")
                 .default_value(limit_text(prefs.upload_limit_kbps))
         });
+        let activity_search =
+            cx.new(|cx| InputState::new(window, cx).placeholder(text(t!("activity.search_placeholder"))));
+        let logs_search = cx.new(|cx| InputState::new(window, cx).placeholder(text(t!("logs.search_placeholder"))));
         let focus_handle = cx.focus_handle();
         window.focus(&focus_handle, cx);
 
@@ -565,12 +511,32 @@ impl MainView {
         }));
         subscriptions.push(
             cx.subscribe_in(&folder_name, window, |this, input, event: &InputEvent, _, cx| {
-                if matches!(event, InputEvent::PressEnter { .. }) {
-                    let s = this.state.read(cx);
-                    if !s.needs_setup() && s.folder_enabled != Some(true) && !s.busy {
-                        let name = input.read(cx).value().to_string();
-                        this.state.update(cx, |s, cx| s.rename_folder(name, cx));
+                match event {
+                    InputEvent::Change => cx.notify(),
+                    InputEvent::PressEnter { .. } => {
+                        let s = this.state.read(cx);
+                        if !s.needs_setup() && s.folder_enabled != Some(true) && !s.busy {
+                            let name = input.read(cx).value().to_string();
+                            this.state.update(cx, |s, cx| s.rename_folder(name, cx));
+                        }
                     }
+                    _ => {}
+                }
+            }),
+        );
+        subscriptions.push(
+            cx.subscribe_in(&activity_search, window, |this, _, event: &InputEvent, _, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.activity_recent_scroll.set_offset(point(px(0.), px(0.)));
+                    cx.notify();
+                }
+            }),
+        );
+        subscriptions.push(
+            cx.subscribe_in(&logs_search, window, |this, _, event: &InputEvent, _, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.logs_scroll.set_offset(point(px(0.), px(0.)));
+                    cx.notify();
                 }
             }),
         );
@@ -584,49 +550,74 @@ impl MainView {
             }),
         );
         // A limit applies when its field is left or Enter is pressed, if it is switched on.
-        // Invalid input reverts to the active limit so the field never disagrees with the engine.
+        // Live validation flags invalid numbers immediately; invalid input reverts on blur.
         subscriptions.push(
             cx.subscribe_in(&download_limit, window, |this, input, event: &InputEvent, window, cx| {
-                if matches!(event, InputEvent::PressEnter { .. } | InputEvent::Blur) {
-                    let typed = typed_limit(&input.read(cx).value());
-                    let active = this.state.read(cx).prefs.download_limit_kbps;
-                    if active > 0 {
-                        match typed {
-                            Some(limit) => {
-                                this.synced_download_limit = limit;
-                                this.state.update(cx, |s, cx| s.set_limits(Some(limit), None, cx));
-                            }
-                            None => {
-                                input.update(cx, |i, cx| i.set_value(active.to_string(), window, cx));
+                match event {
+                    InputEvent::Change => {
+                        let valid = typed_limit(&input.read(cx).value()).is_some();
+                        if this.download_limit_invalid == valid {
+                            this.download_limit_invalid = !valid;
+                            cx.notify();
+                        }
+                    }
+                    InputEvent::PressEnter { .. } | InputEvent::Blur => {
+                        let typed = typed_limit(&input.read(cx).value());
+                        let active = this.state.read(cx).prefs.download_limit_kbps;
+                        if active > 0 {
+                            match typed {
+                                Some(limit) => {
+                                    this.download_limit_invalid = false;
+                                    this.synced_download_limit = limit;
+                                    this.state.update(cx, |s, cx| s.set_limits(Some(limit), None, cx));
+                                }
+                                None => {
+                                    this.download_limit_invalid = false;
+                                    input.update(cx, |i, cx| i.set_value(active.to_string(), window, cx));
+                                    cx.notify();
+                                }
                             }
                         }
                     }
+                    _ => {}
                 }
             }),
         );
         subscriptions.push(
             cx.subscribe_in(&upload_limit, window, |this, input, event: &InputEvent, window, cx| {
-                if matches!(event, InputEvent::PressEnter { .. } | InputEvent::Blur) {
-                    let typed = typed_limit(&input.read(cx).value());
-                    let active = this.state.read(cx).prefs.upload_limit_kbps;
-                    if active > 0 {
-                        match typed {
-                            Some(limit) => {
-                                this.synced_upload_limit = limit;
-                                this.state.update(cx, |s, cx| s.set_limits(None, Some(limit), cx));
-                            }
-                            None => {
-                                input.update(cx, |i, cx| i.set_value(active.to_string(), window, cx));
+                match event {
+                    InputEvent::Change => {
+                        let valid = typed_limit(&input.read(cx).value()).is_some();
+                        if this.upload_limit_invalid == valid {
+                            this.upload_limit_invalid = !valid;
+                            cx.notify();
+                        }
+                    }
+                    InputEvent::PressEnter { .. } | InputEvent::Blur => {
+                        let typed = typed_limit(&input.read(cx).value());
+                        let active = this.state.read(cx).prefs.upload_limit_kbps;
+                        if active > 0 {
+                            match typed {
+                                Some(limit) => {
+                                    this.upload_limit_invalid = false;
+                                    this.synced_upload_limit = limit;
+                                    this.state.update(cx, |s, cx| s.set_limits(None, Some(limit), cx));
+                                }
+                                None => {
+                                    this.upload_limit_invalid = false;
+                                    input.update(cx, |i, cx| i.set_value(active.to_string(), window, cx));
+                                    cx.notify();
+                                }
                             }
                         }
                     }
+                    _ => {}
                 }
             }),
         );
 
         let settings = app.read(cx).settings.clone();
-        let initial_notice_activity = state.read(cx).notice.clone();
-        let initial_notice_about = app.read(cx).notice.clone();
+        let initial_notice = state.read(cx).notice.clone().or_else(|| app.read(cx).notice.clone());
         let initial_login_code = state.read(cx).login_code.clone();
         crate::apply_appearance(settings.appearance, Some(window), cx);
         let env_page = std::env::var("BD_PAGE").ok();
@@ -654,25 +645,29 @@ impl MainView {
             exclusion,
             download_limit,
             upload_limit,
+            activity_search,
+            logs_search,
             choosing_folders: env_page.as_deref() == Some("account"),
             editing_exclusions: false,
             editing_limits: false,
+            download_limit_invalid: false,
+            upload_limit_invalid: false,
             confirming_unlink: false,
             confirming_remove: false,
             confirming_download_all: false,
+            confirming_free_space: false,
             activity_tab,
             activity_filter: ActivityFilter::All,
             activity_this_account: false,
             log_filter: LogFilter::All,
             logs_paused: false,
             logs_frozen: Vec::new(),
+            copied_log_id: None,
             placeholder_language: settings.language,
             synced_folder_name: initial_folder_name,
             synced_download_limit: prefs.download_limit_kbps,
             synced_upload_limit: prefs.upload_limit_kbps,
-            last_notice_activity: initial_notice_activity.clone(),
-            last_notice_logs: initial_notice_activity,
-            last_notice_about: initial_notice_about,
+            last_notice: initial_notice,
             last_login_code: initial_login_code,
             activity_recent_scroll: VirtualListScrollHandle::new(),
             logs_scroll: VirtualListScrollHandle::new(),
@@ -687,6 +682,12 @@ impl MainView {
             self.placeholder_language = language;
             self.exclusion.update(cx, |input, cx| {
                 input.set_placeholder(text(t!("exclude.placeholder")), window, cx)
+            });
+            self.activity_search.update(cx, |input, cx| {
+                input.set_placeholder(text(t!("activity.search_placeholder")), window, cx)
+            });
+            self.logs_search.update(cx, |input, cx| {
+                input.set_placeholder(text(t!("logs.search_placeholder")), window, cx)
             });
         }
     }
@@ -725,7 +726,7 @@ impl MainView {
     fn sync_state_caches(&mut self, cx: &Context<Self>) {
         let s = self.state.read(cx);
         if let Some(notice) = &s.notice {
-            self.last_notice_activity = Some(notice.clone());
+            self.last_notice = Some(notice.clone());
         }
         if let Some(code) = &s.login_code {
             self.last_login_code = Some(code.clone());
@@ -734,7 +735,54 @@ impl MainView {
 
     fn sync_app_caches(&mut self, cx: &Context<Self>) {
         if let Some(notice) = &self.app.read(cx).notice {
-            self.last_notice_about = Some(notice.clone());
+            self.last_notice = Some(notice.clone());
+        }
+    }
+
+    fn clear_notices(&mut self, cx: &mut Context<Self>) {
+        self.state.update(cx, |s, cx| {
+            s.notice = None;
+            cx.notify();
+        });
+        if self.app != self.state {
+            self.app.update(cx, |a, cx| {
+                a.notice = None;
+                cx.notify();
+            });
+        }
+        let others: Vec<Entity<AppState>> = self.accounts.read(cx).list.clone();
+        for acc in others {
+            if acc.read(cx).notice.is_some() {
+                acc.update(cx, |s, cx| {
+                    s.notice = None;
+                    cx.notify();
+                });
+            }
+        }
+    }
+
+    /// Cancels active inline confirmations, closes open disclosures, and dismisses banners on Escape.
+    fn dismiss(&mut self, cx: &mut Context<Self>) {
+        let mut changed = false;
+        for flag in [
+            &mut self.confirming_unlink,
+            &mut self.confirming_remove,
+            &mut self.confirming_download_all,
+            &mut self.confirming_free_space,
+            &mut self.editing_exclusions,
+            &mut self.editing_limits,
+            &mut self.choosing_folders,
+        ] {
+            if *flag {
+                *flag = false;
+                changed = true;
+            }
+        }
+        self.download_limit_invalid = false;
+        self.upload_limit_invalid = false;
+        self.clear_notices(cx);
+        if changed {
+            cx.notify();
         }
     }
 
@@ -809,9 +857,12 @@ impl MainView {
         self.confirming_unlink = false;
         self.confirming_remove = false;
         self.confirming_download_all = false;
+        self.confirming_free_space = false;
         self.choosing_folders = false;
         self.editing_exclusions = false;
         self.editing_limits = false;
+        self.download_limit_invalid = false;
+        self.upload_limit_invalid = false;
         let (name, dl, ul, notice, login_code) = {
             let s = self.state.read(cx);
             (
@@ -822,7 +873,9 @@ impl MainView {
                 s.login_code.clone(),
             )
         };
-        self.last_notice_activity = notice;
+        if notice.is_some() {
+            self.last_notice = notice;
+        }
         self.last_login_code = login_code;
         self.activity_recent_scroll.set_offset(point(px(0.), px(0.)));
         self.folders_scroll.set_offset(point(px(0.), px(0.)));
@@ -846,6 +899,7 @@ impl MainView {
         self.confirming_unlink = false;
         self.confirming_remove = false;
         self.confirming_download_all = false;
+        self.confirming_free_space = false;
         if page == Page::About {
             self.app.update(cx, |s, cx| s.refresh_onedrive(cx));
         }
@@ -853,20 +907,20 @@ impl MainView {
     }
 
     /// What is going on, with the code to type during a sign-in.
-    fn status_line(&self, palette: Palette, cx: &Context<Self>) -> Div {
-        self.status_line_for(&self.state, palette, cx)
+    fn status_line(&self, tokens: Tokens, cx: &Context<Self>) -> Div {
+        self.status_line_for(&self.state, tokens, cx)
     }
 
-    fn status_line_for(&self, source: &Entity<AppState>, palette: Palette, cx: &Context<Self>) -> Div {
+    fn status_line_for(&self, source: &Entity<AppState>, tokens: Tokens, cx: &Context<Self>) -> Div {
         let state = source.read(cx);
         h_flex()
             .gap_1p5()
             .items_start()
             .text_sm()
             .text_color(if state.status.failed {
-                palette.danger
+                tokens.danger
             } else {
-                palette.muted
+                tokens.muted
             })
             .when(state.busy, |line| {
                 line.child(
@@ -876,7 +930,7 @@ impl MainView {
                         .flex_none()
                         .items_center()
                         .justify_center()
-                        .child(Spinner::new().small().color(palette.muted).ease(gpui_kit::linear)),
+                        .child(Spinner::new().small().color(tokens.muted).ease(gpui_kit::linear)),
                 )
             })
             .when(state.status.failed, |line| {
@@ -927,8 +981,7 @@ impl MainView {
             )
     }
 
-    fn code_box(&self, code: SharedString, palette: Palette, cx: &mut Context<Self>) -> Div {
-        let theme = cx.theme();
+    fn code_box(&self, code: SharedString, tokens: Tokens, cx: &mut Context<Self>) -> Div {
         v_flex()
             .py_3()
             .px_4()
@@ -936,19 +989,19 @@ impl MainView {
             .items_center()
             .rounded(px(10.))
             .border_1()
-            .border_color(palette.line)
-            .bg(theme.background.opacity(0.6))
+            .border_color(tokens.border)
+            .bg(tokens.surface_subtle)
             .child(
                 div()
                     .text_3xl()
                     .font_weight(FontWeight::BOLD)
-                    .font_family(theme.mono_font_family.clone())
+                    .font_family(Tokens::mono_font())
                     .child(code),
             )
             .child(
                 div()
                     .text_xs()
-                    .text_color(palette.muted)
+                    .text_color(tokens.muted)
                     .child(text(t!("account.code_hint"))),
             )
             .child(
@@ -956,8 +1009,7 @@ impl MainView {
                     .gap_2()
                     .pt_1()
                     .child(
-                        Button::new("login-copy-code")
-                            .small()
+                        btn_secondary("login-copy-code")
                             .icon(Icon::new(IconName::Copy))
                             .label(text(t!("account.copy_code")))
                             .on_click(
@@ -965,8 +1017,7 @@ impl MainView {
                             ),
                     )
                     .child(
-                        Button::new("login-open-page")
-                            .small()
+                        btn_secondary("login-open-page")
                             .icon(Icon::new(IconName::ExternalLink))
                             .label(text(t!("account.open_page")))
                             .on_click(
@@ -974,9 +1025,7 @@ impl MainView {
                             ),
                     )
                     .child(
-                        Button::new("login-cancel")
-                            .small()
-                            .ghost()
+                        btn_ghost("login-cancel", tokens, cx)
                             .label(text(t!("action.cancel")))
                             .on_click(
                                 cx.listener(|this, _, _, cx| this.state.update(cx, |s, cx| s.cancel_sign_in(cx))),
@@ -990,7 +1039,7 @@ impl MainView {
         id: &'static str,
         active: Option<Status>,
         fallback: Option<Status>,
-        palette: Palette,
+        tokens: Tokens,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
@@ -1009,11 +1058,18 @@ impl MainView {
             return None;
         }
         let notice = active.or(fallback)?;
+        let tint = if notice.failed { tokens.danger } else { tokens.success };
         let banner = h_flex()
-            .px_1()
-            .gap_1p5()
+            .px_3()
+            .py_2()
+            .gap_2()
+            .items_center()
+            .rounded(px(8.))
+            .border_1()
+            .border_color(tint.opacity(if tokens.dark { 0.40 } else { 0.28 }))
+            .bg(tint.opacity(if tokens.dark { 0.14 } else { 0.08 }))
             .text_sm()
-            .text_color(if notice.failed { palette.danger } else { palette.success })
+            .text_color(tint)
             .opacity(opacity)
             .child(
                 Icon::new(if notice.failed {
@@ -1021,9 +1077,14 @@ impl MainView {
                 } else {
                     IconName::CircleCheck
                 })
-                .small(),
+                .small()
+                .flex_none(),
             )
-            .child(notice.text)
+            .child(div().flex_1().min_w_0().child(notice.text))
+            .child(
+                btn_icon("dismiss-notice", IconName::Close)
+                    .on_click(cx.listener(|this, _, _, cx| this.clear_notices(cx))),
+            )
             .into_any_element();
         if cx.reduce_motion() {
             Some(banner)
@@ -1043,7 +1104,7 @@ impl MainView {
         &self,
         id: &'static str,
         active: Option<SharedString>,
-        palette: Palette,
+        tokens: Tokens,
         padded: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -1063,7 +1124,7 @@ impl MainView {
             return None;
         }
         let code = active.or_else(|| self.last_login_code.clone())?;
-        let content = self.code_box(code, palette, cx);
+        let content = self.code_box(code, tokens, cx);
         let wrapped = if padded {
             div().px_4().pb_4().opacity(opacity).child(content).into_any_element()
         } else {
@@ -1085,7 +1146,7 @@ impl MainView {
 
     // ---- First-run setup ------------------------------------------------
 
-    fn render_setup(&mut self, palette: Palette, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    fn render_setup(&mut self, palette: Tokens, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let state = self.state.read(cx);
         let busy = state.busy;
         let signed_in = state.signed_in;
@@ -1144,9 +1205,7 @@ impl MainView {
                             )
                             .when(requesting_code, |row| {
                                 row.child(
-                                    Button::new("setup-cancel-request")
-                                        .small()
-                                        .ghost()
+                                    btn_ghost("setup-cancel-request", palette, cx)
                                         .label(text(t!("action.cancel")))
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.state.update(cx, |s, cx| s.cancel_sign_in(cx));
@@ -1154,10 +1213,9 @@ impl MainView {
                                 )
                             })
                             .child(
-                                Button::new("setup-sign-in")
-                                    .primary()
+                                btn_primary_lg("setup-sign-in")
                                     .label(text(t!("account.sign_in")))
-                                    .disabled(busy)
+                                    .disabled_cursor(busy)
                                     .on_click(
                                         cx.listener(|this, _, _, cx| this.state.update(cx, |s, cx| s.sign_in(cx))),
                                     ),
@@ -1195,15 +1253,16 @@ impl MainView {
                     .gap_3()
                     .items_start()
                     .child(
-                        div()
-                            .mt_0p5()
-                            .child(Checkbox::new(id).checked(checked).disabled(busy).on_click(cx.listener(
+                        div().mt_0p5().child(checkbox_control(
+                            Checkbox::new(id).checked(checked).disabled(busy).on_click(cx.listener(
                                 move |this, checked: &bool, _, cx| {
                                     let checked = *checked;
                                     this.state
                                         .update(cx, |s, cx| s.toggle_setup(|c| change(c, checked), cx));
                                 },
-                            ))),
+                            )),
+                            busy,
+                        )),
                     )
                     .child(
                         v_flex()
@@ -1264,10 +1323,9 @@ impl MainView {
                             )
                             .child(div().flex_1().min_w_0().text_sm().truncate().child(place))
                             .child(
-                                Button::new("setup-place")
-                                    .small()
+                                btn_secondary("setup-place")
                                     .label(text(t!("setup.change_place")))
-                                    .disabled(busy)
+                                    .disabled_cursor(busy)
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.state.update(cx, |s, cx| s.choose_folder_place(cx));
                                     })),
@@ -1396,11 +1454,8 @@ impl MainView {
                         })
                         .when(!library, |bar| {
                             bar.child(
-                                Button::new("setup-switch-account")
-                                    .ghost()
-                                    .small()
-                                    .px_2p5()
-                                    .disabled(busy)
+                                btn_ghost("setup-switch-account", palette, cx)
+                                    .disabled_cursor(busy)
                                     .label(text(t!("setup.switch_account")))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.state.update(cx, |s, cx| s.sign_out(cx));
@@ -1426,10 +1481,9 @@ impl MainView {
                             .children(detail(text(t!("setup.start_detail")), palette.muted)),
                     )
                     .child(
-                        Button::new("setup-finish")
-                            .primary()
+                        btn_primary_lg("setup-finish")
                             .label(text(t!("setup.finish")))
-                            .disabled(busy)
+                            .disabled_cursor(busy)
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 let name = nameable.then(|| this.folder_name.read(cx).value().to_string());
                                 this.state.update(cx, |s, cx| s.finish_setup(name, cx))
@@ -1470,10 +1524,8 @@ impl MainView {
                     .when(secondary, |column| {
                         column.child(
                             h_flex().child(
-                                Button::new("setup-cancel")
-                                    .ghost()
-                                    .small()
-                                    .disabled(busy)
+                                btn_ghost("setup-cancel", palette, cx)
+                                    .disabled_cursor(busy)
                                     .label(text(if library {
                                         t!("library.cancel_add")
                                     } else {
@@ -1495,33 +1547,39 @@ impl MainView {
 
     // ---- Settings pages -------------------------------------------------
 
-    /// The accounts of this computer, to pick the one shown. `None` while
-    /// there is only one.
-    fn account_switcher(&self, palette: Palette, cx: &mut Context<Self>) -> Option<Div> {
-        let accounts = self.accounts.read(cx);
-        let shown = accounts.current;
-        let can_add = accounts.can_add();
-        (accounts.list.len() > 1).then(|| {
-            let mut list = v_flex().gap_1().pb_2().mb_1().border_b_1().border_color(palette.line);
-            if can_add {
-                list = list.child(
-                    h_flex()
-                        .px_2p5()
-                        .pb_0p5()
-                        .items_center()
-                        .justify_between()
-                        .child(
-                            div()
-                                .text_xs()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(palette.muted)
-                                .child(text(t!("accounts.heading"))),
-                        )
-                        .child(
-                            Button::new("switcher-add-account")
-                                .ghost()
-                                .xsmall()
-                                .icon(Icon::new(IconName::Plus))
+    /// The accounts of this computer, shown at the top of the sidebar so even a single
+    /// account immediately anchors the active space (and offers `+` when adding accounts is supported).
+    fn account_switcher(&self, tokens: Tokens, window: &mut Window, cx: &mut Context<Self>) -> Option<Div> {
+        let (account_list, shown, can_add) = {
+            let accounts = self.accounts.read(cx);
+            (accounts.list.clone(), accounts.current, accounts.can_add())
+        };
+        if account_list.is_empty() {
+            return None;
+        }
+        let multiple = account_list.len() > 1;
+        let mut list = v_flex().gap_1().pb_2().mb_1().border_b_1().border_color(tokens.border);
+        if multiple || can_add {
+            list = list.child(
+                h_flex()
+                    .px_2p5()
+                    .pb_0p5()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(tokens.muted)
+                            .child(text(if multiple {
+                                t!("accounts.heading")
+                            } else {
+                                t!("nav.drive")
+                            })),
+                    )
+                    .when(can_add, |hdr| {
+                        hdr.child(
+                            btn_icon("switcher-add-account", IconName::Plus)
                                 .tooltip(text(t!("accounts.add")))
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     let added = this.accounts.update(cx, |accounts, cx| accounts.add(cx));
@@ -1529,53 +1587,55 @@ impl MainView {
                                         this.state.update(cx, |s, cx| s.report(Err(e), cx));
                                     }
                                 })),
-                        ),
-                );
+                        )
+                    }),
+            );
+        }
+        // Group SharePoint libraries directly beneath their owning OneDrive account
+        // (matched by email) so ownership is clear without repeating the email address.
+        let mut placed = vec![false; account_list.len()];
+        let mut ordered: Vec<(usize, bool)> = Vec::with_capacity(account_list.len());
+        for (index, account) in account_list.iter().enumerate() {
+            if placed[index] {
+                continue;
             }
-            // Group SharePoint libraries directly beneath their owning OneDrive account
-            // (matched by email) so ownership is clear without repeating the email address.
-            let mut placed = vec![false; accounts.list.len()];
-            let mut ordered: Vec<(usize, bool)> = Vec::with_capacity(accounts.list.len());
-            for (index, account) in accounts.list.iter().enumerate() {
-                if placed[index] {
-                    continue;
-                }
-                let read = account.read(cx);
-                if read.library {
-                    continue;
-                }
-                placed[index] = true;
-                ordered.push((index, false));
-                let owner_email = read
-                    .account
-                    .as_ref()
-                    .map(|a| a.email.clone())
-                    .filter(|e| !e.is_empty());
-                if let Some(email) = owner_email {
-                    for (lib_index, candidate) in accounts.list.iter().enumerate() {
-                        if placed[lib_index] {
-                            continue;
-                        }
-                        let cand = candidate.read(cx);
-                        if cand.library
-                            && cand
-                                .account
-                                .as_ref()
-                                .is_some_and(|a| a.email.eq_ignore_ascii_case(&email))
-                        {
-                            placed[lib_index] = true;
-                            ordered.push((lib_index, true));
-                        }
+            let read = account.read(cx);
+            if read.library {
+                continue;
+            }
+            placed[index] = true;
+            ordered.push((index, false));
+            let owner_email = read
+                .account
+                .as_ref()
+                .map(|a| a.email.clone())
+                .filter(|e| !e.is_empty());
+            if let Some(email) = owner_email {
+                for (lib_index, candidate) in account_list.iter().enumerate() {
+                    if placed[lib_index] {
+                        continue;
+                    }
+                    let cand = candidate.read(cx);
+                    if cand.library
+                        && cand
+                            .account
+                            .as_ref()
+                            .is_some_and(|a| a.email.eq_ignore_ascii_case(&email))
+                    {
+                        placed[lib_index] = true;
+                        ordered.push((lib_index, true));
                     }
                 }
             }
-            for (index, was_placed) in placed.into_iter().enumerate() {
-                if !was_placed {
-                    ordered.push((index, false));
-                }
+        }
+        for (index, was_placed) in placed.into_iter().enumerate() {
+            if !was_placed {
+                ordered.push((index, false));
             }
-            for (index, nested_library) in ordered {
-                let account = accounts.list[index].read(cx);
+        }
+        for (index, nested_library) in ordered {
+            let (is_library, primary, subtitle, status_dot) = {
+                let account = account_list[index].read(cx);
                 let is_library = account.library;
                 let who = account
                     .account
@@ -1603,56 +1663,93 @@ impl MainView {
                     (primary != who).then_some(who)
                 };
                 let status_dot = if !account.refusals.is_empty() || account.status.failed {
-                    Some(palette.danger)
+                    Some(tokens.danger)
                 } else if account.prefs.paused {
-                    Some(palette.warning)
+                    Some(tokens.warning)
                 } else {
                     None
                 };
-                let active = index == shown;
-                list = list.child(
-                    h_flex()
-                        .id(SharedString::from(format!("account-{index}")))
-                        .px_2p5()
-                        .py_1p5()
-                        .gap_2p5()
-                        .rounded(px(8.))
-                        .cursor_pointer()
-                        .border_1()
-                        .border_color(if active { palette.line } else { gpui_kit::transparent_black() })
-                        .when(active, |item| item.bg(palette.card))
-                        .when(!active, |item| item.hover(|style| style.bg(palette.line.opacity(0.5))))
-                        .focus_visible(|style| style.border_color(palette.ring))
-                        .child(service_icon(is_library, 20.))
-                        .child(
-                            v_flex()
-                                .flex_1()
-                                .min_w_0()
-                                .child(div().text_sm().font_weight(FontWeight::MEDIUM).truncate().child(primary))
-                                .children(
-                                    subtitle
-                                        .map(|sub| div().text_xs().text_color(palette.muted).truncate().child(sub)),
-                                ),
-                        )
-                        .when_some(status_dot, |item, color| {
-                            item.child(div().size(px(7.)).flex_none().rounded_full().bg(color))
-                        })
-                        .on_click(cx.listener(move |this, _, _, cx| {
+                (is_library, primary, subtitle, status_dot)
+            };
+            let active = index == shown;
+            let item_id = SharedString::from(format!("account-{index}"));
+            let fh = focus_handle(item_id.clone(), window, cx);
+            list = list.child(
+                h_flex()
+                    .id(item_id)
+                    .px_2p5()
+                    .py_1p5()
+                    .gap_2p5()
+                    .rounded(px(8.))
+                    .cursor_pointer()
+                    .track_focus(&fh)
+                    .tab_stop(true)
+                    .border_1()
+                    .border_color(if active {
+                        tokens.border
+                    } else {
+                        gpui_kit::transparent_black()
+                    })
+                    .when(active, |item| item.bg(tokens.surface))
+                    .when(!active, |item| {
+                        item.hover(|style| style.bg(tokens.row_hover))
+                            .active(|style| style.bg(tokens.active_subtle))
+                    })
+                    .focus_visible(|style| style.border_color(tokens.ring))
+                    .child(service_icon(is_library, 20.))
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .child(div().text_sm().font_weight(FontWeight::MEDIUM).truncate().child(primary))
+                            .children(
+                                subtitle
+                                    .map(|sub| div().text_xs().text_color(tokens.muted).truncate().child(sub)),
+                            ),
+                    )
+                    .when_some(status_dot, |item, color| {
+                        item.child(div().size(px(7.)).flex_none().rounded_full().bg(color))
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if multiple {
                             this.accounts.update(cx, |accounts, cx| accounts.show(index, cx));
-                        })),
-                );
-            }
-            list
-        })
+                        } else {
+                            this.show(Page::Account, cx);
+                        }
+                    }))
+                    .on_key_down(cx.listener(move |this, ev: &gpui_kit::KeyDownEvent, _, cx| {
+                        if matches!(ev.keystroke.key.as_str(), "enter" | "space") {
+                            if multiple {
+                                this.accounts.update(cx, |accounts, cx| accounts.show(index, cx));
+                            } else {
+                                this.show(Page::Account, cx);
+                            }
+                        }
+                    })),
+            );
+        }
+        Some(list)
     }
 
-    fn render_sidebar(&mut self, palette: Palette, cx: &mut Context<Self>) -> Div {
-        let switcher = self.account_switcher(palette, cx);
+    fn render_sidebar(&mut self, tokens: Tokens, layout: Layout, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        let switcher = self.account_switcher(tokens, window, cx);
         let state = self.state.read(cx);
         let account = state.account.clone();
         let current = self.page;
         let refusal_count = state.refusals.len();
-        let item = |id: &'static str, page: Page, icon: IconName, label: SharedString, count: usize| {
+        let activity_error_count = state
+            .activity
+            .recent
+            .iter()
+            .filter(|p| p.outcome != bd_activity::Outcome::Done)
+            .count();
+        let mut item = |id: &'static str,
+                        page: Page,
+                        icon: IconName,
+                        label: SharedString,
+                        shortcut: &'static str,
+                        count: usize,
+                        badge_color: Hsla| {
             let active = current == page;
             let badge = (count > 0).then(|| {
                 if count > 99 {
@@ -1661,6 +1758,9 @@ impl MainView {
                     SharedString::from(count.to_string())
                 }
             });
+            let has_badge = badge.is_some();
+            let fh = focus_handle(id, window, cx);
+            let key_hint = shortcut_hint(shortcut);
             h_flex()
                 .id(id)
                 .px_2p5()
@@ -1670,19 +1770,24 @@ impl MainView {
                 .rounded(px(7.))
                 .text_sm()
                 .cursor_pointer()
+                .track_focus(&fh)
+                .tab_stop(true)
                 .border_1()
                 .border_color(gpui_kit::transparent_black())
                 .when(active, |item| {
-                    item.bg(palette.tile)
+                    item.bg(tokens.primary_soft)
                         .font_weight(FontWeight::MEDIUM)
-                        .text_color(palette.active_text)
+                        .text_color(tokens.active_text)
                 })
-                .when(!active, |item| item.hover(|style| style.bg(palette.line.opacity(0.5))))
-                .focus_visible(|style| style.border_color(palette.ring))
+                .when(!active, |item| {
+                    item.hover(|style| style.bg(tokens.row_hover))
+                        .active(|style| style.bg(tokens.active_subtle))
+                })
+                .focus_visible(|style| style.border_color(tokens.ring))
                 .child(Icon::new(icon).small().flex_none().text_color(if active {
-                    palette.primary
+                    tokens.primary
                 } else {
-                    palette.icon
+                    tokens.icon
                 }))
                 .child(div().flex_1().min_w_0().whitespace_nowrap().truncate().child(label))
                 .when_some(badge, |item, count_text| {
@@ -1696,7 +1801,7 @@ impl MainView {
                             .items_center()
                             .justify_center()
                             .rounded_full()
-                            .bg(palette.danger)
+                            .bg(badge_color)
                             .text_size(px(11.))
                             .line_height(px(11.))
                             .font_weight(FontWeight::SEMIBOLD)
@@ -1704,8 +1809,78 @@ impl MainView {
                             .child(count_text),
                     )
                 })
+                .when(!has_badge && !layout.compact, |item| {
+                    item.child(
+                        div()
+                            .flex_none()
+                            .text_size(px(11.))
+                            .font_family(Tokens::mono_font())
+                            .text_color(tokens.muted.opacity(0.65))
+                            .child(key_hint),
+                    )
+                })
                 .on_click(cx.listener(move |this, _, _, cx| this.show(page, cx)))
+                .on_key_down(cx.listener(move |this, ev: &gpui_kit::KeyDownEvent, _, cx| {
+                    if matches!(ev.keystroke.key.as_str(), "enter" | "space") {
+                        this.show(page, cx);
+                    }
+                }))
         };
+        let nav_sync = item(
+            "nav-sync",
+            Page::Sync,
+            IconName::RefreshCw,
+            text(t!("page.sync")),
+            "1",
+            refusal_count,
+            tokens.danger,
+        );
+        let nav_account = item(
+            "nav-account",
+            Page::Account,
+            IconName::CircleUser,
+            text(t!("page.account")),
+            "3",
+            0,
+            tokens.danger,
+        );
+        let nav_activity = item(
+            "nav-activity",
+            Page::Activity,
+            IconName::Activity,
+            text(t!("page.activity")),
+            "2",
+            activity_error_count,
+            tokens.warning,
+        );
+        let nav_notifications = item(
+            "nav-notifications",
+            Page::Notifications,
+            IconName::Bell,
+            text(t!("page.notifications")),
+            "4",
+            0,
+            tokens.danger,
+        );
+        let nav_general = item(
+            "nav-general",
+            Page::General,
+            IconName::Settings,
+            text(t!("page.general")),
+            "5",
+            0,
+            tokens.danger,
+        );
+        let nav_about = item(
+            "nav-about",
+            Page::About,
+            IconName::Info,
+            text(t!("page.about")),
+            "6",
+            0,
+            tokens.danger,
+        );
+        let storage_fh = focus_handle("sidebar-storage-link", window, cx);
         let storage = (current != Page::Account)
             .then_some(account)
             .flatten()
@@ -1718,29 +1893,38 @@ impl MainView {
                     .gap_1p5()
                     .rounded(px(8.))
                     .border_1()
-                    .border_color(palette.line.opacity(0.55))
-                    .bg(palette.card.opacity(0.65))
+                    .border_color(tokens.border)
+                    .bg(tokens.surface.opacity(0.8))
                     .cursor_pointer()
-                    .hover(|style| style.bg(palette.card))
+                    .track_focus(&storage_fh)
+                    .tab_stop(true)
+                    .hover(|style| style.bg(tokens.surface).border_color(tokens.border_strong))
+                    .active(|style| style.bg(tokens.row_hover))
+                    .focus_visible(|style| style.border_color(tokens.ring))
                     .on_click(cx.listener(|this, _, _, cx| this.show(Page::Account, cx)))
+                    .on_key_down(cx.listener(|this, ev: &gpui_kit::KeyDownEvent, _, cx| {
+                        if matches!(ev.keystroke.key.as_str(), "enter" | "space") {
+                            this.show(Page::Account, cx);
+                        }
+                    }))
                     .child(
                         h_flex()
                             .gap_2()
                             .text_xs()
                             .font_weight(FontWeight::MEDIUM)
-                            .child(Icon::new(IconName::HardDrive).small().text_color(palette.muted))
+                            .child(Icon::new(IconName::HardDrive).small().text_color(tokens.muted))
                             .child(text(t!("storage.title"))),
                     )
                     .child(
                         Progress::new("sidebar-storage")
                             .value(account.used_fraction() * 100.)
                             .color(if account.used_fraction() > 0.9 {
-                                palette.danger
+                                tokens.danger
                             } else {
-                                palette.primary
+                                tokens.primary
                             }),
                     )
-                    .child(div().text_xs().text_color(palette.muted).child(text(t!(
+                    .child(div().text_xs().text_color(tokens.muted).child(text(t!(
                         "storage.used_of",
                         used = human_size(account.quota_used),
                         total = human_size(account.quota_total)
@@ -1753,69 +1937,39 @@ impl MainView {
                 .pb_0p5()
                 .text_xs()
                 .font_weight(FontWeight::MEDIUM)
-                .text_color(palette.muted)
+                .text_color(tokens.muted)
                 .child(label)
         };
         v_flex()
-            .w(px(264.))
+            .w(px(layout.sidebar_w))
             .flex_none()
             .h_full()
             .p_3()
             .gap_0p5()
-            .bg(palette.side)
+            .bg(tokens.sidebar)
             .border_r_1()
-            .border_color(palette.line)
+            .border_color(tokens.border)
             .children(switcher)
             .child(group_label(text(t!("nav.drive"))))
-            .child(item(
-                "nav-sync",
-                Page::Sync,
-                IconName::RefreshCw,
-                text(t!("page.sync")),
-                refusal_count,
-            ))
-            .child(item(
-                "nav-account",
-                Page::Account,
-                IconName::CircleUser,
-                text(t!("page.account")),
-                0,
-            ))
-            .child(div().h(px(1.)).mx_2().my_1p5().bg(palette.line.opacity(0.6)))
+            .child(nav_sync)
+            .child(nav_account)
+            .child(div().h(px(1.)).mx_2().my_1p5().bg(tokens.border_subtle))
             .child(group_label(text(t!("nav.app"))))
-            .child(item(
-                "nav-activity",
-                Page::Activity,
-                IconName::Activity,
-                text(t!("page.activity")),
-                0,
-            ))
-            .child(item(
-                "nav-notifications",
-                Page::Notifications,
-                IconName::Bell,
-                text(t!("page.notifications")),
-                0,
-            ))
-            .child(item(
-                "nav-general",
-                Page::General,
-                IconName::Settings,
-                text(t!("page.general")),
-                0,
-            ))
-            .child(item(
-                "nav-about",
-                Page::About,
-                IconName::Info,
-                text(t!("page.about")),
-                0,
-            ))
+            .child(nav_activity)
+            .child(nav_notifications)
+            .child(nav_general)
+            .child(nav_about)
             .child(div().flex_1())
             .children(storage)
     }
 
-    fn page_sync(&mut self, palette: Palette, window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
+    fn page_sync(
+        &mut self,
+        palette: Tokens,
+        layout: Layout,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
         let state = self.state.read(cx);
         let mono_font = cx.theme().mono_font_family.clone();
         let busy = state.busy;
@@ -1866,102 +2020,164 @@ impl MainView {
         } else {
             t!("hero.connected")
         };
-        let hero = card(palette)
-            .p_4()
-            .gap_4()
+        // Natural descending type scale: 18px status title → 14px live status → 12px account identity.
+        let hero_identity = h_flex()
+            .flex_1()
+            .min_w_0()
+            .gap_3p5()
+            .items_center()
+            .child(service_hero_badge(is_library, if layout.wide_hero { 48. } else { 44. }, palette))
             .child(
-                h_flex()
-                    .gap_4()
-                    .child(service_hero_badge(is_library, 48., palette))
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .gap_1()
                     .child(
-                        v_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .gap_0p5()
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .child(div().size(px(9.)).flex_none().rounded_full().bg(hero_dot))
                             .child(
-                                h_flex()
-                                    .gap_2()
-                                    .items_center()
-                                    .child(div().size(px(9.)).flex_none().rounded_full().bg(hero_dot))
-                                    .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).child(text(hero_title))),
-                            )
-                            .when_some(account_identity, |col, identity| {
-                                col.child(div().text_xs().text_color(palette.muted).truncate().child(identity))
-                            })
-                            .when(!signed_in && !busy && !state.status.failed, |col| {
-                                col.child(
-                                    div()
-                                        .text_sm()
-                                        .text_color(palette.danger)
-                                        .child(text(t!("hero.session_expired_detail"))),
-                                )
-                            })
-                            .when(signed_in || busy || state.status.failed, |col| {
-                                col.child(self.status_line(palette, cx))
-                            }),
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_lg()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .truncate()
+                                    .child(text(hero_title)),
+                            ),
                     )
-                    .when(!signed_in, |bar| {
-                        let requesting_code = busy && login_code.is_none();
-                        bar.when(requesting_code, |bar| {
-                            bar.child(
-                                Button::new("hero-cancel-sign-in")
-                                    .small()
-                                    .ghost()
-                                    .label(text(t!("action.cancel")))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.state.update(cx, |s, cx| s.cancel_sign_in(cx));
-                                    })),
-                            )
-                        })
-                        .child(
-                            Button::new("hero-sign-in-again")
-                                .small()
-                                .primary()
-                                .label(text(t!("account.sign_in_again")))
-                                .disabled(busy)
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.state.update(cx, |s, cx| s.sign_in(cx));
-                                })),
+                    .when(!signed_in && !busy && !state.status.failed, |col| {
+                        col.child(
+                            div()
+                                .text_sm()
+                                .text_color(palette.danger)
+                                .child(text(t!("hero.session_expired_detail"))),
                         )
                     })
-                    .when(signed_in, |bar| {
-                        bar.child(
-                            h_flex()
-                                .gap_1p5()
-                                .flex_none()
-                                .child(
-                                    Button::new("hero-open-online")
-                                        .small()
-                                        .ghost()
-                                        .icon(Icon::new(IconName::ExternalLink))
-                                        .label(text(t!("sync.open_online")))
-                                        .tooltip(text(t!("item.view_online")))
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.state.update(cx, |s, cx| s.view_online("", cx));
-                                        })),
-                                )
-                                .child(
-                                    Button::new("pause")
-                                        .small()
-                                        .icon(Icon::new(if paused { IconName::Play } else { IconName::Pause }))
-                                        .label(text(if paused { t!("sync.resume") } else { t!("sync.pause") }))
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.state.update(cx, |s, cx| s.set_paused(!paused, cx))
-                                        })),
-                                )
-                                .child(
-                                    Button::new("refresh")
-                                        .small()
-                                        .icon(Icon::new(IconName::RefreshCw))
-                                        .label(text(t!("folder.refresh")))
-                                        .disabled(busy || paused)
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.state.update(cx, |s, cx| s.refresh(cx))
-                                        })),
-                                ),
-                        )
+                    .when(signed_in || busy || state.status.failed, |col| {
+                        col.child(self.status_line(palette, cx))
+                    })
+                    .when_some(account_identity, |col, identity| {
+                        col.child(div().text_xs().text_color(palette.muted).truncate().child(identity))
                     }),
-            )
+            );
+        let pause_tooltip = format!(
+            "{} ({})",
+            if paused { t!("sync.resume") } else { t!("sync.pause") },
+            shortcut_hint("P")
+        );
+        let refresh_tooltip = format!("{} ({})", t!("folder.refresh"), shortcut_hint("R"));
+        let hero_actions: Div = if !signed_in {
+            let requesting_code = busy && login_code.is_none();
+            actions()
+                .when(requesting_code, |bar| {
+                    bar.child(
+                        btn_ghost("hero-cancel-sign-in", palette, cx)
+                            .label(text(t!("action.cancel")))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.state.update(cx, |s, cx| s.cancel_sign_in(cx));
+                            })),
+                    )
+                })
+                .child(
+                    btn_primary("hero-sign-in-again")
+                        .label(text(t!("account.sign_in_again")))
+                        .disabled_cursor(busy)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.state.update(cx, |s, cx| s.sign_in(cx));
+                        })),
+                )
+        } else if layout.wide_hero {
+            actions()
+                .child(
+                    btn_ghost("hero-open-online", palette, cx)
+                        .icon(Icon::new(IconName::ExternalLink))
+                        .label(text(t!("sync.open_online")))
+                        .tooltip(text(t!("item.view_online")))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.state.update(cx, |s, cx| s.view_online("", cx));
+                        })),
+                )
+                .child(
+                    btn_secondary("pause")
+                        .icon(Icon::new(if paused { IconName::Play } else { IconName::Pause }))
+                        .label(text(if paused { t!("sync.resume") } else { t!("sync.pause") }))
+                        .tooltip(pause_tooltip)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.state.update(cx, |s, cx| s.set_paused(!paused, cx))
+                        })),
+                )
+                .child(
+                    btn_secondary("refresh")
+                        .icon(Icon::new(IconName::RefreshCw))
+                        .label(text(t!("folder.refresh")))
+                        .tooltip(refresh_tooltip)
+                        .disabled_cursor(busy || paused)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.state.update(cx, |s, cx| s.refresh(cx))
+                        })),
+                )
+        } else {
+            h_flex()
+                .w_full()
+                .pt_3()
+                .border_t_1()
+                .border_color(palette.border_subtle)
+                .gap_2()
+                .items_center()
+                .justify_between()
+                .flex_wrap()
+                .child(
+                    actions()
+                        .child(
+                            btn_secondary("pause")
+                                .icon(Icon::new(if paused { IconName::Play } else { IconName::Pause }))
+                                .label(text(if paused { t!("sync.resume") } else { t!("sync.pause") }))
+                                .tooltip(pause_tooltip)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.state.update(cx, |s, cx| s.set_paused(!paused, cx))
+                                })),
+                        )
+                        .child(
+                            btn_secondary("refresh")
+                                .icon(Icon::new(IconName::RefreshCw))
+                                .label(text(t!("folder.refresh")))
+                                .tooltip(refresh_tooltip)
+                                .disabled_cursor(busy || paused)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.state.update(cx, |s, cx| s.refresh(cx))
+                                })),
+                        ),
+                )
+                .child(
+                    btn_ghost("hero-open-online", palette, cx)
+                        .icon(Icon::new(IconName::ExternalLink))
+                        .label(text(t!("sync.open_online")))
+                        .tooltip(text(t!("item.view_online")))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.state.update(cx, |s, cx| s.view_online("", cx));
+                        })),
+                )
+        };
+        let hero_body: AnyElement = if layout.wide_hero {
+            h_flex()
+                .gap_4()
+                .items_center()
+                .child(hero_identity)
+                .child(hero_actions)
+                .into_any_element()
+        } else {
+            v_flex()
+                .gap_3p5()
+                .child(hero_identity)
+                .child(hero_actions)
+                .into_any_element()
+        };
+        let hero = hero_card(palette)
+            .p_4()
+            .gap_4()
+            .child(hero_body)
             .children(self.render_code_box(
                 "sync-login-code-presence",
                 login_code,
@@ -1979,39 +2195,36 @@ impl MainView {
                 section(
                     heading(text(t!("refusals.title", count = state.refusals.len())), palette)
                         .text_color(palette.danger)
-                        .child(div().flex_1())
+                        .justify_between()
+                        .flex_wrap()
+                        .gap_y_1p5()
                         .child(
-                            Button::new("refusals-rules")
-                                .label(text(t!("refusals.rules")))
-                                .small()
-                                .ghost()
-                                .px_2p5()
-                                .font_weight(FontWeight::NORMAL)
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.app.update(cx, |s, cx| s.open_url(&rules_url, cx));
-                                })),
-                        )
-                        .child(
-                            Button::new("clear-refusals")
-                                .label(text(t!("refusals.clear")))
-                                .small()
-                                .ghost()
-                                .px_2p5()
-                                .font_weight(FontWeight::NORMAL)
-                                .on_click(
-                                    cx.listener(|this, _, _, cx| this.state.update(cx, |s, cx| s.clear_refusals(cx))),
+                            actions()
+                                .child(
+                                    btn_ghost("refusals-rules", palette, cx)
+                                        .label(text(t!("refusals.rules")))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.app.update(cx, |s, cx| s.open_url(&rules_url, cx));
+                                        })),
+                                )
+                                .child(
+                                    btn_ghost("clear-refusals", palette, cx)
+                                        .label(text(t!("refusals.clear")))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.state.update(cx, |s, cx| s.clear_refusals(cx))
+                                        })),
                                 ),
                         ),
-                    card(palette)
-                        .border_color(palette.danger.opacity(0.35))
+                    alert_card(palette.danger, palette)
                         .child(
                             v_flex()
-                                .max_h(px(220.))
+                                .max_h(px(260.))
                                 .py_1()
                                 .overflow_y_scrollbar()
                                 .children(state.refusals.iter().take(50).enumerate().map(|(idx, refusal)| {
                                     let what = refusal.what().to_owned();
                                     let code = refusal.code().to_owned();
+                                    let hint = refusal_hint(&code);
                                     let can_reveal = has_local
                                         && !what.is_empty()
                                         && matches!(
@@ -2021,29 +2234,66 @@ impl MainView {
                                     let entry = h_flex()
                                         .id(refusal.key.clone())
                                         .px_4()
-                                        .py_2()
-                                        .gap_3()
-                                        .items_start()
+                                        .py_2p5()
+                                        .gap_x_3()
+                                        .gap_y_2()
+                                        .items_center()
+                                        .flex_wrap()
                                         .text_sm()
+                                        .hover(|s| s.bg(palette.row_hover))
                                         .child(
-                                            div()
-                                                .w(px(64.))
-                                                .mt_0p5()
-                                                .flex_none()
-                                                .whitespace_nowrap()
-                                                .text_xs()
-                                                .font_family(mono_font.clone())
-                                                .text_color(palette.muted)
-                                                .child(refusal.time.clone()),
+                                            h_flex()
+                                                .flex_1()
+                                                .min_w(px(220.))
+                                                .gap_2p5()
+                                                .items_start()
+                                                .child(
+                                                    div()
+                                                        .mt_0p5()
+                                                        .flex_none()
+                                                        .child(Icon::new(IconName::CircleAlert).small().text_color(palette.danger)),
+                                                )
+                                                .child(
+                                                    v_flex()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .gap_0p5()
+                                                        .child(
+                                                            h_flex()
+                                                                .gap_2()
+                                                                .items_baseline()
+                                                                .flex_wrap()
+                                                                .child(
+                                                                    div()
+                                                                        .flex_1()
+                                                                        .min_w(px(160.))
+                                                                        .font_weight(FontWeight::MEDIUM)
+                                                                        .child(refusal.text()),
+                                                                )
+                                                                .child(
+                                                                    div()
+                                                                        .flex_none()
+                                                                        .whitespace_nowrap()
+                                                                        .text_xs()
+                                                                        .font_family(mono_font.clone())
+                                                                        .text_color(palette.muted)
+                                                                        .child(refusal.time.clone()),
+                                                                ),
+                                                        )
+                                                        .when_some(hint, |col, guide| {
+                                                            col.child(
+                                                                div()
+                                                                    .text_xs()
+                                                                    .text_color(palette.muted)
+                                                                    .child(guide),
+                                                            )
+                                                        }),
+                                                ),
                                         )
-                                        .child(div().flex_1().min_w_0().child(refusal.text()))
                                         .when(can_reveal, |row| {
                                             let target = what.clone();
                                             row.child(
-                                                Button::new(("refusal-reveal", idx))
-                                                    .small()
-                                                    .ghost()
-                                                    .px_2p5()
+                                                btn_secondary(("refusal-reveal", idx))
                                                     .label(text(t!("item.reveal", app = file_manager)))
                                                     .on_click(cx.listener(move |this, _, _, cx| {
                                                         this.state.update(cx, |s, cx| s.reveal_item(&target, cx));
@@ -2062,6 +2312,7 @@ impl MainView {
 
         let confirming_remove = self.confirming_remove;
         let confirming_download_all = self.confirming_download_all;
+        let confirming_free_space = self.confirming_free_space;
         let state = self.state.read(cx);
         let enabled_detail = match (folder_enabled, &folder_path) {
             (Some(true), Some(path)) => state_detail(
@@ -2082,52 +2333,52 @@ impl MainView {
             )
             .when(folder_enabled == Some(true) && !confirming_remove, |row| {
                 row.child(
-                    Button::new("folder-open")
-                        .small()
-                        .label(text(t!("folder.open")))
-                        .on_click(cx.listener(|this, _, _, cx| this.state.update(cx, |s, cx| s.open_folder(cx)))),
-                )
-                .child(
-                    Button::new("folder-off")
-                        .small()
-                        .ghost()
-                        .label(text(t!("folder.remove")))
-                        .disabled(busy)
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.confirming_remove = true;
-                            cx.notify();
-                        })),
+                    actions()
+                        .child(
+                            btn_secondary("folder-open")
+                                .label(text(t!("folder.open")))
+                                .on_click(
+                                    cx.listener(|this, _, _, cx| this.state.update(cx, |s, cx| s.open_folder(cx))),
+                                ),
+                        )
+                        .child(
+                            btn_ghost("folder-off", palette, cx)
+                                .label(text(t!("folder.remove")))
+                                .disabled_cursor(busy)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.confirming_remove = true;
+                                    cx.notify();
+                                })),
+                        ),
                 )
             })
             .when(folder_enabled == Some(true) && confirming_remove, |row| {
                 row.child(
-                    Button::new("folder-off-cancel")
-                        .small()
-                        .label(text(t!("action.cancel")))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.confirming_remove = false;
-                            cx.notify();
-                        })),
-                )
-                .child(
-                    Button::new("folder-off-confirm")
-                        .small()
-                        .danger()
-                        .label(text(t!("folder.remove_confirm")))
-                        .disabled(busy)
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.confirming_remove = false;
-                            this.state.update(cx, |s, cx| s.set_folder(false, cx));
-                        })),
+                    actions()
+                        .child(
+                            btn_secondary("folder-off-cancel")
+                                .label(text(t!("action.cancel")))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.confirming_remove = false;
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            btn_danger("folder-off-confirm")
+                                .label(text(t!("folder.remove_confirm")))
+                                .disabled_cursor(busy)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.confirming_remove = false;
+                                    this.state.update(cx, |s, cx| s.set_folder(false, cx));
+                                })),
+                        ),
                 )
             })
             .when(folder_enabled != Some(true), |row| {
                 row.child(
-                    Button::new("folder-on")
-                        .small()
-                        .primary()
+                    btn_primary("folder-on")
                         .label(text(t!("folder.enable")))
-                        .disabled(busy)
+                        .disabled_cursor(busy)
                         .on_click(cx.listener(|this, _, _, cx| this.state.update(cx, |s, cx| s.set_folder(true, cx)))),
                 )
             }),
@@ -2150,17 +2401,22 @@ impl MainView {
                     palette,
                 )
                 .when(!shown, |row| {
-                    row.child(div().w(px(180.)).child(Input::new(&self.folder_name).disabled(busy)))
-                        .child(
-                            Button::new("folder-rename")
-                                .small()
-                                .label(text(t!("folder.rename")))
-                                .disabled(busy)
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    let name = this.folder_name.read(cx).value().to_string();
-                                    this.state.update(cx, |s, cx| s.rename_folder(name, cx));
-                                })),
-                        )
+                    let typed_name = self.folder_name.read(cx).value();
+                    let trimmed = typed_name.trim();
+                    let can_rename = !busy && !trimmed.is_empty() && trimmed != current.as_ref();
+                    row.child(
+                        actions()
+                            .child(div().w(px(180.)).child(Input::new(&self.folder_name).disabled(busy)))
+                            .child(
+                                btn_secondary("folder-rename")
+                                    .label(text(t!("folder.rename")))
+                                    .disabled_cursor(!can_rename)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        let name = this.folder_name.read(cx).value().to_string();
+                                        this.state.update(cx, |s, cx| s.rename_folder(name, cx));
+                                    })),
+                            ),
+                    )
                 }),
             );
             if let Some(place) = folder_place.filter(|_| !shown) {
@@ -2172,10 +2428,9 @@ impl MainView {
                         palette,
                     )
                     .child(
-                        Button::new("folder-place")
-                            .small()
+                        btn_secondary("folder-place")
                             .label(text(t!("setup.change_place")))
-                            .disabled(busy)
+                            .disabled_cursor(busy)
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.state.update(cx, |s, cx| s.choose_folder_place(cx));
                             })),
@@ -2193,13 +2448,39 @@ impl MainView {
                         detail(text(t!("ondemand.free_detail")), palette.muted),
                         palette,
                     )
-                    .child(
-                        Button::new("free-space")
-                            .small()
-                            .label(text(t!("ondemand.free")))
-                            .disabled(busy)
-                            .on_click(cx.listener(|this, _, _, cx| this.state.update(cx, |s, cx| s.free_space(cx)))),
-                    ),
+                    .when(!confirming_free_space, |row| {
+                        row.child(
+                            btn_secondary("free-space")
+                                .label(text(t!("ondemand.free")))
+                                .disabled_cursor(busy)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.confirming_free_space = true;
+                                    cx.notify();
+                                })),
+                        )
+                    })
+                    .when(confirming_free_space, |row| {
+                        row.child(
+                            actions()
+                                .child(
+                                    btn_secondary("free-space-cancel")
+                                        .label(text(t!("action.cancel")))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.confirming_free_space = false;
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(
+                                    btn_primary("free-space-confirm")
+                                        .label(text(t!("ondemand.free_confirm")))
+                                        .disabled_cursor(busy)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.confirming_free_space = false;
+                                            this.state.update(cx, |s, cx| s.free_space(cx));
+                                        })),
+                                ),
+                        )
+                    }),
                 )
                 .child(divider(palette))
                 .child(
@@ -2211,10 +2492,9 @@ impl MainView {
                     )
                     .when(!confirming_download_all, |row| {
                         row.child(
-                            Button::new("download-all")
-                                .small()
+                            btn_secondary("download-all")
                                 .label(text(t!("ondemand.download")))
-                                .disabled(busy || paused)
+                                .disabled_cursor(busy || paused)
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.confirming_download_all = true;
                                     cx.notify();
@@ -2228,24 +2508,24 @@ impl MainView {
                             text(t!("ondemand.download_confirm"))
                         };
                         row.child(
-                            Button::new("download-all-cancel")
-                                .small()
-                                .label(text(t!("action.cancel")))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.confirming_download_all = false;
-                                    cx.notify();
-                                })),
-                        )
-                        .child(
-                            Button::new("download-all-confirm")
-                                .small()
-                                .primary()
-                                .label(confirm_label)
-                                .disabled(busy || paused)
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.confirming_download_all = false;
-                                    this.state.update(cx, |s, cx| s.download_all(cx));
-                                })),
+                            actions()
+                                .child(
+                                    btn_secondary("download-all-cancel")
+                                        .label(text(t!("action.cancel")))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.confirming_download_all = false;
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(
+                                    btn_primary("download-all-confirm")
+                                        .label(confirm_label)
+                                        .disabled_cursor(busy || paused)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.confirming_download_all = false;
+                                            this.state.update(cx, |s, cx| s.download_all(cx));
+                                        })),
+                                ),
                         )
                     }),
                 );
@@ -2303,8 +2583,7 @@ impl MainView {
                 palette,
             )
             .child(
-                Button::new("toggle-exclusions")
-                    .small()
+                btn_secondary("toggle-exclusions")
                     .label(text(if editing_exclusions {
                         t!("action.done")
                     } else {
@@ -2324,7 +2603,7 @@ impl MainView {
                 .split([',', ';', ' '])
                 .any(|p| bd_ffi::prefs::normalize_pattern(p).is_some());
             let chips = h_flex()
-                .pl(px(58.))
+                .pl(px(60.))
                 .pr_4()
                 .pb_3()
                 .gap_1p5()
@@ -2338,16 +2617,14 @@ impl MainView {
                         .py_0p5()
                         .gap_1()
                         .rounded_full()
+                        .bg(palette.surface_subtle)
                         .border_1()
-                        .border_color(palette.line)
+                        .border_color(palette.border)
                         .text_xs()
                         .font_family(mono_font.clone())
                         .child(SharedString::from(pattern.clone()))
                         .child(
-                            Button::new(("remove-exclusion", index))
-                                .xsmall()
-                                .ghost()
-                                .icon(Icon::new(IconName::Close))
+                            btn_icon(("remove-exclusion", index), IconName::Close)
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.state.update(cx, |s, cx| s.remove_exclusion(&removed, cx))
                                 })),
@@ -2356,15 +2633,14 @@ impl MainView {
             v_flex()
                 .child(
                     h_flex()
-                        .pl(px(58.))
+                        .pl(px(60.))
                         .pr_4()
                         .pb_3()
                         .gap_2()
                         .child(div().flex_1().child(Input::new(&self.exclusion)))
                         .child(
-                            Button::new("add-exclusion")
-                                .small()
-                                .disabled(!can_add_exclusion)
+                            btn_secondary("add-exclusion")
+                                .disabled_cursor(!can_add_exclusion)
                                 .label(text(t!("exclude.add")))
                                 .on_click(cx.listener(|this, _, window, cx| this.add_exclusion(window, cx))),
                         ),
@@ -2382,8 +2658,7 @@ impl MainView {
                 palette,
             )
             .child(
-                Button::new("toggle-limits")
-                    .small()
+                btn_secondary("toggle-limits")
                     .label(text(if editing_limits {
                         t!("action.done")
                     } else {
@@ -2399,45 +2674,71 @@ impl MainView {
             ),
         );
         if let Some(panel) = animated_disclosure("disclosure-limits", editing_limits, window, cx, |cx| {
+            let dl_invalid = self.download_limit_invalid;
+            let ul_invalid = self.upload_limit_invalid;
             let limit_row = |id: &'static str,
                              title: SharedString,
                              limit: u64,
                              input: &Entity<InputState>,
+                             invalid: bool,
                              download: bool| {
                 let field = input.clone();
-                h_flex()
-                    .pl(px(58.))
+                v_flex()
+                    .pl(px(60.))
                     .pr_4()
                     .py_2()
-                    .gap_3()
-                    .items_center()
-                    .child(div().flex_1().min_w_0().text_sm().child(title))
-                    .when(limit > 0, |row| {
-                        row.child(
-                            h_flex()
-                                .gap_1p5()
-                                .child(div().w(px(96.)).child(Input::new(input)))
-                                .child(div().text_xs().text_color(palette.muted).child(text(t!("limits.unit")))),
+                    .gap_1()
+                    .child(
+                        h_flex()
+                            .gap_3()
+                            .items_center()
+                            .flex_wrap()
+                            .child(div().flex_1().min_w(px(160.)).text_sm().child(title))
+                            .when(limit > 0, |row| {
+                                row.child(
+                                    h_flex()
+                                        .gap_1p5()
+                                        .child(div().w(px(96.)).child(Input::new(input)))
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(palette.muted)
+                                                .child(text(t!("limits.unit"))),
+                                        ),
+                                )
+                            })
+                            .child(switch_control(
+                                Switch::new(id).checked(limit > 0).on_click(cx.listener(
+                                    move |this, on: &bool, _, cx| {
+                                        let wanted = if *on {
+                                            typed_limit(&field.read(cx).value()).unwrap_or(1000)
+                                        } else {
+                                            0
+                                        };
+                                        if download {
+                                            this.download_limit_invalid = false;
+                                        } else {
+                                            this.upload_limit_invalid = false;
+                                        }
+                                        this.state.update(cx, |s, cx| {
+                                            if download {
+                                                s.set_limits(Some(wanted), None, cx)
+                                            } else {
+                                                s.set_limits(None, Some(wanted), cx)
+                                            }
+                                        });
+                                    },
+                                )),
+                            )),
+                    )
+                    .when(limit > 0 && invalid, |col| {
+                        col.child(
+                            div()
+                                .text_xs()
+                                .text_color(palette.danger)
+                                .child(text(t!("limits.invalid"))),
                         )
                     })
-                    .child(
-                        Switch::new(id)
-                            .checked(limit > 0)
-                            .on_click(cx.listener(move |this, on: &bool, _, cx| {
-                                let wanted = if *on {
-                                    typed_limit(&field.read(cx).value()).unwrap_or(1000)
-                                } else {
-                                    0
-                                };
-                                this.state.update(cx, |s, cx| {
-                                    if download {
-                                        s.set_limits(Some(wanted), None, cx)
-                                    } else {
-                                        s.set_limits(None, Some(wanted), cx)
-                                    }
-                                });
-                            })),
-                    )
             };
             v_flex()
                 .pb_2()
@@ -2446,6 +2747,7 @@ impl MainView {
                     text(t!("limits.download")),
                     prefs.download_limit_kbps,
                     &self.download_limit,
+                    dl_invalid,
                     true,
                 ))
                 .child(limit_row(
@@ -2453,6 +2755,7 @@ impl MainView {
                     text(t!("limits.upload")),
                     prefs.upload_limit_kbps,
                     &self.upload_limit,
+                    ul_invalid,
                     false,
                 ))
                 .into_any_element()
@@ -2464,10 +2767,10 @@ impl MainView {
     }
 
     /// What is in progress, file by file, and what happened lately.
-    fn page_activity(&mut self, palette: Palette, window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
+    fn page_activity(&mut self, palette: Tokens, window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
         use bd_activity::{Kind, Outcome, Wait};
         let state = self.state.read(cx);
-        let dark = cx.theme().is_dark();
+        let tile_alpha = if palette.dark { 0.16 } else { 0.11 };
         let activity = state.activity.clone();
         let paused = state.prefs.paused;
 
@@ -2538,13 +2841,6 @@ impl MainView {
                 }
             }
         };
-        let notice = state.notice.clone().or_else(|| {
-            self.accounts
-                .read(cx)
-                .list
-                .iter()
-                .find_map(|a| a.read(cx).notice.clone())
-        });
         let mut now = card(palette);
         let mut lines = 0;
         let mut add = |card: Div, line: AnyElement| {
@@ -2624,27 +2920,22 @@ impl MainView {
                 None => (full_title, None),
             };
             let menu = (!task.what.is_empty()).then(|| item_menu(&task.account, &task.what, true));
-            let (task_icon, task_color) = activity_item_icon(&task.what, task.kind, Outcome::Done, dark, palette);
+            let (task_icon, task_color) = activity_item_icon(&task.what, task.kind, Outcome::Done, palette);
             let mut line = v_flex().child(
                 h_flex()
                     .px_4()
                     .py_3()
                     .gap_3()
-                    .child(
-                        div()
-                            .size(px(30.))
-                            .flex_none()
-                            .rounded(px(8.))
-                            .bg(if task.what.is_empty() {
-                                palette.neutral_tile
-                            } else {
-                                task_color.opacity(palette.tile.a)
-                            })
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(Icon::new(task_icon).small().text_color(task_color)),
-                    )
+                    .child(icon_tile(
+                        task_icon,
+                        task_color,
+                        if task.what.is_empty() {
+                            palette.surface_subtle
+                        } else {
+                            task_color.opacity(tile_alpha)
+                        },
+                        32.,
+                    ))
                     .child(
                         v_flex()
                             .flex_1()
@@ -2684,7 +2975,7 @@ impl MainView {
             if task.total > 0 && matches!(task.kind, Kind::Download | Kind::Upload) {
                 let pct = (task.done as f32 / task.total as f32 * 100.).clamp(0.0, 100.0);
                 line = line.child(
-                    div().pl(px(58.)).pr_4().pb_3().child(
+                    div().pl(px(60.)).pr_4().pb_3().child(
                         Progress::new(SharedString::from(format!("task-{}", task.id)))
                             .value(pct)
                             .color(palette.primary),
@@ -2716,6 +3007,7 @@ impl MainView {
         let filter = self.activity_filter;
         let current_data_path = self.state.read(cx).data_path.clone();
         let active_account_only = several && self.activity_this_account;
+        let query = self.activity_search.read(cx).value().trim().to_lowercase();
         let filtered_indices: Vec<usize> = activity
             .recent
             .iter()
@@ -2729,6 +3021,13 @@ impl MainView {
                     past.account == current_data_path.as_ref()
                 } else {
                     true
+                }
+            })
+            .filter(|(_, past)| {
+                if query.is_empty() {
+                    true
+                } else {
+                    past.what.to_lowercase().contains(&query) || past.reason.to_lowercase().contains(&query)
                 }
             })
             .map(|(idx, _)| idx)
@@ -2829,7 +3128,7 @@ impl MainView {
                         };
                         let tint = if wrong { palette.danger } else { palette.muted };
                         let (item_icon, item_color) =
-                            activity_item_icon(&past.what, past.kind, past.outcome, dark, palette);
+                            activity_item_icon(&past.what, past.kind, past.outcome, palette);
                         let menu = (!past.what.is_empty()).then(|| item_menu(&past.account, &past.what, !deleted));
                         let full_label = (!past.what.is_empty()).then(|| named(&past.account, &past.what));
                         let (file_name, parent_prefix) = match &full_label {
@@ -2853,9 +3152,9 @@ impl MainView {
                                 .into_any_element()
                         } else {
                             let bg = if deleted && !wrong {
-                                palette.neutral_tile
+                                palette.surface_subtle
                             } else {
-                                item_color.opacity(palette.tile.a)
+                                item_color.opacity(tile_alpha)
                             };
                             let fg = if deleted && !wrong {
                                 item_color.opacity(0.65)
@@ -2880,6 +3179,7 @@ impl MainView {
                             .py_2()
                             .gap_3()
                             .items_center()
+                            .hover(|s| s.bg(palette.row_hover))
                             .child(
                                 div()
                                     .w(px(time_col_w))
@@ -2962,55 +3262,36 @@ impl MainView {
             let folder_ready = state.folder_enabled == Some(true);
             let busy = state.busy;
             recent = recent.child(
-                h_flex()
-                    .px_4()
-                    .py_4()
-                    .gap_3()
-                    .items_center()
-                    .child(
-                        div()
-                            .size(px(30.))
-                            .flex_none()
-                            .rounded(px(8.))
-                            .bg(palette.neutral_tile)
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(Icon::new(IconName::Activity).small().text_color(palette.icon)),
+                empty_state(
+                    IconName::Activity,
+                    text(t!("activity.nothing_yet")),
+                    text(t!("activity.nothing_yet_detail")),
+                    palette,
+                )
+                .when(folder_ready || !paused, |row| {
+                    row.child(
+                        actions()
+                            .when(folder_ready, |bar| {
+                                bar.child(
+                                    btn_secondary("activity-empty-open")
+                                        .label(text(t!("folder.open")))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.state.update(cx, |s, cx| s.open_folder(cx))
+                                        })),
+                                )
+                            })
+                            .when(!paused, |bar| {
+                                bar.child(
+                                    btn_ghost("activity-empty-refresh", palette, cx)
+                                        .disabled_cursor(busy)
+                                        .label(text(t!("folder.refresh")))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.state.update(cx, |s, cx| s.refresh(cx))
+                                        })),
+                                )
+                            }),
                     )
-                    .child(
-                        v_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .gap_0p5()
-                            .child(div().text_sm().font_weight(FontWeight::MEDIUM).child(text(t!("activity.nothing_yet"))))
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(palette.muted)
-                                    .child(text(t!("activity.nothing_yet_detail"))),
-                            ),
-                    )
-                    .when(folder_ready, |row| {
-                        row.child(
-                            Button::new("activity-empty-open")
-                                .small()
-                                .label(text(t!("folder.open")))
-                                .on_click(
-                                    cx.listener(|this, _, _, cx| this.state.update(cx, |s, cx| s.open_folder(cx))),
-                                ),
-                        )
-                    })
-                    .when(!paused, |row| {
-                        row.child(
-                            Button::new("activity-empty-refresh")
-                                .small()
-                                .ghost()
-                                .disabled(busy)
-                                .label(text(t!("folder.refresh")))
-                                .on_click(cx.listener(|this, _, _, cx| this.state.update(cx, |s, cx| s.refresh(cx)))),
-                        )
-                    }),
+                }),
             );
         } else if !has_filtered {
             recent = recent.child(
@@ -3027,14 +3308,13 @@ impl MainView {
                             .child(text(t!("activity.no_matches"))),
                     )
                     .child(
-                        Button::new("activity-filter-reset")
-                            .small()
-                            .ghost()
-                            .px_2p5()
+                        btn_ghost("activity-filter-reset", palette, cx)
                             .label(text(t!("activity.filter_all")))
-                            .on_click(cx.listener(|this, _, _, cx| {
+                            .on_click(cx.listener(|this, _, window, cx| {
                                 this.activity_filter = ActivityFilter::All;
                                 this.activity_this_account = false;
+                                this.activity_search
+                                    .update(cx, |input, cx| input.set_value("", window, cx));
                                 this.activity_recent_scroll.set_offset(point(px(0.), px(0.)));
                                 cx.notify();
                             })),
@@ -3049,54 +3329,62 @@ impl MainView {
         let recent_heading = heading(text(t!("activity.recent")), palette)
             .items_center()
             .justify_between()
+            .flex_wrap()
+            .gap_y_2()
             .when(!activity.recent.is_empty(), |heading| {
-                let mut controls = h_flex().gap_2().items_center().child(
-                    ButtonGroup::new("activity-filter")
-                        .small()
-                        .child(
-                            Button::new("activity-filter-all")
-                                .label(text(t!("activity.filter_all")))
-                                .when(filter == ActivityFilter::All, |b| b.primary()),
-                        )
-                        .child(
-                            Button::new("activity-filter-errors")
-                                .label(errors_label)
-                                .when(filter == ActivityFilter::Errors, |b| b.primary()),
-                        )
-                        .on_click(cx.listener(|this, clicks: &Vec<usize>, _, cx| {
-                            this.activity_filter = match clicks.first() {
-                                Some(1) => ActivityFilter::Errors,
-                                _ => ActivityFilter::All,
-                            };
-                            this.activity_recent_scroll.set_offset(point(px(0.), px(0.)));
-                            cx.notify();
-                        })),
-                );
+                let view_filter = cx.entity().clone();
+                let mut controls = actions()
+                    .child(
+                        div()
+                            .w(px(176.))
+                            .child(Input::new(&self.activity_search).small().cleanable(true)),
+                    )
+                    .child(segmented(
+                        "activity-filter",
+                        vec![
+                            ("activity-filter-all", text(t!("activity.filter_all"))),
+                            ("activity-filter-errors", errors_label),
+                        ],
+                        if filter == ActivityFilter::Errors { 1 } else { 0 },
+                        palette,
+                        window,
+                        cx,
+                        move |index, _, cx| {
+                            view_filter.update(cx, |this, cx| {
+                                this.activity_filter = match index {
+                                    1 => ActivityFilter::Errors,
+                                    _ => ActivityFilter::All,
+                                };
+                                this.activity_recent_scroll.set_offset(point(px(0.), px(0.)));
+                                cx.notify();
+                            });
+                        },
+                    ));
                 if several {
-                    controls = controls.child(
-                        Button::new("activity-filter-account")
-                            .small()
-                            .px_2p5()
-                            .when(active_account_only, |b| b.primary())
-                            .when(!active_account_only, |b| b.ghost())
-                            .label(text(if active_account_only {
-                                t!("activity.this_account")
-                            } else {
-                                t!("activity.all_accounts")
-                            }))
-                            .on_click(cx.listener(|this, _, _, cx| {
+                    let view_account = cx.entity().clone();
+                    controls = controls.child(filter_toggle(
+                        "activity-filter-account",
+                        text(if active_account_only {
+                            t!("activity.this_account")
+                        } else {
+                            t!("activity.all_accounts")
+                        }),
+                        active_account_only,
+                        palette,
+                        window,
+                        cx,
+                        move |_, cx| {
+                            view_account.update(cx, |this, cx| {
                                 this.activity_this_account = !this.activity_this_account;
                                 this.activity_recent_scroll.set_offset(point(px(0.), px(0.)));
                                 cx.notify();
-                            })),
-                    );
+                            });
+                        },
+                    ));
                 }
                 heading.child(
                     controls.child(
-                        Button::new("activity-clear")
-                            .ghost()
-                            .small()
-                            .px_2p5()
+                        btn_ghost("activity-clear", palette, cx)
                             .label(text(t!("refusals.clear")))
                             .on_click(
                                 cx.listener(|this, _, _, cx| this.state.update(cx, |s, cx| s.clear_activity(cx))),
@@ -3104,39 +3392,25 @@ impl MainView {
                     ),
                 )
             });
-        let mut sections = Vec::new();
-        if let Some(banner) = self.render_notice(
-            "notice-activity",
-            notice,
-            self.last_notice_activity.clone(),
-            palette,
-            window,
-            cx,
-        ) {
-            sections.push(banner);
-        }
         let recent_section = if has_filtered {
             section(recent_heading, recent).flex_1().min_h_0()
         } else {
             section(recent_heading, recent).flex_none()
         };
-        sections.extend([
+        vec![
             section(heading(text(t!("activity.now")), palette), now)
                 .flex_none()
                 .into_any_element(),
             recent_section.into_any_element(),
-        ]);
-        sections
+        ]
     }
 
-    fn page_logs(&mut self, palette: Palette, window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
+    fn page_logs(&mut self, palette: Tokens, window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
         use bd_activity::LogLevel;
 
         let state = self.state.read(cx);
-        let notice = state.notice.clone();
-        if notice.is_some() {
-            self.last_notice_logs = notice.clone();
-        }
+        let file_manager = state.file_manager();
+        let is_fr = self.app.read(cx).settings.language.code() == "fr";
         let mono_font = cx.theme().mono_font_family.clone();
         let all_entries: Vec<bd_activity::LogEntry> = if self.logs_paused {
             self.logs_frozen.clone()
@@ -3146,12 +3420,22 @@ impl MainView {
         let warn_or_err_count = all_entries.iter().filter(|e| e.level != LogLevel::Info).count();
         let err_count = all_entries.iter().filter(|e| e.level == LogLevel::Error).count();
         let filter = self.log_filter;
+        let query = self.logs_search.read(cx).value().trim().to_lowercase();
         let filtered: Vec<bd_activity::LogEntry> = all_entries
             .iter()
             .filter(|e| match filter {
                 LogFilter::All => true,
                 LogFilter::Warnings => e.level != LogLevel::Info,
                 LogFilter::Errors => e.level == LogLevel::Error,
+            })
+            .filter(|e| {
+                if query.is_empty() {
+                    true
+                } else {
+                    e.message.to_lowercase().contains(&query)
+                        || e.area.to_lowercase().contains(&query)
+                        || e.account.to_lowercase().contains(&query)
+                }
             })
             .cloned()
             .collect();
@@ -3208,30 +3492,16 @@ impl MainView {
             })
             .collect();
         let freeze_snapshot = all_entries.clone();
-        let live_badge = h_flex()
-            .gap_1p5()
-            .items_center()
-            .px_2()
-            .py_1()
-            .rounded(px(6.))
-            .bg(if paused {
-                palette.warning.opacity(0.14)
-            } else {
-                palette.success.opacity(0.14)
-            })
-            .child(
-                div()
-                    .size(px(7.))
-                    .rounded_full()
-                    .bg(if paused { palette.warning } else { palette.success }),
-            )
-            .child(
-                div()
-                    .text_xs()
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(if paused { palette.warning } else { palette.success })
-                    .child(text(if paused { t!("logs.paused") } else { t!("logs.live") })),
-            );
+        let live_badge = status_pill(
+            if paused { palette.warning } else { palette.success },
+            text(if paused { t!("logs.paused") } else { t!("logs.live") }),
+        );
+        let view_logs_filter = cx.entity().clone();
+        let logs_filter_idx = match filter {
+            LogFilter::All => 0,
+            LogFilter::Warnings => 1,
+            LogFilter::Errors => 2,
+        };
 
         let toolbar = h_flex()
             .w_full()
@@ -3243,45 +3513,44 @@ impl MainView {
                 h_flex()
                     .gap_2()
                     .items_center()
+                    .flex_wrap()
                     .child(live_badge)
-                    .child(
-                        ButtonGroup::new("logs-filter")
-                            .small()
-                            .child(
-                                Button::new("logs-filter-all")
-                                    .label(text(t!("logs.filter_all")))
-                                    .when(filter == LogFilter::All, |b| b.primary()),
-                            )
-                            .child(
-                                Button::new("logs-filter-warnings")
-                                    .label(warnings_label)
-                                    .when(filter == LogFilter::Warnings, |b| b.primary()),
-                            )
-                            .child(
-                                Button::new("logs-filter-errors")
-                                    .label(errors_label)
-                                    .when(filter == LogFilter::Errors, |b| b.primary()),
-                            )
-                            .on_click(cx.listener(|this, clicks: &Vec<usize>, _, cx| {
-                                this.log_filter = match clicks.first() {
-                                    Some(1) => LogFilter::Warnings,
-                                    Some(2) => LogFilter::Errors,
+                    .child(segmented(
+                        "logs-filter",
+                        vec![
+                            ("logs-filter-all", text(t!("logs.filter_all"))),
+                            ("logs-filter-warnings", warnings_label),
+                            ("logs-filter-errors", errors_label),
+                        ],
+                        logs_filter_idx,
+                        palette,
+                        window,
+                        cx,
+                        move |index, _, cx| {
+                            view_logs_filter.update(cx, |this, cx| {
+                                this.log_filter = match index {
+                                    1 => LogFilter::Warnings,
+                                    2 => LogFilter::Errors,
                                     _ => LogFilter::All,
                                 };
                                 this.logs_scroll.set_offset(point(px(0.), px(0.)));
                                 cx.notify();
-                            })),
+                            });
+                        },
+                    ))
+                    .child(
+                        div()
+                            .w(px(164.))
+                            .child(Input::new(&self.logs_search).small().cleanable(true)),
                     ),
             )
             .child(
                 h_flex()
                     .gap_1p5()
                     .items_center()
+                    .flex_wrap()
                     .child(
-                        Button::new("logs-pause")
-                            .small()
-                            .ghost()
-                            .px_2p5()
+                        btn_ghost("logs-pause", palette, cx)
                             .icon(Icon::new(if paused { IconName::Play } else { IconName::Pause }))
                             .label(text(if paused { t!("logs.resume") } else { t!("logs.pause") }))
                             .on_click(cx.listener(move |this, _, _, cx| {
@@ -3296,11 +3565,8 @@ impl MainView {
                             })),
                     )
                     .child(
-                        Button::new("logs-copy")
-                            .small()
-                            .ghost()
-                            .px_2p5()
-                            .disabled(!has_filtered)
+                        btn_ghost("logs-copy", palette, cx)
+                            .disabled_cursor(!has_filtered)
                             .icon(Icon::new(IconName::Copy))
                             .label(text(t!("logs.copy")))
                             .on_click(cx.listener(move |this, _, _, cx| {
@@ -3308,14 +3574,12 @@ impl MainView {
                             })),
                     )
                     .child(
-                        Button::new("logs-clear")
-                            .small()
-                            .ghost()
-                            .px_2p5()
-                            .disabled(!has_any)
+                        btn_ghost("logs-clear", palette, cx)
+                            .disabled_cursor(!has_any)
                             .label(text(t!("refusals.clear")))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.logs_frozen.clear();
+                                this.copied_log_id = None;
                                 this.state.update(cx, |s, cx| s.clear_logs(cx));
                             })),
                     ),
@@ -3332,11 +3596,12 @@ impl MainView {
             );
             let entries = Rc::new(filtered);
             let mono = mono_font.clone();
+            let copied_id = self.copied_log_id;
             let vlist = v_virtual_list(
                 cx.entity().clone(),
                 "live-logs-list",
                 row_sizes,
-                move |_, range, _, cx| {
+                move |_, range, window, cx| {
                     let mut rows = Vec::with_capacity(range.len());
                     for index in range {
                         let entry = &entries[index];
@@ -3362,19 +3627,39 @@ impl MainView {
                         } else {
                             format!("{area} · {account_label}").into()
                         };
-                        let msg: SharedString = entry.message.clone().into();
+                        let msg = localize_log_message(&entry.message, is_fr);
+                        let entry_id = entry.id;
+                        let just_copied = copied_id == Some(entry_id);
                         let mut click_entry = entry.clone();
                         click_entry.account = account_label.to_owned();
+                        let key_entry = click_entry.clone();
+                        let row_id = SharedString::from(format!("log-row-{entry_id}"));
+                        let fh = focus_handle(row_id.clone(), window, cx);
                         let row = v_flex()
-                            .id(SharedString::from(format!("log-row-{}", entry.id)))
+                            .id(row_id)
                             .w_full()
                             .h(px(row_h))
                             .overflow_hidden()
                             .cursor_pointer()
-                            .hover(|s| s.bg(palette.neutral_tile.opacity(0.6)))
+                            .track_focus(&fh)
+                            .tab_stop(true)
+                            .border_1()
+                            .border_color(gpui_kit::transparent_black())
+                            .hover(|s| s.bg(palette.row_hover))
+                            .focus_visible(|s| s.border_color(palette.ring))
                             .on_click(cx.listener(move |this, _, _, cx| {
+                                this.copied_log_id = Some(entry_id);
                                 this.state
                                     .update(cx, |s, cx| s.copy_logs(std::slice::from_ref(&click_entry), cx));
+                                cx.notify();
+                            }))
+                            .on_key_down(cx.listener(move |this, ev: &gpui_kit::KeyDownEvent, _, cx| {
+                                if matches!(ev.keystroke.key.as_str(), "enter" | "space") {
+                                    this.copied_log_id = Some(entry_id);
+                                    this.state
+                                        .update(cx, |s, cx| s.copy_logs(std::slice::from_ref(&key_entry), cx));
+                                    cx.notify();
+                                }
                             }))
                             .when(index > 0, |wrap| wrap.child(divider(palette).ml_4()))
                             .child(
@@ -3410,11 +3695,26 @@ impl MainView {
                                             )
                                             .child(
                                                 div()
+                                                    .flex_1()
+                                                    .min_w_0()
                                                     .text_xs()
                                                     .text_color(palette.muted)
                                                     .truncate()
                                                     .child(source_label),
-                                            ),
+                                            )
+                                            .when(just_copied, |bar| {
+                                                bar.child(
+                                                    h_flex()
+                                                        .flex_none()
+                                                        .gap_1()
+                                                        .items_center()
+                                                        .text_xs()
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(palette.success)
+                                                        .child(Icon::new(IconName::Check).xsmall())
+                                                        .child(text(t!("logs.line_copied"))),
+                                                )
+                                            }),
                                     )
                                     .child(
                                         div()
@@ -3445,37 +3745,12 @@ impl MainView {
                     .vertical_scrollbar(&self.logs_scroll),
             );
         } else if !has_any {
-            list_card = list_card.child(
-                h_flex()
-                    .px_4()
-                    .py_4()
-                    .gap_3()
-                    .items_center()
-                    .child(
-                        div()
-                            .size(px(30.))
-                            .flex_none()
-                            .rounded(px(8.))
-                            .bg(palette.neutral_tile)
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(Icon::new(IconName::ScrollText).small().text_color(palette.icon)),
-                    )
-                    .child(
-                        v_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .gap_0p5()
-                            .child(div().text_sm().font_weight(FontWeight::MEDIUM).child(text(t!("logs.empty"))))
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(palette.muted)
-                                    .child(text(t!("logs.empty_detail"))),
-                            ),
-                    ),
-            );
+            list_card = list_card.child(empty_state(
+                IconName::ScrollText,
+                text(t!("logs.empty")),
+                text(t!("logs.empty_detail", app = file_manager)),
+                palette,
+            ));
         } else {
             list_card = list_card.child(
                 h_flex()
@@ -3486,13 +3761,12 @@ impl MainView {
                     .justify_between()
                     .child(div().text_sm().text_color(palette.muted).child(text(t!("logs.no_matches"))))
                     .child(
-                        Button::new("logs-filter-reset")
-                            .small()
-                            .ghost()
-                            .px_2p5()
+                        btn_ghost("logs-filter-reset", palette, cx)
                             .label(text(t!("logs.filter_all")))
-                            .on_click(cx.listener(|this, _, _, cx| {
+                            .on_click(cx.listener(|this, _, window, cx| {
                                 this.log_filter = LogFilter::All;
+                                this.logs_search
+                                    .update(cx, |input, cx| input.set_value("", window, cx));
                                 this.logs_scroll.set_offset(point(px(0.), px(0.)));
                                 cx.notify();
                             })),
@@ -3500,18 +3774,7 @@ impl MainView {
             );
         }
 
-        let mut sections = Vec::new();
-        if let Some(banner) = self.render_notice(
-            "notice-logs",
-            notice,
-            self.last_notice_logs.clone(),
-            palette,
-            window,
-            cx,
-        ) {
-            sections.push(banner);
-        }
-        sections.push(
+        vec![
             v_flex()
                 .when(has_filtered, |col| col.flex_1().min_h_0())
                 .gap_3()
@@ -3526,11 +3789,10 @@ impl MainView {
                         .child(text(t!("logs.hint"))),
                 )
                 .into_any_element(),
-        );
-        sections
+        ]
     }
 
-    fn page_account(&mut self, palette: Palette, window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
+    fn page_account(&mut self, palette: Tokens, window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let state = self.state.read(cx);
         let busy = state.busy;
         let account = state.account.clone().unwrap_or_default();
@@ -3555,10 +3817,9 @@ impl MainView {
                     palette,
                 )
                 .child(
-                    Button::new("sign-in-again")
-                        .small()
+                    btn_secondary("sign-in-again")
                         .label(text(t!("account.sign_in_again")))
-                        .disabled(busy)
+                        .disabled_cursor(busy)
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.show(Page::Sync, cx);
                             this.state.update(cx, |s, cx| s.sign_in(cx));
@@ -3576,10 +3837,9 @@ impl MainView {
                 )
                 .when(!confirming, |row| {
                     row.child(
-                        Button::new("unlink")
-                            .small()
+                        btn_secondary("unlink")
                             .label(text(t!("account.unlink")))
-                            .disabled(busy)
+                            .disabled_cursor(busy)
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.confirming_unlink = true;
                                 cx.notify();
@@ -3588,24 +3848,24 @@ impl MainView {
                 })
                 .when(confirming, |row| {
                     row.child(
-                        Button::new("unlink-cancel")
-                            .small()
-                            .label(text(t!("action.cancel")))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.confirming_unlink = false;
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        Button::new("unlink-confirm")
-                            .small()
-                            .danger()
-                            .label(text(t!("account.unlink_confirm")))
-                            .disabled(busy)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.confirming_unlink = false;
-                                this.state.update(cx, |s, cx| s.sign_out(cx));
-                            })),
+                        actions()
+                            .child(
+                                btn_secondary("unlink-cancel")
+                                    .label(text(t!("action.cancel")))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.confirming_unlink = false;
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                btn_danger("unlink-confirm")
+                                    .label(text(t!("account.unlink_confirm")))
+                                    .disabled_cursor(busy)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.confirming_unlink = false;
+                                        this.state.update(cx, |s, cx| s.sign_out(cx));
+                                    })),
+                            ),
                     )
                 }),
             );
@@ -3619,8 +3879,7 @@ impl MainView {
                     palette,
                 )
                 .child(
-                    Button::new("add-account")
-                        .small()
+                    btn_secondary("add-account")
                         .label(text(t!("accounts.add")))
                         .on_click(cx.listener(|this, _, _, cx| {
                             let added = this.accounts.update(cx, |accounts, cx| accounts.add(cx));
@@ -3642,11 +3901,14 @@ impl MainView {
                     .gap_2()
                     .child(
                         h_flex()
-                            .gap_3()
+                            .gap_x_3()
+                            .gap_y_2()
+                            .items_center()
+                            .flex_wrap()
                             .child(
                                 v_flex()
                                     .flex_1()
-                                    .min_w_0()
+                                    .min_w(px(200.))
                                     .child(div().text_sm().font_weight(FontWeight::MEDIUM).child(text(t!(
                                         "storage.used_of",
                                         used = human_size(account.quota_used),
@@ -3659,8 +3921,7 @@ impl MainView {
                             )
                             .when(account.personal, |row| {
                                 row.child(
-                                    Button::new("manage-storage")
-                                        .small()
+                                    btn_secondary("manage-storage")
                                         .icon(Icon::new(IconName::ExternalLink))
                                         .label(text(t!("storage.manage")))
                                         .on_click(cx.listener(|this, _, _, cx| {
@@ -3691,8 +3952,7 @@ impl MainView {
                 palette,
             )
             .child(
-                Button::new("choose-folders")
-                    .small()
+                btn_secondary("choose-folders")
                     .label(text(if choosing {
                         t!("action.done")
                     } else {
@@ -3744,8 +4004,7 @@ impl MainView {
                             .child(err.clone()),
                     )
                     .child(
-                        Button::new("retry-folders")
-                            .small()
+                        btn_secondary("retry-folders")
                             .label(text(t!("folders.retry")))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.state.update(cx, |s, cx| s.load_top_folders(cx));
@@ -3786,11 +4045,17 @@ impl MainView {
                                             .px_4()
                                             .min_w_0()
                                             .items_center()
-                                            .child(Checkbox::new(("top-folder", index)).checked(shown).label(name).on_click(
-                                                cx.listener(move |this, shown: &bool, _, cx| {
-                                                    let shown = *shown;
-                                                    this.state.update(cx, |s, cx| s.set_folder_shown(&id, shown, cx));
-                                                }),
+                                            .hover(|s| s.bg(palette.row_hover))
+                                            .child(checkbox_control(
+                                                Checkbox::new(("top-folder", index))
+                                                    .checked(shown)
+                                                    .label(name)
+                                                    .on_click(cx.listener(move |this, shown: &bool, _, cx| {
+                                                        let shown = *shown;
+                                                        this.state
+                                                            .update(cx, |s, cx| s.set_folder_shown(&id, shown, cx));
+                                                    })),
+                                                false,
                                             ))
                                             .into_any_element(),
                                     )
@@ -3824,7 +4089,7 @@ impl MainView {
         sections
     }
 
-    fn page_notifications(&mut self, palette: Palette, cx: &mut Context<Self>) -> Vec<AnyElement> {
+    fn page_notifications(&mut self, palette: Tokens, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let settings = self.app.read(cx).settings.clone();
         let toggle = |id: &'static str,
                       icon: IconName,
@@ -3832,11 +4097,13 @@ impl MainView {
                       explanation: SharedString,
                       on: bool,
                       change: fn(&mut crate::settings::Settings, bool)| {
-            row(icon, title, detail(explanation, palette.muted), palette).child(Switch::new(id).checked(on).on_click(
-                cx.listener(move |this, on: &bool, _, cx| {
-                    let on = *on;
-                    this.app.update(cx, |s, cx| s.set_notifications(|n| change(n, on), cx));
-                }),
+            row(icon, title, detail(explanation, palette.muted), palette).child(switch_control(
+                Switch::new(id)
+                    .checked(on)
+                    .on_click(cx.listener(move |this, on: &bool, _, cx| {
+                        let on = *on;
+                        this.app.update(cx, |s, cx| s.set_notifications(|n| change(n, on), cx));
+                    })),
             ))
         };
         let list = card(palette)
@@ -3869,66 +4136,83 @@ impl MainView {
         vec![list.into_any_element()]
     }
 
-    fn page_general(&mut self, palette: Palette, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        let state = self.app.read(cx);
-        let appearance = state.settings.appearance;
-        let language = state.settings.language;
+    fn page_general(&mut self, palette: Tokens, window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let (appearance, language, launch_at_login) = {
+            let state = self.app.read(cx);
+            (state.settings.appearance, state.settings.language, state.launch_at_login)
+        };
 
-        let appearance_choice = ButtonGroup::new("appearance")
-            .small()
-            .children(
-                [
-                    ("appearance-system", t!("theme.system"), Appearance::System),
-                    ("appearance-light", t!("theme.light"), Appearance::Light),
-                    ("appearance-dark", t!("theme.dark"), Appearance::Dark),
-                ]
-                .map(|(id, label, choice)| {
-                    Button::new(id)
-                        .label(text(label))
-                        .when(appearance == choice, |b| b.primary())
-                }),
-            )
-            .on_click(cx.listener(|this, clicks: &Vec<usize>, window, cx| {
-                let choice = match clicks.first() {
-                    Some(0) => Appearance::System,
-                    Some(1) => Appearance::Light,
-                    Some(2) => Appearance::Dark,
+        let appearance_idx = match appearance {
+            Appearance::System => 0,
+            Appearance::Light => 1,
+            Appearance::Dark => 2,
+        };
+        let view_appearance = cx.entity().clone();
+        let appearance_choice = segmented(
+            "appearance",
+            vec![
+                ("appearance-system", text(t!("theme.system"))),
+                ("appearance-light", text(t!("theme.light"))),
+                ("appearance-dark", text(t!("theme.dark"))),
+            ],
+            appearance_idx,
+            palette,
+            window,
+            cx,
+            move |index, window, cx| {
+                let choice = match index {
+                    0 => Appearance::System,
+                    1 => Appearance::Light,
+                    2 => Appearance::Dark,
                     _ => return,
                 };
-                this.app.update(cx, |s, cx| s.set_appearance(choice, cx));
+                view_appearance.update(cx, |this, cx| {
+                    this.app.update(cx, |s, cx| s.set_appearance(choice, cx));
+                });
                 crate::apply_appearance(choice, Some(window), cx);
-            }));
+            },
+        );
 
-        let language_choice = ButtonGroup::new("language")
-            .small()
-            .children(
-                [
-                    ("language-auto", text(t!("language.auto")), Language::Auto),
-                    ("language-en", "English".into(), Language::En),
-                    ("language-fr", "Français".into(), Language::Fr),
-                ]
-                .map(|(id, label, choice)| Button::new(id).label(label).when(language == choice, |b| b.primary())),
-            )
-            .on_click(cx.listener(|this, clicks: &Vec<usize>, _, cx| {
-                let choice = match clicks.first() {
-                    Some(0) => Language::Auto,
-                    Some(1) => Language::En,
-                    Some(2) => Language::Fr,
+        let language_idx = match language {
+            Language::Auto => 0,
+            Language::En => 1,
+            Language::Fr => 2,
+        };
+        let view_language = cx.entity().clone();
+        let language_choice = segmented(
+            "language",
+            vec![
+                ("language-auto", text(t!("language.auto"))),
+                ("language-en", "English".into()),
+                ("language-fr", "Français".into()),
+            ],
+            language_idx,
+            palette,
+            window,
+            cx,
+            move |index, _, cx| {
+                let choice = match index {
+                    0 => Language::Auto,
+                    1 => Language::En,
+                    2 => Language::Fr,
                     _ => return,
                 };
-                this.app.update(cx, |s, cx| s.set_language(choice, cx));
-            }));
+                view_language.update(cx, |this, cx| {
+                    this.app.update(cx, |s, cx| s.set_language(choice, cx));
+                });
+            },
+        );
 
         let list = card(palette)
             .child(
-                row(IconName::Power, text(t!("settings.launch_at_login")), None, palette).child(
+                row(IconName::Power, text(t!("settings.launch_at_login")), None, palette).child(switch_control(
                     Switch::new("launch-at-login")
-                        .checked(state.launch_at_login)
+                        .checked(launch_at_login)
                         .on_click(cx.listener(|this, wanted: &bool, _, cx| {
                             let wanted = *wanted;
                             this.app.update(cx, |s, cx| s.set_launch_at_login(wanted, cx));
                         })),
-                ),
+                )),
             )
             .child(divider(palette))
             .child(row(IconName::SunMoon, text(t!("settings.theme")), None, palette).child(appearance_choice))
@@ -3937,19 +4221,8 @@ impl MainView {
         vec![list.into_any_element()]
     }
 
-    fn page_about(&mut self, palette: Palette, window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        let notice = self.app.read(cx).notice.clone();
+    fn page_about(&mut self, palette: Tokens, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let mut sections: Vec<AnyElement> = Vec::new();
-        if let Some(banner) = self.render_notice(
-            "notice-about",
-            notice,
-            self.last_notice_about.clone(),
-            palette,
-            window,
-            cx,
-        ) {
-            sections.push(banner);
-        }
         let state = self.app.read(cx);
         let busy = state.busy;
 
@@ -3959,36 +4232,55 @@ impl MainView {
                     h_flex()
                         .px_4()
                         .py_3()
-                        .gap_3()
-                        .child(logo(30.))
+                        .gap_x_3()
+                        .gap_y_2p5()
+                        .items_center()
+                        .flex_wrap()
                         .child(
-                            v_flex()
+                            h_flex()
                                 .flex_1()
-                                .min_w_0()
-                                .gap_0p5()
-                                .child(div().text_sm().font_weight(FontWeight::MEDIUM).child("BetterDrive"))
-                                .child(div().text_xs().text_color(palette.muted).child(text(
-                                    match &state.new_version {
-                                        Some(new) => t!("about.version_new", version = state.version, new = new),
-                                        None => t!("about.version", version = state.version),
-                                    },
-                                )))
-                                .when_some(state.update_note.clone(), |column, note| {
-                                    column.child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(if note.failed { palette.danger } else { palette.primary })
-                                            .child(note.text),
-                                    )
-                                }),
+                                .min_w(px(210.))
+                                .gap_3()
+                                .items_center()
+                                .child(logo(30.))
+                                .child(
+                                    v_flex()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .gap_0p5()
+                                        .child(div().text_sm().font_weight(FontWeight::MEDIUM).child("BetterDrive"))
+                                        .child(div().text_xs().text_color(palette.muted).child(text(
+                                            match &state.new_version {
+                                                Some(new) => {
+                                                    t!("about.version_new", version = state.version, new = new)
+                                                }
+                                                None => t!("about.version", version = state.version),
+                                            },
+                                        )))
+                                        .when_some(state.update_note.clone(), |column, note| {
+                                            column.child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(if note.failed {
+                                                        palette.danger
+                                                    } else {
+                                                        palette.primary
+                                                    })
+                                                    .child(note.text),
+                                            )
+                                        }),
+                                ),
                         )
                         .when(state.updates_available || state.manual_updates, |row| {
                             let can_expedite = state.can_expedite_update();
                             let disabled = state.is_checking_updates() || state.is_installing_update();
+                            let btn = if can_expedite {
+                                btn_primary("check-updates")
+                            } else {
+                                btn_secondary("check-updates")
+                            };
                             row.child(
-                                Button::new("check-updates")
-                                    .small()
-                                    .disabled(disabled)
+                                btn.disabled_cursor(disabled)
                                     .label(text(if can_expedite {
                                         t!("about.install_now")
                                     } else {
@@ -4008,16 +4300,18 @@ impl MainView {
                         detail(text(t!("about.license")), palette.muted),
                         palette,
                     )
-                    .child(Button::new("report").small().label(text(t!("about.report"))).on_click(
-                        cx.listener(|this, _, _, cx| this.app.update(cx, |s, cx| s.open_url(&issues_url(), cx))),
-                    ))
                     .child(
-                        Button::new("source")
-                            .small()
-                            .icon(Icon::new(IconName::ExternalLink))
-                            .label("GitHub")
-                            .on_click(
-                                cx.listener(|this, _, _, cx| this.app.update(cx, |s, cx| s.open_url(&source_url(), cx))),
+                        actions()
+                            .child(btn_secondary("report").label(text(t!("about.report"))).on_click(
+                                cx.listener(|this, _, _, cx| this.app.update(cx, |s, cx| s.open_url(&issues_url(), cx))),
+                            ))
+                            .child(
+                                btn_secondary("source")
+                                    .icon(Icon::new(IconName::ExternalLink))
+                                    .label("GitHub")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.app.update(cx, |s, cx| s.open_url(&source_url(), cx))
+                                    })),
                             ),
                     ),
                 );
@@ -4053,38 +4347,43 @@ impl MainView {
                         },
                         palette,
                     )
-                    .when(stopped && cfg!(target_os = "macos"), |row| {
+                    .when((stopped && cfg!(target_os = "macos")) || active || stopped, |row| {
                         row.child(
-                            Button::new("onedrive-login-items")
-                                .small()
-                                .ghost()
-                                .px_2p5()
-                                .label(text(t!("onedrive.login_items")))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.app.read(cx).open_login_items();
-                                })),
+                            actions()
+                                .when(stopped && cfg!(target_os = "macos"), |bar| {
+                                    bar.child(
+                                        btn_ghost("onedrive-login-items", palette, cx)
+                                            .label(text(t!("onedrive.login_items")))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.app.read(cx).open_login_items();
+                                            })),
+                                    )
+                                })
+                                .when(active, |bar| {
+                                    bar.child(
+                                        btn_secondary("stop-onedrive")
+                                            .label(text(t!("onedrive.stop")))
+                                            .disabled_cursor(busy)
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.app.update(cx, |s, cx| s.stop_onedrive(cx));
+                                            })),
+                                    )
+                                })
+                                .when(stopped, |bar| {
+                                    let btn = if active {
+                                        btn_ghost("restore-onedrive", palette, cx)
+                                    } else {
+                                        btn_secondary("restore-onedrive")
+                                    };
+                                    bar.child(
+                                        btn.label(text(t!("onedrive.restore")))
+                                            .disabled_cursor(busy)
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.app.update(cx, |s, cx| s.restore_onedrive(cx));
+                                            })),
+                                    )
+                                }),
                         )
-                    })
-                    .when(active, |row| {
-                        row.child(
-                            Button::new("stop-onedrive")
-                                .small()
-                                .label(text(t!("onedrive.stop")))
-                                .disabled(busy)
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.app.update(cx, |s, cx| s.stop_onedrive(cx));
-                                })),
-                        )
-                    })
-                    .when(stopped, |row| {
-                        let btn = Button::new("restore-onedrive")
-                            .small()
-                            .label(text(t!("onedrive.restore")))
-                            .disabled(busy)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.app.update(cx, |s, cx| s.restore_onedrive(cx));
-                            }));
-                        row.child(if active { btn.ghost() } else { btn })
                     }),
                 );
             }
@@ -4146,29 +4445,30 @@ impl MainView {
                         palette,
                     )
                     .child(
-                        Button::new("migrate-profile-folders")
-                            .small()
-                            .label(text(t!("onedrive.profile_migrate")))
-                            .disabled(busy || migration_target.is_none())
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                if let Some((data_dir, folder, email)) = migration_target.clone() {
-                                    this.app
-                                        .update(cx, |s, cx| s.migrate_profile_folders(data_dir, folder, email, cx));
-                                }
-                            })),
+                        actions()
+                            .child(
+                                btn_secondary("migrate-profile-folders")
+                                    .label(text(t!("onedrive.profile_migrate")))
+                                    .disabled_cursor(busy || migration_target.is_none())
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if let Some((data_dir, folder, email)) = migration_target.clone() {
+                                            this.app.update(cx, |s, cx| {
+                                                s.migrate_profile_folders(data_dir, folder, email, cx)
+                                            });
+                                        }
+                                    })),
+                            )
+                            .when(!migrated_folders.is_empty(), |r| {
+                                r.child(
+                                    btn_ghost("restore-profile-folders", palette, cx)
+                                        .label(text(t!("onedrive.profile_restore")))
+                                        .disabled_cursor(busy)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.app.update(cx, |s, cx| s.restore_profile_folders(cx));
+                                        })),
+                                )
+                            }),
                     )
-                    .when(!migrated_folders.is_empty(), |r| {
-                        r.child(
-                            Button::new("restore-profile-folders")
-                                .small()
-                                .ghost()
-                                .label(text(t!("onedrive.profile_restore")))
-                                .disabled(busy)
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.app.update(cx, |s, cx| s.restore_profile_folders(cx));
-                                })),
-                        )
-                    })
                 } else {
                     let folders_text = crate::state::format_profile_folders(&migrated_folders);
                     row(
@@ -4182,10 +4482,9 @@ impl MainView {
                         palette,
                     )
                     .child(
-                        Button::new("restore-profile-folders")
-                            .small()
+                        btn_secondary("restore-profile-folders")
                             .label(text(t!("onedrive.profile_restore")))
-                            .disabled(busy)
+                            .disabled_cursor(busy)
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.app.update(cx, |s, cx| s.restore_profile_folders(cx));
                             })),
@@ -4201,52 +4500,51 @@ impl MainView {
             sections.push(
                 h_flex()
                     .px_1()
-                    .gap_2()
+                    .gap_x_2()
+                    .gap_y_1p5()
                     .items_center()
+                    .justify_between()
+                    .flex_wrap()
                     .child(
                         div()
                             .flex_1()
-                            .min_w_0()
+                            .min_w(px(200.))
                             .text_xs()
                             .text_color(palette.muted)
                             .truncate()
                             .child(text(t!("about.data", path = state.data_path))),
                     )
                     .child(
-                        Button::new("about-open-data")
-                            .small()
-                            .ghost()
-                            .px_2p5()
-                            .label(text(t!("folder.open")))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.app.update(cx, |s, cx| s.open_data_folder(cx));
-                            })),
-                    )
-                    .child(
-                        Button::new("about-copy-data")
-                            .small()
-                            .ghost()
-                            .px_2p5()
-                            .icon(Icon::new(IconName::Copy))
-                            .label(text(t!("item.copy_path")))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.app.update(cx, |s, cx| s.copy_data_path(cx));
-                            })),
-                    )
-                    .child(
-                        Button::new("copy-diagnostics")
-                            .small()
-                            .ghost()
-                            .px_2p5()
-                            .icon(Icon::new(IconName::Copy))
-                            .label(text(t!("about.copy_diagnostics")))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.state.update(cx, |s, cx| s.copy_diagnostics(cx));
-                                if this.app != this.state {
-                                    this.app
-                                        .update(cx, |a, cx| a.show_notice(t!("about.diagnostics_copied"), cx));
-                                }
-                            })),
+                        actions()
+                            .gap_1()
+                            .child(
+                                btn_ghost("about-open-data", palette, cx)
+                                    .label(text(t!("folder.open")))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.app.update(cx, |s, cx| s.open_data_folder(cx));
+                                    })),
+                            )
+                            .child(
+                                btn_ghost("about-copy-data", palette, cx)
+                                    .icon(Icon::new(IconName::Copy))
+                                    .label(text(t!("item.copy_path")))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.app.update(cx, |s, cx| s.copy_data_path(cx));
+                                    })),
+                            )
+                            .child(
+                                btn_ghost("copy-diagnostics", palette, cx)
+                                    .icon(Icon::new(IconName::Copy))
+                                    .label(text(t!("about.copy_diagnostics")))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.state.update(cx, |s, cx| s.copy_diagnostics(cx));
+                                        if this.app != this.state {
+                                            this.app.update(cx, |a, cx| {
+                                                a.show_notice(t!("about.diagnostics_copied"), cx)
+                                            });
+                                        }
+                                    })),
+                            ),
                     )
                     .into_any_element(),
             );
@@ -4257,26 +4555,27 @@ impl MainView {
 
 impl Render for MainView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let palette = Palette::new(cx.theme());
-        let foreground = cx.theme().foreground;
+        let palette = Tokens::from_theme(cx.theme());
+        let layout = Layout::from_window(window);
         let needs_setup = self.state.read(cx).needs_setup();
 
         let content = if needs_setup {
             // The other accounts stay within reach while one is being set up.
-            match self.account_switcher(palette, cx) {
+            let show_switcher = self.accounts.read(cx).list.len() > 1;
+            match show_switcher.then(|| self.account_switcher(palette, window, cx)).flatten() {
                 Some(switcher) => h_flex()
                     .flex_1()
                     .min_h_0()
                     .items_start()
                     .child(
                         v_flex()
-                            .w(px(264.))
+                            .w(px(layout.sidebar_w))
                             .flex_none()
                             .h_full()
                             .p_3()
-                            .bg(palette.side)
+                            .bg(palette.sidebar)
                             .border_r_1()
-                            .border_color(palette.line)
+                            .border_color(palette.border)
                             .child(switcher.border_b_0()),
                     )
                     .child(self.render_setup(palette, window, cx))
@@ -4285,7 +4584,7 @@ impl Render for MainView {
             }
         } else {
             let (title, sections) = match self.page {
-                Page::Sync => (t!("page.sync"), self.page_sync(palette, window, cx)),
+                Page::Sync => (t!("page.sync"), self.page_sync(palette, layout, window, cx)),
                 Page::Activity => {
                     let body = match self.activity_tab {
                         ActivityTab::Feed => self.page_activity(palette, window, cx),
@@ -4295,31 +4594,58 @@ impl Render for MainView {
                 }
                 Page::Account => (t!("page.account"), self.page_account(palette, window, cx)),
                 Page::Notifications => (t!("page.notifications"), self.page_notifications(palette, cx)),
-                Page::General => (t!("page.general"), self.page_general(palette, cx)),
-                Page::About => (t!("page.about"), self.page_about(palette, window, cx)),
+                Page::General => (t!("page.general"), self.page_general(palette, window, cx)),
+                Page::About => (t!("page.about"), self.page_about(palette, cx)),
             };
             let activity_tabs = (self.page == Page::Activity).then(|| {
                 let tab = self.activity_tab;
-                ButtonGroup::new("activity-tab-switch")
-                    .small()
-                    .child(
-                        Button::new("activity-tab-feed")
-                            .label(text(t!("activity.tab_feed")))
-                            .when(tab == ActivityTab::Feed, |b| b.primary()),
-                    )
-                    .child(
-                        Button::new("activity-tab-logs")
-                            .label(text(t!("activity.tab_logs")))
-                            .when(tab == ActivityTab::Logs, |b| b.primary()),
-                    )
-                    .on_click(cx.listener(|this, clicks: &Vec<usize>, _, cx| {
-                        this.activity_tab = match clicks.first() {
-                            Some(1) => ActivityTab::Logs,
-                            _ => ActivityTab::Feed,
-                        };
-                        cx.notify();
-                    }))
+                let view_tab = cx.entity().clone();
+                segmented(
+                    "activity-tab-switch",
+                    vec![
+                        ("activity-tab-feed", text(t!("activity.tab_feed"))),
+                        ("activity-tab-logs", text(t!("activity.tab_logs"))),
+                    ],
+                    if tab == ActivityTab::Logs { 1 } else { 0 },
+                    palette,
+                    window,
+                    cx,
+                    move |index, _, cx| {
+                        view_tab.update(cx, |this, cx| {
+                            this.activity_tab = match index {
+                                1 => ActivityTab::Logs,
+                                _ => ActivityTab::Feed,
+                            };
+                            cx.notify();
+                        });
+                    },
+                )
             });
+            // Unified notice banner visible on every page (state notice, app notice, or any account notice).
+            let active_notice = self
+                .state
+                .read(cx)
+                .notice
+                .clone()
+                .or_else(|| self.app.read(cx).notice.clone())
+                .or_else(|| {
+                    self.accounts
+                        .read(cx)
+                        .list
+                        .iter()
+                        .find_map(|a| a.read(cx).notice.clone())
+                });
+            if active_notice.is_some() {
+                self.last_notice = active_notice.clone();
+            }
+            let notice_banner = self.render_notice(
+                "notice-global",
+                active_notice,
+                self.last_notice.clone(),
+                palette,
+                window,
+                cx,
+            );
             // The status is on the first page; elsewhere it shows only while something happens.
             // App-wide pages display status from the primary app state.
             let status_source = match self.page {
@@ -4332,9 +4658,12 @@ impl Render for MainView {
                 .flex_none()
                 .items_center()
                 .justify_between()
-                .gap_3()
+                .flex_wrap()
+                .gap_x_3()
+                .gap_y_2()
                 .child(div().text_xl().font_weight(FontWeight::SEMIBOLD).child(text(title)))
                 .children(activity_tabs);
+            let content_px = if layout.compact { px(16.) } else { px(24.) };
             let page_body = if self.page == Page::Activity {
                 // Activity & Logs host full-height virtualized lists: keep the header pinned
                 // and let the list own 100% of vertical scrolling instead of nesting scrollbars.
@@ -4349,11 +4678,12 @@ impl Render for MainView {
                             .max_w(px(760.))
                             .flex_1()
                             .min_h_0()
-                            .px_6()
+                            .px(content_px)
                             .pt_4()
                             .pb_5()
                             .gap_4()
                             .child(header_row)
+                            .children(notice_banner)
                             .when(show_status, |page| {
                                 page.child(self.status_line_for(&status_source, palette, cx).flex_none().px_1())
                             })
@@ -4370,11 +4700,12 @@ impl Render for MainView {
                         v_flex()
                             .w_full()
                             .max_w(px(760.))
-                            .px_6()
+                            .px(content_px)
                             .pt_4()
                             .pb_8()
                             .gap_6()
                             .child(header_row)
+                            .children(notice_banner)
                             .when(show_status, |page| {
                                 page.child(self.status_line_for(&status_source, palette, cx).px_1())
                             })
@@ -4386,7 +4717,7 @@ impl Render for MainView {
                 .flex_1()
                 .min_h_0()
                 .items_start()
-                .child(self.render_sidebar(palette, cx))
+                .child(self.render_sidebar(palette, layout, window, cx))
                 .child(page_body)
                 .into_any_element()
         };
@@ -4439,12 +4770,16 @@ impl Render for MainView {
                     });
                 }
             }))
-            .bg(palette.page)
-            .text_color(foreground)
+            .on_action(cx.listener(|this, _: &crate::Dismiss, _, cx| {
+                this.dismiss(cx);
+            }))
+            .font_family(Tokens::sans_font())
+            .bg(palette.canvas)
+            .text_color(palette.fg)
             .child(
                 TitleBar::new()
-                    .bg(palette.page)
-                    .border_color(palette.line.opacity(0.6))
+                    .bg(palette.canvas)
+                    .border_color(palette.border)
                     .child(
                         div()
                             .text_sm()
