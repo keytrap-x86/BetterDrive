@@ -677,9 +677,10 @@ impl AppState {
         }
 
         // What the engine is doing, as it happens (sampled off the UI thread).
+        let initial_log_seq = this.log_seq;
         cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
             let mut half_tick = 0u64;
-            let mut seen_log_seq = bd_activity::log_seq();
+            let mut seen_log_seq = initial_log_seq;
             loop {
                 cx.background_executor().timer(Duration::from_millis(500)).await;
                 half_tick = half_tick.wrapping_add(1);

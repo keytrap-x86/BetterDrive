@@ -512,15 +512,15 @@ impl Store {
     pub fn remote_record_delete(&self, drive: i64, id: &str) -> Result<usize> {
         let ids: Vec<i64> = {
             let mut sel = self.conn.prepare_cached(
-                "WITH RECURSIVE sub(rid) AS (
-                     SELECT ?2
+                "WITH RECURSIVE sub(rid, lid) AS (
+                     SELECT remote_id, local_id FROM items
+                     WHERE drive_id = ?1 AND remote_id = ?2 AND remote_deleted = 0
                      UNION
-                     SELECT i.remote_id FROM items i JOIN sub ON i.remote_parent_id = sub.rid
-                     WHERE i.drive_id = ?1 AND i.remote_deleted = 0
+                     SELECT i.remote_id, i.local_id
+                     FROM sub CROSS JOIN items i
+                     WHERE i.drive_id = ?1 AND i.remote_parent_id = sub.rid AND i.remote_deleted = 0
                  )
-                 SELECT local_id FROM items
-                 WHERE drive_id = ?1 AND remote_deleted = 0 AND remote_id IN (SELECT rid FROM sub)
-                 ORDER BY local_id",
+                 SELECT lid FROM sub ORDER BY lid",
             )?;
             let rows = sel.query_map(params![drive, id], |r| r.get(0))?;
             rows.collect::<rusqlite::Result<_>>()?
@@ -555,15 +555,15 @@ impl Store {
     pub fn remote_touch_subtree(&self, drive: i64, id: &str) -> Result<usize> {
         let ids: Vec<i64> = {
             let mut sel = self.conn.prepare_cached(
-                "WITH RECURSIVE sub(rid) AS (
-                     SELECT ?2
+                "WITH RECURSIVE sub(rid, lid) AS (
+                     SELECT remote_id, local_id FROM items
+                     WHERE drive_id = ?1 AND remote_id = ?2 AND remote_deleted = 0
                      UNION
-                     SELECT i.remote_id FROM items i JOIN sub ON i.remote_parent_id = sub.rid
-                     WHERE i.drive_id = ?1 AND i.remote_deleted = 0
+                     SELECT i.remote_id, i.local_id
+                     FROM sub CROSS JOIN items i
+                     WHERE i.drive_id = ?1 AND i.remote_parent_id = sub.rid AND i.remote_deleted = 0
                  )
-                 SELECT local_id FROM items
-                 WHERE drive_id = ?1 AND remote_deleted = 0 AND remote_id IN (SELECT rid FROM sub)
-                 ORDER BY local_id",
+                 SELECT lid FROM sub ORDER BY lid",
             )?;
             let rows = sel.query_map(params![drive, id], |r| r.get(0))?;
             rows.collect::<rusqlite::Result<_>>()?
@@ -757,7 +757,8 @@ impl Store {
             "WITH RECURSIVE sub(id) AS (
                  SELECT ?2
                  UNION
-                 SELECT n.node_id FROM local_nodes n JOIN sub ON n.drive_id = ?1 AND n.parent_node = sub.id
+                 SELECT n.node_id FROM sub CROSS JOIN local_nodes n
+                 WHERE n.parent_node = sub.id AND n.drive_id = ?1
              )
              UPDATE local_nodes SET seen_scan = ?3 WHERE present = 1 AND node_id IN (SELECT id FROM sub)",
             params![drive, node, scan],

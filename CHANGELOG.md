@@ -3,6 +3,16 @@
 What changed in each version of BetterDrive. The release notes on GitHub are
 taken from this file.
 
+## [0.3.8]
+
+### Improved
+- **Official OneDrive & SharePoint icons + aligned sidebar**: Replaced generic icons with optically balanced 128×128 Fluent OneDrive and SharePoint icons in both the sidebar account switcher and the Sync status card (showing *Connected to SharePoint* for SharePoint libraries), and flush-aligned account and library cards on the same left rail.
+- **Open online shortcut**: Added an *Online* (*En ligne*) button on the Sync status card that opens the current OneDrive or SharePoint library directly in the browser.
+- **Clearer remote deletion logs & live read tracking**: Explicit refreshes appear immediately in *Activity → Transfers*, startup logs are no longer missed by `seen_log_seq`, and bulk remote deletions are logged as `Removed remotely: N items` instead of `Refreshed file list`.
+
+### Fixed
+- **500× faster remote & local folder subtree operations in SQLite**: Fixed all four `WITH RECURSIVE` queries in `bd-store` (`apply_delta_page`, `remote_record_delete`, `remote_touch_subtree`, `local_mark_subtree_seen`) using `CROSS JOIN` so SQLite drives from the recursive worktable into the `(drive_id, remote_parent_id)` index instead of doing an `O(N²)` full-drive scan — cutting multi-minute single-core stalls when deleting large SharePoint folders down to a few milliseconds.
+
 ## [0.3.7]
 
 ### Improved

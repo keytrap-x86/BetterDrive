@@ -701,7 +701,9 @@ impl Bridge {
         // Dedicated WAL connection so listing/item/anchor calls never block on the delta feed.
         let mut scan_store = Store::open(&self.data_dir.join("state.db")).map_err(internal)?;
         let account = self.data_dir.to_string_lossy().into_owned();
-        let mut doing: Option<bd_activity::Doing> = None;
+        let mut doing: Option<bd_activity::Doing> = min_interval
+            .is_none()
+            .then(|| bd_activity::begin(&account, bd_activity::Kind::Read, "", 0));
         let scan = self.runtime.block_on(bd_sync::observe_remote(
             &mut graph,
             &mut scan_store,
@@ -728,7 +730,7 @@ impl Bridge {
             if min_interval.is_none() {
                 let _ = scan_provider.store().remote_clear_read_only(drive);
             }
-            tell_remote_changes(&account, &scan_provider, drive, before, scan.upserted + scan.deleted);
+            tell_remote_changes(&account, &scan_provider, drive, before, scan.upserted, scan.deleted);
         }
         let scan = scan.map_err(|e| {
             if let bd_sync::SyncError::Graph(bd_graph::GraphError::Auth(auth_err)) = &e {
@@ -1471,15 +1473,28 @@ fn provider_failure(e: ProviderError) -> Failure {
 
 /// Says in the activity list what a read of OneDrive brought: each item by
 /// its path, or their number when there are many (the first read above all).
-fn tell_remote_changes(account: &str, provider: &Provider, drive: i64, before: i64, items: u64) {
+fn tell_remote_changes(account: &str, provider: &Provider, drive: i64, before: i64, upserted: u64, deleted: u64) {
     use bd_activity::{Kind, Outcome};
     const NAMED: u32 = 40;
+    let items = upserted + deleted;
     if items == 0 {
         return;
     }
     let changes = match provider.changes_since(before, NAMED + 1) {
         Ok(changes) if before > 0 && !changes.more => changes,
-        _ => return bd_activity::note(account, Kind::Read, "", Outcome::Done, items, ""),
+        _ => {
+            if upserted == 0 && deleted > 0 {
+                return bd_activity::note(
+                    account,
+                    Kind::RemoteDeleted,
+                    &format!("{deleted} items"),
+                    Outcome::Done,
+                    deleted,
+                    "",
+                );
+            }
+            return bd_activity::note(account, Kind::Read, "", Outcome::Done, items, "");
+        }
     };
     let path = |id: &str| provider.store().path_of(drive, id).ok().flatten();
     for item in &changes.updated {

@@ -147,12 +147,14 @@ menu:
   paused: "Syncing is paused"
 hero:
   connected: "Connected to OneDrive"
+  connected_sharepoint: "Connected to SharePoint"
   paused: "Syncing is paused"
   session_expired: "Sign-in expired"
   session_expired_detail: "Microsoft asked you to sign in again to resume syncing."
 sync:
   pause: "Pause"
   resume: "Resume"
+  open_online: "Online"
   paused_detail: "Nothing is read from or sent to OneDrive until you resume."
 section:
   files: "Files"

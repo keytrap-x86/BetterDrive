@@ -315,16 +315,19 @@ impl Store {
                             // Business / SharePoint delta feeds often report only the deleted folder,
                             // omitting descendants. Cascade-mark live descendants so they don't become zombies.
                             let desc_ids: Vec<i64> = {
+                                // `CROSS JOIN` forces SQLite to drive from `sub` into
+                                // `items_parent_live (drive_id, remote_parent_id)` (O(N)
+                                // instead of an O(N^2) full-drive scan per level).
                                 let mut sel = tx.prepare_cached(
-                                    "WITH RECURSIVE sub(rid) AS (
-                                         SELECT ?2
+                                    "WITH RECURSIVE sub(rid, lid) AS (
+                                         SELECT remote_id, local_id FROM items
+                                         WHERE drive_id = ?1 AND remote_id = ?2 AND remote_deleted = 0
                                          UNION
-                                         SELECT i.remote_id FROM items i JOIN sub ON i.remote_parent_id = sub.rid
-                                         WHERE i.drive_id = ?1 AND i.remote_deleted = 0
+                                         SELECT i.remote_id, i.local_id
+                                         FROM sub CROSS JOIN items i
+                                         WHERE i.drive_id = ?1 AND i.remote_parent_id = sub.rid AND i.remote_deleted = 0
                                      )
-                                     SELECT local_id FROM items
-                                     WHERE drive_id = ?1 AND remote_deleted = 0 AND remote_id IN (SELECT rid FROM sub)
-                                     ORDER BY local_id",
+                                     SELECT lid FROM sub ORDER BY lid",
                                 )?;
                                 let rows = sel.query_map(params![drive_id, id], |r| r.get(0))?;
                                 rows.collect::<rusqlite::Result<_>>()?

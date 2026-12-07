@@ -147,12 +147,14 @@ menu:
   paused: "Synchronisation en pause"
 hero:
   connected: "Connecté à OneDrive"
+  connected_sharepoint: "Connecté à SharePoint"
   paused: "Synchronisation en pause"
   session_expired: "Connexion expirée"
   session_expired_detail: "Microsoft demande de vous reconnecter pour reprendre la synchronisation."
 sync:
   pause: "Suspendre"
   resume: "Reprendre"
+  open_online: "En ligne"
   paused_detail: "Rien n’est lu ni envoyé vers OneDrive jusqu’à la reprise."
 section:
   files: "Fichiers"

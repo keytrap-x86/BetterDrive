@@ -190,6 +190,39 @@ fn logo(side: f32) -> impl IntoElement {
         .child(img("bd/app-icon.png").size_full().rounded(radius))
 }
 
+/// Official OneDrive or SharePoint brand icon, optically centered in a square box.
+fn service_icon(library: bool, side: f32) -> impl IntoElement {
+    let asset = if library {
+        "bd/sharepoint.png"
+    } else {
+        "bd/onedrive.png"
+    };
+    div()
+        .size(px(side))
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(img(asset).size_full())
+}
+
+/// Framed OneDrive or SharePoint hero badge for the Sync status card.
+fn service_hero_badge(library: bool, side: f32, palette: Palette) -> impl IntoElement {
+    let radius = px(side * 0.224);
+    let inner = (side * 0.68).round();
+    div()
+        .size(px(side))
+        .flex_none()
+        .rounded(radius)
+        .bg(palette.neutral_tile)
+        .border_1()
+        .border_color(palette.line.opacity(0.65))
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(service_icon(library, inner))
+}
+
 /// A small heading above a card.
 fn heading(title: SharedString, palette: Palette) -> Div {
     h_flex()
@@ -1398,7 +1431,7 @@ impl MainView {
             if can_add {
                 list = list.child(
                     h_flex()
-                        .px_2()
+                        .px_2p5()
                         .pb_0p5()
                         .items_center()
                         .justify_between()
@@ -1494,11 +1527,6 @@ impl MainView {
                 } else {
                     (primary != who).then_some(who)
                 };
-                let icon = if is_library {
-                    IconName::Building2
-                } else {
-                    IconName::Cloud
-                };
                 let status_dot = if !account.refusals.is_empty() || account.status.failed {
                     Some(palette.danger)
                 } else if account.prefs.paused {
@@ -1510,7 +1538,6 @@ impl MainView {
                 list = list.child(
                     h_flex()
                         .id(SharedString::from(format!("account-{index}")))
-                        .when(nested_library, |item| item.ml_3())
                         .px_2p5()
                         .py_1p5()
                         .gap_2p5()
@@ -1521,11 +1548,7 @@ impl MainView {
                         .when(active, |item| item.bg(palette.card))
                         .when(!active, |item| item.hover(|style| style.bg(palette.line.opacity(0.5))))
                         .focus_visible(|style| style.border_color(palette.ring))
-                        .child(Icon::new(icon).small().flex_none().text_color(if active {
-                            palette.primary
-                        } else {
-                            palette.muted
-                        }))
+                        .child(service_icon(is_library, 20.))
                         .child(
                             v_flex()
                                 .flex_1()
@@ -1746,6 +1769,7 @@ impl MainView {
             Some(format!("{who} · {kind}").into())
         });
         let signed_in = state.signed_in;
+        let is_library = state.library;
         let has_local = state.folder_path_display().is_some();
         let quota_used = state.account.as_ref().map(|a| a.quota_used).unwrap_or(0);
         let mut sections: Vec<AnyElement> = Vec::new();
@@ -1762,6 +1786,8 @@ impl MainView {
             t!("hero.session_expired")
         } else if paused {
             t!("hero.paused")
+        } else if is_library {
+            t!("hero.connected_sharepoint")
         } else {
             t!("hero.connected")
         };
@@ -1771,7 +1797,7 @@ impl MainView {
             .child(
                 h_flex()
                     .gap_4()
-                    .child(logo(48.))
+                    .child(service_hero_badge(is_library, 48., palette))
                     .child(
                         v_flex()
                             .flex_1()
@@ -1825,21 +1851,39 @@ impl MainView {
                     })
                     .when(signed_in, |bar| {
                         bar.child(
-                            Button::new("pause")
-                                .small()
-                                .icon(Icon::new(if paused { IconName::Play } else { IconName::Pause }))
-                                .label(text(if paused { t!("sync.resume") } else { t!("sync.pause") }))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.state.update(cx, |s, cx| s.set_paused(!paused, cx))
-                                })),
-                        )
-                        .child(
-                            Button::new("refresh")
-                                .small()
-                                .icon(Icon::new(IconName::RefreshCw))
-                                .label(text(t!("folder.refresh")))
-                                .disabled(busy || paused)
-                                .on_click(cx.listener(|this, _, _, cx| this.state.update(cx, |s, cx| s.refresh(cx)))),
+                            h_flex()
+                                .gap_1p5()
+                                .flex_none()
+                                .child(
+                                    Button::new("hero-open-online")
+                                        .small()
+                                        .ghost()
+                                        .icon(Icon::new(IconName::ExternalLink))
+                                        .label(text(t!("sync.open_online")))
+                                        .tooltip(text(t!("item.view_online")))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.state.update(cx, |s, cx| s.view_online("", cx));
+                                        })),
+                                )
+                                .child(
+                                    Button::new("pause")
+                                        .small()
+                                        .icon(Icon::new(if paused { IconName::Play } else { IconName::Pause }))
+                                        .label(text(if paused { t!("sync.resume") } else { t!("sync.pause") }))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.state.update(cx, |s, cx| s.set_paused(!paused, cx))
+                                        })),
+                                )
+                                .child(
+                                    Button::new("refresh")
+                                        .small()
+                                        .icon(Icon::new(IconName::RefreshCw))
+                                        .label(text(t!("folder.refresh")))
+                                        .disabled(busy || paused)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.state.update(cx, |s, cx| s.refresh(cx))
+                                        })),
+                                ),
                         )
                     }),
             )

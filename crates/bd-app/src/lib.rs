@@ -205,8 +205,6 @@ gpui_kit::assets::icon_assets!(
         Languages,
         Activity,
         ScrollText,
-        Cloud,
-        Building2,
         Trash,
         Link,
         HardDriveDownload
@@ -218,6 +216,8 @@ impl AssetSource for Assets {
         match path {
             "bd/cloud.svg" => Ok(Some(Cow::Borrowed(include_bytes!("../assets/cloud.svg")))),
             "bd/app-icon.png" => Ok(Some(Cow::Borrowed(include_bytes!("../assets/app-icon.png")))),
+            "bd/onedrive.png" => Ok(Some(Cow::Borrowed(include_bytes!("../assets/onedrive.png")))),
+            "bd/sharepoint.png" => Ok(Some(Cow::Borrowed(include_bytes!("../assets/sharepoint.png")))),
             _ => match ExtraIcons.load(path) {
                 Ok(Some(bytes)) => Ok(Some(bytes)),
                 _ => gpui_kit::assets::Assets.load(path),
