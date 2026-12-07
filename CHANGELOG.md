@@ -3,6 +3,13 @@
 What changed in each version of BetterDrive. The release notes on GitHub are
 taken from this file.
 
+## [0.3.6]
+
+### Fixed
+- **Bulk folder deletion without throttling or error spam**: Coalesce Windows Explorer's bottom-up child deletes in a dedicated background queue and collapse descendant deletes into a single recursive parent folder `DELETE` whenever the parent folder is also deleted, preventing hundreds of simultaneous requests, `429` throttling, *OneDrive unreachable* toasts, and accidental resurrection during `refresh`.
+- **Microsoft Graph concurrency cap & shared `Retry-After` gate**: Limit concurrent Graph HTTP requests to 6 across cloned clients and share `Retry-After` backoff deadlines so a single `429`/`503` pauses all queued requests together instead of exhausting retries.
+- **Ignore already-deleted children**: Treat `not_found` on child deletes as already completed when the parent folder was just deleted recursively.
+
 ## [0.3.5]
 
 ### Added

@@ -382,13 +382,22 @@ impl Source for Drive {
 
     fn delete(&self, id: &str) -> Result<(), String> {
         let what = self.name_of(id);
-        self.send(Op::Delete {
+        match self.send(Op::Delete {
             id: id.to_owned(),
             base: None,
             recursive: true,
-        })?;
-        (self.on_event)(Event::Sent { action: "delete", what });
-        Ok(())
+        }) {
+            Ok(_) => {
+                (self.on_event)(Event::Sent { action: "delete", what });
+                Ok(())
+            }
+            // Already deleted on OneDrive (e.g. its parent folder was just deleted recursively).
+            Err(_) if LAST.get() == "not_found" => {
+                LAST.set("");
+                Ok(())
+            }
+            Err(e) => Err(e),
+        }
     }
 
     fn check_move(&self, id: &str, parent_id: &str, name: &str) -> Result<(), String> {

@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::os::windows::fs::{MetadataExt as _, OpenOptionsExt as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use cloud_filter::error::{CResult, CloudErrorKind};
@@ -23,6 +23,12 @@ use crate::{chunks, mark, read_mark, Entry, Presentation, Refreshed, Sent, Sourc
 
 /// Two refusals of the same change closer than this are one attempt.
 const REPEAT: Duration = Duration::from_secs(2);
+/// Quiet window before flushing queued deletes so bottom-up folder deletes collapse into one.
+const DELETE_SETTLE: Duration = Duration::from_millis(250);
+/// Maximum wait before starting to flush a continuous burst of deletes.
+const DELETE_MAX_WAIT: Duration = Duration::from_millis(1500);
+/// Maximum retries for a delete that failed due to transient network/throttling issues.
+const MAX_DELETE_RETRIES: u8 = 5;
 /// Maximum retries for transient pin/dehydrate failures (e.g. Explorer preview handle).
 const MAX_PIN_RETRIES: u8 = 6;
 /// Cooldown after exhausting pin retries before a new event may try again.
@@ -68,11 +74,31 @@ fn system<E: std::fmt::Display>(step: &'static str) -> impl FnOnce(E) -> Error {
 /// and its placeholders stay, and files not yet downloaded cannot be opened
 /// until the next [`mount`].
 pub struct Mount {
-    connection: Connection<Filter>,
+    connection: Option<Connection<Filter>>,
+    deletes: Arc<DeleteQueue>,
+    delete_worker: Option<std::thread::JoinHandle<()>>,
     path: PathBuf,
 }
 
+impl Drop for Mount {
+    fn drop(&mut self) {
+        // Disconnect first so Windows stops delivering new callbacks, then stop the delete worker.
+        self.connection.take();
+        self.deletes.close();
+        if let Some(worker) = self.delete_worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
 impl Mount {
+    fn filter(&self) -> &Filter {
+        self.connection
+            .as_ref()
+            .expect("Mount connection stays live until Drop")
+            .filter()
+    }
+
     pub fn path(&self) -> &Path {
         &self.path
     }
@@ -82,7 +108,7 @@ impl Mount {
     /// changed files will be downloaded again. Folders never opened are not
     /// touched: Windows asks for them when they are opened.
     pub fn refresh(&self) -> Result<Refreshed, Error> {
-        let filter = self.connection.filter();
+        let filter = self.filter();
         filter.stale.store(false, Ordering::SeqCst);
         filter
             .refused_dirs
@@ -107,7 +133,7 @@ impl Mount {
     /// Sends to the source what was created or modified in the folder since
     /// the last call. Cheap when nothing happened: call it every few seconds.
     pub fn send_local_changes(&self) -> Sent {
-        let filter = self.connection.filter();
+        let filter = self.filter();
         if filter.scan_dirty.swap(false, Ordering::SeqCst) {
             filter.enqueue_dirty_under(&self.path);
         }
@@ -148,11 +174,11 @@ impl Mount {
     /// no longer matches it and a [`Mount::refresh`] is due.
     /// What could not be done since the last call, in words, for a journal.
     pub fn take_notes(&self) -> Vec<String> {
-        std::mem::take(&mut *self.connection.filter().notes.lock().unwrap_or_else(|p| p.into_inner()))
+        std::mem::take(&mut *self.filter().notes.lock().unwrap_or_else(|p| p.into_inner()))
     }
 
     pub fn is_stale(&self) -> bool {
-        self.connection.filter().stale.load(Ordering::SeqCst)
+        self.filter().stale.load(Ordering::SeqCst)
     }
 }
 
@@ -193,24 +219,33 @@ pub fn mount(path: &Path, presentation: &Presentation, root_id: &str, source: Ar
         )
         .map_err(system("registering the folder"))?;
     }
+    let stale = Arc::new(AtomicBool::new(false));
+    let deletes = Arc::new(DeleteQueue::new());
     let filter = Filter {
-        source,
+        source: source.clone(),
         root_id: root_id.to_owned(),
         root: path.to_owned(),
         own: Mutex::new(HashSet::new()),
         pending: Mutex::new(HashMap::new()),
-        stale: AtomicBool::new(false),
+        stale: stale.clone(),
         scan_dirty: AtomicBool::new(true),
         last_refusal: Mutex::new(None),
         notes: Mutex::new(Vec::new()),
         touched: Mutex::new(HashSet::new()),
         refused_dirs: Mutex::new(HashSet::new()),
         pin_retries: Mutex::new(HashMap::new()),
+        deletes: deletes.clone(),
     };
     let connection = Session::new()
         .block_implicit_hydration()
         .connect(path, filter)
         .map_err(system("connecting to the folder"))?;
+    let delete_worker = spawn_delete_worker(
+        deletes.clone(),
+        source,
+        stale,
+        presentation.display_name.clone(),
+    );
     bd_activity::log_info(
         "folder",
         &presentation.display_name,
@@ -221,7 +256,9 @@ pub fn mount(path: &Path, presentation: &Presentation, root_id: &str, source: Ar
         },
     );
     Ok(Mount {
-        connection,
+        connection: Some(connection),
+        deletes,
+        delete_worker,
         path: path.to_owned(),
     })
 }
@@ -753,6 +790,10 @@ fn reconcile(dir: &Path, folder_id: &str, filter: &Filter, done: &mut Refreshed)
         }
     }
     for entry in wanted.iter().filter(|e| !present.contains(&e.id)) {
+        // Never resurrect an item whose local deletion is still being sent to OneDrive.
+        if filter.is_deleting(&entry.id) {
+            continue;
+        }
         let local = dir.join(&entry.name);
         // Adopt an existing unmarked local directory that matches a remote folder
         // instead of failing placeholder creation with ERROR_ALREADY_EXISTS.
@@ -818,6 +859,201 @@ fn same_path(a: &Path, b: &Path) -> bool {
     path_key(a) == path_key(b)
 }
 
+/// True when `ancestor` is a parent directory of `descendant` (case-insensitive on Windows).
+fn is_ancestor_path(ancestor: &Path, descendant: &Path) -> bool {
+    let anc = path_key(ancestor);
+    let desc = path_key(descendant);
+    let anc = anc.trim_end_matches(['\\', '/']);
+    if anc.is_empty() || desc.len() <= anc.len() || !desc.starts_with(anc) {
+        return false;
+    }
+    matches!(desc.as_bytes().get(anc.len()), Some(b'\\' | b'/'))
+}
+
+struct QueuedDelete {
+    id: String,
+    path: PathBuf,
+    name: String,
+    attempts: u8,
+}
+
+#[derive(Default)]
+struct DeleteState {
+    queue: Vec<QueuedDelete>,
+    in_flight: HashSet<String>,
+    settle_until: Option<Instant>,
+    first_queued: Option<Instant>,
+    closed: bool,
+}
+
+struct DeleteQueue {
+    state: Mutex<DeleteState>,
+    wake: Condvar,
+}
+
+impl DeleteQueue {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(DeleteState::default()),
+            wake: Condvar::new(),
+        }
+    }
+
+    fn push(&self, item: QueuedDelete) {
+        let now = Instant::now();
+        let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        if st.closed {
+            return;
+        }
+        if st.queue.iter().any(|q| q.id == item.id) || st.in_flight.contains(&item.id) {
+            return;
+        }
+        if st.first_queued.is_none() {
+            st.first_queued = Some(now);
+        }
+        st.settle_until = Some(now + DELETE_SETTLE);
+        st.queue.push(item);
+        self.wake.notify_one();
+    }
+
+    fn contains(&self, id: &str) -> bool {
+        let st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        st.in_flight.contains(id) || st.queue.iter().any(|q| q.id == id)
+    }
+
+    fn close(&self) {
+        let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        st.closed = true;
+        self.wake.notify_all();
+    }
+}
+
+/// Collapses bottom-up child deletes whenever an ancestor folder is also in the batch.
+fn collapse_deletes(mut items: Vec<QueuedDelete>) -> (Vec<QueuedDelete>, usize) {
+    items.sort_by_key(|item| item.path.components().count());
+    let mut kept: Vec<QueuedDelete> = Vec::with_capacity(items.len());
+    let mut dropped = 0usize;
+    for item in items {
+        if kept.iter().any(|parent| is_ancestor_path(&parent.path, &item.path)) {
+            dropped += 1;
+        } else {
+            kept.push(item);
+        }
+    }
+    (kept, dropped)
+}
+
+fn spawn_delete_worker(
+    deletes: Arc<DeleteQueue>,
+    source: Arc<dyn Source>,
+    stale: Arc<AtomicBool>,
+    folder_label: String,
+) -> Option<std::thread::JoinHandle<()>> {
+    std::thread::Builder::new()
+        .name("betterdrive-deletes".into())
+        .spawn(move || loop {
+            let batch = {
+                let mut st = deletes.state.lock().unwrap_or_else(|p| p.into_inner());
+                loop {
+                    if st.closed {
+                        return;
+                    }
+                    if st.queue.is_empty() {
+                        st = deletes.wake.wait(st).unwrap_or_else(|p| p.into_inner());
+                        continue;
+                    }
+                    let now = Instant::now();
+                    let settle = st.settle_until.unwrap_or(now);
+                    let max_deadline = st.first_queued.map_or(settle, |f| f + DELETE_MAX_WAIT);
+                    let deadline = settle.min(max_deadline);
+                    if now < deadline {
+                        let (guard, _) = deletes
+                            .wake
+                            .wait_timeout(st, deadline.saturating_duration_since(now))
+                            .unwrap_or_else(|p| p.into_inner());
+                        st = guard;
+                        continue;
+                    }
+                    st.settle_until = None;
+                    st.first_queued = None;
+                    let drained = std::mem::take(&mut st.queue);
+                    let (kept, dropped) = collapse_deletes(drained);
+                    for item in &kept {
+                        st.in_flight.insert(item.id.clone());
+                    }
+                    break (kept, dropped);
+                }
+            };
+            let (kept, dropped) = batch;
+            if dropped > 0 {
+                bd_activity::log_info(
+                    "folder",
+                    &folder_label,
+                    format!(
+                        "Collapsed {dropped} child delete(s) into {} parent delete(s)",
+                        kept.len()
+                    ),
+                );
+            }
+            for mut item in kept {
+                let skip_or_closed = {
+                    let st = deletes.state.lock().unwrap_or_else(|p| p.into_inner());
+                    if st.closed {
+                        return;
+                    }
+                    st.queue.iter().any(|q| is_ancestor_path(&q.path, &item.path))
+                };
+                if skip_or_closed {
+                    deletes
+                        .state
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .in_flight
+                        .remove(&item.id);
+                    continue;
+                }
+                let result = source.delete(&item.id);
+                let retry_after = match result {
+                    Ok(()) => None,
+                    Err(reason) => {
+                        if source.passing() && item.attempts < MAX_DELETE_RETRIES {
+                            item.attempts += 1;
+                            let wait = Duration::from_secs(u64::from(item.attempts).saturating_mul(2).min(10));
+                            bd_activity::log_warn(
+                                "folder",
+                                &folder_label,
+                                format!(
+                                    "Retry {}/{MAX_DELETE_RETRIES} deleting {} in {}s: {reason}",
+                                    item.attempts,
+                                    item.name,
+                                    wait.as_secs()
+                                ),
+                            );
+                            Some(wait)
+                        } else {
+                            stale.store(true, Ordering::SeqCst);
+                            source.refused("delete", &item.name, &reason);
+                            None
+                        }
+                    }
+                };
+                {
+                    let mut st = deletes.state.lock().unwrap_or_else(|p| p.into_inner());
+                    st.in_flight.remove(&item.id);
+                    if let Some(wait) = retry_after {
+                        if !st.closed {
+                            let wake_at = Instant::now() + wait;
+                            st.queue.push(item);
+                            st.first_queued = Some(wake_at);
+                            st.settle_until = Some(wake_at);
+                        }
+                    }
+                }
+            }
+        })
+        .ok()
+}
+
 /// Retry state for a path whose dehydration/hydration failed transiently.
 struct PinRetry {
     attempts: u8,
@@ -846,7 +1082,7 @@ struct Filter {
     own: Mutex<HashSet<String>>,
     /// Changes allowed and not yet reported as done, by item.
     pending: Mutex<HashMap<String, Pending>>,
-    stale: AtomicBool,
+    stale: Arc<AtomicBool>,
     /// Set on startup and when the OS watcher stops so unsent local edits are rescanned.
     scan_dirty: AtomicBool,
     last_refusal: Mutex<Option<(String, Instant)>>,
@@ -857,6 +1093,8 @@ struct Filter {
     refused_dirs: Mutex<HashSet<PathBuf>>,
     /// Per-path backoff for transient pin/dehydrate/hydrate failures.
     pin_retries: Mutex<HashMap<String, PinRetry>>,
+    /// Coalesced delete queue that collapses bottom-up child deletes into their parent folder.
+    deletes: Arc<DeleteQueue>,
 }
 
 /// What became of one local path.
@@ -1474,6 +1712,14 @@ impl Filter {
         }
     }
 
+    fn is_deleting(&self, id: &str) -> bool {
+        self.deletes.contains(id)
+            || matches!(
+                self.pending.lock().unwrap_or_else(|p| p.into_inner()).get(id),
+                Some(Pending::Delete)
+            )
+    }
+
     /// Windows did what was allowed: repeat it in the source.
     fn finish(&self, request: &Request) {
         let Ok(id) = self.id_of(request) else { return };
@@ -1483,24 +1729,31 @@ impl Filter {
         let Some(pending) = self.pending.lock().unwrap_or_else(|p| p.into_inner()).remove(&id) else {
             return;
         };
-        let (action, sent) = match pending {
-            Pending::Delete => ("delete", self.source.delete(&id)),
-            Pending::Move { parent_id, name } => ("move", self.source.move_item(&id, &parent_id, &name)),
-        };
-        match sent {
-            // Windows marks a renamed item as changed; its content is not.
-            Ok(()) if action == "move" => {
-                let path = request.path();
-                if !path.is_dir() && unmodified(&path) {
-                    let _ = with_mark(&path, |p| p.mark_in_sync(true, None).map(|_| ()));
+        match pending {
+            Pending::Delete => {
+                // Coalesce deletes off Windows' callback threadpool so deleting a folder
+                // with hundreds of files collapses into a single recursive folder DELETE.
+                self.deletes.push(QueuedDelete {
+                    id,
+                    path: request.path(),
+                    name: Self::name_of(request),
+                    attempts: 0,
+                });
+            }
+            Pending::Move { parent_id, name } => match self.source.move_item(&id, &parent_id, &name) {
+                // Windows marks a renamed item as changed; its content is not.
+                Ok(()) => {
+                    let path = request.path();
+                    if !path.is_dir() && unmodified(&path) {
+                        let _ = with_mark(&path, |p| p.mark_in_sync(true, None).map(|_| ()));
+                    }
                 }
-            }
-            Ok(()) => {}
-            Err(reason) => {
-                // The folder now differs from the source: the next refresh puts it back.
-                self.stale.store(true, Ordering::SeqCst);
-                self.source.refused(action, &Self::name_of(request), &reason);
-            }
+                Err(reason) => {
+                    // The folder now differs from the source: the next refresh puts it back.
+                    self.stale.store(true, Ordering::SeqCst);
+                    self.source.refused("move", &Self::name_of(request), &reason);
+                }
+            },
         }
     }
 
@@ -1722,5 +1975,30 @@ impl SyncFilter for Filter {
                 self.scan_dirty.store(true, Ordering::SeqCst);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn collapse_deletes_drops_descendants_but_keeps_siblings() {
+        let item = |id: &str, path: &str| QueuedDelete {
+            id: id.into(),
+            path: PathBuf::from(path),
+            name: id.into(),
+            attempts: 0,
+        };
+        let (kept, dropped) = collapse_deletes(vec![
+            item("c1", r"D:\Docs\Cache\sub\a.class"),
+            item("c2", r"D:\Docs\Cache\sub\b.class"),
+            item("sub", r"D:\Docs\Cache\sub"),
+            item("root", r"D:\Docs\Cache"),
+            item("sibling", r"D:\Docs\Cache2\keep.txt"),
+        ]);
+        assert_eq!(dropped, 3);
+        let ids: Vec<&str> = kept.iter().map(|i| i.id.as_str()).collect();
+        assert_eq!(ids, vec!["root", "sibling"]);
     }
 }

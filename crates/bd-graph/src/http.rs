@@ -28,6 +28,8 @@ const USER_AGENT: &str = concat!("ISV|BetterDrive|BetterDrive/", env!("CARGO_PKG
 
 const MAX_ATTEMPTS: u32 = 8;
 const MAX_BACKOFF: Duration = Duration::from_secs(300);
+/// Cap concurrent Graph HTTP requests so bulk folder operations never flood Microsoft Graph.
+const MAX_CONCURRENT_REQUESTS: usize = 6;
 
 const DELTA_SELECT: &str =
     "id,name,size,eTag,cTag,lastModifiedDateTime,parentReference,folder,file,package,deleted,root";
@@ -62,6 +64,10 @@ pub struct GraphClient {
     simple_upload_max: u64,
     chunk_size: usize,
     delta_top: Option<u32>,
+    /// Shared across clones so concurrent callers respect the concurrency cap.
+    limiter: Arc<tokio::sync::Semaphore>,
+    /// Shared Retry-After deadline so one 429/503 pauses all queued requests together.
+    throttle_until: Arc<std::sync::Mutex<Option<tokio::time::Instant>>>,
 }
 
 impl GraphClient {
@@ -89,6 +95,8 @@ impl GraphClient {
             // halves the first read (177 s -> 80 s); above that, Graph caps
             // at 1,000 without an error.
             delta_top: Some(1000),
+            limiter: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_REQUESTS)),
+            throttle_until: Arc::new(std::sync::Mutex::new(None)),
         })
     }
 
@@ -198,11 +206,23 @@ impl GraphClient {
         let mut refreshed = false;
         let mut backoff = Duration::from_secs(2);
         for attempt in 1..=MAX_ATTEMPTS {
+            // Respect any active Retry-After window reported by another concurrent request.
+            let shared_wait = self
+                .throttle_until
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .and_then(|until| until.checked_duration_since(tokio::time::Instant::now()));
+            if let Some(d) = shared_wait {
+                tokio::time::sleep(d).await;
+            }
+            let permit = self.limiter.acquire().await.ok();
             let mut req = build();
             if auth {
                 req = req.bearer_auth(self.tokens.access_token().await?);
             }
-            let resp = match req.send().await {
+            let sent = req.send().await;
+            drop(permit);
+            let resp = match sent {
                 Ok(r) => r,
                 Err(e)
                     if attempt < MAX_ATTEMPTS
@@ -265,6 +285,14 @@ impl GraphClient {
                     wait_s = wait.as_secs(),
                     "Graph requested backoff"
                 );
+                // Share the Retry-After deadline so other in-flight/queued calls wait too.
+                let until = tokio::time::Instant::now() + wait;
+                {
+                    let mut slot = self.throttle_until.lock().unwrap_or_else(|p| p.into_inner());
+                    if slot.is_none_or(|cur| cur < until) {
+                        *slot = Some(until);
+                    }
+                }
                 // The person sees why nothing moves, and for how long.
                 bd_activity::waiting(bd_activity::Wait::Throttled, wait);
                 tokio::time::sleep(wait).await;
