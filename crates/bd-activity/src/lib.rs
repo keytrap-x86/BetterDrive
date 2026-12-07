@@ -22,9 +22,167 @@ pub const JOURNAL_FILE: &str = "activity.jsonl";
 const RECENT: usize = 300;
 /// The journal is cut back to `RECENT` entries past this many lines.
 const JOURNAL_MAX: usize = 3000;
+/// Live human-readable log lines kept in memory for the Logs panel.
+const LOG_MAX: usize = 500;
 /// A download with no read for this long is over: the program that opened
 /// the file has what it wanted.
 const DOWNLOAD_IDLE: Duration = Duration::from_secs(3);
+
+/// Severity of a live log line shown in the Logs panel.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LogLevel {
+    Info,
+    Warn,
+    Error,
+}
+
+/// One human-readable event in the live log stream.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LogEntry {
+    pub id: u64,
+    /// Unix timestamp in milliseconds.
+    pub time_ms: u64,
+    pub level: LogLevel,
+    /// Subsystem tag ("folder", "sync", "network", "app").
+    pub area: String,
+    /// Optional folder or account label.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub account: String,
+    pub message: String,
+}
+
+#[derive(Default)]
+struct LogState {
+    next: u64,
+    entries: VecDeque<LogEntry>,
+}
+
+static LOG_STATE: LazyLock<Mutex<LogState>> = LazyLock::new(|| Mutex::new(LogState::default()));
+static LOG_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
+}
+
+fn format_bytes_short(bytes: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
+    let mut v = bytes as f64;
+    let mut u = 0;
+    while v >= 1024.0 && u < UNITS.len() - 1 {
+        v /= 1024.0;
+        u += 1;
+    }
+    if u == 0 || v >= 100.0 {
+        format!("{v:.0} {}", UNITS[u])
+    } else {
+        format!("{v:.1} {}", UNITS[u])
+    }
+}
+
+/// Appends one human-readable line to the live in-memory log stream.
+pub fn log(level: LogLevel, area: &str, account: &str, message: impl Into<String>) {
+    let message = message.into();
+    let time_ms = now_ms();
+    let mut state = LOG_STATE.lock().unwrap_or_else(|p| p.into_inner());
+    state.next += 1;
+    let id = state.next;
+    state.entries.push_front(LogEntry {
+        id,
+        time_ms,
+        level,
+        area: area.to_owned(),
+        account: account.to_owned(),
+        message,
+    });
+    state.entries.truncate(LOG_MAX);
+    LOG_SEQ.fetch_add(1, Ordering::Relaxed);
+}
+
+pub fn log_info(area: &str, account: &str, message: impl Into<String>) {
+    log(LogLevel::Info, area, account, message);
+}
+
+pub fn log_warn(area: &str, account: &str, message: impl Into<String>) {
+    log(LogLevel::Warn, area, account, message);
+}
+
+pub fn log_error(area: &str, account: &str, message: impl Into<String>) {
+    log(LogLevel::Error, area, account, message);
+}
+
+/// Monotonic counter incremented on every log append or clear (O(1) change check).
+pub fn log_seq() -> u64 {
+    LOG_SEQ.load(Ordering::Relaxed)
+}
+
+/// Snapshot of recent live log entries, newest first.
+pub fn logs() -> Vec<LogEntry> {
+    let state = LOG_STATE.lock().unwrap_or_else(|p| p.into_inner());
+    state.entries.iter().cloned().collect()
+}
+
+/// Clears the live in-memory log buffer.
+pub fn clear_logs() {
+    let mut state = LOG_STATE.lock().unwrap_or_else(|p| p.into_inner());
+    state.entries.clear();
+    LOG_SEQ.fetch_add(1, Ordering::Relaxed);
+}
+
+fn mirror_past_to_log(past: &Past) {
+    let level = match past.outcome {
+        Outcome::Done if past.kind == Kind::Throttled => LogLevel::Warn,
+        Outcome::Done => LogLevel::Info,
+        Outcome::Refused => LogLevel::Warn,
+        Outcome::Failed => LogLevel::Error,
+    };
+    let area = if past.kind == Kind::Throttled { "network" } else { "sync" };
+    let msg = match (past.kind, past.outcome) {
+        (Kind::Download, Outcome::Done) => format!("Downloaded {} ({})", past.what, format_bytes_short(past.amount)),
+        (Kind::Upload, Outcome::Done) => format!("Uploaded {} ({})", past.what, format_bytes_short(past.amount)),
+        (Kind::CreateFolder, Outcome::Done) => format!("Created folder {}", past.what),
+        (Kind::Move, Outcome::Done) => format!("Moved/renamed {}", past.what),
+        (Kind::Delete, Outcome::Done) => format!("Deleted {}", past.what),
+        (Kind::Read, Outcome::Done) => format!("Refreshed file list ({} items)", past.amount),
+        (Kind::Remote, Outcome::Done) => format!("Remote change: {}", past.what),
+        (Kind::RemoteDeleted, Outcome::Done) => format!("Removed remotely: {}", past.what),
+        (Kind::Throttled, _) => format!("Microsoft throttled requests — waiting {}s", past.amount),
+        (kind, Outcome::Refused) => {
+            let verb = match kind {
+                Kind::Upload => "Upload",
+                Kind::CreateFolder => "Create folder",
+                Kind::Move => "Move/rename",
+                Kind::Delete => "Delete",
+                Kind::Download => "Download",
+                _ => "Sync",
+            };
+            if past.reason.is_empty() {
+                format!("{verb} refused: {}", past.what)
+            } else {
+                format!("{verb} refused: {} — {}", past.what, past.reason)
+            }
+        }
+        (kind, Outcome::Failed) => {
+            let verb = match kind {
+                Kind::Download => "Download",
+                Kind::Upload => "Upload",
+                Kind::CreateFolder => "Create folder",
+                Kind::Move => "Move/rename",
+                Kind::Delete => "Delete",
+                Kind::Read => "Read",
+                _ => "Sync",
+            };
+            if past.reason.is_empty() {
+                format!("{verb} failed: {}", past.what)
+            } else {
+                format!("{verb} failed: {} — {}", past.what, past.reason)
+            }
+        }
+    };
+    log(level, area, &past.account, msg);
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -196,6 +354,7 @@ impl State {
         if repeated {
             return;
         }
+        mirror_past_to_log(&past);
         if let Some(path) = self.journal.clone() {
             if let Some(parent) = path.parent() {
                 let _ = std::fs::create_dir_all(parent);
@@ -522,6 +681,9 @@ pub fn waiting(why: Wait, wait: Duration) {
     if state.waiting.is_none_or(|(_, current)| current < until) {
         state.waiting = Some((why, until));
     }
+    if why == Wait::Network {
+        log_warn("network", "", format!("OneDrive unreachable — retrying in {}s", wait.as_secs().max(1)));
+    }
     if why == Wait::Throttled {
         let repeated = state
             .recent
@@ -663,5 +825,19 @@ mod tests {
         clear();
         assert!(snapshot().recent.is_empty());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "");
+
+        clear_logs();
+        let seq0 = log_seq();
+        log_info("folder", "Docs", "Freed space: image.png");
+        log_error("sync", "Docs", "Upload failed");
+        assert!(log_seq() > seq0);
+        let entries = logs();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].level, LogLevel::Error);
+        assert_eq!(entries[0].message, "Upload failed");
+        assert_eq!(entries[1].level, LogLevel::Info);
+        assert_eq!(entries[1].message, "Freed space: image.png");
+        clear_logs();
+        assert!(logs().is_empty());
     }
 }

@@ -644,13 +644,20 @@ async fn serve(
     stop: Arc<Notify>,
     nudge: Arc<Notify>,
 ) {
+    let folder_label = config
+        .folder
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| config.folder.display().to_string());
     let (_drive, mounted, mut updates, mut delta, drive_id) = match prepare(&config) {
         Ok(parts) => parts,
         Err(e) => {
+            bd_activity::log_error("folder", &folder_label, format!("Could not start folder engine: {e}"));
             let _ = ready.send(Err(e));
             return;
         }
     };
+    bd_activity::log_info("folder", &folder_label, format!("Folder engine started ({})", config.folder.display()));
     #[cfg(windows)]
     let _ = ready.send(Ok(()));
     #[cfg(target_os = "linux")]
@@ -662,6 +669,7 @@ async fn serve(
     #[cfg(windows)]
     let mut retry_skipped_at: Option<u32> = None;
     let mut ticks = tokio::time::interval(TICK);
+    ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut tick = 0u32;
     let mut prefs = bd_ffi::prefs::sync(&config.data_dir);
     loop {
@@ -687,7 +695,10 @@ async fn serve(
         if config.poll && tick % POLL_EVERY == 1 {
             match observe_remote(&mut delta, &mut updates, drive_id, |_| {}).await {
                 Ok(scan) => refresh |= scan.upserted + scan.deleted > 0,
-                Err(e) => report(Event::Trouble(format!("OneDrive could not be read: {e}"))),
+                Err(e) => {
+                    bd_activity::log_error("sync", &folder_label, format!("OneDrive could not be read: {e}"));
+                    report(Event::Trouble(format!("OneDrive could not be read: {e}")));
+                }
             }
         }
         #[cfg(windows)]
@@ -709,7 +720,10 @@ async fn serve(
                         report(Event::Refreshed(done));
                     }
                 }
-                Err(e) => report(Event::Trouble(format!("the folder could not be refreshed: {e}"))),
+                Err(e) => {
+                    bd_activity::log_error("folder", &folder_label, format!("Folder refresh failed: {e}"));
+                    report(Event::Trouble(format!("the folder could not be refreshed: {e}")));
+                }
             }
         }
         #[cfg(target_os = "linux")]
@@ -718,6 +732,7 @@ async fn serve(
             mounted.refresh();
         }
     }
+    bd_activity::log_info("folder", &folder_label, "Folder engine stopped");
     drop(mounted);
 }
 

@@ -43,6 +43,7 @@ fn issues_url() -> String {
 enum Page {
     Sync,
     Activity,
+    Logs,
     Account,
     Notifications,
     General,
@@ -52,6 +53,13 @@ enum Page {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ActivityFilter {
     All,
+    Errors,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LogFilter {
+    All,
+    Warnings,
     Errors,
 }
 
@@ -82,6 +90,10 @@ pub struct MainView {
     /// Activity page filters (errors vs all, and optional current-account filter).
     activity_filter: ActivityFilter,
     activity_this_account: bool,
+    /// Live logs panel filter and pause/freeze state.
+    log_filter: LogFilter,
+    logs_paused: bool,
+    logs_frozen: Vec<bd_activity::LogEntry>,
     /// Language the placeholders were last written in.
     placeholder_language: Language,
     /// Last synced input values so external updates sync cleanly without clobbering active typing.
@@ -90,10 +102,12 @@ pub struct MainView {
     synced_upload_limit: u64,
     /// Cached values so notice banners and device-code panels can animate out cleanly.
     last_notice_activity: Option<Status>,
+    last_notice_logs: Option<Status>,
     last_notice_about: Option<Status>,
     last_login_code: Option<SharedString>,
-    /// Scroll handles for virtualized lists (Recent Activity & Choose folders).
+    /// Scroll handles for virtualized lists (Recent Activity, Live Logs & Choose folders).
     activity_recent_scroll: VirtualListScrollHandle,
+    logs_scroll: VirtualListScrollHandle,
     folders_scroll: VirtualListScrollHandle,
     _subscriptions: Vec<Subscription>,
 }
@@ -503,6 +517,7 @@ impl MainView {
         crate::apply_appearance(settings.appearance, Some(window), cx);
         let page = match std::env::var("BD_PAGE").as_deref() {
             Ok("activity") => Page::Activity,
+            Ok("logs") => Page::Logs,
             Ok("account") => Page::Account,
             Ok("notifications") => Page::Notifications,
             Ok("general") => Page::General,
@@ -528,14 +543,19 @@ impl MainView {
             confirming_download_all: false,
             activity_filter: ActivityFilter::All,
             activity_this_account: false,
+            log_filter: LogFilter::All,
+            logs_paused: false,
+            logs_frozen: Vec::new(),
             placeholder_language: settings.language,
             synced_folder_name: initial_folder_name,
             synced_download_limit: prefs.download_limit_kbps,
             synced_upload_limit: prefs.upload_limit_kbps,
-            last_notice_activity: initial_notice_activity,
+            last_notice_activity: initial_notice_activity.clone(),
+            last_notice_logs: initial_notice_activity,
             last_notice_about: initial_notice_about,
             last_login_code: initial_login_code,
             activity_recent_scroll: VirtualListScrollHandle::new(),
+            logs_scroll: VirtualListScrollHandle::new(),
             folders_scroll: VirtualListScrollHandle::new(),
             _subscriptions: subscriptions,
         }
@@ -1579,6 +1599,13 @@ impl MainView {
                 Page::Activity,
                 IconName::Activity,
                 text(t!("page.activity")),
+                0,
+            ))
+            .child(item(
+                "nav-logs",
+                Page::Logs,
+                IconName::ScrollText,
+                text(t!("page.logs")),
                 0,
             ))
             .child(item(
@@ -2875,6 +2902,367 @@ impl MainView {
         sections
     }
 
+    fn page_logs(&mut self, palette: Palette, window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        use bd_activity::LogLevel;
+
+        let state = self.state.read(cx);
+        let notice = state.notice.clone();
+        if notice.is_some() {
+            self.last_notice_logs = notice.clone();
+        }
+        let mono_font = cx.theme().mono_font_family.clone();
+        let all_entries: Vec<bd_activity::LogEntry> = if self.logs_paused {
+            self.logs_frozen.clone()
+        } else {
+            state.logs.clone()
+        };
+        let warn_or_err_count = all_entries.iter().filter(|e| e.level != LogLevel::Info).count();
+        let err_count = all_entries.iter().filter(|e| e.level == LogLevel::Error).count();
+        let filter = self.log_filter;
+        let filtered: Vec<bd_activity::LogEntry> = all_entries
+            .iter()
+            .filter(|e| match filter {
+                LogFilter::All => true,
+                LogFilter::Warnings => e.level != LogLevel::Info,
+                LogFilter::Errors => e.level == LogLevel::Error,
+            })
+            .cloned()
+            .collect();
+        let paused = self.logs_paused;
+        let has_any = !all_entries.is_empty();
+        let has_filtered = !filtered.is_empty();
+
+        let area_label = |area: &str| -> SharedString {
+            match area {
+                "folder" => text(t!("logs.area_folder")),
+                "sync" => text(t!("logs.area_sync")),
+                "network" => text(t!("logs.area_network")),
+                "app" => text(t!("logs.area_app")),
+                other => SharedString::from(other.to_owned()),
+            }
+        };
+
+        let warnings_label: SharedString = if warn_or_err_count > 0 {
+            format!("{} ({warn_or_err_count})", t!("logs.filter_warnings")).into()
+        } else {
+            text(t!("logs.filter_warnings"))
+        };
+        let errors_label: SharedString = if err_count > 0 {
+            format!("{} ({err_count})", t!("logs.filter_errors")).into()
+        } else {
+            text(t!("logs.filter_errors"))
+        };
+
+        let copy_entries = filtered.clone();
+        let freeze_snapshot = all_entries.clone();
+        let live_badge = h_flex()
+            .gap_1p5()
+            .items_center()
+            .px_2()
+            .py_1()
+            .rounded(px(6.))
+            .bg(if paused {
+                palette.warning.opacity(0.14)
+            } else {
+                palette.success.opacity(0.14)
+            })
+            .child(
+                div()
+                    .size(px(7.))
+                    .rounded_full()
+                    .bg(if paused { palette.warning } else { palette.success }),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(if paused { palette.warning } else { palette.success })
+                    .child(text(if paused { t!("logs.paused") } else { t!("logs.live") })),
+            );
+
+        let toolbar = h_flex()
+            .w_full()
+            .gap_2()
+            .items_center()
+            .justify_between()
+            .flex_wrap()
+            .child(
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .child(live_badge)
+                    .child(
+                        ButtonGroup::new("logs-filter")
+                            .small()
+                            .child(
+                                Button::new("logs-filter-all")
+                                    .label(text(t!("logs.filter_all")))
+                                    .when(filter == LogFilter::All, |b| b.primary()),
+                            )
+                            .child(
+                                Button::new("logs-filter-warnings")
+                                    .label(warnings_label)
+                                    .when(filter == LogFilter::Warnings, |b| b.primary()),
+                            )
+                            .child(
+                                Button::new("logs-filter-errors")
+                                    .label(errors_label)
+                                    .when(filter == LogFilter::Errors, |b| b.primary()),
+                            )
+                            .on_click(cx.listener(|this, clicks: &Vec<usize>, _, cx| {
+                                this.log_filter = match clicks.first() {
+                                    Some(1) => LogFilter::Warnings,
+                                    Some(2) => LogFilter::Errors,
+                                    _ => LogFilter::All,
+                                };
+                                this.logs_scroll.set_offset(point(px(0.), px(0.)));
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .gap_1p5()
+                    .items_center()
+                    .child(
+                        Button::new("logs-pause")
+                            .small()
+                            .ghost()
+                            .px_2p5()
+                            .icon(Icon::new(if paused { IconName::Play } else { IconName::Pause }))
+                            .label(text(if paused { t!("logs.resume") } else { t!("logs.pause") }))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if this.logs_paused {
+                                    this.logs_paused = false;
+                                    this.logs_frozen.clear();
+                                } else {
+                                    this.logs_paused = true;
+                                    this.logs_frozen = freeze_snapshot.clone();
+                                }
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("logs-copy")
+                            .small()
+                            .ghost()
+                            .px_2p5()
+                            .disabled(!has_filtered)
+                            .icon(Icon::new(IconName::Copy))
+                            .label(text(t!("logs.copy")))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.state.update(cx, |s, cx| s.copy_logs(&copy_entries, cx));
+                            })),
+                    )
+                    .child(
+                        Button::new("logs-clear")
+                            .small()
+                            .ghost()
+                            .px_2p5()
+                            .disabled(!has_any)
+                            .label(text(t!("refusals.clear")))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.logs_frozen.clear();
+                                this.state.update(cx, |s, cx| s.clear_logs(cx));
+                            })),
+                    ),
+            );
+
+        let mut list_card = card(palette);
+        if has_filtered {
+            let row_h = 56.0_f32;
+            let row_sizes: Rc<Vec<Size<Pixels>>> = Rc::new(
+                filtered
+                    .iter()
+                    .map(|_| size(px(0.), px(row_h)))
+                    .collect(),
+            );
+            let viewport_h = (filtered.len() as f32 * row_h).min(460.0).max(row_h);
+            let entries = Rc::new(filtered);
+            let mono = mono_font.clone();
+            let vlist = v_virtual_list(
+                cx.entity().clone(),
+                "live-logs-list",
+                row_sizes,
+                move |_, range, _, cx| {
+                    let mut rows = Vec::with_capacity(range.len());
+                    for index in range {
+                        let entry = &entries[index];
+                        let secs = (entry.time_ms / 1000) as i64;
+                        let millis = entry.time_ms % 1000;
+                        let ts: SharedString = chrono::DateTime::from_timestamp(secs, (millis * 1_000_000) as u32)
+                            .map(|t| t.with_timezone(&chrono::Local).format("%H:%M:%S").to_string())
+                            .unwrap_or_default()
+                            .into();
+                        let (lvl_text, lvl_color) = match entry.level {
+                            LogLevel::Info => ("INFO", palette.primary),
+                            LogLevel::Warn => ("WARN", palette.warning),
+                            LogLevel::Error => ("ERR", palette.danger),
+                        };
+                        let area = area_label(&entry.area);
+                        let source_label: SharedString = if entry.account.is_empty() {
+                            area
+                        } else {
+                            format!("{area} · {}", entry.account).into()
+                        };
+                        let msg: SharedString = entry.message.clone().into();
+                        let click_entry = entry.clone();
+                        let row = v_flex()
+                            .id(SharedString::from(format!("log-row-{}", entry.id)))
+                            .w_full()
+                            .h(px(row_h))
+                            .overflow_hidden()
+                            .cursor_pointer()
+                            .hover(|s| s.bg(palette.neutral_tile.opacity(0.6)))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.state
+                                    .update(cx, |s, cx| s.copy_logs(std::slice::from_ref(&click_entry), cx));
+                            }))
+                            .when(index > 0, |wrap| wrap.child(divider(palette).ml_4()))
+                            .child(
+                                v_flex()
+                                    .w_full()
+                                    .px_4()
+                                    .py_2()
+                                    .gap_0p5()
+                                    .child(
+                                        h_flex()
+                                            .gap_2()
+                                            .items_center()
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_family(mono.clone())
+                                                    .text_color(palette.muted)
+                                                    .flex_none()
+                                                    .child(ts),
+                                            )
+                                            .child(
+                                                div()
+                                                    .px_1p5()
+                                                    .py_0p5()
+                                                    .rounded(px(4.))
+                                                    .bg(lvl_color.opacity(0.14))
+                                                    .text_xs()
+                                                    .font_family(mono.clone())
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(lvl_color)
+                                                    .flex_none()
+                                                    .child(lvl_text),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(palette.muted)
+                                                    .truncate()
+                                                    .child(source_label),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .text_color(if entry.level == LogLevel::Error {
+                                                palette.danger
+                                            } else {
+                                                cx.theme().foreground
+                                            })
+                                            .truncate()
+                                            .child(msg),
+                                    ),
+                            );
+                        rows.push(row.into_any_element());
+                    }
+                    rows
+                },
+            )
+            .track_scroll(&self.logs_scroll);
+            list_card = list_card.child(
+                div()
+                    .id("live-logs-viewport")
+                    .relative()
+                    .w_full()
+                    .h(px(viewport_h))
+                    .child(vlist)
+                    .vertical_scrollbar(&self.logs_scroll),
+            );
+        } else if !has_any {
+            list_card = list_card.child(
+                h_flex()
+                    .px_4()
+                    .py_4()
+                    .gap_3()
+                    .items_center()
+                    .child(
+                        div()
+                            .size(px(30.))
+                            .flex_none()
+                            .rounded(px(8.))
+                            .bg(palette.neutral_tile)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(Icon::new(IconName::ScrollText).small().text_color(palette.icon)),
+                    )
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_0p5()
+                            .child(div().text_sm().font_weight(FontWeight::MEDIUM).child(text(t!("logs.empty"))))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(palette.muted)
+                                    .child(text(t!("logs.empty_detail"))),
+                            ),
+                    ),
+            );
+        } else {
+            list_card = list_card.child(
+                h_flex()
+                    .px_4()
+                    .py_3()
+                    .gap_3()
+                    .items_center()
+                    .justify_between()
+                    .child(div().text_sm().text_color(palette.muted).child(text(t!("logs.no_matches"))))
+                    .child(
+                        Button::new("logs-filter-reset")
+                            .small()
+                            .ghost()
+                            .px_2p5()
+                            .label(text(t!("logs.filter_all")))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.log_filter = LogFilter::All;
+                                this.logs_scroll.set_offset(point(px(0.), px(0.)));
+                                cx.notify();
+                            })),
+                    ),
+            );
+        }
+
+        let mut sections = Vec::new();
+        if let Some(banner) = self.render_notice(
+            "notice-logs",
+            notice,
+            self.last_notice_logs.clone(),
+            palette,
+            window,
+            cx,
+        ) {
+            sections.push(banner);
+        }
+        sections.push(
+            v_flex()
+                .gap_3()
+                .child(toolbar)
+                .child(list_card)
+                .child(div().px_1().text_xs().text_color(palette.muted).child(text(t!("logs.hint"))))
+                .into_any_element(),
+        );
+        sections
+    }
+
     fn page_account(&mut self, palette: Palette, window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let state = self.state.read(cx);
         let busy = state.busy;
@@ -3632,6 +4020,7 @@ impl Render for MainView {
             let (title, sections) = match self.page {
                 Page::Sync => (t!("page.sync"), self.page_sync(palette, window, cx)),
                 Page::Activity => (t!("page.activity"), self.page_activity(palette, window, cx)),
+                Page::Logs => (t!("page.logs"), self.page_logs(palette, window, cx)),
                 Page::Account => (t!("page.account"), self.page_account(palette, window, cx)),
                 Page::Notifications => (t!("page.notifications"), self.page_notifications(palette, cx)),
                 Page::General => (t!("page.general"), self.page_general(palette, cx)),
@@ -3685,6 +4074,11 @@ impl Render for MainView {
             .on_action(cx.listener(|this, _: &crate::NavActivity, _, cx| {
                 if !this.state.read(cx).needs_setup() {
                     this.show(Page::Activity, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &crate::NavLogs, _, cx| {
+                if !this.state.read(cx).needs_setup() {
+                    this.show(Page::Logs, cx);
                 }
             }))
             .on_action(cx.listener(|this, _: &crate::NavAccount, _, cx| {

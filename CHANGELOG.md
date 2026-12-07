@@ -3,6 +3,18 @@
 What changed in each version of BetterDrive. The release notes on GitHub are
 taken from this file.
 
+## [0.3.5]
+
+### Added
+- **Live human-readable Logs panel**: Added a dedicated *Logs* (*Journaux*) tab (`Ctrl+L` / `Cmd+L`) showing real-time folder, Explorer, sync, and network events with *All / Alerts / Errors* filters, *Pause / Resume* freeze toggle, one-click *Copy* (full log or individual line), and *Clear*.
+
+### Fixed
+- **Windows File Explorer "Free up space" stuck on *Sync pending* & high CPU**:
+  - Removed the self-deadlocking file open inside `SyncFilter::dehydrate` (which caused Windows' own dehydration requests to fail with `NotInSync`), and added `SyncFilter::dehydrated` shell notifications.
+  - Enabled `allow_pinning(true)` and `HydrationPolicy::AutoDehydrationAllowed` on sync root registration (upgrading existing BetterDrive folders automatically) and enabled `Session::block_implicit_hydration()`.
+  - Added a `CfDehydratePlaceholder` (`FileExt::dehydrate`) fallback, non-hydrating attribute handles for `CfSetPinState` / `CfGetPlaceholderInfo`, bounded retry backoff for transient Explorer handles, and empty (0-byte) placeholder handling.
+  - Eliminated CPU spin loops by deduplicating queued paths per sync pass, short-circuiting unchanged placeholders via file attributes, and setting `MissedTickBehavior::Delay` on the mount tick timer.
+
 ## [0.3.4]
 
 ### Fixed

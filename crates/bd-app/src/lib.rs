@@ -50,6 +50,7 @@ actions!(
         RefreshAll,
         NavSync,
         NavActivity,
+        NavLogs,
         NavAccount,
         NavNotifications,
         NavGeneral,
@@ -203,6 +204,7 @@ gpui_kit::assets::icon_assets!(
         SunMoon,
         Languages,
         Activity,
+        ScrollText,
         Trash,
         Link,
         HardDriveDownload
@@ -395,6 +397,7 @@ pub fn run(host: Arc<dyn Host>, demo: bool) {
             bind("secondary-r", Box::new(RefreshAll)),
             bind("secondary-1", Box::new(NavSync)),
             bind("secondary-2", Box::new(NavActivity)),
+            bind("secondary-l", Box::new(NavLogs)),
             bind("secondary-3", Box::new(NavAccount)),
             bind("secondary-4", Box::new(NavNotifications)),
             bind("secondary-5", Box::new(NavGeneral)),

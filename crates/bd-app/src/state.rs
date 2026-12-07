@@ -274,6 +274,9 @@ pub struct AppState {
     pub frees_files: bool,
     /// What is in progress and what happened lately.
     pub activity: bd_activity::Snapshot,
+    /// Human-readable live log stream (newest first).
+    pub logs: Vec<bd_activity::LogEntry>,
+    log_seq: u64,
     pub folder_enabled: Option<bool>,
     /// The folder's name in the file manager; `None` where it cannot be chosen.
     pub folder_name: Option<SharedString>,
@@ -564,6 +567,8 @@ impl AppState {
             notice: None,
             frees_files: host.frees_files(),
             activity: bd_activity::snapshot(),
+            logs: bd_activity::logs(),
+            log_seq: bd_activity::log_seq(),
             folder_enabled: host.folder_enabled(),
             folder_name: host.folder_name().map(Into::into),
             folder_place: place_of(host.as_ref()),
@@ -672,30 +677,61 @@ impl AppState {
         }
 
         // What the engine is doing, as it happens (sampled off the UI thread).
-        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| loop {
-            cx.background_executor().timer(Duration::from_secs(1)).await;
-            let (activity, prefs) = cx
-                .background_spawn(async { (bd_activity::snapshot(), bd_ffi::prefs::current()) })
-                .await;
-            let seen = this.update(cx, |this, cx| {
-                let mut changed = false;
-                if activity_changed(&activity, &this.activity) {
-                    this.activity = activity;
-                    changed = true;
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let mut half_tick = 0u64;
+            let mut seen_log_seq = bd_activity::log_seq();
+            loop {
+                cx.background_executor().timer(Duration::from_millis(500)).await;
+                half_tick = half_tick.wrapping_add(1);
+                let poll_activity = half_tick.is_multiple_of(2);
+                let cur_log_seq = bd_activity::log_seq();
+                let logs_dirty = cur_log_seq != seen_log_seq;
+                if !poll_activity && !logs_dirty {
+                    continue;
                 }
-                // Pause, limits and exclusions are the app's: another account
-                // may have changed them. Ignore while our own save is in flight.
-                if !this.busy && this.prefs_in_flight == 0 && *prefs != this.prefs {
-                    this.prefs = (*prefs).clone();
-                    this.update_menu();
-                    changed = true;
+                let (activity_and_prefs, next_logs) = cx
+                    .background_spawn(async move {
+                        let ap = if poll_activity {
+                            Some((bd_activity::snapshot(), bd_ffi::prefs::current()))
+                        } else {
+                            None
+                        };
+                        let logs = if logs_dirty { Some((cur_log_seq, bd_activity::logs())) } else { None };
+                        (ap, logs)
+                    })
+                    .await;
+                if let Some((seq, _)) = &next_logs {
+                    seen_log_seq = *seq;
                 }
-                if changed {
-                    cx.notify();
+                let seen = this.update(cx, |this, cx| {
+                    let mut changed = false;
+                    if let Some((activity, prefs)) = activity_and_prefs {
+                        if activity_changed(&activity, &this.activity) {
+                            this.activity = activity;
+                            changed = true;
+                        }
+                        // Pause, limits and exclusions are the app's: another account
+                        // may have changed them. Ignore while our own save is in flight.
+                        if !this.busy && this.prefs_in_flight == 0 && *prefs != this.prefs {
+                            this.prefs = (*prefs).clone();
+                            this.update_menu();
+                            changed = true;
+                        }
+                    }
+                    if let Some((seq, logs)) = next_logs {
+                        if seq != this.log_seq {
+                            this.log_seq = seq;
+                            this.logs = logs;
+                            changed = true;
+                        }
+                    }
+                    if changed {
+                        cx.notify();
+                    }
+                });
+                if seen.is_err() {
+                    break;
                 }
-            });
-            if seen.is_err() {
-                break;
             }
         })
         .detach();
@@ -848,6 +884,8 @@ impl AppState {
             notice: None,
             frees_files: host.frees_files(),
             activity: demo_activity(),
+            logs: Vec::new(),
+            log_seq: 0,
             folder_enabled: Some(true),
             folder_place: None,
             place_changed: false,
@@ -1868,6 +1906,39 @@ impl AppState {
         bd_activity::clear();
         self.activity.recent.clear();
         cx.notify();
+    }
+
+    pub fn clear_logs(&mut self, cx: &mut Context<Self>) {
+        bd_activity::clear_logs();
+        self.logs.clear();
+        self.log_seq = bd_activity::log_seq();
+        cx.notify();
+    }
+
+    pub fn copy_logs(&mut self, entries: &[bd_activity::LogEntry], cx: &mut Context<Self>) {
+        let mut out = String::new();
+        for entry in entries.iter().rev() {
+            let secs = (entry.time_ms / 1000) as i64;
+            let millis = entry.time_ms % 1000;
+            let ts = chrono::DateTime::from_timestamp(secs, (millis * 1_000_000) as u32)
+                .map(|t| t.with_timezone(&chrono::Local).format("%H:%M:%S%.3f").to_string())
+                .unwrap_or_default();
+            let lvl = match entry.level {
+                bd_activity::LogLevel::Info => "INFO",
+                bd_activity::LogLevel::Warn => "WARN",
+                bd_activity::LogLevel::Error => "ERR ",
+            };
+            if entry.account.is_empty() {
+                out.push_str(&format!("{ts} [{lvl}] [{}] {}\n", entry.area, entry.message));
+            } else {
+                out.push_str(&format!(
+                    "{ts} [{lvl}] [{} · {}] {}\n",
+                    entry.area, entry.account, entry.message
+                ));
+            }
+        }
+        cx.write_to_clipboard(ClipboardItem::new_string(out));
+        self.show_notice(t!("logs.copied"), cx);
     }
 
     /// Gives the folder another name in the file manager.
