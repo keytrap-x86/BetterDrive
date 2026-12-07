@@ -742,10 +742,72 @@ fn is_ignored_local_name(name: &str) -> bool {
         || lower.ends_with(".tmp")
 }
 
+struct RemoteItem {
+    id: String,
+    is_folder: bool,
+    size: u64,
+    modified: Option<std::time::SystemTime>,
+}
+
+fn bridge_root_id(bridge: &bd_ffi::Bridge) -> Option<String> {
+    let reply: serde_json::Value = serde_json::from_str(&bridge.call(r#"{"op":"root"}"#)).ok()?;
+    reply.get("ok")?.get("id")?.as_str().map(str::to_owned)
+}
+
+fn bridge_child(bridge: &bd_ffi::Bridge, parent: &str, name: &str) -> Option<RemoteItem> {
+    let req = serde_json::json!({ "op": "child", "parent": parent, "name": name }).to_string();
+    let reply: serde_json::Value = serde_json::from_str(&bridge.call(&req)).ok()?;
+    let item = reply.get("ok")?;
+    if item.is_null() {
+        return None;
+    }
+    let id = item.get("id")?.as_str()?.to_owned();
+    let is_folder = item.get("folder").and_then(serde_json::Value::as_bool).unwrap_or(false);
+    let size = item.get("size").and_then(serde_json::Value::as_u64).unwrap_or(0);
+    let modified = item
+        .get("modified")
+        .and_then(serde_json::Value::as_str)
+        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+        .and_then(|dt| {
+            let secs = u64::try_from(dt.timestamp()).ok()?;
+            Some(std::time::UNIX_EPOCH + Duration::from_secs(secs))
+        });
+    Some(RemoteItem {
+        id,
+        is_folder,
+        size,
+        modified,
+    })
+}
+
+fn bridge_resolve_folder(bridge: &bd_ffi::Bridge, root_id: &str, relative: &Path) -> Option<String> {
+    let mut cur = root_id.to_owned();
+    for comp in relative.components() {
+        let name = comp.as_os_str().to_string_lossy();
+        let child = bridge_child(bridge, &cur, &name)?;
+        if !child.is_folder {
+            return None;
+        }
+        cur = child.id;
+    }
+    Some(cur)
+}
+
 /// Copies any local-only (hydrated, non-cloud-only) files from `src_dir` that
-/// are missing or clearly newer in `dst_dir`. Never reads dehydrated OneDrive
-/// placeholders and never deletes anything from `src_dir`.
-fn copy_unsynced_files(src_dir: &Path, dst_dir: &Path, depth: usize) -> u64 {
+/// are absent from OneDrive's database (or strictly newer with a different size).
+///
+/// Checks `state.db` directly via `bridge` instead of reading `dst_dir` from
+/// inside the Cloud Files provider process (Windows suppresses `fetch_placeholders`
+/// callbacks for the provider process itself, which would make unlisted cloud
+/// folders appear empty). Never reads dehydrated OneDrive placeholders and never
+/// deletes anything from `src_dir`.
+fn copy_unsynced_files(
+    src_dir: &Path,
+    dst_dir: &Path,
+    bridge: Option<&bd_ffi::Bridge>,
+    remote_dir_id: Option<&str>,
+    depth: usize,
+) -> u64 {
     if depth > 64 {
         return 0;
     }
@@ -753,8 +815,6 @@ fn copy_unsynced_files(src_dir: &Path, dst_dir: &Path, depth: usize) -> u64 {
     if std::fs::symlink_metadata(src_dir).is_ok_and(|m| m.file_attributes() & FILE_ATTRIBUTE_RECALL_ON_OPEN != 0) {
         return 0;
     }
-    // Ensure BetterDrive's Cloud Files placeholders for `dst_dir` are listed before comparing.
-    let _ = std::fs::read_dir(dst_dir);
     let Ok(entries) = std::fs::read_dir(src_dir) else {
         return 0;
     };
@@ -765,7 +825,8 @@ fn copy_unsynced_files(src_dir: &Path, dst_dir: &Path, depth: usize) -> u64 {
             continue;
         }
         let name = entry.file_name();
-        if is_ignored_local_name(&name.to_string_lossy()) {
+        let name_str = name.to_string_lossy();
+        if is_ignored_local_name(&name_str) {
             continue;
         }
         let src_path = entry.path();
@@ -778,23 +839,44 @@ fn copy_unsynced_files(src_dir: &Path, dst_dir: &Path, depth: usize) -> u64 {
             if attrs & FILE_ATTRIBUTE_RECALL_ON_OPEN != 0 {
                 continue;
             }
-            copied += copy_unsynced_files(&src_path, &dst_path, depth + 1);
+            let child_remote_id = bridge
+                .zip(remote_dir_id)
+                .and_then(|(b, pid)| bridge_child(b, pid, &name_str))
+                .filter(|item| item.is_folder)
+                .map(|item| item.id);
+            copied += copy_unsynced_files(&src_path, &dst_path, bridge, child_remote_id.as_deref(), depth + 1);
             continue;
         }
         if !ft.is_file() || attrs & CLOUD_ONLY_ATTRS != 0 {
             continue;
         }
-        let should_copy = match std::fs::symlink_metadata(&dst_path) {
-            Err(_) => true,
-            Ok(dst_meta) => {
-                // Only replace if source has a different size AND is strictly newer by > 5 s
-                // (catches local edits saved after OneDrive stopped without touching synced files).
-                let newer = src_meta
-                    .modified()
-                    .ok()
-                    .zip(dst_meta.modified().ok())
-                    .is_some_and(|(s, d)| s > d + Duration::from_secs(5));
-                newer && src_meta.len() != dst_meta.len()
+        let remote_file = bridge
+            .zip(remote_dir_id)
+            .and_then(|(b, pid)| bridge_child(b, pid, &name_str))
+            .filter(|item| !item.is_folder);
+        let should_copy = if let Some(remote) = remote_file {
+            // Already exists on OneDrive: only copy if size differs AND local file is
+            // strictly newer by > 5 s (catches edits saved after OneDrive stopped).
+            let newer = src_meta
+                .modified()
+                .ok()
+                .zip(remote.modified)
+                .is_some_and(|(s, r)| s > r + Duration::from_secs(5));
+            newer && src_meta.len() != remote.size
+        } else if bridge.is_some() {
+            // Truly absent from OneDrive's tree: copy unless already present locally.
+            std::fs::symlink_metadata(&dst_path).is_err()
+        } else {
+            match std::fs::symlink_metadata(&dst_path) {
+                Err(_) => true,
+                Ok(dst_meta) => {
+                    let newer = src_meta
+                        .modified()
+                        .ok()
+                        .zip(dst_meta.modified().ok())
+                        .is_some_and(|(s, d)| s > d + Duration::from_secs(5));
+                    newer && src_meta.len() != dst_meta.len()
+                }
             }
         };
         if !should_copy {
@@ -816,6 +898,7 @@ fn copy_unsynced_files(src_dir: &Path, dst_dir: &Path, depth: usize) -> u64 {
 /// (a mounted BetterDrive folder). Non-destructive and reversible via [`restore_profile_folders`].
 pub fn migrate_profile_folders(
     data_dir: &Path,
+    account_data_dir: &Path,
     target_root: &Path,
     account_email: Option<&str>,
 ) -> Result<MigrationReport, String> {
@@ -839,8 +922,8 @@ pub fn migrate_profile_folders(
         return Ok(MigrationReport::default());
     }
 
-    // Trigger BetterDrive's Cloud Files root listing so top-level folders appear immediately.
-    let _ = std::fs::read_dir(target_root);
+    let bridge = bd_ffi::Bridge::open(account_data_dir).ok();
+    let root_id = bridge.as_ref().and_then(bridge_root_id);
 
     let mut records = load_migrated(data_dir);
     let mut report = MigrationReport::default();
@@ -859,8 +942,19 @@ pub fn migrate_profile_folders(
                 continue;
             }
         }
-        // Preserve any local-only unsynced files from the old OneDrive folder before switching.
-        report.copied_files += copy_unsynced_files(&pf.current, &destination, 0);
+        // Preserve any local-only unsynced files from the old OneDrive folder before switching,
+        // checking against OneDrive's SQLite tree so already-synced files are skipped cleanly.
+        let remote_dir_id = bridge
+            .as_ref()
+            .zip(root_id.as_deref())
+            .and_then(|(b, root)| bridge_resolve_folder(b, root, &pf.relative));
+        report.copied_files += copy_unsynced_files(
+            &pf.current,
+            &destination,
+            bridge.as_ref(),
+            remote_dir_id.as_deref(),
+            0,
+        );
 
         if let Err(e) = set_known_folder_path(&kf.guid, &destination) {
             report.skipped.push((pf.id.clone(), e));

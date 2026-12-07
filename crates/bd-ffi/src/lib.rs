@@ -613,7 +613,7 @@ impl Bridge {
                 let Some(item) = inner.provider()?.item(&id).map_err(provider_failure)? else {
                     return Err(Failure::new("not_found", format!("unknown item: {id}")));
                 };
-                if prefs::current().paused {
+                if prefs::sync(&self.data_dir).paused {
                     return Err(Failure::new("paused", "sync is paused"));
                 }
                 let rel_path = inner

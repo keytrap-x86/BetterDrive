@@ -1616,11 +1616,11 @@ impl AppState {
                 // Migrate Windows profile folders AFTER the BetterDrive folder is ready
                 // and BEFORE stopping OneDrive so Explorer stops touching OneDrive's root.
                 let migrate_err = if migrate_folders {
-                    match host.folder_path() {
-                        Some(folder) => host
-                            .migrate_profile_folders(&folder, account_email.as_deref())
+                    match (host.data_dir(), host.folder_path()) {
+                        (Ok(account_data_dir), Some(folder)) => host
+                            .migrate_profile_folders(&account_data_dir, &folder, account_email.as_deref())
                             .err(),
-                        None => Some(t!("error.folder_unavailable").into_owned()),
+                        _ => Some(t!("error.folder_unavailable").into_owned()),
                     }
                 } else {
                     None
@@ -1928,6 +1928,7 @@ impl AppState {
     /// `target_folder`. Non-destructive and reversible via [`Self::restore_profile_folders`].
     pub fn migrate_profile_folders(
         &mut self,
+        account_data_dir: std::path::PathBuf,
         target_folder: std::path::PathBuf,
         account_email: Option<String>,
         cx: &mut Context<Self>,
@@ -1936,7 +1937,8 @@ impl AppState {
             t!("status.migrating_folders").into_owned(),
             cx,
             move |_, host| {
-                let report = host.migrate_profile_folders(&target_folder, account_email.as_deref())?;
+                let report =
+                    host.migrate_profile_folders(&account_data_dir, &target_folder, account_email.as_deref())?;
                 Ok((
                     report,
                     host.find_onedrive(),

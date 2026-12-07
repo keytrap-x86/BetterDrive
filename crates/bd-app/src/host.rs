@@ -180,9 +180,11 @@ pub trait Host: Send + Sync + 'static {
         Vec::new()
     }
     /// Redirects user profile folders currently inside OneDrive into `target_folder`,
-    /// copying any local-only unsynced files first. Non-destructive and reversible.
+    /// copying any local-only unsynced files first (checking `account_data_dir`'s
+    /// database so already-synced cloud files are never re-copied).
     fn migrate_profile_folders(
         &self,
+        _account_data_dir: &std::path::Path,
         _target_folder: &std::path::Path,
         _account_email: Option<&str>,
     ) -> Result<MigrationReport, String> {

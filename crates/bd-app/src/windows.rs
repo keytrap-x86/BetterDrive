@@ -436,10 +436,11 @@ impl Host for WindowsHost {
     }
     fn migrate_profile_folders(
         &self,
+        account_data_dir: &std::path::Path,
         target_folder: &std::path::Path,
         account_email: Option<&str>,
     ) -> Result<crate::host::MigrationReport, String> {
-        crate::onedrive_win::migrate_profile_folders(&self.data_dir, target_folder, account_email)
+        crate::onedrive_win::migrate_profile_folders(&self.data_dir, account_data_dir, target_folder, account_email)
     }
     fn restore_profile_folders(&self) -> Result<Vec<String>, String> {
         crate::onedrive_win::restore_profile_folders(&self.data_dir)

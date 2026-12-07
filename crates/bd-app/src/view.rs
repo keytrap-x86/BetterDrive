@@ -3451,25 +3451,25 @@ impl MainView {
             if supports_migration && (!redirected.is_empty() || !migrated_folders.is_empty()) {
                 // Find the best enabled non-library BetterDrive account folder to migrate into.
                 let accounts = self.accounts.read(cx);
-                let mut exact_target: Option<(std::path::PathBuf, Option<String>)> = None;
-                let mut fallback_target: Option<(std::path::PathBuf, Option<String>)> = None;
+                let mut exact_target: Option<(std::path::PathBuf, std::path::PathBuf, Option<String>)> = None;
+                let mut fallback_target: Option<(std::path::PathBuf, std::path::PathBuf, Option<String>)> = None;
                 for entity in &accounts.list {
                     let s = entity.read(cx);
                     if s.library || s.folder_enabled != Some(true) {
                         continue;
                     }
-                    let Some(path) = s.host.folder_path() else {
+                    let (Ok(data_dir), Some(path)) = (s.host.data_dir(), s.host.folder_path()) else {
                         continue;
                     };
                     let email = s.account.as_ref().map(|a| a.email.to_string()).filter(|e| !e.is_empty());
                     if let Some(em) = &email {
                         if redirected_owners.iter().any(|owner| owner.eq_ignore_ascii_case(em)) {
-                            exact_target = Some((path, email));
+                            exact_target = Some((data_dir, path, email));
                             break;
                         }
                     }
                     if fallback_target.is_none() {
-                        fallback_target = Some((path, email));
+                        fallback_target = Some((data_dir, path, email));
                     }
                 }
                 let migration_target = exact_target.or(fallback_target);
@@ -3496,9 +3496,9 @@ impl MainView {
                             .label(text(t!("onedrive.profile_migrate")))
                             .disabled(busy || migration_target.is_none())
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                if let Some((folder, email)) = migration_target.clone() {
+                                if let Some((data_dir, folder, email)) = migration_target.clone() {
                                     this.app
-                                        .update(cx, |s, cx| s.migrate_profile_folders(folder, email, cx));
+                                        .update(cx, |s, cx| s.migrate_profile_folders(data_dir, folder, email, cx));
                                 }
                             })),
                     )

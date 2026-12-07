@@ -3,6 +3,13 @@
 What changed in each version of BetterDrive. The release notes on GitHub are
 taken from this file.
 
+## [0.3.2]
+
+### Fixed
+- **Windows profile folder migration**: Compare files against OneDrive's SQLite tree (`state.db`) directly instead of reading the mounted Cloud Files folder from inside the provider process (where Windows suppresses `fetch_placeholders`), preventing already-synced subfolders from being recreated locally during migration.
+- **Windows Cloud Files folder & file adoption**: Adopt unmarked local directories that match an existing OneDrive folder in-place (instead of failing with `name_taken` notifications) and adopt byte-identical unmarked local files via QuickXorHash without re-uploading.
+- **Pause synchronization on fetch**: Reload shared `prefs.json` before checking pause state in `fetch`.
+
 ## [0.3.1]
 
 ### Added

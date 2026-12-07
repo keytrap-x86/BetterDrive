@@ -610,10 +610,29 @@ fn reconcile(dir: &Path, folder_id: &str, filter: &Filter, done: &mut Refreshed)
         }
     }
     for entry in wanted.iter().filter(|e| !present.contains(&e.id)) {
+        let local = dir.join(&entry.name);
+        // Adopt an existing unmarked local directory that matches a remote folder
+        // instead of failing placeholder creation with ERROR_ALREADY_EXISTS.
+        if entry.is_folder && std::fs::symlink_metadata(&local).is_ok_and(|m| m.is_dir()) {
+            let converted = Placeholder::options().write_access().open(&local).and_then(|mut p| {
+                p.convert_to_placeholder(ConvertOptions::default().blob(mark(entry)).mark_in_sync(), None)
+                    .map(|_| ())
+            });
+            match converted {
+                Ok(()) => {
+                    reconcile(&local, &entry.id, filter, done)?;
+                    continue;
+                }
+                Err(e) => {
+                    filter.note(format!("marking folder {}: {e}", local.display()));
+                    done.skipped += 1;
+                    continue;
+                }
+            }
+        }
         // A file sent from here whose mark could not be written: only adopt it
         // as in-sync if BOTH its size AND its QuickXorHash match OneDrive, so an
         // unrelated equal-length local file is never converted and dehydrated.
-        let local = dir.join(&entry.name);
         if !entry.is_folder && std::fs::metadata(&local).is_ok_and(|m| m.is_file() && m.len() == entry.size) {
             let hash_matches = !entry.version.is_empty()
                 && bd_hash::hash_file(&local)
@@ -809,6 +828,30 @@ impl Filter {
             let Some(parent_id) = path.parent().and_then(|p| self.folder_id(p)) else {
                 return Outcome::Wait;
             };
+            // If a folder with this name already exists on OneDrive (e.g. created locally
+            // before placeholders were listed, or during migration), adopt it in-place
+            // instead of failing with name_taken.
+            let existing = self
+                .source
+                .children(&parent_id)
+                .ok()
+                .and_then(|list| list.into_iter().find(|e| e.is_folder && same_name(&e.name, &name)));
+            if let Some(entry) = existing {
+                let converted = Placeholder::options().write_access().open(path).and_then(|mut placeholder| {
+                    placeholder
+                        .convert_to_placeholder(ConvertOptions::default().blob(mark(&entry)).mark_in_sync(), None)
+                        .map(|_| ())
+                });
+                if let Err(e) = converted {
+                    self.note(format!("marking folder {}: {e}", path.display()));
+                }
+                // Reconcile this folder so any cloud-only siblings appear alongside local files.
+                self.stale.store(true, Ordering::SeqCst);
+                if let Ok(children) = std::fs::read_dir(path) {
+                    queue.extend(children.flatten().map(|child| child.path()));
+                }
+                return Outcome::Nothing;
+            }
             return match self.source.create_folder(&parent_id, &name) {
                 Ok(entry) => {
                     let converted = Placeholder::options().write_access().open(path).and_then(|mut placeholder| {
@@ -856,6 +899,20 @@ impl Filter {
                     .children(&parent_id)
                     .ok()
                     .and_then(|list| list.into_iter().find(|e| !e.is_folder && same_name(&e.name, &name)));
+                // If an unmarked local file is byte-for-byte identical to the remote file
+                // (same size and QuickXorHash), adopt it in-place without re-uploading.
+                if let Some(old) = &same {
+                    if !old.version.is_empty()
+                        && meta.len() == old.size
+                        && bd_hash::hash_file(path).ok().is_some_and(|h| h == old.version)
+                    {
+                        if let Err(e) = mark_file(path, mark(old)) {
+                            self.note(format!("marking {}: {e}", path.display()));
+                            self.stale.store(true, Ordering::SeqCst);
+                        }
+                        return Outcome::Nothing;
+                    }
+                }
                 let (action, sent) = match same {
                     Some(old) => ("replace", self.source.replace(&old.id, &old.version, path)),
                     None => ("create_file", self.source.create_file(&parent_id, &name, path)),
