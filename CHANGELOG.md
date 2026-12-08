@@ -3,6 +3,13 @@
 What changed in each version of BetterDrive. The release notes on GitHub are
 taken from this file.
 
+## [0.3.16]
+
+### Fixed
+- **Windows Microsoft Office integration isolation & COM marshaling**:
+  - Registers BetterDrive under its own `HKCU\SOFTWARE\SyncEngines\Providers\BetterDrive` hive (matching BetterDrive's `BetterDrive!...` Cloud Files SyncRoot ID) instead of overwriting `Providers\OneDrive\Handler`, preventing any interference with official OneDrive's `FileCoAuth.exe` and automatically restoring OneDrive's original `Handler` on upgrade.
+  - Strips Windows extended-length `\\?\` path prefixes when matching Office document paths against registered mount points, switches COM property store creation to `CLSID_InMemoryPropertyStoreMarshalByValue`, honors registry-configured `HashAlgorithm`, and writes diagnostic COM traces to `%LOCALAPPDATA%\BetterDrive\office-com.log`.
+
 ## [0.3.15]
 
 ### Added

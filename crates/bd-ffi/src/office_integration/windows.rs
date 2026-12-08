@@ -1,21 +1,21 @@
 //! Windows native Microsoft Office AutoSave & Co-Authoring integration.
 //!
-//! Matches the exact wire contract observed from official OneDrive (`FileCoAuth.exe` 26.213):
-//! 1. Registry registration under `HKCU\SOFTWARE\SyncEngines\Providers\OneDrive`:
-//!    - Per-account subkeys `BetterDrive_<root_key>` holding `MountPoint`, `UrlNamespace`,
-//!      `WebUrl`, `GraphDriveId`, `IsOfficeSyncIntegrationEnabled = "1"`, `LibraryType`,
-//!      `CID` (personal), `LastModifiedTime`, and `BetterDriveDataDir`.
+//! 1. Registry registration under `HKCU\SOFTWARE\SyncEngines\Providers\BetterDrive`
+//!    (matching BetterDrive's Cloud Files SyncRoot provider prefix `BetterDrive!...`,
+//!    without ever touching or clobbering official OneDrive's `Providers\OneDrive\Handler`):
+//!    - Per-account subkeys holding `MountPoint`, `UrlNamespace`, `WebUrl`, `GraphDriveId`,
+//!      `IsOfficeSyncIntegrationEnabled = "1"`, `LibraryType`, `CID` (personal),
+//!      `WOPIUserId`, `LastModifiedTime`, and `BetterDriveDataDir`.
 //!    - Per-user COM server registration under `HKCU\Software\Classes\CLSID\{B3773D1E-...}`
 //!      with `LocalServer32 = "\"<exe>\" --office-com-server"` (no admin privileges needed).
-//!    - Backs up any pre-existing `Handler` CLSID (e.g. official OneDrive's `FileCoAuth.exe`
-//!      `{71DCE5D6-4B57-496B-AC21-CD5B54EB93FD}`) into `BetterDriveOriginalHandler`, delegates
-//!      non-BetterDrive paths back to it so OneDrive and BetterDrive coexist cleanly, and
-//!      restores the original `Handler` when the last BetterDrive root is unregistered.
+//!    - Automatically cleans up any legacy `BetterDrive_*` entries left under
+//!      `Providers\OneDrive` from v0.3.14–v0.3.15 and restores OneDrive's original `Handler`.
 //! 2. Out-of-proc COM LocalServer32 (`run_com_server()`):
 //!    - Exposes `IStorageProviderHandler` (`{162C6FB5-44D3-435B-903D-E613FA093FB5}`) and
 //!      `IStorageProviderPropertyHandler` (`{301DFBE5-524C-4B0F-8B2D-21C40B3A2988}`).
-//!    - Uses Windows' native `PSCreateMemoryPropertyStore` (`propsys.dll`) for marshaling-safe
-//!      `IPropertyStore` return values across processes into Word, Excel, and PowerPoint.
+//!    - Uses `CLSID_InMemoryPropertyStoreMarshalByValue` (falling back to
+//!      `PSCreateMemoryPropertyStore`) for cross-process `IPropertyStore` marshaling
+//!      into Word, Excel, and PowerPoint.
 //!    - Populates:
 //!      - `PKEY_StorageProviderFileRemoteUri` (`VT_LPWSTR`)
 //!      - `PKEY_StorageProviderFileChecksum` (`VT_VECTOR | VT_UI1`, 20-byte raw QuickXorHash)
@@ -23,6 +23,7 @@
 //!    - Strictly zero network I/O; reads SQLite WAL directly.
 
 use std::ffi::{c_void, OsStr};
+use std::io::Write as _;
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -40,9 +41,10 @@ pub const OFFICE_COM_SERVER_FLAG: &str = "--office-com-server";
 /// BetterDrive's COM CLSID implementing `IStorageProviderHandler`.
 pub const BETTERDRIVE_HANDLER_CLSID: &str = "{B3773D1E-0FF1-4C0A-9A01-BE77E2D21FE0}";
 
-const ONEDRIVE_PROVIDER_KEY: &str = r"SOFTWARE\SyncEngines\Providers\OneDrive";
-const SUBKEY_PREFIX: &str = "BetterDrive_";
-const ORIGINAL_HANDLER_VALUE: &str = "BetterDriveOriginalHandler";
+const BETTERDRIVE_PROVIDER_KEY: &str = r"SOFTWARE\SyncEngines\Providers\BetterDrive";
+const LEGACY_ONEDRIVE_PROVIDER_KEY: &str = r"SOFTWARE\SyncEngines\Providers\OneDrive";
+const LEGACY_SUBKEY_PREFIX: &str = "BetterDrive_";
+const LEGACY_ORIGINAL_HANDLER_VALUE: &str = "BetterDriveOriginalHandler";
 const DATA_DIR_VALUE: &str = "BetterDriveDataDir";
 const OFFICIAL_ONEDRIVE_HANDLER: &str = "{71DCE5D6-4B57-496B-AC21-CD5B54EB93FD}";
 
@@ -142,11 +144,37 @@ impl OfficeIntegration for WindowsOfficeIntegration {
 // ----- Registry management -----
 
 fn subkey_name(root_key: &str) -> String {
-    let clean: String = root_key
+    root_key
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
+        .collect()
+}
+
+/// Cleans up legacy v0.3.14–v0.3.15 registrations under `Providers\OneDrive` and restores
+/// official OneDrive's `Handler` CLSID so both clients never interfere.
+fn cleanup_legacy_onedrive_entries(hkcu: &RegKey) {
+    let Ok(od) = hkcu.open_subkey_with_flags(LEGACY_ONEDRIVE_PROVIDER_KEY, KEY_READ | KEY_WRITE) else {
+        return;
+    };
+    let legacy_subs: Vec<String> = od
+        .enum_keys()
+        .flatten()
+        .filter(|k| k.starts_with(LEGACY_SUBKEY_PREFIX))
         .collect();
-    format!("{SUBKEY_PREFIX}{clean}")
+    for sub in legacy_subs {
+        let _ = od.delete_subkey_all(&sub);
+    }
+    if let Ok(orig) = od.get_value::<String, _>(LEGACY_ORIGINAL_HANDLER_VALUE) {
+        if !orig.is_empty() && !orig.eq_ignore_ascii_case(BETTERDRIVE_HANDLER_CLSID) {
+            let _ = od.set_value("Handler", &orig);
+        }
+        let _ = od.delete_value(LEGACY_ORIGINAL_HANDLER_VALUE);
+    } else if od
+        .get_value::<String, _>("Handler")
+        .is_ok_and(|h| h.eq_ignore_ascii_case(BETTERDRIVE_HANDLER_CLSID))
+    {
+        let _ = od.set_value("Handler", &OFFICIAL_ONEDRIVE_HANDLER);
+    }
 }
 
 fn ensure_com_clsid_registered() -> Result<(), OfficeError> {
@@ -192,22 +220,19 @@ fn register_root_in_registry(root: &RootConfig) -> Result<(), OfficeError> {
     ensure_com_clsid_registered()?;
 
     let hkcu = RegKey::predef(HKEY_CURRENT_USER);
-    let (provider_key, _) = hkcu.create_subkey(ONEDRIVE_PROVIDER_KEY)?;
+    cleanup_legacy_onedrive_entries(&hkcu);
 
-    // Back up any pre-existing Handler (typically official OneDrive's FileCoAuth.exe) once.
-    if provider_key.get_value::<String, _>(ORIGINAL_HANDLER_VALUE).is_err() {
-        if let Ok(existing) = provider_key.get_value::<String, _>("Handler") {
-            if !existing.is_empty() && !existing.eq_ignore_ascii_case(BETTERDRIVE_HANDLER_CLSID) {
-                let _ = provider_key.set_value(ORIGINAL_HANDLER_VALUE, &existing);
-            }
-        }
-    }
-
+    let (provider_key, _) = hkcu.create_subkey(BETTERDRIVE_PROVIDER_KEY)?;
     provider_key.set_value("Handler", &BETTERDRIVE_HANDLER_CLSID)?;
     provider_key.set_value("Version", &"1")?;
     provider_key.set_value("Flags", &0u32)?;
 
     let sub_name = subkey_name(&root.root_key);
+    let existing_count = provider_key
+        .enum_keys()
+        .flatten()
+        .filter(|k| k != &sub_name)
+        .count();
     let (sub, _) = provider_key.create_subkey(&sub_name)?;
     let mount_str = root.mount_point.to_string_lossy().into_owned();
     sub.set_value("MountPoint", &mount_str)?;
@@ -218,7 +243,7 @@ fn register_root_in_registry(root: &RootConfig) -> Result<(), OfficeError> {
     sub.set_value("OpcEnabled", &"0")?;
     sub.set_value("AIPIntegrationEnabled", &"0")?;
     sub.set_value("ZipItEnabled", &"1")?;
-    sub.set_value("SequentialID", &"0")?;
+    sub.set_value("SequentialID", &existing_count.to_string())?;
     if !root.drive_remote_id.is_empty() {
         sub.set_value("GraphDriveId", &root.drive_remote_id)?;
     }
@@ -232,34 +257,26 @@ fn register_root_in_registry(root: &RootConfig) -> Result<(), OfficeError> {
             sub.set_value("CID", cid)?;
         }
     }
+    if !root.wopi_user_id.is_empty() {
+        sub.set_value("WOPIUserId", &root.wopi_user_id)?;
+    }
     sub.set_value(DATA_DIR_VALUE, &root.data_dir.to_string_lossy().into_owned())?;
     Ok(())
 }
 
 fn unregister_root_from_registry(root_key: &str) -> Result<(), OfficeError> {
     let hkcu = RegKey::predef(HKEY_CURRENT_USER);
-    let Ok(provider_key) = hkcu.open_subkey_with_flags(ONEDRIVE_PROVIDER_KEY, KEY_READ | KEY_WRITE) else {
+    cleanup_legacy_onedrive_entries(&hkcu);
+    let Ok(provider_key) = hkcu.open_subkey_with_flags(BETTERDRIVE_PROVIDER_KEY, KEY_READ | KEY_WRITE) else {
         return Ok(());
     };
     let sub_name = subkey_name(root_key);
     let _ = provider_key.delete_subkey_all(&sub_name);
 
-    let still_has_betterdrive = provider_key
-        .enum_keys()
-        .flatten()
-        .any(|k| k.starts_with(SUBKEY_PREFIX));
-    if !still_has_betterdrive {
-        if let Ok(orig) = provider_key.get_value::<String, _>(ORIGINAL_HANDLER_VALUE) {
-            if !orig.is_empty() {
-                let _ = provider_key.set_value("Handler", &orig);
-            }
-            let _ = provider_key.delete_value(ORIGINAL_HANDLER_VALUE);
-        } else if provider_key
-            .get_value::<String, _>("Handler")
-            .is_ok_and(|h| h.eq_ignore_ascii_case(BETTERDRIVE_HANDLER_CLSID))
-        {
-            let _ = provider_key.delete_value("Handler");
-        }
+    let still_has_roots = provider_key.enum_keys().flatten().next().is_some();
+    if !still_has_roots {
+        drop(provider_key);
+        let _ = hkcu.delete_subkey_all(BETTERDRIVE_PROVIDER_KEY);
         let _ = hkcu.delete_subkey_all(format!(r"Software\Classes\CLSID\{BETTERDRIVE_HANDLER_CLSID}"));
     }
     Ok(())
@@ -270,13 +287,14 @@ fn unregister_root_from_registry(root_key: &str) -> Result<(), OfficeError> {
 fn load_registered_core() -> OfficeCore {
     let core = OfficeCore::new();
     let hkcu = RegKey::predef(HKEY_CURRENT_USER);
-    let Ok(provider_key) = hkcu.open_subkey_with_flags(ONEDRIVE_PROVIDER_KEY, KEY_READ) else {
+    let Ok(provider_key) = hkcu.open_subkey_with_flags(BETTERDRIVE_PROVIDER_KEY, KEY_READ) else {
         return core;
     };
+    let configured_alg = provider_key
+        .get_value::<String, _>("HashAlgorithm")
+        .ok()
+        .map(|s| crate::office_integration::core::HashAlgorithm::from_name(&s));
     for name in provider_key.enum_keys().flatten() {
-        if !name.starts_with(SUBKEY_PREFIX) {
-            continue;
-        }
         let Ok(sub) = provider_key.open_subkey_with_flags(&name, KEY_READ) else {
             continue;
         };
@@ -292,21 +310,15 @@ fn load_registered_core() -> OfficeCore {
                     cfg.url_namespace = Some(ns);
                 }
             }
+            if let Some(ref alg) = configured_alg {
+                if *alg != crate::office_integration::core::HashAlgorithm::Unknown {
+                    cfg.hash_algorithm = alg.clone();
+                }
+            }
             core.register_root(cfg);
         }
     }
     core
-}
-
-fn original_handler_clsid() -> Option<String> {
-    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
-    let key = hkcu.open_subkey_with_flags(ONEDRIVE_PROVIDER_KEY, KEY_READ).ok()?;
-    let orig = key
-        .get_value::<String, _>(ORIGINAL_HANDLER_VALUE)
-        .ok()
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| OFFICIAL_ONEDRIVE_HANDLER.to_owned());
-    (!orig.eq_ignore_ascii_case(BETTERDRIVE_HANDLER_CLSID)).then_some(orig)
 }
 
 // ----- Out-of-proc COM LocalServer32 (`IStorageProviderHandler` + `IStorageProviderPropertyHandler`) -----
@@ -329,6 +341,45 @@ impl GUID {
             data3: (v >> 64) as u16,
             data4: (v as u64).to_be_bytes(),
         }
+    }
+
+    fn format(&self) -> String {
+        format!(
+            "{{{:08X}-{:04X}-{:04X}-{:02X}{:02X}-{:02X}{:02X}{:02X}{:02X}{:02X}{:02X}}}",
+            self.data1,
+            self.data2,
+            self.data3,
+            self.data4[0],
+            self.data4[1],
+            self.data4[2],
+            self.data4[3],
+            self.data4[4],
+            self.data4[5],
+            self.data4[6],
+            self.data4[7],
+        )
+    }
+}
+
+/// Appends a timestamped trace line to `%LOCALAPPDATA%\BetterDrive\office-com.log`
+/// (capped at ~256 KB) for diagnosing Office COM calls without blocking.
+fn com_log(msg: &str) {
+    let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") else {
+        return;
+    };
+    let dir = PathBuf::from(local_app_data).join("BetterDrive");
+    let _ = std::fs::create_dir_all(&dir);
+    let path = dir.join("office-com.log");
+    let truncate = std::fs::metadata(&path).is_ok_and(|m| m.len() > 256 * 1024);
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create(true).write(true);
+    if truncate {
+        opts.truncate(true);
+    } else {
+        opts.append(true);
+    }
+    if let Ok(mut f) = opts.open(&path) {
+        let _ = writeln!(f, "{} [pid={}] {msg}", utc_iso_now(), std::process::id());
     }
 }
 
@@ -387,6 +438,8 @@ impl PROPVARIANT {
 }
 
 const CLSID_BETTERDRIVE_HANDLER: GUID = GUID::from_u128(0xB3773D1E_0FF1_4C0A_9A01_BE77E2D21FE0);
+const CLSID_IN_MEMORY_PROPERTY_STORE_MARSHAL_BY_VALUE: GUID =
+    GUID::from_u128(0xD4CA0E2D_6DA7_4B75_A97C_5F306F0EAEDC);
 const IID_IUNKNOWN: GUID = GUID::from_u128(0x00000000_0000_0000_C000_000000000046);
 const IID_ICLASS_FACTORY: GUID = GUID::from_u128(0x00000001_0000_0000_C000_000000000046);
 const IID_ISTORAGE_PROVIDER_HANDLER: GUID = GUID::from_u128(0x162C6FB5_44D3_435B_903D_E613FA093FB5);
@@ -418,6 +471,7 @@ const CLASS_E_NOAGGREGATION: i32 = -2147221232; // 0x80040110
 const HRESULT_FILE_NOT_FOUND: i32 = -2147024894; // 0x80070002
 
 const COINIT_MULTITHREADED: u32 = 0x0;
+const CLSCTX_INPROC_SERVER: u32 = 0x1;
 const CLSCTX_LOCAL_SERVER: u32 = 0x4;
 const REGCLS_MULTIPLEUSE: u32 = 0x1;
 
@@ -479,7 +533,6 @@ extern "system" {
         riid: *const GUID,
         ppv: *mut *mut c_void,
     ) -> i32;
-    fn CLSIDFromString(lpsz: *const u16, pclsid: *mut GUID) -> i32;
 }
 
 #[link(name = "propsys")]
@@ -565,6 +618,7 @@ unsafe extern "system" fn ph_query_interface(
         *ppv = this;
         S_OK
     } else {
+        com_log(&format!("PropertyHandler::QI -> E_NOINTERFACE {}", iid.format()));
         E_NOINTERFACE
     }
 }
@@ -599,8 +653,18 @@ unsafe extern "system" fn ph_retrieve_properties(
     *pp_store = std::ptr::null_mut();
 
     let mut store: *mut c_void = std::ptr::null_mut();
-    let hr = PSCreateMemoryPropertyStore(&IID_IPROPERTY_STORE, &mut store);
+    let mut hr = CoCreateInstance(
+        &CLSID_IN_MEMORY_PROPERTY_STORE_MARSHAL_BY_VALUE,
+        std::ptr::null_mut(),
+        CLSCTX_INPROC_SERVER,
+        &IID_IPROPERTY_STORE,
+        &mut store,
+    );
     if hr < 0 || store.is_null() {
+        hr = PSCreateMemoryPropertyStore(&IID_IPROPERTY_STORE, &mut store);
+    }
+    if hr < 0 || store.is_null() {
+        com_log(&format!("RetrieveProperties: failed to create property store hr=0x{:08x}", hr as u32));
         return if hr < 0 { hr } else { E_FAIL };
     }
 
@@ -612,23 +676,29 @@ unsafe extern "system" fn ph_retrieve_properties(
         &[PKEY_FILE_REMOTE_URI, PKEY_FILE_CHECKSUM, PKEY_FILE_IDENTIFIER]
     };
 
+    let mut summary = Vec::with_capacity(requested.len());
     for key in requested {
         if *key == PKEY_FILE_REMOTE_URI && !obj.props.remote_uri.is_empty() {
             let w = wide(&obj.props.remote_uri);
             let pv = PROPVARIANT::from_lpwstr(&w);
             let _ = (ps_vtbl.set_value)(store, key, &pv);
+            summary.push(format!("RemoteUri={}", obj.props.remote_uri));
         } else if *key == PKEY_FILE_CHECKSUM && !obj.props.hash.is_empty() {
             let pv = PROPVARIANT::from_bytes(&obj.props.hash);
             let _ = (ps_vtbl.set_value)(store, key, &pv);
+            summary.push(format!("Checksum({}B)", obj.props.hash.len()));
         } else if *key == PKEY_FILE_IDENTIFIER && !obj.props.file_identifier.is_empty() {
             let w = wide(&obj.props.file_identifier);
             let pv = PROPVARIANT::from_lpwstr(&w);
             let _ = (ps_vtbl.set_value)(store, key, &pv);
+            summary.push(format!("FileId={}", obj.props.file_identifier));
         } else {
             let empty = PROPVARIANT::empty();
             let _ = (ps_vtbl.set_value)(store, key, &empty);
+            summary.push(format!("EMPTY({},{})", key.fmtid.format(), key.pid));
         }
     }
+    com_log(&format!("RetrieveProperties(count={count}) => [{}]", summary.join(", ")));
 
     *pp_store = store;
     S_OK
@@ -688,6 +758,7 @@ unsafe extern "system" fn h_query_interface(
         *ppv = this;
         S_OK
     } else {
+        com_log(&format!("Handler::QI -> E_NOINTERFACE {}", iid.format()));
         E_NOINTERFACE
     }
 }
@@ -709,36 +780,6 @@ unsafe extern "system" fn h_release(this: *mut c_void) -> u32 {
     prev - 1
 }
 
-/// Transparently delegates requests for paths outside BetterDrive (e.g. official OneDrive)
-/// to the backed-up original `Handler` CLSID so both clients can coexist peacefully.
-unsafe fn delegate_to_original_handler(
-    call: impl FnOnce(*mut c_void, &IStorageProviderHandlerVtbl) -> i32,
-) -> i32 {
-    let Some(clsid_str) = original_handler_clsid() else {
-        return HRESULT_FILE_NOT_FOUND;
-    };
-    let w_clsid = wide(&clsid_str);
-    let mut clsid = GUID::from_u128(0);
-    if CLSIDFromString(w_clsid.as_ptr(), &mut clsid) < 0 || clsid == CLSID_BETTERDRIVE_HANDLER {
-        return HRESULT_FILE_NOT_FOUND;
-    }
-    let mut inner: *mut c_void = std::ptr::null_mut();
-    let hr = CoCreateInstance(
-        &clsid,
-        std::ptr::null_mut(),
-        CLSCTX_LOCAL_SERVER,
-        &IID_ISTORAGE_PROVIDER_HANDLER,
-        &mut inner,
-    );
-    if hr < 0 || inner.is_null() {
-        return HRESULT_FILE_NOT_FOUND;
-    }
-    let vtbl = &*(*(inner as *const *const IStorageProviderHandlerVtbl));
-    let res = call(inner, vtbl);
-    (vtbl.base.release)(inner);
-    res
-}
-
 unsafe extern "system" fn h_from_path(
     _this: *mut c_void,
     path: *const u16,
@@ -754,16 +795,24 @@ unsafe extern "system" fn h_from_path(
     };
     let local = Path::new(&path_str);
     let core = load_registered_core();
-    if core.match_root(local).is_some() {
-        match core.props_for_path(local) {
-            Ok(Some(props)) => {
-                *pp_handler = PropertyHandlerObj::into_raw(props);
-                return S_OK;
-            }
-            _ => return HRESULT_FILE_NOT_FOUND,
+    match core.props_for_path(local) {
+        Ok(Some(props)) => {
+            com_log(&format!("FromPath(\"{path_str}\") => S_OK uri=\"{}\"", props.remote_uri));
+            *pp_handler = PropertyHandlerObj::into_raw(props);
+            S_OK
+        }
+        Ok(None) => {
+            com_log(&format!(
+                "FromPath(\"{path_str}\") => NOT_FOUND (matched_root={})",
+                core.match_root(local).is_some()
+            ));
+            HRESULT_FILE_NOT_FOUND
+        }
+        Err(e) => {
+            com_log(&format!("FromPath(\"{path_str}\") => ERR {e}"));
+            HRESULT_FILE_NOT_FOUND
         }
     }
-    delegate_to_original_handler(|inner, vtbl| (vtbl.get_property_handler_from_path)(inner, path, pp_handler))
 }
 
 unsafe extern "system" fn h_from_uri(
@@ -780,16 +829,21 @@ unsafe extern "system" fn h_from_uri(
         return E_POINTER;
     };
     let core = load_registered_core();
-    if core.match_uri(&uri_str).is_some() {
-        match core.props_for_uri(&uri_str) {
-            Ok(Some(props)) => {
-                *pp_handler = PropertyHandlerObj::into_raw(props);
-                return S_OK;
-            }
-            _ => return HRESULT_FILE_NOT_FOUND,
+    match core.props_for_uri(&uri_str) {
+        Ok(Some(props)) => {
+            com_log(&format!("FromUri(\"{uri_str}\") => S_OK"));
+            *pp_handler = PropertyHandlerObj::into_raw(props);
+            S_OK
+        }
+        Ok(None) => {
+            com_log(&format!("FromUri(\"{uri_str}\") => NOT_FOUND"));
+            HRESULT_FILE_NOT_FOUND
+        }
+        Err(e) => {
+            com_log(&format!("FromUri(\"{uri_str}\") => ERR {e}"));
+            HRESULT_FILE_NOT_FOUND
         }
     }
-    delegate_to_original_handler(|inner, vtbl| (vtbl.get_property_handler_from_uri)(inner, uri, pp_handler))
 }
 
 unsafe extern "system" fn h_from_file_id(
@@ -802,10 +856,9 @@ unsafe extern "system" fn h_from_file_id(
         return E_POINTER;
     }
     *pp_handler = std::ptr::null_mut();
-    let hr = delegate_to_original_handler(|inner, vtbl| {
-        (vtbl.get_property_handler_from_file_id)(inner, file_id, pp_handler)
-    });
-    if hr >= 0 { hr } else { E_NOTIMPL }
+    let id_str = from_lpcwstr(file_id).unwrap_or_default();
+    com_log(&format!("FromFileId(\"{id_str}\") => E_NOTIMPL"));
+    E_NOTIMPL
 }
 
 // ----- ClassFactory COM object -----
@@ -898,9 +951,11 @@ unsafe extern "system" fn cf_lock_server(_this: *mut c_void, lock: i32) -> i32 {
 /// and serves Office metadata requests until idle for [`COM_IDLE_TIMEOUT_SECS`].
 pub fn run_com_server() {
     touch_activity();
+    com_log("COM server starting");
     unsafe {
         let hr = CoInitializeEx(std::ptr::null_mut(), COINIT_MULTITHREADED);
         if hr < 0 {
+            com_log(&format!("CoInitializeEx failed hr=0x{:08x}", hr as u32));
             return;
         }
         let factory = Box::into_raw(Box::new(ClassFactoryObj {
@@ -915,6 +970,7 @@ pub fn run_com_server() {
             REGCLS_MULTIPLEUSE,
             &mut cookie,
         );
+        com_log(&format!("CoRegisterClassObject hr=0x{:08x} cookie={cookie}", reg as u32));
         if reg >= 0 {
             loop {
                 std::thread::sleep(Duration::from_millis(500));
@@ -928,5 +984,6 @@ pub fn run_com_server() {
         }
         cf_release(factory.cast());
         CoUninitialize();
+        com_log("COM server exiting (idle)");
     }
 }

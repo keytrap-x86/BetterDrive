@@ -814,7 +814,18 @@ fn strip_mount_prefix(mount_point: &Path, candidate: &Path) -> Option<(usize, Ve
 }
 
 fn normalized_components(path: &Path) -> Vec<String> {
-    path.components()
+    // Strip Windows extended-length prefixes (`\\?\C:\...` → `C:\...`) so paths
+    // passed by Office COM callers match the registered `MountPoint`.
+    let raw = path.to_string_lossy();
+    let stripped: PathBuf = if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+        PathBuf::from(format!(r"\\{rest}"))
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        PathBuf::from(rest)
+    } else {
+        path.to_path_buf()
+    };
+    stripped
+        .components()
         .filter_map(|c| match c {
             Component::Prefix(p) => Some(p.as_os_str().to_string_lossy().into_owned()),
             Component::RootDir => Some("/".to_owned()),
