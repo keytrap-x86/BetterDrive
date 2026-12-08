@@ -1,0 +1,11 @@
+[package]
+name = "probe-office-service-win"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[target.'cfg(windows)'.dependencies]
+base64 = "0.22"
+bd-hash = { path = "../../crates/bd-hash" }
+sha2 = "0.10"
+winreg = "0.56"

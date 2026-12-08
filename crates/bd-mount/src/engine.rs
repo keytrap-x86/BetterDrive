@@ -621,20 +621,50 @@ fn prepare(config: &Config) -> Result<Prepared, String> {
         account: config.data_dir.to_string_lossy().into_owned(),
     });
     #[cfg(windows)]
-    let mounted = bd_cloudfiles::mount(
-        &config.folder,
-        &presentation(
-            &registration_account(&config.data_dir, &account),
-            &config.icon,
-            &config
-                .folder
-                .file_name()
-                .map_or(crate::DEFAULT_FOLDER_NAME.into(), |name| name.to_string_lossy()),
-        ),
-        &root.id,
-        drive.clone(),
-    )
-    .map_err(|e| e.to_string())?;
+    let mounted = {
+        let mounted = bd_cloudfiles::mount(
+            &config.folder,
+            &presentation(
+                &registration_account(&config.data_dir, &account),
+                &config.icon,
+                &config
+                    .folder
+                    .file_name()
+                    .map_or(crate::DEFAULT_FOLDER_NAME.into(), |name| name.to_string_lossy()),
+            ),
+            &root.id,
+            drive.clone(),
+        )
+        .map_err(|e| e.to_string())?;
+        // Register native Microsoft Office co-authoring & AutoSave hook.
+        // If an existing profile pre-dates `webUrl` caching in `account.json`,
+        // fetch `drive_info()` once in the background and register right after.
+        let office_dir = config.data_dir.clone();
+        let office_folder = config.folder.clone();
+        match bd_ffi::office_integration::windows::register_betterdrive_root(&office_dir, &office_folder) {
+            Ok(true) => {}
+            Ok(false) => {
+                let graph_bg = graph.clone();
+                tokio::spawn(async move {
+                    if let Ok(info) = graph_bg.drive_info().await {
+                        bd_ffi::cache_drive_metadata(&office_dir, &info);
+                        let _ = bd_ffi::office_integration::windows::register_betterdrive_root(
+                            &office_dir,
+                            &office_folder,
+                        );
+                    }
+                });
+            }
+            Err(e) => {
+                bd_activity::log_warn(
+                    "folder",
+                    &config.folder.display().to_string(),
+                    format!("Office co-authoring registration skipped: {e}"),
+                );
+            }
+        }
+        mounted
+    };
     #[cfg(target_os = "linux")]
     let mounted = {
         let options = bd_fuse::Options {
@@ -818,6 +848,7 @@ pub fn is_registered(data_dir: &Path) -> bool {
 /// become ordinary files, the others leave the folder. Nothing changes on OneDrive.
 #[cfg(windows)]
 pub fn unregister(data_dir: &Path) -> Result<(), String> {
+    let _ = bd_ffi::office_integration::windows::unregister_betterdrive_root(data_dir);
     let store = Store::open(&data_dir.join("state.db")).map_err(|e| e.to_string())?;
     let (_, account) = signed_in(&store)?;
     let account = registration_account(data_dir, &account);

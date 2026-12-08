@@ -33,6 +33,7 @@
 //! - `clear_refusals`                → empties that journal
 
 pub mod library;
+pub mod office_integration;
 pub mod prefs;
 pub mod profiles;
 pub mod write;
@@ -808,6 +809,7 @@ impl Bridge {
             .runtime
             .block_on(graph.drive_info())
             .map_err(|e| self.graph_failure(e))?;
+        cache_drive_metadata(&self.data_dir, &info);
         let mut inner = self.locked()?;
         let _ = attach_info(&mut inner, info)?;
         let Inner::Ready { provider, drive } = &*inner else {
@@ -1198,6 +1200,7 @@ impl Bridge {
             .runtime
             .block_on(graph.drive_info())
             .map_err(|e| self.graph_failure(e))?;
+        cache_drive_metadata(&self.data_dir, &info);
         if let Some(expected) = existing_username {
             if library::load(&self.data_dir).is_none() && !expected.eq_ignore_ascii_case(&info.owner) {
                 let _ = self.auth.logout();
@@ -1364,14 +1367,16 @@ impl Bridge {
                     None => (info.name, info.email),
                 };
                 let value = json!({
+                    "driveId": info.id,
                     "name": name,
                     "email": email,
                     "driveType": info.drive_type,
+                    "webUrl": info.web_url,
                     "quotaTotal": info.quota_total,
                     "quotaUsed": info.quota_used,
                     "quotaState": info.quota_state,
                 });
-                let _ = std::fs::write(&path, value.to_string());
+                let _ = write_atomic_file(&path, value.to_string().as_bytes());
                 Ok(value)
             }
             Err(e) => stored().ok_or_else(|| self.graph_failure(e)),
@@ -1401,6 +1406,26 @@ impl Bridge {
             None => graph,
         })
     }
+}
+
+/// Persists `driveId` and `webUrl` into `account.json` (merging with any existing fields)
+/// so Office co-authoring can resolve `UrlNamespace` offline even before `account()` runs.
+pub fn cache_drive_metadata(data_dir: &Path, info: &bd_graph::DriveInfo) {
+    let path = data_dir.join(ACCOUNT_FILE);
+    let mut obj = std::fs::read(&path)
+        .ok()
+        .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+        .and_then(|v| v.as_object().cloned())
+        .unwrap_or_default();
+    if !info.id.is_empty() {
+        obj.insert("driveId".into(), Value::String(info.id.clone()));
+    }
+    if !info.web_url.is_empty() {
+        obj.insert("webUrl".into(), Value::String(info.web_url.clone()));
+    }
+    obj.entry("driveType".to_owned())
+        .or_insert_with(|| Value::String(info.kind.as_str().to_owned()));
+    let _ = write_atomic_file(&path, Value::Object(obj).to_string().as_bytes());
 }
 
 fn attach_info(

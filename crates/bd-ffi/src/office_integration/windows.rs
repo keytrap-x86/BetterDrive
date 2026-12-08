@@ -1,0 +1,932 @@
+//! Windows native Microsoft Office AutoSave & Co-Authoring integration.
+//!
+//! Matches the exact wire contract observed from official OneDrive (`FileCoAuth.exe` 26.213):
+//! 1. Registry registration under `HKCU\SOFTWARE\SyncEngines\Providers\OneDrive`:
+//!    - Per-account subkeys `BetterDrive_<root_key>` holding `MountPoint`, `UrlNamespace`,
+//!      `WebUrl`, `GraphDriveId`, `IsOfficeSyncIntegrationEnabled = "1"`, `LibraryType`,
+//!      `CID` (personal), `LastModifiedTime`, and `BetterDriveDataDir`.
+//!    - Per-user COM server registration under `HKCU\Software\Classes\CLSID\{B3773D1E-...}`
+//!      with `LocalServer32 = "\"<exe>\" --office-com-server"` (no admin privileges needed).
+//!    - Backs up any pre-existing `Handler` CLSID (e.g. official OneDrive's `FileCoAuth.exe`
+//!      `{71DCE5D6-4B57-496B-AC21-CD5B54EB93FD}`) into `BetterDriveOriginalHandler`, delegates
+//!      non-BetterDrive paths back to it so OneDrive and BetterDrive coexist cleanly, and
+//!      restores the original `Handler` when the last BetterDrive root is unregistered.
+//! 2. Out-of-proc COM LocalServer32 (`run_com_server()`):
+//!    - Exposes `IStorageProviderHandler` (`{162C6FB5-44D3-435B-903D-E613FA093FB5}`) and
+//!      `IStorageProviderPropertyHandler` (`{301DFBE5-524C-4B0F-8B2D-21C40B3A2988}`).
+//!    - Uses Windows' native `PSCreateMemoryPropertyStore` (`propsys.dll`) for marshaling-safe
+//!      `IPropertyStore` return values across processes into Word, Excel, and PowerPoint.
+//!    - Populates:
+//!      - `PKEY_StorageProviderFileRemoteUri` (`VT_LPWSTR`)
+//!      - `PKEY_StorageProviderFileChecksum` (`VT_VECTOR | VT_UI1`, 20-byte raw QuickXorHash)
+//!      - `PKEY_StorageProviderFileIdentifier` (`VT_LPWSTR`, 32-char lowercase hex GUID)
+//!    - Strictly zero network I/O; reads SQLite WAL directly.
+
+use std::ffi::{c_void, OsStr};
+use std::os::windows::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use winreg::enums::{HKEY_CURRENT_USER, KEY_READ, KEY_WRITE};
+use winreg::RegKey;
+
+use crate::office_integration::core::{OfficeCore, OfficeError, OfficeFileProps, RootConfig};
+use crate::office_integration::OfficeIntegration;
+
+/// CLI helper flag passed to `LocalServer32` when Office instantiates our COM handler.
+pub const OFFICE_COM_SERVER_FLAG: &str = "--office-com-server";
+
+/// BetterDrive's COM CLSID implementing `IStorageProviderHandler`.
+pub const BETTERDRIVE_HANDLER_CLSID: &str = "{B3773D1E-0FF1-4C0A-9A01-BE77E2D21FE0}";
+
+const ONEDRIVE_PROVIDER_KEY: &str = r"SOFTWARE\SyncEngines\Providers\OneDrive";
+const SUBKEY_PREFIX: &str = "BetterDrive_";
+const ORIGINAL_HANDLER_VALUE: &str = "BetterDriveOriginalHandler";
+const DATA_DIR_VALUE: &str = "BetterDriveDataDir";
+const OFFICIAL_ONEDRIVE_HANDLER: &str = "{71DCE5D6-4B57-496B-AC21-CD5B54EB93FD}";
+
+/// Idle shutdown timeout for the out-of-proc COM server once all Office references are released.
+const COM_IDLE_TIMEOUT_SECS: u64 = 45;
+
+// ----- Public high-level helpers for `bd-mount` & `bd-app` -----
+
+/// Registers (or updates) a BetterDrive account/library mount point for native Office co-authoring.
+/// Safe to call repeatedly (idempotent). Does nothing if `UrlNamespace` is not yet cached.
+pub fn register_betterdrive_root(data_dir: &Path, mount_point: &Path) -> Result<bool, OfficeError> {
+    let Some(root) = RootConfig::from_data_dir(data_dir, mount_point.to_owned()) else {
+        return Ok(false);
+    };
+    if root.url_namespace.as_deref().is_none_or(str::is_empty) {
+        return Ok(false);
+    }
+    register_root_in_registry(&root)?;
+    Ok(true)
+}
+
+/// Unregisters a BetterDrive account/library mount point from Office co-authoring.
+/// Restores the original OneDrive `Handler` CLSID if no BetterDrive roots remain.
+pub fn unregister_betterdrive_root(data_dir: &Path) -> Result<(), OfficeError> {
+    let profile_num = crate::profiles::number(data_dir);
+    let key = if let Some(lib) = crate::library::load(data_dir) {
+        format!("lib_{}", lib.list_id.replace('-', ""))
+    } else if profile_num <= 1 {
+        "primary".to_owned()
+    } else {
+        format!("account_{profile_num}")
+    };
+    unregister_root_from_registry(&key)
+}
+
+// ----- Trait implementation -----
+
+pub struct WindowsOfficeIntegration {
+    core: OfficeCore,
+}
+
+impl Default for WindowsOfficeIntegration {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl WindowsOfficeIntegration {
+    pub fn new() -> Self {
+        Self { core: OfficeCore::new() }
+    }
+
+    pub fn core(&self) -> &OfficeCore {
+        &self.core
+    }
+}
+
+impl OfficeIntegration for WindowsOfficeIntegration {
+    fn register_root(&self, root: &RootConfig) -> Result<(), OfficeError> {
+        self.core.register_root(root.clone());
+        register_root_in_registry(root)
+    }
+
+    fn unregister_root(&self, root_key: &str) -> Result<(), OfficeError> {
+        self.core.unregister_root(root_key);
+        unregister_root_from_registry(root_key)
+    }
+
+    fn on_file_synced(
+        &self,
+        root_key: &str,
+        remote_id: &str,
+        local_path: &Path,
+        etag: Option<&str>,
+    ) -> Result<(), OfficeError> {
+        self.core.on_file_synced(root_key, remote_id, local_path, etag)
+    }
+
+    fn on_file_deleted(&self, root_key: &str, remote_id: &str) -> Result<(), OfficeError> {
+        self.core.on_file_deleted(root_key, remote_id)
+    }
+
+    fn props_for_path(&self, local_path: &Path) -> Result<Option<OfficeFileProps>, OfficeError> {
+        self.core.props_for_path(local_path)
+    }
+
+    fn props_for_item(
+        &self,
+        root_key: &str,
+        remote_id: &str,
+        local_path: Option<&Path>,
+    ) -> Result<Option<OfficeFileProps>, OfficeError> {
+        self.core.props_for_item(root_key, remote_id, local_path)
+    }
+}
+
+// ----- Registry management -----
+
+fn subkey_name(root_key: &str) -> String {
+    let clean: String = root_key
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
+        .collect();
+    format!("{SUBKEY_PREFIX}{clean}")
+}
+
+fn ensure_com_clsid_registered() -> Result<(), OfficeError> {
+    let exe = std::env::current_exe().map_err(OfficeError::Io)?;
+    let cmd = format!("\"{}\" {OFFICE_COM_SERVER_FLAG}", exe.display());
+    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+    let clsid_path = format!(r"Software\Classes\CLSID\{BETTERDRIVE_HANDLER_CLSID}");
+    let (clsid_key, _) = hkcu.create_subkey(&clsid_path)?;
+    clsid_key.set_value("", &"BetterDrive Office Sync Handler")?;
+    let (local_server, _) = clsid_key.create_subkey("LocalServer32")?;
+    local_server.set_value("", &cmd)?;
+    Ok(())
+}
+
+fn utc_iso_now() -> String {
+    // Lightweight UTC `YYYY-MM-DDTHH:MM:SS` formatter (no chrono dependency needed in bd-ffi).
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs()) as i64;
+    let days = secs.div_euclid(86_400);
+    let rem = secs.rem_euclid(86_400);
+    let hour = rem / 3_600;
+    let min = (rem % 3_600) / 60;
+    let sec = rem % 60;
+    // Civil date from days since 1970-01-01 (Howard Hinnant's algorithm).
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    format!("{y:04}-{m:02}-{d:02}T{hour:02}:{min:02}:{sec:02}")
+}
+
+fn register_root_in_registry(root: &RootConfig) -> Result<(), OfficeError> {
+    let Some(url_ns) = root.url_namespace.as_deref().filter(|s| !s.is_empty()) else {
+        return Ok(());
+    };
+    ensure_com_clsid_registered()?;
+
+    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+    let (provider_key, _) = hkcu.create_subkey(ONEDRIVE_PROVIDER_KEY)?;
+
+    // Back up any pre-existing Handler (typically official OneDrive's FileCoAuth.exe) once.
+    if provider_key.get_value::<String, _>(ORIGINAL_HANDLER_VALUE).is_err() {
+        if let Ok(existing) = provider_key.get_value::<String, _>("Handler") {
+            if !existing.is_empty() && !existing.eq_ignore_ascii_case(BETTERDRIVE_HANDLER_CLSID) {
+                let _ = provider_key.set_value(ORIGINAL_HANDLER_VALUE, &existing);
+            }
+        }
+    }
+
+    provider_key.set_value("Handler", &BETTERDRIVE_HANDLER_CLSID)?;
+    provider_key.set_value("Version", &"1")?;
+    provider_key.set_value("Flags", &0u32)?;
+
+    let sub_name = subkey_name(&root.root_key);
+    let (sub, _) = provider_key.create_subkey(&sub_name)?;
+    let mount_str = root.mount_point.to_string_lossy().into_owned();
+    sub.set_value("MountPoint", &mount_str)?;
+    sub.set_value("UrlNamespace", &url_ns)?;
+    sub.set_value("IsOfficeSyncIntegrationEnabled", &"1")?;
+    sub.set_value("LibraryType", &root.library_type)?;
+    sub.set_value("LastModifiedTime", &utc_iso_now())?;
+    sub.set_value("OpcEnabled", &"0")?;
+    sub.set_value("AIPIntegrationEnabled", &"0")?;
+    sub.set_value("ZipItEnabled", &"1")?;
+    sub.set_value("SequentialID", &"0")?;
+    if !root.drive_remote_id.is_empty() {
+        sub.set_value("GraphDriveId", &root.drive_remote_id)?;
+    }
+    if let Some(ref web) = root.web_url {
+        if !web.is_empty() {
+            sub.set_value("WebUrl", web)?;
+        }
+    }
+    if let Some(ref cid) = root.cid {
+        if !cid.is_empty() {
+            sub.set_value("CID", cid)?;
+        }
+    }
+    sub.set_value(DATA_DIR_VALUE, &root.data_dir.to_string_lossy().into_owned())?;
+    Ok(())
+}
+
+fn unregister_root_from_registry(root_key: &str) -> Result<(), OfficeError> {
+    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+    let Ok(provider_key) = hkcu.open_subkey_with_flags(ONEDRIVE_PROVIDER_KEY, KEY_READ | KEY_WRITE) else {
+        return Ok(());
+    };
+    let sub_name = subkey_name(root_key);
+    let _ = provider_key.delete_subkey_all(&sub_name);
+
+    let still_has_betterdrive = provider_key
+        .enum_keys()
+        .flatten()
+        .any(|k| k.starts_with(SUBKEY_PREFIX));
+    if !still_has_betterdrive {
+        if let Ok(orig) = provider_key.get_value::<String, _>(ORIGINAL_HANDLER_VALUE) {
+            if !orig.is_empty() {
+                let _ = provider_key.set_value("Handler", &orig);
+            }
+            let _ = provider_key.delete_value(ORIGINAL_HANDLER_VALUE);
+        } else if provider_key
+            .get_value::<String, _>("Handler")
+            .is_ok_and(|h| h.eq_ignore_ascii_case(BETTERDRIVE_HANDLER_CLSID))
+        {
+            let _ = provider_key.delete_value("Handler");
+        }
+        let _ = hkcu.delete_subkey_all(format!(r"Software\Classes\CLSID\{BETTERDRIVE_HANDLER_CLSID}"));
+    }
+    Ok(())
+}
+
+/// Loads all currently registered BetterDrive roots from HKCU into an [`OfficeCore`].
+/// Fast (<0.2 ms), strictly offline, and automatically reflects newly mounted accounts.
+fn load_registered_core() -> OfficeCore {
+    let core = OfficeCore::new();
+    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+    let Ok(provider_key) = hkcu.open_subkey_with_flags(ONEDRIVE_PROVIDER_KEY, KEY_READ) else {
+        return core;
+    };
+    for name in provider_key.enum_keys().flatten() {
+        if !name.starts_with(SUBKEY_PREFIX) {
+            continue;
+        }
+        let Ok(sub) = provider_key.open_subkey_with_flags(&name, KEY_READ) else {
+            continue;
+        };
+        let Ok(mount) = sub.get_value::<String, _>("MountPoint") else {
+            continue;
+        };
+        let Ok(data_dir) = sub.get_value::<String, _>(DATA_DIR_VALUE) else {
+            continue;
+        };
+        if let Some(mut cfg) = RootConfig::from_data_dir(Path::new(&data_dir), PathBuf::from(&mount)) {
+            if let Ok(ns) = sub.get_value::<String, _>("UrlNamespace") {
+                if !ns.is_empty() {
+                    cfg.url_namespace = Some(ns);
+                }
+            }
+            core.register_root(cfg);
+        }
+    }
+    core
+}
+
+fn original_handler_clsid() -> Option<String> {
+    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+    let key = hkcu.open_subkey_with_flags(ONEDRIVE_PROVIDER_KEY, KEY_READ).ok()?;
+    let orig = key
+        .get_value::<String, _>(ORIGINAL_HANDLER_VALUE)
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| OFFICIAL_ONEDRIVE_HANDLER.to_owned());
+    (!orig.eq_ignore_ascii_case(BETTERDRIVE_HANDLER_CLSID)).then_some(orig)
+}
+
+// ----- Out-of-proc COM LocalServer32 (`IStorageProviderHandler` + `IStorageProviderPropertyHandler`) -----
+
+#[allow(clippy::upper_case_acronyms)]
+#[repr(C)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct GUID {
+    data1: u32,
+    data2: u16,
+    data3: u16,
+    data4: [u8; 8],
+}
+
+impl GUID {
+    const fn from_u128(v: u128) -> Self {
+        Self {
+            data1: (v >> 96) as u32,
+            data2: (v >> 80) as u16,
+            data3: (v >> 64) as u16,
+            data4: (v as u64).to_be_bytes(),
+        }
+    }
+}
+
+#[allow(clippy::upper_case_acronyms)]
+#[repr(C)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct PROPERTYKEY {
+    fmtid: GUID,
+    pid: u32,
+}
+
+#[allow(clippy::upper_case_acronyms)]
+#[repr(C)]
+struct PROPVARIANT {
+    vt: u16,
+    reserved1: u16,
+    reserved2: u16,
+    reserved3: u16,
+    data1: usize,
+    data2: usize,
+}
+
+impl PROPVARIANT {
+    const fn empty() -> Self {
+        Self {
+            vt: 0,
+            reserved1: 0,
+            reserved2: 0,
+            reserved3: 0,
+            data1: 0,
+            data2: 0,
+        }
+    }
+
+    fn from_lpwstr(wide: &[u16]) -> Self {
+        Self {
+            vt: 31, // VT_LPWSTR
+            reserved1: 0,
+            reserved2: 0,
+            reserved3: 0,
+            data1: wide.as_ptr() as usize,
+            data2: 0,
+        }
+    }
+
+    fn from_bytes(bytes: &[u8]) -> Self {
+        Self {
+            vt: 0x1000 | 17, // VT_VECTOR | VT_UI1
+            reserved1: 0,
+            reserved2: 0,
+            reserved3: 0,
+            data1: (bytes.len() as u32) as usize,
+            data2: bytes.as_ptr() as usize,
+        }
+    }
+}
+
+const CLSID_BETTERDRIVE_HANDLER: GUID = GUID::from_u128(0xB3773D1E_0FF1_4C0A_9A01_BE77E2D21FE0);
+const IID_IUNKNOWN: GUID = GUID::from_u128(0x00000000_0000_0000_C000_000000000046);
+const IID_ICLASS_FACTORY: GUID = GUID::from_u128(0x00000001_0000_0000_C000_000000000046);
+const IID_ISTORAGE_PROVIDER_HANDLER: GUID = GUID::from_u128(0x162C6FB5_44D3_435B_903D_E613FA093FB5);
+const IID_ISTORAGE_PROVIDER_PROPERTY_HANDLER: GUID = GUID::from_u128(0x301DFBE5_524C_4B0F_8B2D_21C40B3A2988);
+const IID_IPROPERTY_STORE: GUID = GUID::from_u128(0x886D8EEB_8CF2_4446_8D02_CDBA1DBDCF99);
+
+const FMTID_STORAGE_PROVIDER_1: GUID = GUID::from_u128(0xB2F9B9D6_FEC4_4DD5_94D7_8957488C807B);
+const FMTID_STORAGE_PROVIDER_2: GUID = GUID::from_u128(0xFCEFF153_E839_4CF3_A9E7_EA22832094B8);
+
+const PKEY_FILE_IDENTIFIER: PROPERTYKEY = PROPERTYKEY {
+    fmtid: FMTID_STORAGE_PROVIDER_1,
+    pid: 3,
+};
+const PKEY_FILE_CHECKSUM: PROPERTYKEY = PROPERTYKEY {
+    fmtid: FMTID_STORAGE_PROVIDER_1,
+    pid: 5,
+};
+const PKEY_FILE_REMOTE_URI: PROPERTYKEY = PROPERTYKEY {
+    fmtid: FMTID_STORAGE_PROVIDER_2,
+    pid: 112,
+};
+
+const S_OK: i32 = 0;
+const E_NOINTERFACE: i32 = -2147467262; // 0x80004002
+const E_POINTER: i32 = -2147467261; // 0x80004003
+const E_FAIL: i32 = -2147467259; // 0x80004005
+const E_NOTIMPL: i32 = -2147467263; // 0x80004001
+const CLASS_E_NOAGGREGATION: i32 = -2147221232; // 0x80040110
+const HRESULT_FILE_NOT_FOUND: i32 = -2147024894; // 0x80070002
+
+const COINIT_MULTITHREADED: u32 = 0x0;
+const CLSCTX_LOCAL_SERVER: u32 = 0x4;
+const REGCLS_MULTIPLEUSE: u32 = 0x1;
+
+#[repr(C)]
+struct IUnknownVtbl {
+    query_interface: unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> i32,
+    add_ref: unsafe extern "system" fn(*mut c_void) -> u32,
+    release: unsafe extern "system" fn(*mut c_void) -> u32,
+}
+
+#[repr(C)]
+struct IClassFactoryVtbl {
+    base: IUnknownVtbl,
+    create_instance: unsafe extern "system" fn(*mut c_void, *mut c_void, *const GUID, *mut *mut c_void) -> i32,
+    lock_server: unsafe extern "system" fn(*mut c_void, i32) -> i32,
+}
+
+#[repr(C)]
+struct IStorageProviderHandlerVtbl {
+    base: IUnknownVtbl,
+    get_property_handler_from_path: unsafe extern "system" fn(*mut c_void, *const u16, *mut *mut c_void) -> i32,
+    get_property_handler_from_uri: unsafe extern "system" fn(*mut c_void, *const u16, *mut *mut c_void) -> i32,
+    get_property_handler_from_file_id: unsafe extern "system" fn(*mut c_void, *const u16, *mut *mut c_void) -> i32,
+}
+
+#[repr(C)]
+struct IStorageProviderPropertyHandlerVtbl {
+    base: IUnknownVtbl,
+    retrieve_properties: unsafe extern "system" fn(*mut c_void, *const PROPERTYKEY, u32, *mut *mut c_void) -> i32,
+    save_properties: unsafe extern "system" fn(*mut c_void, *mut c_void) -> i32,
+}
+
+#[repr(C)]
+struct IPropertyStoreVtbl {
+    base: IUnknownVtbl,
+    get_count: unsafe extern "system" fn(*mut c_void, *mut u32) -> i32,
+    get_at: unsafe extern "system" fn(*mut c_void, u32, *mut PROPERTYKEY) -> i32,
+    get_value: unsafe extern "system" fn(*mut c_void, *const PROPERTYKEY, *mut PROPVARIANT) -> i32,
+    set_value: unsafe extern "system" fn(*mut c_void, *const PROPERTYKEY, *const PROPVARIANT) -> i32,
+    commit: unsafe extern "system" fn(*mut c_void) -> i32,
+}
+
+#[link(name = "ole32")]
+extern "system" {
+    fn CoInitializeEx(reserved: *mut c_void, coinit: u32) -> i32;
+    fn CoUninitialize();
+    fn CoRegisterClassObject(
+        rclsid: *const GUID,
+        punk: *mut c_void,
+        clsctx: u32,
+        flags: u32,
+        cookie: *mut u32,
+    ) -> i32;
+    fn CoRevokeClassObject(cookie: u32) -> i32;
+    fn CoCreateInstance(
+        rclsid: *const GUID,
+        outer: *mut c_void,
+        clsctx: u32,
+        riid: *const GUID,
+        ppv: *mut *mut c_void,
+    ) -> i32;
+    fn CLSIDFromString(lpsz: *const u16, pclsid: *mut GUID) -> i32;
+}
+
+#[link(name = "propsys")]
+extern "system" {
+    fn PSCreateMemoryPropertyStore(riid: *const GUID, ppv: *mut *mut c_void) -> i32;
+}
+
+static ACTIVE_OBJECTS: AtomicUsize = AtomicUsize::new(0);
+static LAST_ACTIVITY_SECS: AtomicU64 = AtomicU64::new(0);
+
+fn now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+fn touch_activity() {
+    LAST_ACTIVITY_SECS.store(now_secs(), Ordering::Relaxed);
+}
+
+fn wide(s: &str) -> Vec<u16> {
+    OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
+}
+
+unsafe fn from_lpcwstr(ptr: *const u16) -> Option<String> {
+    if ptr.is_null() {
+        return None;
+    }
+    let mut len = 0usize;
+    while *ptr.add(len) != 0 {
+        len += 1;
+    }
+    Some(String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len)))
+}
+
+// ----- PropertyHandler COM object -----
+
+#[repr(C)]
+struct PropertyHandlerObj {
+    vtbl: *const IStorageProviderPropertyHandlerVtbl,
+    refs: AtomicU32,
+    props: OfficeFileProps,
+}
+
+static PROPERTY_HANDLER_VTBL: IStorageProviderPropertyHandlerVtbl = IStorageProviderPropertyHandlerVtbl {
+    base: IUnknownVtbl {
+        query_interface: ph_query_interface,
+        add_ref: ph_add_ref,
+        release: ph_release,
+    },
+    retrieve_properties: ph_retrieve_properties,
+    save_properties: ph_save_properties,
+};
+
+impl PropertyHandlerObj {
+    fn into_raw(props: OfficeFileProps) -> *mut c_void {
+        ACTIVE_OBJECTS.fetch_add(1, Ordering::Relaxed);
+        touch_activity();
+        Box::into_raw(Box::new(Self {
+            vtbl: &PROPERTY_HANDLER_VTBL,
+            refs: AtomicU32::new(1),
+            props,
+        }))
+        .cast()
+    }
+}
+
+unsafe extern "system" fn ph_query_interface(
+    this: *mut c_void,
+    riid: *const GUID,
+    ppv: *mut *mut c_void,
+) -> i32 {
+    if ppv.is_null() {
+        return E_POINTER;
+    }
+    *ppv = std::ptr::null_mut();
+    if riid.is_null() {
+        return E_POINTER;
+    }
+    let iid = *riid;
+    if iid == IID_IUNKNOWN || iid == IID_ISTORAGE_PROVIDER_PROPERTY_HANDLER {
+        ph_add_ref(this);
+        *ppv = this;
+        S_OK
+    } else {
+        E_NOINTERFACE
+    }
+}
+
+unsafe extern "system" fn ph_add_ref(this: *mut c_void) -> u32 {
+    let obj = &*(this as *const PropertyHandlerObj);
+    obj.refs.fetch_add(1, Ordering::Relaxed) + 1
+}
+
+unsafe extern "system" fn ph_release(this: *mut c_void) -> u32 {
+    let obj = &*(this as *const PropertyHandlerObj);
+    let prev = obj.refs.fetch_sub(1, Ordering::Release);
+    if prev == 1 {
+        std::sync::atomic::fence(Ordering::Acquire);
+        drop(Box::from_raw(this as *mut PropertyHandlerObj));
+        ACTIVE_OBJECTS.fetch_sub(1, Ordering::Relaxed);
+        touch_activity();
+    }
+    prev - 1
+}
+
+unsafe extern "system" fn ph_retrieve_properties(
+    this: *mut c_void,
+    keys: *const PROPERTYKEY,
+    count: u32,
+    pp_store: *mut *mut c_void,
+) -> i32 {
+    touch_activity();
+    if pp_store.is_null() {
+        return E_POINTER;
+    }
+    *pp_store = std::ptr::null_mut();
+
+    let mut store: *mut c_void = std::ptr::null_mut();
+    let hr = PSCreateMemoryPropertyStore(&IID_IPROPERTY_STORE, &mut store);
+    if hr < 0 || store.is_null() {
+        return if hr < 0 { hr } else { E_FAIL };
+    }
+
+    let obj = &*(this as *const PropertyHandlerObj);
+    let ps_vtbl = &*(*(store as *const *const IPropertyStoreVtbl));
+    let requested: &[PROPERTYKEY] = if !keys.is_null() && count > 0 {
+        std::slice::from_raw_parts(keys, count as usize)
+    } else {
+        &[PKEY_FILE_REMOTE_URI, PKEY_FILE_CHECKSUM, PKEY_FILE_IDENTIFIER]
+    };
+
+    for key in requested {
+        if *key == PKEY_FILE_REMOTE_URI && !obj.props.remote_uri.is_empty() {
+            let w = wide(&obj.props.remote_uri);
+            let pv = PROPVARIANT::from_lpwstr(&w);
+            let _ = (ps_vtbl.set_value)(store, key, &pv);
+        } else if *key == PKEY_FILE_CHECKSUM && !obj.props.hash.is_empty() {
+            let pv = PROPVARIANT::from_bytes(&obj.props.hash);
+            let _ = (ps_vtbl.set_value)(store, key, &pv);
+        } else if *key == PKEY_FILE_IDENTIFIER && !obj.props.file_identifier.is_empty() {
+            let w = wide(&obj.props.file_identifier);
+            let pv = PROPVARIANT::from_lpwstr(&w);
+            let _ = (ps_vtbl.set_value)(store, key, &pv);
+        } else {
+            let empty = PROPVARIANT::empty();
+            let _ = (ps_vtbl.set_value)(store, key, &empty);
+        }
+    }
+
+    *pp_store = store;
+    S_OK
+}
+
+unsafe extern "system" fn ph_save_properties(_this: *mut c_void, _store: *mut c_void) -> i32 {
+    touch_activity();
+    S_OK
+}
+
+// ----- StorageProviderHandler COM object -----
+
+#[repr(C)]
+struct StorageProviderHandlerObj {
+    vtbl: *const IStorageProviderHandlerVtbl,
+    refs: AtomicU32,
+}
+
+static HANDLER_VTBL: IStorageProviderHandlerVtbl = IStorageProviderHandlerVtbl {
+    base: IUnknownVtbl {
+        query_interface: h_query_interface,
+        add_ref: h_add_ref,
+        release: h_release,
+    },
+    get_property_handler_from_path: h_from_path,
+    get_property_handler_from_uri: h_from_uri,
+    get_property_handler_from_file_id: h_from_file_id,
+};
+
+impl StorageProviderHandlerObj {
+    fn into_raw() -> *mut c_void {
+        ACTIVE_OBJECTS.fetch_add(1, Ordering::Relaxed);
+        touch_activity();
+        Box::into_raw(Box::new(Self {
+            vtbl: &HANDLER_VTBL,
+            refs: AtomicU32::new(1),
+        }))
+        .cast()
+    }
+}
+
+unsafe extern "system" fn h_query_interface(
+    this: *mut c_void,
+    riid: *const GUID,
+    ppv: *mut *mut c_void,
+) -> i32 {
+    if ppv.is_null() {
+        return E_POINTER;
+    }
+    *ppv = std::ptr::null_mut();
+    if riid.is_null() {
+        return E_POINTER;
+    }
+    let iid = *riid;
+    if iid == IID_IUNKNOWN || iid == IID_ISTORAGE_PROVIDER_HANDLER {
+        h_add_ref(this);
+        *ppv = this;
+        S_OK
+    } else {
+        E_NOINTERFACE
+    }
+}
+
+unsafe extern "system" fn h_add_ref(this: *mut c_void) -> u32 {
+    let obj = &*(this as *const StorageProviderHandlerObj);
+    obj.refs.fetch_add(1, Ordering::Relaxed) + 1
+}
+
+unsafe extern "system" fn h_release(this: *mut c_void) -> u32 {
+    let obj = &*(this as *const StorageProviderHandlerObj);
+    let prev = obj.refs.fetch_sub(1, Ordering::Release);
+    if prev == 1 {
+        std::sync::atomic::fence(Ordering::Acquire);
+        drop(Box::from_raw(this as *mut StorageProviderHandlerObj));
+        ACTIVE_OBJECTS.fetch_sub(1, Ordering::Relaxed);
+        touch_activity();
+    }
+    prev - 1
+}
+
+/// Transparently delegates requests for paths outside BetterDrive (e.g. official OneDrive)
+/// to the backed-up original `Handler` CLSID so both clients can coexist peacefully.
+unsafe fn delegate_to_original_handler(
+    call: impl FnOnce(*mut c_void, &IStorageProviderHandlerVtbl) -> i32,
+) -> i32 {
+    let Some(clsid_str) = original_handler_clsid() else {
+        return HRESULT_FILE_NOT_FOUND;
+    };
+    let w_clsid = wide(&clsid_str);
+    let mut clsid = GUID::from_u128(0);
+    if CLSIDFromString(w_clsid.as_ptr(), &mut clsid) < 0 || clsid == CLSID_BETTERDRIVE_HANDLER {
+        return HRESULT_FILE_NOT_FOUND;
+    }
+    let mut inner: *mut c_void = std::ptr::null_mut();
+    let hr = CoCreateInstance(
+        &clsid,
+        std::ptr::null_mut(),
+        CLSCTX_LOCAL_SERVER,
+        &IID_ISTORAGE_PROVIDER_HANDLER,
+        &mut inner,
+    );
+    if hr < 0 || inner.is_null() {
+        return HRESULT_FILE_NOT_FOUND;
+    }
+    let vtbl = &*(*(inner as *const *const IStorageProviderHandlerVtbl));
+    let res = call(inner, vtbl);
+    (vtbl.base.release)(inner);
+    res
+}
+
+unsafe extern "system" fn h_from_path(
+    _this: *mut c_void,
+    path: *const u16,
+    pp_handler: *mut *mut c_void,
+) -> i32 {
+    touch_activity();
+    if pp_handler.is_null() {
+        return E_POINTER;
+    }
+    *pp_handler = std::ptr::null_mut();
+    let Some(path_str) = from_lpcwstr(path) else {
+        return E_POINTER;
+    };
+    let local = Path::new(&path_str);
+    let core = load_registered_core();
+    if core.match_root(local).is_some() {
+        match core.props_for_path(local) {
+            Ok(Some(props)) => {
+                *pp_handler = PropertyHandlerObj::into_raw(props);
+                return S_OK;
+            }
+            _ => return HRESULT_FILE_NOT_FOUND,
+        }
+    }
+    delegate_to_original_handler(|inner, vtbl| (vtbl.get_property_handler_from_path)(inner, path, pp_handler))
+}
+
+unsafe extern "system" fn h_from_uri(
+    _this: *mut c_void,
+    uri: *const u16,
+    pp_handler: *mut *mut c_void,
+) -> i32 {
+    touch_activity();
+    if pp_handler.is_null() {
+        return E_POINTER;
+    }
+    *pp_handler = std::ptr::null_mut();
+    let Some(uri_str) = from_lpcwstr(uri) else {
+        return E_POINTER;
+    };
+    let core = load_registered_core();
+    if core.match_uri(&uri_str).is_some() {
+        match core.props_for_uri(&uri_str) {
+            Ok(Some(props)) => {
+                *pp_handler = PropertyHandlerObj::into_raw(props);
+                return S_OK;
+            }
+            _ => return HRESULT_FILE_NOT_FOUND,
+        }
+    }
+    delegate_to_original_handler(|inner, vtbl| (vtbl.get_property_handler_from_uri)(inner, uri, pp_handler))
+}
+
+unsafe extern "system" fn h_from_file_id(
+    _this: *mut c_void,
+    file_id: *const u16,
+    pp_handler: *mut *mut c_void,
+) -> i32 {
+    touch_activity();
+    if pp_handler.is_null() {
+        return E_POINTER;
+    }
+    *pp_handler = std::ptr::null_mut();
+    let hr = delegate_to_original_handler(|inner, vtbl| {
+        (vtbl.get_property_handler_from_file_id)(inner, file_id, pp_handler)
+    });
+    if hr >= 0 { hr } else { E_NOTIMPL }
+}
+
+// ----- ClassFactory COM object -----
+
+#[repr(C)]
+struct ClassFactoryObj {
+    vtbl: *const IClassFactoryVtbl,
+    refs: AtomicU32,
+}
+
+static CLASS_FACTORY_VTBL: IClassFactoryVtbl = IClassFactoryVtbl {
+    base: IUnknownVtbl {
+        query_interface: cf_query_interface,
+        add_ref: cf_add_ref,
+        release: cf_release,
+    },
+    create_instance: cf_create_instance,
+    lock_server: cf_lock_server,
+};
+
+unsafe extern "system" fn cf_query_interface(
+    this: *mut c_void,
+    riid: *const GUID,
+    ppv: *mut *mut c_void,
+) -> i32 {
+    if ppv.is_null() {
+        return E_POINTER;
+    }
+    *ppv = std::ptr::null_mut();
+    if riid.is_null() {
+        return E_POINTER;
+    }
+    let iid = *riid;
+    if iid == IID_IUNKNOWN || iid == IID_ICLASS_FACTORY {
+        cf_add_ref(this);
+        *ppv = this;
+        S_OK
+    } else {
+        E_NOINTERFACE
+    }
+}
+
+unsafe extern "system" fn cf_add_ref(this: *mut c_void) -> u32 {
+    let obj = &*(this as *const ClassFactoryObj);
+    obj.refs.fetch_add(1, Ordering::Relaxed) + 1
+}
+
+unsafe extern "system" fn cf_release(this: *mut c_void) -> u32 {
+    let obj = &*(this as *const ClassFactoryObj);
+    let prev = obj.refs.fetch_sub(1, Ordering::Release);
+    if prev == 1 {
+        std::sync::atomic::fence(Ordering::Acquire);
+        drop(Box::from_raw(this as *mut ClassFactoryObj));
+    }
+    prev - 1
+}
+
+unsafe extern "system" fn cf_create_instance(
+    _this: *mut c_void,
+    outer: *mut c_void,
+    riid: *const GUID,
+    ppv: *mut *mut c_void,
+) -> i32 {
+    if ppv.is_null() {
+        return E_POINTER;
+    }
+    *ppv = std::ptr::null_mut();
+    if !outer.is_null() {
+        return CLASS_E_NOAGGREGATION;
+    }
+    let handler = StorageProviderHandlerObj::into_raw();
+    let hr = h_query_interface(handler, riid, ppv);
+    h_release(handler);
+    hr
+}
+
+unsafe extern "system" fn cf_lock_server(_this: *mut c_void, lock: i32) -> i32 {
+    if lock != 0 {
+        ACTIVE_OBJECTS.fetch_add(1, Ordering::Relaxed);
+    } else {
+        ACTIVE_OBJECTS.fetch_sub(1, Ordering::Relaxed);
+    }
+    touch_activity();
+    S_OK
+}
+
+/// Entry point for `betterdrive-app.exe --office-com-server`.
+///
+/// Registers our `IStorageProviderHandler` class factory with COM (`LocalServer32`)
+/// and serves Office metadata requests until idle for [`COM_IDLE_TIMEOUT_SECS`].
+pub fn run_com_server() {
+    touch_activity();
+    unsafe {
+        let hr = CoInitializeEx(std::ptr::null_mut(), COINIT_MULTITHREADED);
+        if hr < 0 {
+            return;
+        }
+        let factory = Box::into_raw(Box::new(ClassFactoryObj {
+            vtbl: &CLASS_FACTORY_VTBL,
+            refs: AtomicU32::new(1),
+        }));
+        let mut cookie = 0u32;
+        let reg = CoRegisterClassObject(
+            &CLSID_BETTERDRIVE_HANDLER,
+            factory.cast(),
+            CLSCTX_LOCAL_SERVER,
+            REGCLS_MULTIPLEUSE,
+            &mut cookie,
+        );
+        if reg >= 0 {
+            loop {
+                std::thread::sleep(Duration::from_millis(500));
+                if ACTIVE_OBJECTS.load(Ordering::Acquire) == 0
+                    && now_secs().saturating_sub(LAST_ACTIVITY_SECS.load(Ordering::Relaxed)) >= COM_IDLE_TIMEOUT_SECS
+                {
+                    break;
+                }
+            }
+            let _ = CoRevokeClassObject(cookie);
+        }
+        cf_release(factory.cast());
+        CoUninitialize();
+    }
+}

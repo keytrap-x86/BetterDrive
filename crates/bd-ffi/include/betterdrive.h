@@ -31,6 +31,19 @@ void bd_string_free(char *s);
 // Always returns a heap-allocated string that must be released with `bd_string_free`.
 char *bd_last_error(void);
 
+#ifdef __APPLE__
+// Zero-network Office co-authoring metadata lookup for the macOS File Provider
+// XPC service (`com.microsoft.office.CoauthoringService.v1`).
+// Returns JSON (`{"ok": {...}}` or `{"ok": null}` or `{"error": ..., "code": ...}`)
+// that must be released with `bd_string_free`.
+char *bd_office_props_for_path(
+    BdHandle *handle,
+    const char *mount_point,
+    const char *local_path,
+    const char *item_id
+);
+#endif
+
 #ifdef __cplusplus
 }
 #endif

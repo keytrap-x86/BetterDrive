@@ -39,15 +39,19 @@ pub struct DriveInfo {
     pub id: String,
     pub kind: AccountKind,
     pub owner: String,
+    pub web_url: String,
 }
 
 /// Who the drive belongs to and how full it is, for the account page.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AccountInfo {
+    pub id: String,
     pub name: String,
     pub email: String,
     /// "personal", "business" or "documentLibrary".
     pub drive_type: String,
+    /// Drive root URL on OneDrive / SharePoint (used for Office co-authoring `UrlNamespace`).
+    pub web_url: String,
     /// Bytes; 0 when OneDrive does not say.
     pub quota_total: u64,
     pub quota_used: u64,
@@ -135,6 +139,8 @@ impl GraphClient {
             id: String,
             #[serde(rename = "driveType", default)]
             drive_type: String,
+            #[serde(rename = "webUrl", default)]
+            web_url: String,
             owner: Option<Owner>,
         }
         #[derive(Deserialize)]
@@ -147,7 +153,7 @@ impl GraphClient {
             #[serde(rename = "displayName")]
             display_name: Option<String>,
         }
-        let url = format!("{}?$select=id,driveType,owner", self.drive_path());
+        let url = format!("{}?$select=id,driveType,owner,webUrl", self.drive_path());
         let body = self.get(&url).await?;
         let w: Wire = serde_json::from_slice(&body)?;
         let user = w.owner.and_then(|o| o.user);
@@ -161,19 +167,22 @@ impl GraphClient {
                 .and_then(|u| u.email.or(u.display_name))
                 .unwrap_or_else(|| w.id.clone()),
             id: w.id,
+            web_url: w.web_url,
         })
     }
 
     /// The owner of the drive and its storage, in one request.
     pub async fn account_info(&self) -> Result<AccountInfo> {
-        let url = format!("{}?$select=id,driveType,owner,quota", self.drive_path());
+        let url = format!("{}?$select=id,driveType,owner,quota,webUrl", self.drive_path());
         let v: serde_json::Value = serde_json::from_slice(&self.get(&url).await?)?;
         let text = |v: &serde_json::Value| v.as_str().unwrap_or_default().to_owned();
         let user = &v["owner"]["user"];
         Ok(AccountInfo {
+            id: text(&v["id"]),
             name: text(&user["displayName"]),
             email: text(&user["email"]),
             drive_type: text(&v["driveType"]),
+            web_url: text(&v["webUrl"]),
             quota_total: v["quota"]["total"].as_u64().unwrap_or(0),
             quota_used: v["quota"]["used"].as_u64().unwrap_or(0),
             quota_state: text(&v["quota"]["state"]),

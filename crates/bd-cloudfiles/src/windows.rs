@@ -875,7 +875,22 @@ fn reconcile(dir: &Path, folder_id: &str, filter: &Filter, done: &mut Refreshed)
                 let new_mark = mark(entry);
                 let is_pinned = std::fs::symlink_metadata(&path)
                     .is_ok_and(|m| m.file_attributes() & FILE_ATTRIBUTE_PINNED != 0);
-                let changed: Result<(), String> = if is_pinned {
+                // Cohabitation with Office direct uploads (AutoSave / Co-Authoring):
+                // if Office uploaded the new version to OneDrive AND wrote the identical
+                // bytes locally, adopt the new mark in-sync without dehydrating or conflicting.
+                let office_cohabit_match = !in_sync(&path)
+                    && !entry.version.is_empty()
+                    && std::fs::metadata(&path).is_ok_and(|m| m.is_file() && m.len() == entry.size)
+                    && bd_hash::hash_file(&path).ok().is_some_and(|h| h == entry.version);
+                let changed: Result<(), String> = if office_cohabit_match {
+                    with_mark(&path, |placeholder| {
+                        let options = UpdateOptions::default()
+                            .metadata(metadata(entry))
+                            .blob(&new_mark)
+                            .mark_in_sync();
+                        placeholder.update(options, None).map(|_| ())
+                    })
+                } else if is_pinned {
                     update_pinned(&path, entry, &new_mark, filter)
                 } else {
                     // Dropping the local copy needs the file for ourselves alone.
@@ -1887,6 +1902,12 @@ impl Filter {
                 }
                 if busy(path) {
                     return Outcome::Wait;
+                }
+                // Cohabitation with Office saves: if the bytes on disk already match
+                // the known remote QuickXorHash, mark in-sync without a redundant upload.
+                if !version.is_empty() && bd_hash::hash_file(path).ok().is_some_and(|h| h == version) {
+                    let _ = with_mark(path, |p| p.mark_in_sync(true, None).map(|_| ()));
+                    return Outcome::Nothing;
                 }
                 let before_stat = std::fs::metadata(path).ok().map(|m| (m.len(), m.modified().ok()));
                 match self.source.replace(id, version, path) {

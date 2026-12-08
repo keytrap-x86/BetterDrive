@@ -3,6 +3,15 @@
 What changed in each version of BetterDrive. The release notes on GitHub are
 taken from this file.
 
+## [0.3.14]
+
+### Added
+- **Native Microsoft Office AutoSave & Co-Authoring on Windows**:
+  - Registers BetterDrive sync roots under `HKCU\SOFTWARE\SyncEngines\Providers\OneDrive` (`MountPoint`, `UrlNamespace`, `WebUrl`, `GraphDriveId`, `LibraryType`, `IsOfficeSyncIntegrationEnabled`) for OneDrive Personal, OneDrive for Business (`mysite`), and SharePoint document libraries (`teamsite`).
+  - Ships a per-user out-of-proc COM `IStorageProviderHandler` / `IStorageProviderPropertyHandler` server (`--office-com-server`, no administrator privileges required) returning `PKEY_StorageProviderFileRemoteUri`, raw 20-byte `QuickXorHash` (`PKEY_StorageProviderFileChecksum`), and `PKEY_StorageProviderFileIdentifier` offline from SQLite WAL, while transparently delegating non-BetterDrive paths to official OneDrive's `FileCoAuth.exe` so both clients coexist safely.
+  - Added Office upload cohabitation in `bd-cloudfiles` so direct saves from Word, Excel, and PowerPoint matching the remote `QuickXorHash` are adopted cleanly without redundant uploads or false conflicts.
+  - Added cross-platform `office_integration` module (`core`, `windows`, `macos` FFI bridge, Linux `noop`) and diagnostic probe tools (`tools/probe-office-service-win`, `tools/probe-office-service-macos`).
+
 ## [0.3.13]
 
 ### Added

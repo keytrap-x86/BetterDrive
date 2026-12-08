@@ -148,6 +148,9 @@ pub fn run_helper() -> bool {
             }
         }
         links_win::RELEASE_FLAG => links_win::release(),
+        bd_ffi::office_integration::windows::OFFICE_COM_SERVER_FLAG => {
+            bd_ffi::office_integration::windows::run_com_server();
+        }
         explorer_win::COPY_LINK_FLAG | explorer_win::VIEW_ONLINE_FLAG => {
             if let Some(item) = target {
                 explorer_win::run(&flag, &item);
