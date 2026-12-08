@@ -152,14 +152,12 @@ pub fn run_helper() -> bool {
         bd_ffi::office_integration::windows::OFFICE_COM_SERVER_FLAG => {
             bd_ffi::office_integration::windows::run_com_server();
         }
-        bd_ffi::office_integration::windows::OFFICE_TAKEOVER_ON_FLAG => {
-            if let Err(e) = bd_ffi::office_integration::windows::enable_office_takeover() {
-                eprintln!("office-takeover-on failed: {e}");
-            }
-        }
         bd_ffi::office_integration::windows::OFFICE_TAKEOVER_OFF_FLAG => {
-            if let Err(e) = bd_ffi::office_integration::windows::disable_office_takeover() {
-                eprintln!("office-takeover-off failed: {e}");
+            let _ = bd_ffi::office_integration::windows::disable_office_takeover();
+        }
+        explorer_win::OPEN_OFFICE_SMART_FLAG => {
+            if let Some(item) = target {
+                explorer_win::open_office_smart(&item);
             }
         }
         explorer_win::OPEN_OFFICE_FLAG

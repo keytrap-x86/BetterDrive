@@ -14,11 +14,17 @@ use std::sync::Mutex;
 
 use rust_i18n::t;
 use serde_json::json;
-use winreg::enums::HKEY_CURRENT_USER;
+use winreg::enums::{HKEY_CLASSES_ROOT, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_WRITE};
 use winreg::RegKey;
 
 static REFRESH_LOCK: Mutex<()> = Mutex::new(());
 
+/// Passed by our per-user Office double-click verb (`BetterDriveOpen`):
+/// opens synced, unmodified BetterDrive Office files via `ms-word:` / `ms-excel:` /
+/// `ms-powerpoint:` (AutoSave ON), and transparently delegates everything else
+/// (files outside BetterDrive, 0-byte newly created files, unsynced local edits,
+/// or offline PCs) to Windows' untouched `"open"` verb (`ShellExecuteW("open", path)`).
+pub const OPEN_OFFICE_SMART_FLAG: &str = "--open-office-smart";
 /// Passed to a helper copy of the app with the path of an Office document:
 /// open it directly in desktop Word/Excel/PowerPoint via the Office URI scheme
 /// (`ms-word:` / `ms-excel:` / `ms-powerpoint:`) so native AutoSave & co-authoring turn on.
@@ -103,6 +109,21 @@ const VERBS: [Verb; 6] = [
 /// Old verb names from earlier versions, cleaned up on refresh.
 const LEGACY_VERBS: [&str; 2] = ["BetterDrive.CopyLink", "BetterDrive.ViewOnline"];
 
+const OFFICE_DOUBLE_CLICK_VERB: &str = "BetterDriveOpen";
+const OWN_REG_KEY: &str = r"Software\BetterDrive";
+
+/// Modern Microsoft Office OOXML ProgIds eligible for per-user AutoSave double-click.
+/// Only registered when Microsoft Office is actually installed and owns the extension.
+const OFFICE_PROGIDS: &[(&str, &str, &str, &str)] = &[
+    (".docx", "Word.Document.12", "winword.exe", "ms-word"),
+    (".docm", "Word.DocumentMacroEnabled.12", "winword.exe", "ms-word"),
+    (".xlsx", "Excel.Sheet.12", "excel.exe", "ms-excel"),
+    (".xlsm", "Excel.SheetMacroEnabled.12", "excel.exe", "ms-excel"),
+    (".xlsb", "Excel.SheetBinaryMacroEnabled.12", "excel.exe", "ms-excel"),
+    (".pptx", "PowerPoint.Show.12", "powerpnt.exe", "ms-powerpoint"),
+    (".pptm", "PowerPoint.ShowMacroEnabled.12", "powerpnt.exe", "ms-powerpoint"),
+];
+
 fn verb_key(class: &str, verb: &str) -> String {
     format!(r"Software\Classes\{class}\shell\{verb}")
 }
@@ -130,6 +151,7 @@ fn accounts() -> Vec<(std::path::PathBuf, std::path::PathBuf)> {
 /// items inside them, in the app's language; gone when no folder is shown.
 pub fn refresh() {
     let _guard = REFRESH_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    bd_ffi::office_integration::windows::cleanup_legacy_office_registries();
     let folders: Vec<_> = accounts()
         .into_iter()
         .filter(|(data_dir, _)| bd_mount::is_registered(data_dir))
@@ -146,6 +168,7 @@ pub fn refresh() {
     }
     let Ok(exe) = std::env::current_exe() else { return };
     if folders.is_empty() {
+        release_office_double_click();
         return;
     }
     let exe = exe.display().to_string();
@@ -184,6 +207,207 @@ pub fn refresh() {
             }
         }
     }
+    register_office_double_click(&exe, &inside, &labels[0]);
+}
+
+/// Registers our per-user `BetterDriveOpen` default verb on Microsoft Office OOXML ProgIds
+/// (only when Microsoft Office is installed and owns the extension) so double-clicking synced
+/// Office files inside BetterDrive opens them directly with AutoSave ON, while files outside
+/// BetterDrive (or 0-byte / unsynced / offline files) delegate transparently to `"open"`.
+fn register_office_double_click(exe: &str, inside_applies_to: &str, label: &str) {
+    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+    let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
+    let hkcr = RegKey::predef(HKEY_CLASSES_ROOT);
+    let mut changed = false;
+
+    for &(ext, progid, exe_hint, scheme) in OFFICE_PROGIDS {
+        // Require the Office URI scheme (`ms-word:` / `ms-excel:` / `ms-powerpoint:`) to exist.
+        if hkcr.open_subkey_with_flags(scheme, KEY_READ).is_err() {
+            cleanup_progid_hook(&hkcu, progid);
+            continue;
+        }
+        // Require Microsoft Office's `HKLM\Software\Classes\<ProgId>\shell\Open\command` to exist.
+        let hklm_cmd_path = format!(r"Software\Classes\{progid}\shell\Open\command");
+        let is_ms_office = hklm
+            .open_subkey_with_flags(&hklm_cmd_path, KEY_READ)
+            .ok()
+            .and_then(|k| k.get_value::<String, _>("").ok())
+            .is_some_and(|cmd| cmd.to_ascii_lowercase().contains(exe_hint));
+        if !is_ms_office {
+            cleanup_progid_hook(&hkcu, progid);
+            continue;
+        }
+        // Respect the user's explicit default app if they chose LibreOffice / WPS / etc.
+        // Check both Windows 11 24H2 `UserChoiceLatest\ProgId` and classic `UserChoice`.
+        let chosen = [
+            format!(r"Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\{ext}\UserChoiceLatest\ProgId"),
+            format!(r"Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\{ext}\UserChoice"),
+        ]
+        .into_iter()
+        .find_map(|p| {
+            hkcu.open_subkey_with_flags(&p, KEY_READ)
+                .ok()
+                .and_then(|k| k.get_value::<String, _>("ProgId").ok())
+                .filter(|s| !s.is_empty())
+        });
+        if let Some(chosen) = chosen {
+            if !chosen.eq_ignore_ascii_case(progid) {
+                cleanup_progid_hook(&hkcu, progid);
+                continue;
+            }
+        }
+
+        let shell_path = format!(r"Software\Classes\{progid}\shell");
+        let Ok((shell_key, _)) = hkcu.create_subkey(&shell_path) else {
+            continue;
+        };
+        // Save any pre-existing non-BetterDrive default verb so uninstall/disable restores it.
+        if let Ok(existing) = shell_key.get_value::<String, _>("") {
+            if !existing.is_empty() && !existing.eq_ignore_ascii_case(OFFICE_DOUBLE_CLICK_VERB) {
+                if let Ok((own, _)) = hkcu.create_subkey(OWN_REG_KEY) {
+                    let _ = own.set_value(format!("PrevVerb_{progid}"), &existing);
+                }
+            }
+        }
+        let Ok((verb_key, _)) = shell_key.create_subkey(OFFICE_DOUBLE_CLICK_VERB) else {
+            continue;
+        };
+        let _ = verb_key.set_value("MUIVerb", &label);
+        let _ = verb_key.set_value("Icon", &format!("{exe},0"));
+        let _ = verb_key.set_value("AppliesTo", &inside_applies_to);
+        if let Ok((cmd_key, _)) = verb_key.create_subkey("command") {
+            let _ = cmd_key.set_value("", &format!(r#""{exe}" {OPEN_OFFICE_SMART_FLAG} "%1""#));
+        }
+        let _ = shell_key.set_value("", &OFFICE_DOUBLE_CLICK_VERB);
+        changed = true;
+    }
+
+    if changed {
+        notify_shell_assoc_changed();
+    }
+}
+
+/// Removes all `BetterDriveOpen` Office ProgId hooks and restores any previous default verbs.
+/// Called on uninstall (`--release-links`) and whenever no BetterDrive folders remain.
+pub fn release_office_double_click() {
+    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+    let mut changed = false;
+    for &(_, progid, _, _) in OFFICE_PROGIDS {
+        if cleanup_progid_hook(&hkcu, progid) {
+            changed = true;
+        }
+    }
+    bd_ffi::office_integration::windows::cleanup_legacy_office_registries();
+    if changed {
+        notify_shell_assoc_changed();
+    }
+}
+
+fn cleanup_progid_hook(hkcu: &RegKey, progid: &str) -> bool {
+    let shell_path = format!(r"Software\Classes\{progid}\shell");
+    let Ok(shell_key) = hkcu.open_subkey_with_flags(&shell_path, KEY_READ | KEY_WRITE) else {
+        return false;
+    };
+    let mut changed = false;
+    if shell_key.delete_subkey_all(OFFICE_DOUBLE_CLICK_VERB).is_ok() {
+        changed = true;
+    }
+    let prev_name = format!("PrevVerb_{progid}");
+    if shell_key
+        .get_value::<String, _>("")
+        .is_ok_and(|v| v.eq_ignore_ascii_case(OFFICE_DOUBLE_CLICK_VERB))
+    {
+        let prev = hkcu
+            .open_subkey_with_flags(OWN_REG_KEY, KEY_READ)
+            .ok()
+            .and_then(|own| own.get_value::<String, _>(&prev_name).ok())
+            .filter(|s| !s.is_empty());
+        match prev {
+            Some(v) => {
+                let _ = shell_key.set_value("", &v);
+            }
+            None => {
+                let _ = shell_key.delete_value("");
+            }
+        }
+        changed = true;
+    }
+    if let Ok(own) = hkcu.open_subkey_with_flags(OWN_REG_KEY, KEY_WRITE) {
+        let _ = own.delete_value(&prev_name);
+    }
+    // Remove empty `shell` / `<ProgId>` HKCU subkeys so nothing is left behind.
+    let shell_empty = shell_key.enum_keys().next().is_none() && shell_key.enum_values().next().is_none();
+    drop(shell_key);
+    if shell_empty {
+        let _ = hkcu.delete_subkey(&shell_path);
+        let progid_path = format!(r"Software\Classes\{progid}");
+        if let Ok(pk) = hkcu.open_subkey_with_flags(&progid_path, KEY_READ) {
+            if pk.enum_keys().next().is_none() && pk.enum_values().next().is_none() {
+                drop(pk);
+                let _ = hkcu.delete_subkey(&progid_path);
+            }
+        }
+    }
+    changed
+}
+
+fn notify_shell_assoc_changed() {
+    use windows_sys::Win32::UI::Shell::{SHChangeNotify, SHCNE_ASSOCCHANGED, SHCNF_IDLIST};
+    // SAFETY: Standard Win32 notification with null item pointers for `SHCNE_ASSOCCHANGED`.
+    unsafe {
+        SHChangeNotify(SHCNE_ASSOCCHANGED as i32, SHCNF_IDLIST, std::ptr::null(), std::ptr::null());
+    }
+}
+
+fn log_office_open(msg: &str) {
+    use std::io::Write as _;
+    let Some((root, _)) = places() else { return };
+    let path = root.join("office-open.log");
+    let truncate = std::fs::metadata(&path).is_ok_and(|m| m.len() > 32 * 1024);
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create(true).write(true);
+    if truncate {
+        opts.truncate(true);
+    } else {
+        opts.append(true);
+    }
+    if let Ok(mut f) = opts.open(&path) {
+        let _ = writeln!(f, "{msg}");
+    }
+}
+
+/// Smart double-click handler (`--open-office-smart <path>`):
+/// - For synced, unmodified (or cloud-only) Office files inside a registered BetterDrive folder:
+///   opens directly in desktop Word/Excel/PowerPoint via `ms-word:`/`ms-excel:`/`ms-powerpoint:`
+///   so native AutoSave & co-authoring turn on immediately.
+/// - For everything else (files outside BetterDrive, 0-byte brand-new files, or unsynced local
+///   edits): transparently invokes Windows' untouched `"open"` verb so the file opens locally
+///   with zero risk of losing unsynced edits or breaking non-BetterDrive files.
+pub fn open_office_smart(item: &Path) {
+    if let Some((data_dir, folder)) = accounts()
+        .into_iter()
+        .find(|(data_dir, folder)| bd_mount::is_registered(data_dir) && strip_prefix_ci(item, folder).is_some())
+    {
+        match bd_ffi::office_integration::windows::resolve_office_open_uri(&data_dir, &folder, item) {
+            bd_ffi::office_integration::windows::OfficeOpenDecision::OpenCloudUri(uri) => {
+                match open_url_shell(&uri) {
+                    Ok(()) => {
+                        log_office_open(&format!("CLOUD \"{}\" => \"{uri}\"", item.display()));
+                        return;
+                    }
+                    Err(e) => {
+                        log_office_open(&format!("CLOUD_ERR \"{}\" ({e}) => fallback local", item.display()));
+                    }
+                }
+            }
+            bd_ffi::office_integration::windows::OfficeOpenDecision::OpenLocal(reason) => {
+                log_office_open(&format!("LOCAL({reason}) \"{}\"", item.display()));
+            }
+        }
+    }
+    // Always fall back to the untouched `"open"` verb on the local file path (never recurses
+    // into `BetterDriveOpen`, and preserves native Office flags/DDE).
+    let _ = open_url_shell(&item.to_string_lossy());
 }
 
 /// What a helper copy of the app does for one entry. The outcome is told
@@ -224,18 +448,29 @@ fn strip_prefix_ci(item: &Path, folder: &Path) -> Option<std::path::PathBuf> {
 }
 
 fn act(flag: &str, item: &Path) -> Result<Option<String>, String> {
+    // The account whose folder holds the item (case-insensitive on Windows).
+    let (data_dir, folder, inside) = accounts()
+        .into_iter()
+        .find_map(|(data_dir, folder)| {
+            let rel = strip_prefix_ci(item, &folder)?;
+            Some((data_dir, folder, rel))
+        })
+        .ok_or_else(|| t!("error.folder_unavailable").into_owned())?;
     if flag == OPEN_OFFICE_FLAG {
-        // Fast offline path via `state.db` + `UrlNamespace`, falling back to Graph `web_url`.
-        if let Some(office_uri) = bd_ffi::office_integration::windows::office_open_uri_for_path(item) {
+        // Fast offline path via `state.db` + `UrlNamespace` (protecting 0-byte / unsynced files),
+        // falling back to Graph `web_url` if `UrlNamespace` isn't cached yet.
+        if let bd_ffi::office_integration::windows::OfficeOpenDecision::OpenCloudUri(office_uri) =
+            bd_ffi::office_integration::windows::resolve_office_open_uri(&data_dir, &folder, item)
+        {
             open_url_shell(&office_uri)?;
             return Ok(None);
         }
+        // If the local file is 0 bytes, open locally cleanly instead of failing in Cobalt.
+        if std::fs::symlink_metadata(item).is_ok_and(|m| m.is_file() && m.len() == 0) {
+            open_url_shell(&item.to_string_lossy())?;
+            return Ok(None);
+        }
     }
-    // The account whose folder holds the item (case-insensitive on Windows).
-    let (data_dir, inside) = accounts()
-        .into_iter()
-        .find_map(|(data_dir, folder)| Some((data_dir, strip_prefix_ci(item, &folder)?)))
-        .ok_or_else(|| t!("error.folder_unavailable").into_owned())?;
     let path = inside.to_string_lossy().replace('\\', "/");
     let bridge = bd_ffi::Bridge::open(&data_dir).map_err(|e| e.to_string())?;
     if flag == OPEN_OFFICE_FLAG {

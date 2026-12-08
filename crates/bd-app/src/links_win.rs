@@ -51,8 +51,10 @@ pub fn take() {
 }
 
 /// Gives the links back: to the program that had them, or to whatever the
-/// computer registers for everyone.
+/// computer registers for everyone. Also removes BetterDrive's per-user
+/// Office double-click hooks and any legacy COM registry entries.
 pub fn release() {
+    crate::explorer_win::release_office_double_click();
     let hkcu = RegKey::predef(HKEY_CURRENT_USER);
     if !current(&hkcu).is_some_and(|command| is_ours(&command)) {
         return;

@@ -110,7 +110,11 @@ pub fn is_ignored(name: &str) -> bool {
         || name.eq_ignore_ascii_case(".ds_store")
         || name.eq_ignore_ascii_case("thumbs.db")
         || (name.len() >= 4 && name.as_bytes()[name.len() - 4..].eq_ignore_ascii_case(b".tmp"))
+        || (name.len() >= 5
+            && (name.as_bytes()[name.len() - 5..].eq_ignore_ascii_case(b".$tmp")
+                || name.as_bytes()[name.len() - 5..].eq_ignore_ascii_case(b".~tmp")))
         || name.starts_with("~$")
+        || name.starts_with(".~")
         || name.starts_with(".sb-")
         || name.starts_with(".dat.nosync")
         || name.starts_with("(A Document Being Saved")
@@ -212,6 +216,9 @@ mod tests {
             ".DS_Store",
             "Thumbs.db",
             "x.TMP",
+            "pres.pptx.$tmp",
+            "pres.pptx.~tmp",
+            ".~lock.pres.pptx#",
             "~$rapport.docx",
             ".sb-12345678-abcdef",
             ".dat.nosync1234.abc",

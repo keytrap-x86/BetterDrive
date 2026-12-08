@@ -263,6 +263,7 @@ pub fn mount(path: &Path, presentation: &Presentation, root_id: &str, source: Ar
         root: path.to_owned(),
         own: Mutex::new(HashSet::new()),
         pending: Mutex::new(HashMap::new()),
+        swap_backups: Mutex::new(HashMap::new()),
         stale: stale.clone(),
         scan_dirty: scan_dirty.clone(),
         last_refusal: Mutex::new(None),
@@ -900,6 +901,14 @@ fn reconcile(dir: &Path, folder_id: &str, filter: &Filter, done: &mut Refreshed)
             let Some((id, version)) = read_mark(&found) else {
                 continue;
             };
+            let item_name = item.file_name().to_string_lossy().into_owned();
+            // Never touch a placeholder temporarily renamed to a backup name during an
+            // atomic safe-save (`ReplaceFileW` / Office): keep `id` in `present` so we
+            // neither rename the backup back over the replacement nor create a duplicate.
+            if filter.is_swap_backup(id) || filter.source.stays_local(&item_name) {
+                present.insert(id.to_owned());
+                continue;
+            }
             let Some(entry) = by_id.get(id).copied() else {
                 // Gone from the source. What was changed here and not sent stays.
                 if filter.as_own(id, || remove_synced(&path)) {
@@ -944,16 +953,26 @@ fn reconcile(dir: &Path, folder_id: &str, filter: &Filter, done: &mut Refreshed)
                 }
                 subdirs.push((path, entry.id.clone()));
             } else if version != entry.version {
+                // Never dehydrate or take an exclusive placeholder lock on an Office
+                // document while Word/Excel/PowerPoint holds a `~$` companion lock file:
+                // doing so disrupts active AutoSave / Co-Authoring saves. The next sync
+                // after Office closes will cleanly adopt or update the file.
+                if has_office_lock_file(&path) {
+                    done.skipped += 1;
+                    continue;
+                }
                 let new_mark = mark(entry);
                 let is_pinned = std::fs::symlink_metadata(&path)
                     .is_ok_and(|m| m.file_attributes() & FILE_ATTRIBUTE_PINNED != 0);
                 // Cohabitation with Office direct uploads (AutoSave / Co-Authoring):
                 // if Office uploaded the new version to OneDrive AND wrote the identical
                 // bytes locally, adopt the new mark in-sync without dehydrating or conflicting.
-                let office_cohabit_match = !in_sync(&path)
-                    && !entry.version.is_empty()
-                    && std::fs::metadata(&path).is_ok_and(|m| m.is_file() && m.len() == entry.size)
-                    && bd_hash::hash_file(&path).ok().is_some_and(|h| h == entry.version);
+                let office_cohabit_match = (entry.size == 0
+                    && std::fs::metadata(&path).is_ok_and(|m| m.is_file() && m.len() == 0))
+                    || (!in_sync(&path)
+                        && !entry.version.is_empty()
+                        && std::fs::metadata(&path).is_ok_and(|m| m.is_file() && m.len() == entry.size)
+                        && bd_hash::hash_file(&path).ok().is_some_and(|h| h == entry.version));
                 let changed: Result<(), String> = if office_cohabit_match {
                     with_mark(&path, |placeholder| {
                         let options = UpdateOptions::default()
@@ -1029,11 +1048,14 @@ fn reconcile(dir: &Path, folder_id: &str, filter: &Filter, done: &mut Refreshed)
                     }
                 }
             }
-            // A file sent from here whose mark could not be written: only adopt it
-            // as in-sync if BOTH its size AND its QuickXorHash match OneDrive, so an
-            // unrelated equal-length local file is never converted and dehydrated.
-            if !entry.is_folder && std::fs::metadata(&local).is_ok_and(|m| m.is_file() && m.len() == entry.size) {
-                let hash_matches = !entry.version.is_empty()
+            // An existing unmarked local file (e.g. just written by Office's `ReplaceFileW`
+            // atomic safe-save, or a file whose mark could not be written): never call
+            // `placeholder.create` over it. Adopt as in-sync only if BOTH size and
+            // QuickXorHash match OneDrive; otherwise leave it for `send_one` to upload.
+            if !entry.is_folder && std::fs::symlink_metadata(&local).is_ok() {
+                let hash_matches = std::fs::metadata(&local)
+                    .is_ok_and(|m| m.is_file() && m.len() == entry.size)
+                    && !entry.version.is_empty()
                     && bd_hash::hash_file(&local)
                         .ok()
                         .is_some_and(|h| h == entry.version);
@@ -1047,10 +1069,12 @@ fn reconcile(dir: &Path, folder_id: &str, filter: &Filter, done: &mut Refreshed)
                         }
                     }
                 }
-                filter.note(format!(
-                    "kept {}: local file differs from OneDrive",
-                    local.display()
-                ));
+                if !has_office_lock_file(&local) {
+                    filter.note(format!(
+                        "kept {}: local file differs from OneDrive",
+                        local.display()
+                    ));
+                }
                 done.skipped += 1;
                 continue;
             }
@@ -1524,6 +1548,11 @@ struct Filter {
     own: Mutex<HashSet<String>>,
     /// Changes allowed and not yet reported as done, by item.
     pending: Mutex<HashMap<String, Pending>>,
+    /// Placeholders temporarily renamed to a swap backup name by an app's atomic
+    /// safe-save (`ReplaceFileW` / Office), mapped from remote `id` to original filename.
+    /// Allows the rename and subsequent local deletion of the temp backup without
+    /// renaming or deleting the remote item on OneDrive.
+    swap_backups: Mutex<HashMap<String, String>>,
     stale: Arc<AtomicBool>,
     /// Set on startup and on watcher overflow so unsent local edits are rescanned safely.
     scan_dirty: Arc<AtomicBool>,
@@ -1551,8 +1580,88 @@ enum Outcome {
     Wait,
 }
 
+/// True for modern Microsoft Office OOXML document extensions.
+fn is_office_ooxml(name: &str) -> bool {
+    let Some((_, ext)) = name.rsplit_once('.') else {
+        return false;
+    };
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "docx"
+            | "docm"
+            | "dotx"
+            | "dotm"
+            | "xlsx"
+            | "xlsm"
+            | "xlsb"
+            | "xltx"
+            | "xltm"
+            | "pptx"
+            | "pptm"
+            | "ppsx"
+            | "ppsm"
+            | "potx"
+            | "potm"
+    )
+}
+
+/// True when `target_name` looks like a temporary backup filename created by
+/// Windows `ReplaceFileW` or Microsoft Office's atomic safe-save (in addition to
+/// names already covered by `Source::stays_local`, such as `*.tmp`, `*.$tmp`, `*.~tmp`).
+///
+/// Covers:
+/// - Excel's 8-hex-character extensionless backup names (e.g. `8F3A12B0`)
+/// - Office tilde-prefixed swap backups (e.g. `~WRL0002.tmp`, `~WRD0001`)
+fn is_atomic_swap_backup(source_name: &str, target_name: &str) -> bool {
+    if target_name.is_empty() {
+        return false;
+    }
+    if source_name.contains('.')
+        && target_name.len() == 8
+        && target_name.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return true;
+    }
+    if target_name.starts_with('~') && is_office_ooxml(source_name) {
+        return true;
+    }
+    false
+}
+
 /// Is someone still writing this file? Opening it for ourselves alone fails
 /// while another program holds it.
+/// Returns `true` when `path` is a Microsoft Office document that currently has a
+/// sibling `~$` lock file in the same directory (meaning Word/Excel/PowerPoint has
+/// the file open and may be actively co-authoring / AutoSaving directly to SharePoint).
+fn has_office_lock_file(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    if !is_office_ooxml(name) {
+        return false;
+    }
+    let Some(dir) = path.parent() else {
+        return false;
+    };
+    // Excel and short Word/PowerPoint names always use `~$<filename>`.
+    if dir.join(format!("~${name}")).exists() {
+        return true;
+    }
+    // Word and PowerPoint strip 1 or 2 leading characters from longer stems
+    // (e.g. `presentation.pptx` → `~$esentation.pptx`).
+    let mut chars = name.chars();
+    for _ in 0..2 {
+        if chars.next().is_none() {
+            break;
+        }
+        let tail = chars.as_str();
+        if !tail.is_empty() && dir.join(format!("~${tail}")).exists() {
+            return true;
+        }
+    }
+    false
+}
+
 fn busy(path: &Path) -> bool {
     let recent = std::fs::metadata(path)
         .and_then(|m| m.modified())
@@ -1747,6 +1856,12 @@ impl Filter {
         if self.source.stays_local(&name) {
             return Outcome::Nothing;
         }
+        // Defer all uploads & placeholder updates while Word/Excel/PowerPoint has this
+        // Office document open (`~$` lock file present), so BetterDrive never races
+        // with Office AutoSave or locks the file during atomic temp-file swaps.
+        if meta.is_file() && has_office_lock_file(path) {
+            return Outcome::Wait;
+        }
         if self.has_refused_ancestor(path) {
             return Outcome::Refused;
         }
@@ -1910,6 +2025,13 @@ impl Filter {
             None => {
                 if busy(path) {
                     return Outcome::Wait;
+                }
+                // Brand-new 0-byte Office files created via Explorer "Right-click → New"
+                // are not valid OOXML archives yet: leave them local until Office saves
+                // real content into them (> 0 bytes), avoiding corrupt 0-byte cloud files,
+                // SharePoint metadata eTag bumps, and extra placeholder swaps on first save.
+                if meta.len() == 0 && is_office_ooxml(&name) {
+                    return Outcome::Nothing;
                 }
                 let Some(parent_id) = path.parent().and_then(|p| self.folder_id(p)) else {
                     return Outcome::Wait;
@@ -2200,6 +2322,13 @@ impl Filter {
             )
     }
 
+    fn is_swap_backup(&self, id: &str) -> bool {
+        self.swap_backups
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .contains_key(id)
+    }
+
     /// Windows did what was allowed: repeat it in the source.
     fn finish(&self, request: &Request) {
         let Ok(id) = self.id_of(request) else { return };
@@ -2392,17 +2521,36 @@ impl SyncFilter for Filter {
     fn delete(&self, request: Request, ticket: ticket::Delete, info: info::Delete) -> CResult<()> {
         let id = self.id_of(&request)?;
         let mut recorded = false;
+        let mut removed_swap: Option<String> = None;
         if info.is_undelete() {
             // The deletion is called off: nothing to send any more.
             self.pending.lock().unwrap_or_else(|p| p.into_inner()).remove(&id);
         } else if !self.is_own(&request, &id) {
-            let asked = self.source.check_delete(&id);
-            self.allow(&request, id.clone(), "delete", asked, Pending::Delete)?;
-            recorded = true;
+            let current_name = Self::name_of(&request);
+            let swap_orig = self
+                .swap_backups
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .remove(&id);
+            if swap_orig.is_some() || self.source.stays_local(&current_name) {
+                // Deleting a temporary backup from an atomic safe-save (`ReplaceFileW` / Office):
+                // allow the local delete WITHOUT deleting the remote item on OneDrive.
+                removed_swap = swap_orig;
+            } else {
+                let asked = self.source.check_delete(&id);
+                self.allow(&request, id.clone(), "delete", asked, Pending::Delete)?;
+                recorded = true;
+            }
         }
         if ticket.pass().is_err() {
             if recorded {
                 self.pending.lock().unwrap_or_else(|p| p.into_inner()).remove(&id);
+            }
+            if let Some(orig) = removed_swap {
+                self.swap_backups
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .insert(id, orig);
             }
             return Err(CloudErrorKind::Unsuccessful);
         }
@@ -2416,20 +2564,71 @@ impl SyncFilter for Filter {
     fn rename(&self, request: Request, ticket: ticket::Rename, info: info::Rename) -> CResult<()> {
         let id = self.id_of(&request)?;
         let mut recorded = false;
+        let mut swap_undo: Option<Option<String>> = None;
         if !self.is_own(&request, &id) {
             if info.target_in_scope() {
                 let target = info.target_path();
-                let parent_id = target
-                    .parent()
-                    .and_then(|p| self.folder_id(p))
-                    .ok_or(CloudErrorKind::InvalidRequest)?;
                 let name = target
                     .file_name()
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_default();
-                let asked = self.source.check_move(&id, &parent_id, &name);
-                self.allow(&request, id.clone(), "move", asked, Pending::Move { parent_id, name })?;
-                recorded = true;
+                let source_name = Self::name_of(&request);
+                if self.source.stays_local(&name) || is_atomic_swap_backup(&source_name, &name) {
+                    // Atomic safe-save (`ReplaceFileW` / Office) renames the existing
+                    // placeholder to a temporary backup name before putting the new file
+                    // in place and deleting the backup. Allow locally without renaming on
+                    // OneDrive; `send_one` will upload the replacement via `replace()`.
+                    let prev = self
+                        .swap_backups
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .insert(id.clone(), source_name);
+                    swap_undo = Some(prev);
+                } else {
+                    let prev_swap = self
+                        .swap_backups
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .remove(&id);
+                    let is_rollback = prev_swap.as_deref().is_some_and(|orig| same_name(orig, &name));
+                    if is_rollback {
+                        // App aborted its atomic save and restored the backup to its original name.
+                        swap_undo = Some(prev_swap);
+                    } else {
+                        let parent_id = match target.parent().and_then(|p| self.folder_id(p)) {
+                            Some(pid) => pid,
+                            None => {
+                                if let Some(orig) = prev_swap {
+                                    self.swap_backups
+                                        .lock()
+                                        .unwrap_or_else(|p| p.into_inner())
+                                        .insert(id, orig);
+                                }
+                                return Err(CloudErrorKind::InvalidRequest);
+                            }
+                        };
+                        let asked = self.source.check_move(&id, &parent_id, &name);
+                        if let Err(err) = self.allow(
+                            &request,
+                            id.clone(),
+                            "move",
+                            asked,
+                            Pending::Move { parent_id, name },
+                        ) {
+                            if let Some(orig) = prev_swap {
+                                self.swap_backups
+                                    .lock()
+                                    .unwrap_or_else(|p| p.into_inner())
+                                    .insert(id, orig);
+                            }
+                            return Err(err);
+                        }
+                        recorded = true;
+                        if prev_swap.is_some() {
+                            swap_undo = Some(prev_swap);
+                        }
+                    }
+                }
             } else {
                 // Out of the folder (the recycle bin, for one): a deletion for the source.
                 let asked = self.source.check_delete(&id);
@@ -2440,6 +2639,17 @@ impl SyncFilter for Filter {
         if ticket.pass().is_err() {
             if recorded {
                 self.pending.lock().unwrap_or_else(|p| p.into_inner()).remove(&id);
+            }
+            if let Some(prev) = swap_undo {
+                let mut swaps = self.swap_backups.lock().unwrap_or_else(|p| p.into_inner());
+                match prev {
+                    Some(orig) => {
+                        swaps.insert(id, orig);
+                    }
+                    None => {
+                        swaps.remove(&id);
+                    }
+                }
             }
             return Err(CloudErrorKind::Unsuccessful);
         }
@@ -2490,5 +2700,23 @@ mod tests {
         assert_eq!(parse_notify_changes(root, &bytes), Some(vec![root.join("a")]));
         bytes[8..12].copy_from_slice(&100u32.to_le_bytes());
         assert!(parse_notify_changes(root, &bytes).is_none());
+    }
+
+    #[test]
+    fn atomic_swap_backup_recognizes_office_and_excel_temp_names() {
+        assert!(is_office_ooxml("Rapport.docx"));
+        assert!(is_office_ooxml("Slides.PPTX"));
+        assert!(is_office_ooxml("Budget.xlsx"));
+        assert!(!is_office_ooxml("notes.txt"));
+        assert!(!is_office_ooxml("README"));
+
+        assert!(is_atomic_swap_backup("Budget.xlsx", "8F3A12B0"));
+        assert!(is_atomic_swap_backup("Budget.xlsx", "a1b2c3d4"));
+        assert!(is_atomic_swap_backup("Doc.docx", "~WRL0002.tmp"));
+        assert!(is_atomic_swap_backup("Doc.docx", "~WRD0001"));
+        assert!(!is_atomic_swap_backup("Budget.xlsx", "Budget2.xlsx"));
+        assert!(!is_atomic_swap_backup("Budget.xlsx", "1234567"));
+        assert!(!is_atomic_swap_backup("README", "8F3A12B0"));
+        assert!(!is_atomic_swap_backup("notes.txt", "~notes.txt"));
     }
 }

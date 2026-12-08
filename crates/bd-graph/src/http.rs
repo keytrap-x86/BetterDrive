@@ -348,6 +348,15 @@ impl GraphClient {
         Err(GraphError::Throttled { attempts: MAX_ATTEMPTS })
     }
 
+    /// Fetches the current metadata for one item by ID (used to verify whether a
+    /// `412 Precondition Failed` on upload was a SharePoint metadata-eTag bump with
+    /// unchanged file bytes, rather than a real concurrent edit).
+    pub async fn get_item(&self, id: &str) -> Result<RemoteItem> {
+        let url = format!("{}?$select={DELTA_SELECT}", self.item_url(id));
+        let body = self.get(&url).await?;
+        parse_item(&body).map_err(Into::into)
+    }
+
     /// `len` bytes of a file's content from `offset` (fewer at its end).
     /// For on-demand files, which are fetched piece by piece.
     pub async fn download_range(&self, id: &str, offset: u64, len: u64) -> Result<Vec<u8>> {
