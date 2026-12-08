@@ -3,6 +3,13 @@
 What changed in each version of BetterDrive. The release notes on GitHub are
 taken from this file.
 
+## [0.3.17]
+
+### Fixed
+- **Windows Office AutoSave & Co-Authoring checksum & flags**:
+  - Registers `HashAlgorithm = "SHA512"` under `HKCU\SOFTWARE\SyncEngines\Providers\BetterDrive` and returns raw 64-byte SHA-512 checksums in `PKEY_StorageProviderFileChecksum` (cached in `office-hashes.json` only when the local file matches the synced server hash, matching Office's third-party sync engine contract instead of OneDrive's internal 20-byte QuickXorHash).
+  - Returns `PKEY_StorageProviderFileFlags` (`VT_UI4 = 1`) for coauthorable Office documents so Word, Excel, and PowerPoint open them with co-authoring and AutoSave enabled instead of falling back to local mode.
+
 ## [0.3.16]
 
 ### Fixed

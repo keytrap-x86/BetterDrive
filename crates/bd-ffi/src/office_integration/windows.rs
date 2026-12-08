@@ -224,6 +224,7 @@ fn register_root_in_registry(root: &RootConfig) -> Result<(), OfficeError> {
 
     let (provider_key, _) = hkcu.create_subkey(BETTERDRIVE_PROVIDER_KEY)?;
     provider_key.set_value("Handler", &BETTERDRIVE_HANDLER_CLSID)?;
+    provider_key.set_value("HashAlgorithm", &"SHA512")?;
     provider_key.set_value("Version", &"1")?;
     provider_key.set_value("Flags", &0u32)?;
 
@@ -293,7 +294,9 @@ fn load_registered_core() -> OfficeCore {
     let configured_alg = provider_key
         .get_value::<String, _>("HashAlgorithm")
         .ok()
-        .map(|s| crate::office_integration::core::HashAlgorithm::from_name(&s));
+        .map(|s| crate::office_integration::core::HashAlgorithm::from_name(&s))
+        .filter(|a| *a != crate::office_integration::core::HashAlgorithm::Unknown)
+        .unwrap_or(crate::office_integration::core::HashAlgorithm::Sha512);
     for name in provider_key.enum_keys().flatten() {
         let Ok(sub) = provider_key.open_subkey_with_flags(&name, KEY_READ) else {
             continue;
@@ -310,11 +313,7 @@ fn load_registered_core() -> OfficeCore {
                     cfg.url_namespace = Some(ns);
                 }
             }
-            if let Some(ref alg) = configured_alg {
-                if *alg != crate::office_integration::core::HashAlgorithm::Unknown {
-                    cfg.hash_algorithm = alg.clone();
-                }
-            }
+            cfg.hash_algorithm = configured_alg.clone();
             core.register_root(cfg);
         }
     }
@@ -425,6 +424,17 @@ impl PROPVARIANT {
         }
     }
 
+    fn from_u32(val: u32) -> Self {
+        Self {
+            vt: 19, // VT_UI4
+            reserved1: 0,
+            reserved2: 0,
+            reserved3: 0,
+            data1: val as usize,
+            data2: 0,
+        }
+    }
+
     fn from_bytes(bytes: &[u8]) -> Self {
         Self {
             vt: 0x1000 | 17, // VT_VECTOR | VT_UI1
@@ -456,6 +466,10 @@ const PKEY_FILE_IDENTIFIER: PROPERTYKEY = PROPERTYKEY {
 const PKEY_FILE_CHECKSUM: PROPERTYKEY = PROPERTYKEY {
     fmtid: FMTID_STORAGE_PROVIDER_1,
     pid: 5,
+};
+const PKEY_FILE_FLAGS: PROPERTYKEY = PROPERTYKEY {
+    fmtid: FMTID_STORAGE_PROVIDER_1,
+    pid: 8,
 };
 const PKEY_FILE_REMOTE_URI: PROPERTYKEY = PROPERTYKEY {
     fmtid: FMTID_STORAGE_PROVIDER_2,
@@ -673,7 +687,7 @@ unsafe extern "system" fn ph_retrieve_properties(
     let requested: &[PROPERTYKEY] = if !keys.is_null() && count > 0 {
         std::slice::from_raw_parts(keys, count as usize)
     } else {
-        &[PKEY_FILE_REMOTE_URI, PKEY_FILE_CHECKSUM, PKEY_FILE_IDENTIFIER]
+        &[PKEY_FILE_REMOTE_URI, PKEY_FILE_CHECKSUM, PKEY_FILE_IDENTIFIER, PKEY_FILE_FLAGS]
     };
 
     let mut summary = Vec::with_capacity(requested.len());
@@ -686,12 +700,17 @@ unsafe extern "system" fn ph_retrieve_properties(
         } else if *key == PKEY_FILE_CHECKSUM && !obj.props.hash.is_empty() {
             let pv = PROPVARIANT::from_bytes(&obj.props.hash);
             let _ = (ps_vtbl.set_value)(store, key, &pv);
-            summary.push(format!("Checksum({}B)", obj.props.hash.len()));
+            summary.push(format!("Checksum({}B,{})", obj.props.hash.len(), obj.props.hash_algorithm));
         } else if *key == PKEY_FILE_IDENTIFIER && !obj.props.file_identifier.is_empty() {
             let w = wide(&obj.props.file_identifier);
             let pv = PROPVARIANT::from_lpwstr(&w);
             let _ = (ps_vtbl.set_value)(store, key, &pv);
             summary.push(format!("FileId={}", obj.props.file_identifier));
+        } else if *key == PKEY_FILE_FLAGS {
+            let flags = u32::from(obj.props.supports_coauth);
+            let pv = PROPVARIANT::from_u32(flags);
+            let _ = (ps_vtbl.set_value)(store, key, &pv);
+            summary.push(format!("Flags=0x{flags:x}"));
         } else {
             let empty = PROPVARIANT::empty();
             let _ = (ps_vtbl.set_value)(store, key, &empty);
