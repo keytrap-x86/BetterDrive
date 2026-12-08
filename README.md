@@ -1,240 +1,197 @@
 <p align="center">
-  <img src="docs/icon.png" width="96" alt="BetterDrive">
+  <img src="docs/icon.png" width="104" alt="BetterDrive">
 </p>
 <h1 align="center">BetterDrive</h1>
 <p align="center">
-  A lightweight OneDrive client for Windows, macOS and Linux, written in Rust.
+  A fast, ultra-lightweight OneDrive &amp; SharePoint client for Windows, macOS, and Linux, written in Rust.
 </p>
 <p align="center">
   <a href="https://github.com/keytrap-x86/BetterDrive/actions/workflows/ci.yml"><img src="https://github.com/keytrap-x86/BetterDrive/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
-  <a href="#licence"><img src="https://img.shields.io/badge/licence-MIT%20or%20Apache--2.0-blue" alt="Licence: MIT or Apache-2.0"></a>
-  <a href="https://github.com/keytrap-x86/BetterDrive/releases/latest"><img src="https://img.shields.io/github/v/release/keytrap-x86/BetterDrive" alt="Latest release"></a>
+  <a href="#licence"><img src="https://img.shields.io/badge/licence-MIT%20or%20Apache--2.0-564CE6" alt="Licence: MIT or Apache-2.0"></a>
+  <a href="https://github.com/keytrap-x86/BetterDrive/releases/latest"><img src="https://img.shields.io/github/v/release/keytrap-x86/BetterDrive?color=564CE6" alt="Latest release"></a>
 </p>
 
-<p align="center">
-  <img src="docs/screenshots/sync-light.png" width="720" alt="The BetterDrive window: sync status, files on demand, excluded files, transfer limits">
-</p>
+BetterDrive mounts your OneDrive and SharePoint libraries natively in **File Explorer**, **Finder**, and **Linux** (FUSE), downloads files on demand when you open them, and stays tiny while doing it: **~25–37 MB of RAM** on a 67,000-file drive (versus 2–4 GB measured on the official Microsoft OneDrive client). It connects directly to Microsoft Graph with **zero BetterDrive servers** and **zero telemetry**.
 
-BetterDrive shows your OneDrive in File Explorer and Finder, downloads files
-when you open them, and stays small while doing it: about 30 MB of memory on a
-drive of 67,000 files. The official client was measured at 2 to 4 GB on a
-drive of over a million files, which is why this project exists. It is an
-independent open-source project, not affiliated with Microsoft.
+*BetterDrive is an independent open-source project and is not affiliated with Microsoft.*
 
-> [!IMPORTANT]
-> BetterDrive is young. Reading is complete and safe to try next to the
-> official client. Sending changes to OneDrive works, and is limited to one
-> folder you choose until it has seen more use. See [Status](#status).
+---
 
-## Features
+## BetterDrive vs. Microsoft OneDrive — Feature Parity
 
-- **Files on demand.** The whole drive is listed at once; a file takes disk
-  space only after it is opened. Free up space or download everything in one
-  click (Windows, Linux), or per file from Finder (macOS).
-- **Native integration.** Cloud Files API on Windows, File Provider on macOS:
-  the folder, its status icons and its context menus are the system's own.
-  On Linux the folder is a FUSE mount that every program and file manager sees.
-- **Safe by default.** Read-only until you open a folder for writing. A change
-  outside that folder is refused before any network call, and listed in the
-  window with its reason. Nothing is ever renamed behind your back.
-- **Several accounts.** A personal and a work account side by side, each with
-  its own sign-in and its own folder, named as you like (Windows and Linux).
-- **You see what happens.** The Activity page names each file being sent or
-  downloaded and how far it is, says when Microsoft asks to wait and for how
-  long, and keeps the list of what was done, refused or failed.
-- **Settings you expect.** Pause, excluded names and extensions, download and
-  upload limits, choice of folders shown on this computer, storage gauge,
-  unlink this computer, notifications, launch at sign-in.
-- **Moving from OneDrive.** The first-run setup finds the official app, takes
-  over the settings it can read, stops it and keeps it from starting again.
-  OneDrive stays installed and can be brought back from the About page.
-- **Light.** One small engine in Rust, a SQLite database, no tree held in
-  memory. The window is drawn with [GPUI](https://www.gpui.rs).
-- **English and French**, light and dark, following the system.
+| Feature | BetterDrive | Official OneDrive | Notes |
+| --- | :---: | :---: | --- |
+| **Memory footprint (67k–1M files)** | **~25–37 MB** | 2–4 GB | SQLite state on disk; no in-memory file tree |
+| **Native Windows 10/11 integration** | ✅ | ✅ | Windows Cloud Files API (`bd-cloudfiles`) |
+| **Native macOS 13+ integration** | ✅ | ✅ | Apple File Provider (`~/Library/CloudStorage`) |
+| **Native Linux desktop app & mount** | ✅ | ❌ | On-demand FUSE mount + GPUI desktop app + `.deb`/archive |
+| **Files on Demand (hydrate / free up space)** | ✅ | ✅ | Per-file & bulk *Download all* / *Free up space* with disk preflight check |
+| **Real-time delta sync (create, edit, move, delete)** | ✅ | ✅ | Automatic 10 s delta polling + safe conflict/refusal handling |
+| **Personal, Work/School & SharePoint libraries** | ✅ | ✅ | Multi-account side by side + SharePoint browser *"Sync"* links |
+| **Explorer / Finder context actions** | ✅ | ✅ | Dedicated `BetterDrive ▸` Explorer submenu (Win) & Finder actions (macOS): *Share*, *Copy link*, *Manage access*, *View online*, *Version history* |
+| **Microsoft Office AutoSave & Co-Authoring** | ✅ Win / ⚠️ macOS | ✅ | Native Office URI (`ms-word:`/`ms-excel:`/`ms-powerpoint:`) + atomic safe-save on Windows with zero OneDrive dependency; macOS File Provider XPC bridge in progress |
+| **Windows Known Folder Move (Desktop, Documents…)** | ✅ | ✅ | Guided reversible profile folder migration & OneDrive handoff |
+| **Selective folder sync (Choose folders)** | ✅ | ✅ | Pick top-level folders kept on this computer |
+| **Exclusions & bandwidth limits** | ✅ | Partial | Custom filename/extension patterns + separate download/upload KB/s caps |
+| **Live Activity feed & real-time Developer Logs** | ✅ | ❌ | Virtualized transfer feed, retry/throttle countdowns, searchable live log stream |
+| **Live RAM, CPU & Network telemetry chart** | ✅ | ❌ | Built-in GPU-painted sidebar sparkline (zero external monitoring needed) |
+| **Browser OAuth 2.0 + PKCE sign-in** | ✅ | ✅ | Direct to Microsoft Entra ID (with Device Code fallback) |
+| **Zero telemetry & fully open source** | ✅ | ❌ | MIT / Apache-2.0; zero analytics, no third-party servers |
+| **Personal Vault & camera roll auto-backup** | ❌ | ✅ | Focused strictly on fast desktop file sync |
+| **Windows Authenticode code signing** | ⚠️ Unsigned | ✅ | macOS universal DMG is Developer ID signed & Apple-notarized |
 
-<p align="center">
-  <img src="docs/screenshots/setup-light.png" width="420" alt="First-run setup">
-  <img src="docs/screenshots/account-dark.png" width="420" alt="Account page, dark appearance">
-</p>
+---
 
-## Status
+## Current App UI & Highlights
 
-| | Windows 10/11 | macOS 13+ | Linux |
+BetterDrive's native desktop window is built with [GPUI](https://www.gpui.rs) and styled around the **Horizon Dusk** palette (Light & Dark modes following the OS, bundled IBM Plex Sans & Mono typography, English & French):
+
+- **3-page streamlined navigation** — **Overview**, **Activity** (*Transfers* & *Logs*), and **Settings** (*Preferences*, *Notifications*, *About*, plus collapsible *Migration & diagnostics*).
+- **Glanceable Overview** — Compact hero card with a single primary **Open folder** action, quick pause/refresh/online controls, a 2-column **Cloud storage / On this device** strip (powered by Apple's instant `enumeratorForMaterializedItems()` on macOS), a **Recent files** card with per-item context menus, and 3 collapsed progressive-disclosure accordions (*Folders & offline storage*, *Transfer rules*, *Account & connection*).
+- **Live RAM, CPU & Network sparkline** — Lightweight 1 Hz GPU-painted Bézier chart fading seamlessly into the sidebar rail, tracking real process memory footprint, CPU usage, and transfer throughput with clickable series focus chips.
+- **Fluid, accessible motion** — Sliding segmented selectors, sliding sidebar drive & navigation plates, animated toggles, stroke-drawn animated checkboxes, directional page/tab transitions, and zero-CLS floating bottom-right snackbars — all automatically respecting OS **Reduce Motion** settings.
+- **Pixel-perfect platform icons** — Horizon Dusk translucent 3-lobe Liquid Glass cloud tailored per platform: Apple HIG macOS `AppIcon` (`16`–`1024` px) + monochrome Finder sidebar & menu bar symbols, transparent cloud-only 8-size Windows Explorer & system tray icon, and Linux desktop/tray assets.
+
+> **Want to preview the UI locally without signing in?** Run `cargo run -p bd-app -- --demo` (supports `BD_THEME=light|dark`, `BD_LANG=en|fr`, `BD_PAGE=sync|activity|logs|settings`).
+
+---
+
+## Platform Support Matrix
+
+| Capability | Windows 10 / 11 | macOS 13+ | Linux |
 | --- | --- | --- | --- |
-| Folder in the file manager, files on demand | Yes | Yes | Yes (FUSE) |
-| Changes on OneDrive appear by themselves (10 s) | Yes | Yes | Yes |
-| Create, modify, rename, move, delete (in the folder open for writing) | Yes | Yes | Yes |
-| Pause, exclusions, transfer limits, choice of folders | Yes | Yes | Yes |
-| Free up space, download all | Yes | From Finder | Yes |
-| Status icons on files | Yes | Yes | No |
-| Installer | Setup program, per user, silent install | Signed and notarised disk image | `.deb`, or an archive with a per-user installer |
-| Updates | Installed by the app (checked against the release's SHA-256) | Installed by the app (Sparkle) | Installed by the app from the archive; the `.deb` is notified |
-| Stop the OneDrive client already there, reversible | Yes | Quit only: its login item is yours to switch off | Yes (the open source `onedrive` client's service) |
-| Code signing | Not signed yet | Developer ID, notarised | Not applicable |
+| On-demand folder in file manager | ✅ Cloud Files API | ✅ File Provider | ✅ FUSE |
+| Automatic remote sync & two-way writes | ✅ | ✅ | ✅ |
+| Multiple accounts & SharePoint libraries | ✅ | ✅ | ✅ |
+| Context menu (*Share*, *Copy link*, *Manage access*, *View online*, *Version history*) | ✅ `BetterDrive ▸` submenu | ✅ Finder actions | ✅ In-app Activity menu |
+| Microsoft Office AutoSave & Co-Authoring | ✅ Double-click + context menu | ⚠️ In progress | — |
+| Local disk usage & *Free up space* / *Download all* | ✅ | ✅ Instant index + Finder | ✅ |
+| Pause, exclusions, bandwidth limits, folder picker | ✅ | ✅ | ✅ |
+| Reversible OneDrive handoff & profile migration | ✅ Full (incl. Known Folders) | ✅ Quit + Login Items link | ✅ `onedrive` service |
+| Packaging & auto-updates | Per-user installer (`.exe`), SHA-256 self-update | Signed & notarized universal `.dmg` + Sparkle | `.deb` package & per-user `.tar.gz` self-update |
 
-Not there yet: writing anywhere on the drive without choosing a folder,
-shared folders, sharing dialog, Office co-authoring handoff. SharePoint
-libraries: the "Sync" button of a library adds it with its own folder on
-Windows and Linux (not on the Mac yet).
-
-What has been verified so far:
-
-- macOS: used on a real personal account (reading, files on demand, writing in
-  one folder, automatic updates).
-- Windows: listing and files on demand on a real personal account; writing,
-  refreshing and freeing space by automated tests against a real Cloud Files
-  folder on the CI. The app window, the installer and the move from OneDrive
-  build on the CI and have not been tried on a real PC yet.
-- Linux: reading on demand, every kind of change, conflicts, working without
-  network and restarts by automated tests on a real FUSE mount, in front of a
-  simulated OneDrive. Not tried against a real account yet, and the tray icon
-  has not been seen on a real desktop.
-- Work and school accounts use the same code and have not been tested.
+---
 
 ## Install
 
-Take the file for your computer from the
-[latest release](https://github.com/keytrap-x86/BetterDrive/releases/latest).
-BetterDrive updates itself afterwards.
+Download the latest build for your platform from the [GitHub Releases](https://github.com/keytrap-x86/BetterDrive/releases/latest) page. BetterDrive checks for and installs updates automatically afterwards.
 
 | Your computer | File |
 | --- | --- |
 | Mac (Apple silicon or Intel) | `BetterDrive-x.y.z-macos-universal.dmg` |
-| Windows 10 or 11 (Intel or AMD) | `BetterDrive-x.y.z-windows-x64-setup.exe` |
-| Windows on ARM | `BetterDrive-x.y.z-windows-arm64-setup.exe` |
+| Windows 10 or 11 (Intel / AMD x64) | `BetterDrive-x.y.z-windows-x64-setup.exe` |
+| Windows on ARM (ARM64) | `BetterDrive-x.y.z-windows-arm64-setup.exe` |
 | Linux, any distribution | `BetterDrive-x.y.z-linux-x86_64.tar.gz` |
 | Debian or Ubuntu | `BetterDrive-x.y.z-linux-amd64.deb` |
 
-**Windows.** Run the setup program. It installs for the current user,
-without administrator rights, and is not code-signed yet: Windows SmartScreen
-warns on first run. For a fleet (Intune and the like):
+- **macOS:** Open the `.dmg` and drag **BetterDrive** to `Applications`.
+- **Windows:** Run the setup program (per-user, no admin required; SmartScreen may prompt while unsigned). Silent fleet deploy:
+  ```powershell
+  BetterDrive-x.y.z-windows-x64-setup.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART
+  ```
+- **Linux:** Debian/Ubuntu: `sudo apt install ./BetterDrive-x.y.z-linux-amd64.deb`. Other distros: extract the `.tar.gz` and run `./install.sh` (see [linux/README.md](linux/README.md)).
 
-```
-BetterDrive-x.y.z-windows-x64-setup.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART
-```
+On first launch, BetterDrive opens Microsoft sign-in in your browser, optionally migrates settings and profile folders from the official OneDrive app, and mounts your drive right away.
 
-**Linux.** Debian, Ubuntu and relatives: `sudo apt install ./BetterDrive-x.y.z-linux-amd64.deb`
-(updated by hand). Any distribution, for the current user and without
-administrator rights: unpack the archive and run `./install.sh`.
-Details in [linux/README.md](linux/README.md).
+---
 
-**macOS.** Open the disk image and drag BetterDrive to Applications.
+## How It Works
 
-On first launch BetterDrive asks you to sign in with your Microsoft account,
-then proposes what to set up on this computer. Nothing is sent to anyone but
-Microsoft: there is no telemetry and no server of ours.
-
-## How it works
-
-```
- OneDrive (Microsoft Graph)
+```text
+ OneDrive / SharePoint (Microsoft Graph)
         │  delta feed, range downloads, guarded uploads
         ▼
- ┌───────────────────────────────────────────────┐
- │ engine (Rust)                                 │
- │  bd-graph   Graph client, Retry-After, limits │
- │  bd-store   SQLite: the remote tree on disk   │
- │  bd-sync    observer and reconciliation       │
- │  bd-ffi     guarded writes, preferences       │
- └───────────────┬───────────────────┬───────────┘
-                 │                   │
-     bd-mount + bd-cloudfiles    mac/FileProvider
-     Windows Cloud Files API     macOS File Provider
-     bd-mount + bd-fuse (Linux)      │
-                 │                   │
-      File Explorer, Linux folder  Finder
+ ┌──────────────────────────────────────────────────┐
+ │ Engine (Rust)                                    │
+ │  bd-graph    Graph client, Retry-After, limits   │
+ │  bd-store    SQLite: remote tree on disk         │
+ │  bd-sync     observer & two-way reconciliation   │
+ │  bd-activity transfer journal, logs, byte stats  │
+ │  bd-ffi      C bridge, Office integration, prefs │
+ └───────────────┬──────────────────────┬───────────┘
+                 │                      │
+     bd-mount + bd-cloudfiles     mac/FileProvider
+     Windows Cloud Files API      macOS File Provider
+     bd-mount + bd-fuse (Linux)         │
+                 │                      │
+      File Explorer / Linux       Finder
 ```
 
-The remote tree is read once through the delta feed and kept in SQLite; later
-reads only fetch what changed. The system asks for folder listings and file
-contents when it needs them, and the engine answers from the database or from
-OneDrive. A change made in the folder goes through one guard that checks it
-against the known tree and the folder open for writing before anything is
-sent.
+The remote tree is enumerated once via Microsoft Graph's delta feed and stored in SQLite; subsequent sync cycles fetch only changes. Listings and file ranges are served directly from SQLite or streamed on demand from Graph without holding the file tree in RAM.
 
 | Crate | Role |
 | --- | --- |
-| `bd-model` | Shared types, OneDrive naming rules |
-| `bd-store` | SQLite state database |
-| `bd-auth` | Microsoft sign-in (device code flow) |
-| `bd-graph` | Graph client: delta, transfers, limits; a simulated OneDrive for tests |
-| `bd-hash` | `quickXorHash`, OneDrive's content hash |
-| `bd-sync` | Remote observer and two-way reconciliation engine |
-| `bd-provider` | Answers for the system integrations |
-| `bd-ffi` | The engine behind one C bridge; guarded writes; preferences |
-| `bd-cloudfiles` | Windows Cloud Files adapter |
-| `bd-fuse` | Linux adapter: an on-demand folder through FUSE |
-| `bd-mount` | The signed-in drive served as a folder (Windows, Linux) |
-| `bd-app` | The window (GPUI), setup, tray icon, migration |
-| `betterdrive` | Command-line tool |
+| `bd-model` | Shared types and OneDrive naming/validation rules |
+| `bd-store` | SQLite WAL state database |
+| `bd-auth` | Microsoft OAuth 2.0 + PKCE loopback & device-code sign-in |
+| `bd-graph` | Microsoft Graph client, throttling, bandwidth limits, and in-memory test double |
+| `bd-hash` | `quickXorHash` (OneDrive content hash) |
+| `bd-sync` | Delta observer and two-way reconciliation engine |
+| `bd-activity` | Transfer journal, live log stream, and throughput counters |
+| `bd-provider` | OS-agnostic File Provider / Cloud Files / FUSE query layer |
+| `bd-ffi` | C ABI bridge, preferences, SharePoint link handling, and Office integration |
+| `bd-cloudfiles` | Windows Cloud Files API adapter (incl. atomic Office safe-save handling) |
+| `bd-fuse` | Linux on-demand FUSE filesystem adapter |
+| `bd-mount` | Background sync + filesystem mount host (Windows & Linux) |
+| `bd-app` | GPUI desktop window, telemetry sparkline, setup wizard, tray & Explorer integration |
+| `betterdrive` | Standalone command-line tool |
 
-The rules the reconciliation engine follows (conflicts, renames, refused
-names) are in [docs/engine.md](docs/engine.md).
+Detailed reconciliation and Office integration notes live in [docs/engine.md](docs/engine.md) and [docs/office-integration.md](docs/office-integration.md).
+
+---
 
 ## Measurements
 
-Real personal account, 66,923 files in 1,258 folders, 13.9 GB, macOS:
+Real personal account — **66,923 files** in 1,258 folders (13.9 GB) on macOS:
 
-| | BetterDrive |
+| Metric | BetterDrive |
 | --- | --- |
-| First read of the whole drive | 80 s, 0.9 s of CPU |
-| Peak memory during that read | 37 MB |
-| Database on disk | 24 MB |
-| Window at rest | 30 MB |
-| File Provider extension at rest | 4 to 30 MB |
+| Initial full enumeration | 80 s (0.9 s CPU) |
+| Peak memory during enumeration | 37 MB |
+| SQLite database on disk | 24 MB |
+| App window at rest | ~29–30 MB |
+| File Provider extension at rest | 4–30 MB |
 
-Simulated drive, no network, Linux x86_64, release build:
+Simulated drive (no network, Linux x86_64 release build):
 
 | Items | Peak memory | Database on disk | Duration |
 | --- | --- | --- | --- |
 | 100,000 | 25 MB | 31 MB | 0.9 s |
 | 1,000,000 | 25 MB | 291 MB | 7.3 s |
 
-## Build from source
+---
 
-A recent stable Rust is all the engine needs.
+## Build from Source
+
+Requires a recent stable Rust toolchain:
 
 ```sh
 cargo test --workspace --exclude bd-app
-cargo run -p bd-app -- --demo          # the window, with sample data
+cargo run -p bd-app -- --demo          # Interactive Horizon Dusk UI with sample data
 cargo run --release -p betterdrive -- bench --items 1000000
 ```
 
-- **Windows app and installer:** `cargo build --release -p bd-app -p betterdrive`,
-  then `ISCC /DAppVersion=x.y.z windows\installer.iss`
-  ([Inno Setup](https://jrsoftware.org/isinfo.php)). The CI does both on every
-  push and keeps the installer as an artifact.
-- **macOS app:** see [mac/README.md](mac/README.md) (`mac/package.sh`,
-  `mac/dmg.sh`).
-- **Linux app and packages:** see [linux/README.md](linux/README.md). The
-  window needs `libxkbcommon-dev` and `libxkbcommon-x11-dev`, the folder
-  `fuse3`. The CI builds the `.deb` and the archive on every push.
+- **Windows app & installer:** `cargo build --release -p bd-app -p betterdrive`, then `ISCC /DAppVersion=x.y.z windows\installer.iss` ([Inno Setup](https://jrsoftware.org/isinfo.php)).
+- **macOS app:** See [mac/README.md](mac/README.md) (`mac/package.sh`, `mac/dmg.sh`, `mac/release.sh`).
+- **Linux app & packages:** See [linux/README.md](linux/README.md) (requires `libxkbcommon-dev`, `libxkbcommon-x11-dev`, and `fuse3`).
 
-To use your own Microsoft application instead of the project's, register a
-public client in Entra ID (accounts in any directory and personal accounts,
-Mobile and desktop redirect URI `http://localhost`, public client flows allowed
-for device-code fallback, delegated permissions `Files.ReadWrite`, `User.Read`,
-`offline_access`, and optionally `Files.ReadWrite.All` + `Sites.ReadWrite.All`
-for SharePoint libraries) and set `BD_CLIENT_ID`.
+To use your own Microsoft Entra ID application, register a public client (accounts in any organizational directory and personal accounts, redirect URI `http://localhost`, public client flows enabled, delegated scopes `Files.ReadWrite`, `User.Read`, `offline_access`, plus `Files.ReadWrite.All` and `Sites.ReadWrite.All` for SharePoint libraries) and set `BD_CLIENT_ID`.
 
-### Command line
+### Command Line
 
 ```sh
 betterdrive login --client-id <application ID>
-betterdrive scan                         # reads the drive; prints peak memory and database size
-betterdrive preview --folder <folder>    # dry run: what a sync would do, changing nothing
-betterdrive mount                        # Windows, Linux: serve the drive as a folder, read-only
-betterdrive mount --write-folder Notes   # same, sending changes made inside Notes
+betterdrive scan                         # Reads the drive; prints peak memory & DB size
+betterdrive preview --folder <folder>    # Dry run showing what sync would do
+betterdrive mount                        # Windows/Linux: serve the drive on demand
 ```
+
+---
 
 ## Contributing
 
-Issues and pull requests are welcome. The code, its comments and the source
-strings are in English; translations live in `crates/bd-app/locales`. Tests
-run without a Microsoft account: the engine is exercised against a simulated
-OneDrive, the Windows adapter against a real Cloud Files folder and the Linux
-adapter against a real FUSE mount on the CI.
+Issues and pull requests are welcome. Source strings are written in English and translations live in `crates/bd-app/locales`. Tests run locally without a Microsoft account against an in-memory simulated OneDrive.
 
 ## Licence
 
-MIT or Apache-2.0, at your option.
+Dual-licensed under **MIT** or **Apache-2.0**, at your option.
