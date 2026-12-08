@@ -2644,12 +2644,13 @@ impl MainView {
         };
         sections.extend(refusals.map(IntoElement::into_any_element));
 
-        // Compact 2-column Storage strip: Cloud storage (Horizon Indigo) | Local device usage (Orchid Rose).
+        // Compact 2-column Storage strip (stacks cleanly on narrow windows):
+        // Cloud storage (Horizon Indigo) | Local device usage (Orchid Rose).
         {
             let has_cloud = account_info.quota_total > 0;
             let show_disk = folder_enabled == Some(true) || matches!(disk_usage, DiskUsage::Ready { .. });
             if has_cloud || show_disk {
-                let mut strip = h_flex()
+                let mut strip = if layout.compact { v_flex() } else { h_flex() }
                     .rounded(px(12.))
                     .border_1()
                     .border_color(palette.border)
@@ -2668,23 +2669,29 @@ impl MainView {
                     let cloud_col = v_flex()
                         .flex_1()
                         .min_w_0()
+                        .overflow_hidden()
                         .px_4()
                         .py_3()
                         .gap_2()
                         .child(
                             h_flex()
+                                .min_w_0()
                                 .items_center()
                                 .justify_between()
                                 .gap_2()
                                 .child(
                                     div()
+                                        .flex_1()
+                                        .min_w_0()
                                         .text_xs()
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(palette.muted)
+                                        .truncate()
                                         .child(text(t!("storage.cloud_short"))),
                                 )
                                 .child(
                                     h_flex()
+                                        .flex_none()
                                         .gap_1p5()
                                         .items_center()
                                         .child(
@@ -2727,7 +2734,12 @@ impl MainView {
                 }
 
                 if has_cloud && show_disk {
-                    strip = strip.child(div().w(px(1.)).self_stretch().bg(palette.border_subtle));
+                    let sep = if layout.compact {
+                        div().h(px(1.)).w_full().bg(palette.border_subtle)
+                    } else {
+                        div().w(px(1.)).self_stretch().bg(palette.border_subtle)
+                    };
+                    strip = strip.child(sep);
                 }
 
                 if show_disk {
@@ -2747,24 +2759,29 @@ impl MainView {
                                 window,
                                 cx,
                             );
-                            let saved_hint: Option<SharedString> = (account_info.quota_used > bytes && bytes > 0)
-                                .then(|| {
-                                    let saved = human_size(account_info.quota_used.saturating_sub(bytes));
-                                    format!("· {}", t!("storage.disk_saved", saved = saved)).into()
-                                });
+                            let sub_hint: Option<SharedString> = if bytes == 0 {
+                                Some(format!("· {}", t!("storage.disk_online_short")).into())
+                            } else if account_info.quota_used > bytes {
+                                let saved = human_size(account_info.quota_used.saturating_sub(bytes));
+                                Some(format!("· {}", t!("storage.disk_saved", saved = saved)).into())
+                            } else {
+                                None
+                            };
                             let value_label: SharedString = if bytes == 0 {
-                                text(t!("storage.disk_online_only"))
+                                human_size(0).into()
                             } else {
                                 format!("{} ({})", human_size(bytes), group_thousands(files)).into()
                             };
                             v_flex()
                                 .flex_1()
                                 .min_w_0()
+                                .overflow_hidden()
                                 .px_4()
                                 .py_3()
                                 .gap_2()
                                 .child(
                                     h_flex()
+                                        .min_w_0()
                                         .items_center()
                                         .justify_between()
                                         .gap_2()
@@ -2772,19 +2789,23 @@ impl MainView {
                                             h_flex()
                                                 .flex_1()
                                                 .min_w_0()
+                                                .overflow_hidden()
                                                 .gap_1p5()
                                                 .items_baseline()
                                                 .child(
                                                     div()
+                                                        .flex_none()
                                                         .text_xs()
                                                         .font_weight(FontWeight::MEDIUM)
                                                         .text_color(palette.muted)
                                                         .whitespace_nowrap()
                                                         .child(text(t!("storage.local_short"))),
                                                 )
-                                                .when_some(saved_hint, |row, hint| {
+                                                .when_some(sub_hint, |row, hint| {
                                                     row.child(
                                                         div()
+                                                            .flex_1()
+                                                            .min_w_0()
                                                             .text_size(px(11.))
                                                             .text_color(palette.muted.opacity(0.8))
                                                             .truncate()
@@ -2827,23 +2848,30 @@ impl MainView {
                         DiskUsage::Idle | DiskUsage::Loading => v_flex()
                             .flex_1()
                             .min_w_0()
+                            .overflow_hidden()
                             .px_4()
                             .py_3()
                             .gap_2()
                             .child(
                                 h_flex()
+                                    .min_w_0()
                                     .items_center()
                                     .justify_between()
                                     .gap_2()
                                     .child(
                                         div()
+                                            .flex_none()
                                             .text_xs()
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(palette.muted)
+                                            .whitespace_nowrap()
                                             .child(text(t!("storage.local_short"))),
                                     )
                                     .child(
                                         div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .text_right()
                                             .text_xs()
                                             .text_color(palette.muted)
                                             .truncate()

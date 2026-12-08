@@ -32,7 +32,7 @@ bd-provider = { path = "crates/bd-provider" }
 
 [profile.release]
 lto = "thin"
-codegen-units = 1
+codegen-units = 4
 strip = true
 
 # Dependencies are optimised for size (the GPUI window is most of the app's

@@ -6,6 +6,7 @@ on:
     # A version tag also prepares the release (see the `release` job).
     tags: ["v*"]
   pull_request:
+  workflow_dispatch:
 
 concurrency:
   group: ci-${{ github.ref }}
@@ -96,9 +97,10 @@ jobs:
             target/release/betterdrive.exe
           if-no-files-found: ignore
 
-  # Windows on ARM builds after Windows x64 so x64 always takes runner priority.
+  # Windows on ARM runs in parallel with Windows x64 on release tags and manual dispatches
+  # (skipping regular branch pushes so daily CI stays fast and free of runner contention).
   windows-arm64:
-    needs: [windows-x64]
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4

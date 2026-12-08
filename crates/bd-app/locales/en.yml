@@ -217,6 +217,7 @@ storage:
   disk_files_one: "1 file downloaded"
   disk_files_many: "%{count} files downloaded"
   disk_online_only: "All files are online-only"
+  disk_online_short: "Online-only"
   disk_saved: "%{saved} saved online-only"
   disk_calculating: "Calculating disk usage…"
   disk_refresh: "Recalculate disk usage"

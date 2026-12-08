@@ -217,6 +217,7 @@ storage:
   disk_files_one: "1 fichier téléchargé"
   disk_files_many: "%{count} fichiers téléchargés"
   disk_online_only: "Tous les fichiers sont en ligne uniquement"
+  disk_online_short: "En ligne"
   disk_saved: "%{saved} économisés en ligne uniquement"
   disk_calculating: "Calcul de l’espace disque…"
   disk_refresh: "Recalculer l’espace disque"
