@@ -684,6 +684,40 @@ impl PROPVARIANT {
         }
     }
 
+    fn from_bool(val: bool) -> Self {
+        Self {
+            vt: 11, // VT_BOOL
+            reserved1: 0,
+            reserved2: 0,
+            reserved3: 0,
+            data1: if val { 0xFFFF } else { 0 },
+            data2: 0,
+        }
+    }
+
+    fn from_u64(val: u64) -> Self {
+        Self::from_64bit(21, val) // VT_UI8
+    }
+
+    fn from_filetime(ft: u64) -> Self {
+        Self::from_64bit(64, ft) // VT_FILETIME
+    }
+
+    fn from_64bit(vt: u16, val: u64) -> Self {
+        #[cfg(target_pointer_width = "64")]
+        let (data1, data2) = (val as usize, 0);
+        #[cfg(target_pointer_width = "32")]
+        let (data1, data2) = ((val & 0xFFFF_FFFF) as usize, (val >> 32) as usize);
+        Self {
+            vt,
+            reserved1: 0,
+            reserved2: 0,
+            reserved3: 0,
+            data1,
+            data2,
+        }
+    }
+
     fn from_bytes(bytes: &[u8]) -> Self {
         Self {
             vt: 0x1000 | 17, // VT_VECTOR | VT_UI1
@@ -708,6 +742,8 @@ const IID_IPROPERTY_STORE: GUID = GUID::from_u128(0x886D8EEB_8CF2_4446_8D02_CDBA
 
 const FMTID_STORAGE_PROVIDER_1: GUID = GUID::from_u128(0xB2F9B9D6_FEC4_4DD5_94D7_8957488C807B);
 const FMTID_STORAGE_PROVIDER_2: GUID = GUID::from_u128(0xFCEFF153_E839_4CF3_A9E7_EA22832094B8);
+const FMTID_SHELL_PARSING: GUID = GUID::from_u128(0x28636AA6_953D_11D2_B5D6_00C04FD918D0);
+const FMTID_OD_HANDSHAKE: GUID = GUID::from_u128(0x5B72E028_5CD4_4425_BD1D_8CA8B6E720D3);
 
 const PKEY_FILE_IDENTIFIER: PROPERTYKEY = PROPERTYKEY {
     fmtid: FMTID_STORAGE_PROVIDER_1,
@@ -717,6 +753,10 @@ const PKEY_FILE_CHECKSUM: PROPERTYKEY = PROPERTYKEY {
     fmtid: FMTID_STORAGE_PROVIDER_1,
     pid: 5,
 };
+const PKEY_FILE_VERSION_BLOB: PROPERTYKEY = PROPERTYKEY {
+    fmtid: FMTID_STORAGE_PROVIDER_1,
+    pid: 6,
+};
 const PKEY_FILE_FLAGS: PROPERTYKEY = PROPERTYKEY {
     fmtid: FMTID_STORAGE_PROVIDER_1,
     pid: 8,
@@ -724,6 +764,71 @@ const PKEY_FILE_FLAGS: PROPERTYKEY = PROPERTYKEY {
 const PKEY_FILE_REMOTE_URI: PROPERTYKEY = PROPERTYKEY {
     fmtid: FMTID_STORAGE_PROVIDER_2,
     pid: 112,
+};
+const PKEY_PARSING_PATH: PROPERTYKEY = PROPERTYKEY {
+    fmtid: FMTID_SHELL_PARSING,
+    pid: 30,
+};
+// OneDrive first-party FileCoAuth PKEYs confirmed via live probe of `FileCoAuth.exe` 26.213.1101:
+const PKEY_OD_APP_INFO_JSON: PROPERTYKEY = PROPERTYKEY {
+    fmtid: FMTID_OD_HANDSHAKE,
+    pid: 1,
+};
+const PKEY_OD_PROTOCOL_FLAG: PROPERTYKEY = PROPERTYKEY {
+    fmtid: FMTID_OD_HANDSHAKE,
+    pid: 2,
+};
+const PKEY_OD_HASH_AUX_1: PROPERTYKEY = PROPERTYKEY {
+    fmtid: GUID::from_u128(0xA8D2AC82_B4D2_4D60_98A8_AC9B00FBD6FC),
+    pid: 1,
+};
+const PKEY_OD_HASH_AUX_2: PROPERTYKEY = PROPERTYKEY {
+    fmtid: GUID::from_u128(0xB9285BE3_CA48_45AD_A704_EE1BE2F676EB),
+    pid: 1,
+};
+const PKEY_OD_BOOL_1: PROPERTYKEY = PROPERTYKEY {
+    fmtid: GUID::from_u128(0xD774C16C_8EB7_4A9F_A197_701002F8219F),
+    pid: 1,
+};
+const PKEY_OD_BOOL_2: PROPERTYKEY = PROPERTYKEY {
+    fmtid: GUID::from_u128(0x84B7C5B5_123B_4A78_852D_C10184221311),
+    pid: 1,
+};
+const PKEY_OD_BOOL_3: PROPERTYKEY = PROPERTYKEY {
+    fmtid: GUID::from_u128(0x2F238CF3_64DB_469F_92F9_8D27DE06CE76),
+    pid: 1,
+};
+const PKEY_OD_SYNC_STATE: PROPERTYKEY = PROPERTYKEY {
+    fmtid: GUID::from_u128(0x423D1B42_350D_4EF9_BAAC_EAD8B8BD1D81),
+    pid: 1,
+};
+const PKEY_OD_CAPABILITIES: PROPERTYKEY = PROPERTYKEY {
+    fmtid: GUID::from_u128(0x6082746C_9097_4A48_9775_6305CFD24ABE),
+    pid: 1,
+};
+const PKEY_OD_FILE_GUID_VER: PROPERTYKEY = PROPERTYKEY {
+    fmtid: GUID::from_u128(0x485FCA84_ED66_4761_BE8C_AA361750A450),
+    pid: 1,
+};
+const PKEY_OD_LAST_WRITE_FT: PROPERTYKEY = PROPERTYKEY {
+    fmtid: GUID::from_u128(0x58D1A70F_14A7_41AE_BFC5_75E9AD92B38B),
+    pid: 1,
+};
+const PKEY_OD_FILE_SIZE: PROPERTYKEY = PROPERTYKEY {
+    fmtid: GUID::from_u128(0x3655E475_24A7_434B_85D9_5C4DCABF16A7),
+    pid: 1,
+};
+const PKEY_OD_EMPTY_STR_1: PROPERTYKEY = PROPERTYKEY {
+    fmtid: GUID::from_u128(0xD4D0EE20_BE44_4E86_AD1D_5AF1C47817CB),
+    pid: 1,
+};
+const PKEY_OD_ACCOUNT_CID: PROPERTYKEY = PROPERTYKEY {
+    fmtid: GUID::from_u128(0x95EF34FA_6E53_4D1C_9AFE_50AE76887253),
+    pid: 3,
+};
+const PKEY_OD_EMPTY_STR_2: PROPERTYKEY = PROPERTYKEY {
+    fmtid: GUID::from_u128(0x8A257434_D20D_4E35_8E7F_E9F5A7139F56),
+    pid: 3,
 };
 
 const S_OK: i32 = 0;
@@ -882,7 +987,6 @@ unsafe extern "system" fn ph_query_interface(
         *ppv = this;
         S_OK
     } else {
-        com_log(&format!("PropertyHandler::QI -> E_NOINTERFACE {}", iid.format()));
         E_NOINTERFACE
     }
 }
@@ -956,11 +1060,95 @@ unsafe extern "system" fn ph_retrieve_properties(
             let pv = PROPVARIANT::from_lpwstr(&w);
             let _ = (ps_vtbl.set_value)(store, key, &pv);
             summary.push(format!("FileId={}", obj.props.file_identifier));
+        } else if *key == PKEY_FILE_VERSION_BLOB {
+            // 75-byte binary file version / waterline blob matching `FileCoAuth.exe`:
+            // 16-byte GUID + version marker + zero padding.
+            let mut blob = [0u8; 75];
+            blob[..16].copy_from_slice(&crate::office_integration::core::file_guid_bytes(
+                &obj.props.file_identifier,
+            ));
+            let ver = obj.props.etag_version.max(1) as u32;
+            blob[16] = 0x05;
+            blob[17..21].copy_from_slice(&ver.to_le_bytes());
+            let pv = PROPVARIANT::from_bytes(&blob);
+            let _ = (ps_vtbl.set_value)(store, key, &pv);
+            summary.push("VerBlob(75B)".into());
         } else if *key == PKEY_FILE_FLAGS {
             let flags = u32::from(obj.props.supports_coauth);
             let pv = PROPVARIANT::from_u32(flags);
             let _ = (ps_vtbl.set_value)(store, key, &pv);
             summary.push(format!("Flags=0x{flags:x}"));
+        } else if *key == PKEY_PARSING_PATH && !obj.props.local_path.is_empty() {
+            let w = wide(&obj.props.local_path);
+            let pv = PROPVARIANT::from_lpwstr(&w);
+            let _ = (ps_vtbl.set_value)(store, key, &pv);
+            summary.push("ParsingPath".into());
+        } else if *key == PKEY_OD_PROTOCOL_FLAG {
+            let pv = PROPVARIANT::from_u32(1);
+            let _ = (ps_vtbl.set_value)(store, key, &pv);
+            summary.push("OdProto=1".into());
+        } else if *key == PKEY_OD_APP_INFO_JSON {
+            let inst_type = if obj.props.library_type.is_empty() {
+                "mysite"
+            } else {
+                obj.props.library_type.as_str()
+            };
+            let dev_id = crate::office_integration::core::deterministic_uuid("betterdrive-device-id");
+            let orig_id = crate::office_integration::core::deterministic_uuid(&format!("orig:{}", obj.props.cid));
+            let office_orig_id =
+                crate::office_integration::core::deterministic_uuid(&format!("office-orig:{}", obj.props.cid));
+            let json = format!(
+                "{{\"app_binary_version\" : \"26.213.1101.0009\",\"app_name\" : \"onedrive.exe\",\"app_protocol_version\" : 10,\"reserved-OfficeOriginatorId\" : \"{{{office_orig_id}}}\",\"reserved-deviceid\" : \"{{{dev_id}}}\",\"reserved-instancetype\" : \"{inst_type}\",\"reserved-isOfflineHandler\" : 1,\"reserved-ocsramp\" : 1,\"reserved-originatorid\" : \"{{{orig_id}}}\"}}"
+            );
+            let w = wide(&json);
+            let pv = PROPVARIANT::from_lpwstr(&w);
+            let _ = (ps_vtbl.set_value)(store, key, &pv);
+            summary.push(format!("OdJson({inst_type})"));
+        } else if *key == PKEY_OD_HASH_AUX_1 || *key == PKEY_OD_HASH_AUX_2 {
+            let zeros = [0u8; 20];
+            let pv = PROPVARIANT::from_bytes(&zeros);
+            let _ = (ps_vtbl.set_value)(store, key, &pv);
+            summary.push("AuxHash(20B)".into());
+        } else if *key == PKEY_OD_BOOL_1 || *key == PKEY_OD_BOOL_2 || *key == PKEY_OD_BOOL_3 {
+            let pv = PROPVARIANT::from_bool(false);
+            let _ = (ps_vtbl.set_value)(store, key, &pv);
+            summary.push("Bool=false".into());
+        } else if *key == PKEY_OD_SYNC_STATE {
+            let pv = PROPVARIANT::from_u32(1);
+            let _ = (ps_vtbl.set_value)(store, key, &pv);
+            summary.push("SyncState=1".into());
+        } else if *key == PKEY_OD_CAPABILITIES {
+            let pv = PROPVARIANT::from_u32(7);
+            let _ = (ps_vtbl.set_value)(store, key, &pv);
+            summary.push("Caps=7".into());
+        } else if *key == PKEY_OD_FILE_GUID_VER {
+            let mut blob = [0u8; 24];
+            blob[..16].copy_from_slice(&crate::office_integration::core::file_guid_bytes(
+                &obj.props.file_identifier,
+            ));
+            let ui_ver = obj.props.etag_version.max(1).saturating_mul(512);
+            blob[16..24].copy_from_slice(&ui_ver.to_le_bytes());
+            let pv = PROPVARIANT::from_bytes(&blob);
+            let _ = (ps_vtbl.set_value)(store, key, &pv);
+            summary.push(format!("GuidVer(24B,v={})", obj.props.etag_version));
+        } else if *key == PKEY_OD_LAST_WRITE_FT && obj.props.last_write_filetime > 0 {
+            let pv = PROPVARIANT::from_filetime(obj.props.last_write_filetime);
+            let _ = (ps_vtbl.set_value)(store, key, &pv);
+            summary.push(format!("FT={}", obj.props.last_write_filetime));
+        } else if *key == PKEY_OD_FILE_SIZE {
+            let pv = PROPVARIANT::from_u64(obj.props.file_size);
+            let _ = (ps_vtbl.set_value)(store, key, &pv);
+            summary.push(format!("Size={}", obj.props.file_size));
+        } else if *key == PKEY_OD_ACCOUNT_CID && !obj.props.cid.is_empty() {
+            let w = wide(&obj.props.cid);
+            let pv = PROPVARIANT::from_lpwstr(&w);
+            let _ = (ps_vtbl.set_value)(store, key, &pv);
+            summary.push(format!("Cid={}", obj.props.cid));
+        } else if *key == PKEY_OD_EMPTY_STR_1 || *key == PKEY_OD_EMPTY_STR_2 {
+            let w = wide("");
+            let pv = PROPVARIANT::from_lpwstr(&w);
+            let _ = (ps_vtbl.set_value)(store, key, &pv);
+            summary.push("EmptyStr".into());
         } else {
             let empty = PROPVARIANT::empty();
             let _ = (ps_vtbl.set_value)(store, key, &empty);
@@ -975,6 +1163,7 @@ unsafe extern "system" fn ph_retrieve_properties(
 
 unsafe extern "system" fn ph_save_properties(_this: *mut c_void, _store: *mut c_void) -> i32 {
     touch_activity();
+    com_log("SaveProperties called => S_OK");
     S_OK
 }
 
@@ -1031,7 +1220,6 @@ unsafe extern "system" fn h_query_interface(
         *ppv = this;
         S_OK
     } else {
-        com_log(&format!("Handler::QI -> E_NOINTERFACE {}", iid.format()));
         E_NOINTERFACE
     }
 }

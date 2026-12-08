@@ -3,6 +3,12 @@
 What changed in each version of BetterDrive. The release notes on GitHub are
 taken from this file.
 
+## [0.3.19]
+
+### Fixed
+- **Full 27-property `FileCoAuth` COM parity for Windows Office AutoSave**:
+  - Implements all 27 first-party OneDrive `IStorageProviderPropertyHandler::RetrieveProperties` keys queried by Microsoft Office (`PKEY_ParsingPath`, OneDrive CoAuth protocol handshake JSON with `app_protocol_version: 10` & `reserved-isOfflineHandler: 1`, 75-byte file version waterline blob, 24-byte SharePoint file GUID + version, `VT_FILETIME` last-write timestamp, `VT_UI8` file size, sync state & capability flags, auxiliary hash slots, and account CID).
+
 ## [0.3.18]
 
 ### Added

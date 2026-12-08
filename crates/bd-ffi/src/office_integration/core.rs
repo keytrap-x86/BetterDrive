@@ -108,6 +108,24 @@ pub struct OfficeFileProps {
     pub supports_coauth: bool,
     pub sync_client_id: String,
     pub session_id: String,
+    /// Exact local filesystem path (`PKEY_ParsingPath`).
+    #[serde(default)]
+    pub local_path: String,
+    /// File size in bytes (`VT_UI8`).
+    #[serde(default)]
+    pub file_size: u64,
+    /// Windows `FILETIME` (100-ns ticks since 1601-01-01 UTC) of last write (`VT_FILETIME`).
+    #[serde(default)]
+    pub last_write_filetime: u64,
+    /// OneDrive instance type (`"mysite"`, `"teamsite"`, or `"personal"`).
+    #[serde(default)]
+    pub library_type: String,
+    /// Numeric version extracted from SharePoint/OneDrive `eTag` (`"{guid},<ver>"`).
+    #[serde(default)]
+    pub etag_version: u64,
+    /// Account/user CID GUID string.
+    #[serde(default)]
+    pub cid: String,
 }
 
 impl OfficeFileProps {
@@ -333,6 +351,56 @@ pub fn extract_file_identifier(row: &RemoteRow) -> String {
         }
     }
     row.id.clone()
+}
+
+/// Extracts the trailing numeric version from a SharePoint/OneDrive `eTag`
+/// such as `"{c24f0b0e-5dcb-4eb6-8946-8f30f7604d5d},5"` → `5`.
+pub fn extract_etag_version(etag: Option<&str>) -> u64 {
+    let Some(raw) = etag else {
+        return 1;
+    };
+    let trimmed = raw.trim().trim_matches('"');
+    trimmed
+        .rsplit_once(',')
+        .and_then(|(_, tail)| tail.trim().parse::<u64>().ok())
+        .filter(|&v| v > 0)
+        .unwrap_or(1)
+}
+
+/// Converts a 32-char hex GUID (`c24f0b0e5dcb4eb689468f30f7604d5d`) into its
+/// 16-byte Windows mixed-endian `GUID` representation, falling back to a
+/// deterministic SHA-256 hash when `id` is not a 32-char hex GUID.
+pub fn file_guid_bytes(id: &str) -> [u8; 16] {
+    let hex: String = id.chars().filter(|c| c.is_ascii_hexdigit()).collect();
+    if hex.len() == 32 {
+        let mut raw = [0u8; 16];
+        for (i, slot) in raw.iter_mut().enumerate() {
+            let hi = hex_nibble(hex.as_bytes()[i * 2]).unwrap_or(0);
+            let lo = hex_nibble(hex.as_bytes()[i * 2 + 1]).unwrap_or(0);
+            *slot = (hi << 4) | lo;
+        }
+        // Windows GUID binary layout: data1 (LE u32), data2 (LE u16), data3 (LE u16), data4 (BE [u8;8]).
+        let mut out = [0u8; 16];
+        out[0..4].copy_from_slice(&u32::from_be_bytes([raw[0], raw[1], raw[2], raw[3]]).to_le_bytes());
+        out[4..6].copy_from_slice(&u16::from_be_bytes([raw[4], raw[5]]).to_le_bytes());
+        out[6..8].copy_from_slice(&u16::from_be_bytes([raw[6], raw[7]]).to_le_bytes());
+        out[8..16].copy_from_slice(&raw[8..16]);
+        return out;
+    }
+    let digest = Sha256::digest(id.as_bytes());
+    let mut out = [0u8; 16];
+    out.copy_from_slice(&digest[..16]);
+    out
+}
+
+/// Formats a deterministic lowercase UUID (`xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx`) from `seed`.
+pub fn deterministic_uuid(seed: &str) -> String {
+    let d = Sha256::digest(seed.as_bytes());
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        d[0], d[1], d[2], d[3], d[4], d[5], (d[6] & 0x0f) | 0x40, d[7], (d[8] & 0x3f) | 0x80, d[9],
+        d[10], d[11], d[12], d[13], d[14], d[15],
+    )
 }
 
 /// Last known synced hash of a file on disk, updated after download or upload.
@@ -783,8 +851,32 @@ impl OfficeCore {
             None => return Ok(None),
         };
         let file_identifier = extract_file_identifier(row);
+        let etag_version = extract_etag_version(row.etag.as_deref());
         let supports_coauth = !row.read_only && is_coauth_supported_filename(&row.name);
         let session_id = self.next_session_id();
+        let (local_path_str, file_size, last_write_filetime) = match local_path {
+            Some(p) => {
+                let meta = std::fs::metadata(p).ok();
+                let size = meta.as_ref().map_or(row.size, std::fs::Metadata::len);
+                let ft = meta
+                    .as_ref()
+                    .map(filetime_from_meta)
+                    .filter(|&v| v > 0)
+                    .unwrap_or(0);
+                let cleaned = p
+                    .to_string_lossy()
+                    .strip_prefix(r"\\?\")
+                    .map_or_else(|| p.to_string_lossy().into_owned(), str::to_owned);
+                (cleaned, size, ft)
+            }
+            None => (String::new(), row.size, 0),
+        };
+        let cid = root
+            .cid
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| deterministic_uuid(&format!("cid:{}", root.wopi_user_id)));
         let props = OfficeFileProps {
             remote_uri,
             file_identifier,
@@ -795,6 +887,12 @@ impl OfficeCore {
             supports_coauth,
             sync_client_id: self.sync_client_id.clone(),
             session_id,
+            local_path: local_path_str,
+            file_size,
+            last_write_filetime,
+            library_type: root.library_type.clone(),
+            etag_version,
+            cid,
         };
         Ok(props.is_ready_for_windows().then_some(props))
     }
@@ -913,6 +1011,27 @@ fn mtime_ns(meta: &std::fs::Metadata) -> i64 {
         .ok()
         .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
         .map_or(0, |d| d.as_nanos().min(i64::MAX as u128) as i64)
+}
+
+/// Converts `Metadata` last-write time to a Windows `FILETIME` (100-ns ticks since 1601-01-01 UTC).
+fn filetime_from_meta(meta: &std::fs::Metadata) -> u64 {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt as _;
+        meta.last_write_time()
+    }
+    #[cfg(not(windows))]
+    {
+        const EPOCH_DIFF_SECS: u64 = 11_644_473_600;
+        meta.modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map_or(0, |d| {
+                (d.as_secs().saturating_add(EPOCH_DIFF_SECS))
+                    .saturating_mul(10_000_000)
+                    .saturating_add(u64::from(d.subsec_nanos() / 100))
+            })
+    }
 }
 
 fn load_hash_map(data_dir: &Path) -> HashMap<String, SyncedFileHash> {
@@ -1167,5 +1286,21 @@ mod tests {
             Some("ms-excel:ofe|u|https://contoso.sharepoint.com/sites/Team/Documents%20partages/Cong%C3%A9s.xlsx"),
         );
         assert_eq!(build_office_open_uri("http://insecure/a.docx", "a.docx"), None);
+    }
+
+    #[test]
+    fn encodes_file_guid_and_etag_version_matching_filecoauth() {
+        let guid = file_guid_bytes("c24f0b0e5dcb4eb689468f30f7604d5d");
+        assert_eq!(
+            guid,
+            [
+                0x0E, 0x0B, 0x4F, 0xC2, 0xCB, 0x5D, 0xB6, 0x4E, 0x89, 0x46, 0x8F, 0x30, 0xF7, 0x60, 0x4D, 0x5D,
+            ]
+        );
+        assert_eq!(
+            extract_etag_version(Some("\"{C24F0B0E-5DCB-4EB6-8946-8F30F7604D5D},10\"")),
+            10
+        );
+        assert_eq!(extract_etag_version(None), 1);
     }
 }
