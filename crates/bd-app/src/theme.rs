@@ -1,5 +1,6 @@
-//! BetterDrive visual foundation: bundled IBM Plex typography, glacial-slate
-//! light/dark color tokens, and synchronized `gpui-component` theme overrides.
+//! BetterDrive visual foundation: bundled IBM Plex typography, Horizon Dusk
+//! light/dark color tokens (Indigo, Orchid Rose, Warm Apricot on calm twilight
+//! neutrals), and synchronized `gpui-component` theme overrides.
 
 use std::borrow::Cow;
 
@@ -29,8 +30,8 @@ pub fn register_fonts(cx: &App) {
 
 /// Semantic visual tokens shared across every view and custom primitive.
 ///
-/// Mirrors the exact Light/Dark palette written into `gpui-component`'s global
-/// [`Theme`] by [`apply_theme`], guaranteeing consistent contrast, hover fills,
+/// Mirrors the exact Horizon Dusk Light/Dark palette written into `gpui-component`'s
+/// global [`Theme`] by [`apply_theme`], guaranteeing consistent contrast, hover fills,
 /// and elevation across native `gpui-component` widgets and custom layouts.
 #[derive(Clone, Copy)]
 pub struct Tokens {
@@ -63,7 +64,7 @@ pub struct Tokens {
     pub muted: Hsla,
     /// Neutral icon ink.
     pub icon: Hsla,
-    /// Brand cobalt-sky accent.
+    /// Horizon Dusk primary Indigo accent.
     pub primary: Hsla,
     /// Soft brand tint for active nav items and active filter toggles.
     pub primary_soft: Hsla,
@@ -73,6 +74,10 @@ pub struct Tokens {
     pub active_text: Hsla,
     /// Keyboard focus ring color.
     pub ring: Hsla,
+    /// Horizon Dusk secondary Orchid Rose accent (local storage bar, CPU sparkline).
+    pub orchid: Hsla,
+    /// Horizon Dusk tertiary Warm Apricot accent (network sparkline).
+    pub apricot: Hsla,
     /// Semantic status colors.
     pub success: Hsla,
     pub warning: Hsla,
@@ -88,25 +93,27 @@ impl Tokens {
         if dark {
             Self {
                 dark: true,
-                canvas: rgb(0x0E1117).into(),
-                sidebar: rgb(0x12161F).into(),
-                surface: rgb(0x171C26).into(),
-                surface_subtle: rgb(0x1F2633).into(),
-                segment_track: rgb(0x141923).into(),
-                row_hover: rgb(0x212938).into(),
-                hover_subtle: rgb(0x263042).into(),
-                active_subtle: rgb(0x2F3B52).into(),
-                border: rgb(0x262F40).into(),
-                border_strong: rgb(0x344157).into(),
-                border_subtle: rgb(0x202836).into(),
-                fg: rgb(0xF1F5F9).into(),
-                muted: rgb(0x94A3B8).into(),
-                icon: rgb(0xA6B5C9).into(),
-                primary: rgb(0x38BDF8).into(),
-                primary_soft: Hsla::from(rgb(0x38BDF8)).opacity(0.16),
-                primary_border: Hsla::from(rgb(0x38BDF8)).opacity(0.40),
-                active_text: rgb(0x7DD3FC).into(),
-                ring: rgb(0x38BDF8).into(),
+                canvas: rgb(0x0E0D16).into(),
+                sidebar: rgb(0x13121E).into(),
+                surface: rgb(0x191826).into(),
+                surface_subtle: rgb(0x222033).into(),
+                segment_track: rgb(0x141320).into(),
+                row_hover: rgb(0x232136).into(),
+                hover_subtle: rgb(0x2B2840).into(),
+                active_subtle: rgb(0x35314E).into(),
+                border: rgb(0x29263D).into(),
+                border_strong: rgb(0x3B3757).into(),
+                border_subtle: rgb(0x211F33).into(),
+                fg: rgb(0xF3F2FA).into(),
+                muted: rgb(0x9E99B8).into(),
+                icon: rgb(0x9892B3).into(),
+                primary: rgb(0x817AFF).into(),
+                primary_soft: Hsla::from(rgb(0x817AFF)).opacity(0.16),
+                primary_border: Hsla::from(rgb(0x817AFF)).opacity(0.42),
+                active_text: rgb(0xB8B4FF).into(),
+                ring: rgb(0x817AFF).into(),
+                orchid: rgb(0xF06BD2).into(),
+                apricot: rgb(0xFB9A55).into(),
                 success: rgb(0x4ADE80).into(),
                 warning: rgb(0xFBBF24).into(),
                 danger: rgb(0xF87171).into(),
@@ -114,27 +121,29 @@ impl Tokens {
         } else {
             Self {
                 dark: false,
-                canvas: rgb(0xF4F6F9).into(),
-                sidebar: rgb(0xECEFF4).into(),
+                canvas: rgb(0xF7F6FB).into(),
+                sidebar: rgb(0xF0EFF7).into(),
                 surface: rgb(0xFFFFFF).into(),
-                surface_subtle: rgb(0xEEF2F7).into(),
-                segment_track: rgb(0xE4E9F1).into(),
-                row_hover: rgb(0xEAF0F7).into(),
-                hover_subtle: rgb(0xE2E8F0).into(),
-                active_subtle: rgb(0xD5DFEC).into(),
-                border: rgb(0xDCE3EC).into(),
-                border_strong: rgb(0xCBD5E1).into(),
-                border_subtle: rgb(0xE6ECF3).into(),
-                fg: rgb(0x0F172A).into(),
-                muted: rgb(0x526075).into(),
-                icon: rgb(0x475569).into(),
-                primary: rgb(0x0277B5).into(),
-                primary_soft: Hsla::from(rgb(0x0277B5)).opacity(0.11),
-                primary_border: Hsla::from(rgb(0x0277B5)).opacity(0.35),
-                active_text: rgb(0x035E91).into(),
-                ring: rgb(0x0284C7).into(),
+                surface_subtle: rgb(0xF4F2FA).into(),
+                segment_track: rgb(0xEAE8F4).into(),
+                row_hover: rgb(0xEFEDF8).into(),
+                hover_subtle: rgb(0xE6E3F3).into(),
+                active_subtle: rgb(0xDBD7EE).into(),
+                border: rgb(0xE3E0EE).into(),
+                border_strong: rgb(0xCEC9DF).into(),
+                border_subtle: rgb(0xECE9F5).into(),
+                fg: rgb(0x141223).into(),
+                muted: rgb(0x5E5A75).into(),
+                icon: rgb(0x696482).into(),
+                primary: rgb(0x564CE6).into(),
+                primary_soft: Hsla::from(rgb(0x564CE6)).opacity(0.10),
+                primary_border: Hsla::from(rgb(0x564CE6)).opacity(0.34),
+                active_text: rgb(0x4338CA).into(),
+                ring: rgb(0x6366F1).into(),
+                orchid: rgb(0xD946B2).into(),
+                apricot: rgb(0xEA7A2E).into(),
                 success: rgb(0x15803D).into(),
-                warning: rgb(0xB45309).into(),
+                warning: rgb(0xC2610C).into(),
                 danger: rgb(0xDC2626).into(),
             }
         }
@@ -149,7 +158,7 @@ impl Tokens {
     }
 }
 
-/// Applies BetterDrive's complete glacial-slate theme and IBM Plex typography
+/// Applies BetterDrive's complete Horizon Dusk theme and IBM Plex typography
 /// to `gpui-component`'s global [`Theme`].
 pub fn apply_theme(cx: &mut App) {
     Theme::update(cx, |theme| {
@@ -173,7 +182,7 @@ pub fn apply_theme(cx: &mut App) {
         theme.ring = t.ring;
 
         // Popovers, dropdown menus, tooltips, lists, and sidebar.
-        theme.popover = if dark { rgb(0x1C222E).into() } else { t.surface };
+        theme.popover = if dark { rgb(0x1F1D30).into() } else { t.surface };
         theme.popover_foreground = t.fg;
         theme.colors.list = t.surface;
         theme.list_hover = t.row_hover;
@@ -187,17 +196,14 @@ pub fn apply_theme(cx: &mut App) {
         theme.title_bar = t.canvas;
         theme.title_bar_border = t.border;
 
-        // `ButtonVariant::Ghost` paints `theme.accent` on hover (and multiplies by
-        // 0.5 opacity in dark mode inside `gpui-component`). Setting a higher-lift
-        // cool slate in dark mode and `#E2E8F0` in light mode guarantees a crisp,
-        // clearly visible hover plate on both canvas and elevated cards.
-        theme.accent = if dark { rgb(0x465672).into() } else { t.hover_subtle };
+        // Ghost hover plate tuned for crisp visibility in both dark and light modes.
+        theme.accent = if dark { rgb(0x454068).into() } else { t.hover_subtle };
         theme.accent_foreground = t.fg;
 
         // Default (secondary bordered) buttons.
-        theme.button = if dark { rgb(0x1E2533).into() } else { t.surface };
-        theme.button_hover = if dark { rgb(0x283245).into() } else { rgb(0xEDF2F7).into() };
-        theme.button_active = if dark { rgb(0x323F56).into() } else { rgb(0xE2E8F0).into() };
+        theme.button = if dark { rgb(0x211F33).into() } else { t.surface };
+        theme.button_hover = if dark { rgb(0x2B2840).into() } else { rgb(0xF2F0FA).into() };
+        theme.button_active = if dark { rgb(0x35314E).into() } else { rgb(0xE8E5F5).into() };
         theme.button_foreground = t.fg;
 
         // Secondary filled buttons.
@@ -210,14 +216,14 @@ pub fn apply_theme(cx: &mut App) {
         theme.button_secondary_active = t.active_subtle;
         theme.button_secondary_foreground = t.fg;
 
-        // Primary CTA buttons & brand accent.
+        // Primary CTA buttons & Horizon Indigo brand accent.
         theme.primary = t.primary;
-        theme.primary_hover = if dark { rgb(0x7DD3FC).into() } else { rgb(0x0369A1).into() };
-        theme.primary_active = if dark { rgb(0x0EA5E9).into() } else { rgb(0x075985).into() };
+        theme.primary_hover = if dark { rgb(0x9B95FF).into() } else { rgb(0x473DD4).into() };
+        theme.primary_active = if dark { rgb(0x635BFF).into() } else { rgb(0x3B31BD).into() };
         theme.primary_foreground = gpui_kit::white();
-        theme.button_primary = if dark { rgb(0x0284C7).into() } else { rgb(0x0277B5).into() };
-        theme.button_primary_hover = if dark { rgb(0x0EA5E9).into() } else { rgb(0x0369A1).into() };
-        theme.button_primary_active = if dark { rgb(0x0369A1).into() } else { rgb(0x075985).into() };
+        theme.button_primary = if dark { rgb(0x635BFF).into() } else { rgb(0x564CE6).into() };
+        theme.button_primary_hover = if dark { rgb(0x756EFF).into() } else { rgb(0x473DD4).into() };
+        theme.button_primary_active = if dark { rgb(0x5249EA).into() } else { rgb(0x3B31BD).into() };
         theme.button_primary_foreground = gpui_kit::white();
 
         // Semantic statuses & danger buttons.
@@ -230,17 +236,17 @@ pub fn apply_theme(cx: &mut App) {
         theme.button_danger_foreground = gpui_kit::white();
 
         // Controls: switches, progress bars, scrollbars, and links.
-        theme.switch = if dark { rgb(0x344157).into() } else { rgb(0xCBD5E1).into() };
+        theme.switch = if dark { rgb(0x36334F).into() } else { rgb(0xCFCBE0).into() };
         theme.progress_bar = t.primary;
         theme.scrollbar_thumb = if dark {
-            Hsla::from(rgb(0x64748B)).opacity(0.55)
+            Hsla::from(rgb(0x6B668A)).opacity(0.55)
         } else {
-            Hsla::from(rgb(0x94A3B8)).opacity(0.60)
+            Hsla::from(rgb(0x9E99B8)).opacity(0.60)
         };
         theme.scrollbar_thumb_hover = if dark {
-            Hsla::from(rgb(0x94A3B8)).opacity(0.85)
+            Hsla::from(rgb(0x9E99B8)).opacity(0.85)
         } else {
-            Hsla::from(rgb(0x64748B)).opacity(0.85)
+            Hsla::from(rgb(0x6B668A)).opacity(0.85)
         };
         theme.link = t.primary;
         theme.link_hover = theme.primary_hover;
@@ -274,6 +280,8 @@ mod tests {
                 t.hover_subtle, t.active_subtle,
                 "dark={dark}: active press state must differ from hover"
             );
+            assert_ne!(t.primary, t.orchid, "dark={dark}: primary and orchid accents must differ");
+            assert_ne!(t.orchid, t.apricot, "dark={dark}: orchid and apricot accents must differ");
         }
     }
 

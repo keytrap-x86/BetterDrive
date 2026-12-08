@@ -3,7 +3,7 @@ resolver = "2"
 members = ["crates/*", "tools/probe-office-service-win"]
 
 [workspace.package]
-version = "0.3.24"
+version = "0.3.25"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 

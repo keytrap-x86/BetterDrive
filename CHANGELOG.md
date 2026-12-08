@@ -3,6 +3,23 @@
 What changed in each version of BetterDrive. The release notes on GitHub are
 taken from this file.
 
+## [0.3.25]
+
+### Added
+- **Horizon Dusk brand redesign & pixel-perfect platform icons**:
+  - New translucent three-lobe Liquid Glass cloud icon (*Horizon Dusk*: Indigo, Orchid Rose, Warm Apricot) on a bright pearl squircle, replacing the dark background icon across macOS (`AppIcon.appiconset` 16–1024 px with optical scaling and pixel-snapped margins for crisp Finder small icons), Windows (7-resolution `BetterDrive.ico`), Linux (`docs/icon.png`), and in-app chrome.
+  - Refreshed Light and Dark themes harmonized with the Horizon Dusk palette across every surface, control, progress bar, and navigation highlight.
+- **Live RAM, CPU & Network sidebar sparkline**:
+  - GPU-painted 36-sample (1 Hz) cubic Bézier sparkline that fades smoothly into the sidebar rail, tracking real process memory footprint, CPU usage, and transfer throughput (`bd-activity` byte counters + cross-process journal tracking) with clickable series focus chips.
+- **Fluid, OS-Reduce-Motion-aware interface animations**:
+  - Smooth horizontal sliding pills on all segmented controls, vertical sliding highlight plates on sidebar drive and navigation rows, animated switches, stroke-drawn animated checkboxes, smooth storage bar glides, and directional page & Activity tab transitions — all automatically honoring OS reduced-motion preferences.
+
+### Changed
+- **Simplified 3-page layout & zero-CLS notifications**:
+  - Streamlined navigation from 5 pages into **Overview**, **Activity** (*Transfers* / *Logs*), and **Settings** (*Preferences*, *Notifications*, *About* + collapsible *Migration & diagnostics*).
+  - Redesigned **Overview** with a compact above-the-fold Hero card (*Open folder* primary CTA), a 2-column Cloud/Local storage strip, a glanceable **Recent files** card, and 3 collapsed progressive-disclosure accordions (*Folders & offline storage*, *Transfer rules*, *Account & connection*).
+  - Replaced inline top notice banners with floating bottom-right snackbars (eliminating layout shift), increased button heights for comfortable targeting (`32px`), aligned sidebar drive rows on a strict 9 px left grid with a flush-right `+` trigger, and matched inner hover radii on rounded cards and accordions to prevent corner bleed.
+
 ## [0.3.24]
 
 ### Changed

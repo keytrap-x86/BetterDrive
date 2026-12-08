@@ -60,6 +60,12 @@ struct LogState {
 
 static LOG_STATE: LazyLock<Mutex<LogState>> = LazyLock::new(|| Mutex::new(LogState::default()));
 static LOG_SEQ: AtomicU64 = AtomicU64::new(0);
+static TRANSFER_BYTES: AtomicU64 = AtomicU64::new(0);
+
+/// Monotonic total of upload + download bytes moved in this process (for live throughput telemetry).
+pub fn transfer_bytes() -> u64 {
+    TRANSFER_BYTES.load(Ordering::Relaxed)
+}
 
 fn now_ms() -> u64 {
     SystemTime::now()
@@ -510,6 +516,9 @@ pub fn begin(account: &str, kind: Kind, what: &str, total: u64) -> Doing {
 pub fn progress(key: &str, done: u64) {
     let mut state = state();
     if let Some(task) = state.tasks.iter_mut().find(|t| !t.key.is_empty() && t.key == key) {
+        if matches!(task.kind, Kind::Download | Kind::Upload) && done > task.done {
+            TRANSFER_BYTES.fetch_add(done - task.done, Ordering::Relaxed);
+        }
         task.done = done;
         task.touched = Instant::now();
     }
@@ -530,6 +539,9 @@ impl Doing {
     pub fn at(&self, done: u64) {
         let mut state = state();
         if let Some(task) = state.tasks.iter_mut().find(|t| t.id == self.id) {
+            if matches!(task.kind, Kind::Download | Kind::Upload) && done > task.done {
+                TRANSFER_BYTES.fetch_add(done - task.done, Ordering::Relaxed);
+            }
             task.done = done;
             task.touched = Instant::now();
         }
@@ -543,17 +555,24 @@ impl Doing {
         let mut state = state();
         if let Some(at) = state.tasks.iter().position(|t| t.id == id) {
             let task = state.tasks.remove(at);
+            let final_amount = if outcome == Outcome::Done {
+                task.total.max(task.done)
+            } else {
+                0
+            };
+            if outcome == Outcome::Done
+                && matches!(task.kind, Kind::Download | Kind::Upload)
+                && final_amount > task.done
+            {
+                TRANSFER_BYTES.fetch_add(final_amount - task.done, Ordering::Relaxed);
+            }
             state.record(Past {
                 time: now(),
                 account: task.account,
                 kind: task.kind,
                 what: task.what,
                 outcome,
-                amount: if outcome == Outcome::Done {
-                    task.total.max(task.done)
-                } else {
-                    0
-                },
+                amount: final_amount,
                 reason: reason.to_owned(),
             });
         }
@@ -611,6 +630,9 @@ pub fn downloaded(account: &str, key: &str, what: &str, bytes: u64, total: u64) 
         }
     };
     let task = &mut state.tasks[at];
+    if bytes > 0 {
+        TRANSFER_BYTES.fetch_add(bytes, Ordering::Relaxed);
+    }
     let next = task.done.saturating_add(bytes);
     task.done = if total > 0 { next.min(total) } else { next };
     task.touched = now_inst;

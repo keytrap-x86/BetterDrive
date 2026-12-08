@@ -19,6 +19,7 @@ mod onedrive_linux;
 mod onedrive_win;
 mod settings;
 mod state;
+pub(crate) mod telemetry;
 pub(crate) mod theme;
 pub(crate) mod ui;
 mod view;
@@ -236,7 +237,10 @@ gpui_kit::assets::icon_assets!(
         FileMusic,
         FileArchive,
         FileCode,
-        Package
+        Package,
+        ChevronRight,
+        ChevronDown,
+        SlidersHorizontal
     ]
 );
 
@@ -345,6 +349,7 @@ pub fn run(host: Arc<dyn Host>, demo: bool) {
     app.run(move |cx| {
         theme::register_fonts(cx);
         gpui_kit::init(cx);
+        gpui_kit::base::apply_system_reduce_motion(cx);
         theme::apply_theme(cx);
         // Stay alive in the system tray / menu bar when the main window is closed;
         // `on_window_closed` below explicitly quits when `host.quit_on_close()` is true.

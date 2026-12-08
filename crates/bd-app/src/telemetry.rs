@@ -1,0 +1,269 @@
+//! Lightweight, zero-allocation process RAM, CPU, and transfer throughput sampler
+//! for the live sidebar sparkline.
+
+use std::collections::VecDeque;
+use std::time::Instant;
+
+const HISTORY: usize = 36;
+
+/// Rolling 36-sample (1 Hz) telemetry buffer for the current BetterDrive process.
+pub struct TelemetrySampler {
+    pub ram_mb: VecDeque<f32>,
+    pub cpu_pct: VecDeque<f32>,
+    pub net_kbps: VecDeque<f32>,
+    last_at: Instant,
+    last_cpu_secs: f64,
+    last_transfer_bytes: u64,
+    /// Watermark of the newest completed transfer seen in `bd_activity::Snapshot::recent`
+    /// so cross-process transfers (e.g. macOS File Provider extension) also appear in NET.
+    last_journal_watermark: Option<(u64, String, u64)>,
+}
+
+impl TelemetrySampler {
+    pub fn new() -> Self {
+        let initial_ram = sample_ram_mb().max(1.0);
+        let initial_cpu = sample_cpu_secs();
+        let initial_bytes = bd_activity::transfer_bytes();
+
+        let mut ram_mb = VecDeque::with_capacity(HISTORY);
+        let mut cpu_pct = VecDeque::with_capacity(HISTORY);
+        let mut net_kbps = VecDeque::with_capacity(HISTORY);
+        for _ in 0..HISTORY {
+            ram_mb.push_back(initial_ram);
+            cpu_pct.push_back(0.0);
+            net_kbps.push_back(0.0);
+        }
+
+        Self {
+            ram_mb,
+            cpu_pct,
+            net_kbps,
+            last_at: Instant::now(),
+            last_cpu_secs: initial_cpu,
+            last_transfer_bytes: initial_bytes,
+            last_journal_watermark: None,
+        }
+    }
+
+    /// Samples current RAM (MB), CPU (%), and transfer throughput (KB/s).
+    /// `recent` optionally passes the latest `bd_activity::Past` entries so
+    /// out-of-process transfers (macOS File Provider) also register on the NET trace.
+    pub fn sample(&mut self, recent: &[bd_activity::Past]) {
+        let now = Instant::now();
+        let dt = now.duration_since(self.last_at).as_secs_f64().max(0.1);
+        self.last_at = now;
+
+        let ram = sample_ram_mb().max(0.0);
+
+        let cpu_now = sample_cpu_secs();
+        let cpu_delta = (cpu_now - self.last_cpu_secs).max(0.0);
+        self.last_cpu_secs = cpu_now;
+        let cpu = ((cpu_delta / dt) * 100.0).clamp(0.0, 400.0) as f32;
+
+        let bytes_now = bd_activity::transfer_bytes();
+        let mut delta_bytes = bytes_now.saturating_sub(self.last_transfer_bytes);
+        self.last_transfer_bytes = bytes_now;
+
+        // Also count cross-process transfers recorded in the shared activity journal
+        // when in-process counter did not move.
+        let mut cross_bytes = 0u64;
+        if let Some(newest) = recent
+            .iter()
+            .find(|p| matches!(p.kind, bd_activity::Kind::Download | bd_activity::Kind::Upload))
+        {
+            let newest_key = (newest.time, newest.what.clone(), newest.amount);
+            if let Some(prev) = &self.last_journal_watermark {
+                if *prev != newest_key {
+                    for entry in recent {
+                        if !matches!(entry.kind, bd_activity::Kind::Download | bd_activity::Kind::Upload) {
+                            continue;
+                        }
+                        if entry.time == prev.0 && entry.what == prev.1 && entry.amount == prev.2 {
+                            break;
+                        }
+                        cross_bytes = cross_bytes.saturating_add(entry.amount);
+                    }
+                }
+            }
+            self.last_journal_watermark = Some(newest_key);
+        }
+        if delta_bytes == 0 && cross_bytes > 0 {
+            delta_bytes = cross_bytes;
+        }
+
+        let net_kbps = (delta_bytes as f64 / 1024.0 / dt) as f32;
+
+        push_ring(&mut self.ram_mb, ram);
+        push_ring(&mut self.cpu_pct, cpu);
+        push_ring(&mut self.net_kbps, net_kbps.max(0.0));
+    }
+
+    pub fn last_ram(&self) -> f32 {
+        self.ram_mb.back().copied().unwrap_or(0.0)
+    }
+
+    pub fn last_cpu(&self) -> f32 {
+        self.cpu_pct.back().copied().unwrap_or(0.0)
+    }
+
+    pub fn last_net(&self) -> f32 {
+        self.net_kbps.back().copied().unwrap_or(0.0)
+    }
+}
+
+fn push_ring(ring: &mut VecDeque<f32>, value: f32) {
+    if ring.len() >= HISTORY {
+        ring.pop_front();
+    }
+    ring.push_back(value);
+}
+
+/// Formats throughput cleanly for the compact sidebar legend.
+pub fn format_net_rate(kbps: f32) -> String {
+    if kbps < 1.0 {
+        "0 KB/s".into()
+    } else if kbps >= 1024.0 {
+        format!("{:.1} MB/s", kbps / 1024.0)
+    } else {
+        format!("{:.0} KB/s", kbps)
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn sample_ram_mb() -> f32 {
+    // Use `proc_pid_rusage(..., RUSAGE_INFO_V2)` for `ri_phys_footprint` (exact Activity Monitor figure).
+    const RUSAGE_INFO_V2: i32 = 2;
+    #[repr(C)]
+    struct RusageInfoV2 {
+        ri_uuid: [u8; 16],
+        ri_user_time: u64,
+        ri_system_time: u64,
+        ri_pkg_idle_wkups: u64,
+        ri_interrupt_wkups: u64,
+        ri_pageins: u64,
+        ri_wired_size: u64,
+        ri_resident_size: u64,
+        ri_phys_footprint: u64,
+        ri_proc_start_abstime: u64,
+        ri_proc_exit_abstime: u64,
+        ri_child_user_time: u64,
+        ri_child_system_time: u64,
+        ri_child_pkg_idle_wkups: u64,
+        ri_child_interrupt_wkups: u64,
+        ri_child_pageins: u64,
+        ri_child_elapsed_abstime: u64,
+        ri_diskio_bytesread: u64,
+        ri_diskio_byteswritten: u64,
+    }
+    extern "C" {
+        fn proc_pid_rusage(pid: libc::c_int, flavor: libc::c_int, buffer: *mut libc::c_void) -> libc::c_int;
+    }
+    let mut info = std::mem::MaybeUninit::<RusageInfoV2>::zeroed();
+    let rc = unsafe { proc_pid_rusage(libc::getpid(), RUSAGE_INFO_V2, info.as_mut_ptr().cast()) };
+    if rc == 0 {
+        let info = unsafe { info.assume_init() };
+        let bytes = if info.ri_phys_footprint > 0 {
+            info.ri_phys_footprint
+        } else {
+            info.ri_resident_size
+        };
+        return bytes as f32 / (1024.0 * 1024.0);
+    }
+    // Fallback to rusage maxrss (bytes on macOS).
+    let mut ru = std::mem::MaybeUninit::<libc::rusage>::zeroed();
+    if unsafe { libc::getrusage(libc::RUSAGE_SELF, ru.as_mut_ptr()) } == 0 {
+        let ru = unsafe { ru.assume_init() };
+        return (ru.ru_maxrss as f32) / (1024.0 * 1024.0);
+    }
+    0.0
+}
+
+#[cfg(target_os = "linux")]
+fn sample_ram_mb() -> f32 {
+    if let Ok(statm) = std::fs::read_to_string("/proc/self/statm") {
+        let mut parts = statm.split_whitespace();
+        let _size = parts.next();
+        if let Some(rss_pages) = parts.next().and_then(|s| s.parse::<u64>().ok()) {
+            let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(4096) as u64;
+            return (rss_pages.saturating_mul(page_size)) as f32 / (1024.0 * 1024.0);
+        }
+    }
+    0.0
+}
+
+#[cfg(windows)]
+fn sample_ram_mb() -> f32 {
+    use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let mut counters = std::mem::MaybeUninit::<PROCESS_MEMORY_COUNTERS>::zeroed();
+    let cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
+    let ok = unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), counters.as_mut_ptr(), cb) };
+    if ok != 0 {
+        let counters = unsafe { counters.assume_init() };
+        return counters.WorkingSetSize as f32 / (1024.0 * 1024.0);
+    }
+    0.0
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+fn sample_ram_mb() -> f32 {
+    0.0
+}
+
+#[cfg(unix)]
+fn sample_cpu_secs() -> f64 {
+    let mut ru = std::mem::MaybeUninit::<libc::rusage>::zeroed();
+    if unsafe { libc::getrusage(libc::RUSAGE_SELF, ru.as_mut_ptr()) } == 0 {
+        let ru = unsafe { ru.assume_init() };
+        let user = ru.ru_utime.tv_sec as f64 + ru.ru_utime.tv_usec as f64 / 1_000_000.0;
+        let sys = ru.ru_stime.tv_sec as f64 + ru.ru_stime.tv_usec as f64 / 1_000_000.0;
+        return user + sys;
+    }
+    0.0
+}
+
+#[cfg(windows)]
+fn sample_cpu_secs() -> f64 {
+    use windows_sys::Win32::Foundation::FILETIME;
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
+    let mut create = FILETIME {
+        dwLowDateTime: 0,
+        dwHighDateTime: 0,
+    };
+    let mut exit = create;
+    let mut kernel = create;
+    let mut user = create;
+    let ok = unsafe { GetProcessTimes(GetCurrentProcess(), &mut create, &mut exit, &mut kernel, &mut user) };
+    if ok != 0 {
+        let to_secs = |ft: FILETIME| -> f64 {
+            let ticks = ((ft.dwHighDateTime as u64) << 32) | (ft.dwLowDateTime as u64);
+            ticks as f64 / 10_000_000.0
+        };
+        return to_secs(kernel) + to_secs(user);
+    }
+    0.0
+}
+
+#[cfg(not(any(unix, windows)))]
+fn sample_cpu_secs() -> f64 {
+    0.0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sampler_produces_bounded_real_metrics() {
+        let mut s = TelemetrySampler::new();
+        assert_eq!(s.ram_mb.len(), HISTORY);
+        assert!(s.last_ram() > 0.0, "process RAM should be positive");
+        s.sample(&[]);
+        assert_eq!(s.ram_mb.len(), HISTORY);
+        assert!(s.last_cpu() >= 0.0);
+        assert!(s.last_net() >= 0.0);
+        assert_eq!(format_net_rate(0.0), "0 KB/s");
+        assert_eq!(format_net_rate(512.0), "512 KB/s");
+        assert_eq!(format_net_rate(2048.0), "2.0 MB/s");
+    }
+}

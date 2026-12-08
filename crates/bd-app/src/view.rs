@@ -4,23 +4,23 @@
 //! that it is the settings: sections on the left, cards on the right.
 
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 use gpui_kit::assets::IconName;
+use gpui_kit::base::motion::transition;
 use gpui_kit::component::{
-    checkbox::Checkbox,
     h_flex,
     input::{Input, InputEvent, InputState},
     menu::{ContextMenuExt, DropdownMenu, PopupMenu, PopupMenuItem},
     progress::Progress,
     scroll::ScrollableElement as _,
-    switch::Switch,
-    v_flex, v_virtual_list, ActiveTheme, Disableable as _, Icon, Sizable as _, TitleBar,
-    VirtualListScrollHandle,
+    v_flex, v_virtual_list, ActiveTheme, Icon, Sizable as _, TitleBar, VirtualListScrollHandle,
 };
 use gpui_kit::{
-    div, img, point, prelude::FluentBuilder as _, px, rgb, size, AnyElement, AppContext as _, Context, Div, Entity,
-    FocusHandle, Focusable, FontWeight, Hsla, InteractiveElement as _, IntoElement, ParentElement as _, Pixels, Render,
-    SharedString, Size, StatefulInteractiveElement as _, Styled as _, Subscription, Window,
+    canvas, div, img, linear_color_stop, linear_gradient, point, prelude::FluentBuilder as _, px, rgb, size,
+    AnyElement, AppContext as _, Bounds, Context, Div, Entity, FocusHandle, Focusable, FontWeight, Hsla,
+    InteractiveElement as _, IntoElement, ParentElement as _, PathBuilder, Pixels, Render, SharedString, Size,
+    StatefulInteractiveElement as _, Styled as _, Subscription, WeakEntity, Window,
 };
 use rust_i18n::t;
 
@@ -28,11 +28,13 @@ use crate::accounts::Accounts;
 use crate::i18n::Language;
 use crate::settings::Appearance;
 use crate::state::{group_thousands, human_size, AppState, DiskUsage, DownloadCheck, FolderList, Status};
+use crate::telemetry::{format_net_rate, TelemetrySampler};
 use crate::theme::Tokens;
 use crate::ui::{
-    actions, alert_card, btn_danger, btn_ghost, btn_icon, btn_primary, btn_primary_lg, btn_secondary, btn_secondary_lg,
-    card, checkbox_control, detail, divider, empty_state, filter_toggle, focus_handle, heading, hero_card, icon_tile,
-    row, section, segmented, state_detail, status_pill, switch_control, tinted_row, ButtonCursorExt as _,
+    actions, alert_card, animated_checkbox, animated_switch, btn_danger, btn_ghost, btn_icon, btn_primary,
+    btn_primary_lg, btn_secondary, card, detail, divider, divider_inset, empty_state, filter_toggle, focus_handle,
+    heading, hero_card, icon_tile, row, sample_entrance, section, segmented, state_detail, status_pill, tinted_row,
+    ButtonCursorExt as _,
 };
 
 /// Concise, localized recovery guidance shown inline beneath a write refusal.
@@ -115,9 +117,7 @@ fn issues_url() -> String {
 enum Page {
     Sync,
     Activity,
-    Notifications,
-    General,
-    About,
+    Settings,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -156,11 +156,25 @@ pub struct MainView {
     upload_limit: Entity<InputState>,
     activity_search: Entity<InputState>,
     logs_search: Entity<InputState>,
-    /// The list of top folders is open on the account page.
+    /// Progressive-disclosure accordions on Overview & Settings (all collapsed by default).
+    open_offline: bool,
+    open_rules: bool,
+    open_account: bool,
+    open_diagnostics: bool,
+    /// The list of top folders is open inside Folders & offline storage.
     choosing_folders: bool,
-    /// Transfer rule editors expanded on the Sync page.
+    /// Transfer rule editors expanded on the Overview page.
     editing_exclusions: bool,
     editing_limits: bool,
+    /// Live process RAM / CPU / Network telemetry for the sidebar sparkline.
+    telemetry: TelemetrySampler,
+    /// Optional focused telemetry series (`Some(0)` RAM, `Some(1)` CPU, `Some(2)` NET).
+    focused_metric: Option<u8>,
+    /// Directional page & Activity tab entrance timestamps.
+    page_enter_at: Instant,
+    page_dir: f32,
+    activity_tab_enter_at: Instant,
+    activity_tab_dir: f32,
     /// Live validation flags for bandwidth limit inputs.
     download_limit_invalid: bool,
     upload_limit_invalid: bool,
@@ -229,7 +243,7 @@ fn logo(side: f32) -> impl IntoElement {
         .rounded(radius)
         .overflow_hidden()
         .border_1()
-        .border_color(gpui_kit::white().opacity(0.12))
+        .border_color(Hsla::from(rgb(0x2E2859)).opacity(0.18))
         .child(img("bd/app-icon.png").size_full().rounded(radius))
 }
 
@@ -620,9 +634,7 @@ impl MainView {
         let env_page = std::env::var("BD_PAGE").ok();
         let page = match env_page.as_deref() {
             Some("activity" | "logs") => Page::Activity,
-            Some("notifications") => Page::Notifications,
-            Some("general") => Page::General,
-            Some("about") => Page::About,
+            Some("settings" | "notifications" | "general" | "about") => Page::Settings,
             _ => Page::Sync,
         };
         let activity_tab = if env_page.as_deref() == Some("logs") {
@@ -630,6 +642,20 @@ impl MainView {
         } else {
             ActivityTab::Feed
         };
+        let now = Instant::now();
+        // Lightweight 1 Hz sampler for the live sidebar RAM/CPU/NET sparkline; stops when window drops.
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut gpui_kit::AsyncApp| loop {
+            cx.background_executor().timer(Duration::from_secs(1)).await;
+            let alive = this.update(cx, |this, cx| {
+                let recent = this.state.read(cx).activity.recent.clone();
+                this.telemetry.sample(&recent);
+                cx.notify();
+            });
+            if alive.is_err() {
+                break;
+            }
+        })
+        .detach();
         Self {
             accounts,
             state,
@@ -643,9 +669,19 @@ impl MainView {
             upload_limit,
             activity_search,
             logs_search,
+            open_offline: env_page.as_deref() == Some("account"),
+            open_rules: false,
+            open_account: false,
+            open_diagnostics: env_page.as_deref() == Some("about"),
             choosing_folders: env_page.as_deref() == Some("account"),
             editing_exclusions: false,
             editing_limits: false,
+            telemetry: TelemetrySampler::new(),
+            focused_metric: None,
+            page_enter_at: now - Duration::from_secs(1),
+            page_dir: 1.0,
+            activity_tab_enter_at: now - Duration::from_secs(1),
+            activity_tab_dir: 1.0,
             download_limit_invalid: false,
             upload_limit_invalid: false,
             confirming_unlink: false,
@@ -865,13 +901,29 @@ impl MainView {
         }
     }
 
+    fn page_index(page: Page) -> usize {
+        match page {
+            Page::Sync => 0,
+            Page::Activity => 1,
+            Page::Settings => 2,
+        }
+    }
+
     fn show(&mut self, page: Page, cx: &mut Context<Self>) {
+        if self.page != page {
+            self.page_dir = if Self::page_index(page) >= Self::page_index(self.page) {
+                1.0
+            } else {
+                -1.0
+            };
+            self.page_enter_at = Instant::now();
+        }
         self.page = page;
         self.confirming_unlink = false;
         self.confirming_remove = false;
         self.confirming_download_all = false;
         self.confirming_free_space = false;
-        if page == Page::About {
+        if page == Page::Settings {
             self.app.update(cx, |s, cx| s.refresh_onedrive(cx));
         }
         cx.notify();
@@ -1023,7 +1075,9 @@ impl MainView {
         panel.child(buttons)
     }
 
-    fn render_notice(
+    /// Zero-CLS floating bottom-right snackbar / toast (slides up 12px + fades in over 200ms;
+    /// snaps cleanly when OS Reduce Motion is enabled).
+    fn render_snackbar(
         &self,
         id: &'static str,
         active: Option<Status>,
@@ -1034,59 +1088,68 @@ impl MainView {
     ) -> Option<AnyElement> {
         let present = active.is_some();
         let sample = gpui_kit::base::Presence::new(id, present)
-            .transition(crate::motion::spatial(crate::motion::DURATION_NORMAL))
+            .transition(crate::motion::spatial(crate::motion::DURATION_REVEAL))
             .sample(window, cx);
-        let opacity = gpui_kit::base::transition(
-            (id, "fade"),
-            if present { 1.0_f32 } else { 0.0_f32 },
-            crate::motion::fade(crate::motion::DURATION_FADE),
-            window,
-            cx,
-        );
-        if !(sample.should_render() || opacity > 0.001) {
+        if !sample.should_render() {
             return None;
         }
         let notice = active.or(fallback)?;
+        let p = sample.progress;
+        let slide_y = if cx.reduce_motion() { 0.0 } else { (1.0 - p) * 12.0 };
         let tint = if notice.failed { tokens.danger } else { tokens.success };
-        let banner = h_flex()
-            .px_3()
-            .py_2()
-            .gap_2()
-            .items_center()
-            .rounded(px(8.))
-            .border_1()
-            .border_color(tint.opacity(if tokens.dark { 0.40 } else { 0.28 }))
-            .bg(tint.opacity(if tokens.dark { 0.14 } else { 0.08 }))
-            .text_sm()
-            .text_color(tint)
-            .opacity(opacity)
-            .child(
-                Icon::new(if notice.failed {
-                    IconName::CircleAlert
-                } else {
-                    IconName::CircleCheck
-                })
-                .small()
-                .flex_none(),
-            )
-            .child(div().flex_1().min_w_0().child(notice.text))
-            .child(
-                btn_icon("dismiss-notice", IconName::Close)
-                    .on_click(cx.listener(|this, _, _, cx| this.clear_notices(cx))),
-            )
-            .into_any_element();
-        if cx.reduce_motion() {
-            Some(banner)
-        } else {
-            Some(
-                gpui_kit::base::MotionReveal::new(
-                    gpui_kit::ElementId::NamedChild(gpui_kit::ElementId::from(id).into(), "reveal".into()),
-                    sample.progress,
-                    banner,
+        Some(
+            div()
+                .absolute()
+                .bottom(px(20. - slide_y))
+                .right(px(20.))
+                .opacity(p)
+                .child(
+                    h_flex()
+                        .max_w(px(440.))
+                        .pl_3p5()
+                        .pr_2()
+                        .py_2p5()
+                        .gap_2p5()
+                        .items_center()
+                        .rounded(px(10.))
+                        .border_1()
+                        .border_color(if notice.failed {
+                            tint.opacity(if tokens.dark { 0.50 } else { 0.35 })
+                        } else if tokens.dark {
+                            tokens.border_strong
+                        } else {
+                            tokens.border
+                        })
+                        .bg(if tokens.dark { rgb(0x211F33).into() } else { tokens.surface })
+                        .shadow_lg()
+                        .child(
+                            Icon::new(if notice.failed {
+                                IconName::CircleAlert
+                            } else {
+                                IconName::CircleCheck
+                            })
+                            .small()
+                            .flex_none()
+                            .text_color(tint),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(if notice.failed { tint } else { tokens.fg })
+                                .child(notice.text),
+                        )
+                        .child(
+                            btn_icon("dismiss-notice", IconName::Close)
+                                .size(px(24.))
+                                .rounded(px(6.))
+                                .on_click(cx.listener(|this, _, _, cx| this.clear_notices(cx))),
+                        ),
                 )
                 .into_any_element(),
-            )
-        }
+        )
     }
 
     fn render_login_box(
@@ -1235,24 +1298,30 @@ impl MainView {
                          checked: bool,
                          title: SharedString,
                          explanation: SharedString,
-                         change: fn(&mut crate::state::SetupChoices, bool)| {
+                         change: fn(&mut crate::state::SetupChoices, bool),
+                         window: &mut Window,
+                         cx: &mut Context<Self>| {
+                let view = cx.entity().clone();
                 h_flex()
                     .px_4()
                     .py_3()
                     .gap_3()
                     .items_start()
-                    .child(
-                        div().mt_0p5().child(checkbox_control(
-                            Checkbox::new(id).checked(checked).disabled(busy).on_click(cx.listener(
-                                move |this, checked: &bool, _, cx| {
-                                    let checked = *checked;
-                                    this.state
-                                        .update(cx, |s, cx| s.toggle_setup(|c| change(c, checked), cx));
-                                },
-                            )),
-                            busy,
-                        )),
-                    )
+                    .child(div().mt_0p5().child(animated_checkbox(
+                        id,
+                        checked,
+                        busy,
+                        None,
+                        palette,
+                        window,
+                        cx,
+                        move |next, _, cx| {
+                            view.update(cx, |this, cx| {
+                                this.state
+                                    .update(cx, |s, cx| s.toggle_setup(|c| change(c, next), cx));
+                            });
+                        },
+                    )))
                     .child(
                         v_flex()
                             .flex_1()
@@ -1274,6 +1343,8 @@ impl MainView {
                     text(t!("setup.folder_title", app = file_manager)),
                     text(t!("setup.folder_detail")),
                     |c, on| c.folder = on,
+                    window,
+                    cx,
                 ))
                 .when(nameable && choices.folder, |list| {
                     list.child(
@@ -1329,6 +1400,8 @@ impl MainView {
                         text(t!("settings.launch_at_login")),
                         text(t!("setup.login_detail")),
                         |c, on| c.launch_at_login = on,
+                        window,
+                        cx,
                     ))
                 });
             let can_migrate_setup = supports_profile_migration
@@ -1347,6 +1420,8 @@ impl MainView {
                         t!("setup.onedrive_detail")
                     }),
                     |c, on| c.stop_onedrive = on,
+                    window,
+                    cx,
                 ));
                 if choices.stop_onedrive && !found.redirected.is_empty() && !(can_migrate_setup && choices.migrate_folders) {
                     list = list.child(
@@ -1382,6 +1457,8 @@ impl MainView {
                         text(t!("setup.migrate_title", folders = folders)),
                         text(t!("setup.migrate_detail")),
                         |c, on| c.migrate_folders = on,
+                        window,
+                        cx,
                     ));
                 }
             }
@@ -1402,6 +1479,8 @@ impl MainView {
                     text(t!("setup.import_title")),
                     parts.join(" · ").into(),
                     |c, on| c.import_settings = on,
+                    window,
+                    cx,
                 ));
             }
             let signed_in_label: Option<SharedString> = account.as_ref().and_then(|a| {
@@ -1533,11 +1612,204 @@ impl MainView {
             )
             .into_any_element()
     }
+}
+
+/// Paints a smooth, GPU-accelerated Bezier line + soft vertical fill into `bounds`.
+fn paint_series(
+    window: &mut Window,
+    bounds: Bounds<Pixels>,
+    values: &[f32],
+    min_v: f32,
+    max_v: f32,
+    color: Hsla,
+    fill_top_alpha: f32,
+) {
+    if values.len() < 2 {
+        return;
+    }
+    let x0: f32 = bounds.origin.x.into();
+    let y0: f32 = bounds.origin.y.into();
+    let w: f32 = bounds.size.width.into();
+    let h: f32 = bounds.size.height.into();
+    if w <= 2.0 || h <= 2.0 {
+        return;
+    }
+    let span = (max_v - min_v).max(0.001);
+    let n = values.len();
+    let pts: Vec<(f32, f32)> = values
+        .iter()
+        .enumerate()
+        .map(|(i, &v)| {
+            let x = x0 + (i as f32 / (n - 1) as f32) * w;
+            let norm = ((v - min_v) / span).clamp(0.05, 0.92);
+            let y = y0 + h - norm * (h * 0.84) - 2.0;
+            (x, y)
+        })
+        .collect();
+
+    let mut area = PathBuilder::fill();
+    area.move_to(point(px(pts[0].0), px(y0 + h)));
+    area.line_to(point(px(pts[0].0), px(pts[0].1)));
+    for pair in pts.windows(2) {
+        let (ax, ay) = pair[0];
+        let (bx, by) = pair[1];
+        let mx = (ax + bx) * 0.5;
+        area.cubic_bezier_to(point(px(bx), px(by)), point(px(mx), px(ay)), point(px(mx), px(by)));
+    }
+    area.line_to(point(px(pts[n - 1].0), px(y0 + h)));
+    area.close();
+    if let Ok(path) = area.build() {
+        let fill = linear_gradient(
+            180.0,
+            linear_color_stop(color.opacity(fill_top_alpha), 0.0),
+            linear_color_stop(color.opacity(0.0), 1.0),
+        );
+        window.paint_path(path, fill);
+    }
+
+    let mut stroke = PathBuilder::stroke(px(1.5));
+    stroke.move_to(point(px(pts[0].0), px(pts[0].1)));
+    for pair in pts.windows(2) {
+        let (ax, ay) = pair[0];
+        let (bx, by) = pair[1];
+        let mx = (ax + bx) * 0.5;
+        stroke.cubic_bezier_to(point(px(bx), px(by)), point(px(mx), px(ay)), point(px(mx), px(by)));
+    }
+    if let Ok(path) = stroke.build() {
+        window.paint_path(path, color.opacity(0.92));
+    }
+}
+
+impl MainView {
+    /// Lightweight live RAM, CPU & Network sparkline that fades upward into the sidebar background.
+    fn render_telemetry_footer(&self, paused: bool, tokens: Tokens, cx: &mut Context<Self>) -> Div {
+        let ram: Vec<f32> = self.telemetry.ram_mb.iter().copied().collect();
+        let cpu: Vec<f32> = self.telemetry.cpu_pct.iter().copied().collect();
+        let net: Vec<f32> = self.telemetry.net_kbps.iter().copied().collect();
+        let last_ram = self.telemetry.last_ram();
+        let last_cpu = self.telemetry.last_cpu();
+        let last_net = self.telemetry.last_net();
+        let focused = self.focused_metric;
+
+        let ram_color = tokens.primary;
+        let cpu_color = if paused { tokens.warning } else { tokens.orchid };
+        let net_color = tokens.apricot;
+        let base_fill = if tokens.dark { 0.20 } else { 0.14 };
+
+        let ram_min = (ram
+            .iter()
+            .copied()
+            .fold(f32::INFINITY, f32::min)
+            .min(last_ram)
+            - 8.0)
+            .max(0.0);
+        let ram_max = ram
+            .iter()
+            .copied()
+            .fold(0.0_f32, f32::max)
+            .max(ram_min + 24.0)
+            + 8.0;
+        let cpu_peak = cpu.iter().copied().fold(8.0_f32, f32::max).max(8.0);
+        let net_peak = net.iter().copied().fold(1024.0_f32, f32::max).max(1024.0);
+
+        let alpha_for = |idx: u8| -> (f32, f32) {
+            match focused {
+                None => (0.90, base_fill),
+                Some(f) if f == idx => (1.0, base_fill * 1.35),
+                Some(_) => (0.20, 0.03),
+            }
+        };
+        let (ram_a, ram_f) = alpha_for(0);
+        let (cpu_a, cpu_f) = alpha_for(1);
+        let (net_a, net_f) = alpha_for(2);
+
+        let chart_canvas = canvas(
+            |_, _, _| (),
+            move |bounds, (), window, _| {
+                paint_series(window, bounds, &ram, ram_min, ram_max, ram_color.opacity(ram_a), ram_f);
+                paint_series(window, bounds, &cpu, 0.0, cpu_peak * 1.15, cpu_color.opacity(cpu_a), cpu_f);
+                paint_series(window, bounds, &net, 0.0, net_peak * 1.15, net_color.opacity(net_a), net_f);
+            },
+        )
+        .size_full();
+
+        let top_fade = div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .right_0()
+            .h(px(30.))
+            .bg(linear_gradient(
+                180.0,
+                linear_color_stop(tokens.sidebar, 0.0),
+                linear_color_stop(tokens.sidebar.opacity(0.0), 1.0),
+            ));
+
+        let legend_chip = |id: &'static str, idx: u8, color: Hsla, label: String| {
+            let is_focused = focused == Some(idx);
+            let dimmed = focused.is_some() && !is_focused;
+            h_flex()
+                .id(id)
+                .px_1p5()
+                .py_0p5()
+                .gap_1()
+                .items_center()
+                .rounded(px(5.))
+                .cursor_pointer()
+                .when(is_focused, |el| el.bg(color.opacity(0.14)))
+                .hover(|s| s.bg(tokens.row_hover))
+                .opacity(if dimmed { 0.45 } else { 1.0 })
+                .child(div().size(px(5.5)).flex_none().rounded_full().bg(color))
+                .child(
+                    div()
+                        .text_size(px(10.5))
+                        .font_family(Tokens::mono_font())
+                        .text_color(if is_focused { tokens.fg } else { tokens.muted })
+                        .whitespace_nowrap()
+                        .child(label),
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.focused_metric = if this.focused_metric == Some(idx) {
+                        None
+                    } else {
+                        Some(idx)
+                    };
+                    cx.notify();
+                }))
+        };
+
+        v_flex()
+            .mx(px(-12.))
+            .mb(px(-12.))
+            .pt_1()
+            .gap_0p5()
+            .child(
+                div()
+                    .relative()
+                    .w_full()
+                    .h(px(58.))
+                    .overflow_hidden()
+                    .child(chart_canvas)
+                    .child(top_fade),
+            )
+            .child(
+                h_flex()
+                    .px(px(15.))
+                    .pb_2p5()
+                    .pt_0p5()
+                    .items_center()
+                    .justify_between()
+                    .gap_0p5()
+                    .child(legend_chip("m-ram", 0, ram_color, format!("{:.0}M", last_ram)))
+                    .child(legend_chip("m-cpu", 1, cpu_color, format!("{:.1}%", last_cpu)))
+                    .child(legend_chip("m-net", 2, net_color, format_net_rate(last_net))),
+            )
+    }
 
     // ---- Settings pages -------------------------------------------------
 
-    /// The accounts of this computer, shown at the top of the sidebar so even a single
-    /// account immediately anchors the active space (and offers `+` when adding accounts is supported).
+    /// The accounts of this computer, shown at the top of the sidebar on a crisp 9px left grid
+    /// with a flush-right `+` trigger and smooth vertical sliding highlight plate.
     fn account_switcher(&self, tokens: Tokens, window: &mut Window, cx: &mut Context<Self>) -> Option<Div> {
         let (account_list, shown, can_add) = {
             let accounts = self.accounts.read(cx);
@@ -1547,28 +1819,8 @@ impl MainView {
             return None;
         }
         let multiple = account_list.len() > 1;
-        let mut list = v_flex().gap_1().pb_2p5().mb_1().border_b_1().border_color(tokens.border);
-        if multiple || can_add {
-            list = list.child(
-                h_flex()
-                    .px_2p5()
-                    .pb_0p5()
-                    .items_center()
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(tokens.muted)
-                            .child(text(if multiple {
-                                t!("accounts.heading")
-                            } else {
-                                t!("nav.drive")
-                            })),
-                    ),
-            );
-        }
         // Group SharePoint libraries directly beneath their owning OneDrive account
-        // (matched by email) so ownership is clear without repeating the email address.
+        // without horizontal indent so every drive icon stays locked to the 9px sidebar grid.
         let mut placed = vec![false; account_list.len()];
         let mut ordered: Vec<(usize, bool)> = Vec::with_capacity(account_list.len());
         for (index, account) in account_list.iter().enumerate() {
@@ -1609,65 +1861,110 @@ impl MainView {
                 ordered.push((index, false));
             }
         }
+
+        const BASE_ROW_H: f32 = 44.0;
+        const PROGRESS_EXTRA_H: f32 = 24.0;
+        const ROW_GAP: f32 = 4.0;
+
+        let mut target_y = 0.0_f32;
+        let mut target_h = BASE_ROW_H;
+        let mut cursor_y = 0.0_f32;
+        let mut rows_data = Vec::with_capacity(ordered.len());
         for (index, nested_library) in ordered {
-            let (is_library, primary, subtitle, status_dot, sync_overview) = {
-                let account = account_list[index].read(cx);
-                let is_library = account.library;
-                let who = account
-                    .account
-                    .as_ref()
-                    .map(|a| {
-                        if a.email.is_empty() {
-                            a.name.clone()
-                        } else {
-                            a.email.clone()
-                        }
-                    })
-                    .filter(|who| !who.is_empty())
-                    .unwrap_or_else(|| text(t!("accounts.new")));
-                let folder = account.folder_name.clone().unwrap_or_default();
-                let primary = if folder.is_empty() { who.clone() } else { folder };
-                let subtitle: Option<SharedString> = if nested_library {
-                    Some(text(t!("account.type_library")))
-                } else if is_library {
-                    if primary != who {
-                        Some(format!("{} · {who}", t!("account.type_library")).into())
+            let account = account_list[index].read(cx);
+            let is_library = account.library;
+            let who = account
+                .account
+                .as_ref()
+                .map(|a| {
+                    if a.email.is_empty() {
+                        a.name.clone()
                     } else {
-                        Some(text(t!("account.type_library")))
+                        a.email.clone()
                     }
+                })
+                .filter(|who| !who.is_empty())
+                .unwrap_or_else(|| text(t!("accounts.new")));
+            let folder = account.folder_name.clone().unwrap_or_default();
+            let primary = if folder.is_empty() { who.clone() } else { folder };
+            let subtitle: Option<SharedString> = if nested_library {
+                Some(text(t!("account.type_library")))
+            } else if is_library {
+                if primary != who {
+                    Some(format!("{} · {who}", t!("account.type_library")).into())
                 } else {
-                    (primary != who).then_some(who)
-                };
-                let status_dot = if !account.refusals.is_empty() || account.status.failed {
-                    Some(tokens.danger)
-                } else if account.prefs.paused {
-                    Some(tokens.warning)
-                } else {
-                    None
-                };
-                let overview = account.sync_overview();
-                (is_library, primary, subtitle, status_dot, overview)
+                    Some(text(t!("account.type_library")))
+                }
+            } else {
+                (primary != who).then_some(who)
             };
+            let status_dot = if !account.refusals.is_empty() || account.status.failed {
+                Some(tokens.danger)
+            } else if account.prefs.paused {
+                Some(tokens.warning)
+            } else if account.sync_overview().is_some() {
+                Some(tokens.primary)
+            } else {
+                None
+            };
+            let overview = account.sync_overview();
+            let row_h = if overview.is_some() {
+                BASE_ROW_H + PROGRESS_EXTRA_H
+            } else {
+                BASE_ROW_H
+            };
+            if index == shown {
+                target_y = cursor_y;
+                target_h = row_h;
+            }
+            cursor_y += row_h + ROW_GAP;
+            rows_data.push((index, is_library, primary, subtitle, status_dot, overview, row_h));
+        }
+
+        let pill_y = transition(
+            "sidebar-drive-pill-y",
+            target_y,
+            crate::motion::spatial(crate::motion::DURATION_NORMAL),
+            window,
+            cx,
+        );
+        let pill_h = transition(
+            "sidebar-drive-pill-h",
+            target_h,
+            crate::motion::spatial(crate::motion::DURATION_NORMAL),
+            window,
+            cx,
+        );
+        let sliding_bg = div()
+            .absolute()
+            .top(px(pill_y))
+            .left_0()
+            .right_0()
+            .h(px(pill_h))
+            .rounded(px(9.))
+            .bg(tokens.surface)
+            .border_1()
+            .border_color(tokens.border)
+            .when(!tokens.dark, |el| el.shadow_xs());
+
+        let mut drive_rows = v_flex().relative().gap(px(ROW_GAP));
+        for (index, is_library, primary, subtitle, status_dot, sync_overview, row_h) in rows_data {
             let active = index == shown;
             let item_id = SharedString::from(format!("account-{index}"));
             let fh = focus_handle(item_id.clone(), window, cx);
-            list = list.child(
+            drive_rows = drive_rows.child(
                 v_flex()
                     .id(item_id)
-                    .px_2p5()
-                    .py_1p5()
-                    .gap_1p5()
-                    .rounded(px(8.))
+                    .h(px(row_h))
+                    .px(px(9.))
+                    .justify_center()
+                    .gap_1()
+                    .rounded(px(9.))
                     .cursor_pointer()
                     .track_focus(&fh)
                     .tab_stop(true)
                     .border_1()
-                    .border_color(if active {
-                        tokens.border
-                    } else {
-                        gpui_kit::transparent_black()
-                    })
-                    .when(active, |item| item.bg(tokens.surface))
+                    .border_color(gpui_kit::transparent_black())
                     .when(!active, |item| {
                         item.hover(|style| style.bg(tokens.row_hover))
                             .active(|style| style.bg(tokens.active_subtle))
@@ -1677,19 +1974,33 @@ impl MainView {
                         h_flex()
                             .gap_2p5()
                             .items_center()
-                            .child(service_icon(is_library, 20.))
+                            .child(service_icon(is_library, 17.))
                             .child(
                                 v_flex()
                                     .flex_1()
                                     .min_w_0()
-                                    .child(div().text_sm().font_weight(FontWeight::MEDIUM).truncate().child(primary))
-                                    .children(
-                                        subtitle
-                                            .map(|sub| div().text_xs().text_color(tokens.muted).truncate().child(sub)),
-                                    ),
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(if active {
+                                                FontWeight::SEMIBOLD
+                                            } else {
+                                                FontWeight::MEDIUM
+                                            })
+                                            .text_color(tokens.fg)
+                                            .truncate()
+                                            .child(primary),
+                                    )
+                                    .children(subtitle.map(|sub| {
+                                        div()
+                                            .text_size(px(11.))
+                                            .text_color(tokens.muted)
+                                            .truncate()
+                                            .child(sub)
+                                    })),
                             )
                             .when_some(status_dot, |item, color| {
-                                item.child(div().size(px(7.)).flex_none().rounded_full().bg(color))
+                                item.child(div().size(px(6.)).flex_none().rounded_full().bg(color))
                             }),
                     )
                     .when_some(sync_overview, |item, overview| {
@@ -1705,11 +2016,10 @@ impl MainView {
                         };
                         item.child(
                             v_flex()
-                                .gap_1()
-                                .pt_0p5()
+                                .gap_0p5()
                                 .child(
                                     div()
-                                        .text_size(px(11.))
+                                        .text_size(px(10.5))
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(tokens.active_text)
                                         .truncate()
@@ -1736,28 +2046,51 @@ impl MainView {
                     })),
             );
         }
-        if can_add {
-            list = list.child(
-                btn_secondary_lg("switcher-add-account")
-                    .mt_1()
-                    .w_full()
-                    .icon(Icon::new(IconName::Plus))
-                    .label(text(t!("accounts.add")))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        let added = this.accounts.update(cx, |accounts, cx| accounts.add(cx));
-                        if let Err(e) = added {
-                            this.state.update(cx, |s, cx| s.report(Err(e), cx));
-                        }
-                    })),
-            );
-        }
-        Some(list)
+
+        let header = h_flex()
+            .pl(px(9.))
+            .pr(px(1.))
+            .pb_0p5()
+            .items_center()
+            .justify_between()
+            .child(
+                div()
+                    .text_size(px(11.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(tokens.muted)
+                    .child(text(t!("nav.drive"))),
+            )
+            .when(can_add, |bar| {
+                bar.child(
+                    btn_icon("switcher-add-account", IconName::Plus)
+                        .size(px(24.))
+                        .rounded(px(6.))
+                        .tooltip(text(t!("accounts.add")))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            let added = this.accounts.update(cx, |accounts, cx| accounts.add(cx));
+                            if let Err(e) = added {
+                                this.state.update(cx, |s, cx| s.report(Err(e), cx));
+                            }
+                        })),
+                )
+            });
+
+        Some(
+            v_flex()
+                .gap_1()
+                .pb_3()
+                .mb_2()
+                .border_b_1()
+                .border_color(tokens.border_subtle)
+                .child(header)
+                .child(div().relative().child(sliding_bg).child(drive_rows)),
+        )
     }
 
     fn render_sidebar(&mut self, tokens: Tokens, layout: Layout, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let switcher = self.account_switcher(tokens, window, cx);
         let state = self.state.read(cx);
-        let account = state.account.clone();
+        let paused = state.prefs.paused;
         let current = self.page;
         let refusal_count = state.refusals.len();
         let activity_error_count = state
@@ -1766,6 +2099,30 @@ impl MainView {
             .iter()
             .filter(|p| p.outcome != bd_activity::Outcome::Done)
             .count();
+
+        const NAV_ROW_H: f32 = 36.0;
+        const NAV_GAP: f32 = 2.0;
+        let nav_idx = Self::page_index(current);
+        let nav_pill_y = transition(
+            "sidebar-nav-pill-y",
+            nav_idx as f32 * (NAV_ROW_H + NAV_GAP),
+            crate::motion::spatial(crate::motion::DURATION_NORMAL),
+            window,
+            cx,
+        );
+        let nav_sliding_bg = div()
+            .absolute()
+            .top(px(nav_pill_y))
+            .left_0()
+            .right_0()
+            .h(px(NAV_ROW_H))
+            .rounded(px(8.))
+            .bg(linear_gradient(
+                90.0,
+                linear_color_stop(tokens.primary.opacity(if tokens.dark { 0.19 } else { 0.11 }), 0.0),
+                linear_color_stop(tokens.orchid.opacity(if tokens.dark { 0.11 } else { 0.06 }), 1.0),
+            ));
+
         let mut item = |id: &'static str,
                         page: Page,
                         icon: IconName,
@@ -1783,11 +2140,11 @@ impl MainView {
             let fh = focus_handle(id, window, cx);
             h_flex()
                 .id(id)
-                .px_2p5()
-                .py_1p5()
-                .gap_2()
+                .h(px(NAV_ROW_H))
+                .px(px(9.))
+                .gap_2p5()
                 .items_center()
-                .rounded(px(7.))
+                .rounded(px(8.))
                 .text_sm()
                 .cursor_pointer()
                 .track_focus(&fh)
@@ -1795,12 +2152,11 @@ impl MainView {
                 .border_1()
                 .border_color(gpui_kit::transparent_black())
                 .when(active, |item| {
-                    item.bg(tokens.primary_soft)
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(tokens.active_text)
+                    item.font_weight(FontWeight::MEDIUM).text_color(tokens.active_text)
                 })
                 .when(!active, |item| {
-                    item.hover(|style| style.bg(tokens.row_hover))
+                    item.text_color(tokens.fg)
+                        .hover(|style| style.bg(tokens.row_hover))
                         .active(|style| style.bg(tokens.active_subtle))
                 })
                 .focus_visible(|style| style.border_color(tokens.ring))
@@ -1852,90 +2208,27 @@ impl MainView {
             activity_error_count,
             tokens.warning,
         );
-        let nav_notifications = item(
-            "nav-notifications",
-            Page::Notifications,
-            IconName::Bell,
-            text(t!("page.notifications")),
-            0,
-            tokens.danger,
-        );
-        let nav_general = item(
-            "nav-general",
-            Page::General,
+        let nav_settings = item(
+            "nav-settings",
+            Page::Settings,
             IconName::Settings,
-            text(t!("page.general")),
+            text(t!("page.settings")),
             0,
             tokens.danger,
         );
-        let nav_about = item(
-            "nav-about",
-            Page::About,
-            IconName::Info,
-            text(t!("page.about")),
-            0,
-            tokens.danger,
-        );
-        let storage_fh = focus_handle("sidebar-storage-link", window, cx);
-        let storage = (current != Page::Sync)
-            .then_some(account)
-            .flatten()
-            .filter(|a| a.quota_total > 0)
-            .map(|account| {
+
+        let nav_group = div()
+            .relative()
+            .child(nav_sliding_bg)
+            .child(
                 v_flex()
-                    .id("sidebar-storage-link")
-                    .px_3()
-                    .py_2p5()
-                    .gap_1p5()
-                    .rounded(px(8.))
-                    .border_1()
-                    .border_color(tokens.border)
-                    .bg(tokens.surface.opacity(0.8))
-                    .cursor_pointer()
-                    .track_focus(&storage_fh)
-                    .tab_stop(true)
-                    .hover(|style| style.bg(tokens.surface).border_color(tokens.border_strong))
-                    .active(|style| style.bg(tokens.row_hover))
-                    .focus_visible(|style| style.border_color(tokens.ring))
-                    .on_click(cx.listener(|this, _, _, cx| this.show(Page::Sync, cx)))
-                    .on_key_down(cx.listener(|this, ev: &gpui_kit::KeyDownEvent, _, cx| {
-                        if matches!(ev.keystroke.key.as_str(), "enter" | "space") {
-                            this.show(Page::Sync, cx);
-                        }
-                    }))
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .text_xs()
-                            .font_weight(FontWeight::MEDIUM)
-                            .child(Icon::new(IconName::HardDrive).small().text_color(tokens.muted))
-                            .child(text(t!("storage.title"))),
-                    )
-                    .child(
-                        Progress::new("sidebar-storage")
-                            .value(account.used_fraction() * 100.)
-                            .color(if account.used_fraction() > 0.9 {
-                                tokens.danger
-                            } else {
-                                tokens.primary
-                            }),
-                    )
-                    .child(div().text_xs().text_color(tokens.muted).child(text(t!(
-                        "storage.used_of",
-                        used = human_size(account.quota_used),
-                        total = human_size(account.quota_total)
-                    ))))
-            });
-        let group_label = |label: SharedString| {
-            div()
-                .px_2p5()
-                .pt_1p5()
-                .pb_0p5()
-                .text_xs()
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(tokens.muted)
-                .child(label)
-        };
+                    .relative()
+                    .gap(px(NAV_GAP))
+                    .child(nav_sync)
+                    .child(nav_activity)
+                    .child(nav_settings),
+            );
+
         v_flex()
             .w(px(layout.sidebar_w))
             .flex_none()
@@ -1946,15 +2239,9 @@ impl MainView {
             .border_r_1()
             .border_color(tokens.border)
             .children(switcher)
-            .child(nav_sync)
-            .child(div().h(px(1.)).mx_2().my_1p5().bg(tokens.border_subtle))
-            .child(group_label(text(t!("nav.app"))))
-            .child(nav_activity)
-            .child(nav_notifications)
-            .child(nav_general)
-            .child(nav_about)
+            .child(nav_group)
             .child(div().flex_1())
-            .children(storage)
+            .child(self.render_telemetry_footer(paused, tokens, cx))
     }
 
     fn page_sync(
@@ -2084,17 +2371,26 @@ impl MainView {
                             this.state.update(cx, |s, cx| s.sign_in(cx));
                         })),
                 )
-        } else if layout.wide_hero {
+        } else {
+            let primary_cta = if folder_enabled == Some(true) {
+                btn_primary("hero-open-folder")
+                    .icon(Icon::new(IconName::FolderOpen))
+                    .label(text(t!("folder.open_folder")))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.state.update(cx, |s, cx| s.open_folder(cx));
+                    }))
+            } else {
+                btn_primary("hero-enable-folder")
+                    .icon(Icon::new(IconName::Folder))
+                    .label(text(t!("folder.enable")))
+                    .disabled_cursor(busy)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.state.update(cx, |s, cx| s.set_folder(true, cx));
+                    }))
+            };
             actions()
-                .child(
-                    btn_ghost("hero-open-online", palette, cx)
-                        .icon(Icon::new(IconName::ExternalLink))
-                        .label(text(t!("sync.open_online")))
-                        .tooltip(text(t!("item.view_online")))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.state.update(cx, |s, cx| s.view_online("", cx));
-                        })),
-                )
+                .gap_1p5()
+                .child(primary_cta)
                 .child(
                     btn_secondary("pause")
                         .icon(Icon::new(if paused { IconName::Play } else { IconName::Pause }))
@@ -2104,48 +2400,15 @@ impl MainView {
                         })),
                 )
                 .child(
-                    btn_secondary("refresh")
-                        .icon(Icon::new(IconName::RefreshCw))
-                        .label(text(t!("folder.refresh")))
+                    btn_icon("refresh", IconName::RefreshCw)
+                        .tooltip(text(t!("folder.refresh")))
                         .disabled_cursor(busy || paused)
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.state.update(cx, |s, cx| s.refresh(cx))
                         })),
                 )
-        } else {
-            h_flex()
-                .w_full()
-                .pt_3()
-                .border_t_1()
-                .border_color(palette.border_subtle)
-                .gap_2()
-                .items_center()
-                .justify_between()
-                .flex_wrap()
                 .child(
-                    actions()
-                        .child(
-                            btn_secondary("pause")
-                                .icon(Icon::new(if paused { IconName::Play } else { IconName::Pause }))
-                                .label(text(if paused { t!("sync.resume") } else { t!("sync.pause") }))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.state.update(cx, |s, cx| s.set_paused(!paused, cx))
-                                })),
-                        )
-                        .child(
-                            btn_secondary("refresh")
-                                .icon(Icon::new(IconName::RefreshCw))
-                                .label(text(t!("folder.refresh")))
-                                .disabled_cursor(busy || paused)
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.state.update(cx, |s, cx| s.refresh(cx))
-                                })),
-                        ),
-                )
-                .child(
-                    btn_ghost("hero-open-online", palette, cx)
-                        .icon(Icon::new(IconName::ExternalLink))
-                        .label(text(t!("sync.open_online")))
+                    btn_icon("hero-open-online", IconName::ExternalLink)
                         .tooltip(text(t!("item.view_online")))
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.state.update(cx, |s, cx| s.view_online("", cx));
@@ -2156,14 +2419,21 @@ impl MainView {
             h_flex()
                 .gap_4()
                 .items_center()
+                .justify_between()
                 .child(hero_identity)
                 .child(hero_actions)
                 .into_any_element()
         } else {
             v_flex()
-                .gap_3p5()
+                .gap_3()
                 .child(hero_identity)
-                .child(hero_actions)
+                .child(
+                    div()
+                        .pt_2p5()
+                        .border_t_1()
+                        .border_color(palette.border_subtle)
+                        .child(hero_actions),
+                )
                 .into_any_element()
         };
         // Live sync progress bar inside the hero card for every active sync action (no dumb spinners).
@@ -2374,274 +2644,413 @@ impl MainView {
         };
         sections.extend(refusals.map(IntoElement::into_any_element));
 
-        // Storage card: OneDrive cloud storage + local disk space actually used on this computer.
+        // Compact 2-column Storage strip: Cloud storage (Horizon Indigo) | Local device usage (Orchid Rose).
         {
             let has_cloud = account_info.quota_total > 0;
             let show_disk = folder_enabled == Some(true) || matches!(disk_usage, DiskUsage::Ready { .. });
             if has_cloud || show_disk {
-                let mut storage_card = card(palette);
+                let mut strip = h_flex()
+                    .rounded(px(12.))
+                    .border_1()
+                    .border_color(palette.border)
+                    .bg(palette.surface)
+                    .overflow_hidden();
+
                 if has_cloud {
                     let fraction = account_info.used_fraction();
-                    storage_card = storage_card.child(
-                        v_flex()
-                            .px_4()
-                            .py_3()
-                            .gap_2()
-                            .child(
-                                h_flex()
-                                    .gap_x_3()
-                                    .gap_y_2()
-                                    .items_center()
-                                    .flex_wrap()
-                                    .child(
-                                        h_flex()
-                                            .flex_1()
-                                            .min_w(px(200.))
-                                            .gap_3()
-                                            .items_center()
-                                            .child(icon_tile(
-                                                IconName::Globe,
-                                                palette.primary,
-                                                palette.primary_soft,
-                                                32.,
-                                            ))
-                                            .child(
-                                                v_flex()
-                                                    .flex_1()
-                                                    .min_w_0()
-                                                    .gap_0p5()
-                                                    .child(
-                                                        div()
-                                                            .text_sm()
-                                                            .font_weight(FontWeight::MEDIUM)
-                                                            .child(text(t!("storage.cloud_title"))),
-                                                    )
-                                                    .child(div().text_xs().text_color(palette.muted).child(format!(
-                                                        "{} · {}",
-                                                        t!(
-                                                            "storage.used_of",
-                                                            used = human_size(account_info.quota_used),
-                                                            total = human_size(account_info.quota_total)
-                                                        ),
-                                                        t!(
-                                                            "storage.free",
-                                                            free = human_size(
-                                                                account_info
-                                                                    .quota_total
-                                                                    .saturating_sub(account_info.quota_used)
-                                                            )
-                                                        )
-                                                    ))),
-                                            ),
-                                    )
-                                    .when(account_info.personal, |row| {
-                                        row.child(
-                                            btn_secondary("manage-storage")
-                                                .icon(Icon::new(IconName::ExternalLink))
-                                                .label(text(t!("storage.manage")))
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.state.update(cx, |s, cx| s.manage_storage(cx))
-                                                })),
-                                        )
-                                    }),
-                            )
-                            .child(
-                                Progress::new("sync-cloud-storage")
-                                    .value(fraction * 100.)
-                                    .color(if fraction > 0.9 {
-                                        palette.danger
-                                    } else {
-                                        palette.primary
-                                    }),
-                            ),
+                    let smooth_cloud_pct = transition(
+                        "storage-cloud-pct",
+                        (fraction * 100.0).clamp(0.0, 100.0),
+                        crate::motion::spatial(Duration::from_millis(220)),
+                        window,
+                        cx,
                     );
+                    let cloud_col = v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .px_4()
+                        .py_3()
+                        .gap_2()
+                        .child(
+                            h_flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(palette.muted)
+                                        .child(text(t!("storage.cloud_short"))),
+                                )
+                                .child(
+                                    h_flex()
+                                        .gap_1p5()
+                                        .items_center()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_family(Tokens::mono_font())
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(palette.fg)
+                                                .whitespace_nowrap()
+                                                .child(format!(
+                                                    "{} / {}",
+                                                    human_size(account_info.quota_used),
+                                                    human_size(account_info.quota_total)
+                                                )),
+                                        )
+                                        .when(account_info.personal, |row| {
+                                            row.child(
+                                                btn_icon("manage-storage", IconName::ExternalLink)
+                                                    .size(px(22.))
+                                                    .rounded(px(6.))
+                                                    .tooltip(text(t!("storage.manage")))
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.state.update(cx, |s, cx| s.manage_storage(cx))
+                                                    })),
+                                            )
+                                        }),
+                                ),
+                        )
+                        .child(
+                            Progress::new("sync-cloud-storage")
+                                .xsmall()
+                                .value(smooth_cloud_pct)
+                                .color(if fraction > 0.9 {
+                                    palette.danger
+                                } else {
+                                    palette.primary
+                                }),
+                        );
+                    strip = strip.child(cloud_col);
                 }
+
+                if has_cloud && show_disk {
+                    strip = strip.child(div().w(px(1.)).self_stretch().bg(palette.border_subtle));
+                }
+
                 if show_disk {
-                    if has_cloud {
-                        storage_card = storage_card.child(divider(palette));
-                    }
-                    let disk_block: AnyElement = match disk_usage {
+                    let disk_col: Div = match disk_usage {
                         DiskUsage::Ready { files, bytes } => {
-                            let detail_line: SharedString = if bytes == 0 {
+                            let local_pct_target = if account_info.quota_used > 0 {
+                                (bytes as f64 / account_info.quota_used as f64 * 100.0).clamp(0.0, 100.0) as f32
+                            } else if bytes > 0 {
+                                100.0
+                            } else {
+                                0.0
+                            };
+                            let smooth_local_pct = transition(
+                                "storage-local-pct",
+                                local_pct_target,
+                                crate::motion::spatial(Duration::from_millis(220)),
+                                window,
+                                cx,
+                            );
+                            let saved_hint: Option<SharedString> = (account_info.quota_used > bytes && bytes > 0)
+                                .then(|| {
+                                    let saved = human_size(account_info.quota_used.saturating_sub(bytes));
+                                    format!("· {}", t!("storage.disk_saved", saved = saved)).into()
+                                });
+                            let value_label: SharedString = if bytes == 0 {
                                 text(t!("storage.disk_online_only"))
                             } else {
-                                let files_part = if files == 1 {
-                                    t!("storage.disk_files_one").into_owned()
-                                } else {
-                                    t!("storage.disk_files_many", count = group_thousands(files)).into_owned()
-                                };
-                                if account_info.quota_used > bytes {
-                                    let saved = human_size(account_info.quota_used.saturating_sub(bytes));
-                                    format!("{files_part} · {}", t!("storage.disk_saved", saved = saved)).into()
-                                } else {
-                                    files_part.into()
-                                }
+                                format!("{} ({})", human_size(bytes), group_thousands(files)).into()
                             };
-                            let local_fraction = (account_info.quota_used > 0).then(|| {
-                                (bytes as f64 / account_info.quota_used as f64).clamp(0.0, 1.0) as f32
-                            });
                             v_flex()
+                                .flex_1()
+                                .min_w_0()
                                 .px_4()
                                 .py_3()
                                 .gap_2()
                                 .child(
                                     h_flex()
-                                        .gap_x_3()
-                                        .gap_y_2()
                                         .items_center()
+                                        .justify_between()
+                                        .gap_2()
                                         .child(
                                             h_flex()
                                                 .flex_1()
-                                                .min_w(px(200.))
-                                                .gap_3()
-                                                .items_center()
-                                                .child(icon_tile(
-                                                    IconName::HardDrive,
-                                                    palette.icon,
-                                                    palette.surface_subtle,
-                                                    32.,
-                                                ))
+                                                .min_w_0()
+                                                .gap_1p5()
+                                                .items_baseline()
                                                 .child(
-                                                    v_flex()
-                                                        .flex_1()
-                                                        .min_w_0()
-                                                        .gap_0p5()
-                                                        .child(
-                                                            h_flex()
-                                                                .gap_2()
-                                                                .items_baseline()
-                                                                .flex_wrap()
-                                                                .child(
-                                                                    div()
-                                                                        .text_sm()
-                                                                        .font_weight(FontWeight::MEDIUM)
-                                                                        .child(text(t!("storage.disk_title"))),
-                                                                )
-                                                                .child(
-                                                                    div()
-                                                                        .text_xs()
-                                                                        .font_family(Tokens::mono_font())
-                                                                        .font_weight(FontWeight::MEDIUM)
-                                                                        .text_color(palette.active_text)
-                                                                        .child(text(t!(
-                                                                            "storage.disk_used",
-                                                                            size = human_size(bytes)
-                                                                        ))),
-                                                                ),
-                                                        )
-                                                        .child(
-                                                            div()
-                                                                .text_xs()
-                                                                .text_color(palette.muted)
-                                                                .child(detail_line),
-                                                        ),
-                                                ),
+                                                    div()
+                                                        .text_xs()
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(palette.muted)
+                                                        .whitespace_nowrap()
+                                                        .child(text(t!("storage.local_short"))),
+                                                )
+                                                .when_some(saved_hint, |row, hint| {
+                                                    row.child(
+                                                        div()
+                                                            .text_size(px(11.))
+                                                            .text_color(palette.muted.opacity(0.8))
+                                                            .truncate()
+                                                            .child(hint),
+                                                    )
+                                                }),
                                         )
                                         .child(
-                                            btn_icon("refresh-disk-usage", IconName::RefreshCw)
-                                                .tooltip(text(t!("storage.disk_refresh")))
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.state.update(cx, |s, cx| s.refresh_disk_usage(cx));
-                                                })),
+                                            h_flex()
+                                                .flex_none()
+                                                .gap_1p5()
+                                                .items_center()
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .font_family(Tokens::mono_font())
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(palette.fg)
+                                                        .whitespace_nowrap()
+                                                        .child(value_label),
+                                                )
+                                                .child(
+                                                    btn_icon("refresh-disk-usage", IconName::RefreshCw)
+                                                        .size(px(22.))
+                                                        .rounded(px(6.))
+                                                        .tooltip(text(t!("storage.disk_refresh")))
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            this.state.update(cx, |s, cx| s.refresh_disk_usage(cx));
+                                                        })),
+                                                ),
                                         ),
                                 )
-                                .when_some(local_fraction, |col, frac| {
-                                    col.child(
-                                        Progress::new("sync-disk-usage")
-                                            .value(frac * 100.)
-                                            .color(palette.success),
-                                    )
-                                })
-                                .into_any_element()
+                                .child(
+                                    Progress::new("sync-disk-usage")
+                                        .xsmall()
+                                        .value(smooth_local_pct)
+                                        .color(palette.orchid),
+                                )
                         }
                         DiskUsage::Idle | DiskUsage::Loading => v_flex()
+                            .flex_1()
+                            .min_w_0()
                             .px_4()
                             .py_3()
                             .gap_2()
                             .child(
                                 h_flex()
-                                    .gap_3()
                                     .items_center()
-                                    .child(icon_tile(
-                                        IconName::HardDrive,
-                                        palette.icon,
-                                        palette.surface_subtle,
-                                        32.,
-                                    ))
+                                    .justify_between()
+                                    .gap_2()
                                     .child(
-                                        v_flex()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .gap_0p5()
-                                            .child(
-                                                div()
-                                                    .text_sm()
-                                                    .font_weight(FontWeight::MEDIUM)
-                                                    .child(text(t!("storage.disk_title"))),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .text_color(palette.muted)
-                                                    .child(text(t!("storage.disk_calculating"))),
-                                            ),
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(palette.muted)
+                                            .child(text(t!("storage.local_short"))),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(palette.muted)
+                                            .truncate()
+                                            .child(text(t!("storage.disk_calculating"))),
                                     ),
                             )
                             .child(
                                 Progress::new("disk-usage-loading")
                                     .xsmall()
                                     .loading(true)
-                                    .color(palette.primary),
-                            )
-                            .into_any_element(),
-                        DiskUsage::Unavailable => h_flex()
+                                    .color(palette.orchid),
+                            ),
+                        DiskUsage::Unavailable => v_flex()
+                            .flex_1()
+                            .min_w_0()
                             .px_4()
                             .py_3()
-                            .gap_3()
-                            .items_center()
-                            .child(icon_tile(
-                                IconName::HardDrive,
-                                palette.icon,
-                                palette.surface_subtle,
-                                32.,
-                            ))
+                            .gap_2()
                             .child(
-                                v_flex()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .gap_0p5()
-                                    .child(
-                                        div()
-                                            .text_sm()
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .child(text(t!("storage.disk_title"))),
-                                    )
+                                h_flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
                                     .child(
                                         div()
                                             .text_xs()
+                                            .font_weight(FontWeight::MEDIUM)
                                             .text_color(palette.muted)
-                                            .child(text(t!("ondemand.download_size_unknown"))),
+                                            .child(text(t!("storage.local_short"))),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .gap_1p5()
+                                            .items_center()
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(palette.muted)
+                                                    .child(text(t!("ondemand.download_size_unknown"))),
+                                            )
+                                            .child(
+                                                btn_icon("refresh-disk-usage", IconName::RefreshCw)
+                                                    .size(px(22.))
+                                                    .rounded(px(6.))
+                                                    .tooltip(text(t!("storage.disk_refresh")))
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.state.update(cx, |s, cx| s.refresh_disk_usage(cx));
+                                                    })),
+                                            ),
                                     ),
-                            )
-                            .child(
-                                btn_icon("refresh-disk-usage", IconName::RefreshCw)
-                                    .tooltip(text(t!("storage.disk_refresh")))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.state.update(cx, |s, cx| s.refresh_disk_usage(cx));
-                                    })),
-                            )
-                            .into_any_element(),
+                            ),
                     };
-                    storage_card = storage_card.child(disk_block);
+                    strip = strip.child(disk_col);
                 }
-                sections.push(section(heading(text(t!("storage.title")), palette), storage_card).into_any_element());
+
+                sections.push(strip.into_any_element());
             }
         }
 
+        // Glanceable Recent Files card (top 3 named recent file operations for this account).
+        {
+            let state = self.state.read(cx);
+            let acct_data = state.data_path.as_ref();
+            let frees_files = state.on_demand_actions;
+            let recent_files: Vec<bd_activity::Past> = state
+                .activity
+                .recent
+                .iter()
+                .filter(|p| {
+                    !p.what.is_empty() && (p.account.is_empty() || p.account == acct_data)
+                })
+                .take(3)
+                .cloned()
+                .collect();
+            if !recent_files.is_empty() {
+                let total_recent = recent_files.len();
+                let mut recent_card = card(palette);
+                for (idx, entry) in recent_files.into_iter().enumerate() {
+                    if idx > 0 {
+                        recent_card = recent_card.child(divider_inset(palette, 44.));
+                    }
+                    let (icon, tint) = activity_item_icon(&entry.what, entry.kind, entry.outcome, palette);
+                    let file_name = entry
+                        .what
+                        .rsplit(['/', '\\'])
+                        .next()
+                        .unwrap_or(&entry.what)
+                        .to_owned();
+                    let action_line: SharedString = match (entry.kind, entry.outcome) {
+                        (bd_activity::Kind::Download, bd_activity::Outcome::Done) if entry.amount > 0 => {
+                            text(t!("activity.downloaded", size = human_size(entry.amount)))
+                        }
+                        (bd_activity::Kind::Upload, bd_activity::Outcome::Done) if entry.amount > 0 => {
+                            text(t!("activity.uploaded", size = human_size(entry.amount)))
+                        }
+                        (bd_activity::Kind::CreateFolder, bd_activity::Outcome::Done) => {
+                            text(t!("activity.folder_created"))
+                        }
+                        (bd_activity::Kind::Move, bd_activity::Outcome::Done) => text(t!("activity.moved")),
+                        (bd_activity::Kind::Delete, bd_activity::Outcome::Done) => text(t!("activity.deleted")),
+                        (bd_activity::Kind::Remote, bd_activity::Outcome::Done) => text(t!("activity.remote")),
+                        (bd_activity::Kind::RemoteDeleted, bd_activity::Outcome::Done) => {
+                            text(t!("activity.remote_deleted"))
+                        }
+                        (_, bd_activity::Outcome::Refused) => text(t!("activity.refused")),
+                        (bd_activity::Kind::Download, bd_activity::Outcome::Failed) => {
+                            text(t!("activity.download_failed"))
+                        }
+                        _ => text(t!("activity.failed")),
+                    };
+                    let today = chrono::Local::now().date_naive();
+                    let time_text = chrono::DateTime::from_timestamp(entry.time as i64, 0)
+                        .map(|dt| {
+                            let local = dt.with_timezone(&chrono::Local);
+                            if local.date_naive() == today {
+                                local.format("%H:%M").to_string()
+                            } else {
+                                local.format("%d/%m %H:%M").to_string()
+                            }
+                        })
+                        .unwrap_or_default();
+                    let menu = ItemMenu {
+                        state: self.state.clone(),
+                        what: entry.what.clone().into(),
+                        exists: !matches!(entry.kind, bd_activity::Kind::Delete | bd_activity::Kind::RemoteDeleted),
+                        has_local,
+                        file_manager,
+                        frees_files,
+                    };
+                    let menu_ctx = menu.clone();
+                    let is_first = idx == 0;
+                    let is_last = idx + 1 == total_recent;
+                    recent_card = recent_card.child(
+                        h_flex()
+                            .id(("overview-recent", idx))
+                            .px_4()
+                            .py_2p5()
+                            .gap_3()
+                            .items_center()
+                            .when(is_first, |el| el.rounded_t(px(11.)))
+                            .when(is_last, |el| el.rounded_b(px(11.)))
+                            .hover(|s| s.bg(palette.row_hover))
+                            .context_menu(move |popup, _, _| menu_ctx.fill(popup))
+                            .child(Icon::new(icon).small().flex_none().text_color(tint))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_sm()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .truncate()
+                                    .child(file_name),
+                            )
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .text_xs()
+                                    .text_color(if entry.outcome != bd_activity::Outcome::Done {
+                                        palette.danger
+                                    } else {
+                                        palette.muted
+                                    })
+                                    .whitespace_nowrap()
+                                    .child(action_line),
+                            )
+                            .child(
+                                div()
+                                    .min_w(px(58.))
+                                    .flex_none()
+                                    .text_right()
+                                    .text_xs()
+                                    .font_family(mono_font.clone())
+                                    .text_color(palette.muted)
+                                    .whitespace_nowrap()
+                                    .child(time_text),
+                            )
+                            .child(menu.button(SharedString::from(format!("overview-recent-menu-{idx}")))),
+                    );
+                }
+                let recent_header = heading(text(t!("section.recent_files")), palette)
+                    .justify_between()
+                    .child(
+                        btn_ghost("overview-see-all", palette, cx)
+                            .h(px(26.))
+                            .px_2()
+                            .label(text(t!("section.see_all")))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.activity_tab = ActivityTab::Feed;
+                                this.show(Page::Activity, cx);
+                            })),
+                    );
+                sections.push(section(recent_header, recent_card).into_any_element());
+            }
+        }
+
+        // Progressive-disclosure Accordion 1: Folders & offline storage (collapsed by default).
+        let open_offline = self.open_offline;
         let confirming_remove = self.confirming_remove;
         let confirming_download_all = self.confirming_download_all;
         let confirming_free_space = self.confirming_free_space;
         let state = self.state.read(cx);
+        let offline_summary: SharedString = match (folder_enabled, &folder_path) {
+            (Some(true), Some(path)) => format!("{} · {path}", t!("folder.enabled")).into(),
+            (Some(true), None) => text(t!("folder.enabled")),
+            (Some(false), _) => text(t!("folder.disabled")),
+            (None, _) => text(t!("folder.unknown")),
+        };
         let enabled_detail = match (folder_enabled, &folder_path) {
             (Some(true), Some(path)) => state_detail(
                 SharedString::from(format!("{} · {path}", t!("folder.enabled"))),
@@ -2652,66 +3061,119 @@ impl MainView {
             (Some(false), _) => state_detail(text(t!("folder.disabled")), palette.muted.opacity(0.6), palette),
             (None, _) => state_detail(text(t!("folder.unknown")), palette.muted.opacity(0.6), palette),
         };
-        let mut folder = card(palette).child(
-            row(
-                IconName::Folder,
-                text(t!("folder.title", app = file_manager)),
-                enabled_detail,
-                palette,
-            )
-            .when(folder_enabled == Some(true) && !confirming_remove, |row| {
-                row.child(
-                    actions()
-                        .child(
-                            btn_secondary("folder-open")
-                                .label(text(t!("folder.open")))
-                                .on_click(
-                                    cx.listener(|this, _, _, cx| this.state.update(cx, |s, cx| s.open_folder(cx))),
-                                ),
-                        )
-                        .child(
-                            btn_ghost("folder-off", palette, cx)
-                                .label(text(t!("folder.remove")))
-                                .disabled_cursor(busy)
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.confirming_remove = true;
-                                    cx.notify();
-                                })),
-                        ),
+        let folder_name_present = state.folder_name.is_some();
+        let on_demand_actions = state.on_demand_actions;
+        let choosing_folders = self.choosing_folders;
+
+        let mut offline_card = card(palette).child(
+            h_flex()
+                .id("acc-offline")
+                .px_4()
+                .py_3()
+                .gap_3()
+                .items_center()
+                .cursor_pointer()
+                .rounded_t(px(11.))
+                .when(!open_offline, |el| el.rounded_b(px(11.)))
+                .hover(|s| s.bg(palette.row_hover))
+                .child(Icon::new(IconName::Folder).small().flex_none().text_color(palette.icon))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_sm()
+                        .font_weight(FontWeight::MEDIUM)
+                        .truncate()
+                        .child(text(t!("section.offline"))),
                 )
-            })
-            .when(folder_enabled == Some(true) && confirming_remove, |row| {
-                row.child(
-                    actions()
-                        .child(
-                            btn_secondary("folder-off-cancel")
-                                .label(text(t!("action.cancel")))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.confirming_remove = false;
-                                    cx.notify();
-                                })),
-                        )
-                        .child(
-                            btn_danger("folder-off-confirm")
-                                .label(text(t!("folder.remove_confirm")))
-                                .disabled_cursor(busy)
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.confirming_remove = false;
-                                    this.state.update(cx, |s, cx| s.set_folder(false, cx));
-                                })),
-                        ),
+                .child(
+                    div()
+                        .max_w(px(260.))
+                        .text_xs()
+                        .text_color(palette.muted)
+                        .truncate()
+                        .child(offline_summary),
                 )
-            })
-            .when(folder_enabled != Some(true), |row| {
-                row.child(
-                    btn_primary("folder-on")
-                        .label(text(t!("folder.enable")))
-                        .disabled_cursor(busy)
-                        .on_click(cx.listener(|this, _, _, cx| this.state.update(cx, |s, cx| s.set_folder(true, cx)))),
+                .child(
+                    Icon::new(if open_offline {
+                        IconName::ChevronDown
+                    } else {
+                        IconName::ChevronRight
+                    })
+                    .xsmall()
+                    .flex_none()
+                    .text_color(palette.muted),
                 )
-            }),
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.open_offline = !this.open_offline;
+                    cx.notify();
+                })),
         );
-        if state.folder_name.is_some() && folder_enabled != Some(true) {
+
+        let mut folder = v_flex()
+            .rounded_b(px(11.))
+            .border_t_1()
+            .border_color(palette.border_subtle)
+            .child(
+                row(
+                    IconName::Folder,
+                    text(t!("folder.title", app = file_manager)),
+                    enabled_detail,
+                    palette,
+                )
+                .when(folder_enabled == Some(true) && !confirming_remove, |row| {
+                    row.child(
+                        actions()
+                            .child(
+                                btn_secondary("folder-open")
+                                    .label(text(t!("folder.open")))
+                                    .on_click(
+                                        cx.listener(|this, _, _, cx| this.state.update(cx, |s, cx| s.open_folder(cx))),
+                                    ),
+                            )
+                            .child(
+                                btn_ghost("folder-off", palette, cx)
+                                    .label(text(t!("folder.remove")))
+                                    .disabled_cursor(busy)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.confirming_remove = true;
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                })
+                .when(folder_enabled == Some(true) && confirming_remove, |row| {
+                    row.child(
+                        actions()
+                            .child(
+                                btn_secondary("folder-off-cancel")
+                                    .label(text(t!("action.cancel")))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.confirming_remove = false;
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                btn_danger("folder-off-confirm")
+                                    .label(text(t!("folder.remove_confirm")))
+                                    .disabled_cursor(busy)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.confirming_remove = false;
+                                        this.state.update(cx, |s, cx| s.set_folder(false, cx));
+                                    })),
+                            ),
+                    )
+                })
+                .when(folder_enabled != Some(true), |row| {
+                    row.child(
+                        btn_primary("folder-on")
+                            .label(text(t!("folder.enable")))
+                            .disabled_cursor(busy)
+                            .on_click(cx.listener(|this, _, _, cx| this.state.update(cx, |s, cx| s.set_folder(true, cx)))),
+                    )
+                }),
+            );
+        if folder_name_present && folder_enabled != Some(true) {
             if let Some(place) = folder_place {
                 folder = folder.child(divider(palette)).child(
                     row(
@@ -2731,7 +3193,7 @@ impl MainView {
                 );
             }
         }
-        if state.on_demand_actions && folder_enabled == Some(true) {
+        if on_demand_actions && folder_enabled == Some(true) {
             folder = folder
                 .child(divider(palette))
                 .child(
@@ -3059,7 +3521,6 @@ impl MainView {
                     )
                 });
         }
-        let choosing_folders = self.choosing_folders;
         folder = folder.child(divider(palette)).child(
             row(
                 IconName::FolderOpen,
@@ -3140,37 +3601,44 @@ impl MainView {
                         view_entity,
                         "account-folders-list",
                         item_sizes,
-                        move |this, range, _, cx| {
+                        move |this, range, window, cx| {
                             let FolderList::Loaded(list) = &this.state.read(cx).top_folders else {
                                 return Vec::new();
                             };
-                            range
+                            let entries: Vec<(usize, SharedString, bool, SharedString)> = range
                                 .filter_map(|index| {
                                     let folder = list.get(index)?;
-                                    let id = folder.id.clone();
-                                    let shown = folder.shown;
-                                    let name = folder.name.clone();
-                                    Some(
-                                        h_flex()
-                                            .w_full()
-                                            .h(px(FOLDER_ROW_H))
-                                            .px_4()
-                                            .min_w_0()
-                                            .items_center()
-                                            .hover(|s| s.bg(palette.row_hover))
-                                            .child(checkbox_control(
-                                                Checkbox::new(("top-folder", index))
-                                                    .checked(shown)
-                                                    .label(name)
-                                                    .on_click(cx.listener(move |this, shown: &bool, _, cx| {
-                                                        let shown = *shown;
-                                                        this.state
-                                                            .update(cx, |s, cx| s.set_folder_shown(&id, shown, cx));
-                                                    })),
-                                                false,
-                                            ))
-                                            .into_any_element(),
-                                    )
+                                    Some((index, folder.id.clone(), folder.shown, folder.name.clone()))
+                                })
+                                .collect();
+                            entries
+                                .into_iter()
+                                .map(|(index, id, shown, name)| {
+                                    let view = cx.entity().clone();
+                                    h_flex()
+                                        .w_full()
+                                        .h(px(FOLDER_ROW_H))
+                                        .px_4()
+                                        .min_w_0()
+                                        .items_center()
+                                        .hover(|s| s.bg(palette.row_hover))
+                                        .child(animated_checkbox(
+                                            ("top-folder", index),
+                                            shown,
+                                            false,
+                                            Some(name),
+                                            palette,
+                                            window,
+                                            cx,
+                                            move |next, _, cx| {
+                                                let id = id.clone();
+                                                view.update(cx, |this, cx| {
+                                                    this.state
+                                                        .update(cx, |s, cx| s.set_folder_shown(&id, next, cx));
+                                                });
+                                            },
+                                        ))
+                                        .into_any_element()
                                 })
                                 .collect()
                         },
@@ -3191,18 +3659,22 @@ impl MainView {
                 }
             };
             v_flex()
+                .rounded_b(px(11.))
                 .child(divider(palette).ml_0())
                 .child(body)
                 .into_any_element()
         }) {
             folder = folder.child(panel);
         }
-        sections.push(section(heading(text(t!("section.files")), palette), folder).into_any_element());
+        if let Some(offline_panel) = animated_disclosure("panel-offline", open_offline, window, cx, |_| {
+            folder.into_any_element()
+        }) {
+            offline_card = offline_card.child(offline_panel);
+        }
+        sections.push(offline_card.into_any_element());
 
-        // Static transfer policy (exclusions + bandwidth limits) collapsed into one card
-        // with live summaries so operational controls stay scannable above the fold.
-        let editing_exclusions = self.editing_exclusions;
-        let editing_limits = self.editing_limits;
+        // Progressive-disclosure Accordion 2: Transfer rules (exclusions + bandwidth limits).
+        let open_rules = self.open_rules;
         let exclude_summary = match prefs.exclude.len() {
             0 => text(t!("exclude.summary_none")),
             1 => text(t!("exclude.summary_one")),
@@ -3234,35 +3706,57 @@ impl MainView {
                 parts.join(" · ").into()
             }
         };
+        let rules_summary: SharedString = format!("{exclude_summary} · {limits_summary}").into();
 
-        let mut rules = card(palette).child(
-            row(
-                IconName::Ban,
-                text(t!("section.excluded")),
-                detail(
-                    if editing_exclusions {
-                        text(t!("exclude.detail"))
+        let mut rules_card = card(palette).child(
+            h_flex()
+                .id("acc-rules")
+                .px_4()
+                .py_3()
+                .gap_3()
+                .items_center()
+                .cursor_pointer()
+                .rounded_t(px(11.))
+                .when(!open_rules, |el| el.rounded_b(px(11.)))
+                .hover(|s| s.bg(palette.row_hover))
+                .child(Icon::new(IconName::SlidersHorizontal).small().flex_none().text_color(palette.icon))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_sm()
+                        .font_weight(FontWeight::MEDIUM)
+                        .truncate()
+                        .child(text(t!("section.transfer_rules"))),
+                )
+                .child(
+                    div()
+                        .max_w(px(260.))
+                        .text_xs()
+                        .text_color(palette.muted)
+                        .truncate()
+                        .child(rules_summary),
+                )
+                .child(
+                    Icon::new(if open_rules {
+                        IconName::ChevronDown
                     } else {
-                        exclude_summary
-                    },
-                    palette.muted,
-                ),
-                palette,
-            )
-            .child(
-                btn_secondary("toggle-exclusions")
-                    .label(text(if editing_exclusions {
-                        t!("action.done")
-                    } else {
-                        t!("action.edit")
-                    }))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.editing_exclusions = !this.editing_exclusions;
-                        cx.notify();
-                    })),
-            ),
+                        IconName::ChevronRight
+                    })
+                    .xsmall()
+                    .flex_none()
+                    .text_color(palette.muted),
+                )
+                .on_click(cx.listener(|this, _, window, cx| {
+                    if this.open_rules {
+                        this.commit_limits(window, cx);
+                    }
+                    this.open_rules = !this.open_rules;
+                    cx.notify();
+                })),
         );
-        if let Some(panel) = animated_disclosure("disclosure-exclusions", editing_exclusions, window, cx, |cx| {
+
+        let rules_panel = {
             let can_add_exclusion = self
                 .exclusion
                 .read(cx)
@@ -3270,7 +3764,7 @@ impl MainView {
                 .split([',', ';', ' '])
                 .any(|p| bd_ffi::prefs::normalize_pattern(p).is_some());
             let chips = h_flex()
-                .pl(px(60.))
+                .pl(px(44.))
                 .pr_4()
                 .pb_3()
                 .gap_1p5()
@@ -3292,66 +3786,25 @@ impl MainView {
                         .child(SharedString::from(pattern.clone()))
                         .child(
                             btn_icon(("remove-exclusion", index), IconName::Close)
+                                .size(px(20.))
+                                .rounded_full()
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.state.update(cx, |s, cx| s.remove_exclusion(&removed, cx))
                                 })),
                         )
                 }));
-            v_flex()
-                .child(
-                    h_flex()
-                        .pl(px(60.))
-                        .pr_4()
-                        .pb_3()
-                        .gap_2()
-                        .child(div().flex_1().child(Input::new(&self.exclusion)))
-                        .child(
-                            btn_secondary("add-exclusion")
-                                .disabled_cursor(!can_add_exclusion)
-                                .label(text(t!("exclude.add")))
-                                .on_click(cx.listener(|this, _, window, cx| this.add_exclusion(window, cx))),
-                        ),
-                )
-                .when(!prefs.exclude.is_empty(), |panel| panel.child(chips))
-                .into_any_element()
-        }) {
-            rules = rules.child(panel);
-        }
-        rules = rules.child(divider(palette)).child(
-            row(
-                IconName::ArrowDown,
-                text(t!("limits.title")),
-                detail(limits_summary, palette.muted),
-                palette,
-            )
-            .child(
-                btn_secondary("toggle-limits")
-                    .label(text(if editing_limits {
-                        t!("action.done")
-                    } else {
-                        t!("action.edit")
-                    }))
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        if this.editing_limits {
-                            this.commit_limits(window, cx);
-                        }
-                        this.editing_limits = !this.editing_limits;
-                        cx.notify();
-                    })),
-            ),
-        );
-        if let Some(panel) = animated_disclosure("disclosure-limits", editing_limits, window, cx, |cx| {
             let dl_invalid = self.download_limit_invalid;
             let ul_invalid = self.upload_limit_invalid;
-            let limit_row = |id: &'static str,
-                             title: SharedString,
-                             limit: u64,
-                             input: &Entity<InputState>,
-                             invalid: bool,
-                             download: bool| {
+            let mut limit_row = |id: &'static str,
+                                 title: SharedString,
+                                 limit: u64,
+                                 input: &Entity<InputState>,
+                                 invalid: bool,
+                                 download: bool| {
                 let field = input.clone();
+                let view = cx.entity().clone();
                 v_flex()
-                    .pl(px(60.))
+                    .pl(px(44.))
                     .pr_4()
                     .py_2()
                     .gap_1()
@@ -3365,6 +3818,7 @@ impl MainView {
                                 row.child(
                                     h_flex()
                                         .gap_1p5()
+                                        .items_center()
                                         .child(div().w(px(96.)).child(Input::new(input)))
                                         .child(
                                             div()
@@ -3374,10 +3828,17 @@ impl MainView {
                                         ),
                                 )
                             })
-                            .child(switch_control(
-                                Switch::new(id).checked(limit > 0).on_click(cx.listener(
-                                    move |this, on: &bool, _, cx| {
-                                        let wanted = if *on {
+                            .child(animated_switch(
+                                id,
+                                limit > 0,
+                                false,
+                                palette,
+                                window,
+                                cx,
+                                move |on, _, cx| {
+                                    let field = field.clone();
+                                    view.update(cx, |this, cx| {
+                                        let wanted = if on {
                                             typed_limit(&field.read(cx).value()).unwrap_or(1000)
                                         } else {
                                             0
@@ -3394,8 +3855,8 @@ impl MainView {
                                                 s.set_limits(None, Some(wanted), cx)
                                             }
                                         });
-                                    },
-                                )),
+                                    });
+                                },
                             )),
                     )
                     .when(limit > 0 && invalid, |col| {
@@ -3407,102 +3868,193 @@ impl MainView {
                         )
                     })
             };
+            let dl_row = limit_row(
+                "limit-download",
+                text(t!("limits.download")),
+                prefs.download_limit_kbps,
+                &self.download_limit,
+                dl_invalid,
+                true,
+            );
+            let ul_row = limit_row(
+                "limit-upload",
+                text(t!("limits.upload")),
+                prefs.upload_limit_kbps,
+                &self.upload_limit,
+                ul_invalid,
+                false,
+            );
             v_flex()
-                .pb_2()
-                .child(limit_row(
-                    "limit-download",
-                    text(t!("limits.download")),
-                    prefs.download_limit_kbps,
-                    &self.download_limit,
-                    dl_invalid,
-                    true,
+                .rounded_b(px(11.))
+                .border_t_1()
+                .border_color(palette.border_subtle)
+                .child(row(
+                    IconName::Ban,
+                    text(t!("section.excluded")),
+                    detail(text(t!("exclude.detail")), palette.muted),
+                    palette,
                 ))
-                .child(limit_row(
-                    "limit-upload",
-                    text(t!("limits.upload")),
-                    prefs.upload_limit_kbps,
-                    &self.upload_limit,
-                    ul_invalid,
-                    false,
+                .child(
+                    h_flex()
+                        .pl(px(44.))
+                        .pr_4()
+                        .pb_3()
+                        .gap_2()
+                        .child(div().flex_1().child(Input::new(&self.exclusion)))
+                        .child(
+                            btn_secondary("add-exclusion")
+                                .disabled_cursor(!can_add_exclusion)
+                                .label(text(t!("exclude.add")))
+                                .on_click(cx.listener(|this, _, window, cx| this.add_exclusion(window, cx))),
+                        ),
+                )
+                .when(!prefs.exclude.is_empty(), |panel| panel.child(chips))
+                .child(divider(palette))
+                .child(row(
+                    IconName::ArrowDown,
+                    text(t!("limits.title")),
+                    detail(limits_summary, palette.muted),
+                    palette,
                 ))
-                .into_any_element()
+                .child(v_flex().pb_2().child(dl_row).child(ul_row))
+        };
+        if let Some(panel) = animated_disclosure("panel-rules", open_rules, window, cx, |_| {
+            rules_panel.into_any_element()
         }) {
-            rules = rules.child(panel);
+            rules_card = rules_card.child(panel);
         }
-        sections.push(section(heading(text(t!("section.transfer_rules")), palette), rules).into_any_element());
+        sections.push(rules_card.into_any_element());
 
-        // Account management card (re-sign-in and unlink; adding accounts lives in the sidebar).
+        // Progressive-disclosure Accordion 3: Account & connection (collapsed by default).
+        let open_account = self.open_account;
         let confirming_unlink = self.confirming_unlink;
         let account_display_name = if account_info.name.is_empty() {
             text(t!("account.title"))
         } else {
             account_info.name.clone()
         };
-        let account_card = card(palette)
-            .child(
-                row(
-                    IconName::CircleUser,
-                    account_display_name,
-                    if account_info.email.is_empty() {
-                        state_detail(text(t!("header.connected")), palette.success, palette)
-                    } else {
-                        detail(account_info.email.clone(), palette.muted)
-                    },
-                    palette,
+        let account_summary: SharedString = if !account_info.email.is_empty() {
+            account_info.email.clone()
+        } else {
+            text(t!("header.connected"))
+        };
+        let mut account_card = card(palette).child(
+            h_flex()
+                .id("acc-account")
+                .px_4()
+                .py_3()
+                .gap_3()
+                .items_center()
+                .cursor_pointer()
+                .rounded_t(px(11.))
+                .when(!open_account, |el| el.rounded_b(px(11.)))
+                .hover(|s| s.bg(palette.row_hover))
+                .child(Icon::new(IconName::CircleUser).small().flex_none().text_color(palette.icon))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_sm()
+                        .font_weight(FontWeight::MEDIUM)
+                        .truncate()
+                        .child(text(t!("section.account_connection"))),
                 )
                 .child(
-                    btn_secondary("sign-in-again")
-                        .label(text(t!("account.sign_in_again")))
-                        .disabled_cursor(busy)
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.state.update(cx, |s, cx| s.sign_in(cx));
-                        })),
-                ),
-            )
-            .child(divider(palette))
-            .child(
-                tinted_row(
-                    IconName::CircleX,
-                    palette.danger,
-                    text(t!("account.unlink_title")),
-                    detail(text(t!("account.unlink_detail")), palette.muted),
-                    palette,
+                    div()
+                        .max_w(px(260.))
+                        .text_xs()
+                        .text_color(palette.muted)
+                        .truncate()
+                        .child(account_summary),
                 )
-                .when(!confirming_unlink, |row| {
-                    row.child(
-                        btn_secondary("unlink")
-                            .label(text(t!("account.unlink")))
+                .child(
+                    Icon::new(if open_account {
+                        IconName::ChevronDown
+                    } else {
+                        IconName::ChevronRight
+                    })
+                    .xsmall()
+                    .flex_none()
+                    .text_color(palette.muted),
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.open_account = !this.open_account;
+                    cx.notify();
+                })),
+        );
+        if let Some(panel) = animated_disclosure("panel-account", open_account, window, cx, |cx| {
+            v_flex()
+                .rounded_b(px(11.))
+                .border_t_1()
+                .border_color(palette.border_subtle)
+                .child(
+                    row(
+                        IconName::CircleUser,
+                        account_display_name.clone(),
+                        if account_info.email.is_empty() {
+                            state_detail(text(t!("header.connected")), palette.success, palette)
+                        } else {
+                            detail(account_info.email.clone(), palette.muted)
+                        },
+                        palette,
+                    )
+                    .child(
+                        btn_secondary("sign-in-again")
+                            .label(text(t!("account.sign_in_again")))
                             .disabled_cursor(busy)
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.confirming_unlink = true;
-                                cx.notify();
+                                this.state.update(cx, |s, cx| s.sign_in(cx));
                             })),
+                    ),
+                )
+                .child(divider(palette))
+                .child(
+                    tinted_row(
+                        IconName::CircleX,
+                        palette.danger,
+                        text(t!("account.unlink_title")),
+                        detail(text(t!("account.unlink_detail")), palette.muted),
+                        palette,
                     )
-                })
-                .when(confirming_unlink, |row| {
-                    row.child(
-                        actions()
-                            .child(
-                                btn_secondary("unlink-cancel")
-                                    .label(text(t!("action.cancel")))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.confirming_unlink = false;
-                                        cx.notify();
-                                    })),
-                            )
-                            .child(
-                                btn_danger("unlink-confirm")
-                                    .label(text(t!("account.unlink_confirm")))
-                                    .disabled_cursor(busy)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.confirming_unlink = false;
-                                        this.state.update(cx, |s, cx| s.sign_out(cx));
-                                    })),
-                            ),
-                    )
-                }),
-            );
-        sections.push(section(heading(text(t!("section.account")), palette), account_card).into_any_element());
+                    .when(!confirming_unlink, |row| {
+                        row.child(
+                            btn_secondary("unlink")
+                                .label(text(t!("account.unlink")))
+                                .disabled_cursor(busy)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.confirming_unlink = true;
+                                    cx.notify();
+                                })),
+                        )
+                    })
+                    .when(confirming_unlink, |row| {
+                        row.child(
+                            actions()
+                                .child(
+                                    btn_secondary("unlink-cancel")
+                                        .label(text(t!("action.cancel")))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.confirming_unlink = false;
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(
+                                    btn_danger("unlink-confirm")
+                                        .label(text(t!("account.unlink_confirm")))
+                                        .disabled_cursor(busy)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.confirming_unlink = false;
+                                            this.state.update(cx, |s, cx| s.sign_out(cx));
+                                        })),
+                                ),
+                        )
+                    }),
+                )
+                .into_any_element()
+        }) {
+            account_card = account_card.child(panel);
+        }
+        sections.push(account_card.into_any_element());
         sections
     }
 
@@ -4535,57 +5087,18 @@ impl MainView {
         ]
     }
 
-    fn page_notifications(&mut self, palette: Tokens, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        let settings = self.app.read(cx).settings.clone();
-        let toggle = |id: &'static str,
-                      icon: IconName,
-                      title: SharedString,
-                      explanation: SharedString,
-                      on: bool,
-                      change: fn(&mut crate::settings::Settings, bool)| {
-            row(icon, title, detail(explanation, palette.muted), palette).child(switch_control(
-                Switch::new(id)
-                    .checked(on)
-                    .on_click(cx.listener(move |this, on: &bool, _, cx| {
-                        let on = *on;
-                        this.app.update(cx, |s, cx| s.set_notifications(|n| change(n, on), cx));
-                    })),
-            ))
-        };
-        let list = card(palette)
-            .child(toggle(
-                "notify-refused",
-                IconName::CircleAlert,
-                text(t!("notifications.refused")),
-                text(t!("notifications.refused_detail")),
-                settings.notify_refused,
-                |n, on| n.notify_refused = on,
-            ))
-            .child(divider(palette))
-            .child(toggle(
-                "notify-paused",
-                IconName::Pause,
-                text(t!("notifications.paused")),
-                text(t!("notifications.paused_detail")),
-                settings.notify_paused,
-                |n, on| n.notify_paused = on,
-            ))
-            .child(divider(palette))
-            .child(toggle(
-                "notify-sign-in",
-                IconName::UserRound,
-                text(t!("notifications.sign_in")),
-                text(t!("notifications.sign_in_detail")),
-                settings.notify_sign_in,
-                |n, on| n.notify_sign_in = on,
-            ));
-        vec![list.into_any_element()]
-    }
-
-    fn page_general(&mut self, palette: Tokens, window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        let (appearance, language, launch_at_login) = {
+    /// Unified Settings page: Preferences, Notifications, and About (with collapsible
+    /// Migration & diagnostics accordion for OneDrive migration & data folder tools).
+    fn page_settings(&mut self, palette: Tokens, window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let mut sections: Vec<AnyElement> = Vec::new();
+        let (appearance, language, launch_at_login, settings) = {
             let state = self.app.read(cx);
-            (state.settings.appearance, state.settings.language, state.launch_at_login)
+            (
+                state.settings.appearance,
+                state.settings.language,
+                state.launch_at_login,
+                state.settings.clone(),
+            )
         };
 
         let appearance_idx = match appearance {
@@ -4649,110 +5162,168 @@ impl MainView {
             },
         );
 
-        let list = card(palette)
-            .child(
-                row(IconName::Power, text(t!("settings.launch_at_login")), None, palette).child(switch_control(
-                    Switch::new("launch-at-login")
-                        .checked(launch_at_login)
-                        .on_click(cx.listener(|this, wanted: &bool, _, cx| {
-                            let wanted = *wanted;
-                            this.app.update(cx, |s, cx| s.set_launch_at_login(wanted, cx));
-                        })),
-                )),
-            )
+        let view_login = cx.entity().clone();
+        let sw_login = animated_switch(
+            "launch-at-login",
+            launch_at_login,
+            false,
+            palette,
+            window,
+            cx,
+            move |wanted, _, cx| {
+                view_login.update(cx, |this, cx| {
+                    this.app.update(cx, |s, cx| s.set_launch_at_login(wanted, cx));
+                });
+            },
+        );
+
+        let general_card = card(palette)
+            .child(row(IconName::Power, text(t!("settings.launch_at_login")), None, palette).child(sw_login))
             .child(divider(palette))
             .child(row(IconName::SunMoon, text(t!("settings.theme")), None, palette).child(appearance_choice))
             .child(divider(palette))
             .child(row(IconName::Languages, text(t!("settings.language")), None, palette).child(language_choice));
-        vec![list.into_any_element()]
-    }
+        sections.push(section(heading(text(t!("section.preferences")), palette), general_card).into_any_element());
 
-    fn page_about(&mut self, palette: Tokens, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        let mut sections: Vec<AnyElement> = Vec::new();
+        let mut notif_toggle = |id: &'static str,
+                                icon: IconName,
+                                title: SharedString,
+                                explanation: SharedString,
+                                on: bool,
+                                change: fn(&mut crate::settings::Settings, bool)| {
+            let view = cx.entity().clone();
+            row(icon, title, detail(explanation, palette.muted), palette).child(animated_switch(
+                id,
+                on,
+                false,
+                palette,
+                window,
+                cx,
+                move |next, _, cx| {
+                    view.update(cx, |this, cx| {
+                        this.app.update(cx, |s, cx| s.set_notifications(|n| change(n, next), cx));
+                    });
+                },
+            ))
+        };
+        let notif_card = card(palette)
+            .child(notif_toggle(
+                "notify-refused",
+                IconName::CircleAlert,
+                text(t!("notifications.refused")),
+                text(t!("notifications.refused_detail")),
+                settings.notify_refused,
+                |n, on| n.notify_refused = on,
+            ))
+            .child(divider(palette))
+            .child(notif_toggle(
+                "notify-paused",
+                IconName::Pause,
+                text(t!("notifications.paused")),
+                text(t!("notifications.paused_detail")),
+                settings.notify_paused,
+                |n, on| n.notify_paused = on,
+            ))
+            .child(divider(palette))
+            .child(notif_toggle(
+                "notify-sign-in",
+                IconName::UserRound,
+                text(t!("notifications.sign_in")),
+                text(t!("notifications.sign_in_detail")),
+                settings.notify_sign_in,
+                |n, on| n.notify_sign_in = on,
+            ));
+        sections.push(section(heading(text(t!("page.notifications")), palette), notif_card).into_any_element());
+
+        // About card + collapsible Migration & diagnostics panel.
         let state = self.app.read(cx);
         let busy = state.busy;
+        let version = state.version.clone();
+        let new_version = state.new_version.clone();
+        let update_note = state.update_note.clone();
+        let show_updates = state.updates_available || state.manual_updates;
+        let can_expedite = state.can_expedite_update();
+        let update_disabled = state.is_checking_updates() || state.is_installing_update();
+        let has_migrated = !state.migrated_folders.is_empty();
+        let has_onedrive = state.onedrive.is_some() || has_migrated;
+        let onedrive_stopped = state.onedrive_stopped;
+        let supports_migration = state.supports_profile_migration;
+        let migrated_folders = state.migrated_folders.clone();
+        let found_cloned = state.onedrive.clone();
+        let data_path = state.data_path.clone();
+        let open_diag = self.open_diagnostics;
 
-        let about =
-            card(palette)
-                .child(
-                    h_flex()
-                        .px_4()
-                        .py_3()
-                        .gap_x_3()
-                        .gap_y_2p5()
-                        .items_center()
-                        .flex_wrap()
-                        .child(
-                            h_flex()
-                                .flex_1()
-                                .min_w(px(210.))
-                                .gap_3()
-                                .items_center()
-                                .child(logo(30.))
-                                .child(
-                                    v_flex()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .gap_0p5()
-                                        .child(div().text_sm().font_weight(FontWeight::MEDIUM).child("BetterDrive"))
-                                        .child(div().text_xs().text_color(palette.muted).child(text(
-                                            match &state.new_version {
-                                                Some(new) => {
-                                                    t!("about.version_new", version = state.version, new = new)
-                                                }
-                                                None => t!("about.version", version = state.version),
-                                            },
-                                        )))
-                                        .when_some(state.update_note.clone(), |column, note| {
-                                            column.child(
-                                                div()
-                                                    .text_xs()
-                                                    .text_color(if note.failed {
-                                                        palette.danger
-                                                    } else {
-                                                        palette.primary
-                                                    })
-                                                    .child(note.text),
-                                            )
-                                        }),
-                                ),
-                        )
-                        .when(state.updates_available || state.manual_updates, |row| {
-                            let can_expedite = state.can_expedite_update();
-                            let disabled = state.is_checking_updates() || state.is_installing_update();
-                            let btn = if can_expedite {
-                                btn_primary("check-updates")
-                            } else {
-                                btn_secondary("check-updates")
-                            };
-                            row.child(
-                                btn.disabled_cursor(disabled)
-                                    .label(text(if can_expedite {
-                                        t!("about.install_now")
-                                    } else {
-                                        t!("about.check_updates")
-                                    }))
-                                    .on_click(
-                                        cx.listener(|this, _, _, cx| this.app.update(cx, |s, cx| s.check_updates(cx))),
-                                    ),
-                            )
-                        }),
-                )
-                .child(divider(palette))
-                .child(
-                    row(
-                        IconName::Github,
-                        text(t!("about.source")),
-                        detail(text(t!("about.license")), palette.muted),
-                        palette,
+        let mut about_card = card(palette)
+            .child(
+                h_flex()
+                    .px_4()
+                    .py_3()
+                    .gap_x_3()
+                    .gap_y_2p5()
+                    .items_center()
+                    .flex_wrap()
+                    .child(
+                        h_flex()
+                            .flex_1()
+                            .min_w(px(210.))
+                            .gap_3()
+                            .items_center()
+                            .child(logo(32.))
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap_0p5()
+                                    .child(div().text_sm().font_weight(FontWeight::MEDIUM).child("BetterDrive"))
+                                    .child(div().text_xs().text_color(palette.muted).child(text(
+                                        match &new_version {
+                                            Some(new) => t!("about.version_new", version = version, new = new),
+                                            None => t!("about.version", version = version),
+                                        },
+                                    )))
+                                    .when_some(update_note, |column, note| {
+                                        column.child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(if note.failed {
+                                                    palette.danger
+                                                } else {
+                                                    palette.primary
+                                                })
+                                                .child(note.text),
+                                        )
+                                    }),
+                            ),
                     )
                     .child(
                         actions()
-                            .child(btn_secondary("report").label(text(t!("about.report"))).on_click(
-                                cx.listener(|this, _, _, cx| this.app.update(cx, |s, cx| s.open_url(&issues_url(), cx))),
-                            ))
+                            .when(show_updates, |bar| {
+                                let btn = if can_expedite {
+                                    btn_primary("check-updates")
+                                } else {
+                                    btn_secondary("check-updates")
+                                };
+                                bar.child(
+                                    btn.disabled_cursor(update_disabled)
+                                        .label(text(if can_expedite {
+                                            t!("about.install_now")
+                                        } else {
+                                            t!("about.check_updates")
+                                        }))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.app.update(cx, |s, cx| s.check_updates(cx))
+                                        })),
+                                )
+                            })
                             .child(
-                                btn_secondary("source")
+                                btn_ghost("report", palette, cx)
+                                    .label(text(t!("about.report")))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.app.update(cx, |s, cx| s.open_url(&issues_url(), cx))
+                                    })),
+                            )
+                            .child(
+                                btn_ghost("source", palette, cx)
                                     .icon(Icon::new(IconName::ExternalLink))
                                     .label("GitHub")
                                     .on_click(cx.listener(|this, _, _, cx| {
@@ -4760,241 +5331,298 @@ impl MainView {
                                     })),
                             ),
                     ),
-                );
-        sections.push(about.into_any_element());
+            );
 
-        // The official app, when it is on this computer (or when folders were migrated from it).
-        let has_migrated = !state.migrated_folders.is_empty();
-        if state.onedrive.is_some() || has_migrated {
-            let stopped = state.onedrive_stopped;
-            let supports_migration = state.supports_profile_migration;
-            let migrated_folders = state.migrated_folders.clone();
-            let found_cloned = state.onedrive.clone();
-            let mut onedrive_card = card(palette);
-
-            if let Some(found) = &found_cloned {
-                let active = found.running || found.autostart;
-                onedrive_card = onedrive_card.child(
-                    row(
-                        IconName::Replace,
-                        text(t!("onedrive.title")),
-                        if stopped && !active {
-                            if cfg!(target_os = "macos") {
-                                detail(text(t!("onedrive.stopped_macos")), palette.muted)
-                            } else {
-                                state_detail(text(t!("onedrive.stopped")), palette.muted.opacity(0.6), palette)
-                            }
-                        } else if stopped && active {
-                            state_detail(text(t!("onedrive.restarted")), palette.warning, palette)
-                        } else if active {
-                            state_detail(text(t!("onedrive.active")), palette.warning, palette)
-                        } else {
-                            state_detail(text(t!("onedrive.idle")), palette.muted.opacity(0.6), palette)
-                        },
-                        palette,
-                    )
-                    .when((stopped && cfg!(target_os = "macos")) || active || stopped, |row| {
-                        row.child(
-                            actions()
-                                .when(stopped && cfg!(target_os = "macos"), |bar| {
-                                    bar.child(
-                                        btn_ghost("onedrive-login-items", palette, cx)
-                                            .label(text(t!("onedrive.login_items")))
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.app.read(cx).open_login_items();
-                                            })),
-                                    )
-                                })
-                                .when(active, |bar| {
-                                    bar.child(
-                                        btn_secondary("stop-onedrive")
-                                            .label(text(t!("onedrive.stop")))
-                                            .disabled_cursor(busy)
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.app.update(cx, |s, cx| s.stop_onedrive(cx));
-                                            })),
-                                    )
-                                })
-                                .when(stopped, |bar| {
-                                    let btn = if active {
-                                        btn_ghost("restore-onedrive", palette, cx)
-                                    } else {
-                                        btn_secondary("restore-onedrive")
-                                    };
-                                    bar.child(
-                                        btn.label(text(t!("onedrive.restore")))
-                                            .disabled_cursor(busy)
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.app.update(cx, |s, cx| s.restore_onedrive(cx));
-                                            })),
-                                    )
-                                }),
-                        )
-                    }),
-                );
-            }
-
-            let redirected = found_cloned
-                .as_ref()
-                .map(|f| f.redirected.clone())
-                .unwrap_or_default();
-            let redirected_owners: Vec<String> = found_cloned
-                .as_ref()
-                .map(|f| {
-                    f.redirected_folders
-                        .iter()
-                        .filter_map(|pf| pf.account.clone())
-                        .collect()
-                })
-                .unwrap_or_default();
-
-            if supports_migration && (!redirected.is_empty() || !migrated_folders.is_empty()) {
-                // Find the best enabled non-library BetterDrive account folder to migrate into.
-                let accounts = self.accounts.read(cx);
-                let mut exact_target: Option<(std::path::PathBuf, std::path::PathBuf, Option<String>)> = None;
-                let mut fallback_target: Option<(std::path::PathBuf, std::path::PathBuf, Option<String>)> = None;
-                for entity in &accounts.list {
-                    let s = entity.read(cx);
-                    if s.library || s.folder_enabled != Some(true) {
-                        continue;
-                    }
-                    let (Ok(data_dir), Some(path)) = (s.host.data_dir(), s.host.folder_path()) else {
-                        continue;
-                    };
-                    let email = s.account.as_ref().map(|a| a.email.to_string()).filter(|e| !e.is_empty());
-                    if let Some(em) = &email {
-                        if redirected_owners.iter().any(|owner| owner.eq_ignore_ascii_case(em)) {
-                            exact_target = Some((data_dir, path, email));
-                            break;
-                        }
-                    }
-                    if fallback_target.is_none() {
-                        fallback_target = Some((data_dir, path, email));
-                    }
-                }
-                let migration_target = exact_target.or(fallback_target);
-
-                if found_cloned.is_some() {
-                    onedrive_card = onedrive_card.child(divider(palette));
-                }
-                let profile_row = if !redirected.is_empty() {
-                    let folders_text = crate::state::format_profile_folders(&redirected);
-                    let desc = if migration_target.is_some() {
-                        t!("onedrive.profile_in_onedrive", folders = folders_text)
-                    } else {
-                        t!("onedrive.profile_enable_folder", folders = folders_text)
-                    };
-                    row(
-                        IconName::Folder,
-                        text(t!("onedrive.profile_title")),
-                        state_detail(text(desc), palette.warning, palette),
-                        palette,
-                    )
-                    .child(
-                        actions()
-                            .child(
-                                btn_secondary("migrate-profile-folders")
-                                    .label(text(t!("onedrive.profile_migrate")))
-                                    .disabled_cursor(busy || migration_target.is_none())
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        if let Some((data_dir, folder, email)) = migration_target.clone() {
-                                            this.app.update(cx, |s, cx| {
-                                                s.migrate_profile_folders(data_dir, folder, email, cx)
-                                            });
-                                        }
-                                    })),
-                            )
-                            .when(!migrated_folders.is_empty(), |r| {
-                                r.child(
-                                    btn_ghost("restore-profile-folders", palette, cx)
-                                        .label(text(t!("onedrive.profile_restore")))
-                                        .disabled_cursor(busy)
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.app.update(cx, |s, cx| s.restore_profile_folders(cx));
-                                        })),
-                                )
-                            }),
-                    )
-                } else {
-                    let folders_text = crate::state::format_profile_folders(&migrated_folders);
-                    row(
-                        IconName::Folder,
-                        text(t!("onedrive.profile_title")),
-                        state_detail(
-                            text(t!("onedrive.profile_in_betterdrive", folders = folders_text)),
-                            palette.success,
-                            palette,
-                        ),
-                        palette,
-                    )
-                    .child(
-                        btn_secondary("restore-profile-folders")
-                            .label(text(t!("onedrive.profile_restore")))
-                            .disabled_cursor(busy)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.app.update(cx, |s, cx| s.restore_profile_folders(cx));
-                            })),
-                    )
-                };
-                onedrive_card = onedrive_card.child(profile_row);
-            }
-
-            sections.push(section(heading(text(t!("onedrive.heading")), palette), onedrive_card).into_any_element());
-        }
-
-        if !state.data_path.is_empty() {
-            sections.push(
+        let show_diag_row = has_onedrive || !data_path.is_empty();
+        if show_diag_row {
+            about_card = about_card.child(divider(palette)).child(
                 h_flex()
-                    .px_1()
-                    .gap_x_2()
-                    .gap_y_1p5()
+                    .id("acc-diag")
+                    .px_4()
+                    .py_3()
+                    .gap_3()
                     .items_center()
-                    .justify_between()
-                    .flex_wrap()
+                    .cursor_pointer()
+                    .when(!open_diag, |el| el.rounded_b(px(11.)))
+                    .hover(|s| s.bg(palette.row_hover))
+                    .child(Icon::new(IconName::ScrollText).small().flex_none().text_color(palette.icon))
                     .child(
                         div()
                             .flex_1()
-                            .min_w(px(200.))
+                            .min_w_0()
+                            .text_sm()
+                            .font_weight(FontWeight::MEDIUM)
+                            .truncate()
+                            .child(text(t!("section.diagnostics"))),
+                    )
+                    .child(
+                        div()
                             .text_xs()
                             .text_color(palette.muted)
                             .truncate()
-                            .child(text(t!("about.data", path = state.data_path))),
+                            .child(text(t!("section.diagnostics_summary"))),
                     )
                     .child(
-                        actions()
-                            .gap_1()
-                            .child(
-                                btn_ghost("about-open-data", palette, cx)
-                                    .label(text(t!("folder.open")))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.app.update(cx, |s, cx| s.open_data_folder(cx));
-                                    })),
-                            )
-                            .child(
-                                btn_ghost("about-copy-data", palette, cx)
-                                    .icon(Icon::new(IconName::Copy))
-                                    .label(text(t!("item.copy_path")))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.app.update(cx, |s, cx| s.copy_data_path(cx));
-                                    })),
-                            )
-                            .child(
-                                btn_ghost("copy-diagnostics", palette, cx)
-                                    .icon(Icon::new(IconName::Copy))
-                                    .label(text(t!("about.copy_diagnostics")))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.state.update(cx, |s, cx| s.copy_diagnostics(cx));
-                                        if this.app != this.state {
-                                            this.app.update(cx, |a, cx| {
-                                                a.show_notice(t!("about.diagnostics_copied"), cx)
-                                            });
-                                        }
-                                    })),
-                            ),
+                        Icon::new(if open_diag {
+                            IconName::ChevronDown
+                        } else {
+                            IconName::ChevronRight
+                        })
+                        .xsmall()
+                        .flex_none()
+                        .text_color(palette.muted),
                     )
-                    .into_any_element(),
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.open_diagnostics = !this.open_diagnostics;
+                        if this.open_diagnostics {
+                            this.app.update(cx, |s, cx| s.refresh_onedrive(cx));
+                        }
+                        cx.notify();
+                    })),
             );
+
+            if let Some(panel) = animated_disclosure("panel-diag", open_diag, window, cx, |cx| {
+                let mut inner = v_flex()
+                    .rounded_b(px(11.))
+                    .bg(palette.canvas.opacity(if palette.dark { 0.40 } else { 0.50 }))
+                    .border_t_1()
+                    .border_color(palette.border_subtle);
+                let mut has_prev = false;
+
+                if has_onedrive {
+                    if let Some(found) = &found_cloned {
+                        let active = found.running || found.autostart;
+                        inner = inner.child(
+                            row(
+                                IconName::Replace,
+                                text(t!("onedrive.title")),
+                                if onedrive_stopped && !active {
+                                    if cfg!(target_os = "macos") {
+                                        detail(text(t!("onedrive.stopped_macos")), palette.muted)
+                                    } else {
+                                        state_detail(text(t!("onedrive.stopped")), palette.muted.opacity(0.6), palette)
+                                    }
+                                } else if onedrive_stopped && active {
+                                    state_detail(text(t!("onedrive.restarted")), palette.warning, palette)
+                                } else if active {
+                                    state_detail(text(t!("onedrive.active")), palette.warning, palette)
+                                } else {
+                                    state_detail(text(t!("onedrive.idle")), palette.muted.opacity(0.6), palette)
+                                },
+                                palette,
+                            )
+                            .when((onedrive_stopped && cfg!(target_os = "macos")) || active || onedrive_stopped, |r| {
+                                r.child(
+                                    actions()
+                                        .when(onedrive_stopped && cfg!(target_os = "macos"), |bar| {
+                                            bar.child(
+                                                btn_ghost("onedrive-login-items", palette, cx)
+                                                    .label(text(t!("onedrive.login_items")))
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.app.read(cx).open_login_items();
+                                                    })),
+                                            )
+                                        })
+                                        .when(active, |bar| {
+                                            bar.child(
+                                                btn_secondary("stop-onedrive")
+                                                    .label(text(t!("onedrive.stop")))
+                                                    .disabled_cursor(busy)
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.app.update(cx, |s, cx| s.stop_onedrive(cx));
+                                                    })),
+                                            )
+                                        })
+                                        .when(onedrive_stopped, |bar| {
+                                            let btn = if active {
+                                                btn_ghost("restore-onedrive", palette, cx)
+                                            } else {
+                                                btn_secondary("restore-onedrive")
+                                            };
+                                            bar.child(
+                                                btn.label(text(t!("onedrive.restore")))
+                                                    .disabled_cursor(busy)
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.app.update(cx, |s, cx| s.restore_onedrive(cx));
+                                                    })),
+                                            )
+                                        }),
+                                )
+                            }),
+                        );
+                        has_prev = true;
+                    }
+
+                    let redirected = found_cloned
+                        .as_ref()
+                        .map(|f| f.redirected.clone())
+                        .unwrap_or_default();
+                    let redirected_owners: Vec<String> = found_cloned
+                        .as_ref()
+                        .map(|f| {
+                            f.redirected_folders
+                                .iter()
+                                .filter_map(|pf| pf.account.clone())
+                                .collect()
+                        })
+                        .unwrap_or_default();
+
+                    if supports_migration && (!redirected.is_empty() || !migrated_folders.is_empty()) {
+                        let accounts = self.accounts.read(cx);
+                        let mut exact_target: Option<(std::path::PathBuf, std::path::PathBuf, Option<String>)> = None;
+                        let mut fallback_target: Option<(std::path::PathBuf, std::path::PathBuf, Option<String>)> = None;
+                        for entity in &accounts.list {
+                            let s = entity.read(cx);
+                            if s.library || s.folder_enabled != Some(true) {
+                                continue;
+                            }
+                            let (Ok(data_dir), Some(path)) = (s.host.data_dir(), s.host.folder_path()) else {
+                                continue;
+                            };
+                            let email = s.account.as_ref().map(|a| a.email.to_string()).filter(|e| !e.is_empty());
+                            if let Some(em) = &email {
+                                if redirected_owners.iter().any(|owner| owner.eq_ignore_ascii_case(em)) {
+                                    exact_target = Some((data_dir, path, email));
+                                    break;
+                                }
+                            }
+                            if fallback_target.is_none() {
+                                fallback_target = Some((data_dir, path, email));
+                            }
+                        }
+                        let migration_target = exact_target.or(fallback_target);
+
+                        if has_prev {
+                            inner = inner.child(divider(palette));
+                        }
+                        let profile_row = if !redirected.is_empty() {
+                            let folders_text = crate::state::format_profile_folders(&redirected);
+                            let desc = if migration_target.is_some() {
+                                t!("onedrive.profile_in_onedrive", folders = folders_text)
+                            } else {
+                                t!("onedrive.profile_enable_folder", folders = folders_text)
+                            };
+                            row(
+                                IconName::Folder,
+                                text(t!("onedrive.profile_title")),
+                                state_detail(text(desc), palette.warning, palette),
+                                palette,
+                            )
+                            .child(
+                                actions()
+                                    .child(
+                                        btn_secondary("migrate-profile-folders")
+                                            .label(text(t!("onedrive.profile_migrate")))
+                                            .disabled_cursor(busy || migration_target.is_none())
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                if let Some((data_dir, folder, email)) = migration_target.clone() {
+                                                    this.app.update(cx, |s, cx| {
+                                                        s.migrate_profile_folders(data_dir, folder, email, cx)
+                                                    });
+                                                }
+                                            })),
+                                    )
+                                    .when(!migrated_folders.is_empty(), |r| {
+                                        r.child(
+                                            btn_ghost("restore-profile-folders", palette, cx)
+                                                .label(text(t!("onedrive.profile_restore")))
+                                                .disabled_cursor(busy)
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.app.update(cx, |s, cx| s.restore_profile_folders(cx));
+                                                })),
+                                        )
+                                    }),
+                            )
+                        } else {
+                            let folders_text = crate::state::format_profile_folders(&migrated_folders);
+                            row(
+                                IconName::Folder,
+                                text(t!("onedrive.profile_title")),
+                                state_detail(
+                                    text(t!("onedrive.profile_in_betterdrive", folders = folders_text)),
+                                    palette.success,
+                                    palette,
+                                ),
+                                palette,
+                            )
+                            .child(
+                                btn_secondary("restore-profile-folders")
+                                    .label(text(t!("onedrive.profile_restore")))
+                                    .disabled_cursor(busy)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.app.update(cx, |s, cx| s.restore_profile_folders(cx));
+                                    })),
+                            )
+                        };
+                        inner = inner.child(profile_row);
+                        has_prev = true;
+                    }
+                }
+
+                if !data_path.is_empty() {
+                    if has_prev {
+                        inner = inner.child(divider(palette));
+                    }
+                    inner = inner.child(
+                        h_flex()
+                            .px_4()
+                            .py_3()
+                            .gap_x_2()
+                            .gap_y_1p5()
+                            .items_center()
+                            .justify_between()
+                            .flex_wrap()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(200.))
+                                    .text_xs()
+                                    .font_family(Tokens::mono_font())
+                                    .text_color(palette.muted)
+                                    .truncate()
+                                    .child(data_path.clone()),
+                            )
+                            .child(
+                                actions()
+                                    .gap_1()
+                                    .child(
+                                        btn_ghost("about-open-data", palette, cx)
+                                            .label(text(t!("folder.open")))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.app.update(cx, |s, cx| s.open_data_folder(cx));
+                                            })),
+                                    )
+                                    .child(
+                                        btn_ghost("about-copy-data", palette, cx)
+                                            .icon(Icon::new(IconName::Copy))
+                                            .label(text(t!("item.copy_path")))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.app.update(cx, |s, cx| s.copy_data_path(cx));
+                                            })),
+                                    )
+                                    .child(
+                                        btn_ghost("copy-diagnostics", palette, cx)
+                                            .icon(Icon::new(IconName::Copy))
+                                            .label(text(t!("about.copy_diagnostics")))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.state.update(cx, |s, cx| s.copy_diagnostics(cx));
+                                                if this.app != this.state {
+                                                    this.app.update(cx, |a, cx| {
+                                                        a.show_notice(t!("about.diagnostics_copied"), cx)
+                                                    });
+                                                }
+                                            })),
+                                    ),
+                            ),
+                    );
+                }
+                inner.into_any_element()
+            }) {
+                about_card = about_card.child(panel);
+            }
         }
+
+        sections.push(section(heading(text(t!("page.about")), palette), about_card).into_any_element());
         sections
     }
 }
@@ -5004,6 +5632,32 @@ impl Render for MainView {
         let palette = Tokens::from_theme(cx.theme());
         let layout = Layout::from_window(window);
         let needs_setup = self.state.read(cx).needs_setup();
+
+        // Unified zero-CLS floating snackbar visible across every screen (including setup).
+        let active_notice = self
+            .state
+            .read(cx)
+            .notice
+            .clone()
+            .or_else(|| self.app.read(cx).notice.clone())
+            .or_else(|| {
+                self.accounts
+                    .read(cx)
+                    .list
+                    .iter()
+                    .find_map(|a| a.read(cx).notice.clone())
+            });
+        if active_notice.is_some() {
+            self.last_notice = active_notice.clone();
+        }
+        let snackbar = self.render_snackbar(
+            "notice-global",
+            active_notice,
+            self.last_notice.clone(),
+            palette,
+            window,
+            cx,
+        );
 
         let content = if needs_setup {
             // The other accounts stay within reach while one is being set up.
@@ -5038,9 +5692,7 @@ impl Render for MainView {
                     };
                     (t!("page.activity"), body)
                 }
-                Page::Notifications => (t!("page.notifications"), self.page_notifications(palette, cx)),
-                Page::General => (t!("page.general"), self.page_general(palette, window, cx)),
-                Page::About => (t!("page.about"), self.page_about(palette, cx)),
+                Page::Settings => (t!("page.settings"), self.page_settings(palette, window, cx)),
             };
             let activity_tabs = (self.page == Page::Activity).then(|| {
                 let tab = self.activity_tab;
@@ -5057,44 +5709,23 @@ impl Render for MainView {
                     cx,
                     move |index, _, cx| {
                         view_tab.update(cx, |this, cx| {
-                            this.activity_tab = match index {
+                            let next = match index {
                                 1 => ActivityTab::Logs,
                                 _ => ActivityTab::Feed,
                             };
+                            if this.activity_tab != next {
+                                this.activity_tab_dir = if next == ActivityTab::Logs { 1.0 } else { -1.0 };
+                                this.activity_tab = next;
+                                this.activity_tab_enter_at = Instant::now();
+                            }
                             cx.notify();
                         });
                     },
                 )
             });
-            // Unified notice banner visible on every page (state notice, app notice, or any account notice).
-            let active_notice = self
-                .state
-                .read(cx)
-                .notice
-                .clone()
-                .or_else(|| self.app.read(cx).notice.clone())
-                .or_else(|| {
-                    self.accounts
-                        .read(cx)
-                        .list
-                        .iter()
-                        .find_map(|a| a.read(cx).notice.clone())
-                });
-            if active_notice.is_some() {
-                self.last_notice = active_notice.clone();
-            }
-            let notice_banner = self.render_notice(
-                "notice-global",
-                active_notice,
-                self.last_notice.clone(),
-                palette,
-                window,
-                cx,
-            );
-            // The status is on the first page; elsewhere it shows only while something happens.
             // App-wide pages display status from the primary app state.
             let status_source = match self.page {
-                Page::Notifications | Page::General | Page::About => self.app.clone(),
+                Page::Settings => self.app.clone(),
                 _ => self.state.clone(),
             };
             let source_state = status_source.read(cx);
@@ -5108,10 +5739,25 @@ impl Render for MainView {
                 .gap_y_2()
                 .child(div().text_xl().font_weight(FontWeight::SEMIBOLD).child(text(title)))
                 .children(activity_tabs);
+
+            // Directional page entrance (170ms strong ease-out: 8px vertical glide + fade; instant under Reduce Motion).
+            let page_p = sample_entrance(self.page_enter_at, 170, window, cx);
+            let page_shift_y = if cx.reduce_motion() {
+                0.0
+            } else {
+                (1.0 - page_p) * 8.0 * self.page_dir
+            };
+            let page_opacity = 0.20 + 0.80 * page_p;
+
             let content_px = if layout.compact { px(16.) } else { px(24.) };
             let page_body = if self.page == Page::Activity {
-                // Activity & Logs host full-height virtualized lists: keep the header pinned
-                // and let the list own 100% of vertical scrolling instead of nesting scrollbars.
+                let tab_p = sample_entrance(self.activity_tab_enter_at, 160, window, cx);
+                let tab_shift_x = if cx.reduce_motion() {
+                    0.0
+                } else {
+                    (1.0 - tab_p) * 10.0 * self.activity_tab_dir
+                };
+                let tab_opacity = 0.25 + 0.75 * tab_p;
                 v_flex()
                     .flex_1()
                     .min_w_0()
@@ -5124,15 +5770,23 @@ impl Render for MainView {
                             .flex_1()
                             .min_h_0()
                             .px(content_px)
-                            .pt_4()
+                            .pt(px(16. + page_shift_y))
                             .pb_5()
                             .gap_4()
+                            .opacity(page_opacity)
                             .child(header_row)
-                            .children(notice_banner)
                             .when(show_status, |page| {
                                 page.child(self.status_line_for(&status_source, palette, cx).flex_none().px_1())
                             })
-                            .children(sections),
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .min_h_0()
+                                    .pl(px(tab_shift_x.max(0.0)))
+                                    .pr(px((-tab_shift_x).max(0.0)))
+                                    .opacity(tab_opacity)
+                                    .children(sections),
+                            ),
                     )
                     .into_any_element()
             } else {
@@ -5146,11 +5800,11 @@ impl Render for MainView {
                             .w_full()
                             .max_w(px(760.))
                             .px(content_px)
-                            .pt_4()
+                            .pt(px(16. + page_shift_y))
                             .pb_8()
-                            .gap_6()
+                            .gap_4()
+                            .opacity(page_opacity)
                             .child(header_row)
-                            .children(notice_banner)
                             .when(show_status, |page| {
                                 page.child(self.status_line_for(&status_source, palette, cx).px_1())
                             })
@@ -5168,6 +5822,7 @@ impl Render for MainView {
         };
 
         v_flex()
+            .relative()
             .size_full()
             .track_focus(&self.focus_handle)
             .font_family(Tokens::sans_font())
@@ -5178,13 +5833,20 @@ impl Render for MainView {
                     .bg(palette.canvas)
                     .border_color(palette.border)
                     .child(
-                        div()
-                            .text_sm()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(palette.muted)
-                            .child("BetterDrive"),
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .child(logo(19.))
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(palette.fg)
+                                    .child("BetterDrive"),
+                            ),
                     ),
             )
             .child(content)
+            .children(snackbar)
     }
 }

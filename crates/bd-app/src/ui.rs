@@ -1,21 +1,22 @@
-//! BetterDrive UI component kit: unified buttons (with pointer cursors and
-//! consistent hover plates), recessed segmented controls, filter toggles, cards,
-//! settings rows, status pills, and empty states.
+//! BetterDrive UI component kit: comfortable-height unified buttons, smooth
+//! sliding-pill segmented controls, animated switches & vector-drawn checkboxes,
+//! filter toggles, cards, settings rows, status pills, and empty states.
+
+use std::time::{Duration, Instant};
 
 use gpui_kit::assets::IconName;
+use gpui_kit::base::motion::transition;
 use gpui_kit::component::{
     button::{Button, ButtonCustomVariant, ButtonVariants as _},
-    checkbox::Checkbox,
-    h_flex,
-    switch::Switch,
-    v_flex, Disableable as _, Icon, Sizable as _,
+    h_flex, v_flex, Disableable as _, Icon, Sizable as _,
 };
 use gpui_kit::{
-    div, prelude::FluentBuilder as _, px, AnyElement, App, Div, ElementId, FocusHandle, FontWeight, Hsla,
-    InteractiveElement as _, IntoElement, ParentElement as _, SharedString, StatefulInteractiveElement as _,
-    Styled as _, Window,
+    canvas, div, point, prelude::FluentBuilder as _, px, rgb, AnyElement, App, Div, ElementId, FocusHandle,
+    FontWeight, Hsla, InteractiveElement as _, IntoElement, ParentElement as _, PathBuilder, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Window,
 };
 
+use crate::motion;
 use crate::theme::Tokens;
 
 /// Extension adding disabled-aware pointer cursor ergonomics to `gpui-component` buttons.
@@ -33,14 +34,27 @@ impl ButtonCursorExt for Button {
     }
 }
 
-/// Primary call-to-action button (compact toolbar / row size).
+/// Samples a one-shot ease-out entrance (`0.0 -> 1.0`) started at `started_at`, requesting
+/// animation frames only while running (0% CPU at rest; instant `1.0` under OS Reduce Motion).
+pub fn sample_entrance(started_at: Instant, duration_ms: u64, window: &mut Window, cx: &App) -> f32 {
+    if cx.reduce_motion() {
+        return 1.0;
+    }
+    let raw = (started_at.elapsed().as_secs_f32() / (duration_ms as f32 / 1000.0)).clamp(0.0, 1.0);
+    if raw < 1.0 {
+        window.request_animation_frame();
+    }
+    1.0 - (1.0 - raw).powi(4)
+}
+
+/// Primary call-to-action button (comfortable 32px height).
 /// Use sparingly: one primary action per section or confirmation flow.
 pub fn btn_primary(id: impl Into<ElementId>) -> Button {
     Button::new(id)
         .primary()
-        .small()
-        .px_3()
-        .rounded(px(7.))
+        .h(px(32.))
+        .px_3p5()
+        .rounded(px(8.))
         .font_weight(FontWeight::MEDIUM)
         .cursor_pointer()
 }
@@ -49,26 +63,29 @@ pub fn btn_primary(id: impl Into<ElementId>) -> Button {
 pub fn btn_primary_lg(id: impl Into<ElementId>) -> Button {
     Button::new(id)
         .primary()
+        .h(px(36.))
         .px_4()
         .rounded(px(8.))
         .font_weight(FontWeight::MEDIUM)
         .cursor_pointer()
 }
 
-/// Standard bordered secondary action button (settings rows, hero actions, cancel).
+/// Standard bordered secondary action button (comfortable 32px height).
 pub fn btn_secondary(id: impl Into<ElementId>) -> Button {
     Button::new(id)
-        .small()
-        .px_3()
-        .rounded(px(7.))
+        .h(px(32.))
+        .px_3p5()
+        .rounded(px(8.))
         .font_weight(FontWeight::MEDIUM)
         .cursor_pointer()
 }
 
-/// Full-height bordered secondary button (e.g. sidebar "Add an account" CTA).
+/// Full-height bordered secondary button.
+#[allow(dead_code)]
 pub fn btn_secondary_lg(id: impl Into<ElementId>) -> Button {
     Button::new(id)
-        .px_3()
+        .h(px(36.))
+        .px_3p5()
         .rounded(px(8.))
         .font_weight(FontWeight::MEDIUM)
         .cursor_pointer()
@@ -82,8 +99,8 @@ pub fn focus_handle(id: impl Into<ElementId>, window: &mut Window, cx: &mut App)
         .clone()
 }
 
-/// Quiet inline / toolbar action button: muted ink at rest so it recedes below primary copy,
-/// stepping up to crisp foreground + hover pill on hover in both light and dark modes.
+/// Quiet inline / toolbar action button (30px height): muted ink at rest so it recedes below
+/// primary copy, stepping up to crisp foreground + hover pill on hover in both light and dark modes.
 pub fn btn_ghost(id: impl Into<ElementId>, tokens: Tokens, cx: &App) -> Button {
     let variant = ButtonCustomVariant::new(cx)
         .color(gpui_kit::transparent_black())
@@ -93,51 +110,216 @@ pub fn btn_ghost(id: impl Into<ElementId>, tokens: Tokens, cx: &App) -> Button {
         .active(tokens.active_subtle);
     Button::new(id)
         .custom(variant)
-        .small()
-        .px_2p5()
-        .rounded(px(7.))
+        .h(px(30.))
+        .px_3()
+        .rounded(px(8.))
         .font_weight(FontWeight::MEDIUM)
         .cursor_pointer()
 }
 
-/// Destructive confirmation button (unlink, remove folder).
+/// Destructive confirmation button (comfortable 32px height).
 pub fn btn_danger(id: impl Into<ElementId>) -> Button {
     Button::new(id)
         .danger()
-        .small()
-        .px_3()
-        .rounded(px(7.))
+        .h(px(32.))
+        .px_3p5()
+        .rounded(px(8.))
         .font_weight(FontWeight::MEDIUM)
         .cursor_pointer()
 }
 
-/// Compact square icon-only trigger (row ellipsis, add account `+`, chip dismiss `×`).
+/// Comfortable square icon-only trigger (30px default; override with `.size(...)` for compact slots).
 pub fn btn_icon(id: impl Into<ElementId>, icon: IconName) -> Button {
     Button::new(id)
         .ghost()
-        .xsmall()
-        .rounded(px(6.))
+        .size(px(30.))
+        .rounded(px(8.))
         .icon(Icon::new(icon))
         .cursor_pointer()
 }
 
-/// Wraps a `Switch` so hovering it presents a pointer cursor.
-pub fn switch_control(switch: Switch) -> Div {
-    div().flex_none().cursor_pointer().child(switch)
-}
-
-/// Wraps a `Checkbox` with disabled-aware pointer cursor.
-pub fn checkbox_control(checkbox: Checkbox, disabled: bool) -> Div {
+/// Smooth animated toggle switch (160ms ease-out thumb glide + track color interpolation;
+/// snaps immediately under OS Reduce Motion; full keyboard Tab + Enter/Space support).
+pub fn animated_switch<F>(
+    id: impl Into<ElementId>,
+    checked: bool,
+    disabled: bool,
+    tokens: Tokens,
+    window: &mut Window,
+    cx: &mut App,
+    on_toggle: F,
+) -> impl IntoElement
+where
+    F: Fn(bool, &mut Window, &mut App) + 'static,
+{
+    let el_id: ElementId = id.into();
+    let progress = transition(
+        (el_id.clone(), "switch-p"),
+        if checked { 1.0_f32 } else { 0.0_f32 },
+        motion::spatial(Duration::from_millis(160)),
+        window,
+        cx,
+    );
+    let off_track: Hsla = if tokens.dark {
+        rgb(0x36334F).into()
+    } else {
+        rgb(0xCFCBE0).into()
+    };
+    let on_track = tokens.primary;
+    let track_bg = Hsla {
+        h: off_track.h + (on_track.h - off_track.h) * progress,
+        s: off_track.s + (on_track.s - off_track.s) * progress,
+        l: off_track.l + (on_track.l - off_track.l) * progress,
+        a: if disabled { 0.55 } else { 1.0 },
+    };
+    let thumb_x = 2.0 + progress * 16.0;
+    let fh = focus_handle(el_id.clone(), window, cx);
+    let cb = std::rc::Rc::new(on_toggle);
+    let key_cb = std::rc::Rc::clone(&cb);
     div()
+        .id(el_id)
+        .relative()
         .flex_none()
-        .when(!disabled, |d| d.cursor_pointer())
-        .when(disabled, |d| d.cursor_default())
-        .child(checkbox)
+        .w(px(38.))
+        .h(px(22.))
+        .rounded_full()
+        .bg(track_bg)
+        .border_1()
+        .border_color(gpui_kit::transparent_black())
+        .track_focus(&fh)
+        .tab_stop(!disabled)
+        .focus_visible(|s| s.border_color(tokens.ring))
+        .when(!disabled, |el| {
+            el.cursor_pointer()
+                .on_click(move |_, window, cx| cb(!checked, window, cx))
+                .on_key_down(move |ev, window, cx| {
+                    if matches!(ev.keystroke.key.as_str(), "enter" | "space") {
+                        key_cb(!checked, window, cx);
+                    }
+                })
+        })
+        .when(disabled, |el| el.cursor_default())
+        .child(
+            div()
+                .absolute()
+                .top(px(1.))
+                .left(px(thumb_x - 1.0))
+                .size(px(18.))
+                .rounded_full()
+                .bg(gpui_kit::white())
+                .shadow_xs(),
+        )
 }
 
-/// Recessed-track segmented control used consistently across page tabs,
-/// list filters, appearance, and language selectors. Fully keyboard focusable
-/// with Tab, Enter/Space activation, and a `:focus-visible` ring.
+/// Smooth animated checkbox whose checkmark draws itself in stroke-by-stroke on check
+/// and undraws in reverse on uncheck (180ms ease-out; snaps under OS Reduce Motion).
+#[allow(clippy::too_many_arguments)]
+pub fn animated_checkbox<F>(
+    id: impl Into<ElementId>,
+    checked: bool,
+    disabled: bool,
+    label: Option<SharedString>,
+    tokens: Tokens,
+    window: &mut Window,
+    cx: &mut App,
+    on_toggle: F,
+) -> impl IntoElement
+where
+    F: Fn(bool, &mut Window, &mut App) + 'static,
+{
+    let el_id: ElementId = id.into();
+    let progress = transition(
+        (el_id.clone(), "chk-draw"),
+        if checked { 1.0_f32 } else { 0.0_f32 },
+        motion::spatial(motion::DURATION_NORMAL),
+        window,
+        cx,
+    );
+
+    let box_bg = tokens.primary.opacity(progress);
+    let border_col = Hsla {
+        h: tokens.border_strong.h + (tokens.primary.h - tokens.border_strong.h) * progress,
+        s: tokens.border_strong.s + (tokens.primary.s - tokens.border_strong.s) * progress,
+        l: tokens.border_strong.l + (tokens.primary.l - tokens.border_strong.l) * progress,
+        a: 1.0,
+    };
+
+    let check_canvas = canvas(
+        |_, _, _| (),
+        move |bounds, (), window, _| {
+            if progress <= 0.02 {
+                return;
+            }
+            let x0: f32 = bounds.origin.x.into();
+            let y0: f32 = bounds.origin.y.into();
+            let w: f32 = bounds.size.width.into();
+            let h: f32 = bounds.size.height.into();
+            let p0 = (x0 + w * 0.23, y0 + h * 0.52);
+            let p1 = (x0 + w * 0.42, y0 + h * 0.71);
+            let p2 = (x0 + w * 0.77, y0 + h * 0.31);
+            const SPLIT: f32 = 0.36;
+
+            let mut stroke = PathBuilder::stroke(px(2.0));
+            stroke.move_to(point(px(p0.0), px(p0.1)));
+            if progress <= SPLIT {
+                let u = (progress / SPLIT).clamp(0.0, 1.0);
+                stroke.line_to(point(
+                    px(p0.0 + (p1.0 - p0.0) * u),
+                    px(p0.1 + (p1.1 - p0.1) * u),
+                ));
+            } else {
+                stroke.line_to(point(px(p1.0), px(p1.1)));
+                let u = ((progress - SPLIT) / (1.0 - SPLIT)).clamp(0.0, 1.0);
+                stroke.line_to(point(
+                    px(p1.0 + (p2.0 - p1.0) * u),
+                    px(p1.1 + (p2.1 - p1.1) * u),
+                ));
+            }
+            if let Ok(path) = stroke.build() {
+                window.paint_path(path, gpui_kit::white().opacity((progress * 1.4).min(1.0)));
+            }
+        },
+    )
+    .size_full();
+
+    let fh = focus_handle(el_id.clone(), window, cx);
+    let cb = std::rc::Rc::new(on_toggle);
+    let key_cb = std::rc::Rc::clone(&cb);
+    h_flex()
+        .id(el_id)
+        .gap_2()
+        .items_center()
+        .min_w_0()
+        .track_focus(&fh)
+        .tab_stop(!disabled)
+        .when(disabled, |el| el.opacity(0.55).cursor_default())
+        .when(!disabled, |el| {
+            el.cursor_pointer()
+                .on_click(move |_, window, cx| cb(!checked, window, cx))
+                .on_key_down(move |ev, window, cx| {
+                    if matches!(ev.keystroke.key.as_str(), "enter" | "space") {
+                        key_cb(!checked, window, cx);
+                    }
+                })
+        })
+        .child(
+            div()
+                .size(px(18.))
+                .flex_none()
+                .rounded(px(5.))
+                .border_1()
+                .border_color(border_col)
+                .bg(box_bg)
+                .child(check_canvas),
+        )
+        .when_some(label, |row, text| {
+            row.child(div().flex_1().min_w_0().text_sm().text_color(tokens.fg).truncate().child(text))
+        })
+}
+
+/// Recessed-track segmented control with a smooth horizontal sliding pill indicator
+/// (180ms strong ease-out, interruptible mid-flight, instant under OS Reduce Motion,
+/// full keyboard focus + Enter/Space support).
 pub fn segmented<F>(
     id: &'static str,
     options: Vec<(&'static str, SharedString)>,
@@ -150,48 +332,81 @@ pub fn segmented<F>(
 where
     F: Fn(usize, &mut Window, &mut App) + 'static,
 {
-    let on_select = std::rc::Rc::new(on_select);
-    let mut track = h_flex()
-        .id(id)
-        .p(px(2.))
-        .gap(px(2.))
-        .items_center()
-        .rounded(px(8.))
-        .bg(tokens.segment_track)
-        .border_1()
-        .border_color(tokens.border_subtle);
+    // Compute equal segment width generously from the longest option label so English
+    // and French labels fit comfortably without clipping while enabling crisp sliding geometry.
+    let max_chars = options.iter().map(|(_, l)| l.chars().count()).max().unwrap_or(4);
+    let seg_w = ((max_chars as f32) * 7.6 + 24.0).clamp(64.0, 118.0);
+    segmented_sized(id, options, active_index, seg_w, 28.0, tokens, window, cx, on_select)
+}
 
+/// Recessed-track segmented control with explicit segment width and height.
+#[allow(clippy::too_many_arguments)]
+pub fn segmented_sized<F>(
+    id: &'static str,
+    options: Vec<(&'static str, SharedString)>,
+    active_index: usize,
+    seg_w: f32,
+    seg_h: f32,
+    tokens: Tokens,
+    window: &mut Window,
+    cx: &mut App,
+    on_select: F,
+) -> impl IntoElement
+where
+    F: Fn(usize, &mut Window, &mut App) + 'static,
+{
+    let on_select = std::rc::Rc::new(on_select);
+    let pad = 3.0_f32;
+    let gap = 2.0_f32;
+    let target_x = active_index as f32 * (seg_w + gap);
+    let pill_x = transition(
+        (id, "pill-x"),
+        target_x,
+        motion::spatial(motion::DURATION_NORMAL),
+        window,
+        cx,
+    );
+
+    let radius = (seg_h * 0.25).clamp(5.0, 7.0);
+    let sliding_pill = div()
+        .absolute()
+        .top(px(pad))
+        .left(px(pad + pill_x))
+        .w(px(seg_w))
+        .h(px(seg_h))
+        .rounded(px(radius))
+        .bg(tokens.surface)
+        .border_1()
+        .border_color(tokens.border)
+        .when(!tokens.dark, |el| el.shadow_xs());
+
+    let mut row = h_flex().relative().gap(px(gap)).items_center();
     for (index, (opt_id, label)) in options.into_iter().enumerate() {
         let active = index == active_index;
         let click_handler = std::rc::Rc::clone(&on_select);
         let key_handler = std::rc::Rc::clone(&on_select);
         let fh = focus_handle(opt_id, window, cx);
-        track = track.child(
+        row = row.child(
             h_flex()
                 .id(opt_id)
-                .h(px(24.))
-                .px_2p5()
+                .w(px(seg_w))
+                .h(px(seg_h))
+                .px_2()
                 .items_center()
                 .justify_center()
-                .rounded(px(6.))
+                .rounded(px(radius))
                 .border_1()
+                .border_color(gpui_kit::transparent_black())
                 .text_xs()
                 .whitespace_nowrap()
                 .cursor_pointer()
                 .track_focus(&fh)
                 .tab_stop(true)
-                .when(active, |pill| {
-                    pill.bg(tokens.surface)
-                        .border_color(tokens.border)
-                        .text_color(tokens.fg)
-                        .font_weight(FontWeight::SEMIBOLD)
-                })
+                .when(active, |pill| pill.text_color(tokens.fg).font_weight(FontWeight::SEMIBOLD))
                 .when(!active, |pill| {
-                    pill.border_color(gpui_kit::transparent_black())
-                        .text_color(tokens.muted)
+                    pill.text_color(tokens.muted)
                         .font_weight(FontWeight::MEDIUM)
-                        .hover(|s| s.bg(tokens.hover_subtle).text_color(tokens.fg))
-                        .active(|s| s.bg(tokens.active_subtle))
+                        .hover(|s| s.text_color(tokens.fg))
                 })
                 .focus_visible(|s| s.border_color(tokens.ring))
                 .on_click(move |_, window, cx| click_handler(index, window, cx))
@@ -203,7 +418,17 @@ where
                 .child(label),
         );
     }
-    track
+
+    div()
+        .id(id)
+        .relative()
+        .p(px(pad))
+        .rounded(px(9.))
+        .bg(tokens.segment_track)
+        .border_1()
+        .border_color(tokens.border_subtle)
+        .child(sliding_pill)
+        .child(row)
 }
 
 /// Calm toggleable filter pill (e.g. "This account / All accounts") that signals
@@ -225,8 +450,8 @@ where
     let fh = focus_handle(id, window, cx);
     h_flex()
         .id(id)
-        .h(px(28.))
-        .px_2p5()
+        .h(px(32.))
+        .px_3()
         .gap_1p5()
         .items_center()
         .rounded(px(8.))
@@ -264,7 +489,7 @@ where
 /// Compact status pill with a leading dot (e.g. Live / Paused badge in Logs).
 pub fn status_pill(dot_color: Hsla, label: SharedString) -> Div {
     h_flex()
-        .h(px(26.))
+        .h(px(28.))
         .gap_1p5()
         .items_center()
         .px_2p5()
@@ -326,7 +551,7 @@ pub fn section(heading: Div, card: Div) -> Div {
     v_flex().gap_1p5().child(heading).child(card)
 }
 
-/// Square rounded icon tile used across settings rows, activity items, and empty states.
+/// Square rounded icon tile used across activity items and empty states.
 pub fn icon_tile(icon: IconName, tint: Hsla, bg: Hsla, side: f32) -> Div {
     div()
         .size(px(side))
@@ -344,9 +569,7 @@ pub fn actions() -> Div {
     h_flex().flex_none().gap_2().items_center().flex_wrap()
 }
 
-/// One standard settings row: calm neutral icon tile, title, optional detail, and trailing control slot.
-/// Uses responsive wrapping so narrow windows drop wide controls onto a tidy second line instead of
-/// crushing copy into vertical columns.
+/// Clean borderless settings row (no heavy 32px icon box) for calm, scannable settings & accordions.
 pub fn row(icon: IconName, title: SharedString, detail: Option<AnyElement>, tokens: Tokens) -> Div {
     h_flex()
         .px_4()
@@ -361,7 +584,7 @@ pub fn row(icon: IconName, title: SharedString, detail: Option<AnyElement>, toke
                 .min_w(px(210.))
                 .gap_3()
                 .items_center()
-                .child(icon_tile(icon, tokens.icon, tokens.surface_subtle, 32.))
+                .child(Icon::new(icon).small().flex_none().text_color(tokens.icon))
                 .child(
                     v_flex()
                         .flex_1()
@@ -373,9 +596,8 @@ pub fn row(icon: IconName, title: SharedString, detail: Option<AnyElement>, toke
         )
 }
 
-/// A settings row whose icon tile carries a semantic state tint (warning, danger, primary).
-pub fn tinted_row(icon: IconName, tint: Hsla, title: SharedString, detail: Option<AnyElement>, tokens: Tokens) -> Div {
-    let tile_alpha = if tokens.dark { 0.16 } else { 0.11 };
+/// A settings row whose icon carries a semantic state tint (warning, danger, primary).
+pub fn tinted_row(icon: IconName, tint: Hsla, title: SharedString, detail: Option<AnyElement>, _tokens: Tokens) -> Div {
     h_flex()
         .px_4()
         .py_3()
@@ -389,7 +611,7 @@ pub fn tinted_row(icon: IconName, tint: Hsla, title: SharedString, detail: Optio
                 .min_w(px(210.))
                 .gap_3()
                 .items_center()
-                .child(icon_tile(icon, tint, tint.opacity(tile_alpha), 32.))
+                .child(Icon::new(icon).small().flex_none().text_color(tint))
                 .child(
                     v_flex()
                         .flex_1()
@@ -421,9 +643,14 @@ pub fn state_detail(value: SharedString, dot: Hsla, tokens: Tokens) -> Option<An
     )
 }
 
-/// Inner 1 px hairline divider aligned with settings row text (`16px` pad + `32px` tile + `12px` gap = `60px`).
+/// Inner 1 px hairline divider aligned with clean row text (`16px` pad + `16px` icon + `12px` gap = `44px`).
 pub fn divider(tokens: Tokens) -> Div {
-    div().h(px(1.)).ml(px(60.)).bg(tokens.border_subtle)
+    div().h(px(1.)).ml(px(44.)).bg(tokens.border_subtle)
+}
+
+/// Inner 1 px hairline divider with custom left inset.
+pub fn divider_inset(tokens: Tokens, inset: f32) -> Div {
+    div().h(px(1.)).ml(px(inset)).bg(tokens.border_subtle)
 }
 
 /// Standardized empty state layout for lists and feeds.
