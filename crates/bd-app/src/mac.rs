@@ -2,20 +2,31 @@
 //! (mac/App/Host.swift) and called here through their C functions.
 
 use std::ffi::{c_char, c_void, CStr, CString};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use rust_i18n::t;
 
-use crate::host::{Host, MenuLabels, OneDriveFound};
+use crate::host::{Host, MenuLabels, OneDriveFound, TaskProgress};
+
+type ProgressCallback = unsafe extern "C" fn(
+    ctx: *mut c_void,
+    files: u64,
+    bytes: u64,
+    total_files: u64,
+    total_bytes: u64,
+    name: *const c_char,
+);
+type CancelCallback = unsafe extern "C" fn(ctx: *mut c_void) -> i32;
 
 extern "C" {
     fn bd_host_data_dir() -> *mut c_char;
     fn bd_host_info(key: *const c_char) -> *mut c_char;
-    fn bd_host_folder_state() -> i32;
-    fn bd_host_folder_path() -> *mut c_char;
-    fn bd_host_set_folder(enabled: i32) -> *mut c_char;
-    fn bd_host_signal();
+    fn bd_host_folder_state(domain_id: *const c_char) -> i32;
+    fn bd_host_folder_path(domain_id: *const c_char) -> *mut c_char;
+    fn bd_host_set_folder(domain_id: *const c_char, display_name: *const c_char, enabled: i32) -> *mut c_char;
+    fn bd_host_signal(domain_id: *const c_char);
     fn bd_host_check_updates();
     fn bd_host_login_item(action: i32) -> i32;
     fn bd_host_launched_at_login() -> i32;
@@ -31,10 +42,26 @@ extern "C" {
     fn bd_host_ready();
     fn bd_host_onedrive(action: i32) -> i32;
     fn bd_host_notify(title: *const c_char, body: *const c_char);
-    fn bd_host_open_folder();
-    fn bd_host_open_item(rel_path: *const c_char) -> i32;
-    fn bd_host_reveal_item(rel_path: *const c_char) -> i32;
-    fn bd_host_disk_usage(files: *mut u64, bytes: *mut u64) -> i32;
+    fn bd_host_open_folder(domain_id: *const c_char);
+    fn bd_host_open_item(domain_id: *const c_char, rel_path: *const c_char) -> i32;
+    fn bd_host_reveal_item(domain_id: *const c_char, rel_path: *const c_char) -> i32;
+    fn bd_host_disk_usage(domain_id: *const c_char, files: *mut u64, bytes: *mut u64) -> i32;
+    fn bd_host_available_disk_space() -> u64;
+    fn bd_host_free_space(
+        domain_id: *const c_char,
+        progress_fn: ProgressCallback,
+        progress_ctx: *mut c_void,
+        bytes_out: *mut u64,
+    ) -> *mut c_char;
+    fn bd_host_free_file(domain_id: *const c_char, rel_path: *const c_char, bytes_out: *mut u64) -> *mut c_char;
+    fn bd_host_download_all(
+        domain_id: *const c_char,
+        cancel_fn: CancelCallback,
+        cancel_ctx: *mut c_void,
+        progress_fn: ProgressCallback,
+        progress_ctx: *mut c_void,
+        bytes_out: *mut u64,
+    ) -> *mut c_char;
     fn free(pointer: *mut c_void);
 }
 
@@ -66,13 +93,122 @@ fn info(key: &str) -> String {
     take(unsafe { bd_host_info(key.as_ptr()) }).unwrap_or_default()
 }
 
+unsafe extern "C" fn on_progress(
+    ctx: *mut c_void,
+    files: u64,
+    bytes: u64,
+    total_files: u64,
+    total_bytes: u64,
+    name: *const c_char,
+) {
+    if ctx.is_null() {
+        return;
+    }
+    let progress = &*(ctx as *const TaskProgress);
+    if total_files > 0 || total_bytes > 0 {
+        progress.set_totals(total_files, total_bytes);
+    }
+    let name_str = if name.is_null() {
+        std::borrow::Cow::Borrowed("")
+    } else {
+        CStr::from_ptr(name).to_string_lossy()
+    };
+    progress.update(files, bytes, &name_str);
+}
+
+unsafe extern "C" fn is_cancelled(ctx: *mut c_void) -> i32 {
+    if ctx.is_null() {
+        return 0;
+    }
+    let cancel = &*(ctx as *const AtomicBool);
+    i32::from(cancel.load(Ordering::Relaxed))
+}
+
 /// Present while OneDrive is stopped at BetterDrive's request.
 const STOPPED_FILE: &str = "onedrive-stopped";
 
-struct MacHost;
+const PRIMARY_DOMAIN_ID: &str = "onedrive";
+
+fn domain_id_for(data_dir: &Path) -> String {
+    let num = bd_ffi::profiles::number(data_dir);
+    if num <= 1 {
+        PRIMARY_DOMAIN_ID.to_owned()
+    } else {
+        format!("{PRIMARY_DOMAIN_ID}-{num}")
+    }
+}
+
+fn sanitize_domain_name(raw: &str) -> String {
+    raw.chars()
+        .map(|c| match c {
+            '/' | '\\' | ':' => '-',
+            c if c.is_control() => ' ',
+            c => c,
+        })
+        .collect::<String>()
+        .trim()
+        .to_owned()
+}
+
+struct MacHost {
+    data_dir: Option<PathBuf>,
+    domain_id: String,
+    primary: bool,
+}
+
+impl MacHost {
+    fn primary() -> Self {
+        Self {
+            data_dir: take(unsafe { bd_host_data_dir() }).map(PathBuf::from),
+            domain_id: PRIMARY_DOMAIN_ID.to_owned(),
+            primary: true,
+        }
+    }
+
+    fn domain_c(&self) -> CString {
+        c_string(&self.domain_id)
+    }
+
+    /// Finder domain display name. Account 1 keeps `"OneDrive"` for backwards
+    /// compatibility; additional accounts use their library title or email so each
+    /// Finder sidebar entry is distinct.
+    fn domain_display_name(&self) -> String {
+        if self.primary {
+            return "OneDrive".to_owned();
+        }
+        if let Some(dir) = &self.data_dir {
+            if let Some(lib) = bd_ffi::library::load(dir) {
+                let clean = sanitize_domain_name(&lib.title);
+                if !clean.is_empty() {
+                    return clean;
+                }
+            }
+            if let Ok(bytes) = std::fs::read(dir.join(bd_ffi::ACCOUNT_FILE)) {
+                if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&bytes) {
+                    for key in ["email", "name"] {
+                        if let Some(raw) = val[key].as_str() {
+                            let clean = sanitize_domain_name(raw);
+                            if !clean.is_empty() {
+                                return clean;
+                            }
+                        }
+                    }
+                }
+            }
+            let num = bd_ffi::profiles::number(dir);
+            if num > 1 {
+                return format!("OneDrive {num}");
+            }
+        }
+        "OneDrive".to_owned()
+    }
+}
 
 impl Host for MacHost {
     fn data_dir(&self) -> Result<PathBuf, String> {
+        if let Some(dir) = &self.data_dir {
+            return Ok(dir.clone());
+        }
         take(unsafe { bd_host_data_dir() })
             .map(PathBuf::from)
             .ok_or_else(|| t!("error.no_data_dir").into_owned())
@@ -86,44 +222,136 @@ impl Host for MacHost {
     fn file_manager(&self) -> &'static str {
         "Finder"
     }
+    fn supports_multiple_accounts(&self) -> bool {
+        true
+    }
+    fn for_account(&self, data_dir: &Path) -> Option<Arc<dyn Host>> {
+        Some(Arc::new(MacHost {
+            data_dir: Some(data_dir.to_owned()),
+            domain_id: domain_id_for(data_dir),
+            primary: false,
+        }))
+    }
+    fn is_primary(&self) -> bool {
+        self.primary
+    }
     fn folder_enabled(&self) -> Option<bool> {
-        match unsafe { bd_host_folder_state() } {
+        let domain = self.domain_c();
+        match unsafe { bd_host_folder_state(domain.as_ptr()) } {
             0 => Some(false),
             1 => Some(true),
             _ => None,
         }
     }
     fn set_folder(&self, enabled: bool) -> Result<(), String> {
-        match take(unsafe { bd_host_set_folder(enabled as i32) }) {
+        let domain = self.domain_c();
+        let display = c_string(&self.domain_display_name());
+        match take(unsafe { bd_host_set_folder(domain.as_ptr(), display.as_ptr(), enabled as i32) }) {
             Some(error) => Err(error),
             None => Ok(()),
         }
     }
     fn signal(&self) {
-        unsafe { bd_host_signal() }
+        let domain = self.domain_c();
+        unsafe { bd_host_signal(domain.as_ptr()) }
     }
     fn folder_path(&self) -> Option<PathBuf> {
-        take(unsafe { bd_host_folder_path() }).map(PathBuf::from)
+        let domain = self.domain_c();
+        take(unsafe { bd_host_folder_path(domain.as_ptr()) }).map(PathBuf::from)
     }
     fn open_folder(&self) -> bool {
-        unsafe { bd_host_open_folder() };
+        let domain = self.domain_c();
+        unsafe { bd_host_open_folder(domain.as_ptr()) };
         true
     }
     fn open_item(&self, what: &str) -> bool {
+        let domain = self.domain_c();
         let rel = c_string(what);
-        unsafe { bd_host_open_item(rel.as_ptr()) != 0 }
+        unsafe { bd_host_open_item(domain.as_ptr(), rel.as_ptr()) != 0 }
     }
     fn reveal_item(&self, what: &str) -> bool {
+        let domain = self.domain_c();
         let rel = c_string(what);
-        unsafe { bd_host_reveal_item(rel.as_ptr()) != 0 }
+        unsafe { bd_host_reveal_item(domain.as_ptr(), rel.as_ptr()) != 0 }
     }
     fn set_window_visible(&self, visible: bool) {
         unsafe { bd_host_window_visible(visible as i32) }
     }
+    fn on_demand_actions(&self) -> bool {
+        true
+    }
+    fn free_space(&self, progress: &TaskProgress) -> Result<u64, String> {
+        let domain = self.domain_c();
+        let mut bytes = 0u64;
+        // SAFETY: `progress` lives for the entire synchronous FFI call; `bytes` is a valid out-pointer.
+        let err = take(unsafe {
+            bd_host_free_space(
+                domain.as_ptr(),
+                on_progress,
+                (progress as *const TaskProgress).cast_mut().cast(),
+                &mut bytes,
+            )
+        });
+        match err {
+            Some(msg) => Err(msg),
+            None => Ok(bytes),
+        }
+    }
+    fn frees_files(&self) -> bool {
+        true
+    }
+    fn free_file(&self, path: &Path) -> Result<u64, String> {
+        let Some(root) = self.folder_path() else {
+            return Err(t!("error.folder_unavailable").into_owned());
+        };
+        let Ok(rel) = path.strip_prefix(&root) else {
+            return Ok(0);
+        };
+        let rel_str = rel.to_string_lossy();
+        let domain = self.domain_c();
+        let rel_c = c_string(&rel_str);
+        let mut bytes = 0u64;
+        // SAFETY: `bytes` is a valid writable local.
+        let err = take(unsafe { bd_host_free_file(domain.as_ptr(), rel_c.as_ptr(), &mut bytes) });
+        match err {
+            Some(msg) => Err(msg),
+            None => Ok(bytes),
+        }
+    }
+    fn download_all(&self, cancel: &AtomicBool, progress: &TaskProgress) -> Result<u64, String> {
+        let domain = self.domain_c();
+        let mut bytes = 0u64;
+        // SAFETY: `cancel` and `progress` live for the entire synchronous FFI call.
+        let err = take(unsafe {
+            bd_host_download_all(
+                domain.as_ptr(),
+                is_cancelled,
+                (cancel as *const AtomicBool).cast_mut().cast(),
+                on_progress,
+                (progress as *const TaskProgress).cast_mut().cast(),
+                &mut bytes,
+            )
+        });
+        match err {
+            Some(msg) => Err(msg),
+            None => Ok(bytes),
+        }
+    }
+    fn available_disk_space(&self) -> Option<u64> {
+        let bytes = unsafe { bd_host_available_disk_space() };
+        if bytes > 0 {
+            Some(bytes)
+        } else {
+            self.data_dir()
+                .ok()
+                .and_then(|p| crate::host::available_disk_space_at(&p))
+        }
+    }
     fn local_disk_usage(&self) -> Option<(u64, u64)> {
+        let domain = self.domain_c();
         let (mut files, mut bytes) = (0u64, 0u64);
         // SAFETY: both pointers are valid writable locals.
-        let ok = unsafe { bd_host_disk_usage(&mut files, &mut bytes) };
+        let ok = unsafe { bd_host_disk_usage(domain.as_ptr(), &mut files, &mut bytes) };
         (ok != 0).then_some((files, bytes))
     }
 
@@ -196,10 +424,16 @@ impl Host for MacHost {
         }
     }
     fn set_menu(&self, summary: &str, alert: bool) {
+        if !self.primary {
+            return;
+        }
         let summary = c_string(summary);
         unsafe { bd_host_menu(summary.as_ptr(), alert as i32) }
     }
     fn set_menu_labels(&self, labels: &MenuLabels) {
+        if !self.primary {
+            return;
+        }
         let (show, folder, refresh, updates, quit) = (
             c_string(&labels.show),
             c_string(&labels.folder),
@@ -218,14 +452,16 @@ impl Host for MacHost {
         }
     }
     fn ready(self: Arc<Self>) {
-        unsafe { bd_host_ready() }
+        if self.primary {
+            unsafe { bd_host_ready() }
+        }
     }
 }
 
 /// Runs the app; returns only when it quits. Call from the main thread.
 #[no_mangle]
 pub extern "C" fn bd_app_main() {
-    crate::run(Arc::new(MacHost), false);
+    crate::run(Arc::new(MacHost::primary()), false);
 }
 
 /// Command from the menu bar: 0 = show the window, 1 = refresh, 2 = open folder.

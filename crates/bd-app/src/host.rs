@@ -382,7 +382,7 @@ impl Host for StubHost {
         bd_ffi::profiles::number(&self.data_dir) == 1
     }
     fn frees_files(&self) -> bool {
-        cfg!(target_os = "windows")
+        cfg!(any(target_os = "windows", target_os = "macos"))
     }
     fn folder_path(&self) -> Option<PathBuf> {
         // For the demo window: the menus of the activity page need a folder.

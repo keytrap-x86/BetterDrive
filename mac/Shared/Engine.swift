@@ -1,3 +1,4 @@
+import FileProvider
 import Foundation
 
 /// Error returned by the engine, with its code (`not_found`, `network`, …).
@@ -23,6 +24,25 @@ final class Engine: @unchecked Sendable {
         let dir = url.appendingPathComponent("BetterDrive", isDirectory: true)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         return dir
+    }
+
+    /// Per-domain data folder matching `bd_ffi::profiles`:
+    /// `"onedrive"` uses the root BetterDrive folder; `"onedrive-<N>"` uses `accounts/<N>`.
+    static func dataDirectory(for domain: NSFileProviderDomain) throws -> URL {
+        let root = try dataDirectory()
+        let raw = domain.identifier.rawValue
+        if raw == "onedrive" {
+            return root
+        }
+        let prefix = "onedrive-"
+        if raw.hasPrefix(prefix), let num = Int(raw.dropFirst(prefix.count)), num > 1 {
+            let dir = root
+                .appendingPathComponent("accounts", isDirectory: true)
+                .appendingPathComponent(String(num), isDirectory: true)
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            return dir
+        }
+        return root
     }
 
     init(dataDirectory: URL) throws {

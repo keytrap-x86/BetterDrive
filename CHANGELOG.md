@@ -3,6 +3,15 @@
 What changed in each version of BetterDrive. The release notes on GitHub are
 taken from this file.
 
+## [0.3.13]
+
+### Added
+- **Multi-account support on macOS**: Added per-account macOS File Provider domains (`onedrive` for the primary account, `onedrive-<N>` with distinct Finder display names for additional accounts) and enabled the sidebar *Accounts* section and **`+ Add an account`** (*Ajouter un compte*) button on macOS to match Windows and Linux.
+- **On-demand file actions on macOS (*Free up disk space*, *Download all*, and per-file *Free up space*)**:
+  - **Free up disk space** (*Libérer de l'espace disque*): Evicts materialized files back to cloud-only via `NSFileProviderManager.evictItem(identifier:)` with live progress bars, safely skipping open or unsynced files.
+  - **Download all** (*Tout télécharger*): Checks Finder-accurate available APFS space (`volumeAvailableCapacityForImportantUsageKey`) for the pre-download fit warning, hydrates all cloud-only folders and files via `NSFileCoordinator` with live progress, and supports immediate cancellation via `NSFileCoordinator.cancel()`.
+  - **Per-file Free up space**: Enabled in the *Activity* item menu on macOS to evict individual downloaded files back to cloud-only.
+
 ## [0.3.12]
 
 ### Added

@@ -94,7 +94,7 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
         if let existing = engine {
             opened = existing
         } else {
-            let created = try Engine(dataDirectory: try Engine.dataDirectory())
+            let created = try Engine(dataDirectory: try Engine.dataDirectory(for: domain))
             engine = created
             opened = created
         }

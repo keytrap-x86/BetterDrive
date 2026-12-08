@@ -1,32 +1,78 @@
 import AppKit
-import FileProvider
+@preconcurrency import FileProvider
 import ServiceManagement
 import Sparkle
+import UniformTypeIdentifiers
 import UserNotifications
 
+typealias BDProgressCallback = @convention(c) (
+    UnsafeMutableRawPointer?,
+    UInt64,
+    UInt64,
+    UInt64,
+    UInt64,
+    UnsafePointer<CChar>?
+) -> Void
+
+typealias BDCancelCallback = @convention(c) (UnsafeMutableRawPointer?) -> Int32
+
+/// Collects a single page of items from `NSFileProviderManager.enumeratorForMaterializedItems()`.
+private final class MaterializedCollector: NSObject, NSFileProviderEnumerationObserver {
+    var items: [NSFileProviderItem] = []
+    var nextPage: NSFileProviderPage?
+    var error: Error?
+    private let sem = DispatchSemaphore(value: 0)
+
+    func didEnumerate(_ updatedItems: [NSFileProviderItemProtocol]) {
+        items.append(contentsOf: updatedItems)
+    }
+
+    func finishEnumerating(upTo nextPage: NSFileProviderPage?) {
+        self.nextPage = nextPage
+        sem.signal()
+    }
+
+    func finishEnumeratingWithError(_ error: Error) {
+        self.error = error
+        sem.signal()
+    }
+
+    func wait(timeoutSeconds: Double = 30) -> Bool {
+        sem.wait(timeout: .now() + timeoutSeconds) == .success
+    }
+}
+
+enum HostBytesResult {
+    case success(UInt64)
+    case failure(String)
+}
+
 /// macOS services for the BetterDrive window (written in Rust, crates/bd-app):
-/// Finder folder, menu bar icon, updates, launch at login.
+/// Finder folders (one File Provider domain per account), menu bar icon, updates, launch at login.
 /// The window calls them through the C functions `bd_host_*` at the end of this file.
 final class HostServices: NSObject, UNUserNotificationCenterDelegate {
     static let shared = HostServices()
 
-    private let domain = NSFileProviderDomain(
-        identifier: NSFileProviderDomainIdentifier("onedrive"),
-        displayName: "OneDrive"
-    )
+    private struct DomainEntry {
+        var domain: NSFileProviderDomain?
+        /// 1: folder present in Finder, 0: absent, -1: not known yet.
+        var state: Int32 = -1
+        var cachedPath: String?
+        /// Incremented whenever `setFolder` runs so stale XPC callbacks cannot overwrite it.
+        var generation: UInt64 = 0
+    }
+
     private var statusItem: NSStatusItem?
     private var summaryItem: NSMenuItem?
     private var actionItems: [NSMenuItem] = []
     private var updater: SPUStandardUpdaterController?
 
     private let lock = NSLock()
-    /// 1: folder present in Finder, 0: absent, -1: not known yet.
-    private var folderState: Int32 = -1
+    private var domains: [String: DomainEntry] = [
+        "onedrive": DomainEntry()
+    ]
+    private var knownDomainsLoaded = false
     private var checkingDomains = false
-    /// Incremented whenever `setFolder` runs so stale XPC callbacks cannot overwrite it.
-    private var domainGeneration: UInt64 = 0
-    /// Cached user-visible root URL path of the File Provider domain (`~/Library/CloudStorage/...`).
-    private var cachedFolderPath: String?
     /// Preserves any menu summary/alert set before `ready()` builds the status item.
     private var currentSummary = "BetterDrive"
     private var currentAlert = false
@@ -53,7 +99,33 @@ final class HostServices: NSObject, UNUserNotificationCenterDelegate {
 
     var clientID: String { info["BDClientID"] as? String ?? "" }
 
-    // MARK: Finder folder
+    // MARK: Finder folders (per-account File Provider domains)
+
+    private static func defaultDisplayName(for domainID: String) -> String {
+        if domainID == "onedrive" {
+            return "OneDrive"
+        }
+        let prefix = "onedrive-"
+        if domainID.hasPrefix(prefix) {
+            return "OneDrive \(domainID.dropFirst(prefix.count))"
+        }
+        return "OneDrive"
+    }
+
+    private func resolvedDomain(for domainID: String, displayName: String? = nil) -> NSFileProviderDomain {
+        if displayName == nil {
+            lock.lock()
+            let existing = domains[domainID]?.domain
+            lock.unlock()
+            if let existing {
+                return existing
+            }
+        }
+        return NSFileProviderDomain(
+            identifier: NSFileProviderDomainIdentifier(domainID),
+            displayName: displayName ?? Self.defaultDisplayName(for: domainID)
+        )
+    }
 
     private func refreshDomainState() {
         lock.lock()
@@ -62,92 +134,179 @@ final class HostServices: NSObject, UNUserNotificationCenterDelegate {
             return
         }
         checkingDomains = true
-        let gen = domainGeneration
+        var capturedGens: [String: UInt64] = [:]
+        for (id, entry) in domains {
+            capturedGens[id] = entry.generation
+        }
         lock.unlock()
 
-        NSFileProviderManager.getDomainsWithCompletionHandler { [weak self] domains, error in
+        NSFileProviderManager.getDomainsWithCompletionHandler { [weak self] activeDomains, error in
             guard let self else { return }
+            var toRefreshPath: [(String, NSFileProviderDomain)] = []
             self.lock.lock()
             self.checkingDomains = false
-            let current = self.domainGeneration == gen
-            let present = error == nil && domains.contains { $0.identifier == self.domain.identifier }
-            if error == nil && current {
-                self.folderState = present ? 1 : 0
-                if !present { self.cachedFolderPath = nil }
+            if error == nil {
+                self.knownDomainsLoaded = true
+                var presentByID: [String: NSFileProviderDomain] = [:]
+                for dom in activeDomains {
+                    presentByID[dom.identifier.rawValue] = dom
+                }
+                for (id, dom) in presentByID {
+                    let prevGen = capturedGens[id] ?? 0
+                    let curGen = self.domains[id]?.generation ?? 0
+                    if curGen == prevGen {
+                        var entry = self.domains[id] ?? DomainEntry()
+                        entry.domain = dom
+                        entry.state = 1
+                        self.domains[id] = entry
+                        toRefreshPath.append((id, dom))
+                    }
+                }
+                for id in Array(self.domains.keys) where presentByID[id] == nil {
+                    let prevGen = capturedGens[id] ?? 0
+                    if self.domains[id]?.generation == prevGen {
+                        self.domains[id]?.state = 0
+                        self.domains[id]?.domain = nil
+                        self.domains[id]?.cachedPath = nil
+                    }
+                }
             }
             self.lock.unlock()
-            if error == nil && current && present {
-                self.refreshFolderPath()
+            for (id, dom) in toRefreshPath {
+                self.refreshFolderPath(domainID: id, domain: dom)
             }
         }
     }
 
-    private func refreshFolderPath() {
+    private func refreshFolderPath(domainID: String, domain: NSFileProviderDomain) {
         NSFileProviderManager(for: domain)?.getUserVisibleURL(for: .rootContainer) { [weak self] url, _ in
             guard let self, let url else { return }
             self.lock.lock()
-            self.cachedFolderPath = url.path
+            var entry = self.domains[domainID] ?? DomainEntry()
+            entry.cachedPath = url.path
+            self.domains[domainID] = entry
             self.lock.unlock()
         }
     }
 
-    func currentFolderPath() -> String? {
+    func currentFolderPath(domainID: String) -> String? {
         lock.lock()
-        let path = cachedFolderPath
-        let enabled = folderState == 1
+        let entry = domains[domainID]
+        let path = entry?.cachedPath
+        let enabled = entry?.state == 1
+        let dom = entry?.domain
         lock.unlock()
         if path == nil && enabled {
-            refreshFolderPath()
+            refreshFolderPath(domainID: domainID, domain: dom ?? resolvedDomain(for: domainID))
         }
         return path
     }
 
-    /// Last known state; refreshes from macOS asynchronously without flooding XPC.
-    func currentFolderState() -> Int32 {
+    /// Last known state for `domainID`; refreshes from macOS asynchronously without flooding XPC.
+    func currentFolderState(domainID: String) -> Int32 {
         lock.lock()
-        let state = folderState
+        let state: Int32
+        if let entry = domains[domainID] {
+            state = entry.state
+        } else {
+            let initial: Int32 = knownDomainsLoaded ? 0 : -1
+            domains[domainID] = DomainEntry(state: initial)
+            state = initial
+        }
         lock.unlock()
         refreshDomainState()
         return state
     }
 
-    /// Adds or removes the folder and waits for macOS to answer. Never call from the main thread.
-    func setFolder(_ enabled: Bool) -> String? {
+    /// Adds or removes a domain's Finder folder and waits for macOS to answer. Never call from the main thread.
+    func setFolder(domainID: String, displayName: String, enabled: Bool) -> String? {
         precondition(!Thread.isMainThread, "setFolder must not block the main thread")
         lock.lock()
-        domainGeneration &+= 1
+        var entry = domains[domainID] ?? DomainEntry()
+        entry.generation &+= 1
+        domains[domainID] = entry
         lock.unlock()
-        let done = DispatchSemaphore(value: 0)
-        var failure: String?
-        let completion: (Error?) -> Void = { error in
-            failure = error?.localizedDescription
-            done.signal()
+
+        func runAdd(_ dom: NSFileProviderDomain) -> (NSError?, Bool) {
+            let done = DispatchSemaphore(value: 0)
+            var failure: NSError?
+            NSFileProviderManager.add(dom) { error in
+                failure = error as NSError?
+                done.signal()
+            }
+            if done.wait(timeout: .now() + 30) == .timedOut {
+                return (nil, true)
+            }
+            return (failure, false)
         }
+
+        var activeDomain: NSFileProviderDomain?
+        var failureMessage: String?
+
         if enabled {
-            NSFileProviderManager.add(domain, completionHandler: completion)
+            let chosenName = displayName.isEmpty ? Self.defaultDisplayName(for: domainID) : displayName
+            var target = NSFileProviderDomain(
+                identifier: NSFileProviderDomainIdentifier(domainID),
+                displayName: chosenName
+            )
+            var (err, timedOut) = runAdd(target)
+            if timedOut {
+                return "Finder did not answer in time"
+            }
+            // If another domain or preserved folder already took this displayName, disambiguate once.
+            if let nsErr = err,
+               domainID != "onedrive",
+               nsErr.domain == NSCocoaErrorDomain,
+               nsErr.code == NSFileWriteFileExistsError {
+                target = NSFileProviderDomain(
+                    identifier: NSFileProviderDomainIdentifier(domainID),
+                    displayName: "\(chosenName) (\(domainID))"
+                )
+                (err, timedOut) = runAdd(target)
+                if timedOut {
+                    return "Finder did not answer in time"
+                }
+            }
+            if let err {
+                failureMessage = err.localizedDescription
+            } else {
+                activeDomain = target
+            }
         } else {
+            let target = resolvedDomain(for: domainID)
+            let done = DispatchSemaphore(value: 0)
+            var failure: String?
             // Preserve unsent local files instead of failing with "dirty user data".
-            NSFileProviderManager.remove(domain, mode: .preserveDirtyUserData) { _, error in
-                completion(error)
+            NSFileProviderManager.remove(target, mode: .preserveDirtyUserData) { _, error in
+                failure = error?.localizedDescription
+                done.signal()
+            }
+            if done.wait(timeout: .now() + 30) == .timedOut {
+                return "Finder did not answer in time"
+            }
+            failureMessage = failure
+        }
+
+        if failureMessage == nil {
+            lock.lock()
+            var updated = domains[domainID] ?? DomainEntry()
+            updated.generation &+= 1
+            updated.state = enabled ? 1 : 0
+            updated.domain = activeDomain
+            if !enabled { updated.cachedPath = nil }
+            domains[domainID] = updated
+            lock.unlock()
+            if let dom = activeDomain {
+                refreshFolderPath(domainID: domainID, domain: dom)
             }
         }
-        if done.wait(timeout: .now() + 30) == .timedOut {
-            return "Finder did not answer in time"
-        }
-        if failure == nil {
-            lock.lock()
-            domainGeneration &+= 1
-            folderState = enabled ? 1 : 0
-            if !enabled { cachedFolderPath = nil }
-            lock.unlock()
-            if enabled { refreshFolderPath() }
-        }
-        return failure
+        return failureMessage
     }
 
     /// Tells Finder that something changed (no effect while the folder is not enabled).
-    func signal() {
-        NSFileProviderManager(for: domain)?.signalEnumerator(for: .workingSet) { _ in }
+    func signal(domainID: String) {
+        let dom = resolvedDomain(for: domainID)
+        NSFileProviderManager(for: dom)?.signalEnumerator(for: .workingSet) { _ in }
     }
 
     // MARK: Menu bar and updates
@@ -339,7 +498,7 @@ final class HostServices: NSObject, UNUserNotificationCenterDelegate {
         }
     }
 
-    // MARK: Notifications and folder
+    // MARK: Notifications, folders, and on-demand file actions
 
     func notify(title: String, body: String) {
         let center = UNUserNotificationCenter.current()
@@ -352,14 +511,38 @@ final class HostServices: NSObject, UNUserNotificationCenterDelegate {
         }
     }
 
-    /// Shows the BetterDrive folder in Finder.
+    private func rootURLSync(domainID: String) -> (NSFileProviderManager, URL)? {
+        let dom = resolvedDomain(for: domainID)
+        guard let manager = NSFileProviderManager(for: dom) else { return nil }
+        let done = DispatchSemaphore(value: 0)
+        var resolved: URL?
+        manager.getUserVisibleURL(for: .rootContainer) { url, _ in
+            resolved = url
+            done.signal()
+        }
+        if done.wait(timeout: .now() + 10) == .timedOut {
+            return nil
+        }
+        guard let root = resolved else { return nil }
+        lock.lock()
+        var entry = domains[domainID] ?? DomainEntry()
+        entry.cachedPath = root.path
+        domains[domainID] = entry
+        lock.unlock()
+        return (manager, root)
+    }
+
+    /// Shows the BetterDrive folder for `domainID` in Finder.
     /// Keeps security-scoped access alive across both `open(_:configuration:)` and its
     /// `activateFileViewerSelecting` fallback so App Sandbox does not reject `~/Library/CloudStorage`.
-    func openFolder() {
-        NSFileProviderManager(for: domain)?.getUserVisibleURL(for: .rootContainer) { [weak self] url, _ in
+    func openFolder(domainID: String) {
+        let dom = resolvedDomain(for: domainID)
+        NSFileProviderManager(for: dom)?.getUserVisibleURL(for: .rootContainer) { [weak self] url, _ in
             guard let url else { return }
             self?.lock.lock()
-            self?.cachedFolderPath = url.path
+            var entry = self?.domains[domainID] ?? DomainEntry()
+            entry.cachedPath = url.path
+            self?.domains[domainID] = entry
             self?.lock.unlock()
             DispatchQueue.main.async {
                 let accessing = url.startAccessingSecurityScopedResource()
@@ -379,11 +562,12 @@ final class HostServices: NSObject, UNUserNotificationCenterDelegate {
 
     /// Resolves a relative OneDrive path inside the domain's security-scoped root URL
     /// and opens or reveals it in Finder.
-    func openOrRevealItem(relativePath: String, reveal: Bool) -> Bool {
-        guard let manager = NSFileProviderManager(for: domain) else { return false }
+    func openOrRevealItem(domainID: String, relativePath: String, reveal: Bool) -> Bool {
+        let dom = resolvedDomain(for: domainID)
+        guard let manager = NSFileProviderManager(for: dom) else { return false }
         let parts = relativePath.split(separator: "/").map(String.init).filter { !$0.isEmpty && $0 != "." && $0 != ".." }
         guard !parts.isEmpty else {
-            openFolder()
+            openFolder(domainID: domainID)
             return true
         }
         manager.getUserVisibleURL(for: .rootContainer) { rootURL, _ in
@@ -412,21 +596,27 @@ final class HostServices: NSObject, UNUserNotificationCenterDelegate {
         return true
     }
 
+    /// Finder-accurate available space on the APFS volume holding BetterDrive's data/CloudStorage.
+    func availableDiskSpace() -> UInt64 {
+        guard let dir = try? Engine.dataDirectory() else { return 0 }
+        let values = try? dir.resourceValues(forKeys: [
+            .volumeAvailableCapacityForImportantUsageKey,
+            .volumeAvailableCapacityKey,
+        ])
+        if let important = values?.volumeAvailableCapacityForImportantUsage, important > 0 {
+            return UInt64(important)
+        }
+        if let regular = values?.volumeAvailableCapacity, regular > 0 {
+            return UInt64(regular)
+        }
+        return 0
+    }
+
     /// Measures physical on-disk bytes of materialized files inside the File Provider folder
     /// without hydrating dataless cloud-only items (`SF_DATALESS`). Never call on the main thread.
-    func diskUsage() -> (UInt64, UInt64)? {
+    func diskUsage(domainID: String) -> (UInt64, UInt64)? {
         precondition(!Thread.isMainThread, "diskUsage must not block the main thread")
-        guard let manager = NSFileProviderManager(for: domain) else { return nil }
-        let done = DispatchSemaphore(value: 0)
-        var rootURL: URL?
-        manager.getUserVisibleURL(for: .rootContainer) { url, _ in
-            rootURL = url
-            done.signal()
-        }
-        if done.wait(timeout: .now() + 10) == .timedOut {
-            return nil
-        }
-        guard let root = rootURL else { return nil }
+        guard let (_, root) = rootURLSync(domainID: domainID) else { return nil }
         let accessing = root.startAccessingSecurityScopedResource()
         defer { if accessing { root.stopAccessingSecurityScopedResource() } }
 
@@ -470,6 +660,251 @@ final class HostServices: NSObject, UNUserNotificationCenterDelegate {
         return (files, bytes)
     }
 
+    private static func isBenignEvictionError(_ error: Error) -> Bool {
+        let ns = error as NSError
+        if ns.domain == NSFileProviderErrorDomain {
+            switch ns.code {
+            case NSFileProviderError.unsyncedEdits.rawValue,
+                 NSFileProviderError.nonEvictable.rawValue,
+                 NSFileProviderError.nonEvictableChildren.rawValue,
+                 NSFileProviderError.noSuchItem.rawValue:
+                return true
+            default:
+                return false
+            }
+        }
+        if ns.domain == NSPOSIXErrorDomain {
+            return ns.code == Int(EBUSY) || ns.code == Int(EMLINK) || ns.code == Int(ENOENT)
+        }
+        return false
+    }
+
+    /// Evicts every materialized file in `domainID` back to cloud-only, reporting progress.
+    /// Never call from the main thread.
+    func freeSpace(
+        domainID: String,
+        onProgress: (UInt64, UInt64, UInt64, UInt64, String) -> Void
+    ) -> HostBytesResult {
+        precondition(!Thread.isMainThread, "freeSpace must not block the main thread")
+        let dom = resolvedDomain(for: domainID)
+        guard let manager = NSFileProviderManager(for: dom) else {
+            return .failure("Finder folder is not available")
+        }
+        let enumerator = manager.enumeratorForMaterializedItems()
+        defer { enumerator.invalidate() }
+
+        var page: NSFileProviderPage? = NSFileProviderPage(Data())
+        var materializedFiles: [NSFileProviderItem] = []
+        while let current = page {
+            let collector = MaterializedCollector()
+            enumerator.enumerateItems(for: collector, startingAt: current)
+            guard collector.wait(timeoutSeconds: 30) else {
+                return .failure("Finder did not answer in time")
+            }
+            if let err = collector.error {
+                return .failure(err.localizedDescription)
+            }
+            for item in collector.items {
+                if item.itemIdentifier == .rootContainer || item.itemIdentifier == .trashContainer {
+                    continue
+                }
+                if let ct = item.contentType, ct.conforms(to: .folder) {
+                    continue
+                }
+                materializedFiles.append(item)
+            }
+            page = collector.nextPage
+        }
+
+        let totalFiles = UInt64(materializedFiles.count)
+        let totalBytes = materializedFiles.reduce(UInt64(0)) { acc, item in
+            acc &+ UInt64(max(0, (item.documentSize ?? nil)?.int64Value ?? 0))
+        }
+        if totalFiles > 0 {
+            onProgress(0, 0, totalFiles, totalBytes, "")
+        }
+
+        var freedFiles: UInt64 = 0
+        var freedBytes: UInt64 = 0
+        for item in materializedFiles {
+            let name = item.filename
+            onProgress(freedFiles, freedBytes, totalFiles, totalBytes, name)
+            let sem = DispatchSemaphore(value: 0)
+            var evictError: Error?
+            manager.evictItem(identifier: item.itemIdentifier) { error in
+                evictError = error
+                sem.signal()
+            }
+            if sem.wait(timeout: .now() + 30) == .success && evictError == nil {
+                freedFiles += 1
+                freedBytes &+= UInt64(max(0, (item.documentSize ?? nil)?.int64Value ?? 0))
+                onProgress(freedFiles, freedBytes, totalFiles, totalBytes, name)
+            }
+        }
+        return .success(freedBytes)
+    }
+
+    /// Evicts one materialized file inside `domainID` back to cloud-only.
+    /// Returns bytes freed (0 if already cloud-only, in use, or has unsynced edits).
+    /// Never call from the main thread.
+    func freeFile(domainID: String, relativePath: String) -> HostBytesResult {
+        precondition(!Thread.isMainThread, "freeFile must not block the main thread")
+        guard let (manager, root) = rootURLSync(domainID: domainID) else {
+            return .failure("Finder folder is not available")
+        }
+        let accessing = root.startAccessingSecurityScopedResource()
+        defer { if accessing { root.stopAccessingSecurityScopedResource() } }
+
+        let parts = relativePath.split(separator: "/").map(String.init).filter { !$0.isEmpty && $0 != "." && $0 != ".." }
+        guard !parts.isEmpty else { return .success(0) }
+        var target = root
+        for part in parts {
+            target.appendPathComponent(part)
+        }
+
+        let sfDataless: UInt32 = 0x4000_0000
+        var st = stat()
+        if target.withUnsafeFileSystemRepresentation({ $0.map { lstat($0, &st) } }) != 0 {
+            return .success(0)
+        }
+        if (st.st_mode & S_IFMT) != S_IFREG || (st.st_flags & sfDataless) != 0 {
+            return .success(0)
+        }
+        let allocated = UInt64(max(0, st.st_blocks)) * 512
+        let size = allocated > 0 ? allocated : UInt64(max(0, st.st_size))
+
+        let idSem = DispatchSemaphore(value: 0)
+        var resolvedID: NSFileProviderItemIdentifier?
+        NSFileProviderManager.getIdentifierForUserVisibleFile(at: target) { itemID, _, _ in
+            resolvedID = itemID
+            idSem.signal()
+        }
+        guard idSem.wait(timeout: .now() + 10) == .success, let itemID = resolvedID else {
+            return .success(0)
+        }
+
+        let evictSem = DispatchSemaphore(value: 0)
+        var evictError: Error?
+        manager.evictItem(identifier: itemID) { error in
+            evictError = error
+            evictSem.signal()
+        }
+        if evictSem.wait(timeout: .now() + 30) == .timedOut {
+            return .failure("Finder did not answer in time")
+        }
+        if let err = evictError {
+            if Self.isBenignEvictionError(err) {
+                return .success(0)
+            }
+            return .failure(err.localizedDescription)
+        }
+        return .success(size)
+    }
+
+    /// Hydrates every cloud-only file in `domainID` onto disk, reporting live progress
+    /// and cancelling promptly via `NSFileCoordinator.cancel()` when `shouldCancel()` returns true.
+    /// Never call from the main thread.
+    func downloadAll(
+        domainID: String,
+        shouldCancel: @escaping () -> Bool,
+        onProgress: (UInt64, UInt64, String) -> Void
+    ) -> HostBytesResult {
+        precondition(!Thread.isMainThread, "downloadAll must not block the main thread")
+        guard let (_, root) = rootURLSync(domainID: domainID) else {
+            return .failure("Finder folder is not available")
+        }
+        let accessing = root.startAccessingSecurityScopedResource()
+        defer { if accessing { root.stopAccessingSecurityScopedResource() } }
+
+        let sfDataless: UInt32 = 0x4000_0000
+        let fm = FileManager.default
+        var dirs: [URL] = [root]
+        var filesDone: UInt64 = 0
+        var bytesDone: UInt64 = 0
+
+        while let dir = dirs.popLast() {
+            if shouldCancel() { break }
+            // Unlike `diskUsage`, we intentionally enumerate dataless directories so Finder
+            // populates child placeholders and we discover every cloud-only file.
+            guard let children = try? fm.contentsOfDirectory(
+                at: dir,
+                includingPropertiesForKeys: nil,
+                options: []
+            ) else { continue }
+
+            for child in children {
+                if shouldCancel() { return .success(bytesDone) }
+                let name = child.lastPathComponent
+                if name == ".DS_Store" || name.hasPrefix("._") { continue }
+
+                var st = stat()
+                if child.withUnsafeFileSystemRepresentation({ $0.map { lstat($0, &st) } }) != 0 {
+                    continue
+                }
+                let kind = st.st_mode & S_IFMT
+                if kind == S_IFLNK { continue }
+                if kind == S_IFDIR {
+                    dirs.append(child)
+                    continue
+                }
+                guard kind == S_IFREG else { continue }
+
+                let logicalSize = UInt64(max(0, st.st_size))
+                if (st.st_flags & sfDataless) == 0 {
+                    filesDone += 1
+                    bytesDone &+= logicalSize
+                    onProgress(filesDone, bytesDone, name)
+                    continue
+                }
+
+                onProgress(filesDone, bytesDone, name)
+
+                let coordinator = NSFileCoordinator(filePresenter: nil)
+                let stateLock = NSLock()
+                var finished = false
+                let cancelTimer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .userInitiated))
+                cancelTimer.schedule(deadline: .now() + 0.15, repeating: 0.15)
+                cancelTimer.setEventHandler {
+                    if shouldCancel() {
+                        stateLock.lock()
+                        let stillRunning = !finished
+                        stateLock.unlock()
+                        if stillRunning {
+                            coordinator.cancel()
+                        }
+                    }
+                }
+                cancelTimer.resume()
+
+                var coordError: NSError?
+                var hydrated = false
+                coordinator.coordinate(readingItemAt: child, options: [], error: &coordError) { url in
+                    if shouldCancel() { return }
+                    if let fh = try? FileHandle(forReadingFrom: url) {
+                        _ = try? fh.read(upToCount: 1)
+                        try? fh.close()
+                        hydrated = true
+                    }
+                }
+
+                stateLock.lock()
+                finished = true
+                stateLock.unlock()
+                cancelTimer.cancel()
+
+                if shouldCancel() {
+                    return .success(bytesDone)
+                }
+                if hydrated && coordError == nil {
+                    filesDone += 1
+                    bytesDone &+= logicalSize
+                    onProgress(filesDone, bytesDone, name)
+                }
+            }
+        }
+        return .success(bytesDone)
+    }
+
     // MARK: Launch at login
 
     /// -1: read only; 0 or 1: set. Returns the state in force, or -2 if macOS refuses.
@@ -487,6 +922,12 @@ final class HostServices: NSObject, UNUserNotificationCenterDelegate {
 
 private func onMain(_ work: @escaping () -> Void) {
     if Thread.isMainThread { work() } else { DispatchQueue.main.async(execute: work) }
+}
+
+private func domainIDString(_ raw: UnsafePointer<CChar>?) -> String {
+    guard let raw else { return "onedrive" }
+    let s = String(cString: raw)
+    return s.isEmpty ? "onedrive" : s
 }
 
 // MARK: C functions called by the window (crates/bd-app/src/mac.rs)
@@ -511,20 +952,31 @@ func bd_host_info(_ key: UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>? 
 }
 
 @_cdecl("bd_host_folder_state")
-func bd_host_folder_state() -> Int32 { HostServices.shared.currentFolderState() }
+func bd_host_folder_state(_ domainID: UnsafePointer<CChar>?) -> Int32 {
+    HostServices.shared.currentFolderState(domainID: domainIDString(domainID))
+}
 
 @_cdecl("bd_host_folder_path")
-func bd_host_folder_path() -> UnsafeMutablePointer<CChar>? {
-    HostServices.shared.currentFolderPath().flatMap { strdup($0) }
+func bd_host_folder_path(_ domainID: UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>? {
+    HostServices.shared.currentFolderPath(domainID: domainIDString(domainID)).flatMap { strdup($0) }
 }
 
 @_cdecl("bd_host_set_folder")
-func bd_host_set_folder(_ enabled: Int32) -> UnsafeMutablePointer<CChar>? {
-    HostServices.shared.setFolder(enabled != 0).flatMap { strdup($0) }
+func bd_host_set_folder(
+    _ domainID: UnsafePointer<CChar>?,
+    _ displayName: UnsafePointer<CChar>?,
+    _ enabled: Int32
+) -> UnsafeMutablePointer<CChar>? {
+    let name = displayName.map { String(cString: $0) } ?? ""
+    return HostServices.shared
+        .setFolder(domainID: domainIDString(domainID), displayName: name, enabled: enabled != 0)
+        .flatMap { strdup($0) }
 }
 
 @_cdecl("bd_host_signal")
-func bd_host_signal() { HostServices.shared.signal() }
+func bd_host_signal(_ domainID: UnsafePointer<CChar>?) {
+    HostServices.shared.signal(domainID: domainIDString(domainID))
+}
 
 @_cdecl("bd_host_check_updates")
 func bd_host_check_updates() { onMain { HostServices.shared.checkUpdates() } }
@@ -580,24 +1032,115 @@ func bd_host_notify(_ title: UnsafePointer<CChar>?, _ body: UnsafePointer<CChar>
 }
 
 @_cdecl("bd_host_open_folder")
-func bd_host_open_folder() { HostServices.shared.openFolder() }
+func bd_host_open_folder(_ domainID: UnsafePointer<CChar>?) {
+    HostServices.shared.openFolder(domainID: domainIDString(domainID))
+}
 
 @_cdecl("bd_host_open_item")
-func bd_host_open_item(_ relPath: UnsafePointer<CChar>?) -> Int32 {
+func bd_host_open_item(_ domainID: UnsafePointer<CChar>?, _ relPath: UnsafePointer<CChar>?) -> Int32 {
     guard let relPath else { return 0 }
-    return HostServices.shared.openOrRevealItem(relativePath: String(cString: relPath), reveal: false) ? 1 : 0
+    return HostServices.shared.openOrRevealItem(
+        domainID: domainIDString(domainID),
+        relativePath: String(cString: relPath),
+        reveal: false
+    ) ? 1 : 0
 }
 
 @_cdecl("bd_host_reveal_item")
-func bd_host_reveal_item(_ relPath: UnsafePointer<CChar>?) -> Int32 {
+func bd_host_reveal_item(_ domainID: UnsafePointer<CChar>?, _ relPath: UnsafePointer<CChar>?) -> Int32 {
     guard let relPath else { return 0 }
-    return HostServices.shared.openOrRevealItem(relativePath: String(cString: relPath), reveal: true) ? 1 : 0
+    return HostServices.shared.openOrRevealItem(
+        domainID: domainIDString(domainID),
+        relativePath: String(cString: relPath),
+        reveal: true
+    ) ? 1 : 0
 }
 
 @_cdecl("bd_host_disk_usage")
-func bd_host_disk_usage(_ files: UnsafeMutablePointer<UInt64>?, _ bytes: UnsafeMutablePointer<UInt64>?) -> Int32 {
-    guard let (f, b) = HostServices.shared.diskUsage() else { return 0 }
+func bd_host_disk_usage(
+    _ domainID: UnsafePointer<CChar>?,
+    _ files: UnsafeMutablePointer<UInt64>?,
+    _ bytes: UnsafeMutablePointer<UInt64>?
+) -> Int32 {
+    guard let (f, b) = HostServices.shared.diskUsage(domainID: domainIDString(domainID)) else { return 0 }
     files?.pointee = f
     bytes?.pointee = b
     return 1
+}
+
+@_cdecl("bd_host_available_disk_space")
+func bd_host_available_disk_space() -> UInt64 {
+    HostServices.shared.availableDiskSpace()
+}
+
+@_cdecl("bd_host_free_space")
+func bd_host_free_space(
+    _ domainID: UnsafePointer<CChar>?,
+    _ progressFn: BDProgressCallback?,
+    _ progressCtx: UnsafeMutableRawPointer?,
+    _ bytesOut: UnsafeMutablePointer<UInt64>?
+) -> UnsafeMutablePointer<CChar>? {
+    let result = HostServices.shared.freeSpace(domainID: domainIDString(domainID)) { files, bytes, totalFiles, totalBytes, name in
+        guard let progressFn else { return }
+        name.withCString { cName in
+            progressFn(progressCtx, files, bytes, totalFiles, totalBytes, cName)
+        }
+    }
+    switch result {
+    case .success(let freed):
+        bytesOut?.pointee = freed
+        return nil
+    case .failure(let message):
+        return strdup(message)
+    }
+}
+
+@_cdecl("bd_host_free_file")
+func bd_host_free_file(
+    _ domainID: UnsafePointer<CChar>?,
+    _ relPath: UnsafePointer<CChar>?,
+    _ bytesOut: UnsafeMutablePointer<UInt64>?
+) -> UnsafeMutablePointer<CChar>? {
+    guard let relPath else {
+        bytesOut?.pointee = 0
+        return nil
+    }
+    switch HostServices.shared.freeFile(domainID: domainIDString(domainID), relativePath: String(cString: relPath)) {
+    case .success(let freed):
+        bytesOut?.pointee = freed
+        return nil
+    case .failure(let message):
+        return strdup(message)
+    }
+}
+
+@_cdecl("bd_host_download_all")
+func bd_host_download_all(
+    _ domainID: UnsafePointer<CChar>?,
+    _ cancelFn: BDCancelCallback?,
+    _ cancelCtx: UnsafeMutableRawPointer?,
+    _ progressFn: BDProgressCallback?,
+    _ progressCtx: UnsafeMutableRawPointer?,
+    _ bytesOut: UnsafeMutablePointer<UInt64>?
+) -> UnsafeMutablePointer<CChar>? {
+    let shouldCancel: () -> Bool = {
+        guard let cancelFn else { return false }
+        return cancelFn(cancelCtx) != 0
+    }
+    let result = HostServices.shared.downloadAll(
+        domainID: domainIDString(domainID),
+        shouldCancel: shouldCancel
+    ) { files, bytes, name in
+        guard let progressFn else { return }
+        name.withCString { cName in
+            progressFn(progressCtx, files, bytes, 0, 0, cName)
+        }
+    }
+    switch result {
+    case .success(let downloaded):
+        bytesOut?.pointee = downloaded
+        return nil
+    case .failure(let message):
+        return strdup(message)
+    }
 }
