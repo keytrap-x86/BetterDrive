@@ -3,6 +3,13 @@
 What changed in each version of BetterDrive. The release notes on GitHub are
 taken from this file.
 
+## [0.3.21]
+
+### Fixed
+- **Prevent Microsoft `FileCoAuth.exe` from hijacking Office AutoSave & fix Business `CID` path**:
+  - Overrides all 7 Office/SyncEngine COM CLSIDs hosted by `FileCoAuth.exe` under `HKCU` during `--office-takeover-on` (all cleanly reverted by `--office-takeover-off`) and stops any stale `FileCoAuth.exe` so Office can no longer launch `FileCoAuth.exe` via a secondary CLSID and hijack `{71DCE5D6-...}` back in COM SCM.
+  - Stops writing `CID` to `Providers\OneDrive` / `Providers\BetterDrive` registry subkeys for Business (`mysite`/`teamsite`) roots (only keeping `CID` in memory for `PKEY_OD_ACCOUNT_CID`), preventing Word/Excel from misinterpreting the CID GUID as a Personal folder name.
+
 ## [0.3.20]
 
 ### Fixed

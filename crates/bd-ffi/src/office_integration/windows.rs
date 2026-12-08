@@ -61,6 +61,48 @@ const DATA_DIR_VALUE: &str = "BetterDriveDataDir";
 const TAKEOVER_MARKER_VALUE: &str = "BetterDriveTakeover";
 const OFFICIAL_ONEDRIVE_HANDLER: &str = "{71DCE5D6-4B57-496B-AC21-CD5B54EB93FD}";
 
+/// All Office/SyncEngine COM CLSIDs hosted by OneDrive's `FileCoAuth.exe`.
+/// Overriding all of them under HKCU during `--office-takeover-on` prevents Office
+/// from launching `FileCoAuth.exe` via a secondary CLSID (which would immediately
+/// re-register `{71DCE5D6-...}` in COM SCM and hijack calls back from BetterDrive).
+const TAKEOVER_CLSIDS: &[(&str, &str, GUID)] = &[
+    (
+        "SyncEngineFileInfoProvider",
+        "{71DCE5D6-4B57-496B-AC21-CD5B54EB93FD}",
+        CLSID_ONEDRIVE_FILECOAUTH,
+    ),
+    (
+        "SyncEngineEnumeratorProvider",
+        "{3A308EFE-656D-46BB-9963-0A41C0D6BCA2}",
+        GUID::from_u128(0x3A308EFE_656D_46BB_9963_0A41C0D6BCA2),
+    ),
+    (
+        "FileCoAuthNotifyAPI",
+        "{544C4C52-DE0B-4D14-9510-21745381D5CA}",
+        GUID::from_u128(0x544C4C52_DE0B_4D14_9510_21745381D5CA),
+    ),
+    (
+        "StorageProviderUriSource",
+        "{9489FEB2-1925-4D01-B788-6D912C70F7F2}",
+        GUID::from_u128(0x9489FEB2_1925_4D01_B788_6D912C70F7F2),
+    ),
+    (
+        "FileCoAuthAux1",
+        "{94269C4E-071A-4116-90E6-52E557067E4E}",
+        GUID::from_u128(0x94269C4E_071A_4116_90E6_52E557067E4E),
+    ),
+    (
+        "FileCoAuthAux2",
+        "{9BE266B4-A97C-486E-B993-EAEBAA798D69}",
+        GUID::from_u128(0x9BE266B4_A97C_486E_B993_EAEBAA798D69),
+    ),
+    (
+        "FileCoAuthAux3",
+        "{A926714B-7BFC-4D08-A035-80021395FFA8}",
+        GUID::from_u128(0xA926714B_7BFC_4D08_A035_80021395FFA8),
+    ),
+];
+
 /// Idle shutdown timeout for the out-of-proc COM server once all Office references are released.
 const COM_IDLE_TIMEOUT_SECS: u64 = 45;
 
@@ -139,10 +181,16 @@ fn write_takeover_subkey(
             dst.set_value("WebUrl", web)?;
         }
     }
-    if let Some(ref cid) = root.cid {
-        if !cid.is_empty() {
-            dst.set_value("CID", cid)?;
+    if root.library_type == "personal" {
+        if let Some(ref cid) = root.cid {
+            if !cid.is_empty() {
+                dst.set_value("CID", cid)?;
+            }
         }
+    } else {
+        // Business (`mysite`/`teamsite`) subkeys must NOT carry `CID` in the registry;
+        // otherwise Office misinterprets the CID GUID as a Personal folder name.
+        let _ = dst.delete_value("CID");
     }
     dst.set_value(DATA_DIR_VALUE, &root.data_dir.to_string_lossy().into_owned())?;
     dst.set_value(TAKEOVER_MARKER_VALUE, &"1")?;
@@ -212,32 +260,51 @@ pub fn enable_office_takeover() -> Result<usize, OfficeError> {
         write_takeover_subkey(&hkcu, &od_key, scope_id, cfg, idx)?;
     }
 
-    // Per-user HKCU CLSID override for FileCoAuth ({71DCE5D6-...}) — takes precedence over HKLM
-    // without touching HKLM, so deleting this HKCU key instantly restores official OneDrive.
-    let clsid_path = format!(r"Software\Classes\CLSID\{OFFICIAL_ONEDRIVE_HANDLER}");
-    let (clsid_key, _) = hkcu.create_subkey(&clsid_path)?;
-    clsid_key.set_value(TAKEOVER_MARKER_VALUE, &"1")?;
-    let (local_server, _) = clsid_key.create_subkey("LocalServer32")?;
-    local_server.set_value("", &cmd)?;
+    // Per-user HKCU CLSID overrides for FileCoAuth's Office/SyncEngine CLSIDs — takes
+    // precedence over HKLM without touching HKLM, so deleting these HKCU keys instantly
+    // restores official OneDrive.
+    for (_, clsid, _) in TAKEOVER_CLSIDS {
+        let clsid_path = format!(r"Software\Classes\CLSID\{clsid}");
+        let (clsid_key, _) = hkcu.create_subkey(&clsid_path)?;
+        clsid_key.set_value(TAKEOVER_MARKER_VALUE, &"1")?;
+        let (local_server, _) = clsid_key.create_subkey("LocalServer32")?;
+        local_server.set_value("", &cmd)?;
+    }
+
+    // Stop any running Microsoft `FileCoAuth.exe` so COM SCM does not route calls to
+    // its already-registered class factories instead of `BetterDrive.exe --office-com-server`.
+    {
+        use std::os::windows::process::CommandExt as _;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let _ = std::process::Command::new("taskkill")
+            .args(["/F", "/IM", "FileCoAuth.exe"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output();
+    }
 
     // Remove `Providers\BetterDrive` while takeover is active so Office unambiguously
     // matches `Providers\OneDrive` -> `{71DCE5D6-...}` instead of matching BetterDrive first.
     let _ = hkcu.delete_subkey_all(BETTERDRIVE_PROVIDER_KEY);
 
-    com_log(&format!("office-takeover ENABLED for {count} root(s)"));
+    com_log(&format!(
+        "office-takeover ENABLED for {count} root(s) ({} CLSIDs)",
+        TAKEOVER_CLSIDS.len()
+    ));
     Ok(count)
 }
 
-/// Reverts [`enable_office_takeover`], removing our HKCU `{71DCE5D6-...}` override and
+/// Reverts [`enable_office_takeover`], removing our HKCU FileCoAuth CLSID overrides and
 /// any takeover subkeys we added under `Providers\OneDrive`, and restoring BetterDrive's
 /// isolated `Providers\BetterDrive` registration.
 pub fn disable_office_takeover() -> Result<(), OfficeError> {
     let hkcu = RegKey::predef(HKEY_CURRENT_USER);
-    let clsid_path = format!(r"Software\Classes\CLSID\{OFFICIAL_ONEDRIVE_HANDLER}");
-    if let Ok(k) = hkcu.open_subkey_with_flags(&clsid_path, KEY_READ) {
-        if k.get_value::<String, _>(TAKEOVER_MARKER_VALUE).is_ok() {
-            drop(k);
-            let _ = hkcu.delete_subkey_all(&clsid_path);
+    for (_, clsid, _) in TAKEOVER_CLSIDS {
+        let clsid_path = format!(r"Software\Classes\CLSID\{clsid}");
+        if let Ok(k) = hkcu.open_subkey_with_flags(&clsid_path, KEY_READ) {
+            if k.get_value::<String, _>(TAKEOVER_MARKER_VALUE).is_ok() {
+                drop(k);
+                let _ = hkcu.delete_subkey_all(&clsid_path);
+            }
         }
     }
     let scope_cache = hkcu
@@ -473,10 +540,14 @@ fn register_root_in_registry(root: &RootConfig) -> Result<(), OfficeError> {
             sub.set_value("WebUrl", web)?;
         }
     }
-    if let Some(ref cid) = root.cid {
-        if !cid.is_empty() {
-            sub.set_value("CID", cid)?;
+    if root.library_type == "personal" {
+        if let Some(ref cid) = root.cid {
+            if !cid.is_empty() {
+                sub.set_value("CID", cid)?;
+            }
         }
+    } else {
+        let _ = sub.delete_value("CID");
     }
     if !root.wopi_user_id.is_empty() {
         sub.set_value("WOPIUserId", &root.wopi_user_id)?;
@@ -1495,6 +1566,7 @@ struct ClassFactoryObj {
     vtbl: *const IClassFactoryVtbl,
     refs: AtomicU32,
     onedrive_mode: bool,
+    clsid_label: &'static str,
 }
 
 static CLASS_FACTORY_VTBL: IClassFactoryVtbl = IClassFactoryVtbl {
@@ -1558,6 +1630,14 @@ unsafe extern "system" fn cf_create_instance(
         return CLASS_E_NOAGGREGATION;
     }
     let cf = &*(this as *const ClassFactoryObj);
+    let iid = if riid.is_null() {
+        GUID::from_u128(0)
+    } else {
+        *riid
+    };
+    if cf.clsid_label != "BetterDrive" && cf.clsid_label != "SyncEngineFileInfoProvider" {
+        com_log(&format!("CreateInstance clsid={} riid={}", cf.clsid_label, iid.format()));
+    }
     let handler = StorageProviderHandlerObj::into_raw(cf.onedrive_mode);
     let hr = h_query_interface(handler, riid, ppv);
     h_release(handler);
@@ -1587,37 +1667,35 @@ pub fn run_com_server() {
             com_log(&format!("CoInitializeEx failed hr=0x{:08x}", hr as u32));
             return;
         }
-        let bd_factory = Box::into_raw(Box::new(ClassFactoryObj {
-            vtbl: &CLASS_FACTORY_VTBL,
-            refs: AtomicU32::new(1),
-            onedrive_mode: false,
-        }));
-        let od_factory = Box::into_raw(Box::new(ClassFactoryObj {
-            vtbl: &CLASS_FACTORY_VTBL,
-            refs: AtomicU32::new(1),
-            onedrive_mode: true,
-        }));
-        let mut bd_cookie = 0u32;
-        let mut od_cookie = 0u32;
-        let reg_bd = CoRegisterClassObject(
-            &CLSID_BETTERDRIVE_HANDLER,
-            bd_factory.cast(),
-            CLSCTX_LOCAL_SERVER,
-            REGCLS_MULTIPLEUSE,
-            &mut bd_cookie,
-        );
-        let reg_od = CoRegisterClassObject(
-            &CLSID_ONEDRIVE_FILECOAUTH,
-            od_factory.cast(),
-            CLSCTX_LOCAL_SERVER,
-            REGCLS_MULTIPLEUSE,
-            &mut od_cookie,
-        );
-        com_log(&format!(
-            "CoRegisterClassObject bd=0x{:08x}({bd_cookie}) od=0x{:08x}({od_cookie})",
-            reg_bd as u32, reg_od as u32
-        ));
-        if reg_bd >= 0 || reg_od >= 0 {
+        let mut registered: Vec<(*mut ClassFactoryObj, u32)> = Vec::new();
+        let specs: Vec<(&'static str, GUID, bool)> = std::iter::once(("BetterDrive", CLSID_BETTERDRIVE_HANDLER, false))
+            .chain(TAKEOVER_CLSIDS.iter().map(|(label, _, guid)| (*label, *guid, true)))
+            .collect();
+        let mut status_parts = Vec::with_capacity(specs.len());
+        for (label, clsid, onedrive_mode) in specs {
+            let factory = Box::into_raw(Box::new(ClassFactoryObj {
+                vtbl: &CLASS_FACTORY_VTBL,
+                refs: AtomicU32::new(1),
+                onedrive_mode,
+                clsid_label: label,
+            }));
+            let mut cookie = 0u32;
+            let reg = CoRegisterClassObject(
+                &clsid,
+                factory.cast(),
+                CLSCTX_LOCAL_SERVER,
+                REGCLS_MULTIPLEUSE,
+                &mut cookie,
+            );
+            status_parts.push(format!("{label}=0x{:08x}({cookie})", reg as u32));
+            if reg >= 0 {
+                registered.push((factory, cookie));
+            } else {
+                cf_release(factory.cast());
+            }
+        }
+        com_log(&format!("CoRegisterClassObject [{}]", status_parts.join(", ")));
+        if !registered.is_empty() {
             loop {
                 std::thread::sleep(Duration::from_millis(500));
                 if ACTIVE_OBJECTS.load(Ordering::Acquire) == 0
@@ -1626,15 +1704,11 @@ pub fn run_com_server() {
                     break;
                 }
             }
-            if reg_bd >= 0 {
-                let _ = CoRevokeClassObject(bd_cookie);
-            }
-            if reg_od >= 0 {
-                let _ = CoRevokeClassObject(od_cookie);
+            for (factory, cookie) in registered {
+                let _ = CoRevokeClassObject(cookie);
+                cf_release(factory.cast());
             }
         }
-        cf_release(bd_factory.cast());
-        cf_release(od_factory.cast());
         CoUninitialize();
         com_log("COM server exiting (idle)");
     }
