@@ -22,11 +22,13 @@
 //!      - `PKEY_StorageProviderFileIdentifier` (`VT_LPWSTR`, 32-char lowercase hex GUID)
 //!    - Strictly zero network I/O; reads SQLite WAL directly.
 
+use std::collections::HashMap;
 use std::ffi::{c_void, OsStr};
 use std::io::Write as _;
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{OnceLock, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use winreg::enums::{HKEY_CURRENT_USER, KEY_READ, KEY_WRITE};
@@ -573,7 +575,7 @@ fn load_registered_core_with_alg(forced_alg: Option<crate::office_integration::c
 
 #[allow(clippy::upper_case_acronyms)]
 #[repr(C)]
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct GUID {
     data1: u32,
     data2: u16,
@@ -633,7 +635,7 @@ fn com_log(msg: &str) {
 
 #[allow(clippy::upper_case_acronyms)]
 #[repr(C)]
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct PROPERTYKEY {
     fmtid: GUID,
     pid: u32,
@@ -902,6 +904,7 @@ extern "system" {
         riid: *const GUID,
         ppv: *mut *mut c_void,
     ) -> i32;
+    fn PropVariantClear(pvar: *mut PROPVARIANT) -> i32;
 }
 
 #[link(name = "propsys")]
@@ -911,6 +914,116 @@ extern "system" {
 
 static ACTIVE_OBJECTS: AtomicUsize = AtomicUsize::new(0);
 static LAST_ACTIVITY_SECS: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Clone)]
+enum SavedProp {
+    Empty,
+    Str(String),
+    Bool(bool),
+    U32(u32),
+    U64(u64),
+    FileTime(u64),
+    Bytes(Vec<u8>),
+}
+
+impl SavedProp {
+    fn describe(&self) -> String {
+        match self {
+            Self::Empty => "EMPTY".into(),
+            Self::Str(s) => format!("\"{s}\""),
+            Self::Bool(b) => format!("bool({b})"),
+            Self::U32(v) => format!("u32({v})"),
+            Self::U64(v) => format!("u64({v})"),
+            Self::FileTime(v) => format!("ft({v})"),
+            Self::Bytes(b) => {
+                let preview: String = b.iter().take(24).map(|x| format!("{x:02x}")).collect();
+                let suffix = if b.len() > 24 { "..." } else { "" };
+                format!("bytes({}:{preview}{suffix})", b.len())
+            }
+        }
+    }
+
+    unsafe fn write_to_store(&self, store: *mut c_void, ps_vtbl: &IPropertyStoreVtbl, key: &PROPERTYKEY) {
+        match self {
+            Self::Empty => {
+                let pv = PROPVARIANT::empty();
+                let _ = (ps_vtbl.set_value)(store, key, &pv);
+            }
+            Self::Str(s) => {
+                let w = wide(s);
+                let pv = PROPVARIANT::from_lpwstr(&w);
+                let _ = (ps_vtbl.set_value)(store, key, &pv);
+            }
+            Self::Bool(b) => {
+                let pv = PROPVARIANT::from_bool(*b);
+                let _ = (ps_vtbl.set_value)(store, key, &pv);
+            }
+            Self::U32(v) => {
+                let pv = PROPVARIANT::from_u32(*v);
+                let _ = (ps_vtbl.set_value)(store, key, &pv);
+            }
+            Self::U64(v) => {
+                let pv = PROPVARIANT::from_u64(*v);
+                let _ = (ps_vtbl.set_value)(store, key, &pv);
+            }
+            Self::FileTime(v) => {
+                let pv = PROPVARIANT::from_filetime(*v);
+                let _ = (ps_vtbl.set_value)(store, key, &pv);
+            }
+            Self::Bytes(b) => {
+                let pv = PROPVARIANT::from_bytes(b);
+                let _ = (ps_vtbl.set_value)(store, key, &pv);
+            }
+        }
+    }
+
+    unsafe fn from_propvariant(pv: &PROPVARIANT) -> Option<Self> {
+        match pv.vt {
+            0 => Some(Self::Empty),
+            11 => Some(Self::Bool((pv.data1 as i16) != 0)),
+            3 | 19 => Some(Self::U32(pv.data1 as u32)),
+            20 | 21 => Some(Self::U64(read_64bit(pv))),
+            64 => Some(Self::FileTime(read_64bit(pv))),
+            8 | 31 => Some(Self::Str(from_lpcwstr(pv.data1 as *const u16).unwrap_or_default())),
+            0x1011 | 65 => {
+                let len = (pv.data1 as u32) as usize;
+                let ptr = pv.data2 as *const u8;
+                if ptr.is_null() || len == 0 {
+                    Some(Self::Bytes(Vec::new()))
+                } else {
+                    Some(Self::Bytes(std::slice::from_raw_parts(ptr, len).to_vec()))
+                }
+            }
+            _ => None,
+        }
+    }
+}
+
+fn read_64bit(pv: &PROPVARIANT) -> u64 {
+    #[cfg(target_pointer_width = "64")]
+    {
+        pv.data1 as u64
+    }
+    #[cfg(target_pointer_width = "32")]
+    {
+        (pv.data1 as u64) | ((pv.data2 as u64) << 32)
+    }
+}
+
+type SavedPropMap = HashMap<String, HashMap<PROPERTYKEY, SavedProp>>;
+
+fn saved_props() -> &'static RwLock<SavedPropMap> {
+    static MAP: OnceLock<RwLock<SavedPropMap>> = OnceLock::new();
+    MAP.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+fn cache_key_for_props(props: &OfficeFileProps) -> String {
+    if !props.local_path.is_empty() {
+        props.local_path.to_ascii_lowercase()
+    } else {
+        props.remote_uri.to_ascii_lowercase()
+    }
+}
 
 fn now_secs() -> u64 {
     SystemTime::now()
@@ -1044,9 +1157,20 @@ unsafe extern "system" fn ph_retrieve_properties(
         &[PKEY_FILE_REMOTE_URI, PKEY_FILE_CHECKSUM, PKEY_FILE_IDENTIFIER, PKEY_FILE_FLAGS]
     };
 
+    let cache_key = cache_key_for_props(&obj.props);
+    let cached_file_props: HashMap<PROPERTYKEY, SavedProp> = saved_props()
+        .read()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(&cache_key)
+        .cloned()
+        .unwrap_or_default();
+
     let mut summary = Vec::with_capacity(requested.len());
     for key in requested {
-        if *key == PKEY_FILE_REMOTE_URI && !obj.props.remote_uri.is_empty() {
+        if let Some(saved) = cached_file_props.get(key) {
+            saved.write_to_store(store, ps_vtbl, key);
+            summary.push(format!("SAVED({},{})={}", key.fmtid.format(), key.pid, saved.describe()));
+        } else if *key == PKEY_FILE_REMOTE_URI && !obj.props.remote_uri.is_empty() {
             let w = wide(&obj.props.remote_uri);
             let pv = PROPVARIANT::from_lpwstr(&w);
             let _ = (ps_vtbl.set_value)(store, key, &pv);
@@ -1061,18 +1185,11 @@ unsafe extern "system" fn ph_retrieve_properties(
             let _ = (ps_vtbl.set_value)(store, key, &pv);
             summary.push(format!("FileId={}", obj.props.file_identifier));
         } else if *key == PKEY_FILE_VERSION_BLOB {
-            // 75-byte binary file version / waterline blob matching `FileCoAuth.exe`:
-            // 16-byte GUID + version marker + zero padding.
-            let mut blob = [0u8; 75];
-            blob[..16].copy_from_slice(&crate::office_integration::core::file_guid_bytes(
-                &obj.props.file_identifier,
-            ));
-            let ver = obj.props.etag_version.max(1) as u32;
-            blob[16] = 0x05;
-            blob[17..21].copy_from_slice(&ver.to_le_bytes());
-            let pv = PROPVARIANT::from_bytes(&blob);
-            let _ = (ps_vtbl.set_value)(store, key, &pv);
-            summary.push("VerBlob(75B)".into());
+            // Never fabricate a fake SharePoint Cobalt waterline — leave EMPTY until
+            // Office itself persists a real waterline via `SaveProperties`.
+            let empty = PROPVARIANT::empty();
+            let _ = (ps_vtbl.set_value)(store, key, &empty);
+            summary.push("VerBlob=EMPTY".into());
         } else if *key == PKEY_FILE_FLAGS {
             let flags = u32::from(obj.props.supports_coauth);
             let pv = PROPVARIANT::from_u32(flags);
@@ -1161,9 +1278,46 @@ unsafe extern "system" fn ph_retrieve_properties(
     S_OK
 }
 
-unsafe extern "system" fn ph_save_properties(_this: *mut c_void, _store: *mut c_void) -> i32 {
+unsafe extern "system" fn ph_save_properties(this: *mut c_void, store: *mut c_void) -> i32 {
     touch_activity();
-    com_log("SaveProperties called => S_OK");
+    if store.is_null() {
+        com_log("SaveProperties(null) => S_OK");
+        return S_OK;
+    }
+    let obj = &*(this as *const PropertyHandlerObj);
+    let ps_vtbl = &*(*(store as *const *const IPropertyStoreVtbl));
+    let mut count = 0u32;
+    let hr = (ps_vtbl.get_count)(store, &mut count);
+    if hr < 0 {
+        com_log(&format!("SaveProperties: GetCount failed hr=0x{:08x}", hr as u32));
+        return S_OK;
+    }
+    let cache_key = cache_key_for_props(&obj.props);
+    let mut logged = Vec::with_capacity(count as usize);
+    let mut map = saved_props().write().unwrap_or_else(|p| p.into_inner());
+    let entry = map.entry(cache_key).or_default();
+    for i in 0..count {
+        let mut pkey = PROPERTYKEY {
+            fmtid: GUID::from_u128(0),
+            pid: 0,
+        };
+        if (ps_vtbl.get_at)(store, i, &mut pkey) < 0 {
+            continue;
+        }
+        let mut pv = PROPVARIANT::empty();
+        if (ps_vtbl.get_value)(store, &pkey, &mut pv) >= 0 {
+            if let Some(saved) = SavedProp::from_propvariant(&pv) {
+                logged.push(format!("({},{}={})", pkey.fmtid.format(), pkey.pid, saved.describe()));
+                if !matches!(saved, SavedProp::Empty) {
+                    entry.insert(pkey, saved);
+                }
+            } else {
+                logged.push(format!("({},{}=vt:0x{:x})", pkey.fmtid.format(), pkey.pid, pv.vt));
+            }
+            let _ = PropVariantClear(&mut pv);
+        }
+    }
+    com_log(&format!("SaveProperties(count={count}) => [{}]", logged.join(", ")));
     S_OK
 }
 

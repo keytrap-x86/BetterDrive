@@ -3,6 +3,14 @@
 What changed in each version of BetterDrive. The release notes on GitHub are
 taken from this file.
 
+## [0.3.20]
+
+### Fixed
+- **Prevent Office "Upload Blocked" on AutoSave**:
+  - Stops fabricating a synthetic 75-byte Cobalt version waterline (`{B2F9B9D6-...}, 6`), leaving it empty until Office persists a real waterline via `SaveProperties`.
+  - Persists and serves back properties written by Office through `IStorageProviderPropertyHandler::SaveProperties` (and logs them to `office-com.log` for diagnostics).
+  - Extracts the signed-in user's real Entra ID `oid` from BetterDrive's cached OAuth JWT (`token.json`) for `PKEY_OD_ACCOUNT_CID` (zero OneDrive dependency).
+
 ## [0.3.19]
 
 ### Fixed

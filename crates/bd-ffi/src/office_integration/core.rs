@@ -212,7 +212,7 @@ impl RootConfig {
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
 
-        let (library_type, url_namespace, web_url, cid) = if let Some(ref library) = lib {
+        let (library_type, url_namespace, web_url, mut cid) = if let Some(ref library) = lib {
             let ns = raw_drive_web_url
                 .as_deref()
                 .map(normalize_url_namespace)
@@ -240,6 +240,9 @@ impl RootConfig {
             let site_url = ns.as_deref().and_then(parent_site_url);
             ("mysite".to_owned(), ns, site_url, None)
         };
+        if cid.is_none() {
+            cid = extract_jwt_oid_for_data_dir(data_dir, lib.as_ref());
+        }
 
         let profile_num = crate::profiles::number(data_dir);
         let root_key = if let Some(ref library) = lib {
@@ -391,6 +394,56 @@ pub fn file_guid_bytes(id: &str) -> [u8; 16] {
     let mut out = [0u8; 16];
     out.copy_from_slice(&digest[..16]);
     out
+}
+
+/// Extracts the signed-in Microsoft Entra ID `oid` (user GUID) from the cached
+/// OAuth JWT `access_token` in `token.json` (zero network I/O, no OneDrive dependency).
+pub fn extract_jwt_oid_for_data_dir(data_dir: &Path, lib: Option<&crate::library::Library>) -> Option<String> {
+    if let Some(oid) = extract_jwt_oid_from_dir(data_dir) {
+        return Some(oid);
+    }
+    // SharePoint libraries live under `<root>/accounts/<N>` and share the token of their
+    // parent account profile (`account_profile = Some(1)` → `<root>`, `Some(k)` → `<root>/accounts/<k>`).
+    if let Some(parent) = data_dir.parent().filter(|p| p.file_name().is_some_and(|n| n == "accounts")) {
+        if let Some(root) = parent.parent() {
+            if let Some(profile) = lib.and_then(|l| l.account_profile) {
+                let owner_dir = if profile <= 1 {
+                    root.to_path_buf()
+                } else {
+                    parent.join(profile.to_string())
+                };
+                if let Some(oid) = extract_jwt_oid_from_dir(&owner_dir) {
+                    return Some(oid);
+                }
+            }
+            if let Some(oid) = extract_jwt_oid_from_dir(root) {
+                return Some(oid);
+            }
+        }
+    }
+    None
+}
+
+fn extract_jwt_oid_from_dir(dir: &Path) -> Option<String> {
+    let bytes = std::fs::read(dir.join("token.json")).ok()?;
+    let val: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    let token = val["access_token"].as_str()?;
+    extract_jwt_oid(token)
+}
+
+/// Decodes the unverified payload of a JWT and returns its lowercase `"oid"` claim if present.
+pub fn extract_jwt_oid(jwt: &str) -> Option<String> {
+    let payload_b64 = jwt.split('.').nth(1)?;
+    let decoded = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(payload_b64)
+        .or_else(|_| base64::engine::general_purpose::URL_SAFE.decode(payload_b64))
+        .ok()?;
+    let claims: serde_json::Value = serde_json::from_slice(&decoded).ok()?;
+    claims["oid"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase)
 }
 
 /// Formats a deterministic lowercase UUID (`xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx`) from `seed`.
@@ -1302,5 +1355,14 @@ mod tests {
             10
         );
         assert_eq!(extract_etag_version(None), 1);
+
+        // JWT `oid` extraction for Business CID (zero network / zero OneDrive dependency).
+        let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(r#"{"oid":"88203CE3-4A08-4099-8D14-79D9FF58D50C","upn":"alice@contoso.com"}"#);
+        let fake_jwt = format!("eyJhbGciOiJSUzI1NiJ9.{payload}.sig");
+        assert_eq!(
+            extract_jwt_oid(&fake_jwt).as_deref(),
+            Some("88203ce3-4a08-4099-8d14-79d9ff58d50c")
+        );
     }
 }
