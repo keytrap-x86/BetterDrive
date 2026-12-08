@@ -361,6 +361,9 @@ fn notify_shell_assoc_changed() {
 
 fn log_office_open(msg: &str) {
     use std::io::Write as _;
+    if !std::env::var_os("BD_OFFICE_OPEN_LOG").is_some_and(|v| v == "1") {
+        return;
+    }
     let Some((root, _)) = places() else { return };
     let path = root.join("office-open.log");
     let truncate = std::fs::metadata(&path).is_ok_and(|m| m.len() > 32 * 1024);
@@ -388,7 +391,13 @@ pub fn open_office_smart(item: &Path) {
         .into_iter()
         .find(|(data_dir, folder)| bd_mount::is_registered(data_dir) && strip_prefix_ci(item, folder).is_some())
     {
-        match bd_ffi::office_integration::windows::resolve_office_open_uri(&data_dir, &folder, item) {
+        let cloud_in_sync = bd_mount::is_placeholder_in_sync(item);
+        match bd_ffi::office_integration::windows::resolve_office_open_uri_with_sync_state(
+            &data_dir,
+            &folder,
+            item,
+            cloud_in_sync,
+        ) {
             bd_ffi::office_integration::windows::OfficeOpenDecision::OpenCloudUri(uri) => {
                 match open_url_shell(&uri) {
                     Ok(()) => {
@@ -459,8 +468,14 @@ fn act(flag: &str, item: &Path) -> Result<Option<String>, String> {
     if flag == OPEN_OFFICE_FLAG {
         // Fast offline path via `state.db` + `UrlNamespace` (protecting 0-byte / unsynced files),
         // falling back to Graph `web_url` if `UrlNamespace` isn't cached yet.
+        let cloud_in_sync = bd_mount::is_placeholder_in_sync(item);
         if let bd_ffi::office_integration::windows::OfficeOpenDecision::OpenCloudUri(office_uri) =
-            bd_ffi::office_integration::windows::resolve_office_open_uri(&data_dir, &folder, item)
+            bd_ffi::office_integration::windows::resolve_office_open_uri_with_sync_state(
+                &data_dir,
+                &folder,
+                item,
+                cloud_in_sync,
+            )
         {
             open_url_shell(&office_uri)?;
             return Ok(None);

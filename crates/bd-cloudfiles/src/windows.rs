@@ -626,6 +626,13 @@ fn in_sync(path: &Path) -> bool {
     placeholder_info(path).is_some_and(|i| !i.blob().is_empty() && i.is_in_sync())
 }
 
+/// True when `path` is a BetterDrive Cloud Files placeholder marked in-sync
+/// with zero locally modified bytes (`InSync && ModifiedDataSize == 0`).
+pub fn is_placeholder_in_sync(path: &Path) -> bool {
+    placeholder_info(path)
+        .is_some_and(|i| !i.blob().is_empty() && i.is_in_sync() && i.modified_data_size() == 0)
+}
+
 /// Frees the disk space of every file under `root` that is safely at the
 /// source: its content is removed here and downloaded again when opened.
 /// Files changed here and not sent, and files in use, are left alone.
@@ -952,7 +959,11 @@ fn reconcile(dir: &Path, folder_id: &str, filter: &Filter, done: &mut Refreshed)
                     queue_shared_badge(path.clone(), entry.shared, &filter.shared_icon, &filter.shared_label);
                 }
                 subdirs.push((path, entry.id.clone()));
-            } else if version != entry.version {
+            } else if version != entry.version
+                || (in_sync(&path)
+                    && std::fs::symlink_metadata(&path)
+                        .is_ok_and(|m| m.is_file() && m.len() != entry.size))
+            {
                 // Never dehydrate or take an exclusive placeholder lock on an Office
                 // document while Word/Excel/PowerPoint holds a `~$` companion lock file:
                 // doing so disrupts active AutoSave / Co-Authoring saves. The next sync
@@ -2069,10 +2080,16 @@ impl Filter {
                         // never mark in-sync if the file changed during upload.
                         let unchanged = before_stat.is_some()
                             && std::fs::metadata(path).ok().map(|m| (m.len(), m.modified().ok())) == before_stat;
-                        let converted = mark_file_state(path, mark(&entry), unchanged);
+                        let new_mark = mark(&entry);
+                        let converted = mark_file_state(path, new_mark.clone(), unchanged);
                         if let Err(e) = converted {
                             self.note(format!("marking {}: {e}", path.display()));
                             self.stale.store(true, Ordering::SeqCst);
+                        } else if unchanged {
+                            let local_len = before_stat.map_or(0, |(len, _)| len);
+                            let is_pinned = std::fs::symlink_metadata(path)
+                                .is_ok_and(|m| m.file_attributes() & FILE_ATTRIBUTE_PINNED != 0);
+                            self.reconcile_server_rewrite(path, &name, local_len, &entry, &new_mark, is_pinned);
                         }
                         if !unchanged {
                             return Outcome::Wait;
@@ -2140,6 +2157,11 @@ impl Filter {
                         if let Err(e) = updated {
                             self.note(format!("marking {} as sent: {e}", path.display()));
                             self.stale.store(true, Ordering::SeqCst);
+                        } else if unchanged {
+                            let local_len = before_stat.map_or(0, |(len, _)| len);
+                            let is_pinned = std::fs::symlink_metadata(path)
+                                .is_ok_and(|m| m.file_attributes() & FILE_ATTRIBUTE_PINNED != 0);
+                            self.reconcile_server_rewrite(path, &name, local_len, &entry, &new_mark, is_pinned);
                         }
                         if !unchanged {
                             return Outcome::Wait;
@@ -2154,6 +2176,68 @@ impl Filter {
                         Outcome::Refused
                     }
                 }
+            }
+        }
+    }
+
+    /// Aligns a freshly uploaded placeholder when the server transformed the file
+    /// bytes on commit (most notably SharePoint Document Libraries injecting library
+    /// metadata XML into `.docx` / `.xlsx` / `.pptx` via OOXML property promotion).
+    ///
+    /// Without this alignment, the local placeholder would keep the pre-promotion NTFS
+    /// size while marked in-sync with the post-promotion hash, causing truncated
+    /// re-hydration after "Free up space" and false local-edit mismatches.
+    fn reconcile_server_rewrite(
+        &self,
+        path: &Path,
+        name: &str,
+        local_len: u64,
+        entry: &Entry,
+        new_mark: &[u8],
+        is_pinned: bool,
+    ) {
+        let server_rewrote = entry.size != local_len
+            || (is_office_ooxml(name)
+                && !entry.version.is_empty()
+                && bd_hash::hash_file(path)
+                    .ok()
+                    .is_some_and(|h| h != entry.version));
+        if !server_rewrote {
+            return;
+        }
+        // Never disrupt Office if the user reopened the file right after upload.
+        if has_office_lock_file(path) {
+            self.stale.store(true, Ordering::SeqCst);
+            return;
+        }
+        let res: Result<(), String> = if is_pinned {
+            update_pinned(path, entry, new_mark, self)
+        } else {
+            Placeholder::options()
+                .write_access()
+                .exclusive()
+                .open(path)
+                .and_then(|mut placeholder| {
+                    let opts = UpdateOptions::default()
+                        .metadata(metadata(entry))
+                        .blob(new_mark)
+                        .dehydrate()
+                        .mark_in_sync()
+                        .update_if_in_sync();
+                    placeholder.update(opts, None).map(|_| ())
+                })
+                .map_err(|e| e.to_string())
+        };
+        match res {
+            Ok(()) => {
+                if let Some(parent) = path.parent() {
+                    tell_shell(parent.to_owned());
+                }
+            }
+            Err(_) => {
+                // Another reader (Explorer thumbnailer, AV, etc.) briefly held the file;
+                // `reconcile()` will align size/metadata on the next pass.
+                self.stale.store(true, Ordering::SeqCst);
             }
         }
     }

@@ -176,7 +176,8 @@ pub fn chunks(start: u64, end: u64) -> impl Iterator<Item = (u64, u64)> {
 mod windows;
 #[cfg(windows)]
 pub use crate::windows::{
-    disk_usage, free_space, free_space_with_progress, is_registered, mount, unregister, Error, Mount,
+    disk_usage, free_space, free_space_with_progress, is_placeholder_in_sync, is_registered, mount, unregister, Error,
+    Mount,
 };
 
 /// A file is left alone until it has not been written for this long.

@@ -32,6 +32,13 @@ pub fn disk_usage(folder: &std::path::Path) -> (u64, u64) {
     bd_cloudfiles::disk_usage(folder)
 }
 
+/// True when `path` is a BetterDrive Cloud Files placeholder marked in-sync
+/// with zero locally modified bytes (`InSync && ModifiedDataSize == 0`).
+#[cfg(windows)]
+pub fn is_placeholder_in_sync(path: &std::path::Path) -> bool {
+    bd_cloudfiles::is_placeholder_in_sync(path)
+}
+
 /// Reads every file of `folder`, which downloads those kept online only.
 /// On Windows, for a helper process, never the one serving the folder.
 #[cfg(any(windows, target_os = "linux"))]

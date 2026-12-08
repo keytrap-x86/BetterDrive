@@ -3,6 +3,23 @@
 What changed in each version of BetterDrive. The release notes on GitHub are
 taken from this file.
 
+## [0.3.23]
+
+### Added
+- **Reliable native Microsoft Office AutoSave & Co-Authoring on Windows (zero OneDrive dependency)**:
+  - Registers a per-user `BetterDriveOpen` default verb under `HKCU\Software\Classes\<ProgId>\shell` for the 7 modern Office OOXML ProgIds (only when Microsoft Office is installed and owns the extension, leaving `HKLM` and non-BetterDrive files untouched, and restoring everything cleanly on uninstall).
+  - Double-clicking synced Word, Excel, or PowerPoint files inside BetterDrive opens them directly via Microsoft's native Office URI scheme (`ms-word:`, `ms-excel:`, `ms-powerpoint:`) with **AutoSave ON**, instant saves, and real-time co-authoring — while 0-byte brand-new files, unsynced local edits, and files outside BetterDrive open locally with zero data loss.
+  - Automatically cleans up legacy `v0.3.14`–`v0.3.22` Office COM / `SyncEngines` takeover registry keys on startup, refresh, and uninstall.
+
+### Fixed
+- **Windows Office atomic safe-save (`ReplaceFileW`) on Cloud Files placeholders**:
+  - Tracks temporary swap backups (`~WRL####.tmp`, `ppt####.tmp`, `*.$tmp`, `*.~tmp`, and Excel's 8-hex-char extensionless backups) in `bd-cloudfiles` so `Filter::rename` and `Filter::delete` allow local atomic saves without failing or deleting remote files on SharePoint/OneDrive.
+  - Keeps brand-new 0-byte Explorer Office files local until Office saves real content, defers sync/dehydration while a `~$` Office lock file is present, and ignores `*.$tmp`, `*.~tmp`, and `.~*` temp files.
+- **SharePoint OOXML property promotion & `412 Precondition Failed` resilience**:
+  - Detects when SharePoint Document Libraries inject metadata XML into uploaded `.docx` / `.xlsx` / `.pptx` files on commit (changing server size and `QuickXorHash`), immediately aligning the local placeholder (dehydrating unpinned files with updated metadata, updating pinned files via `update_pinned`, and self-healing mismatched sizes in `reconcile()`) to prevent false unsynced-edit fallbacks and truncated re-hydrations.
+  - Uses Windows Cloud Files placeholder in-sync state (`InSync && ModifiedDataSize == 0`) in `resolve_office_open_uri_with_sync_state()` so synced hydrated Office documents open directly in cloud AutoSave mode.
+  - Retries `Op::Replace` once with a fresh `eTag` when SharePoint bumps metadata `eTag` with unchanged content, and retries `Drive::read` at `offset == 0` on `412`.
+
 ## [0.3.22]
 
 ### Fixed

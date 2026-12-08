@@ -70,6 +70,19 @@ pub enum OfficeOpenDecision {
 /// Strictly zero network I/O: reads only `state.db`, `account.json`, `library.json`,
 /// and (for hydrated files) hashes the local file to protect unsynced local edits.
 pub fn resolve_office_open_uri(data_dir: &Path, mount_point: &Path, local_path: &Path) -> OfficeOpenDecision {
+    resolve_office_open_uri_with_sync_state(data_dir, mount_point, local_path, false)
+}
+
+/// Same as [`resolve_office_open_uri`], accepting `cloud_in_sync` from Windows Cloud Files
+/// (`CF_IN_SYNC_STATE_IN_SYNC && ModifiedDataSize == 0`) so hydrated placeholders with zero
+/// local modifications open directly in cloud AutoSave mode even when SharePoint's server-side
+/// OOXML property promotion changed the remote size/hash after upload.
+pub fn resolve_office_open_uri_with_sync_state(
+    data_dir: &Path,
+    mount_point: &Path,
+    local_path: &Path,
+    cloud_in_sync: bool,
+) -> OfficeOpenDecision {
     let Some(name) = local_path.file_name().and_then(|n| n.to_str()) else {
         return OfficeOpenDecision::OpenLocal("no_filename");
     };
@@ -105,13 +118,12 @@ pub fn resolve_office_open_uri(data_dir: &Path, mount_point: &Path, local_path: 
         return OfficeOpenDecision::OpenLocal("zero_bytes_remote");
     }
 
-    // For hydrated files, verify the bytes on disk still match the last synced server
-    // QuickXorHash so unsynced offline edits are NEVER bypassed or lost.
-    if !dehydrated {
+    // For hydrated files not already verified in-sync by Windows Cloud Files, verify
+    // the bytes on disk match the last synced server QuickXorHash so unsynced offline
+    // edits are NEVER bypassed or lost.
+    if !dehydrated && !cloud_in_sync {
         let expected_b64 = base64::engine::general_purpose::STANDARD.encode(&props.hash);
-        if meta.len() != props.file_size
-            || !bd_hash::hash_file(local_path).is_ok_and(|actual| actual == expected_b64)
-        {
+        if !bd_hash::hash_file(local_path).is_ok_and(|actual| actual == expected_b64) {
             return OfficeOpenDecision::OpenLocal("unsynced_local_edits");
         }
     }
@@ -266,5 +278,160 @@ impl OfficeIntegration for WindowsOfficeIntegration {
         local_path: Option<&Path>,
     ) -> Result<Option<OfficeFileProps>, OfficeError> {
         self.core.props_for_item(root_key, remote_id, local_path)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use super::*;
+    use bd_model::{AccountKind, RemoteChange, RemoteItem};
+    use bd_store::Store;
+
+    fn setup_fixture(dir: &Path, filename: &str, local_bytes: &[u8], remote_bytes: Option<&[u8]>) -> (PathBuf, PathBuf) {
+        let mount = dir.join("mount");
+        let sub = mount.join("Répertoires partagés").join("Eugène BALL");
+        std::fs::create_dir_all(&sub).unwrap();
+        let file_path = sub.join(filename);
+        std::fs::write(&file_path, local_bytes).unwrap();
+
+        std::fs::write(
+            dir.join(crate::ACCOUNT_FILE),
+            serde_json::json!({
+                "driveId": "b!drive-sp",
+                "name": "Codex Cloud - Documents",
+                "email": "alice@contoso.com",
+                "driveType": "documentLibrary",
+                "webUrl": "https://contoso.sharepoint.com/sites/Codex/Documents%20partages"
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let mut store = Store::open(&dir.join("state.db")).unwrap();
+        let acc = store
+            .upsert_account(AccountKind::Business, Some("tenant-1"), "alice@contoso.com")
+            .unwrap();
+        let drive = store.upsert_drive(acc, "b!drive-sp").unwrap();
+        let mut changes = vec![
+            RemoteChange::Upsert(RemoteItem {
+                id: "ROOT".into(),
+                parent_id: None,
+                name: "root".into(),
+                is_folder: true,
+                size: 0,
+                etag: None,
+                ctag: None,
+                quick_xor_hash: None,
+                modified: None,
+                package: false,
+                shared: false,
+            }),
+            RemoteChange::Upsert(RemoteItem {
+                id: "DIR1".into(),
+                parent_id: Some("ROOT".into()),
+                name: "Répertoires partagés".into(),
+                is_folder: true,
+                size: 0,
+                etag: None,
+                ctag: None,
+                quick_xor_hash: None,
+                modified: None,
+                package: false,
+                shared: false,
+            }),
+            RemoteChange::Upsert(RemoteItem {
+                id: "DIR2".into(),
+                parent_id: Some("DIR1".into()),
+                name: "Eugène BALL".into(),
+                is_folder: true,
+                size: 0,
+                etag: None,
+                ctag: None,
+                quick_xor_hash: None,
+                modified: None,
+                package: false,
+                shared: false,
+            }),
+        ];
+        if let Some(remote) = remote_bytes {
+            changes.push(RemoteChange::Upsert(RemoteItem {
+                id: "FILE1".into(),
+                parent_id: Some("DIR2".into()),
+                name: filename.into(),
+                is_folder: false,
+                size: remote.len() as u64,
+                etag: Some("\"{C24F0B0E-5DCB-4EB6-8946-8F30F7604D5D},1\"".into()),
+                ctag: None,
+                quick_xor_hash: Some(bd_hash::hash_bytes(remote)),
+                modified: Some("2026-12-08T14:00:00Z".into()),
+                package: false,
+                shared: false,
+            }));
+        }
+        store.apply_delta_page(drive, &changes, None, Some("delta-1")).unwrap();
+        (mount, file_path)
+    }
+
+    #[test]
+    fn resolve_office_open_uri_handles_local_guards_and_sharepoint_promotion() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mount, file) = setup_fixture(dir.path(), "Rapport Final.docx", b"ooxml-bytes", Some(b"ooxml-bytes"));
+
+        // Exact hash match opens cloud URI with percent-encoded spaces & Unicode.
+        assert_eq!(
+            resolve_office_open_uri(dir.path(), &mount, &file),
+            OfficeOpenDecision::OpenCloudUri(
+                "ms-word:ofe|u|https://contoso.sharepoint.com/sites/Codex/Documents%20partages/R%C3%A9pertoires%20partag%C3%A9s/Eug%C3%A8ne%20BALL/Rapport%20Final.docx"
+                    .into()
+            )
+        );
+
+        // Non-Office extension always opens locally.
+        let txt = file.with_file_name("notes.txt");
+        std::fs::write(&txt, b"hello").unwrap();
+        assert_eq!(
+            resolve_office_open_uri(dir.path(), &mount, &txt),
+            OfficeOpenDecision::OpenLocal("not_office_ext")
+        );
+
+        // Unsynced local edits (not marked in-sync by Cloud Files) open locally.
+        std::fs::write(&file, b"ooxml-bytes-edited-offline").unwrap();
+        assert_eq!(
+            resolve_office_open_uri_with_sync_state(dir.path(), &mount, &file, false),
+            OfficeOpenDecision::OpenLocal("unsynced_local_edits")
+        );
+
+        // SharePoint OOXML property promotion (remote hash/size differs from pre-promotion
+        // local copy, but Cloud Files confirms InSync && ModifiedDataSize == 0) opens cloud URI.
+        assert!(matches!(
+            resolve_office_open_uri_with_sync_state(dir.path(), &mount, &file, true),
+            OfficeOpenDecision::OpenCloudUri(uri) if uri.starts_with("ms-word:ofe|u|https://")
+        ));
+
+        // Brand-new 0-byte local file opens locally even if cloud_in_sync were true.
+        std::fs::write(&file, b"").unwrap();
+        assert_eq!(
+            resolve_office_open_uri_with_sync_state(dir.path(), &mount, &file, true),
+            OfficeOpenDecision::OpenLocal("zero_bytes_local")
+        );
+    }
+
+    #[test]
+    fn resolve_office_open_uri_rejects_not_in_db_and_zero_byte_remote() {
+        let dir1 = tempfile::tempdir().unwrap();
+        let (mount1, file1) = setup_fixture(dir1.path(), "BrandNew.xlsx", b"local-xlsx", None);
+        assert_eq!(
+            resolve_office_open_uri(dir1.path(), &mount1, &file1),
+            OfficeOpenDecision::OpenLocal("not_in_db")
+        );
+
+        let dir2 = tempfile::tempdir().unwrap();
+        let (mount2, file2) = setup_fixture(dir2.path(), "ZeroRemote.pptx", b"local-pptx", Some(b""));
+        assert_eq!(
+            resolve_office_open_uri_with_sync_state(dir2.path(), &mount2, &file2, true),
+            OfficeOpenDecision::OpenLocal("zero_bytes_remote")
+        );
     }
 }
