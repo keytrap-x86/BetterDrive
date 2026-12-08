@@ -15,6 +15,55 @@ permissions:
   contents: read
 
 jobs:
+  # Windows Intel/AMD (x64) builds first so the primary Windows installer is
+  # never queued behind ARM64 and is published to the draft release immediately.
+  windows-x64:
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: app-x64
+      - name: App and command-line tool
+        run: cargo build --release --target x86_64-pc-windows-msvc -p bd-app -p betterdrive
+      - name: Tests of the app
+        run: cargo test --target x86_64-pc-windows-msvc -p bd-app
+      - name: Installer
+        shell: pwsh
+        run: |
+          $version = (cargo metadata --no-deps --format-version 1 | ConvertFrom-Json).packages |
+            Where-Object name -eq 'bd-app' | Select-Object -ExpandProperty version
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) { choco install innosetup --no-progress -y }
+          & $iscc "/DAppVersion=$version" "/DBinDir=..\target\x86_64-pc-windows-msvc\release" windows\installer.iss
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: BetterDrive-windows-x64-setup
+          path: target/installer/*.exe
+      - uses: actions/upload-artifact@v4
+        with:
+          name: BetterDrive-windows-x64-app
+          path: target/x86_64-pc-windows-msvc/release/betterdrive-app.exe
+      - name: Upload x64 installer to draft release
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          sh .github/release-notes.sh "${TAG#v}" > notes.md
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" target/installer/*.exe --clobber
+          else
+            gh release create "$TAG" target/installer/*.exe --draft --verify-tag --title "BetterDrive ${TAG#v}" --notes-file notes.md
+          fi
+
   test:
     strategy:
       fail-fast: false
@@ -47,35 +96,20 @@ jobs:
             target/release/betterdrive.exe
           if-no-files-found: ignore
 
-  # The Windows app with its window, and its installer, for Intel/AMD
-  # computers and for Windows on ARM.
-  windows-app:
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - arch: x64
-            target: x86_64-pc-windows-msvc
-            suffix: "-x64"
-            define: ""
-          - arch: arm64
-            target: aarch64-pc-windows-msvc
-            suffix: "-arm64"
-            define: "/DArm64"
+  # Windows on ARM builds after Windows x64 so x64 always takes runner priority.
+  windows-arm64:
+    needs: [windows-x64]
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.target }}
+          targets: aarch64-pc-windows-msvc
       - uses: Swatinem/rust-cache@v2
         with:
-          key: app-${{ matrix.arch }}
+          key: app-arm64
       - name: App and command-line tool
-        run: cargo build --release --target ${{ matrix.target }} -p bd-app -p betterdrive
-      - name: Tests of the app
-        if: matrix.arch == 'x64'
-        run: cargo test --target ${{ matrix.target }} -p bd-app
+        run: cargo build --release --target aarch64-pc-windows-msvc -p bd-app -p betterdrive
       - name: Installer
         shell: pwsh
         run: |
@@ -83,33 +117,29 @@ jobs:
             Where-Object name -eq 'bd-app' | Select-Object -ExpandProperty version
           $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
           if (-not (Test-Path $iscc)) { choco install innosetup --no-progress -y }
-          $arguments = @("/DAppVersion=$version", "/DBinDir=..\target\${{ matrix.target }}\release")
-          if ("${{ matrix.define }}") { $arguments += "${{ matrix.define }}" }
-          & $iscc @arguments windows\installer.iss
+          & $iscc "/DAppVersion=$version" "/DBinDir=..\target\aarch64-pc-windows-msvc\release" /DArm64 windows\installer.iss
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       # The runners are Intel/AMD: the test of the folder is built for ARM
       # here and run on a Windows on ARM computer (BD_TEST_DIR=<folder>).
       - name: Folder test for Windows on ARM
-        if: matrix.arch == 'arm64'
         shell: pwsh
         run: |
-          cargo test --release --target ${{ matrix.target }} -p bd-cloudfiles --test mount --no-run
-          $built = Get-ChildItem target\${{ matrix.target }}\release -Recurse -Filter mount-*.exe | Select-Object -First 1
+          cargo test --release --target aarch64-pc-windows-msvc -p bd-cloudfiles --test mount --no-run
+          $built = Get-ChildItem target\aarch64-pc-windows-msvc\release -Recurse -Filter mount-*.exe | Select-Object -First 1
           New-Item -ItemType Directory -Force target\arm-test | Out-Null
           Copy-Item $built.FullName target\arm-test\bd-cloudfiles-test-arm64.exe
       - uses: actions/upload-artifact@v4
-        if: matrix.arch == 'arm64'
         with:
           name: bd-cloudfiles-test-arm64
           path: target/arm-test/*.exe
       - uses: actions/upload-artifact@v4
         with:
-          name: BetterDrive-windows${{ matrix.suffix }}-setup
+          name: BetterDrive-windows-arm64-setup
           path: target/installer/*.exe
       - uses: actions/upload-artifact@v4
         with:
-          name: BetterDrive-windows${{ matrix.suffix }}-app
-          path: target/${{ matrix.target }}/release/betterdrive-app.exe
+          name: BetterDrive-windows-arm64-app
+          path: target/aarch64-pc-windows-msvc/release/betterdrive-app.exe
 
   # The Linux app with its window: a Debian package, and an archive with an
   # installer for one person on any distribution. Built on the oldest
@@ -161,7 +191,7 @@ jobs:
   # and notarised on a Mac (mac/release.sh), which then publishes the draft.
   release:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [test, windows-app, linux-app]
+    needs: [test, windows-x64, windows-arm64, linux-app]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -179,4 +209,8 @@ jobs:
         run: |
           sh .github/release-notes.sh "${TAG#v}" > notes.md
           ls -l dist
-          gh release create "$TAG" dist/* --draft --verify-tag --title "BetterDrive ${TAG#v}" --notes-file notes.md
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber
+          else
+            gh release create "$TAG" dist/* --draft --verify-tag --title "BetterDrive ${TAG#v}" --notes-file notes.md
+          fi
