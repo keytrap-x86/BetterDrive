@@ -82,7 +82,19 @@ Name: "{userdesktop}\BetterDrive"; Filename: "{app}\BetterDrive.exe"; Tasks: des
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "BetterDrive"; ValueData: """{app}\BetterDrive.exe"" --background"; Tasks: autostart; Flags: uninsdeletevalue
 ; Also clean up the Run value on uninstall if the user enabled launch-at-login from inside the app.
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: none; ValueName: "BetterDrive"; Flags: uninsdeletevalue
-; Explorer menu entries the app adds while its folder is shown: gone with the app.
+; Explorer submenu and legacy top-level entries the app adds while its folder is shown: gone with the app.
+Root: HKCU; Subkey: "Software\Classes\*\shell\BetterDrive"; Flags: dontcreatekey uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\Directory\shell\BetterDrive"; Flags: dontcreatekey uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\*\shell\BetterDrive.0.OpenOffice"; Flags: dontcreatekey uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\*\shell\BetterDrive.1.Share"; Flags: dontcreatekey uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\*\shell\BetterDrive.2.CopyLink"; Flags: dontcreatekey uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\*\shell\BetterDrive.3.ManageAccess"; Flags: dontcreatekey uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\*\shell\BetterDrive.4.ViewOnline"; Flags: dontcreatekey uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\*\shell\BetterDrive.5.VersionHistory"; Flags: dontcreatekey uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\Directory\shell\BetterDrive.1.Share"; Flags: dontcreatekey uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\Directory\shell\BetterDrive.2.CopyLink"; Flags: dontcreatekey uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\Directory\shell\BetterDrive.3.ManageAccess"; Flags: dontcreatekey uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\Directory\shell\BetterDrive.4.ViewOnline"; Flags: dontcreatekey uninsdeletekey
 Root: HKCU; Subkey: "Software\Classes\*\shell\BetterDrive.CopyLink"; Flags: dontcreatekey uninsdeletekey
 Root: HKCU; Subkey: "Software\Classes\*\shell\BetterDrive.ViewOnline"; Flags: dontcreatekey uninsdeletekey
 Root: HKCU; Subkey: "Software\Classes\Directory\shell\BetterDrive.CopyLink"; Flags: dontcreatekey uninsdeletekey

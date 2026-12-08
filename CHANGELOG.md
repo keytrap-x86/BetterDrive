@@ -3,6 +3,18 @@
 What changed in each version of BetterDrive. The release notes on GitHub are
 taken from this file.
 
+## [0.3.24]
+
+### Changed
+- **Dedicated `BetterDrive` Explorer submenu on Windows**:
+  - Groups all BetterDrive right-click actions (*Open with AutoSave*, *Share*, *Copy link*, *Manage access*, *View online*, *Version history*) into a single cascading `BetterDrive` submenu with the app icon instead of cluttering the top-level context menu.
+  - Retroactively sweeps and removes all legacy top-level `BetterDrive.*` registry entries on startup, refresh, and uninstall, notifying Explorer immediately via `SHChangeNotify`.
+
+### Fixed
+- **macOS local disk usage calculation stuck forever**:
+  - Triggers `refresh_disk_usage()` automatically as soon as macOS's asynchronous File Provider domain check resolves `folder_enabled`, fixing the Storage card staying stuck on *"Calculating disk usage…"* at startup.
+  - Switches `HostServices.diskUsage()` from recursively walking `~/Library/CloudStorage` to Apple's instant `NSFileProviderManager.enumeratorForMaterializedItems()` index (with a 15 s timeout and page-loop guard) so cloud-only folders are never traversed or enumerated.
+
 ## [0.3.23]
 
 ### Added

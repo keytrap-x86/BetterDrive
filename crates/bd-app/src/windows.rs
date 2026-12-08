@@ -682,8 +682,12 @@ impl Host for WindowsHost {
                     if let Ok(mut slot) = host.trouble.lock() {
                         *slot = Some(e);
                     }
+                    crate::explorer_win::refresh();
                 }
             });
+        } else if self.primary {
+            // Retroactively clean/migrate legacy Explorer context menu keys on upgrade.
+            std::thread::spawn(crate::explorer_win::refresh);
         }
 
         if !self.primary {

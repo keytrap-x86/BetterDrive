@@ -970,6 +970,16 @@ impl AppState {
                 let next_enabled = enabled.or(this.folder_enabled);
                 if next_enabled != this.folder_enabled {
                     this.folder_enabled = next_enabled;
+                    if next_enabled == Some(false) {
+                        this.disk_usage = DiskUsage::Ready { files: 0, bytes: 0 };
+                    }
+                    changed = true;
+                }
+                if this.signed_in
+                    && this.folder_enabled == Some(true)
+                    && matches!(this.disk_usage, DiskUsage::Idle)
+                {
+                    this.refresh_disk_usage(cx);
                     changed = true;
                 }
                 if let Some(trouble) = trouble {
@@ -1620,9 +1630,10 @@ impl AppState {
             },
             move |this, usage| {
                 this.folder_enabled = this.host.folder_enabled().or(Some(enabled));
-                if let Some((files, bytes)) = usage {
-                    this.disk_usage = DiskUsage::Ready { files, bytes };
-                }
+                this.disk_usage = match usage {
+                    Some((files, bytes)) => DiskUsage::Ready { files, bytes },
+                    None => DiskUsage::Unavailable,
+                };
                 match (enabled, cfg!(target_os = "macos")) {
                     (true, true) => t!("status.enabled_macos"),
                     (true, false) => t!("status.enabled"),

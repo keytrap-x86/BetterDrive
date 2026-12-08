@@ -612,49 +612,47 @@ final class HostServices: NSObject, UNUserNotificationCenterDelegate {
         return 0
     }
 
-    /// Measures physical on-disk bytes of materialized files inside the File Provider folder
-    /// without hydrating dataless cloud-only items (`SF_DATALESS`). Never call on the main thread.
+    /// Measures local disk space used by materialized files in `domainID` via Apple's
+    /// `enumeratorForMaterializedItems()` index (instant; never walks or enumerates
+    /// cloud-only directories). Never call on the main thread.
     func diskUsage(domainID: String) -> (UInt64, UInt64)? {
         precondition(!Thread.isMainThread, "diskUsage must not block the main thread")
-        guard let (_, root) = rootURLSync(domainID: domainID) else { return nil }
-        let accessing = root.startAccessingSecurityScopedResource()
-        defer { if accessing { root.stopAccessingSecurityScopedResource() } }
+        let dom = resolvedDomain(for: domainID)
+        guard let manager = NSFileProviderManager(for: dom) else { return nil }
+        let enumerator = manager.enumeratorForMaterializedItems()
+        defer { enumerator.invalidate() }
 
-        let sfDataless: UInt32 = 0x4000_0000
+        var page: NSFileProviderPage? = NSFileProviderPage(Data())
         var files: UInt64 = 0
         var bytes: UInt64 = 0
-        var dirs: [URL] = [root]
-        let fm = FileManager.default
-        while let dir = dirs.popLast() {
-            var dirStat = stat()
-            if dir.withUnsafeFileSystemRepresentation({ $0.map { lstat($0, &dirStat) } }) != 0 {
-                continue
+        var pageCount = 0
+        while let current = page, pageCount < 2000 {
+            pageCount += 1
+            let collector = MaterializedCollector()
+            enumerator.enumerateItems(for: collector, startingAt: current)
+            guard collector.wait(timeoutSeconds: 15) else {
+                return nil
             }
-            if (dirStat.st_flags & sfDataless) != 0 {
-                continue
+            if collector.error != nil {
+                return nil
             }
-            guard let children = try? fm.contentsOfDirectory(
-                at: dir,
-                includingPropertiesForKeys: nil,
-                options: [.skipsHiddenFiles]
-            ) else { continue }
-            for child in children {
-                var st = stat()
-                if child.withUnsafeFileSystemRepresentation({ $0.map { lstat($0, &st) } }) != 0 {
+            for item in collector.items {
+                if item.itemIdentifier == .rootContainer || item.itemIdentifier == .trashContainer {
                     continue
                 }
-                let kind = st.st_mode & S_IFMT
-                if kind == S_IFLNK { continue }
-                if (st.st_flags & sfDataless) != 0 { continue }
-                if kind == S_IFDIR {
-                    dirs.append(child)
-                } else if kind == S_IFREG {
-                    let allocated = UInt64(max(0, st.st_blocks)) * 512
-                    if allocated > 0 {
-                        files += 1
-                        bytes += allocated
-                    }
+                if let ct = item.contentType, ct.conforms(to: .folder) {
+                    continue
                 }
+                let size = UInt64(max(0, (item.documentSize ?? nil)?.int64Value ?? 0))
+                if size > 0 {
+                    files += 1
+                    bytes &+= size
+                }
+            }
+            if let next = collector.nextPage, next != current {
+                page = next
+            } else {
+                page = nil
             }
         }
         return (files, bytes)

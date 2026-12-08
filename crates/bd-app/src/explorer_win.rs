@@ -1,13 +1,13 @@
-//! Windows: BetterDrive's entries in the menu Explorer shows for the files
-//! and folders of the BetterDrive folder.
+//! Windows: BetterDrive's cascading submenu in the Explorer context menu for
+//! files and folders inside a BetterDrive folder.
 //!
 //! "Free up space" and "Always keep on this device" are Windows' own, shown
-//! for every folder served through Cloud Files. The five entries added here
-//! (Share, Copy link, Manage access, View online, Version history) are
-//! ordinary shell verbs kept under the person's registry key (no administrator
-//! rights): each starts a short-lived copy of the app with a flag and the
-//! item's path. Windows 11 lists such verbs under "Show more options"; the
-//! first level of its menu only takes packaged apps.
+//! for every folder served through Cloud Files. BetterDrive groups its own
+//! actions (Open with AutoSave, Share, Copy link, Manage access, View online,
+//! Version history) into a single `BetterDrive ▸` submenu under HKCU (no
+//! administrator rights) so the top-level Explorer menu stays clean. Windows 11
+//! lists classic shell menus under "Show more options"; the first level of its
+//! menu only takes packaged apps.
 
 use std::path::Path;
 use std::sync::Mutex;
@@ -106,7 +106,10 @@ const VERBS: [Verb; 6] = [
     },
 ];
 
-/// Old verb names from earlier versions, cleaned up on refresh.
+/// Top-level cascading submenu key under `HKCU\Software\Classes\<class>\shell\`.
+const SUBMENU_KEY: &str = "BetterDrive";
+
+/// Old top-level verb names from earlier versions, cleaned up on refresh and uninstall.
 const LEGACY_VERBS: [&str; 2] = ["BetterDrive.CopyLink", "BetterDrive.ViewOnline"];
 
 const OFFICE_DOUBLE_CLICK_VERB: &str = "BetterDriveOpen";
@@ -126,6 +129,60 @@ const OFFICE_PROGIDS: &[(&str, &str, &str, &str)] = &[
 
 fn verb_key(class: &str, verb: &str) -> String {
     format!(r"Software\Classes\{class}\shell\{verb}")
+}
+
+fn submenu_verb_key(class: &str, verb: &str) -> String {
+    format!(r"Software\Classes\{class}\shell\{SUBMENU_KEY}\shell\{verb}")
+}
+
+fn delete_context_menu_keys(hkcu: &RegKey) -> bool {
+    let mut removed = false;
+    // Sweep `*`, `Directory`, and `AllFilesystemObjects` retroactively so any
+    // top-level `BetterDrive.*` verbs left behind by older versions are always removed.
+    for class in ["*", "Directory", "AllFilesystemObjects"] {
+        let shell_path = format!(r"Software\Classes\{class}\shell");
+        if let Ok(shell_key) = hkcu.open_subkey_with_flags(&shell_path, KEY_READ | KEY_WRITE) {
+            let stale: Vec<String> = shell_key
+                .enum_keys()
+                .flatten()
+                .filter(|name| {
+                    name.eq_ignore_ascii_case(SUBMENU_KEY)
+                        || name
+                            .get(..SUBMENU_KEY.len() + 1)
+                            .is_some_and(|p| p.eq_ignore_ascii_case("BetterDrive."))
+                })
+                .collect();
+            for sub in stale {
+                if shell_key.delete_subkey_all(&sub).is_ok() {
+                    removed = true;
+                }
+            }
+        }
+        // Fallback explicit cleanup in case enumeration lacked permissions or subkey casing varied.
+        if hkcu.delete_subkey_all(verb_key(class, SUBMENU_KEY)).is_ok() {
+            removed = true;
+        }
+        for verb in &VERBS {
+            if hkcu.delete_subkey_all(verb_key(class, verb.key)).is_ok() {
+                removed = true;
+            }
+        }
+        for legacy in LEGACY_VERBS {
+            if hkcu.delete_subkey_all(verb_key(class, legacy)).is_ok() {
+                removed = true;
+            }
+        }
+    }
+    removed
+}
+
+/// Removes BetterDrive's Explorer context submenu (and any legacy top-level verbs).
+/// Called during uninstall (`--release-links`).
+pub fn release_context_menu() {
+    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+    if delete_context_menu_keys(&hkcu) {
+        notify_shell_assoc_changed();
+    }
 }
 
 /// The app's data folder and the person's folder.
@@ -158,17 +215,18 @@ pub fn refresh() {
         .map(|(_, folder)| folder)
         .collect();
     let hkcu = RegKey::predef(HKEY_CURRENT_USER);
-    for class in CLASSES {
-        for verb in &VERBS {
-            let _ = hkcu.delete_subkey_all(verb_key(class, verb.key));
+    let removed_old = delete_context_menu_keys(&hkcu);
+    let Ok(exe) = std::env::current_exe() else {
+        if removed_old {
+            notify_shell_assoc_changed();
         }
-        for legacy in LEGACY_VERBS {
-            let _ = hkcu.delete_subkey_all(verb_key(class, legacy));
-        }
-    }
-    let Ok(exe) = std::env::current_exe() else { return };
+        return;
+    };
     if folders.is_empty() {
         release_office_double_click();
+        if removed_old {
+            notify_shell_assoc_changed();
+        }
         return;
     }
     let exe = exe.display().to_string();
@@ -191,23 +249,33 @@ pub fn refresh() {
     ];
     for class in CLASSES {
         let is_dir = class == "Directory";
+        let Ok((parent, _)) = hkcu.create_subkey(verb_key(class, SUBMENU_KEY)) else {
+            continue;
+        };
+        let _ = parent.set_value("MUIVerb", &"BetterDrive");
+        let _ = parent.set_value("Icon", &format!("{exe},0"));
+        // Empty `SubCommands` tells Explorer to populate this cascading submenu from `.\shell\*`.
+        let _ = parent.set_value("SubCommands", &"");
+        let _ = parent.set_value("AppliesTo", &inside);
         for (verb, label) in VERBS.iter().zip(&labels) {
             if is_dir && verb.files_only {
                 continue;
             }
-            let Ok((key, _)) = hkcu.create_subkey(verb_key(class, verb.key)) else {
+            let Ok((key, _)) = hkcu.create_subkey(submenu_verb_key(class, verb.key)) else {
                 continue;
             };
             let _ = key.set_value("MUIVerb", &label.to_string());
             let _ = key.set_value("Icon", &format!("{exe},{}", verb.icon_id));
-            let applies = if verb.office_only { &inside_office } else { &inside };
-            let _ = key.set_value("AppliesTo", applies);
+            if verb.office_only {
+                let _ = key.set_value("AppliesTo", &inside_office);
+            }
             if let Ok((command, _)) = key.create_subkey("command") {
                 let _ = command.set_value("", &format!(r#""{exe}" {} "%1""#, verb.flag));
             }
         }
     }
     register_office_double_click(&exe, &inside, &labels[0]);
+    notify_shell_assoc_changed();
 }
 
 /// Registers our per-user `BetterDriveOpen` default verb on Microsoft Office OOXML ProgIds
