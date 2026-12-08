@@ -373,6 +373,7 @@ activity:
   refused: "Not sent, refused"
 item:
   open: "Open"
+  open_office: "Open with AutoSave"
   reveal: "Show in %{app}"
   copy_path: "Copy path"
   share: "Share"

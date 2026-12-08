@@ -459,6 +459,79 @@ pub fn build_remote_uri(root: &RootConfig, row: &RemoteRow, rel_path: &str) -> O
     }
 }
 
+/// Returns the Microsoft Office URI scheme (`ms-word:`, `ms-excel:`, `ms-powerpoint:`)
+/// for an Office document filename, or `None` for non-Office files.
+pub fn office_uri_scheme(name: &str) -> Option<&'static str> {
+    if name.is_empty() || is_office_temp_file(name) {
+        return None;
+    }
+    let ext = Path::new(name).extension()?.to_str()?;
+    if ext.eq_ignore_ascii_case("docx")
+        || ext.eq_ignore_ascii_case("docm")
+        || ext.eq_ignore_ascii_case("dotx")
+        || ext.eq_ignore_ascii_case("dotm")
+    {
+        Some("ms-word")
+    } else if ext.eq_ignore_ascii_case("xlsx")
+        || ext.eq_ignore_ascii_case("xlsm")
+        || ext.eq_ignore_ascii_case("xlsb")
+        || ext.eq_ignore_ascii_case("xltx")
+        || ext.eq_ignore_ascii_case("xltm")
+    {
+        Some("ms-excel")
+    } else if ext.eq_ignore_ascii_case("pptx")
+        || ext.eq_ignore_ascii_case("pptm")
+        || ext.eq_ignore_ascii_case("ppsx")
+        || ext.eq_ignore_ascii_case("ppsm")
+        || ext.eq_ignore_ascii_case("potx")
+        || ext.eq_ignore_ascii_case("potm")
+    {
+        Some("ms-powerpoint")
+    } else {
+        None
+    }
+}
+
+/// Builds an Office URI (`ms-word:ofe|u|https://...`) that opens a SharePoint/OneDrive
+/// document directly in desktop Word/Excel/PowerPoint with native AutoSave & Co-Authoring.
+pub fn build_office_open_uri(remote_url: &str, name: &str) -> Option<String> {
+    let scheme = office_uri_scheme(name)?;
+    if !remote_url.starts_with("https://") {
+        return None;
+    }
+    let encoded = percent_encode_url_path(remote_url);
+    Some(format!("{scheme}:ofe|u|{encoded}"))
+}
+
+fn percent_encode_url_path(url: &str) -> String {
+    let Some((scheme_rest, path)) = url.split_once("://").and_then(|(s, r)| {
+        r.find('/').map(|idx| (format!("{s}://{}", &r[..idx]), &r[idx..]))
+    }) else {
+        return url.to_owned();
+    };
+    let mut out = String::with_capacity(url.len() + 16);
+    out.push_str(&scheme_rest);
+    for seg in path.split('/') {
+        if !out.ends_with('/') {
+            out.push('/');
+        }
+        if seg.is_empty() {
+            continue;
+        }
+        // Decode first so already-encoded segments (like `%20`) are never double-encoded.
+        let decoded = percent_decode_str(seg);
+        for &b in decoded.as_bytes() {
+            if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+                out.push(b as char);
+            } else {
+                use std::fmt::Write as _;
+                let _ = write!(out, "%{b:02X}");
+            }
+        }
+    }
+    out
+}
+
 /// Shared, thread-safe Office integration engine used by platform adapters.
 pub struct OfficeCore {
     roots: RwLock<HashMap<String, RootConfig>>,
@@ -1066,5 +1139,33 @@ mod tests {
         let qxor = bd_hash::hash_bytes(b"uploaded by office directly");
         assert!(cohabit_matches_remote(&file, Some(&qxor)));
         assert!(!cohabit_matches_remote(&file, Some("wrong-hash")));
+    }
+
+    #[test]
+    fn builds_office_open_uris_without_double_encoding() {
+        assert_eq!(office_uri_scheme("Report.DOCX"), Some("ms-word"));
+        assert_eq!(office_uri_scheme("Budget.xlsx"), Some("ms-excel"));
+        assert_eq!(office_uri_scheme("Deck.pptx"), Some("ms-powerpoint"));
+        assert_eq!(office_uri_scheme("~$Deck.pptx"), None);
+        assert_eq!(office_uri_scheme("readme.pdf"), None);
+
+        assert_eq!(
+            build_office_open_uri(
+                "https://contoso.sharepoint.com/sites/Team/Documents partages/Multiscan 2.0.pptx",
+                "Multiscan 2.0.pptx",
+            )
+            .as_deref(),
+            Some("ms-powerpoint:ofe|u|https://contoso.sharepoint.com/sites/Team/Documents%20partages/Multiscan%202.0.pptx"),
+        );
+        // Already percent-encoded `%20` must not be double-encoded into `%2520`.
+        assert_eq!(
+            build_office_open_uri(
+                "https://contoso.sharepoint.com/sites/Team/Documents%20partages/Congés.xlsx",
+                "Congés.xlsx",
+            )
+            .as_deref(),
+            Some("ms-excel:ofe|u|https://contoso.sharepoint.com/sites/Team/Documents%20partages/Cong%C3%A9s.xlsx"),
+        );
+        assert_eq!(build_office_open_uri("http://insecure/a.docx", "a.docx"), None);
     }
 }

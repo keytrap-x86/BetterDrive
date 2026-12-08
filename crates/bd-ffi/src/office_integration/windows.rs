@@ -37,15 +37,26 @@ use crate::office_integration::OfficeIntegration;
 
 /// CLI helper flag passed to `LocalServer32` when Office instantiates our COM handler.
 pub const OFFICE_COM_SERVER_FLAG: &str = "--office-com-server";
+/// Experimental opt-in: register HKCU override for OneDrive's FileCoAuth CLSID
+/// (`{71DCE5D6-4B57-496B-AC21-CD5B54EB93FD}`) + `Providers\OneDrive` entries so
+/// double-clicking Office files in BetterDrive uses Office's first-party OneDrive path.
+pub const OFFICE_TAKEOVER_ON_FLAG: &str = "--office-takeover-on";
+/// Reverts `--office-takeover-on`, cleanly restoring official OneDrive's `FileCoAuth.exe`.
+pub const OFFICE_TAKEOVER_OFF_FLAG: &str = "--office-takeover-off";
 
 /// BetterDrive's COM CLSID implementing `IStorageProviderHandler`.
 pub const BETTERDRIVE_HANDLER_CLSID: &str = "{B3773D1E-0FF1-4C0A-9A01-BE77E2D21FE0}";
 
 const BETTERDRIVE_PROVIDER_KEY: &str = r"SOFTWARE\SyncEngines\Providers\BetterDrive";
 const LEGACY_ONEDRIVE_PROVIDER_KEY: &str = r"SOFTWARE\SyncEngines\Providers\OneDrive";
+const ONEDRIVE_BUSINESS1_SCOPE_KEY: &str =
+    r"SOFTWARE\Microsoft\OneDrive\Accounts\Business1\ScopeIdToMountPointPathCache";
+const ONEDRIVE_BUSINESS1_TENANTS_KEY: &str =
+    r"SOFTWARE\Microsoft\OneDrive\Accounts\Business1\Tenants\BetterDrive";
 const LEGACY_SUBKEY_PREFIX: &str = "BetterDrive_";
 const LEGACY_ORIGINAL_HANDLER_VALUE: &str = "BetterDriveOriginalHandler";
 const DATA_DIR_VALUE: &str = "BetterDriveDataDir";
+const TAKEOVER_MARKER_VALUE: &str = "BetterDriveTakeover";
 const OFFICIAL_ONEDRIVE_HANDLER: &str = "{71DCE5D6-4B57-496B-AC21-CD5B54EB93FD}";
 
 /// Idle shutdown timeout for the out-of-proc COM server once all Office references are released.
@@ -78,6 +89,199 @@ pub fn unregister_betterdrive_root(data_dir: &Path) -> Result<(), OfficeError> {
         format!("account_{profile_num}")
     };
     unregister_root_from_registry(&key)
+}
+
+/// Resolves an offline `ms-word:` / `ms-excel:` / `ms-powerpoint:` co-authoring URI
+/// for a local file inside any registered BetterDrive folder (zero network I/O).
+pub fn office_open_uri_for_path(local_path: &Path) -> Option<String> {
+    let name = local_path.file_name()?.to_str()?;
+    crate::office_integration::core::office_uri_scheme(name)?;
+    let core = load_registered_core_with_alg(Some(crate::office_integration::core::HashAlgorithm::QuickXorHash));
+    let props = core.props_for_path(local_path).ok()??;
+    crate::office_integration::core::build_office_open_uri(&props.remote_uri, name)
+}
+
+/// Returns `true` if experimental `--office-takeover-on` is currently active in HKCU.
+fn is_office_takeover_enabled(hkcu: &RegKey) -> bool {
+    let clsid_path = format!(r"Software\Classes\CLSID\{OFFICIAL_ONEDRIVE_HANDLER}");
+    hkcu.open_subkey_with_flags(&clsid_path, KEY_READ)
+        .is_ok_and(|k| k.get_value::<String, _>(TAKEOVER_MARKER_VALUE).is_ok())
+}
+
+fn write_takeover_subkey(
+    hkcu: &RegKey,
+    od_key: &RegKey,
+    scope_id: &str,
+    root: &RootConfig,
+    seq_id: usize,
+) -> Result<(), OfficeError> {
+    let Some(url_ns) = root.url_namespace.as_deref().filter(|s| !s.is_empty()) else {
+        return Ok(());
+    };
+    let mount_str = root.mount_point.to_string_lossy().into_owned();
+    let (dst, _) = od_key.create_subkey(scope_id)?;
+    dst.set_value("MountPoint", &mount_str)?;
+    dst.set_value("UrlNamespace", &url_ns)?;
+    dst.set_value("IsOfficeSyncIntegrationEnabled", &"1")?;
+    dst.set_value("LibraryType", &root.library_type)?;
+    dst.set_value("LastModifiedTime", &utc_iso_now())?;
+    dst.set_value("OpcEnabled", &"0")?;
+    dst.set_value("AIPIntegrationEnabled", &"0")?;
+    dst.set_value("ZipItEnabled", &"1")?;
+    dst.set_value("SequentialID", &seq_id.to_string())?;
+    if !root.drive_remote_id.is_empty() {
+        dst.set_value("GraphDriveId", &root.drive_remote_id)?;
+    }
+    if let Some(ref web) = root.web_url {
+        if !web.is_empty() {
+            dst.set_value("WebUrl", web)?;
+        }
+    }
+    if let Some(ref cid) = root.cid {
+        if !cid.is_empty() {
+            dst.set_value("CID", cid)?;
+        }
+    }
+    dst.set_value(DATA_DIR_VALUE, &root.data_dir.to_string_lossy().into_owned())?;
+    dst.set_value(TAKEOVER_MARKER_VALUE, &"1")?;
+    if let Ok((sc, _)) = hkcu.create_subkey(ONEDRIVE_BUSINESS1_SCOPE_KEY) {
+        let _ = sc.set_value(scope_id, &mount_str);
+    }
+    if let Ok((tenants, _)) = hkcu.create_subkey(ONEDRIVE_BUSINESS1_TENANTS_KEY) {
+        let _ = tenants.set_value(&mount_str, &0x2091u32);
+    }
+    Ok(())
+}
+
+/// Experimental opt-in (`BetterDrive.exe --office-takeover-on`): moves BetterDrive's
+/// registered roots under `Providers\OneDrive` (with pure 32-char hex scope IDs) and
+/// sets an HKCU per-user `LocalServer32` override for `{71DCE5D6-4B57-496B-AC21-CD5B54EB93FD}`
+/// so double-clicking Office files hits Office's first-party OneDrive co-authoring path.
+/// Fully reversible via [`disable_office_takeover`].
+pub fn enable_office_takeover() -> Result<usize, OfficeError> {
+    let exe = std::env::current_exe().map_err(OfficeError::Io)?;
+    let cmd = format!("\"{}\" {OFFICE_COM_SERVER_FLAG}", exe.display());
+    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+
+    // Collect BetterDrive roots from both `Providers\BetterDrive` and any existing takeover
+    // subkeys under `Providers\OneDrive` so running `--office-takeover-on` is idempotent.
+    let mut roots: Vec<(String, RootConfig)> = Vec::new();
+    let mut collect_from = |provider_path: &str, require_marker: bool| {
+        let Ok(pk) = hkcu.open_subkey_with_flags(provider_path, KEY_READ) else {
+            return;
+        };
+        for name in pk.enum_keys().flatten() {
+            let Ok(sub) = pk.open_subkey_with_flags(&name, KEY_READ) else {
+                continue;
+            };
+            if require_marker && sub.get_value::<String, _>(TAKEOVER_MARKER_VALUE).is_err() {
+                continue;
+            }
+            let Ok(mount) = sub.get_value::<String, _>("MountPoint") else {
+                continue;
+            };
+            let Ok(data_dir) = sub.get_value::<String, _>(DATA_DIR_VALUE) else {
+                continue;
+            };
+            let Some(mut cfg) = RootConfig::from_data_dir(Path::new(&data_dir), PathBuf::from(&mount)) else {
+                continue;
+            };
+            if let Ok(ns) = sub.get_value::<String, _>("UrlNamespace") {
+                if !ns.is_empty() {
+                    cfg.url_namespace = Some(ns);
+                }
+            }
+            let scope_id = hex_scope_id(&cfg.root_key);
+            if !roots.iter().any(|(id, _)| id == &scope_id) {
+                roots.push((scope_id, cfg));
+            }
+        }
+    };
+    collect_from(BETTERDRIVE_PROVIDER_KEY, false);
+    collect_from(LEGACY_ONEDRIVE_PROVIDER_KEY, true);
+
+    let (od_key, _) = hkcu.create_subkey(LEGACY_ONEDRIVE_PROVIDER_KEY)?;
+    od_key.set_value("Handler", &OFFICIAL_ONEDRIVE_HANDLER)?;
+    od_key.set_value("Version", &"1")?;
+    od_key.set_value("Flags", &0u32)?;
+
+    let count = roots.len();
+    for (idx, (scope_id, cfg)) in roots.iter().enumerate() {
+        write_takeover_subkey(&hkcu, &od_key, scope_id, cfg, idx)?;
+    }
+
+    // Per-user HKCU CLSID override for FileCoAuth ({71DCE5D6-...}) — takes precedence over HKLM
+    // without touching HKLM, so deleting this HKCU key instantly restores official OneDrive.
+    let clsid_path = format!(r"Software\Classes\CLSID\{OFFICIAL_ONEDRIVE_HANDLER}");
+    let (clsid_key, _) = hkcu.create_subkey(&clsid_path)?;
+    clsid_key.set_value(TAKEOVER_MARKER_VALUE, &"1")?;
+    let (local_server, _) = clsid_key.create_subkey("LocalServer32")?;
+    local_server.set_value("", &cmd)?;
+
+    // Remove `Providers\BetterDrive` while takeover is active so Office unambiguously
+    // matches `Providers\OneDrive` -> `{71DCE5D6-...}` instead of matching BetterDrive first.
+    let _ = hkcu.delete_subkey_all(BETTERDRIVE_PROVIDER_KEY);
+
+    com_log(&format!("office-takeover ENABLED for {count} root(s)"));
+    Ok(count)
+}
+
+/// Reverts [`enable_office_takeover`], removing our HKCU `{71DCE5D6-...}` override and
+/// any takeover subkeys we added under `Providers\OneDrive`, and restoring BetterDrive's
+/// isolated `Providers\BetterDrive` registration.
+pub fn disable_office_takeover() -> Result<(), OfficeError> {
+    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+    let clsid_path = format!(r"Software\Classes\CLSID\{OFFICIAL_ONEDRIVE_HANDLER}");
+    if let Ok(k) = hkcu.open_subkey_with_flags(&clsid_path, KEY_READ) {
+        if k.get_value::<String, _>(TAKEOVER_MARKER_VALUE).is_ok() {
+            drop(k);
+            let _ = hkcu.delete_subkey_all(&clsid_path);
+        }
+    }
+    let scope_cache = hkcu
+        .open_subkey_with_flags(ONEDRIVE_BUSINESS1_SCOPE_KEY, KEY_READ | KEY_WRITE)
+        .ok();
+    let _ = hkcu.delete_subkey_all(ONEDRIVE_BUSINESS1_TENANTS_KEY);
+    let mut restored: Vec<(PathBuf, PathBuf)> = Vec::new();
+    if let Ok(od) = hkcu.open_subkey_with_flags(LEGACY_ONEDRIVE_PROVIDER_KEY, KEY_READ | KEY_WRITE) {
+        let ours: Vec<String> = od
+            .enum_keys()
+            .flatten()
+            .filter(|sub| {
+                od.open_subkey_with_flags(sub, KEY_READ)
+                    .is_ok_and(|k| k.get_value::<String, _>(TAKEOVER_MARKER_VALUE).is_ok())
+            })
+            .collect();
+        for sub in ours {
+            if let Ok(k) = od.open_subkey_with_flags(&sub, KEY_READ) {
+                if let (Ok(dd), Ok(mp)) = (
+                    k.get_value::<String, _>(DATA_DIR_VALUE),
+                    k.get_value::<String, _>("MountPoint"),
+                ) {
+                    restored.push((PathBuf::from(dd), PathBuf::from(mp)));
+                }
+            }
+            let _ = od.delete_subkey_all(&sub);
+            if let Some(ref sc) = scope_cache {
+                let _ = sc.delete_value(&sub);
+            }
+        }
+    }
+    for (data_dir, mount_point) in restored {
+        let _ = register_betterdrive_root(&data_dir, &mount_point);
+    }
+    com_log("office-takeover DISABLED");
+    Ok(())
+}
+
+fn hex_scope_id(name: &str) -> String {
+    use sha2::{Digest as _, Sha256};
+    let clean: String = name.trim_start_matches("lib_").chars().filter(|c| c.is_ascii_hexdigit()).collect();
+    if clean.len() == 32 {
+        return clean.to_ascii_lowercase();
+    }
+    let digest = Sha256::digest(format!("betterdrive:{name}").as_bytes());
+    digest[..16].iter().map(|b| format!("{b:02x}")).collect()
 }
 
 // ----- Trait implementation -----
@@ -222,6 +426,20 @@ fn register_root_in_registry(root: &RootConfig) -> Result<(), OfficeError> {
     let hkcu = RegKey::predef(HKEY_CURRENT_USER);
     cleanup_legacy_onedrive_entries(&hkcu);
 
+    // If experimental takeover is active, register directly under `Providers\OneDrive`
+    // rather than recreating a competing `Providers\BetterDrive` hive.
+    if is_office_takeover_enabled(&hkcu) {
+        let (od_key, _) = hkcu.create_subkey(LEGACY_ONEDRIVE_PROVIDER_KEY)?;
+        let scope_id = hex_scope_id(&root.root_key);
+        let existing_count = od_key
+            .enum_keys()
+            .flatten()
+            .filter(|k| k != &scope_id)
+            .count();
+        write_takeover_subkey(&hkcu, &od_key, &scope_id, root, existing_count)?;
+        return Ok(());
+    }
+
     let (provider_key, _) = hkcu.create_subkey(BETTERDRIVE_PROVIDER_KEY)?;
     provider_key.set_value("Handler", &BETTERDRIVE_HANDLER_CLSID)?;
     provider_key.set_value("HashAlgorithm", &"SHA512")?;
@@ -268,6 +486,23 @@ fn register_root_in_registry(root: &RootConfig) -> Result<(), OfficeError> {
 fn unregister_root_from_registry(root_key: &str) -> Result<(), OfficeError> {
     let hkcu = RegKey::predef(HKEY_CURRENT_USER);
     cleanup_legacy_onedrive_entries(&hkcu);
+    if is_office_takeover_enabled(&hkcu) {
+        let scope_id = hex_scope_id(root_key);
+        if let Ok(od) = hkcu.open_subkey_with_flags(LEGACY_ONEDRIVE_PROVIDER_KEY, KEY_READ | KEY_WRITE) {
+            if let Ok(sub) = od.open_subkey_with_flags(&scope_id, KEY_READ) {
+                if let Ok(mp) = sub.get_value::<String, _>("MountPoint") {
+                    if let Ok(tenants) = hkcu.open_subkey_with_flags(ONEDRIVE_BUSINESS1_TENANTS_KEY, KEY_WRITE) {
+                        let _ = tenants.delete_value(&mp);
+                    }
+                }
+                drop(sub);
+                let _ = od.delete_subkey_all(&scope_id);
+            }
+        }
+        if let Ok(sc) = hkcu.open_subkey_with_flags(ONEDRIVE_BUSINESS1_SCOPE_KEY, KEY_WRITE) {
+            let _ = sc.delete_value(&scope_id);
+        }
+    }
     let Ok(provider_key) = hkcu.open_subkey_with_flags(BETTERDRIVE_PROVIDER_KEY, KEY_READ | KEY_WRITE) else {
         return Ok(());
     };
@@ -286,35 +521,49 @@ fn unregister_root_from_registry(root_key: &str) -> Result<(), OfficeError> {
 /// Loads all currently registered BetterDrive roots from HKCU into an [`OfficeCore`].
 /// Fast (<0.2 ms), strictly offline, and automatically reflects newly mounted accounts.
 fn load_registered_core() -> OfficeCore {
+    load_registered_core_with_alg(None)
+}
+
+fn load_registered_core_with_alg(forced_alg: Option<crate::office_integration::core::HashAlgorithm>) -> OfficeCore {
     let core = OfficeCore::new();
     let hkcu = RegKey::predef(HKEY_CURRENT_USER);
-    let Ok(provider_key) = hkcu.open_subkey_with_flags(BETTERDRIVE_PROVIDER_KEY, KEY_READ) else {
-        return core;
-    };
-    let configured_alg = provider_key
-        .get_value::<String, _>("HashAlgorithm")
-        .ok()
-        .map(|s| crate::office_integration::core::HashAlgorithm::from_name(&s))
-        .filter(|a| *a != crate::office_integration::core::HashAlgorithm::Unknown)
-        .unwrap_or(crate::office_integration::core::HashAlgorithm::Sha512);
-    for name in provider_key.enum_keys().flatten() {
-        let Ok(sub) = provider_key.open_subkey_with_flags(&name, KEY_READ) else {
+    for (provider_path, default_alg) in [
+        (BETTERDRIVE_PROVIDER_KEY, crate::office_integration::core::HashAlgorithm::Sha512),
+        (
+            LEGACY_ONEDRIVE_PROVIDER_KEY,
+            crate::office_integration::core::HashAlgorithm::QuickXorHash,
+        ),
+    ] {
+        let Ok(provider_key) = hkcu.open_subkey_with_flags(provider_path, KEY_READ) else {
             continue;
         };
-        let Ok(mount) = sub.get_value::<String, _>("MountPoint") else {
-            continue;
-        };
-        let Ok(data_dir) = sub.get_value::<String, _>(DATA_DIR_VALUE) else {
-            continue;
-        };
-        if let Some(mut cfg) = RootConfig::from_data_dir(Path::new(&data_dir), PathBuf::from(&mount)) {
-            if let Ok(ns) = sub.get_value::<String, _>("UrlNamespace") {
-                if !ns.is_empty() {
-                    cfg.url_namespace = Some(ns);
+        let effective_alg = forced_alg.clone().unwrap_or_else(|| {
+            provider_key
+                .get_value::<String, _>("HashAlgorithm")
+                .ok()
+                .map(|s| crate::office_integration::core::HashAlgorithm::from_name(&s))
+                .filter(|a| *a != crate::office_integration::core::HashAlgorithm::Unknown)
+                .unwrap_or(default_alg)
+        });
+        for name in provider_key.enum_keys().flatten() {
+            let Ok(sub) = provider_key.open_subkey_with_flags(&name, KEY_READ) else {
+                continue;
+            };
+            let Ok(mount) = sub.get_value::<String, _>("MountPoint") else {
+                continue;
+            };
+            let Ok(data_dir) = sub.get_value::<String, _>(DATA_DIR_VALUE) else {
+                continue;
+            };
+            if let Some(mut cfg) = RootConfig::from_data_dir(Path::new(&data_dir), PathBuf::from(&mount)) {
+                if let Ok(ns) = sub.get_value::<String, _>("UrlNamespace") {
+                    if !ns.is_empty() {
+                        cfg.url_namespace = Some(ns);
+                    }
                 }
+                cfg.hash_algorithm = effective_alg.clone();
+                core.register_root(cfg);
             }
-            cfg.hash_algorithm = configured_alg.clone();
-            core.register_root(cfg);
         }
     }
     core
@@ -448,6 +697,7 @@ impl PROPVARIANT {
 }
 
 const CLSID_BETTERDRIVE_HANDLER: GUID = GUID::from_u128(0xB3773D1E_0FF1_4C0A_9A01_BE77E2D21FE0);
+const CLSID_ONEDRIVE_FILECOAUTH: GUID = GUID::from_u128(0x71DCE5D6_4B57_496B_AC21_CD5B54EB93FD);
 const CLSID_IN_MEMORY_PROPERTY_STORE_MARSHAL_BY_VALUE: GUID =
     GUID::from_u128(0xD4CA0E2D_6DA7_4B75_A97C_5F306F0EAEDC);
 const IID_IUNKNOWN: GUID = GUID::from_u128(0x00000000_0000_0000_C000_000000000046);
@@ -734,6 +984,9 @@ unsafe extern "system" fn ph_save_properties(_this: *mut c_void, _store: *mut c_
 struct StorageProviderHandlerObj {
     vtbl: *const IStorageProviderHandlerVtbl,
     refs: AtomicU32,
+    /// `true` when instantiated via OneDrive's first-party FileCoAuth CLSID
+    /// (`{71DCE5D6-...}`), which uses raw 20-byte `QuickXorHash`.
+    onedrive_mode: bool,
 }
 
 static HANDLER_VTBL: IStorageProviderHandlerVtbl = IStorageProviderHandlerVtbl {
@@ -748,12 +1001,13 @@ static HANDLER_VTBL: IStorageProviderHandlerVtbl = IStorageProviderHandlerVtbl {
 };
 
 impl StorageProviderHandlerObj {
-    fn into_raw() -> *mut c_void {
+    fn into_raw(onedrive_mode: bool) -> *mut c_void {
         ACTIVE_OBJECTS.fetch_add(1, Ordering::Relaxed);
         touch_activity();
         Box::into_raw(Box::new(Self {
             vtbl: &HANDLER_VTBL,
             refs: AtomicU32::new(1),
+            onedrive_mode,
         }))
         .cast()
     }
@@ -800,7 +1054,7 @@ unsafe extern "system" fn h_release(this: *mut c_void) -> u32 {
 }
 
 unsafe extern "system" fn h_from_path(
-    _this: *mut c_void,
+    this: *mut c_void,
     path: *const u16,
     pp_handler: *mut *mut c_void,
 ) -> i32 {
@@ -812,30 +1066,36 @@ unsafe extern "system" fn h_from_path(
     let Some(path_str) = from_lpcwstr(path) else {
         return E_POINTER;
     };
+    let obj = &*(this as *const StorageProviderHandlerObj);
     let local = Path::new(&path_str);
-    let core = load_registered_core();
+    let core = if obj.onedrive_mode {
+        load_registered_core_with_alg(Some(crate::office_integration::core::HashAlgorithm::QuickXorHash))
+    } else {
+        load_registered_core()
+    };
+    let tag = if obj.onedrive_mode { "OneDriveCLSID" } else { "BetterDriveCLSID" };
     match core.props_for_path(local) {
         Ok(Some(props)) => {
-            com_log(&format!("FromPath(\"{path_str}\") => S_OK uri=\"{}\"", props.remote_uri));
+            com_log(&format!("[{tag}] FromPath(\"{path_str}\") => S_OK uri=\"{}\"", props.remote_uri));
             *pp_handler = PropertyHandlerObj::into_raw(props);
             S_OK
         }
         Ok(None) => {
             com_log(&format!(
-                "FromPath(\"{path_str}\") => NOT_FOUND (matched_root={})",
+                "[{tag}] FromPath(\"{path_str}\") => NOT_FOUND (matched_root={})",
                 core.match_root(local).is_some()
             ));
             HRESULT_FILE_NOT_FOUND
         }
         Err(e) => {
-            com_log(&format!("FromPath(\"{path_str}\") => ERR {e}"));
+            com_log(&format!("[{tag}] FromPath(\"{path_str}\") => ERR {e}"));
             HRESULT_FILE_NOT_FOUND
         }
     }
 }
 
 unsafe extern "system" fn h_from_uri(
-    _this: *mut c_void,
+    this: *mut c_void,
     uri: *const u16,
     pp_handler: *mut *mut c_void,
 ) -> i32 {
@@ -847,19 +1107,25 @@ unsafe extern "system" fn h_from_uri(
     let Some(uri_str) = from_lpcwstr(uri) else {
         return E_POINTER;
     };
-    let core = load_registered_core();
+    let obj = &*(this as *const StorageProviderHandlerObj);
+    let core = if obj.onedrive_mode {
+        load_registered_core_with_alg(Some(crate::office_integration::core::HashAlgorithm::QuickXorHash))
+    } else {
+        load_registered_core()
+    };
+    let tag = if obj.onedrive_mode { "OneDriveCLSID" } else { "BetterDriveCLSID" };
     match core.props_for_uri(&uri_str) {
         Ok(Some(props)) => {
-            com_log(&format!("FromUri(\"{uri_str}\") => S_OK"));
+            com_log(&format!("[{tag}] FromUri(\"{uri_str}\") => S_OK"));
             *pp_handler = PropertyHandlerObj::into_raw(props);
             S_OK
         }
         Ok(None) => {
-            com_log(&format!("FromUri(\"{uri_str}\") => NOT_FOUND"));
+            com_log(&format!("[{tag}] FromUri(\"{uri_str}\") => NOT_FOUND"));
             HRESULT_FILE_NOT_FOUND
         }
         Err(e) => {
-            com_log(&format!("FromUri(\"{uri_str}\") => ERR {e}"));
+            com_log(&format!("[{tag}] FromUri(\"{uri_str}\") => ERR {e}"));
             HRESULT_FILE_NOT_FOUND
         }
     }
@@ -886,6 +1152,7 @@ unsafe extern "system" fn h_from_file_id(
 struct ClassFactoryObj {
     vtbl: *const IClassFactoryVtbl,
     refs: AtomicU32,
+    onedrive_mode: bool,
 }
 
 static CLASS_FACTORY_VTBL: IClassFactoryVtbl = IClassFactoryVtbl {
@@ -936,7 +1203,7 @@ unsafe extern "system" fn cf_release(this: *mut c_void) -> u32 {
 }
 
 unsafe extern "system" fn cf_create_instance(
-    _this: *mut c_void,
+    this: *mut c_void,
     outer: *mut c_void,
     riid: *const GUID,
     ppv: *mut *mut c_void,
@@ -948,7 +1215,8 @@ unsafe extern "system" fn cf_create_instance(
     if !outer.is_null() {
         return CLASS_E_NOAGGREGATION;
     }
-    let handler = StorageProviderHandlerObj::into_raw();
+    let cf = &*(this as *const ClassFactoryObj);
+    let handler = StorageProviderHandlerObj::into_raw(cf.onedrive_mode);
     let hr = h_query_interface(handler, riid, ppv);
     h_release(handler);
     hr
@@ -977,20 +1245,37 @@ pub fn run_com_server() {
             com_log(&format!("CoInitializeEx failed hr=0x{:08x}", hr as u32));
             return;
         }
-        let factory = Box::into_raw(Box::new(ClassFactoryObj {
+        let bd_factory = Box::into_raw(Box::new(ClassFactoryObj {
             vtbl: &CLASS_FACTORY_VTBL,
             refs: AtomicU32::new(1),
+            onedrive_mode: false,
         }));
-        let mut cookie = 0u32;
-        let reg = CoRegisterClassObject(
+        let od_factory = Box::into_raw(Box::new(ClassFactoryObj {
+            vtbl: &CLASS_FACTORY_VTBL,
+            refs: AtomicU32::new(1),
+            onedrive_mode: true,
+        }));
+        let mut bd_cookie = 0u32;
+        let mut od_cookie = 0u32;
+        let reg_bd = CoRegisterClassObject(
             &CLSID_BETTERDRIVE_HANDLER,
-            factory.cast(),
+            bd_factory.cast(),
             CLSCTX_LOCAL_SERVER,
             REGCLS_MULTIPLEUSE,
-            &mut cookie,
+            &mut bd_cookie,
         );
-        com_log(&format!("CoRegisterClassObject hr=0x{:08x} cookie={cookie}", reg as u32));
-        if reg >= 0 {
+        let reg_od = CoRegisterClassObject(
+            &CLSID_ONEDRIVE_FILECOAUTH,
+            od_factory.cast(),
+            CLSCTX_LOCAL_SERVER,
+            REGCLS_MULTIPLEUSE,
+            &mut od_cookie,
+        );
+        com_log(&format!(
+            "CoRegisterClassObject bd=0x{:08x}({bd_cookie}) od=0x{:08x}({od_cookie})",
+            reg_bd as u32, reg_od as u32
+        ));
+        if reg_bd >= 0 || reg_od >= 0 {
             loop {
                 std::thread::sleep(Duration::from_millis(500));
                 if ACTIVE_OBJECTS.load(Ordering::Acquire) == 0
@@ -999,9 +1284,15 @@ pub fn run_com_server() {
                     break;
                 }
             }
-            let _ = CoRevokeClassObject(cookie);
+            if reg_bd >= 0 {
+                let _ = CoRevokeClassObject(bd_cookie);
+            }
+            if reg_od >= 0 {
+                let _ = CoRevokeClassObject(od_cookie);
+            }
         }
-        cf_release(factory.cast());
+        cf_release(bd_factory.cast());
+        cf_release(od_factory.cast());
         CoUninitialize();
         com_log("COM server exiting (idle)");
     }

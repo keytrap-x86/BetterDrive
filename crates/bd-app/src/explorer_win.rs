@@ -19,6 +19,10 @@ use winreg::RegKey;
 
 static REFRESH_LOCK: Mutex<()> = Mutex::new(());
 
+/// Passed to a helper copy of the app with the path of an Office document:
+/// open it directly in desktop Word/Excel/PowerPoint via the Office URI scheme
+/// (`ms-word:` / `ms-excel:` / `ms-powerpoint:`) so native AutoSave & co-authoring turn on.
+pub const OPEN_OFFICE_FLAG: &str = "--open-office";
 /// Passed to a helper copy of the app with the path of an item: open the
 /// OneDrive / SharePoint share dialog for that item.
 pub const SHARE_FLAG: &str = "--share";
@@ -41,45 +45,58 @@ const CLASSES: [&str; 2] = ["*", "Directory"];
 struct Verb {
     key: &'static str,
     flag: &'static str,
-    /// Negative Win32 resource ID embedded in the executable by `build.rs`.
+    /// Negative Win32 resource ID embedded in the executable by `build.rs` (`0` = app icon).
     icon_id: i32,
     /// Version history applies to files, not folders.
     files_only: bool,
+    /// Restricts the verb to Microsoft Office document extensions.
+    office_only: bool,
 }
 
 /// Ordered alphabetically by registry subkey so Explorer renders them in the
-/// exact OneDrive menu order: Share, Copy link, Manage access, View online,
-/// Version history.
-const VERBS: [Verb; 5] = [
+/// exact OneDrive menu order (with Open with AutoSave at the top for Office docs).
+const VERBS: [Verb; 6] = [
+    Verb {
+        key: "BetterDrive.0.OpenOffice",
+        flag: OPEN_OFFICE_FLAG,
+        icon_id: 0,
+        files_only: true,
+        office_only: true,
+    },
     Verb {
         key: "BetterDrive.1.Share",
         flag: SHARE_FLAG,
         icon_id: -3,
         files_only: false,
+        office_only: false,
     },
     Verb {
         key: "BetterDrive.2.CopyLink",
         flag: COPY_LINK_FLAG,
         icon_id: -4,
         files_only: false,
+        office_only: false,
     },
     Verb {
         key: "BetterDrive.3.ManageAccess",
         flag: MANAGE_ACCESS_FLAG,
         icon_id: -5,
         files_only: false,
+        office_only: false,
     },
     Verb {
         key: "BetterDrive.4.ViewOnline",
         flag: VIEW_ONLINE_FLAG,
         icon_id: -6,
         files_only: false,
+        office_only: false,
     },
     Verb {
         key: "BetterDrive.5.VersionHistory",
         flag: VERSION_HISTORY_FLAG,
         icon_id: -7,
         files_only: true,
+        office_only: false,
     },
 ];
 
@@ -138,7 +155,11 @@ pub fn refresh() {
         .map(|folder| format!(r#"System.ItemPathDisplay:~<"{}\""#, folder.display()))
         .collect::<Vec<_>>()
         .join(" OR ");
+    let inside_office = format!(
+        r#"({inside}) AND (System.FileExtension:=".docx" OR System.FileExtension:=".docm" OR System.FileExtension:=".xlsx" OR System.FileExtension:=".xlsm" OR System.FileExtension:=".xlsb" OR System.FileExtension:=".pptx" OR System.FileExtension:=".pptm")"#
+    );
     let labels = [
+        t!("item.open_office"),
         t!("item.share"),
         t!("item.copy_link"),
         t!("item.manage_access"),
@@ -156,7 +177,8 @@ pub fn refresh() {
             };
             let _ = key.set_value("MUIVerb", &label.to_string());
             let _ = key.set_value("Icon", &format!("{exe},{}", verb.icon_id));
-            let _ = key.set_value("AppliesTo", &inside);
+            let applies = if verb.office_only { &inside_office } else { &inside };
+            let _ = key.set_value("AppliesTo", applies);
             if let Ok((command, _)) = key.create_subkey("command") {
                 let _ = command.set_value("", &format!(r#""{exe}" {} "%1""#, verb.flag));
             }
@@ -202,6 +224,13 @@ fn strip_prefix_ci(item: &Path, folder: &Path) -> Option<std::path::PathBuf> {
 }
 
 fn act(flag: &str, item: &Path) -> Result<Option<String>, String> {
+    if flag == OPEN_OFFICE_FLAG {
+        // Fast offline path via `state.db` + `UrlNamespace`, falling back to Graph `web_url`.
+        if let Some(office_uri) = bd_ffi::office_integration::windows::office_open_uri_for_path(item) {
+            open_url_shell(&office_uri)?;
+            return Ok(None);
+        }
+    }
     // The account whose folder holds the item (case-insensitive on Windows).
     let (data_dir, inside) = accounts()
         .into_iter()
@@ -209,6 +238,25 @@ fn act(flag: &str, item: &Path) -> Result<Option<String>, String> {
         .ok_or_else(|| t!("error.folder_unavailable").into_owned())?;
     let path = inside.to_string_lossy().replace('\\', "/");
     let bridge = bd_ffi::Bridge::open(&data_dir).map_err(|e| e.to_string())?;
+    if flag == OPEN_OFFICE_FLAG {
+        let reply: serde_json::Value =
+            serde_json::from_str(&bridge.call(&json!({ "op": "web_url", "path": path }).to_string()))
+                .map_err(|e| e.to_string())?;
+        let url = reply["ok"]["url"]
+            .as_str()
+            .filter(|u| u.starts_with("https://"))
+            .ok_or_else(|| {
+                reply["error"]
+                    .as_str()
+                    .unwrap_or("no answer from OneDrive")
+                    .to_owned()
+            })?;
+        let name = item.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+        let target = bd_ffi::office_integration::core::build_office_open_uri(url, name)
+            .unwrap_or_else(|| url.to_owned());
+        open_url_shell(&target)?;
+        return Ok(None);
+    }
     if flag == COPY_LINK_FLAG {
         let reply: serde_json::Value =
             serde_json::from_str(&bridge.call(&json!({ "op": "share_link", "path": path }).to_string()))

@@ -3,6 +3,16 @@
 What changed in each version of BetterDrive. The release notes on GitHub are
 taken from this file.
 
+## [0.3.18]
+
+### Added
+- **Open with AutoSave (*Ouvrir avec enregistrement auto*) in Windows Explorer**:
+  - Adds a dedicated right-click action for Office documents (`.docx`, `.docm`, `.xlsx`, `.xlsm`, `.xlsb`, `.pptx`, `.pptm`) inside BetterDrive folders that launches desktop Word, Excel, or PowerPoint directly via the native Microsoft Office URI scheme (`ms-word:`, `ms-excel:`, `ms-powerpoint:`) with AutoSave and real-time co-authoring enabled.
+  - Resolves SharePoint/OneDrive URLs offline from `state.db` with an automatic Graph API fallback.
+- **Experimental reversible Windows double-click AutoSave hook (`--office-takeover-on` / `--office-takeover-off`)**:
+  - Opt-in CLI command that registers BetterDrive's roots under `Providers\OneDrive` and overrides OneDrive's `FileCoAuth` COM CLSID (`{71DCE5D6-4B57-496B-AC21-CD5B54EB93FD}`) strictly per-user under `HKCU` (leaving `HKLM` untouched), serving both `BetterDrive` and `OneDrive` class factories from `--office-com-server`.
+  - Instant, clean rollback via `--office-takeover-off`, restoring official OneDrive's `FileCoAuth.exe` and BetterDrive's isolated `Providers\BetterDrive` hive.
+
 ## [0.3.17]
 
 ### Fixed

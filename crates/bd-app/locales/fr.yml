@@ -373,6 +373,7 @@ activity:
   refused: "Non envoyé, refusé"
 item:
   open: "Ouvrir"
+  open_office: "Ouvrir avec enregistrement auto"
   reveal: "Afficher dans %{app}"
   copy_path: "Copier le chemin"
   share: "Partager"
