@@ -795,6 +795,7 @@ async fn serve(
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| config.folder.display().to_string());
     let Prepared {
+        #[cfg_attr(target_os = "linux", allow(unused_variables))]
         drive,
         mounted,
         mut updates,

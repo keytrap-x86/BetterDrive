@@ -432,10 +432,10 @@ impl Host for LinuxHost {
         };
 
         // 1. Stop any active FUSE mount on this account and stop the old Linux `onedrive` service/process.
-        if let Ok(mut guard) = self.engine.lock()
-            && let Some(engine) = guard.take()
-        {
-            engine.stop();
+        if let Ok(mut guard) = self.engine.lock() {
+            if let Some(engine) = guard.take() {
+                engine.stop();
+            }
         }
         crate::onedrive_linux::stop(&self.data_dir)?;
 
@@ -515,36 +515,41 @@ impl Host for LinuxHost {
     fn revert_onedrive_takeover(&self) -> Result<(), String> {
         let rec = crate::onedrive_linux::load_takeover_record(&self.data_dir);
         self.set_folder(false)?;
-        if let Some(rec) = rec
-            && rec.backup.is_dir()
-        {
-            // Wait briefly for lazy FUSE unmount (`fusermount3 -u -z`) to release the mountpoint
-            // before removing it and moving the backup back — NEVER restart `onedrive` on an empty folder.
-            let mut removed = !rec.folder.exists();
-            for _ in 0..30 {
-                if removed {
-                    break;
-                }
-                match std::fs::remove_dir(&rec.folder) {
-                    Ok(()) => {
-                        removed = true;
+        if let Some(rec) = rec {
+            if rec.backup.is_dir() {
+                // Wait briefly for lazy FUSE unmount (`fusermount3 -u -z`) to release the mountpoint
+                // before removing it and moving the backup back — NEVER restart `onedrive` on an empty folder.
+                let mut removed = !rec.folder.exists();
+                for _ in 0..30 {
+                    if removed {
                         break;
                     }
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                        removed = true;
-                        break;
+                    match std::fs::remove_dir(&rec.folder) {
+                        Ok(()) => {
+                            removed = true;
+                            break;
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                            removed = true;
+                            break;
+                        }
+                        Err(_) => std::thread::sleep(std::time::Duration::from_millis(100)),
                     }
-                    Err(_) => std::thread::sleep(std::time::Duration::from_millis(100)),
                 }
+                if !removed {
+                    return Err(format!(
+                        "could not remove mount directory {} (still busy); close terminals/files using it and retry",
+                        rec.folder.display()
+                    ));
+                }
+                std::fs::rename(&rec.backup, &rec.folder).map_err(|e| {
+                    format!(
+                        "could not restore {} from backup {}: {e}",
+                        rec.folder.display(),
+                        rec.backup.display()
+                    )
+                })?;
             }
-            if !removed {
-                return Err(format!(
-                    "could not remove mount directory {} (still busy); close terminals/files using it and retry",
-                    rec.folder.display()
-                ));
-            }
-            std::fs::rename(&rec.backup, &rec.folder)
-                .map_err(|e| format!("could not restore {} from backup {}: {e}", rec.folder.display(), rec.backup.display()))?;
         }
         if let Some(home) = dirs::home_dir() {
             let default_folder = bd_mount::reset_folder_location(&self.data_dir, &home);
@@ -828,10 +833,10 @@ fn copy_unsynced_dir(
         if !should_copy {
             continue;
         }
-        if let Some(parent) = dst_path.parent()
-            && std::fs::create_dir_all(parent).is_err()
-        {
-            continue;
+        if let Some(parent) = dst_path.parent() {
+            if std::fs::create_dir_all(parent).is_err() {
+                continue;
+            }
         }
         if std::fs::copy(&src_path, &dst_path).is_ok() {
             copied += 1;

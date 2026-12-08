@@ -108,11 +108,14 @@ fn is_enabled(unit: &str) -> bool {
 /// All matching user systemd units for the Linux `onedrive` client that are enabled or active.
 fn units() -> Vec<(String, bool, bool)> {
     let mut candidates = vec!["onedrive.service".to_owned()];
-    if let Ok(user) = std::env::var("USER")
-        && !user.is_empty()
-        && user.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
-    {
-        candidates.push(format!("onedrive@{user}.service"));
+    if let Ok(user) = std::env::var("USER") {
+        if !user.is_empty()
+            && user
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+        {
+            candidates.push(format!("onedrive@{user}.service"));
+        }
     }
     let mut found = Vec::new();
     for candidate in candidates {
