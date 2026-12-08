@@ -4,7 +4,8 @@
 use std::ffi::{c_char, c_void, CStr, CString};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::time::Duration;
 
 use rust_i18n::t;
 
@@ -30,6 +31,7 @@ extern "C" {
     fn bd_host_check_updates();
     fn bd_host_login_item(action: i32) -> i32;
     fn bd_host_launched_at_login() -> i32;
+    fn bd_host_request_quit_all();
     fn bd_host_window_visible(visible: i32);
     fn bd_host_menu(summary: *const c_char, alert: i32);
     fn bd_host_menu_labels(
@@ -67,6 +69,12 @@ extern "C" {
 
 pub(crate) fn launched_at_login() -> bool {
     unsafe { bd_host_launched_at_login() != 0 }
+}
+
+/// True when this macOS process was spawned on demand (`--ui-window`) by the
+/// resident menu-bar host process to display the GPUI window.
+pub(crate) fn is_ui_child() -> bool {
+    std::env::var_os("BD_UI_CHILD").is_some() || std::env::args().any(|a| a == "--ui-window")
 }
 
 /// Takes ownership of a string Swift allocated with `strdup`, and frees it.
@@ -356,13 +364,51 @@ impl Host for MacHost {
     }
 
     // macOS keeps OneDrive's settings out of reach of other apps: only its
-    // presence is known, and only quitting it is possible.
+    // presence and CloudStorage domains are inspectable, and Apple's fileproviderd
+    // forbids third-party in-place takeover of `~/Library/CloudStorage/OneDrive-*`.
     fn find_onedrive(&self) -> Option<OneDriveFound> {
         let state = unsafe { bd_host_onedrive(0) };
-        (state & 1 != 0).then(|| OneDriveFound {
+        if state & 1 == 0 {
+            return None;
+        }
+        let mut found = OneDriveFound {
             running: state & 2 != 0,
             ..OneDriveFound::default()
-        })
+        };
+        if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+            let cloud = home.join("Library/CloudStorage");
+            if let Ok(entries) = std::fs::read_dir(&cloud) {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    let Some(suffix) = name.strip_prefix("OneDrive-") else {
+                        continue;
+                    };
+                    if !path.is_dir() {
+                        continue;
+                    }
+                    let kind = if suffix.eq_ignore_ascii_case("Personal") || suffix.eq_ignore_ascii_case("Personnel") {
+                        crate::host::DetectedDriveKind::Personal
+                    } else if suffix.to_ascii_lowercase().starts_with("sharedlibraries-") {
+                        crate::host::DetectedDriveKind::SharePointLibrary
+                    } else {
+                        crate::host::DetectedDriveKind::Business
+                    };
+                    found.folders.push(path.clone());
+                    found.drives.push(crate::host::DetectedDrive {
+                        kind: Some(kind),
+                        label: name,
+                        folder: path,
+                        can_take_over_in_place: false,
+                        warnings: vec![rust_i18n::t!("wizard.warn_macos_isolated").into_owned()],
+                        ..crate::host::DetectedDrive::default()
+                    });
+                }
+                found.drives.sort_by(|a, b| a.label.cmp(&b.label));
+                found.folders.sort();
+            }
+        }
+        Some(found)
     }
     fn stop_onedrive(&self) -> Result<(), String> {
         let marker = self.data_dir()?.join(STOPPED_FILE);
@@ -456,6 +502,14 @@ impl Host for MacHost {
             unsafe { bd_host_ready() }
         }
     }
+    fn quit_on_close(&self) -> bool {
+        is_ui_child()
+    }
+    fn request_quit_all(&self) {
+        if is_ui_child() {
+            unsafe { bd_host_request_quit_all() }
+        }
+    }
 }
 
 /// Runs the app; returns only when it quits. Call from the main thread.
@@ -464,13 +518,301 @@ pub extern "C" fn bd_app_main() {
     crate::run(Arc::new(MacHost::primary()), false);
 }
 
-/// Command from the menu bar: 0 = show the window, 1 = refresh, 2 = open folder.
+/// Command from the menu bar: 0 = show the window, 1 = refresh, 2 = open folder, 3 = quit.
 #[no_mangle]
 pub extern "C" fn bd_app_command(command: i32) {
     match command {
         0 => crate::send(crate::Command::ShowWindow),
         1 => crate::send(crate::Command::Refresh),
         2 => crate::send(crate::Command::OpenFolder),
+        3 => crate::send(crate::Command::Quit),
         _ => {}
+    }
+}
+
+// ---- Lightweight zero-GPUI background sync daemon (resident macOS menu-bar host) ----
+
+struct DaemonState {
+    ui_open: bool,
+    force_refresh: bool,
+    stop: bool,
+}
+
+struct DaemonHandle {
+    control: Arc<(Mutex<DaemonState>, Condvar)>,
+    thread: Mutex<Option<std::thread::JoinHandle<()>>>,
+}
+
+static DAEMON: OnceLock<DaemonHandle> = OnceLock::new();
+
+fn push_daemon_menu_labels() {
+    let show = c_string(&t!("menu.show"));
+    let folder = c_string(&t!("menu.folder"));
+    let refresh = c_string(&t!("menu.refresh"));
+    let updates = c_string(&t!("menu.updates"));
+    let quit = c_string(&t!("menu.quit"));
+    unsafe {
+        bd_host_menu_labels(
+            show.as_ptr(),
+            folder.as_ptr(),
+            refresh.as_ptr(),
+            updates.as_ptr(),
+            quit.as_ptr(),
+        );
+    }
+}
+
+fn push_daemon_menu(summary: &str, alert: bool) {
+    let summary = c_string(summary);
+    unsafe { bd_host_menu(summary.as_ptr(), alert as i32) };
+}
+
+fn daemon_loop(control: Arc<(Mutex<DaemonState>, Condvar)>) {
+    let Some(root) = take(unsafe { bd_host_data_dir() }).map(PathBuf::from) else {
+        return;
+    };
+    bd_activity::open(&root);
+
+    let mut bridges: Vec<(PathBuf, String, bd_ffi::Bridge, usize)> = Vec::new();
+    let mut last_sync: Option<String> = None;
+    let mut idle_ticks: u32 = 0;
+
+    let reload_locale_and_labels = |root: &Path| {
+        let settings = crate::settings::Settings::load(root).with_overrides();
+        rust_i18n::set_locale(settings.language.code());
+        push_daemon_menu_labels();
+        settings
+    };
+
+    let mut settings = reload_locale_and_labels(&root);
+
+    loop {
+        // Wait while the on-demand GPUI window process is active so only one process
+        // holds SQLite bridges and runs periodic delta refreshes.
+        let force_refresh = {
+            let (lock, cv) = &*control;
+            let mut st = lock.lock().unwrap_or_else(|p| p.into_inner());
+            if st.stop {
+                break;
+            }
+            if st.ui_open {
+                if !bridges.is_empty() {
+                    bridges.clear();
+                    crate::reclaim_os_memory();
+                }
+                while st.ui_open && !st.stop {
+                    st = cv.wait(st).unwrap_or_else(|p| p.into_inner());
+                }
+                if st.stop {
+                    break;
+                }
+                // UI child just exited: reload settings, language, labels, and accounts.
+                settings = reload_locale_and_labels(&root);
+            }
+            let force = st.force_refresh;
+            st.force_refresh = false;
+            force
+        };
+
+        // Reconcile signed-in account profiles with open bridges.
+        let active_dirs: Vec<PathBuf> = bd_ffi::profiles::all(&root)
+            .into_iter()
+            .filter(|dir| bd_ffi::library::token_path(dir).exists())
+            .collect();
+        bridges.retain(|(dir, _, _, _)| active_dirs.contains(dir));
+        for dir in &active_dirs {
+            if !bridges.iter().any(|(d, _, _, _)| d == dir) {
+                if let Ok(bridge) = bd_ffi::Bridge::open(dir) {
+                    let domain = domain_id_for(dir);
+                    let refusal_count = serde_json::from_str::<serde_json::Value>(
+                        &bridge.call(r#"{"op":"refusals"}"#),
+                    )
+                    .ok()
+                    .and_then(|v| v["ok"].as_array().map(|a| a.len()))
+                    .unwrap_or(0);
+                    bridges.push((dir.clone(), domain, bridge, refusal_count));
+                }
+            }
+        }
+
+        let mut any_paused = false;
+        let mut all_paused = !bridges.is_empty();
+        let mut any_alert = false;
+        let mut any_error: Option<String> = None;
+        let mut did_work = false;
+
+        if bridges.is_empty() {
+            push_daemon_menu(&t!("menu.not_connected"), false);
+        } else {
+            for (dir, domain, bridge, known_refusals) in &mut bridges {
+                let prefs = bd_ffi::prefs::Prefs::load(dir);
+                if prefs.paused {
+                    any_paused = true;
+                    continue;
+                }
+                all_paused = false;
+                let req = if force_refresh {
+                    r#"{"op":"refresh","min_interval":0}"#
+                } else {
+                    r#"{"op":"refresh","min_interval":8}"#
+                };
+                if let Ok(reply) = serde_json::from_str::<serde_json::Value>(&bridge.call(req)) {
+                    if let Some(ok) = reply.get("ok") {
+                        let skipped = ok["skipped"].as_bool().unwrap_or(false);
+                        if !skipped {
+                            did_work = true;
+                            let upserted = ok["upserted"].as_u64().unwrap_or(0);
+                            let deleted = ok["deleted"].as_u64().unwrap_or(0);
+                            if upserted > 0 || deleted > 0 {
+                                let dom_c = c_string(domain);
+                                unsafe { bd_host_signal(dom_c.as_ptr()) };
+                            }
+                            last_sync = Some(chrono::Local::now().format("%H:%M").to_string());
+                        }
+                    } else if let Some(err) = reply["error"].as_str() {
+                        any_alert = true;
+                        let code = reply["code"].as_str().unwrap_or_default();
+                        if code == "not_signed_in" {
+                            any_error = Some(t!("hero.session_expired").into_owned());
+                        } else if any_error.is_none() {
+                            any_error = Some(err.to_owned());
+                        }
+                    }
+                }
+                if let Ok(reply) = serde_json::from_str::<serde_json::Value>(
+                    &bridge.call(r#"{"op":"refusals"}"#),
+                ) {
+                    if let Some(list) = reply["ok"].as_array() {
+                        let count = list.len();
+                        if count > *known_refusals && settings.notify_refused {
+                            let title = c_string(&t!("notify.refused_title"));
+                            let body = c_string(&t!("refusals.title", count = count));
+                            unsafe { bd_host_notify(title.as_ptr(), body.as_ptr()) };
+                        }
+                        *known_refusals = count;
+                        if count > 0 {
+                            any_alert = true;
+                        }
+                    }
+                }
+                bridge.shrink_memory();
+            }
+
+            let live = bd_activity::live_snapshot();
+            let summary = if let Some(task) = live.running.first() {
+                if task.what.is_empty() {
+                    t!("status.reading").into_owned()
+                } else {
+                    let name = task.what.rsplit('/').next().unwrap_or(&task.what);
+                    t!("activity.summary", what = name).into_owned()
+                }
+            } else if let Some(err) = any_error {
+                err
+            } else if all_paused {
+                t!("menu.paused").into_owned()
+            } else if let Some(ref time) = last_sync {
+                t!("menu.up_to_date", time = time).into_owned()
+            } else if any_paused {
+                t!("menu.paused").into_owned()
+            } else {
+                t!("menu.connected").into_owned()
+            };
+            push_daemon_menu(&summary, any_alert);
+        }
+
+        idle_ticks = idle_ticks.wrapping_add(1);
+        if did_work || idle_ticks.is_multiple_of(6) {
+            crate::reclaim_os_memory();
+        }
+
+        // Sleep up to 10s (woken immediately by UI open/close, Refresh Now, or Quit).
+        let (lock, cv) = &*control;
+        let st = lock.lock().unwrap_or_else(|p| p.into_inner());
+        if st.stop {
+            break;
+        }
+        if !st.ui_open && !st.force_refresh {
+            let _ = cv.wait_timeout(st, Duration::from_secs(10));
+        }
+    }
+}
+
+/// Starts the lightweight zero-GPUI background sync daemon for the resident macOS host.
+#[no_mangle]
+pub extern "C" fn bd_app_daemon_start() {
+    let handle = DAEMON.get_or_init(|| DaemonHandle {
+        control: Arc::new((
+            Mutex::new(DaemonState {
+                ui_open: false,
+                force_refresh: false,
+                stop: false,
+            }),
+            Condvar::new(),
+        )),
+        thread: Mutex::new(None),
+    });
+    let mut slot = handle.thread.lock().unwrap_or_else(|p| p.into_inner());
+    if slot.is_some() {
+        return;
+    }
+    let control = handle.control.clone();
+    if let Ok(join) = std::thread::Builder::new()
+        .name("bd-mac-daemon".into())
+        .spawn(move || daemon_loop(control))
+    {
+        *slot = Some(join);
+    }
+}
+
+/// Pauses (when `open != 0`) or resumes (when `open == 0`) the background daemon
+/// while the on-demand GPUI window process is running.
+#[no_mangle]
+pub extern "C" fn bd_app_daemon_set_ui_open(open: i32) {
+    let Some(handle) = DAEMON.get() else { return };
+    let (lock, cv) = &*handle.control;
+    let mut st = lock.lock().unwrap_or_else(|p| p.into_inner());
+    st.ui_open = open != 0;
+    cv.notify_all();
+}
+
+/// Triggers an immediate background refresh across all accounts from the menu bar.
+#[no_mangle]
+pub extern "C" fn bd_app_daemon_refresh() {
+    let Some(handle) = DAEMON.get() else { return };
+    let (lock, cv) = &*handle.control;
+    let mut st = lock.lock().unwrap_or_else(|p| p.into_inner());
+    st.force_refresh = true;
+    cv.notify_all();
+}
+
+/// Saves a SharePoint "Sync" (`odopen://`) link for the UI process to open.
+#[no_mangle]
+pub extern "C" fn bd_app_daemon_leave_link(link: *const c_char) {
+    if link.is_null() {
+        return;
+    }
+    // SAFETY: Caller passes a valid null-terminated UTF-8 string from Swift.
+    let Ok(raw) = unsafe { CStr::from_ptr(link) }.to_str() else {
+        return;
+    };
+    if bd_ffi::library::is_link(raw) {
+        if let Some(root) = take(unsafe { bd_host_data_dir() }).map(PathBuf::from) {
+            bd_ffi::library::leave(&root, raw);
+        }
+    }
+}
+
+/// Stops the background daemon thread cleanly before the macOS host exits.
+#[no_mangle]
+pub extern "C" fn bd_app_daemon_stop() {
+    let Some(handle) = DAEMON.get() else { return };
+    {
+        let (lock, cv) = &*handle.control;
+        let mut st = lock.lock().unwrap_or_else(|p| p.into_inner());
+        st.stop = true;
+        cv.notify_all();
+    }
+    if let Some(join) = handle.thread.lock().unwrap_or_else(|p| p.into_inner()).take() {
+        let _ = join.join();
     }
 }

@@ -113,6 +113,53 @@ pub struct MigrationReport {
     pub skipped: Vec<(String, String)>,
 }
 
+/// Kind of synced drive discovered in an existing OneDrive installation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DetectedDriveKind {
+    Personal,
+    Business,
+    SharePointLibrary,
+}
+
+/// One existing OneDrive or SharePoint folder detected on this computer during
+/// migration pre-flight discovery.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DetectedDrive {
+    pub kind: Option<DetectedDriveKind>,
+    pub label: String,
+    pub email: Option<String>,
+    pub tenant_id: Option<String>,
+    pub cid: Option<String>,
+    pub web_url: Option<String>,
+    pub folder: PathBuf,
+    pub sync_root_id: Option<String>,
+    /// Files already completely resident on disk (adopted with zero re-download).
+    pub hydrated_files: u64,
+    pub hydrated_bytes: u64,
+    /// Online-only placeholders (never hydrated during audit).
+    pub dehydrated_files: u64,
+    /// Items marked "Always keep on this device" (preserved across takeover).
+    pub pinned_count: usize,
+    /// Hydrated placeholders or local files that appear modified / unsynced.
+    pub modified_local_count: u64,
+    pub personal_vault: bool,
+    pub office_locks: usize,
+    /// True when this drive can be taken over in-place at its exact existing path.
+    pub can_take_over_in_place: bool,
+    pub warnings: Vec<String>,
+}
+
+/// Summary returned after an in-place takeover of an existing OneDrive folder.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TakeoverSummary {
+    pub folder: PathBuf,
+    pub hydrated_kept_files: u64,
+    pub hydrated_kept_bytes: u64,
+    pub pins_restored: usize,
+    pub stubs_replaced: u64,
+    pub unsynced_copied: u64,
+}
+
 /// The official OneDrive app as found on this computer.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct OneDriveFound {
@@ -123,11 +170,17 @@ pub struct OneDriveFound {
     pub accounts: Vec<String>,
     /// Its folders on this computer.
     pub folders: Vec<PathBuf>,
+    /// Detailed per-drive inventory (Personal, Business, SharePoint libraries).
+    pub drives: Vec<DetectedDrive>,
     /// Desktop, Documents or Pictures kept inside its folder (names of the
     /// ones that are): they stay where they are and stop syncing with it.
     pub redirected: Vec<String>,
     /// Detailed profile folders currently kept inside OneDrive folders.
     pub redirected_folders: Vec<ProfileFolder>,
+    /// Enterprise HKLM Group Policy / Intune keys that may fight OneDrive disablement.
+    pub gpo_policies: Vec<String>,
+    /// Running desktop Office applications that may hold file locks in OneDrive folders.
+    pub open_office_apps: Vec<String>,
     /// Settings BetterDrive can take over. 0: no limit.
     pub download_limit_kbps: u64,
     pub upload_limit_kbps: u64,
@@ -288,6 +341,31 @@ pub trait Host: Send + Sync + 'static {
     fn restore_profile_folders(&self) -> Result<Vec<String>, String> {
         Err(rust_i18n::t!("error.not_on_this_system").into_owned())
     }
+    /// Can this system take over an existing OneDrive folder in-place (preserving
+    /// its exact path without deleting or unlinking)?
+    fn supports_in_place_takeover(&self) -> bool {
+        false
+    }
+    /// True when this account is currently serving a folder taken over in-place
+    /// from OneDrive (and can be cleanly reverted).
+    fn takeover_active(&self) -> bool {
+        false
+    }
+    /// Takes over `onedrive_folder` in-place: stops/disables OneDrive cleanly,
+    /// prepares the folder (unregistering OneDrive's sync root on Windows or
+    /// staging backup on Linux), adopts its exact path, and mounts BetterDrive there.
+    fn take_over_onedrive_folder(
+        &self,
+        _onedrive_folder: &std::path::Path,
+        _account_data_dir: &std::path::Path,
+    ) -> Result<TakeoverSummary, String> {
+        Err(rust_i18n::t!("error.not_on_this_system").into_owned())
+    }
+    /// Cleanly reverts an in-place takeover so the official OneDrive client can
+    /// resume managing the folder without placeholder conflicts.
+    fn revert_onedrive_takeover(&self) -> Result<(), String> {
+        Err(rust_i18n::t!("error.not_on_this_system").into_owned())
+    }
     /// Opens the OS Login Items settings screen when the user explicitly asks
     /// (macOS does not let an app disable another app's login item programmatically).
     fn open_login_items(&self) -> bool {
@@ -336,6 +414,9 @@ pub trait Host: Send + Sync + 'static {
     fn quit_on_close(&self) -> bool {
         false
     }
+    /// Called on an explicit user Quit (`Cmd+Q` / Quit menu) so an on-demand UI
+    /// child process can ask its resident menu-bar host to quit as well.
+    fn request_quit_all(&self) {}
 }
 
 /// Host with no system behind it: runs the window alone, for development.

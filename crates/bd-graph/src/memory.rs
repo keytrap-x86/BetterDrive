@@ -87,6 +87,7 @@ impl MemoryDrive {
             modified: None,
             package: n.package,
             shared: false,
+            checked_out_by: None,
         }
     }
 

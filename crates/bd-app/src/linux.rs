@@ -33,7 +33,6 @@ fn socket_path() -> PathBuf {
             std::env::temp_dir().join(format!("betterdrive-{suffix}"))
         });
     let _ = std::fs::create_dir_all(&dir);
-    #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
@@ -346,8 +345,9 @@ impl Host for LinuxHost {
     fn local_disk_usage(&self) -> Option<(u64, u64)> {
         let mut files = 0u64;
         let mut bytes = 0u64;
+        let folder_state = self.data_dir.join("folder");
         for subdir in ["contents", "aside"] {
-            let dir = self.data_dir.join(subdir);
+            let dir = folder_state.join(subdir);
             if dir.is_dir() {
                 let (f, b) = crate::host::dir_disk_usage(&dir);
                 files += f;
@@ -377,6 +377,186 @@ impl Host for LinuxHost {
     }
     fn onedrive_stopped(&self) -> bool {
         crate::onedrive_linux::stopped(&self.data_dir)
+    }
+    fn supports_in_place_takeover(&self) -> bool {
+        true
+    }
+    fn takeover_active(&self) -> bool {
+        crate::onedrive_linux::takeover_active(&self.data_dir)
+    }
+    fn take_over_onedrive_folder(
+        &self,
+        onedrive_folder: &std::path::Path,
+        account_data_dir: &std::path::Path,
+    ) -> Result<crate::host::TakeoverSummary, String> {
+        if !onedrive_folder.is_dir() {
+            return Err(t!("error.folder_place_invalid").into_owned());
+        }
+        let home = dirs::home_dir().ok_or_else(|| t!("error.no_data_dir").into_owned())?;
+        let canon_od = std::fs::canonicalize(onedrive_folder).map_err(|_| t!("error.folder_place_invalid").into_owned())?;
+        let canon_home = std::fs::canonicalize(&home).unwrap_or_else(|_| home.clone());
+        let canon_data = std::fs::canonicalize(&self.data_dir).unwrap_or_else(|_| self.data_dir.clone());
+        // Never allow renaming `$HOME`, `/`, or any directory containing/inside BetterDrive's own data dir.
+        if canon_od == canon_home
+            || canon_od.parent().is_none()
+            || canon_data.starts_with(&canon_od)
+            || canon_od.starts_with(&canon_data)
+        {
+            return Err(t!("error.folder_place_invalid").into_owned());
+        }
+
+        // Snapshot previous folder config so any failure restores everything cleanly.
+        let prev_place = std::fs::read(self.data_dir.join("folder-place")).ok();
+        let prev_name = std::fs::read(self.data_dir.join("folder-name")).ok();
+        let prev_folder = self.folder();
+        let restore_folder_config = || {
+            match &prev_place {
+                Some(b) => {
+                    let _ = std::fs::write(self.data_dir.join("folder-place"), b);
+                }
+                None => {
+                    let _ = std::fs::remove_file(self.data_dir.join("folder-place"));
+                }
+            }
+            match &prev_name {
+                Some(b) => {
+                    let _ = std::fs::write(self.data_dir.join("folder-name"), b);
+                }
+                None => {
+                    let _ = std::fs::remove_file(self.data_dir.join("folder-name"));
+                }
+            }
+            if let Ok(mut current) = self.folder.lock() {
+                *current = prev_folder.clone();
+            }
+        };
+
+        // 1. Stop any active FUSE mount on this account and stop the old Linux `onedrive` service/process.
+        if let Ok(mut guard) = self.engine.lock()
+            && let Some(engine) = guard.take()
+        {
+            engine.stop();
+        }
+        crate::onedrive_linux::stop(&self.data_dir)?;
+
+        // 2. Measure the existing directory, then move it safely aside to `<name>.onedrive-backup`
+        //    so FUSE mounts over a clean empty directory at the exact original path without hiding files.
+        let (files, _bytes) = crate::host::dir_disk_usage(onedrive_folder);
+        let parent = onedrive_folder
+            .parent()
+            .ok_or_else(|| t!("error.folder_place_invalid").into_owned())?;
+        let base_name = onedrive_folder
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| t!("error.folder_name_invalid").into_owned())?;
+        let mut backup = parent.join(format!("{base_name}.onedrive-backup"));
+        let mut suffix = 1u32;
+        while backup.symlink_metadata().is_ok() {
+            backup = parent.join(format!("{base_name}.onedrive-backup-{suffix}"));
+            suffix += 1;
+        }
+        if let Err(e) = std::fs::rename(onedrive_folder, &backup) {
+            let _ = crate::onedrive_linux::restore(&self.data_dir);
+            return Err(e.to_string());
+        }
+        if let Err(e) = std::fs::create_dir_all(onedrive_folder) {
+            let _ = std::fs::rename(&backup, onedrive_folder);
+            let _ = crate::onedrive_linux::restore(&self.data_dir);
+            return Err(e.to_string());
+        }
+
+        let rollback = |data_dir: &std::path::Path, od: &std::path::Path, bk: &std::path::Path| {
+            let _ = std::fs::remove_dir(od);
+            let _ = std::fs::rename(bk, od);
+            crate::onedrive_linux::clear_takeover_record(data_dir);
+            restore_folder_config();
+            let _ = crate::onedrive_linux::restore(data_dir);
+        };
+
+        let record = crate::onedrive_linux::LinuxTakeoverRecord {
+            folder: onedrive_folder.to_path_buf(),
+            backup: backup.clone(),
+        };
+        if let Err(e) = crate::onedrive_linux::save_takeover_record(&self.data_dir, &record) {
+            rollback(&self.data_dir, onedrive_folder, &backup);
+            return Err(e);
+        }
+
+        let adopted = match bd_mount::adopt_existing_folder(&self.data_dir, &home, onedrive_folder) {
+            Ok(p) => p,
+            Err(_) => {
+                rollback(&self.data_dir, onedrive_folder, &backup);
+                return Err(t!("error.folder_place_invalid").into_owned());
+            }
+        };
+        if let Ok(mut current) = self.folder.lock() {
+            *current = adopted.clone();
+        }
+        if let Err(e) = self.start_engine() {
+            rollback(&self.data_dir, onedrive_folder, &backup);
+            return Err(e);
+        }
+
+        // 3. Copy any truly unsynced / modified local-only files from the backup into the
+        //    mounted BetterDrive folder, verified via QuickXorHash against state.db.
+        let unsynced_copied = copy_unsynced_from_backup(&backup, &adopted, account_data_dir);
+        self.take_sync_links();
+
+        Ok(crate::host::TakeoverSummary {
+            folder: adopted,
+            hydrated_kept_files: files,
+            // Linux FUSE mounts an on-demand cache while keeping the previous copy intact in `.onedrive-backup`.
+            hydrated_kept_bytes: 0,
+            pins_restored: 0,
+            stubs_replaced: 0,
+            unsynced_copied,
+        })
+    }
+    fn revert_onedrive_takeover(&self) -> Result<(), String> {
+        let rec = crate::onedrive_linux::load_takeover_record(&self.data_dir);
+        self.set_folder(false)?;
+        if let Some(rec) = rec
+            && rec.backup.is_dir()
+        {
+            // Wait briefly for lazy FUSE unmount (`fusermount3 -u -z`) to release the mountpoint
+            // before removing it and moving the backup back — NEVER restart `onedrive` on an empty folder.
+            let mut removed = !rec.folder.exists();
+            for _ in 0..30 {
+                if removed {
+                    break;
+                }
+                match std::fs::remove_dir(&rec.folder) {
+                    Ok(()) => {
+                        removed = true;
+                        break;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        removed = true;
+                        break;
+                    }
+                    Err(_) => std::thread::sleep(std::time::Duration::from_millis(100)),
+                }
+            }
+            if !removed {
+                return Err(format!(
+                    "could not remove mount directory {} (still busy); close terminals/files using it and retry",
+                    rec.folder.display()
+                ));
+            }
+            std::fs::rename(&rec.backup, &rec.folder)
+                .map_err(|e| format!("could not restore {} from backup {}: {e}", rec.folder.display(), rec.backup.display()))?;
+        }
+        if let Some(home) = dirs::home_dir() {
+            let default_folder = bd_mount::reset_folder_location(&self.data_dir, &home);
+            if let Ok(mut current) = self.folder.lock() {
+                *current = default_folder;
+            }
+        }
+        crate::onedrive_linux::clear_takeover_record(&self.data_dir);
+        if crate::onedrive_linux::stopped(&self.data_dir) {
+            crate::onedrive_linux::restore(&self.data_dir)?;
+        }
+        Ok(())
     }
 
     fn notify(&self, title: &str, body: &str) {
@@ -550,4 +730,112 @@ impl Host for LinuxHost {
         // Without a tray icon there would be no way to reach the app again.
         self.primary && self.tray.lock().is_ok_and(|tray| tray.is_none())
     }
+}
+
+/// Returns `true` if `s` looks like a base64-encoded 20-byte QuickXorHash (28 chars, `=`).
+fn is_quick_xor_hash(s: &str) -> bool {
+    s.len() == 28
+        && s.ends_with('=')
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
+}
+
+/// Copies any truly local-only or hash-differing files from `backup_root` into the
+/// newly mounted BetterDrive folder `dst_root`, checking `state.db` via `bd_ffi::Bridge`
+/// so already-synced files are never redundantly uploaded.
+fn copy_unsynced_from_backup(backup_root: &std::path::Path, dst_root: &std::path::Path, data_dir: &std::path::Path) -> u64 {
+    let Ok(bridge) = bd_ffi::Bridge::open(data_dir) else {
+        return 0;
+    };
+    let Some(root_id) = serde_json::from_str::<serde_json::Value>(&bridge.call(r#"{"op":"root"}"#))
+        .ok()
+        .and_then(|v| v.get("ok")?.get("id")?.as_str().map(str::to_owned))
+    else {
+        // Without a synced remote root in `state.db`, never blindly copy the entire backup.
+        return 0;
+    };
+    let prefs = bd_ffi::prefs::sync(data_dir);
+    copy_unsynced_dir(backup_root, dst_root, &bridge, &prefs, Some(&root_id), 0)
+}
+
+fn copy_unsynced_dir(
+    src_dir: &std::path::Path,
+    dst_dir: &std::path::Path,
+    bridge: &bd_ffi::Bridge,
+    prefs: &bd_ffi::prefs::Prefs,
+    remote_dir_id: Option<&str>,
+    depth: usize,
+) -> u64 {
+    if depth > 64 {
+        return 0;
+    }
+    let Ok(entries) = std::fs::read_dir(src_dir) else {
+        return 0;
+    };
+    let mut copied = 0u64;
+    for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else { continue };
+        if ft.is_symlink() {
+            continue;
+        }
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if bd_ffi::write::stays_local(&name_str)
+            || bd_fuse::is_scratch(&name_str)
+            || prefs.excludes(&name_str)
+        {
+            continue;
+        }
+        let src_path = entry.path();
+        let dst_path = dst_dir.join(&name);
+        let remote = remote_dir_id.and_then(|pid| {
+            let req = serde_json::json!({ "op": "child", "parent": pid, "name": name_str }).to_string();
+            let reply = serde_json::from_str::<serde_json::Value>(&bridge.call(&req)).ok()?;
+            let item = reply.get("ok")?;
+            (!item.is_null()).then(|| item.clone())
+        });
+        if ft.is_dir() {
+            let child_id = remote
+                .as_ref()
+                .filter(|v| v.get("folder").and_then(serde_json::Value::as_bool) == Some(true))
+                .and_then(|v| v.get("id").and_then(serde_json::Value::as_str))
+                .map(str::to_owned);
+            copied += copy_unsynced_dir(&src_path, &dst_path, bridge, prefs, child_id.as_deref(), depth + 1);
+            continue;
+        }
+        if !ft.is_file() {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else { continue };
+        let should_copy = match remote.as_ref().filter(|v| v.get("folder").and_then(serde_json::Value::as_bool) != Some(true)) {
+            None => true,
+            Some(item) => {
+                let remote_size = item.get("size").and_then(serde_json::Value::as_u64).unwrap_or(0);
+                let version = item.get("version").and_then(serde_json::Value::as_str);
+                let remote_hash = item
+                    .get("contentVersion")
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|h| Some(*h) != version && is_quick_xor_hash(h));
+                if meta.len() != remote_size {
+                    true
+                } else if let Some(expected) = remote_hash {
+                    bd_hash::hash_file(&src_path).ok().is_some_and(|actual| actual != expected)
+                } else {
+                    false
+                }
+            }
+        };
+        if !should_copy {
+            continue;
+        }
+        if let Some(parent) = dst_path.parent()
+            && std::fs::create_dir_all(parent).is_err()
+        {
+            continue;
+        }
+        if std::fs::copy(&src_path, &dst_path).is_ok() {
+            copied += 1;
+        }
+    }
+    copied
 }

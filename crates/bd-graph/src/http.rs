@@ -23,16 +23,13 @@ const CHUNK_SIZE: usize = 10 * 1024 * 1024;
 
 pub const GRAPH_BASE: &str = "https://graph.microsoft.com/v1.0";
 
-/// “Decorated” traffic: Microsoft gives low priority to traffic without an ISV User-Agent.
-const USER_AGENT: &str = concat!("ISV|BetterDrive|BetterDrive/", env!("CARGO_PKG_VERSION"));
-
 const MAX_ATTEMPTS: u32 = 8;
 const MAX_BACKOFF: Duration = Duration::from_secs(300);
 /// Cap concurrent Graph HTTP requests so bulk folder operations never flood Microsoft Graph.
 const MAX_CONCURRENT_REQUESTS: usize = 6;
 
 const DELTA_SELECT: &str =
-    "id,name,size,eTag,cTag,lastModifiedDateTime,parentReference,folder,file,package,deleted,root,shared";
+    "id,name,size,eTag,cTag,lastModifiedDateTime,parentReference,folder,file,package,deleted,root,shared,publication";
 
 /// Native OneDrive / SharePoint browser action URLs for an item.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -89,14 +86,10 @@ impl GraphClient {
     }
 
     pub fn with_base(tokens: Arc<dyn TokenSource>, base: &str) -> Result<Self> {
-        // Use read_timeout (per-chunk stall timeout) instead of a total request timeout
-        // so large downloads, slow uploads, and rate-limited transfers are not aborted mid-stream.
-        let http = reqwest::Client::builder()
-            .user_agent(USER_AGENT)
-            .pool_max_idle_per_host(4)
-            .connect_timeout(Duration::from_secs(30))
-            .read_timeout(Duration::from_secs(60))
-            .build()?;
+        // Reuse the process-wide shared HTTP/TLS client (ISV User-Agent, 30s connect,
+        // 60s per-chunk read_timeout, capped idle pool) so multiple accounts and mount
+        // engines do not duplicate rustls root stores or connection pools.
+        let http = bd_auth::shared_http_client();
         Ok(Self {
             http,
             tokens,

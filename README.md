@@ -1,7 +1,13 @@
 <p align="center">
-  <img src="docs/icon.png" width="104" alt="BetterDrive">
+  <img src="docs/icon.png" width="104" alt="BetterDrive icon">
 </p>
-<h1 align="center">BetterDrive</h1>
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/wordmark-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="docs/wordmark-light.svg">
+    <img src="docs/wordmark-light.svg" width="272" alt="BetterDrive">
+  </picture>
+</p>
 <p align="center">
   A fast, ultra-lightweight OneDrive &amp; SharePoint client for Windows, macOS, and Linux, written in Rust.
 </p>

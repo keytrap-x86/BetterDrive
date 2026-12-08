@@ -28,14 +28,35 @@ pub struct Entry {
     /// True when the item is shared on OneDrive/SharePoint (renders the
     /// native Shared icon badge in Explorer / Finder).
     pub shared: bool,
+    /// True when the signed-in user does not have write/add permission on this item.
+    pub read_only: bool,
+    /// True when blocked by a SharePoint checkout lock or library `ForceCheckout` policy.
+    pub locked: bool,
+    /// True when the user can create children inside this folder (`AddListItems`).
+    pub can_add: bool,
+    /// True when the user can edit, rename, or move this item (`EditListItems`).
+    pub can_edit: bool,
+    /// True when the user can delete this item (`DeleteListItems`).
+    pub can_delete: bool,
 }
 
-/// What a placeholder remembers of its item: identifier, version, and optional shared flag.
+/// What a placeholder remembers of its item: identifier, version, and compact
+/// metadata flags (`s` = shared, `r` = read-only, `l` = locked).
 pub fn mark(entry: &Entry) -> Vec<u8> {
+    let mut flags = String::new();
     if entry.shared {
-        format!("{}\n{}\n1", entry.id, entry.version).into_bytes()
-    } else {
+        flags.push('s');
+    }
+    if entry.read_only {
+        flags.push('r');
+    }
+    if entry.locked {
+        flags.push('l');
+    }
+    if flags.is_empty() {
         format!("{}\n{}", entry.id, entry.version).into_bytes()
+    } else {
+        format!("{}\n{}\n{flags}", entry.id, entry.version).into_bytes()
     }
 }
 
@@ -47,12 +68,27 @@ pub fn read_mark(mark: &[u8]) -> Option<(&str, &str)> {
     Some((id, version))
 }
 
-/// Whether [`mark`] recorded this item as shared.
+fn mark_flags(mark: &[u8]) -> &str {
+    std::str::from_utf8(mark)
+        .ok()
+        .and_then(|t| t.split('\n').nth(2))
+        .unwrap_or("")
+}
+
+/// Whether [`mark`] recorded this item as shared (supports legacy `"1"` and `"s"`).
 pub fn read_mark_shared(mark: &[u8]) -> bool {
-    let Ok(text) = std::str::from_utf8(mark) else {
-        return false;
-    };
-    text.split('\n').nth(2) == Some("1")
+    let f = mark_flags(mark);
+    f == "1" || f.contains('s')
+}
+
+/// Whether [`mark`] recorded this item as read-only.
+pub fn read_mark_read_only(mark: &[u8]) -> bool {
+    mark_flags(mark).contains('r')
+}
+
+/// Whether [`mark`] recorded this item as checkout-locked.
+pub fn read_mark_locked(mark: &[u8]) -> bool {
+    mark_flags(mark).contains('l')
 }
 
 /// What `Mount::send_local_changes` sent to the source.
@@ -82,6 +118,10 @@ pub struct Refreshed {
 pub trait Source: Send + Sync + 'static {
     /// Every child of a folder.
     fn children(&self, folder_id: &str) -> Result<Vec<Entry>, String>;
+    /// Optional metadata & permissions for the drive root folder itself.
+    fn root_entry(&self) -> Option<Entry> {
+        None
+    }
     /// `len` bytes of a file starting at `offset` (fewer only at its end).
     fn read(&self, file_id: &str, offset: u64, len: u64) -> Result<Vec<u8>, String>;
 
@@ -154,6 +194,10 @@ pub struct Presentation {
     pub shared_icon: String,
     /// Localized label/tooltip for the Shared badge (e.g. `"Shared"` / `"Partagé"`).
     pub shared_label: String,
+    /// Icon resource for the Read-only padlock badge in Explorer's Status column, e.g. `C:\path\app.exe,-9`.
+    pub readonly_icon: String,
+    /// Localized label/tooltip for the Read-only badge (e.g. `"Read-only"` / `"Lecture seule"`).
+    pub readonly_label: String,
     pub version: String,
 }
 
@@ -172,8 +216,14 @@ pub fn chunks(start: u64, end: u64) -> impl Iterator<Item = (u64, u64)> {
     })
 }
 
+pub mod takeover;
+
+#[cfg(windows)]
+mod acl_win;
 #[cfg(windows)]
 mod windows;
+#[cfg(windows)]
+pub use crate::acl_win::clear_all_readonly_state;
 #[cfg(windows)]
 pub use crate::windows::{
     disk_usage, free_space, free_space_with_progress, is_placeholder_in_sync, is_registered, mount, unregister, Error,
@@ -280,12 +330,28 @@ mod tests {
             modified: None,
             version: "v2".into(),
             shared: false,
+            read_only: false,
+            locked: false,
+            can_add: true,
+            can_edit: true,
+            can_delete: true,
         };
         assert_eq!(read_mark(&mark(&entry)), Some(("A!1", "v2")));
         assert!(!read_mark_shared(&mark(&entry)));
-        let shared_entry = Entry { shared: true, ..entry };
-        assert_eq!(read_mark(&mark(&shared_entry)), Some(("A!1", "v2")));
-        assert!(read_mark_shared(&mark(&shared_entry)));
+        assert!(!read_mark_read_only(&mark(&entry)));
+        assert!(!read_mark_locked(&mark(&entry)));
+        let shared_ro = Entry {
+            shared: true,
+            read_only: true,
+            locked: true,
+            ..entry
+        };
+        let blob = mark(&shared_ro);
+        assert_eq!(read_mark(&blob), Some(("A!1", "v2")));
+        assert!(read_mark_shared(&blob));
+        assert!(read_mark_read_only(&blob));
+        assert!(read_mark_locked(&blob));
+        assert!(read_mark_shared(b"A!1\nv2\n1"));
         assert_eq!(read_mark(b"old-style"), Some(("old-style", "")));
         assert_eq!(read_mark(&[0xff]), None);
     }

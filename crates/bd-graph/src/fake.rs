@@ -52,6 +52,7 @@ impl FakeDrive {
                 modified: None,
                 package: false,
                 shared: false,
+                checked_out_by: None,
             };
         }
         let group = self.files_per_folder + 1;
@@ -78,6 +79,7 @@ impl FakeDrive {
                 modified: Some("2026-11-30T08:15:00Z".into()),
                 package: false,
                 shared: false,
+                checked_out_by: None,
             }
         } else {
             RemoteItem {
@@ -92,6 +94,7 @@ impl FakeDrive {
                 modified: Some("2026-11-30T08:15:00Z".into()),
                 package: false,
                 shared: false,
+                checked_out_by: None,
             }
         }
     }

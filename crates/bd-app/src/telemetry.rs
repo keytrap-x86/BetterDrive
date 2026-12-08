@@ -193,14 +193,36 @@ fn sample_ram_mb() -> f32 {
 
 #[cfg(windows)]
 fn sample_ram_mb() -> f32 {
-    use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+    use windows_sys::Win32::System::ProcessStatus::{
+        K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX, PROCESS_MEMORY_COUNTERS_EX2,
+    };
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
-    let mut counters = std::mem::MaybeUninit::<PROCESS_MEMORY_COUNTERS>::zeroed();
-    let cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
-    let ok = unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), counters.as_mut_ptr(), cb) };
-    if ok != 0 {
-        let counters = unsafe { counters.assume_init() };
-        return counters.WorkingSetSize as f32 / (1024.0 * 1024.0);
+    let process = unsafe { GetCurrentProcess() };
+    // Prefer `PrivateWorkingSetSize` (matches Windows 10/11 Task Manager's "Memory" column)
+    // rather than total `WorkingSetSize` (which double-counts shared OS DLLs).
+    let mut ex2 = std::mem::MaybeUninit::<PROCESS_MEMORY_COUNTERS_EX2>::zeroed();
+    let cb2 = std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX2>() as u32;
+    if unsafe { K32GetProcessMemoryInfo(process, ex2.as_mut_ptr().cast::<PROCESS_MEMORY_COUNTERS>(), cb2) } != 0 {
+        let counters = unsafe { ex2.assume_init() };
+        let bytes = if counters.PrivateWorkingSetSize > 0 {
+            counters.PrivateWorkingSetSize
+        } else if counters.PrivateUsage > 0 {
+            counters.PrivateUsage
+        } else {
+            counters.WorkingSetSize
+        };
+        return bytes as f32 / (1024.0 * 1024.0);
+    }
+    let mut ex = std::mem::MaybeUninit::<PROCESS_MEMORY_COUNTERS_EX>::zeroed();
+    let cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32;
+    if unsafe { K32GetProcessMemoryInfo(process, ex.as_mut_ptr().cast::<PROCESS_MEMORY_COUNTERS>(), cb) } != 0 {
+        let counters = unsafe { ex.assume_init() };
+        let bytes = if counters.PrivateUsage > 0 {
+            counters.PrivateUsage
+        } else {
+            counters.WorkingSetSize
+        };
+        return bytes as f32 / (1024.0 * 1024.0);
     }
     0.0
 }

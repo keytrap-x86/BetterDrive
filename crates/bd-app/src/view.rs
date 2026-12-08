@@ -17,10 +17,11 @@ use gpui_kit::component::{
     v_flex, v_virtual_list, ActiveTheme, Icon, Sizable as _, TitleBar, VirtualListScrollHandle,
 };
 use gpui_kit::{
-    canvas, div, img, linear_color_stop, linear_gradient, point, prelude::FluentBuilder as _, px, rgb, size,
-    AnyElement, AppContext as _, Bounds, Context, Div, Entity, FocusHandle, Focusable, FontWeight, Hsla,
-    InteractiveElement as _, IntoElement, ParentElement as _, PathBuilder, Pixels, Render, SharedString, Size,
-    StatefulInteractiveElement as _, Styled as _, Subscription, WeakEntity, Window,
+    canvas, div, image_cache, img, linear_color_stop, linear_gradient, point, prelude::FluentBuilder as _, px, rgb,
+    size, AnyElement, AppContext as _, Bounds, BoxShadow, Context, Corners, Div, Entity, FocusHandle, Focusable,
+    FontWeight, Hsla, InteractiveElement as _, IntoElement, ParentElement as _, PathBuilder, Pixels, Render,
+    RetainAllImageCache, SharedString, Size, StatefulInteractiveElement as _, Styled as _, Subscription, WeakEntity,
+    Window,
 };
 use rust_i18n::t;
 
@@ -32,9 +33,9 @@ use crate::telemetry::{format_net_rate, TelemetrySampler};
 use crate::theme::Tokens;
 use crate::ui::{
     actions, alert_card, animated_checkbox, animated_switch, btn_danger, btn_ghost, btn_icon, btn_primary,
-    btn_primary_lg, btn_secondary, card, detail, divider, divider_inset, empty_state, filter_toggle, focus_handle,
-    heading, hero_card, icon_tile, row, sample_entrance, section, segmented, state_detail, status_pill, tinted_row,
-    ButtonCursorExt as _,
+    btn_primary_lg, btn_secondary, btn_secondary_lg, card, detail, divider, divider_inset, empty_state, filter_toggle,
+    focus_handle, heading, hero_card, icon_tile, row, sample_entrance, section, segmented, state_detail, status_pill,
+    tinted_row, ButtonCursorExt as _,
 };
 
 /// Concise, localized recovery guidance shown inline beneath a write refusal.
@@ -139,6 +140,36 @@ enum LogFilter {
     Errors,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WizardStep {
+    Welcome,
+    SignIn,
+    Detected,
+    Mode,
+    Review,
+}
+
+impl WizardStep {
+    fn ordinal(self) -> usize {
+        match self {
+            Self::Welcome => 0,
+            Self::SignIn => 1,
+            Self::Detected => 2,
+            Self::Mode => 3,
+            Self::Review => 4,
+        }
+    }
+
+    fn label_key(self) -> &'static str {
+        match self {
+            Self::Welcome | Self::SignIn => "wizard.step_signin",
+            Self::Detected => "wizard.step_onedrive",
+            Self::Mode => "wizard.step_folder",
+            Self::Review => "wizard.step_ready",
+        }
+    }
+}
+
 pub struct MainView {
     accounts: Entity<Accounts>,
     /// The account shown.
@@ -148,14 +179,18 @@ pub struct MainView {
     app: Entity<AppState>,
     /// Follows the account shown.
     _shown: Subscription,
+    /// Window-scoped image cache so decoded PNGs drop from RAM & GPU atlas when the window closes.
+    image_cache: Entity<RetainAllImageCache>,
     focus_handle: FocusHandle,
     page: Page,
-    folder_name: Entity<InputState>,
-    exclusion: Entity<InputState>,
-    download_limit: Entity<InputState>,
-    upload_limit: Entity<InputState>,
-    activity_search: Entity<InputState>,
-    logs_search: Entity<InputState>,
+    /// Lazily instantiated inputs (created only when their wizard step, accordion, or tab is open,
+    /// and dropped once unused so InputState buffers/subscriptions stay off the heap).
+    folder_name: Option<(Entity<InputState>, Subscription)>,
+    exclusion: Option<(Entity<InputState>, Subscription)>,
+    download_limit: Option<(Entity<InputState>, Subscription)>,
+    upload_limit: Option<(Entity<InputState>, Subscription)>,
+    activity_search: Option<(Entity<InputState>, Subscription)>,
+    logs_search: Option<(Entity<InputState>, Subscription)>,
     /// Progressive-disclosure accordions on Overview & Settings (all collapsed by default).
     open_offline: bool,
     open_rules: bool,
@@ -166,15 +201,20 @@ pub struct MainView {
     /// Transfer rule editors expanded on the Overview page.
     editing_exclusions: bool,
     editing_limits: bool,
-    /// Live process RAM / CPU / Network telemetry for the sidebar sparkline.
-    telemetry: TelemetrySampler,
-    /// Optional focused telemetry series (`Some(0)` RAM, `Some(1)` CPU, `Some(2)` NET).
-    focused_metric: Option<u8>,
+    /// Isolated sidebar telemetry footer (its 1 Hz timer notifies only itself, not MainView).
+    telemetry_footer: Entity<TelemetryFooter>,
     /// Directional page & Activity tab entrance timestamps.
     page_enter_at: Instant,
     page_dir: f32,
     activity_tab_enter_at: Instant,
     activity_tab_dir: f32,
+    /// Multi-step onboarding & migration wizard state.
+    wizard_step: WizardStep,
+    wizard_enter_at: Instant,
+    wizard_dir: f32,
+    wizard_last_signed_in: bool,
+    wizard_bg_started_at: Instant,
+    wizard_theme_hover: Option<usize>,
     /// Live validation flags for bandwidth limit inputs.
     download_limit_invalid: bool,
     upload_limit_invalid: bool,
@@ -245,6 +285,31 @@ fn logo(side: f32) -> impl IntoElement {
         .border_1()
         .border_color(Hsla::from(rgb(0x2E2859)).opacity(0.18))
         .child(img("bd/app-icon.png").size_full().rounded(radius))
+}
+
+/// Aspect ratio (`width / height`) of the outlined Featherweight Aero (Sora) wordmark assets (`710 × 113`).
+const WORDMARK_ASPECT: f32 = 710.0 / 113.0;
+
+/// The BetterDrive outlined Sora wordmark (Horizon Dusk gradient on `Drive`),
+/// matched automatically to the active Light/Dark palette.
+fn wordmark(height: f32, palette: Tokens) -> impl IntoElement {
+    let asset = if palette.dark {
+        "bd/wordmark-dark.png"
+    } else {
+        "bd/wordmark-light.png"
+    };
+    img(asset).w(px(height * WORDMARK_ASPECT)).h(px(height)).flex_none()
+}
+
+/// Monochrome Sora wordmark for compact window chrome (`<24px`) where single-ink
+/// restraint keeps visual focus on the Liquid Glass app icon.
+fn wordmark_mono(height: f32, palette: Tokens) -> impl IntoElement {
+    let asset = if palette.dark {
+        "bd/wordmark-mono-dark.png"
+    } else {
+        "bd/wordmark-mono-light.png"
+    };
+    img(asset).w(px(height * WORDMARK_ASPECT)).h(px(height)).flex_none()
 }
 
 /// Official OneDrive or SharePoint brand icon, optically centered in a square box.
@@ -469,33 +534,10 @@ impl MainView {
     pub fn new(accounts: Entity<Accounts>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let state = accounts.read(cx).shown();
         let app = accounts.read(cx).first();
-        let exclusion = cx.new(|cx| InputState::new(window, cx).placeholder(text(t!("exclude.placeholder"))));
         let initial_folder_name = state.read(cx).folder_name.clone();
-        let chosen_name = initial_folder_name
-            .clone()
-            .unwrap_or_else(|| "BetterDrive".into());
-        let folder_name = cx.new(|cx| InputState::new(window, cx).default_value(chosen_name));
         let prefs = state.read(cx).prefs.clone();
-        let limit_text = |limit: u64| {
-            if limit > 0 {
-                limit.to_string()
-            } else {
-                "1000".to_owned()
-            }
-        };
-        let download_limit = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("1–10000000")
-                .default_value(limit_text(prefs.download_limit_kbps))
-        });
-        let upload_limit = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("1–10000000")
-                .default_value(limit_text(prefs.upload_limit_kbps))
-        });
-        let activity_search =
-            cx.new(|cx| InputState::new(window, cx).placeholder(text(t!("activity.search_placeholder"))));
-        let logs_search = cx.new(|cx| InputState::new(window, cx).placeholder(text(t!("logs.search_placeholder"))));
+        let image_cache = RetainAllImageCache::new(cx);
+        let telemetry_footer = cx.new(|cx| TelemetryFooter::new(accounts.clone(), window, cx));
         let focus_handle = cx.focus_handle();
         window.focus(&focus_handle, cx);
 
@@ -528,104 +570,6 @@ impl MainView {
                 cx.notify();
             }
         }));
-        subscriptions.push(
-            cx.subscribe_in(&folder_name, window, |_, _, event: &InputEvent, _, cx| {
-                if matches!(event, InputEvent::Change) {
-                    cx.notify();
-                }
-            }),
-        );
-        subscriptions.push(
-            cx.subscribe_in(&activity_search, window, |this, _, event: &InputEvent, _, cx| {
-                if matches!(event, InputEvent::Change) {
-                    this.activity_recent_scroll.set_offset(point(px(0.), px(0.)));
-                    cx.notify();
-                }
-            }),
-        );
-        subscriptions.push(
-            cx.subscribe_in(&logs_search, window, |this, _, event: &InputEvent, _, cx| {
-                if matches!(event, InputEvent::Change) {
-                    this.logs_scroll.set_offset(point(px(0.), px(0.)));
-                    cx.notify();
-                }
-            }),
-        );
-        subscriptions.push(
-            cx.subscribe_in(&exclusion, window, |this, _, event: &InputEvent, window, cx| {
-                match event {
-                    InputEvent::PressEnter { .. } => this.add_exclusion(window, cx),
-                    InputEvent::Change => cx.notify(),
-                    _ => {}
-                }
-            }),
-        );
-        // A limit applies when its field is left or Enter is pressed, if it is switched on.
-        // Live validation flags invalid numbers immediately; invalid input reverts on blur.
-        subscriptions.push(
-            cx.subscribe_in(&download_limit, window, |this, input, event: &InputEvent, window, cx| {
-                match event {
-                    InputEvent::Change => {
-                        let valid = typed_limit(&input.read(cx).value()).is_some();
-                        if this.download_limit_invalid == valid {
-                            this.download_limit_invalid = !valid;
-                            cx.notify();
-                        }
-                    }
-                    InputEvent::PressEnter { .. } | InputEvent::Blur => {
-                        let typed = typed_limit(&input.read(cx).value());
-                        let active = this.state.read(cx).prefs.download_limit_kbps;
-                        if active > 0 {
-                            match typed {
-                                Some(limit) => {
-                                    this.download_limit_invalid = false;
-                                    this.synced_download_limit = limit;
-                                    this.state.update(cx, |s, cx| s.set_limits(Some(limit), None, cx));
-                                }
-                                None => {
-                                    this.download_limit_invalid = false;
-                                    input.update(cx, |i, cx| i.set_value(active.to_string(), window, cx));
-                                    cx.notify();
-                                }
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-            }),
-        );
-        subscriptions.push(
-            cx.subscribe_in(&upload_limit, window, |this, input, event: &InputEvent, window, cx| {
-                match event {
-                    InputEvent::Change => {
-                        let valid = typed_limit(&input.read(cx).value()).is_some();
-                        if this.upload_limit_invalid == valid {
-                            this.upload_limit_invalid = !valid;
-                            cx.notify();
-                        }
-                    }
-                    InputEvent::PressEnter { .. } | InputEvent::Blur => {
-                        let typed = typed_limit(&input.read(cx).value());
-                        let active = this.state.read(cx).prefs.upload_limit_kbps;
-                        if active > 0 {
-                            match typed {
-                                Some(limit) => {
-                                    this.upload_limit_invalid = false;
-                                    this.synced_upload_limit = limit;
-                                    this.state.update(cx, |s, cx| s.set_limits(None, Some(limit), cx));
-                                }
-                                None => {
-                                    this.upload_limit_invalid = false;
-                                    input.update(cx, |i, cx| i.set_value(active.to_string(), window, cx));
-                                    cx.notify();
-                                }
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-            }),
-        );
 
         let settings = app.read(cx).settings.clone();
         let initial_notice = state.read(cx).notice.clone().or_else(|| app.read(cx).notice.clone());
@@ -643,32 +587,40 @@ impl MainView {
             ActivityTab::Feed
         };
         let now = Instant::now();
-        // Lightweight 1 Hz sampler for the live sidebar RAM/CPU/NET sparkline; stops when window drops.
-        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut gpui_kit::AsyncApp| loop {
-            cx.background_executor().timer(Duration::from_secs(1)).await;
-            let alive = this.update(cx, |this, cx| {
-                let recent = this.state.read(cx).activity.recent.clone();
-                this.telemetry.sample(&recent);
-                cx.notify();
-            });
-            if alive.is_err() {
-                break;
+        let (initial_signed_in, initial_first_run, initial_has_drives) = {
+            let s = state.read(cx);
+            let first_run = !s.secondary && !s.library;
+            (
+                s.signed_in,
+                first_run,
+                first_run && s.onedrive.as_ref().is_some_and(|f| !f.drives.is_empty()),
+            )
+        };
+        let initial_wizard_step = if !initial_signed_in {
+            if initial_first_run {
+                WizardStep::Welcome
+            } else {
+                WizardStep::SignIn
             }
-        })
-        .detach();
+        } else if initial_has_drives {
+            WizardStep::Detected
+        } else {
+            WizardStep::Mode
+        };
         Self {
             accounts,
             state,
             app,
             _shown: shown,
+            image_cache,
             focus_handle,
             page,
-            folder_name,
-            exclusion,
-            download_limit,
-            upload_limit,
-            activity_search,
-            logs_search,
+            folder_name: None,
+            exclusion: None,
+            download_limit: None,
+            upload_limit: None,
+            activity_search: None,
+            logs_search: None,
             open_offline: env_page.as_deref() == Some("account"),
             open_rules: false,
             open_account: false,
@@ -676,12 +628,17 @@ impl MainView {
             choosing_folders: env_page.as_deref() == Some("account"),
             editing_exclusions: false,
             editing_limits: false,
-            telemetry: TelemetrySampler::new(),
-            focused_metric: None,
-            page_enter_at: now - Duration::from_secs(1),
+            telemetry_footer,
+            page_enter_at: now.checked_sub(Duration::from_secs(1)).unwrap_or(now),
             page_dir: 1.0,
-            activity_tab_enter_at: now - Duration::from_secs(1),
+            activity_tab_enter_at: now.checked_sub(Duration::from_secs(1)).unwrap_or(now),
             activity_tab_dir: 1.0,
+            wizard_step: initial_wizard_step,
+            wizard_enter_at: now.checked_sub(Duration::from_secs(1)).unwrap_or(now),
+            wizard_dir: 1.0,
+            wizard_last_signed_in: initial_signed_in,
+            wizard_bg_started_at: now,
+            wizard_theme_hover: None,
             download_limit_invalid: false,
             upload_limit_invalid: false,
             confirming_unlink: false,
@@ -708,19 +665,167 @@ impl MainView {
         }
     }
 
+    fn ensure_folder_name(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Entity<InputState> {
+        if let Some((input, _)) = &self.folder_name {
+            return input.clone();
+        }
+        let chosen = self
+            .state
+            .read(cx)
+            .folder_name
+            .clone()
+            .unwrap_or_else(|| "BetterDrive".into());
+        let input = cx.new(|cx| InputState::new(window, cx).default_value(chosen));
+        let sub = cx.subscribe_in(&input, window, |_, _, event: &InputEvent, _, cx| {
+            if matches!(event, InputEvent::Change) {
+                cx.notify();
+            }
+        });
+        self.folder_name = Some((input.clone(), sub));
+        input
+    }
+
+    fn ensure_exclusion(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Entity<InputState> {
+        if let Some((input, _)) = &self.exclusion {
+            return input.clone();
+        }
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder(text(t!("exclude.placeholder"))));
+        let sub = cx.subscribe_in(&input, window, |this, _, event: &InputEvent, window, cx| match event {
+            InputEvent::PressEnter { .. } => this.add_exclusion(window, cx),
+            InputEvent::Change => cx.notify(),
+            _ => {}
+        });
+        self.exclusion = Some((input.clone(), sub));
+        input
+    }
+
+    fn ensure_download_limit(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Entity<InputState> {
+        if let Some((input, _)) = &self.download_limit {
+            return input.clone();
+        }
+        let limit = self.state.read(cx).prefs.download_limit_kbps;
+        let initial = if limit > 0 { limit.to_string() } else { "1000".to_owned() };
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder("1–10000000").default_value(initial));
+        let sub = cx.subscribe_in(&input, window, |this, input, event: &InputEvent, window, cx| match event {
+            InputEvent::Change => {
+                let valid = typed_limit(&input.read(cx).value()).is_some();
+                if this.download_limit_invalid == valid {
+                    this.download_limit_invalid = !valid;
+                    cx.notify();
+                }
+            }
+            InputEvent::PressEnter { .. } | InputEvent::Blur => {
+                let typed = typed_limit(&input.read(cx).value());
+                let active = this.state.read(cx).prefs.download_limit_kbps;
+                if active > 0 {
+                    match typed {
+                        Some(limit) => {
+                            this.download_limit_invalid = false;
+                            this.synced_download_limit = limit;
+                            this.state.update(cx, |s, cx| s.set_limits(Some(limit), None, cx));
+                        }
+                        None => {
+                            this.download_limit_invalid = false;
+                            input.update(cx, |i, cx| i.set_value(active.to_string(), window, cx));
+                            cx.notify();
+                        }
+                    }
+                }
+            }
+            _ => {}
+        });
+        self.download_limit = Some((input.clone(), sub));
+        input
+    }
+
+    fn ensure_upload_limit(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Entity<InputState> {
+        if let Some((input, _)) = &self.upload_limit {
+            return input.clone();
+        }
+        let limit = self.state.read(cx).prefs.upload_limit_kbps;
+        let initial = if limit > 0 { limit.to_string() } else { "1000".to_owned() };
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder("1–10000000").default_value(initial));
+        let sub = cx.subscribe_in(&input, window, |this, input, event: &InputEvent, window, cx| match event {
+            InputEvent::Change => {
+                let valid = typed_limit(&input.read(cx).value()).is_some();
+                if this.upload_limit_invalid == valid {
+                    this.upload_limit_invalid = !valid;
+                    cx.notify();
+                }
+            }
+            InputEvent::PressEnter { .. } | InputEvent::Blur => {
+                let typed = typed_limit(&input.read(cx).value());
+                let active = this.state.read(cx).prefs.upload_limit_kbps;
+                if active > 0 {
+                    match typed {
+                        Some(limit) => {
+                            this.upload_limit_invalid = false;
+                            this.synced_upload_limit = limit;
+                            this.state.update(cx, |s, cx| s.set_limits(None, Some(limit), cx));
+                        }
+                        None => {
+                            this.upload_limit_invalid = false;
+                            input.update(cx, |i, cx| i.set_value(active.to_string(), window, cx));
+                            cx.notify();
+                        }
+                    }
+                }
+            }
+            _ => {}
+        });
+        self.upload_limit = Some((input.clone(), sub));
+        input
+    }
+
+    fn ensure_activity_search(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Entity<InputState> {
+        if let Some((input, _)) = &self.activity_search {
+            return input.clone();
+        }
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder(text(t!("activity.search_placeholder"))));
+        let sub = cx.subscribe_in(&input, window, |this, _, event: &InputEvent, _, cx| {
+            if matches!(event, InputEvent::Change) {
+                this.activity_recent_scroll.set_offset(point(px(0.), px(0.)));
+                cx.notify();
+            }
+        });
+        self.activity_search = Some((input.clone(), sub));
+        input
+    }
+
+    fn ensure_logs_search(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Entity<InputState> {
+        if let Some((input, _)) = &self.logs_search {
+            return input.clone();
+        }
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder(text(t!("logs.search_placeholder"))));
+        let sub = cx.subscribe_in(&input, window, |this, _, event: &InputEvent, _, cx| {
+            if matches!(event, InputEvent::Change) {
+                this.logs_scroll.set_offset(point(px(0.), px(0.)));
+                cx.notify();
+            }
+        });
+        self.logs_search = Some((input.clone(), sub));
+        input
+    }
+
     fn sync_language(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let language = self.app.read(cx).settings.language;
         if language != self.placeholder_language {
             self.placeholder_language = language;
-            self.exclusion.update(cx, |input, cx| {
-                input.set_placeholder(text(t!("exclude.placeholder")), window, cx)
-            });
-            self.activity_search.update(cx, |input, cx| {
-                input.set_placeholder(text(t!("activity.search_placeholder")), window, cx)
-            });
-            self.logs_search.update(cx, |input, cx| {
-                input.set_placeholder(text(t!("logs.search_placeholder")), window, cx)
-            });
+            if let Some((input, _)) = &self.exclusion {
+                input.update(cx, |input, cx| {
+                    input.set_placeholder(text(t!("exclude.placeholder")), window, cx)
+                });
+            }
+            if let Some((input, _)) = &self.activity_search {
+                input.update(cx, |input, cx| {
+                    input.set_placeholder(text(t!("activity.search_placeholder")), window, cx)
+                });
+            }
+            if let Some((input, _)) = &self.logs_search {
+                input.update(cx, |input, cx| {
+                    input.set_placeholder(text(t!("logs.search_placeholder")), window, cx)
+                });
+            }
         }
     }
 
@@ -735,22 +840,25 @@ impl MainView {
         };
         if folder_name != self.synced_folder_name {
             self.synced_folder_name = folder_name.clone();
-            let value = folder_name.unwrap_or_default();
-            self.folder_name
-                .update(cx, |input, cx| input.set_value(value, window, cx));
+            if let Some((input, _)) = &self.folder_name {
+                let value = folder_name.unwrap_or_default();
+                input.update(cx, |input, cx| input.set_value(value, window, cx));
+            }
         }
         if dl != self.synced_download_limit {
             self.synced_download_limit = dl;
             if dl > 0 {
-                self.download_limit
-                    .update(cx, |input, cx| input.set_value(dl.to_string(), window, cx));
+                if let Some((input, _)) = &self.download_limit {
+                    input.update(cx, |input, cx| input.set_value(dl.to_string(), window, cx));
+                }
             }
         }
         if ul != self.synced_upload_limit {
             self.synced_upload_limit = ul;
             if ul > 0 {
-                self.upload_limit
-                    .update(cx, |input, cx| input.set_value(ul.to_string(), window, cx));
+                if let Some((input, _)) = &self.upload_limit {
+                    input.update(cx, |input, cx| input.set_value(ul.to_string(), window, cx));
+                }
             }
         }
     }
@@ -794,9 +902,14 @@ impl MainView {
     }
 
     fn add_exclusion(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let typed = self.exclusion.read(cx).value().to_string();
+        let Some((exclusion, _)) = &self.exclusion else {
+            return;
+        };
+        let typed = exclusion.read(cx).value().to_string();
         if self.state.update(cx, |s, cx| s.add_exclusion(&typed, cx)) {
-            self.exclusion.update(cx, |input, cx| input.set_value("", window, cx));
+            if let Some((exclusion, _)) = &self.exclusion {
+                exclusion.update(cx, |input, cx| input.set_value("", window, cx));
+            }
         }
     }
 
@@ -808,29 +921,31 @@ impl MainView {
         let mut next_dl = None;
         let mut next_ul = None;
         if active_dl > 0 {
-            match typed_limit(&self.download_limit.read(cx).value()) {
-                Some(limit) if limit != active_dl => {
-                    self.synced_download_limit = limit;
-                    next_dl = Some(limit);
+            if let Some((download_limit, _)) = &self.download_limit {
+                match typed_limit(&download_limit.read(cx).value()) {
+                    Some(limit) if limit != active_dl => {
+                        self.synced_download_limit = limit;
+                        next_dl = Some(limit);
+                    }
+                    None => {
+                        download_limit.update(cx, |i, cx| i.set_value(active_dl.to_string(), window, cx));
+                    }
+                    _ => {}
                 }
-                None => {
-                    self.download_limit
-                        .update(cx, |i, cx| i.set_value(active_dl.to_string(), window, cx));
-                }
-                _ => {}
             }
         }
         if active_ul > 0 {
-            match typed_limit(&self.upload_limit.read(cx).value()) {
-                Some(limit) if limit != active_ul => {
-                    self.synced_upload_limit = limit;
-                    next_ul = Some(limit);
+            if let Some((upload_limit, _)) = &self.upload_limit {
+                match typed_limit(&upload_limit.read(cx).value()) {
+                    Some(limit) if limit != active_ul => {
+                        self.synced_upload_limit = limit;
+                        next_ul = Some(limit);
+                    }
+                    None => {
+                        upload_limit.update(cx, |i, cx| i.set_value(active_ul.to_string(), window, cx));
+                    }
+                    _ => {}
                 }
-                None => {
-                    self.upload_limit
-                        .update(cx, |i, cx| i.set_value(active_ul.to_string(), window, cx));
-                }
-                _ => {}
             }
         }
         if next_dl.is_some() || next_ul.is_some() {
@@ -870,15 +985,31 @@ impl MainView {
         self.editing_limits = false;
         self.download_limit_invalid = false;
         self.upload_limit_invalid = false;
-        let (name, dl, ul, notice, login_prompt_now) = {
+        let (name, dl, ul, notice, login_prompt_now, next_signed_in, next_first_run, next_has_drives) = {
             let s = self.state.read(cx);
+            let first_run = !s.secondary && !s.library;
             (
                 s.folder_name.clone(),
                 s.prefs.download_limit_kbps,
                 s.prefs.upload_limit_kbps,
                 s.notice.clone(),
                 login_prompt(s),
+                s.signed_in,
+                first_run,
+                first_run && s.onedrive.as_ref().is_some_and(|f| !f.drives.is_empty()),
             )
+        };
+        self.wizard_last_signed_in = next_signed_in;
+        self.wizard_step = if !next_signed_in {
+            if next_first_run {
+                WizardStep::Welcome
+            } else {
+                WizardStep::SignIn
+            }
+        } else if next_has_drives {
+            WizardStep::Detected
+        } else {
+            WizardStep::Mode
         };
         if notice.is_some() {
             self.last_notice = notice;
@@ -886,19 +1017,14 @@ impl MainView {
         self.last_login_prompt = login_prompt_now;
         self.activity_recent_scroll.set_offset(point(px(0.), px(0.)));
         self.folders_scroll.set_offset(point(px(0.), px(0.)));
-        self.synced_folder_name = name.clone();
+        self.synced_folder_name = name;
         self.synced_download_limit = dl;
         self.synced_upload_limit = ul;
-        self.folder_name
-            .update(cx, |input, cx| input.set_value(name.unwrap_or_default(), window, cx));
-        if dl > 0 {
-            self.download_limit
-                .update(cx, |input, cx| input.set_value(dl.to_string(), window, cx));
-        }
-        if ul > 0 {
-            self.upload_limit
-                .update(cx, |input, cx| input.set_value(ul.to_string(), window, cx));
-        }
+        // Drop per-account lazy inputs so they re-initialize cleanly if opened on the new account.
+        self.folder_name = None;
+        self.exclusion = None;
+        self.download_limit = None;
+        self.upload_limit = None;
     }
 
     fn page_index(page: Page) -> usize {
@@ -917,6 +1043,12 @@ impl MainView {
                 -1.0
             };
             self.page_enter_at = Instant::now();
+            if self.page == Page::Activity && page != Page::Activity {
+                self.activity_search = None;
+                self.logs_search = None;
+                self.logs_paused = false;
+                self.logs_frozen.clear();
+            }
         }
         self.page = page;
         self.confirming_unlink = false;
@@ -1196,13 +1328,27 @@ impl MainView {
         }
     }
 
-    // ---- First-run setup ------------------------------------------------
+    // ---- First-run setup wizard -----------------------------------------
+
+    fn set_wizard_step(&mut self, next: WizardStep, cx: &mut Context<Self>) {
+        if self.wizard_step != next {
+            self.wizard_dir = if next.ordinal() >= self.wizard_step.ordinal() {
+                1.0
+            } else {
+                -1.0
+            };
+            self.wizard_step = next;
+            self.wizard_enter_at = Instant::now();
+            cx.notify();
+        }
+    }
 
     fn render_setup(&mut self, palette: Tokens, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let state = self.state.read(cx);
         let busy = state.busy;
         let signed_in = state.signed_in;
         let found = state.onedrive.clone();
+        let takeover_drive = state.matching_takeover_drive();
         let choices = state.setup;
         let place = state.folder_place.clone();
         let library = state.library;
@@ -1214,351 +1360,1202 @@ impl MainView {
         let login_prompt_now = login_prompt(state);
         let show_status = busy || state.status.failed;
 
-        let step_opacity = gpui_kit::base::transition(
-            "setup-step-2-opacity",
-            if signed_in { 1.0_f32 } else { 0.0_f32 },
-            crate::motion::fade(crate::motion::DURATION_FADE),
-            window,
-            cx,
-        );
-        let step_settle = gpui_kit::base::transition(
-            "setup-step-2-settle",
-            if signed_in { 0.0_f32 } else { 6.0_f32 },
-            crate::motion::spatial(crate::motion::DURATION_NORMAL),
-            window,
-            cx,
-        );
+        let detected_drives = found.as_ref().map(|f| f.drives.clone()).unwrap_or_default();
+        let show_detected = !secondary && !library && !detected_drives.is_empty();
 
-        let step = |number: usize| {
-            div()
+        // Keep wizard step synced with sign-in transitions (e.g. completing OAuth in browser).
+        if !signed_in {
+            if !matches!(self.wizard_step, WizardStep::Welcome | WizardStep::SignIn) {
+                self.wizard_dir = -1.0;
+                self.wizard_step = WizardStep::SignIn;
+                self.wizard_enter_at = Instant::now();
+            } else if self.wizard_step == WizardStep::Welcome && (secondary || library) {
+                self.wizard_step = WizardStep::SignIn;
+            }
+        } else if !self.wizard_last_signed_in || matches!(self.wizard_step, WizardStep::Welcome | WizardStep::SignIn) {
+            self.wizard_dir = 1.0;
+            self.wizard_step = if show_detected {
+                WizardStep::Detected
+            } else {
+                WizardStep::Mode
+            };
+            self.wizard_enter_at = Instant::now();
+        } else if self.wizard_step == WizardStep::Detected && !show_detected {
+            self.wizard_step = WizardStep::Mode;
+        }
+        self.wizard_last_signed_in = signed_in;
+
+        let steps: Vec<WizardStep> = if show_detected {
+            vec![WizardStep::SignIn, WizardStep::Detected, WizardStep::Mode, WizardStep::Review]
+        } else {
+            vec![WizardStep::SignIn, WizardStep::Mode, WizardStep::Review]
+        };
+        let active_idx = steps
+            .iter()
+            .position(|&s| s == self.wizard_step)
+            .unwrap_or(0);
+
+        let using_takeover = choices.folder && choices.take_over_in_place && takeover_drive.is_some();
+        let replaceable = found.as_ref().filter(|f| !secondary && (f.running || f.autostart));
+        let importable = found
+            .as_ref()
+            .filter(|_| !secondary)
+            .filter(|f| f.download_limit_kbps > 0 || f.upload_limit_kbps > 0 || !f.exclude.is_empty());
+        let can_migrate_setup = !using_takeover
+            && supports_profile_migration
+            && !secondary
+            && !library
+            && choices.folder
+            && found.as_ref().is_some_and(|f| !f.redirected.is_empty());
+
+        // Compact header: brand logo + title + signed-in account pill.
+        let account_email: Option<SharedString> = account.as_ref().and_then(|a| {
+            if !a.email.is_empty() {
+                Some(a.email.clone())
+            } else if !a.name.is_empty() {
+                Some(a.name.clone())
+            } else {
+                None
+            }
+        });
+        let header = h_flex()
+            .w_full()
+            .gap_3()
+            .items_center()
+            .justify_between()
+            .child(
+                h_flex()
+                    .gap_3()
+                    .items_center()
+                    .child(logo(36.))
+                    .child(
+                        div()
+                            .text_base()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(palette.fg)
+                            .child(text(if library {
+                                t!("library.add")
+                            } else if secondary {
+                                t!("accounts.add")
+                            } else {
+                                t!("setup.title")
+                            })),
+                    ),
+            )
+            .when_some(account_email.filter(|_| signed_in), |bar, email| {
+                bar.child(
+                    h_flex()
+                        .max_w(px(230.))
+                        .px_2p5()
+                        .py_1()
+                        .gap_1p5()
+                        .items_center()
+                        .rounded_full()
+                        .bg(palette.surface)
+                        .border_1()
+                        .border_color(palette.border_subtle)
+                        .child(
+                            Icon::new(IconName::CircleCheck)
+                                .xsmall()
+                                .text_color(palette.success)
+                                .flex_none(),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(palette.muted)
+                                .truncate()
+                                .child(email),
+                        ),
+                )
+            });
+
+        // Clean horizontal progress stepper with clickable back-navigation for completed steps.
+        let mut stepper = h_flex().w_full().items_center().gap_2();
+        for (idx, &step_kind) in steps.iter().enumerate() {
+            let completed = idx < active_idx;
+            let active = idx == active_idx;
+            let clickable = completed && step_kind != WizardStep::SignIn && !busy;
+            let circle = div()
+                .size(px(22.))
+                .flex_none()
+                .rounded_full()
+                .flex()
+                .items_center()
+                .justify_center()
                 .text_xs()
                 .font_weight(FontWeight::SEMIBOLD)
-                .text_color(palette.muted)
-                .child(text(t!("setup.step", number = number, total = 2)))
+                .when(completed || active, |c| {
+                    c.bg(palette.primary).text_color(gpui_kit::white())
+                })
+                .when(!completed && !active, |c| {
+                    c.bg(palette.surface_subtle)
+                        .border_1()
+                        .border_color(palette.border)
+                        .text_color(palette.muted)
+                })
+                .child(if completed {
+                    Icon::new(IconName::Check)
+                        .xsmall()
+                        .text_color(gpui_kit::white())
+                        .into_any_element()
+                } else {
+                    div().child(format!("{}", idx + 1)).into_any_element()
+                });
+
+            let step_item = h_flex()
+                .id(("wizard-stepper", idx))
+                .gap_1p5()
+                .items_center()
+                .flex_none()
+                .when(clickable, |el| {
+                    el.cursor_pointer().on_click(cx.listener(move |this, _, _, cx| {
+                        this.set_wizard_step(step_kind, cx);
+                    }))
+                })
+                .child(circle)
+                .child(
+                    div()
+                        .text_xs()
+                        .whitespace_nowrap()
+                        .when(active, |l| l.font_weight(FontWeight::SEMIBOLD).text_color(palette.fg))
+                        .when(!active, |l| l.font_weight(FontWeight::MEDIUM).text_color(palette.muted))
+                        .child(text(t!(step_kind.label_key()))),
+                );
+            stepper = stepper.child(step_item);
+
+            if idx + 1 < steps.len() {
+                stepper = stepper.child(
+                    div()
+                        .flex_1()
+                        .h(px(2.))
+                        .rounded_full()
+                        .bg(if completed {
+                            palette.primary.opacity(0.65)
+                        } else {
+                            palette.border_subtle
+                        }),
+                );
+            }
+        }
+
+        // Helper for small scannable pill badges inside step cards.
+        let pill = |label: SharedString, fg: Hsla, bg: Hsla| {
+            div()
+                .px_2()
+                .py_0p5()
+                .rounded(px(6.))
+                .bg(bg)
+                .text_xs()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(fg)
+                .whitespace_nowrap()
+                .child(label)
         };
 
-        let body = if !signed_in {
-            let known = found
-                .as_ref()
-                .and_then(|f| f.accounts.first())
-                .map(|account| text(t!("setup.onedrive_account", account = account)));
-            let requesting_code = busy && login_prompt_now.is_none();
+        // Helper for step heading + concise 1-line subtitle.
+        let step_intro = |title: SharedString, subtitle: SharedString| {
             v_flex()
-                .gap_3()
-                .child(step(1))
+                .gap_1()
+                .px_0p5()
                 .child(
-                    card(palette)
-                        .child(
-                            row(
-                                IconName::UserRound,
-                                text(t!("setup.sign_in_title")),
-                                detail(text(t!("setup.sign_in_detail")), palette.muted),
-                                palette,
-                            )
-                            .when(requesting_code, |row| {
-                                row.child(
-                                    btn_ghost("setup-cancel-request", palette, cx)
-                                        .label(text(t!("action.cancel")))
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.state.update(cx, |s, cx| s.cancel_sign_in(cx));
-                                        })),
-                                )
-                            })
-                            .child(
-                                btn_primary_lg("setup-sign-in")
-                                    .label(text(t!("account.sign_in")))
-                                    .disabled_cursor(busy)
-                                    .on_click(
-                                        cx.listener(|this, _, _, cx| this.state.update(cx, |s, cx| s.sign_in(cx))),
-                                    ),
-                            ),
-                        )
-                        .children(self.render_login_box(
-                            "setup-login-code-presence",
-                            login_prompt_now,
-                            palette,
-                            true,
-                            window,
-                            cx,
-                        )),
+                    div()
+                        .text_lg()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(palette.fg)
+                        .child(title),
                 )
-                .child(
-                    h_flex()
-                        .px_1()
-                        .gap_2()
-                        .items_start()
-                        .text_xs()
-                        .text_color(palette.muted)
-                        .child(Icon::new(IconName::Lock).xsmall().mt_0p5().flex_none())
-                        .child(div().flex_1().min_w_0().child(text(t!("setup.safe_note")))),
-                )
-                .children(known.map(|line| div().px_1().text_xs().text_color(palette.muted).child(line)))
-        } else {
-            let check = |id: &'static str,
-                         checked: bool,
-                         title: SharedString,
-                         explanation: SharedString,
-                         change: fn(&mut crate::state::SetupChoices, bool),
-                         window: &mut Window,
-                         cx: &mut Context<Self>| {
-                let view = cx.entity().clone();
-                h_flex()
-                    .px_4()
-                    .py_3()
-                    .gap_3()
-                    .items_start()
-                    .child(div().mt_0p5().child(animated_checkbox(
-                        id,
-                        checked,
-                        busy,
-                        None,
-                        palette,
-                        window,
-                        cx,
-                        move |next, _, cx| {
-                            view.update(cx, |this, cx| {
-                                this.state
-                                    .update(cx, |s, cx| s.toggle_setup(|c| change(c, next), cx));
-                            });
-                        },
-                    )))
-                    .child(
-                        v_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .gap_0p5()
-                            .child(div().text_sm().font_weight(FontWeight::MEDIUM).child(title))
-                            .child(div().text_xs().text_color(palette.muted).child(explanation)),
-                    )
-            };
-            let replaceable = found.as_ref().filter(|f| !secondary && (f.running || f.autostart));
-            let importable = found
-                .as_ref()
-                .filter(|_| !secondary)
-                .filter(|f| f.download_limit_kbps > 0 || f.upload_limit_kbps > 0 || !f.exclude.is_empty());
-            let mut list = card(palette)
-                .child(check(
-                    "setup-folder",
-                    choices.folder,
-                    text(t!("setup.folder_title", app = file_manager)),
-                    text(t!("setup.folder_detail")),
-                    |c, on| c.folder = on,
-                    window,
-                    cx,
-                ))
-                .when(nameable && choices.folder, |list| {
-                    list.child(
-                        h_flex()
-                            .pl(px(44.))
-                            .pr_4()
-                            .pb_3()
-                            .gap_3()
-                            .items_center()
-                            .child(
-                                div()
-                                    .w(px(96.))
-                                    .flex_none()
-                                    .text_xs()
-                                    .text_color(palette.muted)
-                                    .child(text(t!("setup.folder_name"))),
-                            )
-                            .child(div().flex_1().min_w_0().child(Input::new(&self.folder_name).disabled(busy))),
-                    )
-                })
-                .when_some(place.filter(|_| nameable && choices.folder), |list, place| {
-                    list.child(
-                        h_flex()
-                            .pl(px(44.))
-                            .pr_4()
-                            .pb_3()
-                            .gap_3()
-                            .items_center()
-                            .child(
-                                div()
-                                    .w(px(96.))
-                                    .flex_none()
-                                    .text_xs()
-                                    .text_color(palette.muted)
-                                    .child(text(t!("setup.folder_place"))),
-                            )
-                            .child(div().flex_1().min_w_0().text_sm().truncate().child(place))
-                            .child(
-                                btn_secondary("setup-place")
-                                    .label(text(t!("setup.change_place")))
-                                    .disabled_cursor(busy)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.state.update(cx, |s, cx| s.choose_folder_place(cx));
-                                    })),
-                            ),
-                    )
-                })
-                // The app itself was set up with the first account.
-                .when(!secondary, |list| {
-                    list.child(divider(palette).ml(px(44.))).child(check(
-                        "setup-login",
-                        choices.launch_at_login,
-                        text(t!("settings.launch_at_login")),
-                        text(t!("setup.login_detail")),
-                        |c, on| c.launch_at_login = on,
-                        window,
-                        cx,
-                    ))
-                });
-            let can_migrate_setup = supports_profile_migration
-                && !secondary
-                && !library
-                && choices.folder
-                && found.as_ref().is_some_and(|f| !f.redirected.is_empty());
-            if let Some(found) = replaceable {
-                list = list.child(divider(palette).ml(px(44.))).child(check(
-                    "setup-onedrive",
-                    choices.stop_onedrive,
-                    text(t!("setup.onedrive_title")),
-                    text(if cfg!(target_os = "macos") {
-                        t!("setup.onedrive_detail_macos")
-                    } else {
-                        t!("setup.onedrive_detail")
-                    }),
-                    |c, on| c.stop_onedrive = on,
-                    window,
-                    cx,
-                ));
-                if choices.stop_onedrive && !found.redirected.is_empty() && !(can_migrate_setup && choices.migrate_folders) {
-                    list = list.child(
-                        h_flex()
-                            .mx_4()
-                            .mb_3()
-                            .ml(px(44.))
-                            .p_2()
-                            .gap_2()
-                            .items_start()
-                            .rounded(px(8.))
-                            .bg(palette.warning.opacity(0.12))
-                            .text_xs()
-                            .child(Icon::new(IconName::TriangleAlert).small().text_color(palette.warning))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .child(text(t!(
-                                        "setup.redirected",
-                                        folders = crate::state::format_profile_folders(&found.redirected)
-                                    ))),
-                            ),
-                    );
-                }
-            }
-            if can_migrate_setup {
-                if let Some(found) = &found {
-                    let folders = crate::state::format_profile_folders(&found.redirected);
-                    list = list.child(divider(palette).ml(px(44.))).child(check(
-                        "setup-migrate-folders",
-                        choices.migrate_folders,
-                        text(t!("setup.migrate_title", folders = folders)),
-                        text(t!("setup.migrate_detail")),
-                        |c, on| c.migrate_folders = on,
-                        window,
-                        cx,
-                    ));
-                }
-            }
-            if let Some(found) = importable {
-                let mut parts = Vec::new();
-                if found.download_limit_kbps > 0 {
-                    parts.push(t!("setup.import_download", limit = found.download_limit_kbps).into_owned());
-                }
-                if found.upload_limit_kbps > 0 {
-                    parts.push(t!("setup.import_upload", limit = found.upload_limit_kbps).into_owned());
-                }
-                if !found.exclude.is_empty() {
-                    parts.push(t!("setup.import_exclude", count = found.exclude.len()).into_owned());
-                }
-                list = list.child(divider(palette).ml(px(44.))).child(check(
-                    "setup-import",
-                    choices.import_settings,
-                    text(t!("setup.import_title")),
-                    parts.join(" · ").into(),
-                    |c, on| c.import_settings = on,
-                    window,
-                    cx,
-                ));
-            }
-            let signed_in_label: Option<SharedString> = account.as_ref().and_then(|a| {
-                let who = if !a.email.is_empty() {
-                    a.email.as_ref()
-                } else if !a.name.is_empty() {
-                    a.name.as_ref()
+                .child(div().text_sm().text_color(palette.muted).child(subtitle))
+        };
+
+        // Shared beveled ("biseau") primary & secondary button styles across every wizard step.
+        let wizard_primary = |id: &'static str| {
+            btn_primary_lg(id)
+                .rounded(px(9.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .border_1()
+                .border_color(gpui_kit::white().opacity(if palette.dark { 0.18 } else { 0.22 }))
+                .shadow(vec![
+                    BoxShadow {
+                        color: gpui_kit::white().opacity(if palette.dark { 0.34 } else { 0.38 }),
+                        offset: point(px(0.), px(1.)),
+                        blur_radius: px(1.5),
+                        spread_radius: px(0.),
+                        inset: true,
+                    },
+                    BoxShadow {
+                        color: gpui_kit::black().opacity(if palette.dark { 0.32 } else { 0.24 }),
+                        offset: point(px(0.), px(-1.5)),
+                        blur_radius: px(2.),
+                        spread_radius: px(0.),
+                        inset: true,
+                    },
+                    BoxShadow {
+                        color: gpui_kit::white().opacity(0.10),
+                        offset: point(px(0.), px(0.)),
+                        blur_radius: px(3.),
+                        spread_radius: px(0.5),
+                        inset: true,
+                    },
+                    BoxShadow {
+                        color: gpui_kit::black().opacity(if palette.dark { 0.32 } else { 0.16 }),
+                        offset: point(px(0.), px(1.)),
+                        blur_radius: px(3.),
+                        spread_radius: px(0.),
+                        inset: false,
+                    },
+                    BoxShadow {
+                        color: palette.primary.opacity(if palette.dark { 0.30 } else { 0.24 }),
+                        offset: point(px(0.), px(6.)),
+                        blur_radius: px(16.),
+                        spread_radius: px(-3.),
+                        inset: false,
+                    },
+                ])
+        };
+
+        let wizard_secondary = |id: &'static str| {
+            btn_secondary_lg(id)
+                .rounded(px(9.))
+                .shadow(vec![
+                    BoxShadow {
+                        color: gpui_kit::white().opacity(if palette.dark { 0.11 } else { 0.85 }),
+                        offset: point(px(0.), px(1.)),
+                        blur_radius: px(1.),
+                        spread_radius: px(0.),
+                        inset: true,
+                    },
+                    BoxShadow {
+                        color: gpui_kit::black().opacity(if palette.dark { 0.30 } else { 0.08 }),
+                        offset: point(px(0.), px(-1.2)),
+                        blur_radius: px(1.5),
+                        spread_radius: px(0.),
+                        inset: true,
+                    },
+                    BoxShadow {
+                        color: gpui_kit::black().opacity(if palette.dark { 0.24 } else { 0.06 }),
+                        offset: point(px(0.), px(1.)),
+                        blur_radius: px(3.),
+                        spread_radius: px(0.),
+                        inset: false,
+                    },
+                ])
+        };
+
+        // ---- Step body --------------------------------------------------
+        let is_welcome = self.wizard_step == WizardStep::Welcome;
+        let reduce_motion = cx.reduce_motion();
+        let started_at = self.wizard_bg_started_at;
+        let step_content: AnyElement = match self.wizard_step {
+            WizardStep::Welcome => {
+                let greeting = if show_detected {
+                    text(t!("wizard.welcome_detected"))
                 } else {
-                    return None;
+                    text(t!("wizard.welcome_subtitle"))
                 };
-                let kind = if library {
-                    t!("account.type_library")
-                } else if a.personal {
-                    t!("account.type_personal")
-                } else {
-                    t!("account.type_work")
-                };
-                Some(format!("{who} · {kind}").into())
-            });
-            let step_header = h_flex()
-                .gap_3()
-                .items_center()
-                .justify_between()
-                .child(step(2))
-                .child(
+
+                let icon_side: f32 = if show_detected { 68. } else { 78. };
+                let shiny_logo = render_shiny_logo(icon_side, palette, started_at, reduce_motion);
+
+                let emblem: AnyElement = if show_detected {
                     h_flex()
-                        .min_w_0()
-                        .gap_2()
+                        .gap_4()
                         .items_center()
-                        .when_some(signed_in_label, |bar, label| {
-                            bar.child(Icon::new(IconName::CircleCheck).xsmall().text_color(palette.success).flex_none())
+                        .child(div().opacity(0.72).child(service_hero_badge(false, 52., palette)))
+                        .child(
+                            h_flex()
+                                .gap_1()
+                                .items_center()
+                                .child(div().size(px(4.)).rounded_full().bg(palette.muted.opacity(0.35)))
+                                .child(div().size(px(4.)).rounded_full().bg(palette.muted.opacity(0.60)))
                                 .child(
+                                    Icon::new(IconName::ChevronRight)
+                                        .small()
+                                        .text_color(palette.muted),
+                                ),
+                        )
+                        .child(shiny_logo)
+                        .into_any_element()
+                } else {
+                    shiny_logo.into_any_element()
+                };
+
+                let mut drive_chips = h_flex().gap_2().items_center().justify_center().flex_wrap();
+                for drive in detected_drives.iter().take(3) {
+                    let is_sp = drive.kind == Some(crate::host::DetectedDriveKind::SharePointLibrary);
+                    drive_chips = drive_chips.child(
+                        h_flex()
+                            .px_3()
+                            .py_1p5()
+                            .gap_2()
+                            .items_center()
+                            .rounded(px(9.))
+                            .bg(palette.surface)
+                            .border_1()
+                            .border_color(palette.border)
+                            .when(!palette.dark, |el| el.shadow_xs())
+                            .child(service_icon(is_sp, 16.))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(palette.fg)
+                                    .child(drive.label.clone()),
+                            )
+                            .when(drive.hydrated_bytes > 0, |chip| {
+                                chip.child(
                                     div()
                                         .text_xs()
                                         .text_color(palette.muted)
-                                        .truncate()
-                                        .child(label),
+                                        .child(human_size(drive.hydrated_bytes)),
                                 )
-                        })
-                        .when(!library, |bar| {
-                            bar.child(
-                                btn_ghost("setup-switch-account", palette, cx)
+                            }),
+                    );
+                }
+
+                v_flex()
+                    .w_full()
+                    .pb_8()
+                    .gap_6()
+                    .items_center()
+                    .child(emblem)
+                    .child(
+                        v_flex()
+                            .max_w(px(400.))
+                            .gap_3()
+                            .items_center()
+                            .child(wordmark(32., palette))
+                            .child(
+                                div()
+                                    .text_base()
+                                    .text_color(palette.muted)
+                                    .text_center()
+                                    .child(greeting),
+                            ),
+                    )
+                    .when(show_detected, |col| col.child(drive_chips))
+                    .child(
+                        v_flex()
+                            .pt_2()
+                            .gap_2()
+                            .items_center()
+                            .child(
+                                wizard_primary("wizard-welcome-start")
+                                    .h(px(40.))
+                                    .px_8()
+                                    .rounded(px(10.))
+                                    .label(text(t!("wizard.get_started")))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.set_wizard_step(WizardStep::SignIn, cx);
+                                    })),
+                            ),
+                    )
+                    .into_any_element()
+            }
+
+            WizardStep::SignIn => {
+                let requesting_code = busy && login_prompt_now.is_none();
+                v_flex()
+                    .gap_4()
+                    .child(
+                        hero_card(palette)
+                            .child(
+                                v_flex()
+                                    .w_full()
+                                    .px_6()
+                                    .py_8()
+                                    .gap_5()
+                                    .items_center()
+                                    .child(service_hero_badge(library, 56., palette))
+                                    .child(
+                                        div()
+                                            .text_lg()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(palette.fg)
+                                            .child(text(t!("wizard.signin_title"))),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .gap_2()
+                                            .items_center()
+                                            .when(requesting_code, |bar| {
+                                                bar.child(
+                                                    btn_ghost("setup-cancel-request", palette, cx)
+                                                        .label(text(t!("action.cancel")))
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            this.state.update(cx, |s, cx| s.cancel_sign_in(cx));
+                                                        })),
+                                                )
+                                            })
+                                            .child(
+                                                wizard_primary("setup-sign-in")
+                                                    .px_6()
+                                                    .label(text(t!("account.sign_in")))
+                                                    .disabled_cursor(busy)
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.state.update(cx, |s, cx| s.sign_in(cx))
+                                                    })),
+                                            ),
+                                    ),
+                            )
+                            .children(self.render_login_box(
+                                "setup-login-code-presence",
+                                login_prompt_now,
+                                palette,
+                                true,
+                                window,
+                                cx,
+                            )),
+                    )
+                    .when(!secondary && !library, |col| {
+                        col.child(
+                            h_flex().pt_1().child(
+                                btn_ghost("wizard-signin-back", palette, cx)
+                                    .disabled_cursor(busy)
+                                    .label(text(t!("wizard.back")))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.set_wizard_step(WizardStep::Welcome, cx);
+                                    })),
+                            ),
+                        )
+                    })
+                    .into_any_element()
+            }
+
+            WizardStep::Detected => {
+                let mut list = card(palette);
+                let mut warnings: Vec<String> = Vec::new();
+                for (idx, drive) in detected_drives.iter().enumerate() {
+                    if idx > 0 {
+                        list = list.child(divider_inset(palette, 64.));
+                    }
+                    for w in &drive.warnings {
+                        if !warnings.contains(w) {
+                            warnings.push(w.clone());
+                        }
+                    }
+                    let is_sp = drive.kind == Some(crate::host::DetectedDriveKind::SharePointLibrary);
+                    let mut badges = h_flex().gap_1p5().items_center().flex_wrap();
+                    if drive.hydrated_bytes > 0 {
+                        badges = badges.child(pill(
+                            text(t!("wizard.badge_local", size = human_size(drive.hydrated_bytes))),
+                            palette.active_text,
+                            palette.primary_soft,
+                        ));
+                    }
+                    if drive.dehydrated_files > 0 {
+                        badges = badges.child(pill(
+                            text(t!("wizard.badge_cloud", count = group_thousands(drive.dehydrated_files))),
+                            palette.muted,
+                            palette.surface_subtle,
+                        ));
+                    }
+                    if drive.pinned_count > 0 {
+                        badges = badges.child(pill(
+                            text(t!("setup.drive_pinned_count", count = drive.pinned_count)),
+                            palette.muted,
+                            palette.surface_subtle,
+                        ));
+                    }
+                    list = list.child(
+                        h_flex()
+                            .px_4()
+                            .py_3p5()
+                            .gap_3()
+                            .items_center()
+                            .child(service_hero_badge(is_sp, 36., palette))
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(palette.fg)
+                                            .truncate()
+                                            .child(drive.label.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(palette.muted)
+                                            .truncate()
+                                            .child(drive.folder.display().to_string()),
+                                    )
+                                    .child(badges),
+                            ),
+                    );
+                }
+
+                v_flex()
+                    .gap_4()
+                    .child(step_intro(
+                        text(t!("wizard.detected_title")),
+                        text(t!("wizard.detected_subtitle")),
+                    ))
+                    .child(list)
+                    .children(warnings.into_iter().map(|warning| {
+                        h_flex()
+                            .px_3p5()
+                            .py_2p5()
+                            .gap_2()
+                            .items_start()
+                            .rounded(px(10.))
+                            .bg(palette.warning.opacity(0.12))
+                            .border_1()
+                            .border_color(palette.warning.opacity(0.28))
+                            .text_xs()
+                            .child(
+                                Icon::new(IconName::TriangleAlert)
+                                    .small()
+                                    .text_color(palette.warning)
+                                    .flex_none(),
+                            )
+                            .child(div().flex_1().min_w_0().text_color(palette.fg).child(warning))
+                    }))
+                    .child(
+                        h_flex()
+                            .pt_2()
+                            .w_full()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                btn_ghost("wizard-switch-account", palette, cx)
                                     .disabled_cursor(busy)
                                     .label(text(t!("setup.switch_account")))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.state.update(cx, |s, cx| s.sign_out(cx));
                                     })),
                             )
-                        }),
-                );
-            v_flex()
-                .gap_3()
-                .opacity(step_opacity)
-                .mt(px(step_settle))
-                .child(step_header)
-                .child(list)
-                .child(
-                h_flex()
-                    .w_full()
-                    .gap_4()
-                    .items_center()
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .children(detail(text(t!("setup.start_detail")), palette.muted)),
+                            .child(
+                                wizard_primary("wizard-detected-next")
+                                    .px_5()
+                                    .label(text(t!("wizard.continue")))
+                                    .disabled_cursor(busy)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.set_wizard_step(WizardStep::Mode, cx);
+                                    })),
+                            ),
                     )
+                    .into_any_element()
+            }
+
+            WizardStep::Mode => {
+                let radio_dot = |selected: bool| {
+                    div()
+                        .size(px(18.))
+                        .mt_0p5()
+                        .flex_none()
+                        .rounded_full()
+                        .border_2()
+                        .border_color(if selected { palette.primary } else { palette.border_strong })
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .when(selected, |dot| {
+                            dot.child(div().size(px(8.)).rounded_full().bg(palette.primary))
+                        })
+                };
+
+                let new_folder_controls = |this: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
+                    let has_kfm = can_migrate_setup;
+                    let kfm_folders = found
+                        .as_ref()
+                        .map(|f| crate::state::format_profile_folders(&f.redirected))
+                        .unwrap_or_default();
+                    let mut box_col = v_flex().gap_3().pt_3();
+                    if nameable {
+                        let folder_name = this.ensure_folder_name(window, cx);
+                        box_col = box_col.child(
+                            h_flex()
+                                .gap_3()
+                                .items_center()
+                                .child(
+                                    div()
+                                        .w(px(84.))
+                                        .flex_none()
+                                        .text_xs()
+                                        .text_color(palette.muted)
+                                        .child(text(t!("setup.folder_name"))),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .child(Input::new(&folder_name).disabled(busy)),
+                                ),
+                        );
+                    }
+                    if let Some(p) = place.as_ref().filter(|_| nameable) {
+                        box_col = box_col.child(
+                            h_flex()
+                                .gap_3()
+                                .items_center()
+                                .child(
+                                    div()
+                                        .w(px(84.))
+                                        .flex_none()
+                                        .text_xs()
+                                        .text_color(palette.muted)
+                                        .child(text(t!("setup.folder_place"))),
+                                )
+                                .child(div().flex_1().min_w_0().text_sm().truncate().child(p.clone()))
+                                .child(
+                                    wizard_secondary("setup-place")
+                                        .h(px(32.))
+                                        .label(text(t!("setup.change_place")))
+                                        .disabled_cursor(busy)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.state.update(cx, |s, cx| s.choose_folder_place(cx));
+                                        })),
+                                ),
+                        );
+                    }
+                    if has_kfm {
+                        let view = cx.entity().clone();
+                        box_col = box_col.child(
+                            h_flex()
+                                .pt_1()
+                                .gap_3()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(palette.fg)
+                                        .child(text(t!("wizard.move_kfm_short", folders = kfm_folders))),
+                                )
+                                .child(animated_switch(
+                                    "wizard-kfm-switch",
+                                    choices.migrate_folders,
+                                    busy,
+                                    palette,
+                                    window,
+                                    cx,
+                                    move |next, _, cx| {
+                                        view.update(cx, |this, cx| {
+                                            this.state.update(cx, |s, cx| {
+                                                s.toggle_setup(|c| c.migrate_folders = next, cx)
+                                            });
+                                        });
+                                    },
+                                )),
+                        );
+                    }
+                    box_col.into_any_element()
+                };
+
+                let mode_cards: AnyElement = if let Some(ref drive) = takeover_drive {
+                    let inplace_selected = choices.take_over_in_place;
+                    let new_selected = !inplace_selected;
+                    let has_extra_new_controls = nameable || can_migrate_setup;
+
+                    let mut inplace_tags = h_flex().gap_1p5().items_center().flex_wrap().pt_1();
+                    if cfg!(target_os = "linux") {
+                        inplace_tags = inplace_tags.child(pill(
+                            text(t!("wizard.tag_backup_safe")),
+                            palette.active_text,
+                            palette.primary_soft,
+                        ));
+                    } else if drive.hydrated_bytes > 0 {
+                        inplace_tags = inplace_tags.child(pill(
+                            text(t!("wizard.tag_keep_local", size = human_size(drive.hydrated_bytes))),
+                            palette.active_text,
+                            palette.primary_soft,
+                        ));
+                    }
+                    inplace_tags = inplace_tags
+                        .child(pill(
+                            text(t!("wizard.tag_disables_od")),
+                            palette.muted,
+                            palette.surface_subtle,
+                        ))
+                        .child(pill(
+                            text(t!("wizard.tag_reversible")),
+                            palette.muted,
+                            palette.surface_subtle,
+                        ));
+
+                    let card_inplace = div()
+                        .id("wizard-mode-inplace")
+                        .p_4()
+                        .rounded(px(12.))
+                        .border_1()
+                        .cursor_pointer()
+                        .when(inplace_selected, |c| {
+                            c.border_color(palette.primary)
+                                .bg(palette.primary.opacity(if palette.dark { 0.12 } else { 0.05 }))
+                        })
+                        .when(!inplace_selected, |c| {
+                            c.border_color(palette.border)
+                                .bg(palette.surface)
+                                .hover(|s| s.border_color(palette.border_strong))
+                        })
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.state.update(cx, |s, cx| {
+                                s.toggle_setup(
+                                    |c| {
+                                        c.folder = true;
+                                        c.take_over_in_place = true;
+                                    },
+                                    cx,
+                                )
+                            });
+                        }))
+                        .child(
+                            h_flex()
+                                .gap_3()
+                                .items_start()
+                                .child(radio_dot(inplace_selected))
+                                .child(
+                                    v_flex()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .gap_1()
+                                        .child(
+                                            h_flex()
+                                                .gap_2()
+                                                .items_center()
+                                                .flex_wrap()
+                                                .child(
+                                                    div()
+                                                        .text_sm()
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(palette.fg)
+                                                        .child(text(t!("wizard.mode_inplace_title"))),
+                                                )
+                                                .child(pill(
+                                                    text(t!("wizard.recommended")),
+                                                    palette.active_text,
+                                                    palette.primary_soft,
+                                                )),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(palette.muted)
+                                                .child(text(t!(
+                                                    "wizard.mode_inplace_sub",
+                                                    path = drive.folder.display().to_string()
+                                                ))),
+                                        )
+                                        .child(inplace_tags),
+                                ),
+                        );
+
+                    let extra_disclosure = if has_extra_new_controls {
+                        let extra_el = new_folder_controls(self, window, cx);
+                        animated_disclosure("wizard-new-folder-extra", new_selected, window, cx, move |_| extra_el)
+                    } else {
+                        None
+                    };
+
+                    let card_new = div()
+                        .id("wizard-mode-new")
+                        .p_4()
+                        .rounded(px(12.))
+                        .border_1()
+                        .cursor_pointer()
+                        .when(new_selected, |c| {
+                            c.border_color(palette.primary)
+                                .bg(palette.primary.opacity(if palette.dark { 0.12 } else { 0.05 }))
+                        })
+                        .when(!new_selected, |c| {
+                            c.border_color(palette.border)
+                                .bg(palette.surface)
+                                .hover(|s| s.border_color(palette.border_strong))
+                        })
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.state.update(cx, |s, cx| {
+                                s.toggle_setup(
+                                    |c| {
+                                        c.folder = true;
+                                        c.take_over_in_place = false;
+                                    },
+                                    cx,
+                                )
+                            });
+                        }))
+                        .child(
+                            h_flex()
+                                .gap_3()
+                                .items_start()
+                                .child(radio_dot(new_selected))
+                                .child(
+                                    v_flex()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .gap_1()
+                                        .child(
+                                            div()
+                                                .text_sm()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(palette.fg)
+                                                .child(text(t!("wizard.mode_new_title"))),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(palette.muted)
+                                                .child(text(t!("wizard.mode_new_sub"))),
+                                        )
+                                        .children(extra_disclosure),
+                                ),
+                        );
+
+                    v_flex().gap_3().child(card_inplace).child(card_new).into_any_element()
+                } else {
+                    let view = cx.entity().clone();
+                    let extra_el = (nameable || can_migrate_setup).then(|| new_folder_controls(self, window, cx));
+                    card(palette)
+                        .child(
+                            row(
+                                IconName::Folder,
+                                text(t!("setup.folder_title", app = file_manager)),
+                                detail(text(t!("setup.folder_detail")), palette.muted),
+                                palette,
+                            )
+                            .child(animated_switch(
+                                "wizard-simple-folder",
+                                choices.folder,
+                                busy,
+                                palette,
+                                window,
+                                cx,
+                                move |next, _, cx| {
+                                    view.update(cx, |this, cx| {
+                                        this.state.update(cx, |s, cx| s.toggle_setup(|c| c.folder = next, cx));
+                                    });
+                                },
+                            )),
+                        )
+                        .when_some(extra_el.filter(|_| choices.folder), |c, el| {
+                            c.child(divider(palette))
+                                .child(div().px_4().pb_4().child(el))
+                        })
+                        .into_any_element()
+                };
+
+                let intro_title = if takeover_drive.is_some() {
+                    text(t!("wizard.mode_title"))
+                } else {
+                    text(t!("wizard.mode_title_simple"))
+                };
+                let intro_sub = if takeover_drive.is_some() {
+                    text(t!("wizard.mode_subtitle"))
+                } else {
+                    text(t!("wizard.mode_subtitle_simple"))
+                };
+
+                let back_button: AnyElement = if show_detected {
+                    wizard_secondary("wizard-mode-back")
+                        .px_4()
+                        .label(text(t!("wizard.back")))
+                        .disabled_cursor(busy)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.set_wizard_step(WizardStep::Detected, cx);
+                        }))
+                        .into_any_element()
+                } else if !library {
+                    btn_ghost("wizard-mode-switch-account", palette, cx)
+                        .disabled_cursor(busy)
+                        .label(text(t!("setup.switch_account")))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.state.update(cx, |s, cx| s.sign_out(cx));
+                        }))
+                        .into_any_element()
+                } else {
+                    div().into_any_element()
+                };
+
+                v_flex()
+                    .gap_4()
+                    .child(step_intro(intro_title, intro_sub))
+                    .child(mode_cards)
                     .child(
-                        btn_primary_lg("setup-finish")
-                            .label(text(t!("setup.finish")))
-                            .disabled_cursor(busy)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                let name = nameable.then(|| this.folder_name.read(cx).value().to_string());
-                                this.state.update(cx, |s, cx| s.finish_setup(name, cx))
-                            })),
-                    ),
-            )
+                        h_flex()
+                            .pt_2()
+                            .w_full()
+                            .items_center()
+                            .justify_between()
+                            .child(back_button)
+                            .child(
+                                wizard_primary("wizard-mode-next")
+                                    .px_5()
+                                    .label(text(t!("wizard.continue")))
+                                    .disabled_cursor(busy)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.set_wizard_step(WizardStep::Review, cx);
+                                    })),
+                            ),
+                    )
+                    .into_any_element()
+            }
+
+            WizardStep::Review => {
+                let typed_name = self
+                    .folder_name
+                    .as_ref()
+                    .map(|(i, _)| i.read(cx).value().trim().to_string())
+                    .unwrap_or_else(|| {
+                        self.synced_folder_name
+                            .clone()
+                            .unwrap_or_else(|| "BetterDrive".into())
+                            .to_string()
+                    });
+                let folder_summary: SharedString = if let Some(drive) = takeover_drive.as_ref().filter(|_| using_takeover) {
+                    drive.folder.display().to_string().into()
+                } else if !choices.folder {
+                    text(t!("folder.disabled"))
+                } else if nameable {
+                    match (&place, typed_name.is_empty()) {
+                        (Some(p), false) => {
+                            let sep = if cfg!(windows) { "\\" } else { "/" };
+                            format!("{p}{sep}{typed_name}").into()
+                        }
+                        (_, false) => typed_name.into(),
+                        (Some(p), true) => p.clone(),
+                        (None, true) => text(t!("setup.folder_title", app = file_manager)),
+                    }
+                } else {
+                    text(t!("setup.folder_title", app = file_manager))
+                };
+
+                let mut summary = card(palette).child(
+                    row(
+                        IconName::Folder,
+                        text(t!("wizard.review_folder")),
+                        detail(folder_summary, palette.muted),
+                        palette,
+                    )
+                    .when(choices.folder, |r| {
+                        r.child(if using_takeover {
+                            pill(text(t!("wizard.pill_inplace")), palette.active_text, palette.primary_soft)
+                        } else {
+                            pill(text(t!("wizard.pill_new_folder")), palette.muted, palette.surface_subtle)
+                        })
+                    }),
+                );
+
+                if !secondary && can_migrate_setup && choices.migrate_folders && !using_takeover {
+                    let kfm_folders = found
+                        .as_ref()
+                        .map(|f| crate::state::format_profile_folders(&f.redirected))
+                        .unwrap_or_default();
+                    summary = summary.child(divider(palette)).child(
+                        row(
+                            IconName::FolderInput,
+                            text(t!("wizard.review_kfm")),
+                            detail(text(t!("wizard.move_kfm_short", folders = kfm_folders)), palette.muted),
+                            palette,
+                        ),
+                    );
+                }
+
+                if !secondary && (using_takeover || replaceable.is_some()) {
+                    summary = summary.child(divider(palette));
+                    if using_takeover {
+                        summary = summary.child(
+                            row(
+                                IconName::Power,
+                                text(t!("wizard.review_onedrive")),
+                                detail(text(t!("wizard.review_od_auto")), palette.muted),
+                                palette,
+                            )
+                            .child(pill(
+                                text(t!("wizard.pill_disabled")),
+                                palette.success,
+                                palette.success.opacity(0.14),
+                            )),
+                        );
+                    } else {
+                        let view = cx.entity().clone();
+                        summary = summary.child(
+                            row(
+                                IconName::Power,
+                                text(t!("wizard.review_onedrive")),
+                                detail(text(t!("wizard.review_od_optional")), palette.muted),
+                                palette,
+                            )
+                            .child(animated_switch(
+                                "wizard-review-stop-od",
+                                choices.stop_onedrive,
+                                busy,
+                                palette,
+                                window,
+                                cx,
+                                move |next, _, cx| {
+                                    view.update(cx, |this, cx| {
+                                        this.state.update(cx, |s, cx| {
+                                            s.toggle_setup(|c| c.stop_onedrive = next, cx)
+                                        });
+                                    });
+                                },
+                            )),
+                        );
+                    }
+                }
+
+                if !secondary {
+                    let view = cx.entity().clone();
+                    summary = summary.child(divider(palette)).child(
+                        row(
+                            IconName::Play,
+                            text(t!("settings.launch_at_login")),
+                            detail(text(t!("setup.login_detail")), palette.muted),
+                            palette,
+                        )
+                        .child(animated_switch(
+                            "wizard-review-login",
+                            choices.launch_at_login,
+                            busy,
+                            palette,
+                            window,
+                            cx,
+                            move |next, _, cx| {
+                                view.update(cx, |this, cx| {
+                                    this.state.update(cx, |s, cx| {
+                                        s.toggle_setup(|c| c.launch_at_login = next, cx)
+                                    });
+                                });
+                            },
+                        )),
+                    );
+                }
+
+                if let Some(found) = importable {
+                    let mut parts = Vec::new();
+                    if found.download_limit_kbps > 0 {
+                        parts.push(t!("setup.import_download", limit = found.download_limit_kbps).into_owned());
+                    }
+                    if found.upload_limit_kbps > 0 {
+                        parts.push(t!("setup.import_upload", limit = found.upload_limit_kbps).into_owned());
+                    }
+                    if !found.exclude.is_empty() {
+                        parts.push(t!("setup.import_exclude", count = found.exclude.len()).into_owned());
+                    }
+                    let view = cx.entity().clone();
+                    summary = summary.child(divider(palette)).child(
+                        row(
+                            IconName::SlidersHorizontal,
+                            text(t!("setup.import_title")),
+                            detail(parts.join(" · "), palette.muted),
+                            palette,
+                        )
+                        .child(animated_switch(
+                            "wizard-review-import",
+                            choices.import_settings,
+                            busy,
+                            palette,
+                            window,
+                            cx,
+                            move |next, _, cx| {
+                                view.update(cx, |this, cx| {
+                                    this.state.update(cx, |s, cx| {
+                                        s.toggle_setup(|c| c.import_settings = next, cx)
+                                    });
+                                });
+                            },
+                        )),
+                    );
+                }
+
+                let cta_label = if using_takeover || (!secondary && replaceable.is_some() && choices.stop_onedrive) {
+                    text(t!("wizard.finish_switch"))
+                } else {
+                    text(t!("setup.finish"))
+                };
+
+                v_flex()
+                    .gap_4()
+                    .child(step_intro(
+                        text(t!("wizard.review_title")),
+                        text(t!("wizard.review_subtitle")),
+                    ))
+                    .child(summary)
+                    .child(
+                        h_flex()
+                            .pt_2()
+                            .w_full()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                wizard_secondary("wizard-review-back")
+                                    .px_4()
+                                    .label(text(t!("wizard.back")))
+                                    .disabled_cursor(busy)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.set_wizard_step(WizardStep::Mode, cx);
+                                    })),
+                            )
+                            .child(
+                                wizard_primary("setup-finish")
+                                    .px_5()
+                                    .label(cta_label)
+                                    .disabled_cursor(busy)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        let name = nameable.then(|| {
+                                            this.folder_name
+                                                .as_ref()
+                                                .map(|(i, _)| i.read(cx).value().to_string())
+                                                .unwrap_or_else(|| {
+                                                    this.synced_folder_name
+                                                        .clone()
+                                                        .unwrap_or_else(|| "BetterDrive".into())
+                                                        .to_string()
+                                                })
+                                        });
+                                        this.state.update(cx, |s, cx| s.finish_setup(name, cx))
+                                    })),
+                            ),
+                    )
+                    .into_any_element()
+            }
         };
+
+        let eased = sample_entrance(self.wizard_enter_at, 180, window, cx);
+        let slide_x = (1.0 - eased) * 14.0 * self.wizard_dir;
+
+        if is_welcome {
+            let appearance_idx = match self.app.read(cx).settings.appearance {
+                Appearance::System => 0,
+                Appearance::Light => 1,
+                Appearance::Dark => 2,
+            };
+            let theme_chooser = self.render_icon_theme_picker(appearance_idx, palette, window, cx);
+
+            return v_flex()
+                .relative()
+                .flex_1()
+                .min_h_0()
+                .size_full()
+                .overflow_hidden()
+                .items_center()
+                .justify_center()
+                .child(
+                    v_flex()
+                        .w_full()
+                        .max_w(px(520.))
+                        .px_6()
+                        .opacity(eased)
+                        .ml(px(slide_x))
+                        .child(step_content),
+                )
+                .child(
+                    h_flex()
+                        .absolute()
+                        .bottom_5()
+                        .left_0()
+                        .right_0()
+                        .justify_center()
+                        .items_center()
+                        .child(theme_chooser),
+                )
+                .into_any_element();
+        }
 
         v_flex()
             .flex_1()
@@ -1568,27 +2565,27 @@ impl MainView {
             .child(
                 v_flex()
                     .w_full()
-                    .max_w(px(540.))
+                    .max_w(px(520.))
                     .px_6()
                     .pt_8()
                     .pb_6()
-                    .gap_5()
-                    .child(
-                        h_flex().gap_4().child(logo(56.)).child(
-                            div()
-                                .text_xl()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .child(text(if library {
-                                    t!("library.add")
-                                } else if secondary {
-                                    t!("accounts.add")
-                                } else {
-                                    t!("setup.title")
-                                })),
-                        ),
-                    )
-                    .child(body)
+                    .gap_6()
+                    .child(header)
+                    .child(stepper)
+                    .child(div().opacity(eased).ml(px(slide_x)).child(step_content))
                     .when(show_status, |column| column.child(self.status_line(palette, cx).px_1()))
+                    .when(!secondary && !library && signed_in, |column| {
+                        column.child(
+                            h_flex().w_full().justify_center().pt_1().child(
+                                btn_ghost("wizard-skip", palette, cx)
+                                    .disabled_cursor(busy)
+                                    .label(text(t!("wizard.skip")))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.state.update(cx, |s, cx| s.skip_setup(cx));
+                                    })),
+                            ),
+                        )
+                    })
                     .when(secondary, |column| {
                         column.child(
                             h_flex().child(
@@ -1612,6 +2609,415 @@ impl MainView {
             )
             .into_any_element()
     }
+
+    /// Compact icon-only theme picker (System / Light / Dark) with a liquid-style
+    /// toggle morph capsule that glides & stretches on click and softly tracks hover.
+    fn render_icon_theme_picker(
+        &mut self,
+        active_idx: usize,
+        palette: Tokens,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let slot_w: f32 = 34.0;
+        let slot_h: f32 = 30.0;
+        let gap: f32 = 2.0;
+        let pad: f32 = 3.0;
+        let stride = slot_w + gap;
+
+        let target_x = pad + active_idx as f32 * stride;
+        let active_x = transition(
+            "wizard-theme-active-x",
+            target_x,
+            crate::motion::spatial(Duration::from_millis(220)),
+            window,
+            cx,
+        );
+        // Mid-flight liquid morph: capsule stretches horizontally while sliding and settles back.
+        let travel = (target_x - active_x).abs();
+        let hover_active = self.wizard_theme_hover == Some(active_idx);
+        let hover_swell = transition(
+            "wizard-theme-active-swell",
+            if hover_active { 1.0_f32 } else { 0.0_f32 },
+            crate::motion::spatial(Duration::from_millis(160)),
+            window,
+            cx,
+        );
+        let stretch_x = (travel * 0.34).min(14.0) + hover_swell * 2.0;
+        let squish_y = (travel * 0.07).min(2.2);
+        let pill_w = slot_w + stretch_x;
+        let pill_h = slot_h - squish_y;
+        let pill_left = active_x - stretch_x * 0.5;
+        let pill_top = pad + squish_y * 0.5;
+
+        // Soft hover-tracking capsule that glides smoothly to any hovered inactive icon.
+        let hovered_inactive = self.wizard_theme_hover.filter(|&i| i != active_idx);
+        let hover_target_x = pad + hovered_inactive.unwrap_or(active_idx) as f32 * stride;
+        let hover_x = transition(
+            "wizard-theme-hover-x",
+            hover_target_x,
+            crate::motion::spatial(Duration::from_millis(180)),
+            window,
+            cx,
+        );
+        let hover_opacity = transition(
+            "wizard-theme-hover-op",
+            if hovered_inactive.is_some() { 1.0_f32 } else { 0.0_f32 },
+            crate::motion::fade(Duration::from_millis(140)),
+            window,
+            cx,
+        );
+        let hover_stretch = ((hover_target_x - hover_x).abs() * 0.25).min(10.0);
+
+        let hover_capsule = div()
+            .absolute()
+            .top(px(pad + 1.0))
+            .left(px(hover_x - hover_stretch * 0.5))
+            .w(px(slot_w + hover_stretch))
+            .h(px(slot_h - 2.0))
+            .rounded_full()
+            .bg(palette.hover_subtle.opacity(hover_opacity));
+
+        let active_capsule = div()
+            .absolute()
+            .top(px(pill_top))
+            .left(px(pill_left))
+            .w(px(pill_w))
+            .h(px(pill_h))
+            .rounded_full()
+            .bg(palette.surface)
+            .border_1()
+            .border_color(if palette.dark {
+                gpui_kit::white().opacity(0.14)
+            } else {
+                palette.border
+            })
+            .shadow(vec![
+                BoxShadow {
+                    color: gpui_kit::white().opacity(if palette.dark { 0.14 } else { 0.90 }),
+                    offset: point(px(0.), px(1.)),
+                    blur_radius: px(1.),
+                    spread_radius: px(0.),
+                    inset: true,
+                },
+                BoxShadow {
+                    color: gpui_kit::black().opacity(if palette.dark { 0.34 } else { 0.10 }),
+                    offset: point(px(0.), px(1.5)),
+                    blur_radius: px(4.),
+                    spread_radius: px(0.),
+                    inset: false,
+                },
+            ]);
+
+        let items: [(usize, &'static str, IconName, Appearance, Hsla); 3] = [
+            (0, "wizard-theme-sys", IconName::SunMoon, Appearance::System, palette.primary),
+            (1, "wizard-theme-light", IconName::Sun, Appearance::Light, palette.apricot),
+            (2, "wizard-theme-dark", IconName::Moon, Appearance::Dark, palette.primary),
+        ];
+
+        let mut row = h_flex().relative().gap(px(gap)).items_center();
+        for (idx, id, icon, choice, active_tint) in items {
+            let is_active = idx == active_idx;
+            let is_hovered = self.wizard_theme_hover == Some(idx);
+            let fh = focus_handle(id, window, cx);
+            let lift = transition(
+                (id, "lift"),
+                if is_hovered && !is_active { -1.2_f32 } else { 0.0_f32 },
+                crate::motion::spatial(Duration::from_millis(150)),
+                window,
+                cx,
+            );
+            let icon_color = if is_active {
+                active_tint
+            } else if is_hovered {
+                palette.fg
+            } else {
+                palette.muted
+            };
+
+            row = row.child(
+                div()
+                    .id(id)
+                    .w(px(slot_w))
+                    .h(px(slot_h))
+                    .rounded_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .border_1()
+                    .border_color(gpui_kit::transparent_black())
+                    .track_focus(&fh)
+                    .tab_stop(true)
+                    .focus_visible(|s| s.border_color(palette.ring))
+                    .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                        let next = if *hovered {
+                            Some(idx)
+                        } else if this.wizard_theme_hover == Some(idx) {
+                            None
+                        } else {
+                            this.wizard_theme_hover
+                        };
+                        if next != this.wizard_theme_hover {
+                            this.wizard_theme_hover = next;
+                            cx.notify();
+                        }
+                    }))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.app.update(cx, |s, cx| s.set_appearance(choice, cx));
+                        crate::apply_appearance(choice, Some(window), cx);
+                    }))
+                    .on_key_down(cx.listener(move |this, ev: &gpui_kit::KeyDownEvent, window, cx| {
+                        if matches!(ev.keystroke.key.as_str(), "enter" | "space") {
+                            this.app.update(cx, |s, cx| s.set_appearance(choice, cx));
+                            crate::apply_appearance(choice, Some(window), cx);
+                        }
+                    }))
+                    .child(
+                        div()
+                            .mt(px(lift))
+                            .child(Icon::new(icon).small().text_color(icon_color)),
+                    ),
+            );
+        }
+
+        div()
+            .id("wizard-theme-picker")
+            .relative()
+            .p(px(pad))
+            .rounded_full()
+            .bg(palette.segment_track)
+            .border_1()
+            .border_color(palette.border_subtle)
+            .shadow(vec![BoxShadow {
+                color: gpui_kit::black().opacity(if palette.dark { 0.28 } else { 0.06 }),
+                offset: point(px(0.), px(1.)),
+                blur_radius: px(2.),
+                spread_radius: px(0.),
+                inset: true,
+            }])
+            .child(hover_capsule)
+            .child(active_capsule)
+            .child(row)
+    }
+}
+
+/// Smoothly samples the BetterDrive cloud icon's 3-color palette
+/// (Electric Indigo -> Orchid Pink -> Warm Apricot) along a cyclic phase `u` in `[0, 1)`.
+fn icon_palette_color(u: f32) -> Hsla {
+    let c0: Hsla = rgb(0x6366FF).into(); // Left cloud lobe — Indigo
+    let c1: Hsla = rgb(0xF35AC4).into(); // Top cloud lobe — Orchid Pink
+    let c2: Hsla = rgb(0xFFA048).into(); // Right cloud lobe — Warm Apricot
+    let stops = [c0, c1, c2];
+    let p = u.rem_euclid(1.0) * 3.0;
+    let idx = (p.floor() as usize) % 3;
+    let next = (idx + 1) % 3;
+    let f = p - p.floor();
+    let a = stops[idx];
+    let b = stops[next];
+    // Shortest-arc hue interpolation so Indigo <-> Orchid <-> Apricot never passes through green.
+    let mut dh = b.h - a.h;
+    if dh > 0.5 {
+        dh -= 1.0;
+    } else if dh < -0.5 {
+        dh += 1.0;
+    }
+    Hsla {
+        h: (a.h + dh * f).rem_euclid(1.0),
+        s: a.s + (b.s - a.s) * f,
+        l: a.l + (b.l - a.l) * f,
+        a: 1.0,
+    }
+}
+
+/// Maps an angle (radians, screen coords: 0=right, -PI/2=top, PI=left) to the
+/// BetterDrive cloud icon's natural 3-color spatial palette:
+/// Left = Electric Indigo, Top = Orchid Pink, Right = Warm Apricot.
+fn icon_angle_color(ang: f32, color_shift: f32) -> Hsla {
+    // Map angle so PI -> 0.0 (Indigo), -PI/2 -> 1/3 (Orchid), ~0.15 -> 2/3 (Apricot).
+    let normalized = ((ang + std::f32::consts::PI) / (2.0 * std::f32::consts::PI) + color_shift).rem_euclid(1.0);
+    icon_palette_color(normalized)
+}
+
+/// Renders the BetterDrive app icon surrounded by an organic, wavy solar-corona
+/// glow whose individual rays vary in length, thickness, and sway speed — colored
+/// from the icon's Indigo / Orchid Pink / Warm Apricot palette.
+fn render_shiny_logo(side: f32, palette: Tokens, started_at: Instant, reduce_motion: bool) -> impl IntoElement {
+    let stage: f32 = side + 200.0;
+    let pad = (stage - side) * 0.5;
+    let radius = side * 0.224;
+
+    let indigo: Hsla = rgb(0x6366FF).into();
+    let orchid: Hsla = rgb(0xF35AC4).into();
+    let apricot: Hsla = rgb(0xFFA048).into();
+
+    // GPU-native solar corona evaluated directly in the paint pass on every vsync
+    // frame (true 60/120Hz without re-laying out MainView; static under Reduce Motion).
+    let glow_canvas = canvas(
+        |_, _, _| {},
+        move |bounds, _, window, _| {
+            let t = if reduce_motion {
+                0.0_f32
+            } else {
+                if window.is_window_active() {
+                    window.request_animation_frame();
+                }
+                started_at.elapsed().as_secs_f32()
+            };
+
+            let cx = f32::from(bounds.origin.x) + f32::from(bounds.size.width) * 0.5;
+            let cy = f32::from(bounds.origin.y) + f32::from(bounds.size.height) * 0.5;
+            let dark = palette.dark;
+            let color_shift = if reduce_motion { 0.0 } else { t * 0.055 };
+            let rim_color = icon_palette_color(if reduce_motion { 0.15 } else { t * 0.08 });
+
+            // 1. Steady soft tri-color core glow hugging the icon squircle.
+            let core_lobes: [(f32, Hsla, f32); 3] = [
+                (std::f32::consts::PI, indigo, if dark { 0.36 } else { 0.25 }),
+                (-std::f32::consts::FRAC_PI_2, orchid, if dark { 0.32 } else { 0.22 }),
+                (0.15, apricot, if dark { 0.32 } else { 0.22 }),
+            ];
+            for (ang, color, alpha) in core_lobes {
+                let off = side * 0.10;
+                let sz = side * 0.80;
+                let b = Bounds::new(
+                    point(px(cx + ang.cos() * off - sz * 0.5), px(cy + ang.sin() * off - sz * 0.5)),
+                    size(px(sz), px(sz)),
+                );
+                window.paint_drop_shadows(
+                    b,
+                    Corners::all(px(sz * 0.30)),
+                    &[BoxShadow {
+                        color: color.opacity(alpha),
+                        offset: point(px(0.), px(0.)),
+                        blur_radius: px(18.),
+                        spread_radius: px(0.),
+                        inset: false,
+                    }],
+                );
+            }
+
+            // 2. 12 distinct, softly blurred wavy solar corona rays ("rayons") with uneven
+            //    lengths, thicknesses, and lively independent undulation (no hard vector edges).
+            //    Tuple: (angle_deg, base_length_factor, base_thickness_px, wave_freq, phase)
+            const RAYS: [(f32, f32, f32, f32, f32); 12] = [
+                (10.0, 1.50, 11.5, 1.65, 0.2),
+                (42.0, 0.78, 6.0, 2.25, 1.8),
+                (70.0, 1.66, 13.5, 1.40, 3.2),
+                (102.0, 0.84, 6.8, 2.10, 0.9),
+                (132.0, 1.48, 11.0, 1.55, 4.5),
+                (165.0, 0.74, 5.8, 2.35, 2.4),
+                (194.0, 1.68, 14.0, 1.35, 5.1),
+                (226.0, 0.86, 6.6, 2.05, 1.2),
+                (255.0, 1.54, 12.0, 1.50, 3.9),
+                (288.0, 0.78, 6.0, 2.30, 0.6),
+                (316.0, 1.62, 13.0, 1.45, 2.8),
+                (344.0, 0.82, 6.5, 2.15, 4.9),
+            ];
+
+            let half = side * 0.5;
+            let corona_spin = if reduce_motion { 0.0 } else { t * 0.18 };
+            for (deg, len_fac, base_w, freq, phase) in RAYS {
+                let base_ang = deg.to_radians() + corona_spin;
+                let (sway, len_wave, thick_wave, shimmer) = if reduce_motion {
+                    (0.0, 0.0, 1.0, 1.0)
+                } else {
+                    let s1 = (t * freq + phase).sin();
+                    let s2 = (t * (freq * 0.63) + phase * 1.7).cos();
+                    (
+                        0.12 * (t * (freq * 0.72) + phase * 1.3).sin(),
+                        0.46 * s1 + 0.18 * s2,
+                        0.82 + 0.26 * (t * (freq * 0.85) + phase * 0.9).cos(),
+                        0.68 + 0.44 * (0.5 + 0.5 * s1),
+                    )
+                };
+
+                let ang = base_ang + sway;
+                let dx = ang.cos();
+                let dy = ang.sin();
+
+                let reach = (side * 0.46) * (len_fac + len_wave).max(0.35);
+                let ray_w = base_w * thick_wave;
+                let color = icon_angle_color(ang, color_shift);
+
+                // Step 3 tapering, softly blurred SDF light plumes outward along each ray:
+                // tight enough blur (8-16px) so individual sunbeams read clearly as wavy rays,
+                // yet 100% Gaussian-soft with zero visible lines.
+                // Tuple: (fraction_along_ray, size_factor, blur_px, dark_alpha, light_alpha)
+                let steps: [(f32, f32, f32, f32, f32); 3] = [
+                    (0.24, 1.30, 8.0 + ray_w * 0.35, 0.34, 0.26),
+                    (0.58, 0.92, 11.0 + ray_w * 0.45, 0.26, 0.20),
+                    (0.92, 0.58, 14.5 + ray_w * 0.55, 0.18, 0.13),
+                ];
+                for (frac, sz_fac, blur, da, la) in steps {
+                    let dist = half * 0.82 + reach * frac;
+                    let sz = (ray_w * sz_fac).clamp(5.0, 20.0);
+                    let b = Bounds::new(
+                        point(px(cx + dx * dist - sz * 0.5), px(cy + dy * dist - sz * 0.5)),
+                        size(px(sz), px(sz)),
+                    );
+                    let alpha = (if dark { da } else { la } * shimmer).clamp(0.0, 0.52);
+                    window.paint_drop_shadows(
+                        b,
+                        Corners::all(px(sz * 0.5)),
+                        &[BoxShadow {
+                            color: color.opacity(alpha),
+                            offset: point(px(0.), px(0.)),
+                            blur_radius: px(blur),
+                            spread_radius: px(0.),
+                            inset: false,
+                        }],
+                    );
+                }
+            }
+
+            // 3. Soft luminous rim hugging the icon squircle edge.
+            let icon_bounds = Bounds::new(
+                point(px(cx - side * 0.5), px(cy - side * 0.5)),
+                size(px(side), px(side)),
+            );
+            window.paint_drop_shadows(
+                icon_bounds,
+                Corners::all(px(radius)),
+                &[BoxShadow {
+                    color: rim_color.opacity(if dark { 0.44 } else { 0.26 }),
+                    offset: point(px(0.), px(0.)),
+                    blur_radius: px(6.),
+                    spread_radius: px(0.5),
+                    inset: false,
+                }],
+            );
+        },
+    )
+    .size_full();
+
+    let stage_layer = div()
+        .absolute()
+        .top(px(-pad))
+        .left(px(-pad))
+        .size(px(stage))
+        .child(glow_canvas);
+
+    // Crisp luminous icon sitting cleanly inside its wavy solar corona.
+    let crisp_icon = div()
+        .relative()
+        .size(px(side))
+        .rounded(px(radius))
+        .overflow_hidden()
+        .border_1()
+        .border_color(if palette.dark {
+            orchid.opacity(0.38)
+        } else {
+            indigo.opacity(0.24)
+        })
+        .child(img("bd/app-icon.png").size_full().rounded(px(radius)));
+
+    div()
+        .relative()
+        .size(px(side))
+        .flex_none()
+        .child(stage_layer)
+        .child(crisp_icon)
 }
 
 /// Paints a smooth, GPU-accelerated Bezier line + soft vertical fill into `bounds`.
@@ -1680,9 +3086,65 @@ fn paint_series(
     }
 }
 
-impl MainView {
-    /// Lightweight live RAM, CPU & Network sparkline that fades upward into the sidebar background.
-    fn render_telemetry_footer(&self, paused: bool, tokens: Tokens, cx: &mut Context<Self>) -> Div {
+/// Isolated sidebar telemetry sparkline entity.
+///
+/// Running the 1 Hz sampler in its own GPUI entity keeps `MainView` completely idle
+/// between user interactions (no full-window re-render every second), borrows
+/// `activity.recent` without cloning, and pauses sampling while the window is inactive.
+struct TelemetryFooter {
+    accounts: Entity<Accounts>,
+    telemetry: TelemetrySampler,
+    focused_metric: Option<u8>,
+    window_active: bool,
+    _activation_sub: Subscription,
+}
+
+impl TelemetryFooter {
+    fn new(accounts: Entity<Accounts>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let mut telemetry = TelemetrySampler::new();
+        {
+            let shown = accounts.read(cx).shown();
+            telemetry.sample(&shown.read(cx).activity.recent);
+        }
+        let activation_sub = cx.observe_window_activation(window, |this, window, cx| {
+            this.window_active = window.is_window_active();
+            if this.window_active {
+                this.sample_now(cx);
+            }
+        });
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut gpui_kit::AsyncApp| loop {
+            cx.background_executor().timer(Duration::from_secs(1)).await;
+            let alive = this.update(cx, |this, cx| {
+                if this.window_active {
+                    this.sample_now(cx);
+                }
+            });
+            if alive.is_err() {
+                break;
+            }
+        })
+        .detach();
+        Self {
+            accounts,
+            telemetry,
+            focused_metric: None,
+            window_active: window.is_window_active(),
+            _activation_sub: activation_sub,
+        }
+    }
+
+    fn sample_now(&mut self, cx: &mut Context<Self>) {
+        let shown = self.accounts.read(cx).shown();
+        let state = shown.read(cx);
+        self.telemetry.sample(&state.activity.recent);
+        cx.notify();
+    }
+}
+
+impl Render for TelemetryFooter {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let tokens = Tokens::from_theme(cx.theme());
+        let paused = self.accounts.read(cx).shown().read(cx).prefs.paused;
         let ram: Vec<f32> = self.telemetry.ram_mb.iter().copied().collect();
         let cpu: Vec<f32> = self.telemetry.cpu_pct.iter().copied().collect();
         let net: Vec<f32> = self.telemetry.net_kbps.iter().copied().collect();
@@ -1805,6 +3267,9 @@ impl MainView {
                     .child(legend_chip("m-net", 2, net_color, format_net_rate(last_net))),
             )
     }
+}
+
+impl MainView {
 
     // ---- Settings pages -------------------------------------------------
 
@@ -2090,7 +3555,6 @@ impl MainView {
     fn render_sidebar(&mut self, tokens: Tokens, layout: Layout, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let switcher = self.account_switcher(tokens, window, cx);
         let state = self.state.read(cx);
-        let paused = state.prefs.paused;
         let current = self.page;
         let refusal_count = state.refusals.len();
         let activity_error_count = state
@@ -2241,7 +3705,7 @@ impl MainView {
             .children(switcher)
             .child(nav_group)
             .child(div().flex_1())
-            .child(self.render_telemetry_footer(paused, tokens, cx))
+            .child(self.telemetry_footer.clone())
     }
 
     fn page_sync(
@@ -3784,9 +5248,16 @@ impl MainView {
                 })),
         );
 
-        let rules_panel = {
-            let can_add_exclusion = self
-                .exclusion
+        // Build transfer rules controls lazily only while the disclosure is visible;
+        // once fully collapsed, drop the 3 InputState entities to keep memory minimal.
+        let rules_sample = gpui_kit::base::Presence::new("panel-rules", open_rules)
+            .transition(crate::motion::spatial(crate::motion::DURATION_NORMAL))
+            .sample(window, cx);
+        if rules_sample.should_render() {
+            let exclusion_input = self.ensure_exclusion(window, cx);
+            let download_limit_input = self.ensure_download_limit(window, cx);
+            let upload_limit_input = self.ensure_upload_limit(window, cx);
+            let can_add_exclusion = exclusion_input
                 .read(cx)
                 .value()
                 .split([',', ';', ' '])
@@ -3900,7 +5371,7 @@ impl MainView {
                 "limit-download",
                 text(t!("limits.download")),
                 prefs.download_limit_kbps,
-                &self.download_limit,
+                &download_limit_input,
                 dl_invalid,
                 true,
             );
@@ -3908,11 +5379,11 @@ impl MainView {
                 "limit-upload",
                 text(t!("limits.upload")),
                 prefs.upload_limit_kbps,
-                &self.upload_limit,
+                &upload_limit_input,
                 ul_invalid,
                 false,
             );
-            v_flex()
+            let rules_panel = v_flex()
                 .rounded_b(px(11.))
                 .border_t_1()
                 .border_color(palette.border_subtle)
@@ -3928,7 +5399,7 @@ impl MainView {
                         .pr_4()
                         .pb_3()
                         .gap_2()
-                        .child(div().flex_1().child(Input::new(&self.exclusion)))
+                        .child(div().flex_1().child(Input::new(&exclusion_input)))
                         .child(
                             btn_secondary("add-exclusion")
                                 .disabled_cursor(!can_add_exclusion)
@@ -3944,12 +5415,20 @@ impl MainView {
                     detail(limits_summary, palette.muted),
                     palette,
                 ))
-                .child(v_flex().pb_2().child(dl_row).child(ul_row))
-        };
-        if let Some(panel) = animated_disclosure("panel-rules", open_rules, window, cx, |_| {
-            rules_panel.into_any_element()
-        }) {
-            rules_card = rules_card.child(panel);
+                .child(v_flex().pb_2().child(dl_row).child(ul_row));
+            let child = div().opacity(rules_sample.progress).child(rules_panel).into_any_element();
+            rules_card = rules_card.child(
+                gpui_kit::base::MotionReveal::new(
+                    gpui_kit::ElementId::NamedChild(gpui_kit::ElementId::from("panel-rules").into(), "reveal".into()),
+                    rules_sample.progress,
+                    child,
+                )
+                .into_any_element(),
+            );
+        } else {
+            self.exclusion = None;
+            self.download_limit = None;
+            self.upload_limit = None;
         }
         sections.push(rules_card.into_any_element());
 
@@ -4330,7 +5809,8 @@ impl MainView {
         let filter = self.activity_filter;
         let current_data_path = self.state.read(cx).data_path.clone();
         let active_account_only = several && self.activity_this_account;
-        let query = self.activity_search.read(cx).value().trim().to_lowercase();
+        let activity_search_input = self.ensure_activity_search(window, cx);
+        let query = activity_search_input.read(cx).value().trim().to_lowercase();
         let filtered_indices: Vec<usize> = activity
             .recent
             .iter()
@@ -4636,8 +6116,9 @@ impl MainView {
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.activity_filter = ActivityFilter::All;
                                 this.activity_this_account = false;
-                                this.activity_search
-                                    .update(cx, |input, cx| input.set_value("", window, cx));
+                                if let Some((input, _)) = &this.activity_search {
+                                    input.update(cx, |input, cx| input.set_value("", window, cx));
+                                }
                                 this.activity_recent_scroll.set_offset(point(px(0.), px(0.)));
                                 cx.notify();
                             })),
@@ -4649,77 +6130,96 @@ impl MainView {
         } else {
             text(t!("activity.filter_errors"))
         };
-        let recent_heading = heading(text(t!("activity.recent")), palette)
+        let recent_header_row = h_flex()
+            .px_1()
+            .gap_2()
             .items_center()
             .justify_between()
-            .flex_wrap()
-            .gap_y_2()
-            .when(!activity.recent.is_empty(), |heading| {
-                let view_filter = cx.entity().clone();
-                let mut controls = actions()
-                    .child(
-                        div()
-                            .w(px(176.))
-                            .child(Input::new(&self.activity_search).small().cleanable(true)),
-                    )
-                    .child(segmented(
-                        "activity-filter",
-                        vec![
-                            ("activity-filter-all", text(t!("activity.filter_all"))),
-                            ("activity-filter-errors", errors_label),
-                        ],
-                        if filter == ActivityFilter::Errors { 1 } else { 0 },
-                        palette,
-                        window,
-                        cx,
-                        move |index, _, cx| {
-                            view_filter.update(cx, |this, cx| {
-                                this.activity_filter = match index {
-                                    1 => ActivityFilter::Errors,
-                                    _ => ActivityFilter::All,
-                                };
-                                this.activity_recent_scroll.set_offset(point(px(0.), px(0.)));
-                                cx.notify();
-                            });
-                        },
-                    ));
-                if several {
-                    let view_account = cx.entity().clone();
-                    controls = controls.child(filter_toggle(
-                        "activity-filter-account",
-                        text(if active_account_only {
-                            t!("activity.this_account")
-                        } else {
-                            t!("activity.all_accounts")
-                        }),
-                        active_account_only,
-                        palette,
-                        window,
-                        cx,
-                        move |_, cx| {
-                            view_account.update(cx, |this, cx| {
-                                this.activity_this_account = !this.activity_this_account;
-                                this.activity_recent_scroll.set_offset(point(px(0.), px(0.)));
-                                cx.notify();
-                            });
-                        },
-                    ));
-                }
-                heading.child(
-                    controls.child(
-                        btn_ghost("activity-clear", palette, cx)
-                            .label(text(t!("refusals.clear")))
-                            .on_click(
-                                cx.listener(|this, _, _, cx| this.state.update(cx, |s, cx| s.clear_activity(cx))),
-                            ),
-                    ),
+            .child(
+                div()
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(palette.muted)
+                    .child(text(t!("activity.recent"))),
+            )
+            .when(!activity.recent.is_empty(), |bar| {
+                bar.child(
+                    btn_ghost("activity-clear", palette, cx)
+                        .label(text(t!("refusals.clear")))
+                        .on_click(
+                            cx.listener(|this, _, _, cx| this.state.update(cx, |s, cx| s.clear_activity(cx))),
+                        ),
                 )
             });
-        let recent_section = if has_filtered {
-            section(recent_heading, recent).flex_1().min_h_0()
-        } else {
-            section(recent_heading, recent).flex_none()
-        };
+
+        let recent_toolbar = (!activity.recent.is_empty()).then(|| {
+            let view_filter = cx.entity().clone();
+            let mut bar = h_flex()
+                .w_full()
+                .gap_2()
+                .items_center()
+                .flex_wrap()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(190.))
+                        .font_weight(FontWeight::NORMAL)
+                        .text_xs()
+                        .child(Input::new(&activity_search_input).cleanable(true).h(px(34.)).rounded(px(8.))),
+                )
+                .child(segmented(
+                    "activity-filter",
+                    vec![
+                        ("activity-filter-all", text(t!("activity.filter_all"))),
+                        ("activity-filter-errors", errors_label),
+                    ],
+                    if filter == ActivityFilter::Errors { 1 } else { 0 },
+                    palette,
+                    window,
+                    cx,
+                    move |index, _, cx| {
+                        view_filter.update(cx, |this, cx| {
+                            this.activity_filter = match index {
+                                1 => ActivityFilter::Errors,
+                                _ => ActivityFilter::All,
+                            };
+                            this.activity_recent_scroll.set_offset(point(px(0.), px(0.)));
+                            cx.notify();
+                        });
+                    },
+                ));
+            if several {
+                let view_account = cx.entity().clone();
+                bar = bar.child(filter_toggle(
+                    "activity-filter-account",
+                    text(if active_account_only {
+                        t!("activity.this_account")
+                    } else {
+                        t!("activity.all_accounts")
+                    }),
+                    active_account_only,
+                    palette,
+                    window,
+                    cx,
+                    move |_, cx| {
+                        view_account.update(cx, |this, cx| {
+                            this.activity_this_account = !this.activity_this_account;
+                            this.activity_recent_scroll.set_offset(point(px(0.), px(0.)));
+                            cx.notify();
+                        });
+                    },
+                ));
+            }
+            bar
+        });
+
+        let recent_section = v_flex()
+            .gap_2()
+            .when(has_filtered, |col| col.flex_1().min_h_0())
+            .when(!has_filtered, |col| col.flex_none())
+            .child(recent_header_row)
+            .children(recent_toolbar)
+            .child(recent);
         vec![
             section(heading(text(t!("activity.now")), palette), now)
                 .flex_none()
@@ -4731,27 +6231,30 @@ impl MainView {
     fn page_logs(&mut self, palette: Tokens, window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
         use bd_activity::LogLevel;
 
+        let logs_search_input = self.ensure_logs_search(window, cx);
         let state = self.state.read(cx);
         let file_manager = state.file_manager();
         let is_fr = self.app.read(cx).settings.language.code() == "fr";
         let mono_font = cx.theme().mono_font_family.clone();
-        let all_entries: Vec<bd_activity::LogEntry> = if self.logs_paused {
-            self.logs_frozen.clone()
+        let paused = self.logs_paused;
+        let all_entries: &[bd_activity::LogEntry] = if paused {
+            &self.logs_frozen
         } else {
-            state.logs.clone()
+            &state.logs
         };
         let warn_or_err_count = all_entries.iter().filter(|e| e.level != LogLevel::Info).count();
         let err_count = all_entries.iter().filter(|e| e.level == LogLevel::Error).count();
         let filter = self.log_filter;
-        let query = self.logs_search.read(cx).value().trim().to_lowercase();
-        let filtered: Vec<bd_activity::LogEntry> = all_entries
+        let query = logs_search_input.read(cx).value().trim().to_lowercase();
+        let filtered_indices: Vec<usize> = all_entries
             .iter()
-            .filter(|e| match filter {
+            .enumerate()
+            .filter(|(_, e)| match filter {
                 LogFilter::All => true,
                 LogFilter::Warnings => e.level != LogLevel::Info,
                 LogFilter::Errors => e.level == LogLevel::Error,
             })
-            .filter(|e| {
+            .filter(|(_, e)| {
                 if query.is_empty() {
                     true
                 } else {
@@ -4760,11 +6263,10 @@ impl MainView {
                         || e.account.to_lowercase().contains(&query)
                 }
             })
-            .cloned()
+            .map(|(idx, _)| idx)
             .collect();
-        let paused = self.logs_paused;
         let has_any = !all_entries.is_empty();
-        let has_filtered = !filtered.is_empty();
+        let has_filtered = !filtered_indices.is_empty();
 
         let area_label = |area: &str| -> SharedString {
             match area {
@@ -4799,22 +6301,6 @@ impl MainView {
                 })
                 .collect(),
         );
-        let resolve_account = |raw: &str| -> String {
-            account_names
-                .iter()
-                .find(|(data_path, _)| data_path.as_ref() == raw)
-                .map(|(_, folder)| folder.to_string())
-                .unwrap_or_else(|| raw.to_owned())
-        };
-        let copy_entries: Vec<bd_activity::LogEntry> = filtered
-            .iter()
-            .cloned()
-            .map(|mut e| {
-                e.account = resolve_account(&e.account);
-                e
-            })
-            .collect();
-        let freeze_snapshot = all_entries.clone();
         let live_badge = status_pill(
             if paused { palette.warning } else { palette.success },
             text(if paused { t!("logs.paused") } else { t!("logs.live") }),
@@ -4863,8 +6349,10 @@ impl MainView {
                     ))
                     .child(
                         div()
-                            .w(px(164.))
-                            .child(Input::new(&self.logs_search).small().cleanable(true)),
+                            .w(px(188.))
+                            .font_weight(FontWeight::NORMAL)
+                            .text_xs()
+                            .child(Input::new(&logs_search_input).cleanable(true).h(px(34.)).rounded(px(8.))),
                     ),
             )
             .child(
@@ -4876,13 +6364,14 @@ impl MainView {
                         btn_ghost("logs-pause", palette, cx)
                             .icon(Icon::new(if paused { IconName::Play } else { IconName::Pause }))
                             .label(text(if paused { t!("logs.resume") } else { t!("logs.pause") }))
-                            .on_click(cx.listener(move |this, _, _, cx| {
+                            .on_click(cx.listener(|this, _, _, cx| {
                                 if this.logs_paused {
                                     this.logs_paused = false;
                                     this.logs_frozen.clear();
+                                    this.logs_frozen.shrink_to_fit();
                                 } else {
                                     this.logs_paused = true;
-                                    this.logs_frozen = freeze_snapshot.clone();
+                                    this.logs_frozen = this.state.read(cx).logs.clone();
                                 }
                                 cx.notify();
                             })),
@@ -4892,7 +6381,55 @@ impl MainView {
                             .disabled_cursor(!has_filtered)
                             .icon(Icon::new(IconName::Copy))
                             .label(text(t!("logs.copy")))
-                            .on_click(cx.listener(move |this, _, _, cx| {
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                let names: Vec<(SharedString, SharedString)> = this
+                                    .accounts
+                                    .read(cx)
+                                    .list
+                                    .iter()
+                                    .filter_map(|acc| {
+                                        let read = acc.read(cx);
+                                        let folder = read.folder_name.clone().filter(|f| !f.is_empty())?;
+                                        Some((read.data_path.clone(), folder))
+                                    })
+                                    .collect();
+                                let query = this
+                                    .logs_search
+                                    .as_ref()
+                                    .map(|(i, _)| i.read(cx).value().trim().to_lowercase())
+                                    .unwrap_or_default();
+                                let filter = this.log_filter;
+                                let copy_entries: Vec<bd_activity::LogEntry> = {
+                                    let state = this.state.read(cx);
+                                    let source: &[bd_activity::LogEntry] = if this.logs_paused {
+                                        &this.logs_frozen
+                                    } else {
+                                        &state.logs
+                                    };
+                                    source
+                                        .iter()
+                                        .filter(|e| match filter {
+                                            LogFilter::All => true,
+                                            LogFilter::Warnings => e.level != LogLevel::Info,
+                                            LogFilter::Errors => e.level == LogLevel::Error,
+                                        })
+                                        .filter(|e| {
+                                            query.is_empty()
+                                                || e.message.to_lowercase().contains(&query)
+                                                || e.area.to_lowercase().contains(&query)
+                                                || e.account.to_lowercase().contains(&query)
+                                        })
+                                        .cloned()
+                                        .map(|mut e| {
+                                            if let Some((_, folder)) =
+                                                names.iter().find(|(dp, _)| dp.as_ref() == e.account)
+                                            {
+                                                e.account = folder.to_string();
+                                            }
+                                            e
+                                        })
+                                        .collect()
+                                };
                                 this.state.update(cx, |s, cx| s.copy_logs(&copy_entries, cx));
                             })),
                     )
@@ -4902,6 +6439,7 @@ impl MainView {
                             .label(text(t!("refusals.clear")))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.logs_frozen.clear();
+                                this.logs_frozen.shrink_to_fit();
                                 this.copied_log_id = None;
                                 this.state.update(cx, |s, cx| s.clear_logs(cx));
                             })),
@@ -4912,22 +6450,34 @@ impl MainView {
         if has_filtered {
             let row_h = 56.0_f32;
             let row_sizes: Rc<Vec<Size<Pixels>>> = Rc::new(
-                filtered
+                filtered_indices
                     .iter()
                     .map(|_| size(px(0.), px(row_h)))
                     .collect(),
             );
-            let entries = Rc::new(filtered);
+            let filtered_indices = Rc::new(filtered_indices);
             let mono = mono_font.clone();
             let copied_id = self.copied_log_id;
             let vlist = v_virtual_list(
                 cx.entity().clone(),
                 "live-logs-list",
                 row_sizes,
-                move |_, range, window, cx| {
+                move |this, range, window, cx| {
                     let mut rows = Vec::with_capacity(range.len());
                     for index in range {
-                        let entry = &entries[index];
+                        let Some(&src_idx) = filtered_indices.get(index) else {
+                            continue;
+                        };
+                        let Some(entry) = ({
+                            if this.logs_paused {
+                                this.logs_frozen.get(src_idx).cloned()
+                            } else {
+                                this.state.read(cx).logs.get(src_idx).cloned()
+                            }
+                        }) else {
+                            continue;
+                        };
+                        let entry = &entry;
                         let secs = (entry.time_ms / 1000) as i64;
                         let millis = entry.time_ms % 1000;
                         let ts: SharedString = chrono::DateTime::from_timestamp(secs, (millis * 1_000_000) as u32)
@@ -5088,8 +6638,9 @@ impl MainView {
                             .label(text(t!("logs.filter_all")))
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.log_filter = LogFilter::All;
-                                this.logs_search
-                                    .update(cx, |input, cx| input.set_value("", window, cx));
+                                if let Some((input, _)) = &this.logs_search {
+                                    input.update(cx, |input, cx| input.set_value("", window, cx));
+                                }
                                 this.logs_scroll.set_offset(point(px(0.), px(0.)));
                                 cx.notify();
                             })),
@@ -5273,7 +6824,8 @@ impl MainView {
         let can_expedite = state.can_expedite_update();
         let update_disabled = state.is_checking_updates() || state.is_installing_update();
         let has_migrated = !state.migrated_folders.is_empty();
-        let has_onedrive = state.onedrive.is_some() || has_migrated;
+        let takeover_active_top = state.takeover_active;
+        let has_onedrive = state.onedrive.is_some() || has_migrated || takeover_active_top;
         let onedrive_stopped = state.onedrive_stopped;
         let supports_migration = state.supports_profile_migration;
         let migrated_folders = state.migrated_folders.clone();
@@ -5301,8 +6853,8 @@ impl MainView {
                                 v_flex()
                                     .flex_1()
                                     .min_w_0()
-                                    .gap_0p5()
-                                    .child(div().text_sm().font_weight(FontWeight::MEDIUM).child("BetterDrive"))
+                                    .gap_1()
+                                    .child(wordmark(17., palette))
                                     .child(div().text_xs().text_color(palette.muted).child(text(
                                         match &new_version {
                                             Some(new) => t!("about.version_new", version = version, new = new),
@@ -5417,14 +6969,18 @@ impl MainView {
                     .border_color(palette.border_subtle);
                 let mut has_prev = false;
 
-                if has_onedrive {
-                    if let Some(found) = &found_cloned {
-                        let active = found.running || found.autostart;
+                let takeover_active = self.app.read(cx).takeover_active;
+                if has_onedrive || takeover_active {
+                    let show_onedrive_row = found_cloned.is_some() || takeover_active;
+                    if show_onedrive_row {
+                        let active = found_cloned.as_ref().is_some_and(|f| f.running || f.autostart);
                         inner = inner.child(
                             row(
                                 IconName::Replace,
                                 text(t!("onedrive.title")),
-                                if onedrive_stopped && !active {
+                                if takeover_active && !active {
+                                    state_detail(text(t!("onedrive.takeover_active")), palette.success, palette)
+                                } else if onedrive_stopped && !active {
                                     if cfg!(target_os = "macos") {
                                         detail(text(t!("onedrive.stopped_macos")), palette.muted)
                                     } else {
@@ -5439,44 +6995,55 @@ impl MainView {
                                 },
                                 palette,
                             )
-                            .when((onedrive_stopped && cfg!(target_os = "macos")) || active || onedrive_stopped, |r| {
-                                r.child(
-                                    actions()
-                                        .when(onedrive_stopped && cfg!(target_os = "macos"), |bar| {
-                                            bar.child(
-                                                btn_ghost("onedrive-login-items", palette, cx)
-                                                    .label(text(t!("onedrive.login_items")))
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.app.read(cx).open_login_items();
-                                                    })),
-                                            )
-                                        })
-                                        .when(active, |bar| {
-                                            bar.child(
-                                                btn_secondary("stop-onedrive")
-                                                    .label(text(t!("onedrive.stop")))
+                            .when(
+                                (onedrive_stopped && cfg!(target_os = "macos")) || active || onedrive_stopped || takeover_active,
+                                |r| {
+                                    r.child(
+                                        actions()
+                                            .when(onedrive_stopped && cfg!(target_os = "macos"), |bar| {
+                                                bar.child(
+                                                    btn_ghost("onedrive-login-items", palette, cx)
+                                                        .label(text(t!("onedrive.login_items")))
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            this.app.read(cx).open_login_items();
+                                                        })),
+                                                )
+                                            })
+                                            .when(active, |bar| {
+                                                bar.child(
+                                                    btn_secondary("stop-onedrive")
+                                                        .label(text(t!("onedrive.stop")))
+                                                        .disabled_cursor(busy)
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            this.app.update(cx, |s, cx| s.stop_onedrive(cx));
+                                                        })),
+                                                )
+                                            })
+                                            .when(onedrive_stopped || takeover_active, |bar| {
+                                                let btn = if active {
+                                                    btn_ghost("restore-onedrive", palette, cx)
+                                                } else {
+                                                    btn_secondary("restore-onedrive")
+                                                };
+                                                bar.child(
+                                                    btn.label(text(if takeover_active {
+                                                        t!("onedrive.revert_takeover")
+                                                    } else {
+                                                        t!("onedrive.restore")
+                                                    }))
                                                     .disabled_cursor(busy)
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.app.update(cx, |s, cx| s.stop_onedrive(cx));
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        if takeover_active {
+                                                            this.app.update(cx, |s, cx| s.revert_onedrive_takeover(cx));
+                                                        } else {
+                                                            this.app.update(cx, |s, cx| s.restore_onedrive(cx));
+                                                        }
                                                     })),
-                                            )
-                                        })
-                                        .when(onedrive_stopped, |bar| {
-                                            let btn = if active {
-                                                btn_ghost("restore-onedrive", palette, cx)
-                                            } else {
-                                                btn_secondary("restore-onedrive")
-                                            };
-                                            bar.child(
-                                                btn.label(text(t!("onedrive.restore")))
-                                                    .disabled_cursor(busy)
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.app.update(cx, |s, cx| s.restore_onedrive(cx));
-                                                    })),
-                                            )
-                                        }),
-                                )
-                            }),
+                                                )
+                                            }),
+                                    )
+                                },
+                            ),
                         );
                         has_prev = true;
                     }
@@ -5660,6 +7227,9 @@ impl Render for MainView {
         let palette = Tokens::from_theme(cx.theme());
         let layout = Layout::from_window(window);
         let needs_setup = self.state.read(cx).needs_setup();
+        if !needs_setup && self.folder_name.is_some() {
+            self.folder_name = None;
+        }
 
         // Unified zero-CLS floating snackbar visible across every screen (including setup).
         let active_notice = self
@@ -5810,6 +7380,7 @@ impl Render for MainView {
                                 v_flex()
                                     .flex_1()
                                     .min_h_0()
+                                    .gap_5()
                                     .pl(px(tab_shift_x.max(0.0)))
                                     .pr(px((-tab_shift_x).max(0.0)))
                                     .opacity(tab_opacity)
@@ -5849,32 +7420,28 @@ impl Render for MainView {
                 .into_any_element()
         };
 
-        v_flex()
-            .relative()
-            .size_full()
-            .track_focus(&self.focus_handle)
-            .font_family(Tokens::sans_font())
-            .bg(palette.canvas)
-            .text_color(palette.fg)
-            .child(
-                TitleBar::new()
-                    .bg(palette.canvas)
-                    .border_color(palette.border)
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .items_center()
-                            .child(logo(19.))
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(palette.fg)
-                                    .child("BetterDrive"),
-                            ),
-                    ),
-            )
-            .child(content)
-            .children(snackbar)
+        image_cache(self.image_cache.clone()).size_full().child(
+            v_flex()
+                .relative()
+                .size_full()
+                .track_focus(&self.focus_handle)
+                .font_family(Tokens::sans_font())
+                .bg(palette.canvas)
+                .text_color(palette.fg)
+                .child(
+                    TitleBar::new()
+                        .bg(palette.canvas)
+                        .border_color(palette.border)
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .items_center()
+                                .child(logo(19.))
+                                .child(wordmark_mono(13.5, palette)),
+                        ),
+                )
+                .child(content)
+                .children(snackbar),
+        )
     }
 }

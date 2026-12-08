@@ -32,20 +32,30 @@ use windows_sys::Win32::UI::Shell::{
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     SendMessageTimeoutW, HWND_BROADCAST, SMTO_ABORTIFHUNG, WM_SETTINGCHANGE,
 };
-use winreg::enums::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_SET_VALUE};
+use winreg::enums::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_SET_VALUE, KEY_WRITE};
 use winreg::RegKey;
 
-use crate::host::{MigrationReport, OneDriveFound, ProfileFolder};
+use crate::host::{DetectedDrive, DetectedDriveKind, MigrationReport, OneDriveFound, ProfileFolder};
 
 const ONEDRIVE_KEY: &str = r"Software\Microsoft\OneDrive";
 const POLICY_KEY: &str = r"SOFTWARE\Policies\Microsoft\OneDrive";
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+const STARTUP_APPROVED_RUN_KEY: &str =
+    r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run";
+const DESKTOP_NAMESPACE_KEY: &str =
+    r"Software\Microsoft\Windows\CurrentVersion\Explorer\Desktop\NameSpace";
+const SYNC_ENGINES_ONEDRIVE_KEY: &str = r"SOFTWARE\SyncEngines\Providers\OneDrive";
 const RUN_NAME: &str = "OneDrive";
 const SHELL_FOLDERS_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders";
 /// What was removed when stopping OneDrive, kept to put it back.
 const UNDO_FILE: &str = "onedrive-stopped.json";
 /// Known Folders redirected into BetterDrive, kept to put them back.
 const MIGRATED_FILE: &str = "migrated-folders.json";
+/// Journaled state for an in-place OneDrive folder takeover (per account).
+const TAKEOVER_FILE: &str = "takeover-state.json";
+
+/// Desktop Office executables that commonly hold exclusive locks on OneDrive files.
+const OFFICE_PROCS: &[&str] = &["WINWORD.EXE", "EXCEL.EXE", "POWERPNT.EXE", "OUTLOOK.EXE"];
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 /// Dehydrated / cloud-only Windows file attributes (never read or copy these).
@@ -108,6 +118,23 @@ const KNOWN_FOLDERS: &[KnownFolderDef] = &[
     },
 ];
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(untagged)]
+enum SavedRegValue {
+    Typed {
+        name: String,
+        vtype: u32,
+        bytes: Vec<u8>,
+    },
+    LegacyString(String, String),
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct SavedRegSubkey {
+    name: String,
+    values: Vec<SavedRegValue>,
+}
+
 #[derive(Serialize, Deserialize)]
 struct Undo {
     /// The command Windows ran at sign-in, if there was one.
@@ -116,6 +143,25 @@ struct Undo {
     /// User-level OneDrive scheduled tasks disabled by [`stop`].
     #[serde(default)]
     disabled_tasks: Vec<String>,
+    /// Previous `Explorer\StartupApproved\Run\OneDrive` bytes before disabling.
+    #[serde(default)]
+    startup_approved_previous: Option<Vec<u8>>,
+    /// Explorer Navigation Pane CLSIDs unpinned (`System.IsPinnedToNameSpaceTree = 0`).
+    #[serde(default)]
+    unpinned_nav_clsids: Vec<String>,
+    /// `HKCU\SOFTWARE\SyncEngines\Providers\OneDrive\<subkey>` entries exported before removal.
+    #[serde(default)]
+    removed_sync_engine_keys: Vec<SavedRegSubkey>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct TakeoverRecord {
+    pub folder: PathBuf,
+    pub phase: String,
+    #[serde(default)]
+    pub unregistered_sync_root_id: Option<String>,
+    #[serde(default)]
+    pub pinned_relative_paths: Vec<PathBuf>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -215,23 +261,29 @@ fn run_command() -> Option<String> {
 fn decode_xml(bytes: &[u8]) -> String {
     if bytes.starts_with(&[0xFF, 0xFE]) && bytes.len() >= 2 {
         let units: Vec<u16> = bytes[2..]
-            .chunks_exact(2)
-            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&pair| u16::from_le_bytes(pair))
             .collect();
         return String::from_utf16_lossy(&units);
     }
     if bytes.starts_with(&[0xFE, 0xFF]) && bytes.len() >= 2 {
         let units: Vec<u16> = bytes[2..]
-            .chunks_exact(2)
-            .map(|pair| u16::from_be_bytes([pair[0], pair[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&pair| u16::from_be_bytes(pair))
             .collect();
         return String::from_utf16_lossy(&units);
     }
     // Heuristic for BOM-less UTF-16LE XML (`<?xml` -> `3c 00 3f 00 ...`).
     if bytes.len() >= 4 && bytes[0] != 0 && bytes[1] == 0 && bytes[3] == 0 {
         let units: Vec<u16> = bytes
-            .chunks_exact(2)
-            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&pair| u16::from_le_bytes(pair))
             .collect();
         return String::from_utf16_lossy(&units);
     }
@@ -466,54 +518,296 @@ fn known_folder_by_id(id: &str) -> Option<&'static KnownFolderDef> {
     KNOWN_FOLDERS.iter().find(|kf| kf.id.eq_ignore_ascii_case(id))
 }
 
-/// Reads configured OneDrive accounts: `(email, folder)`.
-fn onedrive_roots() -> Vec<(Option<String>, PathBuf)> {
+struct RawOneDriveAccount {
+    key_name: String,
+    is_business: bool,
+    email: Option<String>,
+    cid: Option<String>,
+    tenant_id: Option<String>,
+    web_url: Option<String>,
+    display_name: Option<String>,
+    folder: PathBuf,
+}
+
+/// Reads configured OneDrive accounts with full metadata for matching and pre-flight audit.
+fn onedrive_accounts_raw() -> Vec<RawOneDriveAccount> {
     let hkcu = RegKey::predef(HKEY_CURRENT_USER);
     let Ok(accounts) = hkcu.open_subkey_with_flags(format!(r"{ONEDRIVE_KEY}\Accounts"), KEY_READ) else {
         return Vec::new();
     };
-    let mut roots = Vec::new();
+    let mut out = Vec::new();
     for name in accounts.enum_keys().flatten() {
         let Ok(account) = accounts.open_subkey_with_flags(&name, KEY_READ) else {
             continue;
         };
-        let email = account
-            .get_value::<String, _>("UserEmail")
-            .ok()
-            .map(|s| s.trim().to_owned())
-            .filter(|s| !s.is_empty());
-        if let Ok(folder) = account.get_value::<String, _>("UserFolder") {
-            let folder = PathBuf::from(folder);
-            if folder.is_dir()
-                && !roots
-                    .iter()
-                    .any(|(_, f): &(Option<String>, PathBuf)| same_path(f, &folder))
-            {
-                roots.push((email, folder));
+        let get_str = |field: &str| {
+            account
+                .get_value::<String, _>(field)
+                .ok()
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+        };
+        let is_business = account.get_value::<u32, _>("Business").is_ok_and(|v| v != 0)
+            || name.to_ascii_lowercase().starts_with("business");
+        let email = get_str("UserEmail");
+        let cid = get_str("Cid");
+        let tenant_id = get_str("TenantId");
+        let web_url = get_str("ServiceEndpointUri");
+        let display_name = get_str("DisplayName");
+        if let Some(folder_str) = get_str("UserFolder") {
+            let folder = PathBuf::from(folder_str);
+            if folder.is_dir() && !out.iter().any(|existing: &RawOneDriveAccount| same_path(&existing.folder, &folder)) {
+                out.push(RawOneDriveAccount {
+                    key_name: name,
+                    is_business,
+                    email,
+                    cid,
+                    tenant_id,
+                    web_url,
+                    display_name,
+                    folder,
+                });
             }
         }
     }
-    roots
+    out
+}
+
+/// Reads `HKCU\SOFTWARE\SyncEngines\Providers\OneDrive\*` to map mount paths to
+/// `(UrlNamespace / WebUrl, LibraryType)`.
+fn sync_engine_mount_info() -> Vec<(PathBuf, Option<String>, Option<String>)> {
+    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+    let Ok(od) = hkcu.open_subkey_with_flags(SYNC_ENGINES_ONEDRIVE_KEY, KEY_READ) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for sub in od.enum_keys().flatten() {
+        let Ok(k) = od.open_subkey_with_flags(&sub, KEY_READ) else {
+            continue;
+        };
+        let Ok(mp) = k.get_value::<String, _>("MountPoint") else {
+            continue;
+        };
+        let url = k
+            .get_value::<String, _>("UrlNamespace")
+            .ok()
+            .or_else(|| k.get_value::<String, _>("WebUrl").ok())
+            .filter(|s| !s.is_empty());
+        let lib_type = k.get_value::<String, _>("LibraryType").ok().filter(|s| !s.is_empty());
+        out.push((PathBuf::from(mp), url, lib_type));
+    }
+    out
+}
+
+/// Discovers synced SharePoint document libraries from `Accounts\Business*\ScopeIdToMountPointPathCache`
+/// and `SyncEngines\Providers\OneDrive\*` (`LibraryType == teamsite`).
+fn discover_sharepoint_libraries(accounts: &[RawOneDriveAccount]) -> Vec<(PathBuf, Option<String>, Option<String>)> {
+    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+    let mut libs: Vec<(PathBuf, Option<String>, Option<String>)> = Vec::new();
+    let already_known = |p: &Path, libs: &[(PathBuf, Option<String>, Option<String>)]| {
+        accounts.iter().any(|a| same_path(&a.folder, p)) || libs.iter().any(|(f, _, _)| same_path(f, p))
+    };
+
+    for acc in accounts.iter().filter(|a| a.is_business) {
+        let cache_path = format!(r"{ONEDRIVE_KEY}\Accounts\{}\ScopeIdToMountPointPathCache", acc.key_name);
+        if let Ok(cache) = hkcu.open_subkey_with_flags(&cache_path, KEY_READ) {
+            for (_, val) in cache.enum_values().flatten() {
+                let raw = val.to_string();
+                let trimmed = raw.trim().trim_matches('"');
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let p = PathBuf::from(trimmed);
+                if p.is_dir() && !already_known(&p, &libs) {
+                    libs.push((p, acc.email.clone(), None));
+                }
+            }
+        }
+    }
+
+    for (mp, url, lib_type) in sync_engine_mount_info() {
+        if !mp.is_dir() {
+            continue;
+        }
+        if let Some(existing) = libs.iter_mut().find(|(p, _, _)| same_path(p, &mp)) {
+            if existing.2.is_none() {
+                existing.2 = url;
+            }
+        } else if lib_type.as_deref().is_some_and(|t| t.eq_ignore_ascii_case("teamsite")) && !already_known(&mp, &libs) {
+            let email = accounts.iter().find(|a| a.is_business).and_then(|a| a.email.clone());
+            libs.push((mp, email, url));
+        }
+    }
+    libs
+}
+
+fn running_office_apps() -> Vec<String> {
+    OFFICE_PROCS
+        .iter()
+        .filter(|proc_name| !session_pids(&[proc_name]).is_empty())
+        .map(|name| match *name {
+            "WINWORD.EXE" => "Microsoft Word".to_owned(),
+            "EXCEL.EXE" => "Microsoft Excel".to_owned(),
+            "POWERPNT.EXE" => "Microsoft PowerPoint".to_owned(),
+            "OUTLOOK.EXE" => "Microsoft Outlook".to_owned(),
+            other => other.to_owned(),
+        })
+        .collect()
+}
+
+fn detect_gpo_policies() -> Vec<String> {
+    let mut policies = Vec::new();
+    let Ok(policy) = RegKey::predef(HKEY_LOCAL_MACHINE).open_subkey_with_flags(POLICY_KEY, KEY_READ) else {
+        return policies;
+    };
+    for (name, label) in [
+        ("SilentAccountConfig", "SilentAccountConfig (auto sign-in)"),
+        ("KFMSilentOptIn", "KFMSilentOptIn (forced Known Folder Move)"),
+        ("DisablePersonalSync", "DisablePersonalSync"),
+    ] {
+        let enabled = policy.get_value::<u32, _>(name).is_ok_and(|v| v != 0)
+            || policy.get_value::<String, _>(name).is_ok_and(|s| !s.trim().is_empty());
+        if enabled {
+            policies.push(label.to_owned());
+        }
+    }
+    policies
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_detected_drive(
+    kind: DetectedDriveKind,
+    label: String,
+    email: Option<String>,
+    tenant_id: Option<String>,
+    cid: Option<String>,
+    web_url: Option<String>,
+    folder: PathBuf,
+    open_office_apps: &[String],
+    gpo_policies: &[String],
+) -> DetectedDrive {
+    let audit = bd_cloudfiles::takeover::audit_folder(&folder);
+    let mut warnings = Vec::new();
+    if audit.personal_vault_present {
+        warnings.push(rust_i18n::t!("wizard.warn_personal_vault").into_owned());
+    }
+    if !audit.office_lock_files.is_empty() {
+        warnings.push(
+            rust_i18n::t!("wizard.warn_office_locks", count = audit.office_lock_files.len()).into_owned(),
+        );
+    } else if !open_office_apps.is_empty() {
+        warnings.push(
+            rust_i18n::t!("wizard.warn_office_running", apps = open_office_apps.join(", ")).into_owned(),
+        );
+    }
+    if !audit.partial_modified_files.is_empty() {
+        warnings.push(
+            rust_i18n::t!(
+                "wizard.warn_partial_modified",
+                count = audit.partial_modified_files.len()
+            )
+            .into_owned(),
+        );
+    }
+    if !gpo_policies.is_empty() {
+        warnings.push(
+            rust_i18n::t!("wizard.warn_gpo", policies = gpo_policies.join(", ")).into_owned(),
+        );
+    }
+    let sync_root_id = audit.sync_root.as_ref().map(|r| r.id.clone());
+    let owned_by_onedrive = audit.sync_root.as_ref().is_some_and(|r| r.is_onedrive());
+    let can_take_over_in_place = owned_by_onedrive && !audit.has_hard_blockers();
+    DetectedDrive {
+        kind: Some(kind),
+        label,
+        email,
+        tenant_id,
+        cid,
+        web_url,
+        folder,
+        sync_root_id,
+        hydrated_files: audit.hydrated_files,
+        hydrated_bytes: audit.hydrated_bytes,
+        dehydrated_files: audit.dehydrated_files,
+        pinned_count: audit.pinned_relative_paths.len(),
+        modified_local_count: audit.modified_placeholders + audit.plain_local_files,
+        personal_vault: audit.personal_vault_present,
+        office_locks: audit.office_lock_files.len(),
+        can_take_over_in_place,
+        warnings,
+    }
 }
 
 pub fn find() -> Option<OneDriveFound> {
     exe()?;
     let hkcu = RegKey::predef(HKEY_CURRENT_USER);
-    let roots = onedrive_roots();
+    let accounts_raw = onedrive_accounts_raw();
+    let sync_mounts = sync_engine_mount_info();
+    let open_office_apps = running_office_apps();
+    let gpo_policies = detect_gpo_policies();
     let mut found = OneDriveFound {
         running: running(),
         autostart: run_command().is_some() || has_enabled_startup_task(),
+        open_office_apps: open_office_apps.clone(),
+        gpo_policies: gpo_policies.clone(),
         ..OneDriveFound::default()
     };
-    for (email, folder) in &roots {
-        if let Some(email) = email {
+    let mut roots: Vec<(Option<String>, PathBuf)> = Vec::new();
+    for acc in &accounts_raw {
+        if let Some(email) = &acc.email {
             if !found.accounts.iter().any(|e| e.eq_ignore_ascii_case(email)) {
                 found.accounts.push(email.clone());
             }
         }
-        if !found.folders.iter().any(|f| same_path(f, folder)) {
-            found.folders.push(folder.clone());
+        if !found.folders.iter().any(|f| same_path(f, &acc.folder)) {
+            found.folders.push(acc.folder.clone());
         }
+        roots.push((acc.email.clone(), acc.folder.clone()));
+        let se_url = sync_mounts
+            .iter()
+            .find(|(mp, _, _)| same_path(mp, &acc.folder))
+            .and_then(|(_, url, _)| url.clone());
+        let label = acc
+            .folder
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .or_else(|| acc.display_name.clone())
+            .unwrap_or_else(|| acc.key_name.clone());
+        found.drives.push(build_detected_drive(
+            if acc.is_business {
+                DetectedDriveKind::Business
+            } else {
+                DetectedDriveKind::Personal
+            },
+            label,
+            acc.email.clone(),
+            acc.tenant_id.clone(),
+            acc.cid.clone(),
+            se_url.or_else(|| acc.web_url.clone()),
+            acc.folder.clone(),
+            &open_office_apps,
+            &gpo_policies,
+        ));
+    }
+    for (lib_folder, email, url) in discover_sharepoint_libraries(&accounts_raw) {
+        if !found.folders.iter().any(|f| same_path(f, &lib_folder)) {
+            found.folders.push(lib_folder.clone());
+        }
+        let label = lib_folder
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "SharePoint".to_owned());
+        found.drives.push(build_detected_drive(
+            DetectedDriveKind::SharePointLibrary,
+            label,
+            email,
+            None,
+            None,
+            url,
+            lib_folder,
+            &open_office_apps,
+            &gpo_policies,
+        ));
     }
     let shell = hkcu.open_subkey_with_flags(SHELL_FOLDERS_KEY, KEY_READ).ok();
     for kf in KNOWN_FOLDERS {
@@ -566,8 +860,230 @@ pub fn stopped(data_dir: &Path) -> bool {
     bd_ffi::profiles::shared_dir(data_dir).join(UNDO_FILE).is_file()
 }
 
+/// Marks OneDrive disabled in Task Manager's `StartupApproved\Run` key so
+/// Windows updates are less likely to silently revive it. Returns previous raw bytes if any.
+fn disable_startup_approved() -> Option<Vec<u8>> {
+    use std::borrow::Cow;
+    use winreg::enums::RegType;
+    use winreg::RegValue;
+    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+    let (key, _) = hkcu.create_subkey(STARTUP_APPROVED_RUN_KEY).ok()?;
+    let prev = key.get_raw_value(RUN_NAME).ok().map(|v| v.bytes.into_owned());
+    let disabled = RegValue {
+        vtype: RegType::REG_BINARY,
+        bytes: Cow::Borrowed(&[0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]),
+    };
+    let _ = key.set_raw_value(RUN_NAME, &disabled);
+    prev
+}
+
+fn restore_startup_approved(previous: Option<&[u8]>) {
+    use std::borrow::Cow;
+    use winreg::enums::RegType;
+    use winreg::RegValue;
+    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+    let Ok(key) = hkcu.open_subkey_with_flags(STARTUP_APPROVED_RUN_KEY, KEY_SET_VALUE) else {
+        return;
+    };
+    match previous {
+        Some(bytes) if !bytes.is_empty() => {
+            let val = RegValue {
+                vtype: RegType::REG_BINARY,
+                bytes: Cow::Borrowed(bytes),
+            };
+            let _ = key.set_raw_value(RUN_NAME, &val);
+        }
+        _ => {
+            let enabled = RegValue {
+                vtype: RegType::REG_BINARY,
+                bytes: Cow::Borrowed(&[0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]),
+            };
+            let _ = key.set_raw_value(RUN_NAME, &enabled);
+        }
+    }
+}
+
+/// Unpins OneDrive's Explorer Navigation Pane CLSIDs (`System.IsPinnedToNameSpaceTree = 0`)
+/// so Explorer stops showing dead duplicate OneDrive sidebar icons that relaunch `OneDrive.exe`.
+fn unpin_onedrive_nav_clsids() -> Vec<String> {
+    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+    let Ok(ns) = hkcu.open_subkey_with_flags(DESKTOP_NAMESPACE_KEY, KEY_READ) else {
+        return Vec::new();
+    };
+    let bd_roots: Vec<PathBuf> = bd_cloudfiles::takeover::list_sync_roots()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|r| r.is_betterdrive())
+        .map(|r| r.path)
+        .collect();
+    let mut unpinned = Vec::new();
+    for guid in ns.enum_keys().flatten() {
+        let clsid_path = format!(r"Software\Classes\CLSID\{guid}");
+        let Ok(clsid) = hkcu.open_subkey_with_flags(&clsid_path, KEY_READ | KEY_SET_VALUE) else {
+            continue;
+        };
+        let default_name: String = clsid.get_value("").unwrap_or_default();
+        let bag_path = clsid
+            .open_subkey_with_flags(r"Instance\InitPropertyBag", KEY_READ)
+            .and_then(|bag| bag.get_value::<String, _>("TargetFolderPath"))
+            .unwrap_or_default();
+        if default_name.to_ascii_lowercase().contains("betterdrive")
+            || (!bag_path.is_empty() && bd_roots.iter().any(|r| same_path(r, Path::new(&bag_path))))
+        {
+            continue;
+        }
+        let is_onedrive_clsid = guid.eq_ignore_ascii_case("{018D5C66-4533-4307-9B53-224DE2ED1FE6}")
+            || default_name.to_ascii_lowercase().contains("onedrive")
+            || bag_path.to_ascii_lowercase().contains("onedrive");
+        if !is_onedrive_clsid {
+            continue;
+        }
+        let pinned = clsid.get_value::<u32, _>("System.IsPinnedToNameSpaceTree").unwrap_or(1);
+        if pinned != 0 && clsid.set_value("System.IsPinnedToNameSpaceTree", &0u32).is_ok() {
+            unpinned.push(guid);
+        }
+    }
+    if !unpinned.is_empty() {
+        notify_shell_refresh();
+    }
+    unpinned
+}
+
+fn restore_nav_clsids(clsids: &[String]) {
+    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+    let mut changed = false;
+    for guid in clsids {
+        let clsid_path = format!(r"Software\Classes\CLSID\{guid}");
+        if let Ok(clsid) = hkcu.open_subkey_with_flags(&clsid_path, KEY_SET_VALUE) {
+            if clsid.set_value("System.IsPinnedToNameSpaceTree", &1u32).is_ok() {
+                changed = true;
+            }
+        }
+    }
+    if changed {
+        notify_shell_refresh();
+    }
+}
+
+/// Exports and removes `HKCU\SOFTWARE\SyncEngines\Providers\OneDrive\<subkey>` entries
+/// pointing to `folder` so desktop Office does not COM-activate `FileCoAuth.exe` / `OneDrive.exe`.
+pub fn detach_sync_engine_for_root(data_dir: &Path, folder: &Path) {
+    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+    let Ok(od) = hkcu.open_subkey_with_flags(SYNC_ENGINES_ONEDRIVE_KEY, KEY_READ | KEY_WRITE) else {
+        return;
+    };
+    let mut removed = Vec::new();
+    for sub_name in od.enum_keys().flatten().collect::<Vec<_>>() {
+        let Ok(sub) = od.open_subkey_with_flags(&sub_name, KEY_READ) else {
+            continue;
+        };
+        let Ok(mp) = sub.get_value::<String, _>("MountPoint") else {
+            continue;
+        };
+        if !same_path(Path::new(&mp), folder) {
+            continue;
+        }
+        let values: Vec<SavedRegValue> = sub
+            .enum_values()
+            .flatten()
+            .map(|(k, v)| SavedRegValue::Typed {
+                name: k,
+                vtype: v.vtype as u32,
+                bytes: v.bytes.to_vec(),
+            })
+            .collect();
+        drop(sub);
+        if od.delete_subkey_all(&sub_name).is_ok() {
+            removed.push(SavedRegSubkey { name: sub_name, values });
+        }
+    }
+    if removed.is_empty() {
+        return;
+    }
+    let undo_path = bd_ffi::profiles::shared_dir(data_dir).join(UNDO_FILE);
+    if let Ok(bytes) = std::fs::read(&undo_path) {
+        if let Ok(mut undo) = serde_json::from_slice::<Undo>(&bytes) {
+            for entry in removed {
+                if !undo.removed_sync_engine_keys.iter().any(|e| e.name == entry.name) {
+                    undo.removed_sync_engine_keys.push(entry);
+                }
+            }
+            if let Ok(text) = serde_json::to_vec_pretty(&undo) {
+                let _ = std::fs::write(&undo_path, text);
+            }
+        }
+    }
+}
+
+fn reg_type_from_u32(vtype: u32) -> winreg::enums::RegType {
+    use winreg::enums::RegType;
+    match vtype {
+        0 => RegType::REG_NONE,
+        1 => RegType::REG_SZ,
+        2 => RegType::REG_EXPAND_SZ,
+        3 => RegType::REG_BINARY,
+        4 => RegType::REG_DWORD,
+        5 => RegType::REG_DWORD_BIG_ENDIAN,
+        6 => RegType::REG_LINK,
+        7 => RegType::REG_MULTI_SZ,
+        11 => RegType::REG_QWORD,
+        _ => RegType::REG_BINARY,
+    }
+}
+
+fn restore_sync_engine_keys(entries: &[SavedRegSubkey]) {
+    if entries.is_empty() {
+        return;
+    }
+    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+    let Ok((od, _)) = hkcu.create_subkey(SYNC_ENGINES_ONEDRIVE_KEY) else {
+        return;
+    };
+    for entry in entries {
+        if let Ok((sub, _)) = od.create_subkey(&entry.name) {
+            for val in &entry.values {
+                match val {
+                    SavedRegValue::Typed { name, vtype, bytes } => {
+                        let raw = winreg::RegValue {
+                            vtype: reg_type_from_u32(*vtype),
+                            bytes: std::borrow::Cow::Borrowed(bytes),
+                        };
+                        let _ = sub.set_raw_value(name, &raw);
+                    }
+                    SavedRegValue::LegacyString(k, v) => {
+                        let _ = sub.set_value(k, v);
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn load_takeover_record(account_data_dir: &Path) -> Option<TakeoverRecord> {
+    let bytes = std::fs::read(takeover_record_path(account_data_dir)).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+pub fn takeover_record_path(account_data_dir: &Path) -> PathBuf {
+    account_data_dir.join(TAKEOVER_FILE)
+}
+
+pub fn takeover_active(account_data_dir: &Path) -> bool {
+    takeover_record_path(account_data_dir).is_file()
+}
+
+pub fn save_takeover_record(account_data_dir: &Path, rec: &TakeoverRecord) -> Result<(), String> {
+    let text = serde_json::to_vec_pretty(rec).map_err(|e| e.to_string())?;
+    std::fs::write(takeover_record_path(account_data_dir), text).map_err(|e| e.to_string())
+}
+
+pub fn clear_takeover_record(account_data_dir: &Path) {
+    let _ = std::fs::remove_file(takeover_record_path(account_data_dir));
+}
+
 /// Quits OneDrive (including its sync/co-authoring helpers), removes its Run
-/// autostart entry, and disables user-level OneDrive scheduled tasks.
+/// autostart entry, disables `StartupApproved\Run`, unpins duplicate Explorer
+/// Navigation Pane entries, and disables user-level OneDrive scheduled tasks.
 pub fn stop(data_dir: &Path) -> Result<(), String> {
     let exe = exe().ok_or_else(|| rust_i18n::t!("error.not_on_this_system").into_owned())?;
     let previous_run = run_command();
@@ -575,11 +1091,46 @@ pub fn stop(data_dir: &Path) -> Result<(), String> {
     // Disable autostart and user scheduled tasks FIRST so Windows doesn't
     // immediately respawn OneDrive while we shut it down.
     let newly_disabled_tasks = disable_onedrive_tasks();
+    let startup_approved_prev = disable_startup_approved();
     if previous_run.is_some() {
         let _ = RegKey::predef(HKEY_CURRENT_USER)
             .open_subkey_with_flags(RUN_KEY, KEY_SET_VALUE)
             .and_then(|key| key.delete_value(RUN_NAME));
     }
+    let unpinned_nav = unpin_onedrive_nav_clsids();
+
+    // Persist the undo snapshot IMMEDIATELY after mutating autostart/tasks/NavPane so
+    // even if OneDrive refuses to terminate below, the user's original state is never lost.
+    let undo_path = bd_ffi::profiles::shared_dir(data_dir).join(UNDO_FILE);
+    let mut undo = std::fs::read(&undo_path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Undo>(&bytes).ok())
+        .unwrap_or(Undo {
+            run: previous_run.clone(),
+            exe: exe.clone(),
+            disabled_tasks: Vec::new(),
+            startup_approved_previous: startup_approved_prev.clone(),
+            unpinned_nav_clsids: Vec::new(),
+            removed_sync_engine_keys: Vec::new(),
+        });
+    if undo.run.is_none() && previous_run.is_some() {
+        undo.run = previous_run;
+    }
+    if undo.startup_approved_previous.is_none() && startup_approved_prev.is_some() {
+        undo.startup_approved_previous = startup_approved_prev;
+    }
+    for task in newly_disabled_tasks {
+        if !undo.disabled_tasks.contains(&task) {
+            undo.disabled_tasks.push(task);
+        }
+    }
+    for clsid in unpinned_nav {
+        if !undo.unpinned_nav_clsids.contains(&clsid) {
+            undo.unpinned_nav_clsids.push(clsid);
+        }
+    }
+    let text = serde_json::to_vec_pretty(&undo).map_err(|e| e.to_string())?;
+    std::fs::write(&undo_path, text).map_err(|e| e.to_string())?;
 
     // 1. Ask OneDrive.exe to shut down cleanly first.
     if !session_pids(&["OneDrive.exe"]).is_empty() {
@@ -605,28 +1156,6 @@ pub fn stop(data_dir: &Path) -> Result<(), String> {
     if running() {
         return Err(rust_i18n::t!("error.onedrive_running").into_owned());
     }
-
-    // Merge into existing undo file so a second stop preserves the original Run command
-    // while remembering any newly disabled tasks.
-    let undo_path = bd_ffi::profiles::shared_dir(data_dir).join(UNDO_FILE);
-    let mut undo = std::fs::read(&undo_path)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<Undo>(&bytes).ok())
-        .unwrap_or(Undo {
-            run: previous_run.clone(),
-            exe,
-            disabled_tasks: Vec::new(),
-        });
-    if undo.run.is_none() && previous_run.is_some() {
-        undo.run = previous_run;
-    }
-    for task in newly_disabled_tasks {
-        if !undo.disabled_tasks.contains(&task) {
-            undo.disabled_tasks.push(task);
-        }
-    }
-    let text = serde_json::to_vec_pretty(&undo).map_err(|e| e.to_string())?;
-    std::fs::write(&undo_path, text).map_err(|e| e.to_string())?;
     Ok(())
 }
 
@@ -642,6 +1171,9 @@ pub fn restore(data_dir: &Path) -> Result<(), String> {
             .and_then(|key| key.set_value(RUN_NAME, command))
             .map_err(|e| e.to_string())?;
     }
+    restore_startup_approved(undo.startup_approved_previous.as_deref());
+    restore_nav_clsids(&undo.unpinned_nav_clsids);
+    restore_sync_engine_keys(&undo.removed_sync_engine_keys);
     enable_tasks(&undo.disabled_tasks);
     let exe = if undo.exe.is_file() { Some(undo.exe) } else { exe() };
     if let Some(exe) = exe {
@@ -746,6 +1278,7 @@ struct RemoteItem {
     id: String,
     is_folder: bool,
     size: u64,
+    content_version: Option<String>,
     modified: Option<std::time::SystemTime>,
 }
 
@@ -764,6 +1297,12 @@ fn bridge_child(bridge: &bd_ffi::Bridge, parent: &str, name: &str) -> Option<Rem
     let id = item.get("id")?.as_str()?.to_owned();
     let is_folder = item.get("folder").and_then(serde_json::Value::as_bool).unwrap_or(false);
     let size = item.get("size").and_then(serde_json::Value::as_u64).unwrap_or(0);
+    let content_version = item
+        .get("contentVersion")
+        .or_else(|| item.get("version"))
+        .and_then(serde_json::Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
     let modified = item
         .get("modified")
         .and_then(serde_json::Value::as_str)
@@ -776,6 +1315,7 @@ fn bridge_child(bridge: &bd_ffi::Bridge, parent: &str, name: &str) -> Option<Rem
         id,
         is_folder,
         size,
+        content_version,
         modified,
     })
 }
@@ -836,7 +1376,9 @@ fn copy_unsynced_files(
         };
         let attrs = src_meta.file_attributes();
         if ft.is_dir() {
-            if attrs & FILE_ATTRIBUTE_RECALL_ON_OPEN != 0 {
+            if attrs & FILE_ATTRIBUTE_RECALL_ON_OPEN != 0
+                || bd_cloudfiles::takeover::is_dir_unpopulated_path(&src_path)
+            {
                 continue;
             }
             let child_remote_id = bridge
@@ -847,7 +1389,10 @@ fn copy_unsynced_files(
             copied += copy_unsynced_files(&src_path, &dst_path, bridge, child_remote_id.as_deref(), depth + 1);
             continue;
         }
-        if !ft.is_file() || attrs & CLOUD_ONLY_ATTRS != 0 {
+        if !ft.is_file()
+            || attrs & CLOUD_ONLY_ATTRS != 0
+            || !bd_cloudfiles::takeover::is_fully_hydrated_on_disk(&src_path)
+        {
             continue;
         }
         let remote_file = bridge
@@ -855,14 +1400,22 @@ fn copy_unsynced_files(
             .and_then(|(b, pid)| bridge_child(b, pid, &name_str))
             .filter(|item| !item.is_folder);
         let should_copy = if let Some(remote) = remote_file {
-            // Already exists on OneDrive: only copy if size differs AND local file is
-            // strictly newer by > 5 s (catches edits saved after OneDrive stopped).
-            let newer = src_meta
-                .modified()
-                .ok()
-                .zip(remote.modified)
-                .is_some_and(|(s, r)| s > r + Duration::from_secs(5));
-            newer && src_meta.len() != remote.size
+            // Prefer exact QuickXorHash comparison against state.db (catches same-size
+            // local edits cleanly without timestamp false positives).
+            if let Some(expected_hash) = remote.content_version.as_deref() {
+                src_meta.len() != remote.size
+                    || bd_hash::hash_file(&src_path)
+                        .ok()
+                        .is_some_and(|actual| actual != expected_hash)
+            } else {
+                // Fallback when remote item has no hash: check strictly newer + size change.
+                let newer = src_meta
+                    .modified()
+                    .ok()
+                    .zip(remote.modified)
+                    .is_some_and(|(s, r)| s > r + Duration::from_secs(5));
+                newer && src_meta.len() != remote.size
+            }
         } else if bridge.is_some() {
             // Truly absent from OneDrive's tree: copy unless already present locally.
             std::fs::symlink_metadata(&dst_path).is_err()

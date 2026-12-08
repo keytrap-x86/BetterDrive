@@ -222,6 +222,89 @@ pub fn rename_folder(
     Ok(wanted)
 }
 
+/// Adopts an existing directory path (for example, a verified Microsoft OneDrive
+/// folder during in-place migration) as this account's mounted folder.
+///
+/// Unlike [`rename_folder`] and [`set_folder_place`], this intentionally allows an
+/// existing non-empty directory while still rejecting symlinks, invalid names, and
+/// overlaps with any other BetterDrive account's folder.
+pub fn adopt_existing_folder(
+    data_dir: &std::path::Path,
+    home: &std::path::Path,
+    folder: &std::path::Path,
+) -> Result<std::path::PathBuf, NameError> {
+    if !folder.is_absolute()
+        || folder.components().any(|c| matches!(c, std::path::Component::ParentDir))
+        || !folder.is_dir()
+        || std::fs::symlink_metadata(folder).is_ok_and(|m| m.file_type().is_symlink())
+    {
+        return Err(NameError::Invalid);
+    }
+    let parent = folder.parent().ok_or(NameError::Invalid)?;
+    let raw_name = folder.file_name().and_then(|n| n.to_str()).ok_or(NameError::Invalid)?;
+    if raw_name.is_empty()
+        || raw_name.len() > 200
+        || raw_name != raw_name.trim()
+        || raw_name == "."
+        || raw_name == ".."
+        || raw_name.chars().any(|c| matches!(c, '/' | '\\' | '\0'))
+    {
+        return Err(NameError::Invalid);
+    }
+    let canon_folder = std::fs::canonicalize(folder).unwrap_or_else(|_| folder.to_path_buf());
+    let taken = bd_ffi::profiles::all(&bd_ffi::profiles::shared_dir(data_dir))
+        .iter()
+        .any(|other| {
+            if other == data_dir {
+                return false;
+            }
+            let other_path = folder_path(other, home);
+            let canon_other = std::fs::canonicalize(&other_path).unwrap_or(other_path);
+            paths_overlap(&canon_other, &canon_folder)
+        });
+    if taken {
+        return Err(NameError::Taken);
+    }
+    std::fs::write(data_dir.join(FOLDER_PLACE_FILE), parent.to_string_lossy().as_bytes())
+        .map_err(|_| NameError::Invalid)?;
+    std::fs::write(data_dir.join(FOLDER_NAME_FILE), raw_name).map_err(|_| NameError::Invalid)?;
+    Ok(parent.join(raw_name))
+}
+
+/// Resets the account's folder location and name back to BetterDrive's defaults
+/// (e.g. when reverting an in-place OneDrive takeover so re-enabling BetterDrive
+/// does not collide with live OneDrive).
+pub fn reset_folder_location(data_dir: &std::path::Path, home: &std::path::Path) -> std::path::PathBuf {
+    let _ = std::fs::remove_file(data_dir.join(FOLDER_PLACE_FILE));
+    let _ = std::fs::remove_file(data_dir.join(FOLDER_NAME_FILE));
+    folder_path(data_dir, home)
+}
+
+/// Persists relative paths whose Windows `PinState::Pinned` should be restored
+/// immediately after the first Cloud Files `reconcile()` creates placeholders.
+#[cfg(windows)]
+pub fn save_pending_pins(data_dir: &std::path::Path, pins: &[std::path::PathBuf]) {
+    let path = data_dir.join("pending-pins.json");
+    if pins.is_empty() {
+        let _ = std::fs::remove_file(&path);
+        return;
+    }
+    if let Ok(bytes) = serde_json::to_vec(pins) {
+        let _ = std::fs::write(&path, bytes);
+    }
+}
+
+/// Loads and clears any pending post-takeover pin paths for this account.
+#[cfg(windows)]
+pub(crate) fn take_pending_pins(data_dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let path = data_dir.join("pending-pins.json");
+    let Ok(bytes) = std::fs::read(&path) else {
+        return Vec::new();
+    };
+    let _ = std::fs::remove_file(&path);
+    serde_json::from_slice(&bytes).unwrap_or_default()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -287,5 +370,22 @@ mod tests {
             set_folder_place(&second, &home, &home.join("BetterDrive")),
             Err(NameError::Taken)
         );
+    }
+
+    #[test]
+    fn adopt_existing_folder_accepts_non_empty_dir_and_rejects_overlaps() {
+        let dir = tempfile::tempdir().unwrap();
+        let (data, home) = (dir.path().join("data"), dir.path().join("home"));
+        std::fs::create_dir_all(&data).unwrap();
+        let od = home.join("OneDrive - Acme");
+        std::fs::create_dir_all(&od).unwrap();
+        std::fs::write(od.join("existing.docx"), b"hello").unwrap();
+
+        assert_eq!(adopt_existing_folder(&data, &home, &od), Ok(od.clone()));
+        assert_eq!(folder_path(&data, &home), od);
+
+        // Another BetterDrive account must not overlap the adopted root.
+        let second = bd_ffi::profiles::add(&data).unwrap();
+        assert_eq!(adopt_existing_folder(&second, &home, &od), Err(NameError::Taken));
     }
 }

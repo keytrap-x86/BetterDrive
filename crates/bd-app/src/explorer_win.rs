@@ -114,6 +114,7 @@ const LEGACY_VERBS: [&str; 2] = ["BetterDrive.CopyLink", "BetterDrive.ViewOnline
 
 const OFFICE_DOUBLE_CLICK_VERB: &str = "BetterDriveOpen";
 const OWN_REG_KEY: &str = r"Software\BetterDrive";
+const HOOKED_OFFICE_PROGIDS_VALUE: &str = "HookedOfficeProgIds";
 
 /// Modern Microsoft Office OOXML ProgIds eligible for per-user AutoSave double-click.
 /// Only registered when Microsoft Office is actually installed and owns the extension.
@@ -233,7 +234,11 @@ pub fn refresh() {
     // Only inside the BetterDrive folders: "path starts with".
     let inside = folders
         .iter()
-        .map(|folder| format!(r#"System.ItemPathDisplay:~<"{}\""#, folder.display()))
+        .map(|folder| {
+            let trimmed = folder.to_string_lossy();
+            let trimmed = trimmed.trim_end_matches(['\\', '/']);
+            format!(r#"System.ItemPathDisplay:~<"{trimmed}\""#)
+        })
         .collect::<Vec<_>>()
         .join(" OR ");
     let inside_office = format!(
@@ -278,34 +283,84 @@ pub fn refresh() {
     notify_shell_assoc_changed();
 }
 
-/// Registers our per-user `BetterDriveOpen` default verb on Microsoft Office OOXML ProgIds
-/// (only when Microsoft Office is installed and owns the extension) so double-clicking synced
+fn progid_is_ms_office(hkcr: &RegKey, hklm: &RegKey, progid: &str, exe_hint: &str) -> bool {
+    for (root, path) in [
+        (hkcr, format!(r"{progid}\shell\Open\command")),
+        (hkcr, format!(r"{progid}\shell\open\command")),
+        (hklm, format!(r"Software\Classes\{progid}\shell\Open\command")),
+        (hklm, format!(r"Software\Classes\{progid}\shell\open\command")),
+    ] {
+        if let Ok(k) = root.open_subkey_with_flags(&path, KEY_READ) {
+            if let Ok(cmd) = k.get_value::<String, _>("") {
+                if cmd.to_ascii_lowercase().contains(exe_hint) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn format_progid_applies_to(inside_applies_to: &str, exts: &[&str]) -> String {
+    if exts.is_empty() {
+        return inside_applies_to.to_owned();
+    }
+    let ext_clause = exts
+        .iter()
+        .map(|ext| format!(r#"System.FileExtension:="{ext}""#))
+        .collect::<Vec<_>>()
+        .join(" OR ");
+    format!("({inside_applies_to}) AND ({ext_clause})")
+}
+
+fn load_hooked_progids(hkcu: &RegKey) -> Vec<String> {
+    hkcu.open_subkey_with_flags(OWN_REG_KEY, KEY_READ)
+        .ok()
+        .and_then(|own| own.get_value::<String, _>(HOOKED_OFFICE_PROGIDS_VALUE).ok())
+        .map(|raw| {
+            raw.lines()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn save_hooked_progids(hkcu: &RegKey, progids: &[String]) {
+    if progids.is_empty() {
+        if let Ok(own) = hkcu.open_subkey_with_flags(OWN_REG_KEY, KEY_WRITE) {
+            let _ = own.delete_value(HOOKED_OFFICE_PROGIDS_VALUE);
+        }
+        return;
+    }
+    if let Ok((own, _)) = hkcu.create_subkey(OWN_REG_KEY) {
+        let joined = progids.join("\n");
+        let _ = own.set_value(HOOKED_OFFICE_PROGIDS_VALUE, &joined);
+    }
+}
+
+/// Registers our per-user `BetterDriveOpen` default verb on the active Microsoft Office
+/// OOXML ProgIds (including custom `UserChoiceLatest` / `UserChoice` mappings such as
+/// `Applications\POWERPNT.EXE`, `Applications\WINWORD.EXE`, `Applications\EXCEL.EXE`, or
+/// Store/MSIX Office ProgIds when they invoke Microsoft Office) so double-clicking synced
 /// Office files inside BetterDrive opens them directly with AutoSave ON, while files outside
-/// BetterDrive (or 0-byte / unsynced / offline files) delegate transparently to `"open"`.
+/// BetterDrive (or non-OOXML / 0-byte / unsynced / offline files) delegate transparently to `"open"`.
 fn register_office_double_click(exe: &str, inside_applies_to: &str, label: &str) {
     let hkcu = RegKey::predef(HKEY_CURRENT_USER);
     let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
     let hkcr = RegKey::predef(HKEY_CLASSES_ROOT);
-    let mut changed = false;
 
-    for &(ext, progid, exe_hint, scheme) in OFFICE_PROGIDS {
+    // Group active Office ProgIds -> list of modern OOXML extensions they handle,
+    // preserving discovery order (case-insensitive deduplication).
+    let mut active: Vec<(String, Vec<&'static str>)> = Vec::new();
+    for &(ext, default_progid, exe_hint, scheme) in OFFICE_PROGIDS {
         // Require the Office URI scheme (`ms-word:` / `ms-excel:` / `ms-powerpoint:`) to exist.
         if hkcr.open_subkey_with_flags(scheme, KEY_READ).is_err() {
-            cleanup_progid_hook(&hkcu, progid);
             continue;
         }
-        // Require Microsoft Office's `HKLM\Software\Classes\<ProgId>\shell\Open\command` to exist.
-        let hklm_cmd_path = format!(r"Software\Classes\{progid}\shell\Open\command");
-        let is_ms_office = hklm
-            .open_subkey_with_flags(&hklm_cmd_path, KEY_READ)
-            .ok()
-            .and_then(|k| k.get_value::<String, _>("").ok())
-            .is_some_and(|cmd| cmd.to_ascii_lowercase().contains(exe_hint));
-        if !is_ms_office {
-            cleanup_progid_hook(&hkcu, progid);
-            continue;
-        }
-        // Respect the user's explicit default app if they chose LibreOffice / WPS / etc.
+        // Respect the user's explicit default app if they chose LibreOffice / WPS / etc.,
+        // while honoring custom Microsoft Office ProgIds like `Applications\POWERPNT.EXE`.
         // Check both Windows 11 24H2 `UserChoiceLatest\ProgId` and classic `UserChoice`.
         let chosen = [
             format!(r"Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\{ext}\UserChoiceLatest\ProgId"),
@@ -318,13 +373,55 @@ fn register_office_double_click(exe: &str, inside_applies_to: &str, label: &str)
                 .and_then(|k| k.get_value::<String, _>("ProgId").ok())
                 .filter(|s| !s.is_empty())
         });
-        if let Some(chosen) = chosen {
-            if !chosen.eq_ignore_ascii_case(progid) {
-                cleanup_progid_hook(&hkcu, progid);
-                continue;
+        let target_progid = match chosen {
+            Some(ref c) if progid_is_ms_office(&hkcr, &hklm, c, exe_hint) => c.clone(),
+            Some(_) => continue,
+            None => {
+                let hkcr_default = hkcr
+                    .open_subkey_with_flags(ext, KEY_READ)
+                    .ok()
+                    .and_then(|k| k.get_value::<String, _>("").ok())
+                    .filter(|s| !s.is_empty());
+                match hkcr_default {
+                    Some(ref c) if progid_is_ms_office(&hkcr, &hklm, c, exe_hint) => c.clone(),
+                    Some(_) => continue,
+                    None if progid_is_ms_office(&hkcr, &hklm, default_progid, exe_hint) => {
+                        default_progid.to_owned()
+                    }
+                    None => continue,
+                }
             }
+        };
+        if let Some((_, exts)) = active
+            .iter_mut()
+            .find(|(p, _)| p.eq_ignore_ascii_case(&target_progid))
+        {
+            if !exts.contains(&ext) {
+                exts.push(ext);
+            }
+        } else {
+            active.push((target_progid, vec![ext]));
         }
+    }
 
+    // Clean up any previously hooked or default ProgId that is no longer active.
+    let mut stale_candidates = load_hooked_progids(&hkcu);
+    for &(_, default_progid, _, _) in OFFICE_PROGIDS {
+        if !stale_candidates
+            .iter()
+            .any(|p| p.eq_ignore_ascii_case(default_progid))
+        {
+            stale_candidates.push(default_progid.to_owned());
+        }
+    }
+    for old_progid in &stale_candidates {
+        if !active.iter().any(|(p, _)| p.eq_ignore_ascii_case(old_progid)) {
+            cleanup_progid_hook(&hkcu, old_progid);
+        }
+    }
+
+    let mut hooked = Vec::new();
+    for (progid, exts) in &active {
         let shell_path = format!(r"Software\Classes\{progid}\shell");
         let Ok((shell_key, _)) = hkcu.create_subkey(&shell_path) else {
             continue;
@@ -340,18 +437,24 @@ fn register_office_double_click(exe: &str, inside_applies_to: &str, label: &str)
         let Ok((verb_key, _)) = shell_key.create_subkey(OFFICE_DOUBLE_CLICK_VERB) else {
             continue;
         };
+        let applies_to = format_progid_applies_to(inside_applies_to, exts);
         let _ = verb_key.set_value("MUIVerb", &label);
         let _ = verb_key.set_value("Icon", &format!("{exe},-8"));
-        let _ = verb_key.set_value("AppliesTo", &inside_applies_to);
+        let _ = verb_key.set_value("AppliesTo", &applies_to);
+        let _ = verb_key.set_value("DefaultAppliesTo", &applies_to);
         if let Ok((cmd_key, _)) = verb_key.create_subkey("command") {
             let _ = cmd_key.set_value("", &format!(r#""{exe}" {OPEN_OFFICE_SMART_FLAG} "%1""#));
         }
         let _ = shell_key.set_value("", &OFFICE_DOUBLE_CLICK_VERB);
-        changed = true;
+        hooked.push(progid.clone());
     }
-
-    if changed {
-        notify_shell_assoc_changed();
+    save_hooked_progids(&hkcu, &hooked);
+    if !hooked.is_empty() {
+        bd_activity::log_info(
+            "office",
+            "AutoSave",
+            format!("Registered Office AutoSave hook for: {}", hooked.join(", ")),
+        );
     }
 }
 
@@ -360,11 +463,18 @@ fn register_office_double_click(exe: &str, inside_applies_to: &str, label: &str)
 pub fn release_office_double_click() {
     let hkcu = RegKey::predef(HKEY_CURRENT_USER);
     let mut changed = false;
+    let mut targets = load_hooked_progids(&hkcu);
     for &(_, progid, _, _) in OFFICE_PROGIDS {
+        if !targets.iter().any(|p| p.eq_ignore_ascii_case(progid)) {
+            targets.push(progid.to_owned());
+        }
+    }
+    for progid in &targets {
         if cleanup_progid_hook(&hkcu, progid) {
             changed = true;
         }
     }
+    save_hooked_progids(&hkcu, &[]);
     bd_ffi::office_integration::windows::cleanup_legacy_office_registries();
     if changed {
         notify_shell_assoc_changed();
@@ -535,23 +645,26 @@ fn act(flag: &str, item: &Path) -> Result<Option<String>, String> {
         .ok_or_else(|| t!("error.folder_unavailable").into_owned())?;
     if flag == OPEN_OFFICE_FLAG {
         // Fast offline path via `state.db` + `UrlNamespace` (protecting 0-byte / unsynced files),
-        // falling back to Graph `web_url` if `UrlNamespace` isn't cached yet.
+        // falling back to Graph `web_url` ONLY when offline resolution lacks cached metadata.
         let cloud_in_sync = bd_mount::is_placeholder_in_sync(item);
-        if let bd_ffi::office_integration::windows::OfficeOpenDecision::OpenCloudUri(office_uri) =
-            bd_ffi::office_integration::windows::resolve_office_open_uri_with_sync_state(
-                &data_dir,
-                &folder,
-                item,
-                cloud_in_sync,
-            )
-        {
-            open_url_shell(&office_uri)?;
-            return Ok(None);
-        }
-        // If the local file is 0 bytes, open locally cleanly instead of failing in Cobalt.
-        if std::fs::symlink_metadata(item).is_ok_and(|m| m.is_file() && m.len() == 0) {
-            open_url_shell(&item.to_string_lossy())?;
-            return Ok(None);
+        match bd_ffi::office_integration::windows::resolve_office_open_uri_with_sync_state(
+            &data_dir,
+            &folder,
+            item,
+            cloud_in_sync,
+        ) {
+            bd_ffi::office_integration::windows::OfficeOpenDecision::OpenCloudUri(office_uri) => {
+                open_url_shell(&office_uri)?;
+                return Ok(None);
+            }
+            bd_ffi::office_integration::windows::OfficeOpenDecision::OpenLocal(
+                "unsynced_local_edits" | "zero_bytes_local" | "zero_bytes_remote" | "not_office_ext",
+            ) => {
+                // Never bypass unsynced local edits or brand-new 0-byte files by opening a stale cloud copy.
+                open_url_shell(&item.to_string_lossy())?;
+                return Ok(None);
+            }
+            bd_ffi::office_integration::windows::OfficeOpenDecision::OpenLocal(_) => {}
         }
     }
     let path = inside.to_string_lossy().replace('\\', "/");

@@ -103,14 +103,10 @@ impl Engine {
         let thread = std::thread::Builder::new()
             .name("betterdrive-mount".into())
             .spawn(move || {
-                let runtime = match tokio::runtime::Builder::new_multi_thread()
-                    .worker_threads(2)
-                    .enable_all()
-                    .build()
-                {
+                let runtime = match bd_ffi::shared_runtime() {
                     Ok(runtime) => runtime,
                     Err(e) => {
-                        let _ = ready.send(Err(e.to_string()));
+                        let _ = ready.send(Err(e));
                         return;
                     }
                 };
@@ -267,10 +263,24 @@ impl Drive {
             return Err("sync is paused".into());
         }
         let (kind, what, total, key) = self.describe(&op);
-        let ro_target = match &op {
-            Op::CreateFolder { parent, .. } | Op::CreateFile { parent, .. } => Some(parent.clone()),
-            Op::Replace { id, .. } | Op::Delete { id, .. } => Some(id.clone()),
-            Op::Move { .. } => None,
+        let reactive_perm_target = match &op {
+            Op::CreateFolder { parent, .. } | Op::CreateFile { parent, .. } => {
+                Some((parent.clone(), bd_model::ItemPermissions::ADD))
+            }
+            Op::Replace { id, .. } => Some((id.clone(), bd_model::ItemPermissions::EDIT)),
+            Op::Delete { id, .. } => Some((id.clone(), bd_model::ItemPermissions::DELETE)),
+            Op::Move { id, parent, .. } => {
+                let same_parent = self
+                    .locked()
+                    .ok()
+                    .and_then(|p| p.store().remote_get(self.drive_id, id).ok().flatten())
+                    .is_some_and(|r| r.parent_id.as_deref() == Some(parent.as_str()));
+                same_parent.then(|| (id.clone(), bd_model::ItemPermissions::EDIT))
+            }
+        };
+        let lock_target = match &op {
+            Op::Replace { id, .. } | Op::Delete { id, .. } | Op::Move { id, .. } => Some(id.clone()),
+            _ => None,
         };
         let replace_ctx = match &op {
             Op::Replace { id, src, base } => {
@@ -313,8 +323,16 @@ impl Drive {
             Ok(done) => done,
             Err(e) => {
                 if matches!(e, WriteError::AccessDenied(_)) {
-                    if let (Some(target), Ok(provider)) = (ro_target, self.locked()) {
-                        let _ = provider.store().remote_set_read_only(self.drive_id, &target, true);
+                    if let (Some((target, bit)), Ok(provider)) = (reactive_perm_target, self.locked()) {
+                        let _ = provider.store().remote_clear_perm_bit(self.drive_id, &target, bit);
+                    }
+                } else if matches!(e, WriteError::Locked(_)) {
+                    if let (Some(target), Ok(provider)) = (lock_target, self.locked()) {
+                        let _ = provider.store().remote_set_perm_bit(
+                            self.drive_id,
+                            &target,
+                            bd_model::ItemPermissions::CHECKED_OUT_OTHER,
+                        );
                     }
                 }
                 let reason = self.fail(e);
@@ -356,6 +374,12 @@ impl Drive {
 }
 
 impl Source for Drive {
+    fn root_entry(&self) -> Option<Entry> {
+        let provider = self.locked().ok()?;
+        let item = provider.root().ok()?;
+        Some(entry_of(item))
+    }
+
     fn children(&self, folder_id: &str) -> Result<Vec<Entry>, String> {
         let provider = self.locked()?;
         let is_root = folder_id == self.root_id;
@@ -559,6 +583,11 @@ fn entry_of(item: bd_provider::Item) -> Entry {
         size: item.size,
         version: item.content_version,
         shared: item.shared,
+        read_only: item.read_only || item.perms.is_read_only(item.is_folder),
+        locked: item.perms.is_locked(),
+        can_add: item.perms.can_add(),
+        can_edit: item.perms.can_edit(),
+        can_delete: item.perms.can_delete(),
     }
 }
 
@@ -584,6 +613,10 @@ fn presentation(account: &str, icon: &str, name: &str) -> Presentation {
         .rsplit_once(',')
         .map(|(exe, _)| format!("{exe},-2"))
         .unwrap_or_else(|| r"%SystemRoot%\system32\shell32.dll,29".into());
+    let readonly_icon = icon
+        .rsplit_once(',')
+        .map(|(exe, _)| format!("{exe},-9"))
+        .unwrap_or_else(|| r"%SystemRoot%\system32\shell32.dll,47".into());
     Presentation {
         provider: "BetterDrive".into(),
         // `!` separates the parts of a registration's identity.
@@ -593,6 +626,8 @@ fn presentation(account: &str, icon: &str, name: &str) -> Presentation {
         icon: icon.to_owned(),
         shared_icon,
         shared_label: "Shared".into(),
+        readonly_icon,
+        readonly_label: "Read-only".into(),
         version: env!("CARGO_PKG_VERSION").into(),
     }
 }
@@ -628,6 +663,7 @@ struct Prepared {
     mounted: Mounted,
     updates: Option<Store>,
     delta: GraphClient,
+    auth: Arc<Authenticator>,
     drive_id: i64,
 }
 
@@ -647,7 +683,7 @@ fn prepare(config: &Config) -> Result<Prepared, String> {
         _ => None,
     };
     let auth = Arc::new(Authenticator::new(bd_ffi::library::token_path(&config.data_dir)));
-    let graph = GraphClient::new(auth).map_err(|e| e.to_string())?;
+    let graph = GraphClient::new(auth.clone()).map_err(|e| e.to_string())?;
     // A SharePoint library is another drive than the account's own.
     let graph = match bd_ffi::library::load(&config.data_dir) {
         Some(library) => graph.for_drive(library.drive_id),
@@ -742,6 +778,7 @@ fn prepare(config: &Config) -> Result<Prepared, String> {
         mounted,
         updates,
         delta: graph,
+        auth,
         drive_id,
     })
 }
@@ -762,6 +799,7 @@ async fn serve(
         mounted,
         mut updates,
         mut delta,
+        auth,
         drive_id,
     } = match prepare(&config) {
         Ok(parts) => parts,
@@ -794,11 +832,6 @@ async fn serve(
         tokio::select! {
             _ = stop.notified() => break,
             _ = nudge.notified() => {
-                if let Some(updates) = updates.as_ref() {
-                    let _ = updates.remote_clear_read_only(drive_id);
-                } else if let Ok(provider) = drive.locked() {
-                    let _ = provider.store().remote_clear_read_only(drive_id);
-                }
                 refresh = true;
             }
             _ = ticks.tick() => {}
@@ -821,7 +854,22 @@ async fn serve(
         if config.poll && tick % POLL_EVERY == 1 {
             if let Some(updates) = updates.as_mut() {
                 match observe_remote(&mut delta, updates, drive_id, |_| {}).await {
-                    Ok(scan) => refresh |= scan.upserted + scan.deleted > 0,
+                    Ok(scan) => {
+                        refresh |= scan.upserted + scan.deleted > 0;
+                        if bd_ffi::library::load(&config.data_dir).is_some() {
+                            if let Ok(changed) = bd_ffi::library::sync_permissions(
+                                &config.data_dir,
+                                &auth,
+                                updates,
+                                drive_id,
+                                scan.upserted > 0,
+                            )
+                            .await
+                            {
+                                refresh |= changed > 0;
+                            }
+                        }
+                    }
                     Err(e) => {
                         bd_activity::log_error("sync", &folder_label, format!("OneDrive could not be read: {e}"));
                         report(Event::Trouble(format!("OneDrive could not be read: {e}")));
@@ -855,6 +903,16 @@ async fn serve(
             }
             match refresh_result {
                 Ok(done) => {
+                    let pending_pins = crate::take_pending_pins(&config.data_dir);
+                    if !pending_pins.is_empty() {
+                        let (restored, skipped) =
+                            tokio::task::block_in_place(|| bd_cloudfiles::takeover::restore_pin_states(&config.folder, &pending_pins));
+                        bd_activity::log_info(
+                            "folder",
+                            &folder_label,
+                            format!("Restored offline pin state on {restored} item(s) after takeover ({skipped} skipped)"),
+                        );
+                    }
                     if done.skipped > 0 {
                         // Retry skipped (e.g. temporarily in-use) items in ~30 s.
                         retry_skipped_at = Some(tick + 15);

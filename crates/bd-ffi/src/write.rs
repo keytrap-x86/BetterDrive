@@ -169,9 +169,11 @@ pub struct Guard<'a> {
 }
 
 impl Guard<'_> {
-    /// The item, alive, writable, and within `self.scope`. With `strict`,
-    /// the drive root (and any configured write-folder root) cannot be
-    /// renamed, moved, or deleted. Nothing inside a OneNote notebook.
+    /// The item, alive, and within `self.scope`. With `strict`, the drive root
+    /// (and any configured write-folder root) cannot be renamed, moved, or deleted.
+    /// Nothing inside a OneNote notebook. Granular SharePoint permissions
+    /// (`can_add`, `can_edit`, `can_delete`, checkout lock) are enforced per operation
+    /// in [`Guard::check`].
     fn inside(&self, id: &str, strict: bool) -> Result<RemoteRow> {
         if matches!(self.scope, WriteScope::ReadOnly) {
             return Err(WriteError::ReadOnly);
@@ -184,9 +186,6 @@ impl Guard<'_> {
         }
         if strict && row.parent_id.is_none() {
             return Err(WriteError::AccessDenied("cannot modify the drive root".into()));
-        }
-        if row.read_only {
-            return Err(WriteError::AccessDenied(row.name.clone()));
         }
         match self.scope {
             WriteScope::ReadOnly => Err(WriteError::ReadOnly),
@@ -268,13 +267,28 @@ impl Guard<'_> {
                 if stays_local(name) {
                     return Err(WriteError::Ignored(name.to_owned()));
                 }
-                self.folder(parent)?;
+                let parent_row = self.folder(parent)?;
+                if parent_row.perms.requires_checkout() {
+                    return Err(WriteError::Locked(format!(
+                        "{} requires check-out on SharePoint",
+                        parent_row.name
+                    )));
+                }
+                if !parent_row.perms.can_add() {
+                    return Err(WriteError::AccessDenied(parent_row.name));
+                }
                 self.free_name(parent, name, None)?;
             }
             Op::Replace { id, base, .. } => {
                 let row = self.inside(id, true)?;
                 if row.is_folder {
                     return Err(WriteError::OutOfScope(row.name));
+                }
+                if row.perms.is_locked() {
+                    return Err(WriteError::Locked(row.name));
+                }
+                if !row.perms.can_edit() {
+                    return Err(WriteError::AccessDenied(row.name));
                 }
                 let etag = row.etag.ok_or(WriteError::Changed)?;
                 if let Some(b) = base.as_deref() {
@@ -289,7 +303,27 @@ impl Guard<'_> {
             }
             Op::Move { id, parent, name } => {
                 let row = self.inside(id, true)?;
-                self.folder(parent)?;
+                let dest = self.folder(parent)?;
+                if row.perms.is_locked() {
+                    return Err(WriteError::Locked(row.name));
+                }
+                if !row.perms.can_edit() {
+                    return Err(WriteError::AccessDenied(row.name));
+                }
+                let changing_parent = row.parent_id.as_deref() != Some(parent.as_str());
+                if changing_parent {
+                    // SharePoint requires DeleteListItems on source and AddListItems on destination
+                    // to move an item across folders (rename within the same folder only needs Edit).
+                    if !row.perms.can_delete() {
+                        return Err(WriteError::AccessDenied(row.name));
+                    }
+                    if dest.perms.requires_checkout() {
+                        return Err(WriteError::Locked(dest.name));
+                    }
+                    if !dest.perms.can_add() {
+                        return Err(WriteError::AccessDenied(dest.name));
+                    }
+                }
                 self.free_name(parent, name, Some(id))?;
                 if row.is_folder {
                     let mut cur = Some(parent.clone());
@@ -305,6 +339,12 @@ impl Guard<'_> {
             }
             Op::Delete { id, base, recursive } => {
                 let row = self.inside(id, true)?;
+                if row.perms.is_locked() {
+                    return Err(WriteError::Locked(row.name));
+                }
+                if !row.perms.can_delete() {
+                    return Err(WriteError::AccessDenied(row.name));
+                }
                 is_folder = row.is_folder;
                 if row.is_folder {
                     if !*recursive && self.store.remote_has_live_children(self.drive, id)? {
@@ -557,6 +597,79 @@ mod tests {
         // Clearing read-only restores write access.
         assert_eq!(w.store.remote_clear_read_only(w.drive).unwrap(), 2);
         w.full_writer().delete(&created.id).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn granular_sharepoint_permissions_enforce_contribute_no_delete_and_checkout_locks() {
+        use bd_model::ItemPermissions;
+
+        let mut w = world().await;
+        let (outside, file) = (w.outside.clone(), w.outside_file.clone());
+        let src = w.file(b"v2");
+
+        // Contribute without Delete (Add + Edit, no Delete):
+        // - can create files inside folder
+        // - can edit/rename file within same folder
+        // - CANNOT delete file or move it to another folder
+        let no_del = ItemPermissions::from_sp_low_mask(0x0000_0007, false, false);
+        w.store.remote_set_perms(w.drive, &outside, no_del).unwrap();
+        w.store.remote_set_perms(w.drive, &file, no_del).unwrap();
+
+        let added = w.full_writer().create_file(&outside, "added.txt", &src).await.unwrap();
+        let renamed = w.full_writer().move_item(&file, &outside, "renamed.txt").await.unwrap();
+        let _edited = w
+            .full_writer()
+            .replace(&renamed.id, renamed.etag.as_deref(), &src)
+            .await
+            .unwrap();
+        assert!(matches!(
+            w.full_writer().delete(&file).await,
+            Err(WriteError::AccessDenied(_))
+        ));
+        assert!(matches!(
+            w.full_writer().move_item(&file, ROOT_ID, "moved-out.txt").await,
+            Err(WriteError::AccessDenied(_))
+        ));
+        // Newly created file inherits Contribute-without-Delete from its parent folder immediately.
+        assert!(matches!(
+            w.full_writer().delete(&added.id).await,
+            Err(WriteError::AccessDenied(_))
+        ));
+        w.store
+            .remote_set_perms(w.drive, &added.id, ItemPermissions::FULL)
+            .unwrap();
+        w.full_writer().delete(&added.id).await.unwrap();
+
+        // Checked out by another user: edit and delete fail with Locked
+        let locked = ItemPermissions::from_sp_low_mask(0x0000_000F, false, true);
+        w.store.remote_set_perms(w.drive, &file, locked).unwrap();
+        assert!(matches!(
+            w.full_writer().replace(&file, None, &src).await,
+            Err(WriteError::Locked(_))
+        ));
+        assert!(matches!(
+            w.full_writer().delete(&file).await,
+            Err(WriteError::Locked(_))
+        ));
+
+        // Broken inheritance: read-only parent folder with a writable child folder still allows writes inside child!
+        let child_dir = w.full_writer().create_folder(&outside, "WritableSub").await.unwrap();
+        w.store
+            .remote_set_perms(w.drive, &outside, ItemPermissions::READ_ONLY)
+            .unwrap();
+        w.store
+            .remote_set_perms(w.drive, &child_dir.id, ItemPermissions::FULL)
+            .unwrap();
+        assert!(matches!(
+            w.full_writer().create_file(&outside, "blocked.txt", &src).await,
+            Err(WriteError::AccessDenied(_))
+        ));
+        let ok = w
+            .full_writer()
+            .create_file(&child_dir.id, "allowed.txt", &src)
+            .await
+            .unwrap();
+        assert_eq!(ok.name, "allowed.txt");
     }
 
     #[tokio::test]

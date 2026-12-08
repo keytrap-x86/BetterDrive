@@ -4,7 +4,11 @@
 //! computer, signed in as the work account that opened the link.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 
+use bd_auth::{Authenticator, ScopedToken};
+use bd_graph::{sharepoint_scope_for_url, SharePointClient};
 use bd_model::AccountKind;
 use bd_store::Store;
 use serde::{Deserialize, Serialize};
@@ -189,6 +193,148 @@ pub fn create(root: &Path, account_dir: &Path, library: &Library) -> Result<Path
             Err(e)
         }
     }
+}
+
+/// Minimum interval (seconds) between routine SharePoint REST permission syncs
+/// when no new/updated items arrived in Graph delta and no explicit refresh was requested.
+pub const PERMS_REFRESH_INTERVAL_SECS: i64 = 300;
+
+/// Synchronizes per-folder and per-file SharePoint `EffectiveBasePermissions`,
+/// `ForceCheckout`, and checkout lock state into `store` via SharePoint REST
+/// (`https://<host>/AllSites.Read`).
+///
+/// - No-op for non-SharePoint drives (OneDrive Personal / own OneDrive for Business).
+/// - Streams pages of 2,000 items directly into SQLite so peak RAM stays O(single page).
+/// - Gracefully returns `Ok(0)` if the tenant has not consented to SharePoint REST
+///   `AllSites.Read`, allowing BetterDrive to fall back cleanly to Graph `publication`
+///   facets and reactive 403/423 handling.
+pub async fn sync_permissions(
+    data_dir: &Path,
+    auth: &Arc<Authenticator>,
+    store: &Store,
+    drive_id: i64,
+    force: bool,
+) -> Result<usize, String> {
+    let Some(lib) = load(data_dir) else {
+        return Ok(0);
+    };
+    let Some(scope) = sharepoint_scope_for_url(&lib.web_url) else {
+        return Ok(0);
+    };
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64);
+    let last_synced = store.drive_perms_synced_at(drive_id).unwrap_or(0);
+    if !force && last_synced > 0 && now.saturating_sub(last_synced) < PERMS_REFRESH_INTERVAL_SECS {
+        return Ok(0);
+    }
+
+    let tokens = Arc::new(ScopedToken::new(auth.clone(), scope));
+    let client = SharePointClient::new(tokens, &lib.web_url, &lib.list_id).map_err(|e| e.to_string())?;
+    let meta = match client.list_meta().await {
+        Ok(m) => m,
+        Err(bd_graph::GraphError::Auth(e)) => {
+            bd_activity::log_info(
+                "sync",
+                &lib.title,
+                format!("SharePoint REST permission sync skipped (scope unavailable): {e}"),
+            );
+            return Ok(0);
+        }
+        Err(bd_graph::GraphError::AccessDenied(msg)) => {
+            bd_activity::log_info(
+                "sync",
+                &lib.title,
+                format!("SharePoint REST list_meta access denied; falling back to Graph: {msg}"),
+            );
+            return Ok(0);
+        }
+        Err(e) => {
+            bd_activity::log_warn("sync", &lib.title, format!("SharePoint REST list_meta failed: {e}"));
+            return Err(e.to_string());
+        }
+    };
+
+    if last_synced == 0 {
+        let _ = store.backfill_unique_ids(drive_id);
+    }
+
+    const MAX_PERMS_PAGES: usize = 5_000;
+    let mut total_changed = 0usize;
+    let mut next_link: Option<String> = None;
+    let mut seen_links = std::collections::HashSet::new();
+    let mut first_page = true;
+    let mut first_page_denied = false;
+    let mut transient_err: Option<String> = None;
+
+    for _ in 0..MAX_PERMS_PAGES {
+        match client
+            .perms_page(next_link.as_deref(), meta.force_checkout, meta.current_user_id)
+            .await
+        {
+            Ok(page) => {
+                let root_perms = first_page.then_some(meta.root_perms);
+                first_page = false;
+                let changed = store
+                    .remote_apply_sharepoint_perms_page(drive_id, root_perms, &page.items)
+                    .map_err(|e| e.to_string())?;
+                total_changed += changed;
+                match page.next_link {
+                    Some(next) if seen_links.insert(next.clone()) => next_link = Some(next),
+                    Some(_) => {
+                        bd_activity::log_warn(
+                            "sync",
+                            &lib.title,
+                            "SharePoint REST pagination returned duplicate nextLink; stopping page walk",
+                        );
+                        break;
+                    }
+                    None => break,
+                }
+            }
+            Err(bd_graph::GraphError::AccessDenied(msg)) if first_page => {
+                bd_activity::log_warn(
+                    "sync",
+                    &lib.title,
+                    format!("SharePoint REST item permissions access denied; applying library-level permissions: {msg}"),
+                );
+                first_page_denied = true;
+                break;
+            }
+            Err(e) => {
+                bd_activity::log_warn(
+                    "sync",
+                    &lib.title,
+                    format!("SharePoint REST item permissions enumeration failed (will retry on next sync): {e}"),
+                );
+                transient_err = Some(e.to_string());
+                break;
+            }
+        }
+    }
+
+    if let Some(err) = transient_err {
+        return Err(err);
+    }
+
+    if first_page_denied {
+        total_changed += store
+            .remote_apply_drive_default_perms(drive_id, meta.root_perms)
+            .map_err(|e| e.to_string())?;
+    }
+
+    let _ = store.drive_set_perms_meta(drive_id, now, meta.force_checkout);
+    if total_changed > 0 {
+        bd_activity::log_info(
+            "sync",
+            &lib.title,
+            format!(
+                "Updated SharePoint permissions on {total_changed} item(s){}",
+                if meta.force_checkout { " (Require Check-Out)" } else { "" }
+            ),
+        );
+    }
+    Ok(total_changed)
 }
 
 /// Leaves a link for the copy of the app that runs (or is about to).

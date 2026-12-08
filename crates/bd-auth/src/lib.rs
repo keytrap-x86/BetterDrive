@@ -5,6 +5,7 @@
 //! listener (`http://localhost:<port>`) as the primary sign-in method, with
 //! device code flow kept as a fallback for headless or restricted environments.
 
+use std::collections::HashMap;
 use std::fmt;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
@@ -190,6 +191,12 @@ pub struct Authenticator {
     authority: String,
     cache_path: PathBuf,
     cached: std::sync::Mutex<Option<Cached>>,
+    /// Per-scope cached access tokens for secondary resources (e.g. SharePoint REST
+    /// `https://<tenant>.sharepoint.com/AllSites.Read`) without clobbering the Graph token.
+    scoped_cached: std::sync::Mutex<HashMap<String, Cached>>,
+    /// Cooldown deadline (Unix seconds) for secondary scopes rejected by Entra ID so
+    /// periodic polls do not spam `/token` when a tenant hasn't granted SharePoint REST consent.
+    scoped_blocked_until: std::sync::Mutex<HashMap<String, u64>>,
     refresh_lock: Mutex<()>,
 }
 
@@ -234,12 +241,26 @@ fn has_all_scopes(granted: &str, wanted: &str) -> bool {
     })
 }
 
+/// Process-wide shared HTTP/TLS client so all accounts, auth flows, and Graph
+/// clients reuse a single `rustls` root certificate store and connection pool.
+pub fn shared_http_client() -> reqwest::Client {
+    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .user_agent(concat!("ISV|BetterDrive|BetterDrive/", env!("CARGO_PKG_VERSION")))
+                .pool_max_idle_per_host(4)
+                .pool_idle_timeout(Duration::from_secs(60))
+                .connect_timeout(Duration::from_secs(30))
+                .read_timeout(Duration::from_secs(60))
+                .build()
+                .unwrap_or_else(|_| reqwest::Client::new())
+        })
+        .clone()
+}
+
 fn build_http() -> reqwest::Client {
-    reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(30))
-        .timeout(Duration::from_secs(60))
-        .build()
-        .unwrap_or_else(|_| reqwest::Client::new())
+    shared_http_client()
 }
 
 impl Authenticator {
@@ -253,6 +274,8 @@ impl Authenticator {
             authority: authority.trim_end_matches('/').to_owned(),
             cache_path: cache_path.into(),
             cached: std::sync::Mutex::new(None),
+            scoped_cached: std::sync::Mutex::new(HashMap::new()),
+            scoped_blocked_until: std::sync::Mutex::new(HashMap::new()),
             refresh_lock: Mutex::new(()),
         }
     }
@@ -280,9 +303,21 @@ impl Authenticator {
         })
     }
 
-    /// Step 1 of the PKCE + loopback flow: binds a local callback port and builds
-    /// the Microsoft authorization URL to open in the user's system browser.
-    pub async fn begin_browser_login(&self, client_id: &str, scopes: &str) -> Result<BrowserLogin> {
+    fn org_authority(&self) -> String {
+        if self.authority.contains("/common/") {
+            self.authority.replacen("/common/", "/organizations/", 1)
+        } else {
+            self.authority.clone()
+        }
+    }
+
+    async fn bind_loopback_login(
+        authority: &str,
+        client_id: &str,
+        scopes: &str,
+        login_hint: Option<&str>,
+        select_account: bool,
+    ) -> Result<BrowserLogin> {
         let code_verifier = random_b64url(32)?;
         let code_challenge = pkce_challenge(&code_verifier);
         let state = random_b64url(16)?;
@@ -297,18 +332,24 @@ impl Authenticator {
         }
 
         let redirect_uri = format!("http://localhost:{port}");
-        let mut url = Url::parse(&format!("{}/authorize", self.authority))
+        let mut url = Url::parse(&format!("{authority}/authorize"))
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
-        url.query_pairs_mut()
-            .append_pair("client_id", client_id)
-            .append_pair("response_type", "code")
-            .append_pair("redirect_uri", &redirect_uri)
-            .append_pair("response_mode", "query")
-            .append_pair("scope", scopes)
-            .append_pair("state", &state)
-            .append_pair("code_challenge", &code_challenge)
-            .append_pair("code_challenge_method", "S256")
-            .append_pair("prompt", "select_account");
+        {
+            let mut qp = url.query_pairs_mut();
+            qp.append_pair("client_id", client_id)
+                .append_pair("response_type", "code")
+                .append_pair("redirect_uri", &redirect_uri)
+                .append_pair("response_mode", "query")
+                .append_pair("scope", scopes)
+                .append_pair("state", &state)
+                .append_pair("code_challenge", &code_challenge)
+                .append_pair("code_challenge_method", "S256");
+            if let Some(hint) = login_hint.filter(|s| !s.is_empty()) {
+                qp.append_pair("login_hint", hint);
+            } else if select_account {
+                qp.append_pair("prompt", "select_account");
+            }
+        }
 
         Ok(BrowserLogin {
             authorize_url: url.into(),
@@ -321,23 +362,9 @@ impl Authenticator {
         })
     }
 
-    /// Step 2 of the PKCE + loopback flow: waits for the browser redirect and
-    /// exchanges the authorization code for tokens.
-    pub async fn finish_browser_login(&self, client_id: &str, login: BrowserLogin) -> Result<()> {
-        let never = AtomicBool::new(false);
-        self.finish_browser_login_cancellable(client_id, login, &never).await
-    }
-
-    /// Step 2 (cancellable): waits on the loopback listener until Microsoft redirects
-    /// back, the timeout elapses, or `cancel` becomes `true`.
-    pub async fn finish_browser_login_cancellable(
-        &self,
-        client_id: &str,
-        login: BrowserLogin,
-        cancel: &AtomicBool,
-    ) -> Result<()> {
+    async fn await_browser_code(login: &BrowserLogin, cancel: &AtomicBool) -> Result<String> {
         let deadline = now_unix().saturating_add(login.expires_in);
-        let auth_code = loop {
+        loop {
             if cancel.load(Ordering::Relaxed) {
                 return Err(AuthError::Cancelled);
             }
@@ -355,14 +382,37 @@ impl Authenticator {
                 Err(_) => continue,
             };
             match handle_loopback_request(&mut stream, &login.state).await {
-                CallbackOutcome::Code(code) => break code,
+                CallbackOutcome::Code(code) => return Ok(code),
                 CallbackOutcome::Rejected { code, description } => {
                     return Err(AuthError::Rejected { code, description });
                 }
                 CallbackOutcome::Ignore => continue,
             }
-        };
+        }
+    }
 
+    /// Step 1 of the PKCE + loopback flow: binds a local callback port and builds
+    /// the Microsoft authorization URL to open in the user's system browser.
+    pub async fn begin_browser_login(&self, client_id: &str, scopes: &str) -> Result<BrowserLogin> {
+        Self::bind_loopback_login(&self.authority, client_id, scopes, None, true).await
+    }
+
+    /// Step 2 of the PKCE + loopback flow: waits for the browser redirect and
+    /// exchanges the authorization code for tokens.
+    pub async fn finish_browser_login(&self, client_id: &str, login: BrowserLogin) -> Result<()> {
+        let never = AtomicBool::new(false);
+        self.finish_browser_login_cancellable(client_id, login, &never).await
+    }
+
+    /// Step 2 (cancellable): waits on the loopback listener until Microsoft redirects
+    /// back, the timeout elapses, or `cancel` becomes `true`.
+    pub async fn finish_browser_login_cancellable(
+        &self,
+        client_id: &str,
+        login: BrowserLogin,
+        cancel: &AtomicBool,
+    ) -> Result<()> {
+        let auth_code = Self::await_browser_code(&login, cancel).await?;
         if cancel.load(Ordering::Relaxed) {
             return Err(AuthError::Cancelled);
         }
@@ -387,6 +437,100 @@ impl Authenticator {
         self.persist_token(client_id, tok).await
     }
 
+    /// Step 1 of dynamic one-time browser consent for a secondary organizational resource
+    /// scope (e.g. `https://<tenant>.sharepoint.com/AllSites.Read`). Uses the `/organizations`
+    /// endpoint so work/school accounts can consent even when the Entra app registration also
+    /// supports personal Microsoft accounts.
+    pub async fn begin_scope_consent(
+        &self,
+        client_id: &str,
+        scope: &str,
+        login_hint: Option<&str>,
+    ) -> Result<BrowserLogin> {
+        let authority = self.org_authority();
+        let full_scope = format!("{} offline_access", scope.trim());
+        Self::bind_loopback_login(&authority, client_id, &full_scope, login_hint, false).await
+    }
+
+    /// Step 2 of dynamic secondary-scope consent: exchanges the code, caches the resulting
+    /// token strictly in the secondary-scope cache (never overwriting the primary Microsoft
+    /// Graph access token or scopes), clears any rejection cooldown, and persists any rotated
+    /// refresh token.
+    pub async fn finish_scope_consent_cancellable(
+        &self,
+        client_id: &str,
+        scope: &str,
+        login: BrowserLogin,
+        cancel: &AtomicBool,
+    ) -> Result<()> {
+        let auth_code = Self::await_browser_code(&login, cancel).await?;
+        if cancel.load(Ordering::Relaxed) {
+            return Err(AuthError::Cancelled);
+        }
+
+        let authority = self.org_authority();
+        let resp = self
+            .http
+            .post(format!("{authority}/token"))
+            .form(&[
+                ("grant_type", "authorization_code"),
+                ("client_id", client_id),
+                ("code", auth_code.as_str()),
+                ("redirect_uri", login.redirect_uri.as_str()),
+                ("code_verifier", login.code_verifier.as_str()),
+                ("scope", login.scopes.as_str()),
+            ])
+            .send()
+            .await?;
+        let tok: TokenResponse = Self::parse(resp).await?;
+        if cancel.load(Ordering::Relaxed) {
+            return Err(AuthError::Cancelled);
+        }
+
+        let key = scope.trim().to_ascii_lowercase();
+        let _refresh = self.refresh_lock.lock().await;
+        if let Some(ref rotated) = tok.refresh_token {
+            if !rotated.is_empty() && self.cache_path.exists() {
+                let lock_path = self.cache_path.clone();
+                let _file_lock = tokio::task::spawn_blocking(move || lock_token_file(&lock_path))
+                    .await
+                    .map_err(std::io::Error::other)??;
+                if let Ok(mut stored) = self.load() {
+                    // Guard against cross-account token contamination if the user picked a
+                    // different Microsoft account in the browser despite `login_hint`.
+                    if let (Some(expected_oid), Some(actual_oid)) = (
+                        stored.access_token.as_deref().and_then(jwt_subject_oid),
+                        jwt_subject_oid(&tok.access_token),
+                    ) {
+                        if !expected_oid.eq_ignore_ascii_case(&actual_oid) {
+                            return Err(AuthError::Rejected {
+                                code: "account_mismatch".into(),
+                                description: "consented with a different Microsoft account than the signed-in profile".into(),
+                            });
+                        }
+                    }
+                    if stored.refresh_token != *rotated {
+                        stored.refresh_token = rotated.clone();
+                        self.save(&stored)?;
+                    }
+                }
+            }
+        }
+        let expires_at = now_unix().saturating_add(tok.expires_in);
+        self.scoped_blocked_until
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&key);
+        self.scoped_cached.lock().unwrap_or_else(|p| p.into_inner()).insert(
+            key,
+            Cached {
+                access_token: tok.access_token,
+                expires_at,
+            },
+        );
+        Ok(())
+    }
+
     async fn persist_token(&self, client_id: &str, tok: TokenResponse) -> Result<()> {
         let refresh = tok.refresh_token.clone().ok_or_else(|| AuthError::Rejected {
             code: "no_refresh_token".into(),
@@ -409,6 +553,14 @@ impl Authenticator {
             access_token: tok.access_token,
             expires_at,
         }));
+        self.scoped_cached
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clear();
+        self.scoped_blocked_until
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clear();
         Ok(())
     }
 
@@ -487,11 +639,136 @@ impl Authenticator {
     pub fn logout(&self) -> Result<()> {
         let _file_lock = lock_token_file(&self.cache_path)?;
         self.set_cached(None);
+        self.scoped_cached
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clear();
+        self.scoped_blocked_until
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clear();
         match std::fs::remove_file(&self.cache_path) {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(e) => Err(e.into()),
         }
+    }
+
+    /// Acquires an access token for a secondary resource scope (such as SharePoint REST
+    /// `https://<tenant>.sharepoint.com/AllSites.Read`) using the stored refresh token,
+    /// without overwriting the primary Microsoft Graph access token or its cached scopes.
+    pub async fn access_token_for_scope(&self, scope: &str) -> Result<String> {
+        const REJECT_COOLDOWN_SECS: u64 = 600;
+        let key = scope.trim().to_ascii_lowercase();
+        let now = now_unix();
+        if let Some(tok) = self
+            .scoped_cached
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&key)
+            .filter(|c| c.expires_at > now.saturating_add(EXPIRY_MARGIN_SECS))
+            .map(|c| c.access_token.clone())
+        {
+            return Ok(tok);
+        }
+        if self
+            .scoped_blocked_until
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&key)
+            .is_some_and(|&until| now < until)
+        {
+            return Err(AuthError::Rejected {
+                code: "scope_unavailable".into(),
+                description: format!("secondary scope {scope} is in cooldown after rejection"),
+            });
+        }
+        let _refresh = self.refresh_lock.lock().await;
+        let now = now_unix();
+        if let Some(tok) = self
+            .scoped_cached
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&key)
+            .filter(|c| c.expires_at > now.saturating_add(EXPIRY_MARGIN_SECS))
+            .map(|c| c.access_token.clone())
+        {
+            return Ok(tok);
+        }
+        if self
+            .scoped_blocked_until
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&key)
+            .is_some_and(|&until| now < until)
+        {
+            return Err(AuthError::Rejected {
+                code: "scope_unavailable".into(),
+                description: format!("secondary scope {scope} is in cooldown after rejection"),
+            });
+        }
+        let lock_path = self.cache_path.clone();
+        let _file_lock = tokio::task::spawn_blocking(move || lock_token_file(&lock_path))
+            .await
+            .map_err(std::io::Error::other)??;
+        let stored = self.load()?;
+        let resp = self
+            .http
+            .post(format!("{}/token", self.authority))
+            .form(&[
+                ("grant_type", "refresh_token"),
+                ("client_id", stored.client_id.as_str()),
+                ("refresh_token", stored.refresh_token.as_str()),
+                ("scope", scope),
+            ])
+            .send()
+            .await?;
+        let tok: TokenResponse = match Self::parse(resp).await {
+            Ok(t) => t,
+            Err(e @ AuthError::Rejected { .. }) => {
+                self.scoped_blocked_until
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .insert(key, now_unix().saturating_add(REJECT_COOLDOWN_SECS));
+                return Err(e);
+            }
+            Err(e) => return Err(e),
+        };
+        // Persist any rotated refresh_token while preserving the Graph token & scopes on disk.
+        if let Some(rotated) = tok.refresh_token {
+            if !rotated.is_empty() && rotated != stored.refresh_token && self.cache_path.exists() {
+                let mut updated = stored;
+                updated.refresh_token = rotated;
+                self.save(&updated)?;
+            }
+        }
+        let expires_at = now_unix().saturating_add(tok.expires_in);
+        let access_token = tok.access_token;
+        self.scoped_cached.lock().unwrap_or_else(|p| p.into_inner()).insert(
+            key,
+            Cached {
+                access_token: access_token.clone(),
+                expires_at,
+            },
+        );
+        Ok(access_token)
+    }
+
+    /// Evicts a cached secondary-scope access token (e.g. after a 401 from SharePoint REST).
+    pub fn invalidate_scope(&self, scope: &str) {
+        let key = scope.trim().to_ascii_lowercase();
+        self.scoped_cached
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&key);
+    }
+
+    /// Clears all secondary-scope rejection cooldowns (e.g. after dynamic consent or an explicit user refresh).
+    pub fn clear_scope_cooldowns(&self) {
+        self.scoped_blocked_until
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clear();
     }
 
     /// Ensures the stored token includes all requested `scopes` (e.g. `SHAREPOINT_SCOPES`),
@@ -700,6 +977,33 @@ impl TokenSource for Authenticator {
     }
 }
 
+/// Token source backed by an [`Authenticator`] for a secondary OAuth resource scope
+/// (e.g. `https://<tenant>.sharepoint.com/AllSites.Read`).
+pub struct ScopedToken {
+    auth: std::sync::Arc<Authenticator>,
+    scope: String,
+}
+
+impl ScopedToken {
+    pub fn new(auth: std::sync::Arc<Authenticator>, scope: impl Into<String>) -> Self {
+        Self {
+            auth,
+            scope: scope.into(),
+        }
+    }
+}
+
+#[async_trait]
+impl TokenSource for ScopedToken {
+    async fn access_token(&self) -> Result<String> {
+        self.auth.access_token_for_scope(&self.scope).await
+    }
+
+    async fn invalidate(&self) {
+        self.auth.invalidate_scope(&self.scope);
+    }
+}
+
 /// Fixed token, for tests and fake servers.
 pub struct StaticToken(pub String);
 
@@ -857,6 +1161,17 @@ async fn write_http_response(stream: &mut TcpStream, status: &str, content_type:
     );
     stream.write_all(response.as_bytes()).await?;
     stream.shutdown().await
+}
+
+fn jwt_subject_oid(token: &str) -> Option<String> {
+    let payload_b64 = token.split('.').nth(1)?;
+    let bytes = URL_SAFE_NO_PAD.decode(payload_b64).ok()?;
+    let val: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    val.get("oid")
+        .or_else(|| val.get("sub"))
+        .and_then(serde_json::Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
 }
 
 fn escape_html(s: &str) -> String {
@@ -1036,5 +1351,179 @@ mod tests {
             }
             other => panic!("expected Rejected, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn access_token_for_scope_caches_secondary_token_preserves_graph_token_and_cools_down_rejections() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hits_srv = hits.clone();
+        let server = tokio::spawn(async move {
+            // Serve two token requests: first succeeds for AllSites.Read (with rotated refresh_token),
+            // second rejects for unconsented scope.
+            for idx in 0..2 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut req = vec![0u8; 8192];
+                let _ = sock.read(&mut req).await.unwrap();
+                hits_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let (status, body) = if idx == 0 {
+                    (
+                        "200 OK",
+                        r#"{"access_token":"sp-tok-1","refresh_token":"ref-rotated","expires_in":3600,"scope":"https://contoso.sharepoint.com/AllSites.Read"}"#,
+                    )
+                } else {
+                    (
+                        "400 Bad Request",
+                        r#"{"error":"invalid_grant","error_description":"AADSTS65001: user has not consented"}"#,
+                    )
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                sock.write_all(resp.as_bytes()).await.unwrap();
+            }
+        });
+
+        let cache = std::env::temp_dir().join(format!("bd-auth-scoped-test-{}.json", std::process::id()));
+        let _ = std::fs::remove_file(&cache);
+        let auth = Authenticator::with_authority(&cache, &format!("http://127.0.0.1:{port}"));
+        let initial = StoredToken {
+            client_id: "cid-test".into(),
+            refresh_token: "ref-initial".into(),
+            scopes: "Files.ReadWrite User.Read offline_access".into(),
+            access_token: Some("graph-tok-1".into()),
+            access_expires_at: Some(now_unix() + 3600),
+        };
+        auth.save(&initial).unwrap();
+
+        let sp_scope = "https://contoso.sharepoint.com/AllSites.Read";
+        assert_eq!(auth.access_token_for_scope(sp_scope).await.unwrap(), "sp-tok-1");
+        // Second call hits in-memory cache without another HTTP request.
+        assert_eq!(auth.access_token_for_scope(sp_scope).await.unwrap(), "sp-tok-1");
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // On-disk Graph token and scopes are preserved while rotated refresh_token is saved.
+        let saved = auth.load().unwrap();
+        assert_eq!(saved.access_token.as_deref(), Some("graph-tok-1"));
+        assert_eq!(saved.scopes, "Files.ReadWrite User.Read offline_access");
+        assert_eq!(saved.refresh_token, "ref-rotated");
+        assert_eq!(auth.access_token().await.unwrap(), "graph-tok-1");
+
+        // Rejected secondary scope is placed on cooldown so repeated calls don't hammer /token.
+        let denied_scope = "https://other.sharepoint.com/AllSites.Read";
+        let err1 = auth.access_token_for_scope(denied_scope).await.unwrap_err();
+        assert!(matches!(err1, AuthError::Rejected { .. }));
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 2);
+
+        let err2 = auth.access_token_for_scope(denied_scope).await.unwrap_err();
+        assert!(matches!(err2, AuthError::Rejected { .. }));
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 2);
+
+        server.await.unwrap();
+        let _ = std::fs::remove_file(&cache);
+        let _ = std::fs::remove_file(lock_file_path(&cache));
+    }
+
+    #[tokio::test]
+    async fn scope_consent_round_trip_caches_secondary_token_and_preserves_graph_token() {
+        let token_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let token_port = token_listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            // First hit: silent refresh rejected (needs consent).
+            // Second hit: authorization_code exchange after dynamic consent succeeds.
+            for idx in 0..2 {
+                let (mut sock, _) = token_listener.accept().await.unwrap();
+                let mut req = vec![0u8; 8192];
+                let _ = sock.read(&mut req).await.unwrap();
+                let (status, body) = if idx == 0 {
+                    (
+                        "400 Bad Request",
+                        r#"{"error":"invalid_grant","error_description":"AADSTS65001: consent required"}"#,
+                    )
+                } else {
+                    (
+                        "200 OK",
+                        r#"{"access_token":"sp-consented-tok","refresh_token":"ref-after-consent","expires_in":3600,"scope":"https://contoso.sharepoint.com/AllSites.Read"}"#,
+                    )
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                sock.write_all(resp.as_bytes()).await.unwrap();
+            }
+        });
+
+        let cache = std::env::temp_dir().join(format!("bd-auth-consent-test-{}.json", std::process::id()));
+        let _ = std::fs::remove_file(&cache);
+        let auth = Authenticator::with_authority(&cache, &format!("http://127.0.0.1:{token_port}"));
+        auth.save(&StoredToken {
+            client_id: "cid-test".into(),
+            refresh_token: "ref-initial".into(),
+            scopes: "Files.ReadWrite.All Sites.ReadWrite.All User.Read offline_access".into(),
+            access_token: Some("graph-tok-keep".into()),
+            access_expires_at: Some(now_unix() + 3600),
+        })
+        .unwrap();
+
+        let sp_scope = "https://contoso.sharepoint.com/AllSites.Read";
+        // Silent probe fails and puts scope into cooldown.
+        assert!(matches!(
+            auth.access_token_for_scope(sp_scope).await,
+            Err(AuthError::Rejected { .. })
+        ));
+
+        // Interactive dynamic consent runs with login_hint, clears cooldown, caches SP token,
+        // updates refresh_token, and preserves the Graph token/scopes on disk.
+        let login = auth
+            .begin_scope_consent("cid-test", sp_scope, Some("alice@contoso.onmicrosoft.com"))
+            .await
+            .unwrap();
+        let parsed = Url::parse(&login.authorize_url).unwrap();
+        let params: HashMap<String, String> = parsed
+            .query_pairs()
+            .map(|(k, v)| (k.into_owned(), v.into_owned()))
+            .collect();
+        assert_eq!(
+            params.get("login_hint").map(String::as_str),
+            Some("alice@contoso.onmicrosoft.com")
+        );
+        assert_eq!(
+            params.get("scope").map(String::as_str),
+            Some("https://contoso.sharepoint.com/AllSites.Read offline_access")
+        );
+        let state = params.get("state").unwrap().clone();
+        let port = Url::parse(&login.redirect_uri).unwrap().port().unwrap();
+
+        let browser = tokio::spawn(async move {
+            let mut s = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+            let req = format!("GET /?code=consent-code-1&state={state} HTTP/1.1\r\nHost: localhost\r\n\r\n");
+            s.write_all(req.as_bytes()).await.unwrap();
+            let mut sink = Vec::new();
+            let _ = s.read_to_end(&mut sink).await;
+            assert!(String::from_utf8_lossy(&sink).starts_with("HTTP/1.1 200 OK"));
+        });
+
+        let never = AtomicBool::new(false);
+        auth.finish_scope_consent_cancellable("cid-test", sp_scope, login, &never)
+            .await
+            .unwrap();
+        browser.await.unwrap();
+        server.await.unwrap();
+
+        assert_eq!(auth.access_token_for_scope(sp_scope).await.unwrap(), "sp-consented-tok");
+        assert_eq!(auth.access_token().await.unwrap(), "graph-tok-keep");
+        let saved = auth.load().unwrap();
+        assert_eq!(saved.refresh_token, "ref-after-consent");
+        assert_eq!(saved.access_token.as_deref(), Some("graph-tok-keep"));
+        assert_eq!(
+            saved.scopes,
+            "Files.ReadWrite.All Sites.ReadWrite.All User.Read offline_access"
+        );
+
+        let _ = std::fs::remove_file(&cache);
+        let _ = std::fs::remove_file(lock_file_path(&cache));
     }
 }

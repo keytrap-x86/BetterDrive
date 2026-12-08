@@ -20,6 +20,7 @@ fn item(id: &str, parent: Option<&str>, name: &str, folder: bool) -> RemoteChang
         modified: None,
         package: false,
         shared: false,
+        checked_out_by: None,
     })
 }
 

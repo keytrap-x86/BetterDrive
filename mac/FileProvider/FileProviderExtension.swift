@@ -80,7 +80,8 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
             guard let reply = try? engine.call("refresh", ["min_interval": 8]) as? [String: Any] else { return }
             let upserted = (reply["upserted"] as? NSNumber)?.intValue ?? 0
             let deleted = (reply["deleted"] as? NSNumber)?.intValue ?? 0
-            if upserted + deleted > 0 {
+            let permsUpdated = (reply["permsUpdated"] as? NSNumber)?.intValue ?? 0
+            if upserted + deleted + permsUpdated > 0 {
                 NSFileProviderManager(for: self.domain)?.signalEnumerator(for: .workingSet) { _ in }
             }
         }

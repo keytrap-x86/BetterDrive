@@ -15,12 +15,12 @@
 
 use std::path::Path;
 
-use base64::Engine as _;
 use winreg::enums::{HKEY_CURRENT_USER, KEY_READ, KEY_WRITE};
 use winreg::RegKey;
 
 use crate::office_integration::core::{
-    build_office_open_uri, office_uri_scheme, OfficeCore, OfficeError, OfficeFileProps, RootConfig,
+    build_office_open_uri, build_office_view_uri, office_uri_scheme, OfficeCore, OfficeError, OfficeFileProps,
+    RootConfig,
 };
 use crate::office_integration::OfficeIntegration;
 
@@ -111,10 +111,10 @@ pub fn resolve_office_open_uri_with_sync_state(
     let core = OfficeCore::new();
     core.register_root(root);
 
-    let Ok(Some(props)) = core.props_for_path(local_path) else {
+    let Ok(Some(target)) = core.open_target_for_path(local_path) else {
         return OfficeOpenDecision::OpenLocal("not_in_db");
     };
-    if props.file_size == 0 || props.hash.is_empty() || props.hash.iter().all(|&b| b == 0) {
+    if target.file_size == 0 {
         return OfficeOpenDecision::OpenLocal("zero_bytes_remote");
     }
 
@@ -122,13 +122,20 @@ pub fn resolve_office_open_uri_with_sync_state(
     // the bytes on disk match the last synced server QuickXorHash so unsynced offline
     // edits are NEVER bypassed or lost.
     if !dehydrated && !cloud_in_sync {
-        let expected_b64 = base64::engine::general_purpose::STANDARD.encode(&props.hash);
+        let Some(expected_b64) = target.quick_xor_hash_b64.as_deref() else {
+            return OfficeOpenDecision::OpenLocal("missing_remote_hash");
+        };
         if !bd_hash::hash_file(local_path).is_ok_and(|actual| actual == expected_b64) {
             return OfficeOpenDecision::OpenLocal("unsynced_local_edits");
         }
     }
 
-    match build_office_open_uri(&props.remote_uri, name) {
+    let uri = if target.read_only {
+        build_office_view_uri(&target.remote_uri, name)
+    } else {
+        build_office_open_uri(&target.remote_uri, name)
+    };
+    match uri {
         Some(uri) => OfficeOpenDecision::OpenCloudUri(uri),
         None => OfficeOpenDecision::OpenLocal("uri_build_failed"),
     }
@@ -193,13 +200,24 @@ pub fn cleanup_legacy_office_registries() {
     }
 }
 
+fn account_json_has_web_url(data_dir: &Path) -> bool {
+    std::fs::read(data_dir.join(crate::ACCOUNT_FILE))
+        .ok()
+        .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+        .and_then(|v| v["webUrl"].as_str().map(|s| !s.trim().is_empty()))
+        .unwrap_or(false)
+}
+
 /// Ensures legacy COM takeover keys are cleaned up when a BetterDrive root mounts.
+/// Returns `Ok(false)` when `account.json` lacks a cached `webUrl` (e.g. upgraded
+/// pre-coauthoring profiles, including Personal OneDrive accounts migrated to
+/// `my.microsoftpersonalcontent.com`) so the mount engine refreshes `drive_info()` once.
 pub fn register_betterdrive_root(data_dir: &Path, mount_point: &Path) -> Result<bool, OfficeError> {
     cleanup_legacy_office_registries();
-    let ready = RootConfig::from_data_dir(data_dir, mount_point.to_owned())
+    let has_ns = RootConfig::from_data_dir(data_dir, mount_point.to_owned())
         .and_then(|r| r.url_namespace)
         .is_some_and(|ns| !ns.is_empty());
-    Ok(ready)
+    Ok(has_ns && account_json_has_web_url(data_dir))
 }
 
 /// Cleans up legacy Office COM registry entries when a BetterDrive root unmounts.
@@ -291,7 +309,7 @@ mod tests {
 
     fn setup_fixture(dir: &Path, filename: &str, local_bytes: &[u8], remote_bytes: Option<&[u8]>) -> (PathBuf, PathBuf) {
         let mount = dir.join("mount");
-        let sub = mount.join("Répertoires partagés").join("Eugène BALL");
+        let sub = mount.join("Répertoires partagés").join("Éléna Moreau");
         std::fs::create_dir_all(&sub).unwrap();
         let file_path = sub.join(filename);
         std::fs::write(&file_path, local_bytes).unwrap();
@@ -327,6 +345,7 @@ mod tests {
                 modified: None,
                 package: false,
                 shared: false,
+                checked_out_by: None,
             }),
             RemoteChange::Upsert(RemoteItem {
                 id: "DIR1".into(),
@@ -340,11 +359,12 @@ mod tests {
                 modified: None,
                 package: false,
                 shared: false,
+                checked_out_by: None,
             }),
             RemoteChange::Upsert(RemoteItem {
                 id: "DIR2".into(),
                 parent_id: Some("DIR1".into()),
-                name: "Eugène BALL".into(),
+                name: "Éléna Moreau".into(),
                 is_folder: true,
                 size: 0,
                 etag: None,
@@ -353,6 +373,7 @@ mod tests {
                 modified: None,
                 package: false,
                 shared: false,
+                checked_out_by: None,
             }),
         ];
         if let Some(remote) = remote_bytes {
@@ -368,6 +389,7 @@ mod tests {
                 modified: Some("2026-12-08T14:00:00Z".into()),
                 package: false,
                 shared: false,
+                checked_out_by: None,
             }));
         }
         store.apply_delta_page(drive, &changes, None, Some("delta-1")).unwrap();
@@ -383,7 +405,7 @@ mod tests {
         assert_eq!(
             resolve_office_open_uri(dir.path(), &mount, &file),
             OfficeOpenDecision::OpenCloudUri(
-                "ms-word:ofe|u|https://contoso.sharepoint.com/sites/Codex/Documents%20partages/R%C3%A9pertoires%20partag%C3%A9s/Eug%C3%A8ne%20BALL/Rapport%20Final.docx"
+                "ms-word:ofe|u|https://contoso.sharepoint.com/sites/Codex/Documents%20partages/R%C3%A9pertoires%20partag%C3%A9s/%C3%89l%C3%A9na%20Moreau/Rapport%20Final.docx"
                     .into()
             )
         );
@@ -432,6 +454,102 @@ mod tests {
         assert_eq!(
             resolve_office_open_uri_with_sync_state(dir2.path(), &mount2, &file2, true),
             OfficeOpenDecision::OpenLocal("zero_bytes_remote")
+        );
+    }
+
+    #[test]
+    fn resolve_office_open_uri_uses_odsp_url_on_personal_and_allows_missing_hash_when_in_sync() {
+        let dir = tempfile::tempdir().unwrap();
+        let mount = dir.path().join("mount");
+        let docs = mount.join("Documents");
+        std::fs::create_dir_all(&docs).unwrap();
+        let file = docs.join("Nouveau Feuille de calcul Microsoft Excel.xlsx");
+        std::fs::write(&file, b"xlsx-bytes").unwrap();
+
+        std::fs::write(
+            dir.path().join(crate::ACCOUNT_FILE),
+            serde_json::json!({
+                "driveId": "0123456789ABCDEF",
+                "name": "Alex Mercer",
+                "email": "alex@example.com",
+                "driveType": "personal",
+                "webUrl": "https://my.microsoftpersonalcontent.com/personal/0123456789abcdef/Documents"
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let mut store = Store::open(&dir.path().join("state.db")).unwrap();
+        let acc = store
+            .upsert_account(AccountKind::Personal, None, "alex@example.com")
+            .unwrap();
+        let drive = store.upsert_drive(acc, "0123456789ABCDEF").unwrap();
+        store
+            .apply_delta_page(
+                drive,
+                &[
+                    RemoteChange::Upsert(RemoteItem {
+                        id: "0123456789ABCDEF!101".into(),
+                        parent_id: None,
+                        name: "root".into(),
+                        is_folder: true,
+                        size: 0,
+                        etag: None,
+                        ctag: None,
+                        quick_xor_hash: None,
+                        modified: None,
+                        package: false,
+                        shared: false,
+                        checked_out_by: None,
+                    }),
+                    RemoteChange::Upsert(RemoteItem {
+                        id: "0123456789ABCDEF!200".into(),
+                        parent_id: Some("0123456789ABCDEF!101".into()),
+                        name: "Documents".into(),
+                        is_folder: true,
+                        size: 0,
+                        etag: None,
+                        ctag: None,
+                        quick_xor_hash: None,
+                        modified: None,
+                        package: false,
+                        shared: false,
+                        checked_out_by: None,
+                    }),
+                    RemoteChange::Upsert(RemoteItem {
+                        id: "0123456789ABCDEF!300".into(),
+                        parent_id: Some("0123456789ABCDEF!200".into()),
+                        name: "Nouveau Feuille de calcul Microsoft Excel.xlsx".into(),
+                        is_folder: false,
+                        size: 10,
+                        etag: Some("etag-1".into()),
+                        ctag: None,
+                        // Simulate Graph omitting quickXorHash on Personal OneDrive.
+                        quick_xor_hash: None,
+                        modified: Some("2026-12-08T22:35:00Z".into()),
+                        package: false,
+                        shared: false,
+                        checked_out_by: None,
+                    }),
+                ],
+                None,
+                Some("delta-1"),
+            )
+            .unwrap();
+
+        // Without Cloud Files in-sync confirmation, missing remote hash safely falls back to local.
+        assert_eq!(
+            resolve_office_open_uri_with_sync_state(dir.path(), &mount, &file, false),
+            OfficeOpenDecision::OpenLocal("missing_remote_hash")
+        );
+
+        // With Cloud Files confirming InSync && ModifiedDataSize == 0, opens the ODSP URL directly.
+        assert_eq!(
+            resolve_office_open_uri_with_sync_state(dir.path(), &mount, &file, true),
+            OfficeOpenDecision::OpenCloudUri(
+                "ms-excel:ofe|u|https://my.microsoftpersonalcontent.com/personal/0123456789abcdef/Documents/Documents/Nouveau%20Feuille%20de%20calcul%20Microsoft%20Excel.xlsx"
+                    .into()
+            )
         );
     }
 }

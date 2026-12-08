@@ -3,7 +3,7 @@
 
 use std::path::Path;
 
-use bd_model::{AccountKind, RemoteChange};
+use bd_model::{extract_etag_guid, AccountKind, ItemPermissions, RemoteChange};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 
 #[derive(Debug, thiserror::Error)]
@@ -16,7 +16,7 @@ pub enum StoreError {
 
 pub type Result<T> = std::result::Result<T, StoreError>;
 
-const SCHEMA_VERSION: i64 = 9;
+const SCHEMA_VERSION: i64 = 10;
 
 mod trees;
 pub use trees::{clean_name, LocalRow, RemoteRow, SyncedRow};
@@ -110,11 +110,11 @@ impl Store {
         // Cap WAL file growth and checkpoint every 1000 pages (~4 MiB).
         conn.pragma_update(None, "journal_size_limit", 64 * 1024 * 1024_i64)?;
         conn.pragma_update(None, "wal_autocheckpoint", 1000_i64)?;
-        // Page cache cap: 2 MiB (a negative value means KiB) to keep RSS small across multiple accounts/connections.
-        conn.pragma_update(None, "cache_size", -2 * 1024)?;
+        // Page cache cap: 1 MiB (negative value means KiB) to keep RSS small across multiple accounts/connections.
+        conn.pragma_update(None, "cache_size", -1024)?;
         let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         // Migrations in order: a database at version N gets steps N.. .
-        let steps: [&str; 9] = [
+        let steps: [&str; 10] = [
             SCHEMA_V1,
             trees::SCHEMA_V2,
             trees::SCHEMA_V3,
@@ -124,6 +124,7 @@ impl Store {
             trees::SCHEMA_V7,
             trees::SCHEMA_V8,
             trees::SCHEMA_V9,
+            trees::SCHEMA_V10,
         ];
         if !(0..=SCHEMA_VERSION).contains(&version) {
             return Err(StoreError::SchemaTooNew(version));
@@ -218,17 +219,20 @@ impl Store {
     ) -> Result<ApplyStats> {
         let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mut stats = ApplyStats::default();
-        let (mut seq, mut remote_epoch, mut active_epoch, prev_delta, prev_resume): (
+        let (mut seq, mut remote_epoch, mut active_epoch, prev_delta, prev_resume, force_checkout, account_username): (
             i64,
             i64,
             Option<i64>,
             Option<String>,
             Option<String>,
+            bool,
+            String,
         ) = tx.query_row(
-            "SELECT change_seq, remote_epoch, active_epoch, delta_link, resume_link
-             FROM drives WHERE drive_id = ?1",
+            "SELECT d.change_seq, d.remote_epoch, d.active_epoch, d.delta_link, d.resume_link, d.force_checkout, a.username
+             FROM drives d JOIN accounts a USING (account_id)
+             WHERE d.drive_id = ?1",
             [drive_id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)),
         )?;
         // Starting a fresh full enumeration (first sync or after 410 Gone reset):
         // bump remote_epoch so items absent from the completed enumeration can be swept.
@@ -241,12 +245,37 @@ impl Store {
             )?;
         }
         let stamp_epoch = active_epoch.unwrap_or(remote_epoch);
+        let default_perms_bits = if force_checkout {
+            ItemPermissions::FULL.with(ItemPermissions::REQUIRE_CHECKOUT).bits() as i64
+        } else {
+            ItemPermissions::FULL.bits() as i64
+        };
         {
+            // On INSERT of a brand-new item, inherit the parent folder's permissions (or drive default)
+            // so new items inside read-only SharePoint folders are immediately protected before the next
+            // SharePoint REST permissions pass.
+            // On UPDATE of an existing item, PRESERVE existing `perms` so SharePoint REST permissions
+            // are never wiped out by routine Graph delta events. Update `CHECKED_OUT_OTHER` (bit 8)
+            // when Graph reports a checkout by someone else, or clear bit 8 when Graph transitions
+            // `checked_out_by` from non-NULL back to NULL (leaving SharePoint REST's bit 8 intact
+            // when Graph omits the `publication` facet).
             let mut upsert = tx.prepare_cached(
                 "INSERT INTO items (drive_id, remote_id, remote_parent_id, name, is_folder,
                                     remote_size, remote_etag, remote_ctag, remote_hash,
-                                    remote_modified, package, shared, remote_deleted, dirty, change_seq, remote_epoch)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 0, 1, ?13, ?14)
+                                    remote_modified, package, shared, checked_out_by, unique_id,
+                                    perms, read_only, remote_deleted, dirty, change_seq, remote_epoch)
+                 VALUES (
+                    ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14,
+                    (COALESCE(
+                        (SELECT perms & ~8 FROM items WHERE drive_id = ?1 AND remote_id = ?3 AND remote_deleted = 0),
+                        ?15
+                    ) | (CASE WHEN ?16 != 0 THEN 8 ELSE 0 END)),
+                    CASE
+                        WHEN ?5 != 0 THEN (((COALESCE((SELECT perms & ~8 FROM items WHERE drive_id = ?1 AND remote_id = ?3 AND remote_deleted = 0), ?15)) & 1) = 0 OR ((COALESCE((SELECT perms & ~8 FROM items WHERE drive_id = ?1 AND remote_id = ?3 AND remote_deleted = 0), ?15)) & 16) != 0)
+                        ELSE (((COALESCE((SELECT perms & ~8 FROM items WHERE drive_id = ?1 AND remote_id = ?3 AND remote_deleted = 0), ?15)) & 2) = 0 OR (((COALESCE((SELECT perms & ~8 FROM items WHERE drive_id = ?1 AND remote_id = ?3 AND remote_deleted = 0), ?15)) | (CASE WHEN ?16 != 0 THEN 8 ELSE 0 END)) & 24) != 0)
+                    END,
+                    0, 1, ?17, ?18
+                 )
                  ON CONFLICT (drive_id, remote_id) DO UPDATE SET
                     dirty = CASE WHEN remote_deleted = 0
                                       AND remote_parent_id IS excluded.remote_parent_id
@@ -259,6 +288,12 @@ impl Store {
                                       AND remote_modified IS excluded.remote_modified
                                       AND package = excluded.package
                                       AND shared = excluded.shared
+                                      AND checked_out_by IS excluded.checked_out_by
+                                      AND perms = (CASE
+                                          WHEN ?16 != 0 THEN (perms | 8)
+                                          WHEN checked_out_by IS NOT NULL THEN (perms & ~8)
+                                          ELSE perms
+                                      END)
                                  THEN dirty ELSE 1 END,
                     change_seq = CASE WHEN remote_deleted = 0
                                            AND remote_parent_id IS excluded.remote_parent_id
@@ -271,6 +306,12 @@ impl Store {
                                            AND remote_modified IS excluded.remote_modified
                                            AND package = excluded.package
                                            AND shared = excluded.shared
+                                           AND checked_out_by IS excluded.checked_out_by
+                                           AND perms = (CASE
+                                               WHEN ?16 != 0 THEN (perms | 8)
+                                               WHEN checked_out_by IS NOT NULL THEN (perms & ~8)
+                                               ELSE perms
+                                           END)
                                       THEN change_seq ELSE excluded.change_seq END,
                     remote_parent_id = excluded.remote_parent_id,
                     name             = excluded.name,
@@ -282,8 +323,22 @@ impl Store {
                     remote_modified  = excluded.remote_modified,
                     package          = excluded.package,
                     shared           = excluded.shared,
+                    checked_out_by   = excluded.checked_out_by,
+                    unique_id        = COALESCE(excluded.unique_id, unique_id),
+                    perms            = CASE
+                        WHEN ?16 != 0 THEN (perms | 8)
+                        WHEN checked_out_by IS NOT NULL THEN (perms & ~8)
+                        ELSE perms
+                    END,
+                    read_only        = CASE
+                        WHEN excluded.is_folder != 0 THEN ((perms & 1) = 0 OR (perms & 16) != 0)
+                        ELSE ((perms & 2) = 0 OR ((CASE
+                            WHEN ?16 != 0 THEN (perms | 8)
+                            WHEN checked_out_by IS NOT NULL THEN (perms & ~8)
+                            ELSE perms
+                        END) & 24) != 0)
+                    END,
                     remote_deleted   = 0,
-                    read_only        = 0,
                     remote_epoch     = excluded.remote_epoch",
             )?;
             let mut delete = tx.prepare_cached(
@@ -296,6 +351,11 @@ impl Store {
                 match change {
                     RemoteChange::Upsert(it) => {
                         seq += 1;
+                        let unique_id = it.etag.as_deref().and_then(extract_etag_guid);
+                        let checked_out_other = it.checked_out_by.as_deref().is_some_and(|who| {
+                            !who.is_empty()
+                                && (account_username.is_empty() || !who.eq_ignore_ascii_case(&account_username))
+                        });
                         upsert.execute(params![
                             drive_id,
                             it.id,
@@ -309,6 +369,10 @@ impl Store {
                             it.modified,
                             it.package,
                             it.shared,
+                            it.checked_out_by,
+                            unique_id,
+                            default_perms_bits,
+                            checked_out_other,
                             seq,
                             stamp_epoch,
                         ])?;
@@ -515,6 +579,17 @@ impl Store {
         Ok(rows.collect::<std::result::Result<_, _>>()?)
     }
 
+    /// Returns the Graph `drives.remote_id` stored for `drive_id`, if present.
+    pub fn drive_remote_id(&self, drive_id: i64) -> Result<Option<String>> {
+        Ok(self
+            .conn
+            .query_row("SELECT remote_id FROM drives WHERE drive_id = ?1", [drive_id], |r| {
+                r.get::<_, String>(0)
+            })
+            .optional()?
+            .filter(|s| !s.is_empty()))
+    }
+
     /// Relative path of an item, rebuilt from its chain of parents.
     pub fn path_of(&self, drive_id: i64, remote_id: &str) -> Result<Option<String>> {
         let mut parts: Vec<String> = Vec::new();
@@ -561,6 +636,7 @@ mod tests {
             modified: None,
             package: false,
             shared: false,
+            checked_out_by: None,
         })
     }
 
@@ -746,6 +822,7 @@ mod tests {
                 modified: None,
                 package: false,
                 shared: false,
+                checked_out_by: None,
             })
         };
         s.apply_delta_page(
@@ -790,6 +867,7 @@ mod tests {
                 modified: None,
                 package: false,
                 shared,
+                checked_out_by: None,
             })
         };
         s.apply_delta_page(d, &[item("root", None, "root", true), mk(false)], None, Some("d1"))
@@ -810,5 +888,117 @@ mod tests {
         let row3 = s.remote_get(d, "f1").unwrap().unwrap();
         assert!(!row3.shared);
         assert!(s.change_anchor(d).unwrap() > seq2);
+    }
+
+    #[test]
+    fn sharepoint_permissions_persist_across_delta_inherit_on_insert_and_sync_by_unique_id() {
+        use bd_model::ItemPermissions;
+
+        let mut s = Store::open_in_memory().unwrap();
+        let d = drive(&s);
+        let mk_item = |id: &str, parent: Option<&str>, name: &str, is_folder: bool, etag: Option<&str>, co: Option<&str>| {
+            RemoteChange::Upsert(RemoteItem {
+                id: id.into(),
+                parent_id: parent.map(str::to_owned),
+                name: name.into(),
+                is_folder,
+                size: if is_folder { 0 } else { 42 },
+                etag: etag.map(str::to_owned),
+                ctag: Some("c1".into()),
+                quick_xor_hash: None,
+                modified: None,
+                package: false,
+                shared: false,
+                checked_out_by: co.map(str::to_owned),
+            })
+        };
+
+        // Initial delta sync with SharePoint-style GUID eTags.
+        s.apply_delta_page(
+            d,
+            &[
+                mk_item("root", None, "root", true, None, None),
+                mk_item("ro_dir", Some("root"), "Policies", true, Some("\"{AAAAAAAA-BBBB-CCCC-DDDD-111111111111},1\""), None),
+                mk_item("doc", Some("ro_dir"), "Handbook.docx", false, Some("\"{22222222-3333-4444-5555-666666666666},3\""), None),
+            ],
+            None,
+            Some("d1"),
+        )
+        .unwrap();
+
+        // Apply SharePoint REST permissions page: root writable, Policies + Handbook read-only.
+        let page: std::collections::HashMap<String, ItemPermissions> = [
+            (
+                bd_model::normalize_guid("{AAAAAAAA-BBBB-CCCC-DDDD-111111111111}").unwrap(),
+                ItemPermissions::READ_ONLY,
+            ),
+            (
+                bd_model::normalize_guid("22222222-3333-4444-5555-666666666666").unwrap(),
+                ItemPermissions::from_sp_low_mask(0x0000_0007, false, false), // add+edit, no delete
+            ),
+        ]
+        .into_iter()
+        .collect();
+        let before_seq = s.change_anchor(d).unwrap();
+        let changed = s
+            .remote_apply_sharepoint_perms_page(d, Some(ItemPermissions::FULL), &page)
+            .unwrap();
+        assert_eq!(changed, 2);
+        assert!(s.change_anchor(d).unwrap() > before_seq);
+
+        let dir_row = s.remote_get(d, "ro_dir").unwrap().unwrap();
+        assert_eq!(dir_row.perms, ItemPermissions::READ_ONLY);
+        assert!(dir_row.read_only);
+
+        let doc_row = s.remote_get(d, "doc").unwrap().unwrap();
+        assert!(doc_row.perms.can_edit());
+        assert!(!doc_row.perms.can_delete());
+        assert!(!doc_row.read_only);
+
+        // Repeating the identical SharePoint permissions sweep is a zero-churn no-op.
+        let seq_after_first = s.change_anchor(d).unwrap();
+        let changed_again = s
+            .remote_apply_sharepoint_perms_page(d, Some(ItemPermissions::FULL), &page)
+            .unwrap();
+        assert_eq!(changed_again, 0);
+        assert_eq!(s.change_anchor(d).unwrap(), seq_after_first);
+
+        // Subsequent delta update on existing item must preserve perms, while a brand-new item
+        // created inside `ro_dir` inherits the parent folder's read-only permissions immediately.
+        s.apply_delta_page(
+            d,
+            &[
+                mk_item("doc", Some("ro_dir"), "Handbook.docx", false, Some("\"{22222222-3333-4444-5555-666666666666},4\""), Some("bob@contoso.com")),
+                mk_item("new_child", Some("ro_dir"), "NewPolicy.pdf", false, Some("\"{77777777-8888-9999-AAAA-BBBBBBBBBBBB},1\""), None),
+            ],
+            None,
+            Some("d2"),
+        )
+        .unwrap();
+
+        let doc_after = s.remote_get(d, "doc").unwrap().unwrap();
+        assert!(!doc_after.perms.can_edit());
+        assert!(!doc_after.perms.can_delete());
+        assert!(doc_after.perms.is_checked_out_other());
+        assert!(doc_after.read_only);
+        assert_eq!(doc_after.checked_out_by.as_deref(), Some("bob@contoso.com"));
+
+        let child_row = s.remote_get(d, "new_child").unwrap().unwrap();
+        assert_eq!(child_row.perms, ItemPermissions::READ_ONLY);
+        assert!(child_row.read_only);
+
+        // Checking the file back in clears CHECKED_OUT_OTHER while still preserving non-delete rights.
+        s.apply_delta_page(
+            d,
+            &[mk_item("doc", Some("ro_dir"), "Handbook.docx", false, Some("\"{22222222-3333-4444-5555-666666666666},5\""), None)],
+            None,
+            Some("d3"),
+        )
+        .unwrap();
+        let doc_checked_in = s.remote_get(d, "doc").unwrap().unwrap();
+        assert!(!doc_checked_in.perms.is_checked_out_other());
+        assert!(!doc_checked_in.perms.can_delete());
+        assert!(doc_checked_in.perms.can_edit());
+        assert!(doc_checked_in.checked_out_by.is_none());
     }
 }

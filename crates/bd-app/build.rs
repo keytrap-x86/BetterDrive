@@ -13,6 +13,7 @@ fn main() {
             "windows/ViewOnline.ico",
             "windows/VersionHistory.ico",
             "windows/BetterDriveCloud.ico",
+            "windows/ReadOnly.ico",
         ] {
             println!("cargo:rerun-if-changed={icon}");
         }
@@ -27,6 +28,7 @@ fn main() {
                 .set_icon_with_id("windows/ViewOnline.ico", "6")
                 .set_icon_with_id("windows/VersionHistory.ico", "7")
                 .set_icon_with_id("windows/BetterDriveCloud.ico", "8")
+                .set_icon_with_id("windows/ReadOnly.ico", "9")
                 .set("ProductName", "BetterDrive")
                 .set("FileDescription", "BetterDrive")
                 .set("LegalCopyright", "MIT OR Apache-2.0");

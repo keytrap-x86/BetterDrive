@@ -19,11 +19,20 @@ use cloud_filter::root::{
 };
 use cloud_filter::utility::{FileTime, WriteAt as _};
 
-use crate::{chunks, mark, read_mark, read_mark_shared, Entry, Presentation, Refreshed, Sent, Source, SETTLE};
+use crate::acl_win::{
+    clear_all_readonly_state, set_dir_readonly_acl, set_file_readonly, WritableDirGuard, WritableFileGuard,
+};
+use crate::{
+    chunks, mark, read_mark, read_mark_locked, read_mark_read_only, read_mark_shared, Entry, Presentation, Refreshed,
+    Sent, Source, SETTLE,
+};
 
 /// Custom state property ID registered on the Cloud Files sync root for the
 /// Explorer Status-column Shared (`👤`) badge.
 const SHARED_PROP_ID: i32 = 1;
+/// Custom state property ID registered on the Cloud Files sync root for the
+/// Explorer Status-column Read-only padlock badge.
+const READONLY_PROP_ID: i32 = 2;
 
 /// Two refusals of the same change closer than this are one attempt.
 const REPEAT: Duration = Duration::from_secs(2);
@@ -40,15 +49,15 @@ const PIN_COOLDOWN: Duration = Duration::from_secs(30);
 /// Win32 desired access / flags for metadata-only opens that never hydrate data.
 const FILE_READ_ATTRIBUTES: u32 = 0x0000_0080;
 const FILE_WRITE_ATTRIBUTES: u32 = 0x0000_0100;
-const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+pub(crate) const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
 /// Set on a folder whose content Windows has not asked for yet.
-const FILE_ATTRIBUTE_RECALL_ON_OPEN: u32 = 0x0004_0000;
+pub(crate) const FILE_ATTRIBUTE_RECALL_ON_OPEN: u32 = 0x0004_0000;
 /// Set on a file the user marked "Always keep on this device".
-const FILE_ATTRIBUTE_PINNED: u32 = 0x0008_0000;
+pub(crate) const FILE_ATTRIBUTE_PINNED: u32 = 0x0008_0000;
 /// Set on a file or folder the user marked "Free up space".
 const FILE_ATTRIBUTE_UNPINNED: u32 = 0x0010_0000;
 /// Set on a file whose bytes are currently cloud-only (dehydrated).
-const FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS: u32 = 0x0040_0000;
+pub(crate) const FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS: u32 = 0x0040_0000;
 /// `ERROR_FILE_EXISTS` and `ERROR_ALREADY_EXISTS`, as HRESULTs.
 const ALREADY_THERE: [u32; 2] = [0x8007_0050, 0x8007_00B7];
 
@@ -123,6 +132,9 @@ impl Mount {
             .unwrap_or_else(|p| p.into_inner())
             .clear();
         let mut done = Refreshed::default();
+        if let Some(root_entry) = filter.source.root_entry() {
+            let _ = set_dir_readonly_acl(&self.path, root_entry.read_only);
+        }
         reconcile(&self.path, &filter.root_id, filter, &mut done)?;
         if done != Refreshed::default() {
             let mut parts = Vec::new();
@@ -218,17 +230,17 @@ pub fn mount(path: &Path, presentation: &Presentation, root_id: &str, source: Ar
     let id = identity(presentation)?;
     let registered = id.is_registered().map_err(system("reading the registration"))?;
     let wants_shared_prop = !presentation.shared_icon.is_empty();
+    let wants_readonly_prop = !presentation.readonly_icon.is_empty();
     let needs_register = !registered
         || id.info().map_or(true, |existing| {
-            !existing.allow_pinning()
+            let props = existing.item_property_definitions();
+            !same_path(&existing.path(), path)
+                || !existing.allow_pinning()
                 || !existing
                     .hydration_policy()
                     .contains(HydrationPolicy::AutoDehydrationAllowed)
-                || (wants_shared_prop
-                    && !existing
-                        .item_property_definitions()
-                        .iter()
-                        .any(|(pid, _)| *pid == SHARED_PROP_ID))
+                || (wants_shared_prop && !props.iter().any(|(pid, _)| *pid == SHARED_PROP_ID))
+                || (wants_readonly_prop && !props.iter().any(|(pid, _)| *pid == READONLY_PROP_ID))
         });
     if needs_register {
         let mut info = SyncRootInfo::default()
@@ -251,7 +263,18 @@ pub fn mount(path: &Path, presentation: &Presentation, root_id: &str, source: Ar
             };
             let _ = info.add_item_property_definition(SHARED_PROP_ID, label);
         }
+        if wants_readonly_prop {
+            let label = if presentation.readonly_label.is_empty() {
+                "Read-only"
+            } else {
+                &presentation.readonly_label
+            };
+            let _ = info.add_item_property_definition(READONLY_PROP_ID, label);
+        }
         id.register(info).map_err(system("registering the folder"))?;
+    }
+    if let Some(root_entry) = source.root_entry() {
+        let _ = set_dir_readonly_acl(path, root_entry.read_only);
     }
     let stale = Arc::new(AtomicBool::new(false));
     let scan_dirty = Arc::new(AtomicBool::new(true));
@@ -277,6 +300,12 @@ pub fn mount(path: &Path, presentation: &Presentation, root_id: &str, source: Ar
             "Shared".to_owned()
         } else {
             presentation.shared_label.clone()
+        },
+        readonly_icon: presentation.readonly_icon.clone(),
+        readonly_label: if presentation.readonly_label.is_empty() {
+            "Read-only".to_owned()
+        } else {
+            presentation.readonly_label.clone()
         },
     };
     let connection = Session::new()
@@ -314,23 +343,57 @@ pub fn mount(path: &Path, presentation: &Presentation, root_id: &str, source: Ar
     })
 }
 
-/// Asks File Explorer to read a folder again, shortly after Windows has
-/// taken what was just given for it. Uses a single coalescing worker thread so
-/// traversing many folders never spawns unbounded OS threads.
-fn tell_shell(folder: PathBuf) {
+/// Normalizes a Win32 path into a NUL-terminated UTF-16 buffer for
+/// `SHChangeNotify(..., SHCNF_PATHW, ...)`. Strips `\\?\` and `\\?\UNC\`
+/// extended-length prefixes, which the Windows Shell ignores or mishandles.
+fn shell_path_wide(path: &Path) -> Vec<u16> {
     use std::os::windows::ffi::OsStrExt;
+    const EXT_PREFIX: [u16; 4] = [b'\\' as u16, b'\\' as u16, b'?' as u16, b'\\' as u16];
+    let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+    if wide.starts_with(&EXT_PREFIX) {
+        let rest = &wide[4..];
+        if rest.len() >= 4
+            && (rest[0] == b'U' as u16 || rest[0] == b'u' as u16)
+            && (rest[1] == b'N' as u16 || rest[1] == b'n' as u16)
+            && (rest[2] == b'C' as u16 || rest[2] == b'c' as u16)
+            && rest[3] == b'\\' as u16
+        {
+            let mut unc = Vec::with_capacity(wide.len() - 6 + 1);
+            unc.push(b'\\' as u16);
+            unc.push(b'\\' as u16);
+            unc.extend_from_slice(&rest[4..]);
+            wide = unc;
+        } else {
+            wide.drain(..4);
+        }
+    }
+    wide.push(0);
+    wide
+}
+
+#[derive(Hash, PartialEq, Eq, Clone)]
+enum ShellNotice {
+    /// Directory contents changed structurally (items created/removed/renamed or initially listed).
+    Dir(PathBuf),
+    /// Existing item's status icon, size, timestamp, or custom badge changed in place.
+    Item(PathBuf),
+}
+
+fn send_shell_notice(notice: ShellNotice) {
     use std::sync::{mpsc, OnceLock};
     use std::time::{Duration, Instant};
-    use windows_sys::Win32::UI::Shell::{SHChangeNotify, SHCNE_UPDATEDIR, SHCNF_PATHW};
+    use windows_sys::Win32::UI::Shell::{
+        SHChangeNotify, SHCNE_UPDATEDIR, SHCNE_UPDATEITEM, SHCNF_FLUSHNOWAIT, SHCNF_PATHW,
+    };
 
-    static TX: OnceLock<mpsc::Sender<PathBuf>> = OnceLock::new();
+    static TX: OnceLock<mpsc::Sender<ShellNotice>> = OnceLock::new();
     let tx = TX.get_or_init(|| {
-        let (tx, rx) = mpsc::channel::<PathBuf>();
+        let (tx, rx) = mpsc::channel::<ShellNotice>();
         let _ = std::thread::Builder::new()
             .name("betterdrive-shell-notify".into())
             .spawn(move || {
-                // Pending notifications: (path, fire_at, second_pass_remaining)
-                let mut due: HashMap<PathBuf, (Instant, bool)> = HashMap::new();
+                // Pending notifications: notice -> (fire_at, second_pass_remaining)
+                let mut due: HashMap<ShellNotice, (Instant, bool)> = HashMap::new();
                 loop {
                     let wait = due
                         .values()
@@ -339,34 +402,53 @@ fn tell_shell(folder: PathBuf) {
                     let incoming = match wait {
                         Some(d) => rx.recv_timeout(d).ok(),
                         None => match rx.recv() {
-                            Ok(p) => Some(p),
+                            Ok(n) => Some(n),
                             Err(_) => break,
                         },
                     };
-                    if let Some(p) = incoming {
-                        due.insert(p, (Instant::now() + Duration::from_millis(300), true));
+                    if let Some(n) = incoming {
+                        let now = Instant::now();
+                        let (delay, second_pass) = match &n {
+                            ShellNotice::Dir(_) => (Duration::from_millis(150), true),
+                            ShellNotice::Item(_) => (Duration::from_millis(200), false),
+                        };
+                        match due.get_mut(&n) {
+                            // Keep an already-armed first pass so continuous bursts don't starve updates.
+                            Some((_, again)) if *again => {}
+                            Some((at, again)) => {
+                                *at = now + delay;
+                                *again = second_pass;
+                            }
+                            None => {
+                                due.insert(n, (now + delay, second_pass));
+                            }
+                        }
                     }
                     let now = Instant::now();
-                    let ready: Vec<(PathBuf, bool)> = due
+                    let ready: Vec<(ShellNotice, bool)> = due
                         .iter()
                         .filter(|(_, (at, _))| *at <= now)
-                        .map(|(p, (_, again))| (p.clone(), *again))
+                        .map(|(n, (_, again))| (n.clone(), *again))
                         .collect();
-                    for (path, again) in ready {
-                        let wide: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
-                        // SAFETY: a NUL-terminated path that lives through the call.
+                    for (notice, again) in ready {
+                        let (event, path) = match &notice {
+                            ShellNotice::Dir(p) => (SHCNE_UPDATEDIR, p),
+                            ShellNotice::Item(p) => (SHCNE_UPDATEITEM, p),
+                        };
+                        let wide = shell_path_wide(path);
+                        // SAFETY: `wide` is a NUL-terminated UTF-16 path living through the call.
                         unsafe {
                             SHChangeNotify(
-                                SHCNE_UPDATEDIR as _,
-                                SHCNF_PATHW,
+                                event as _,
+                                SHCNF_PATHW | SHCNF_FLUSHNOWAIT,
                                 wide.as_ptr().cast(),
                                 std::ptr::null(),
                             )
                         };
                         if again {
-                            due.insert(path, (Instant::now() + Duration::from_millis(1500), false));
+                            due.insert(notice, (Instant::now() + Duration::from_millis(1200), false));
                         } else {
-                            due.remove(&path);
+                            due.remove(&notice);
                         }
                     }
                     if due.is_empty() && due.capacity() > 256 {
@@ -376,21 +458,46 @@ fn tell_shell(folder: PathBuf) {
             });
         tx
     });
-    let _ = tx.send(folder);
+    let _ = tx.send(notice);
 }
 
-/// Applies or clears the Explorer Status-column Shared (`👤`) badge on a dedicated
-/// background worker thread so `fetch_placeholders` and `reconcile` never block on WinRT.
-fn queue_shared_badge(path: PathBuf, shared: bool, icon: &str, label: &str) {
-    if icon.is_empty() {
+/// Asks File Explorer to refresh a folder's contents (`SHCNE_UPDATEDIR`).
+/// Uses a single coalescing worker thread so traversing many folders never
+/// spawns unbounded OS threads.
+fn tell_shell(folder: PathBuf) {
+    send_shell_notice(ShellNotice::Dir(folder));
+}
+
+/// Asks File Explorer to refresh a single item's icon, Status column, size,
+/// or timestamp in place (`SHCNE_UPDATEITEM`) without reloading the whole view.
+fn tell_shell_item(item: PathBuf) {
+    send_shell_notice(ShellNotice::Item(item));
+}
+
+/// Applies or clears the Explorer Status-column Shared (`👤`) and Read-only padlock
+/// badges together on a dedicated background worker thread so `fetch_placeholders`
+/// and `reconcile` never block on WinRT and one badge never clobbers the other.
+fn queue_item_badges(
+    path: PathBuf,
+    shared: bool,
+    read_only: bool,
+    shared_icon: &str,
+    shared_label: &str,
+    readonly_icon: &str,
+    readonly_label: &str,
+) {
+    if shared_icon.is_empty() && readonly_icon.is_empty() {
         return;
     }
     use std::sync::{mpsc, OnceLock};
     struct BadgeJob {
         path: PathBuf,
         shared: bool,
-        icon: String,
-        label: String,
+        read_only: bool,
+        shared_icon: String,
+        shared_label: String,
+        readonly_icon: String,
+        readonly_label: String,
     }
     static TX: OnceLock<mpsc::Sender<BadgeJob>> = OnceLock::new();
     let tx = TX.get_or_init(|| {
@@ -399,15 +506,23 @@ fn queue_shared_badge(path: PathBuf, shared: bool, icon: &str, label: &str) {
             .name("betterdrive-shared-badges".into())
             .spawn(move || {
                 while let Ok(job) = rx.recv() {
-                    if job.shared {
-                        let prop = cloud_filter::properties::ItemProperty {
+                    let mut props = Vec::with_capacity(2);
+                    if job.shared && !job.shared_icon.is_empty() {
+                        props.push(cloud_filter::properties::ItemProperty {
                             id: SHARED_PROP_ID,
-                            value: job.label,
-                            icon: job.icon,
-                        };
-                        let _ = cloud_filter::properties::set_item_properties(&job.path, &[prop]);
-                    } else {
-                        let _ = cloud_filter::properties::set_item_properties(&job.path, &[]);
+                            value: job.shared_label,
+                            icon: job.shared_icon,
+                        });
+                    }
+                    if job.read_only && !job.readonly_icon.is_empty() {
+                        props.push(cloud_filter::properties::ItemProperty {
+                            id: READONLY_PROP_ID,
+                            value: job.readonly_label,
+                            icon: job.readonly_icon,
+                        });
+                    }
+                    if cloud_filter::properties::set_item_properties(&job.path, &props).is_ok() {
+                        tell_shell_item(job.path);
                     }
                 }
             });
@@ -416,9 +531,34 @@ fn queue_shared_badge(path: PathBuf, shared: bool, icon: &str, label: &str) {
     let _ = tx.send(BadgeJob {
         path,
         shared,
-        icon: icon.to_owned(),
-        label: label.to_owned(),
+        read_only,
+        shared_icon: shared_icon.to_owned(),
+        shared_label: shared_label.to_owned(),
+        readonly_icon: readonly_icon.to_owned(),
+        readonly_label: readonly_label.to_owned(),
     });
+}
+
+/// Applies local OS read-only enforcement (`FILE_ATTRIBUTE_READONLY` on files,
+/// managed non-inheriting NTFS Deny-Create ACE on folders) and Explorer Status badges.
+fn apply_item_permissions(path: &Path, entry: &Entry, filter: &Filter) {
+    let ro_badge = entry.read_only || entry.locked;
+    if entry.is_folder {
+        let _ = set_dir_readonly_acl(path, entry.read_only);
+    } else {
+        let _ = set_file_readonly(path, ro_badge);
+    }
+    if entry.shared || ro_badge {
+        queue_item_badges(
+            path.to_owned(),
+            entry.shared,
+            ro_badge,
+            &filter.shared_icon,
+            &filter.shared_label,
+            &filter.readonly_icon,
+            &filter.readonly_label,
+        );
+    }
 }
 
 /// Is the folder of this presentation registered with Windows?
@@ -429,13 +569,22 @@ pub fn is_registered(presentation: &Presentation) -> Result<bool, Error> {
 }
 
 /// Removes the registration. Files already downloaded become ordinary
-/// files; the others disappear from the folder. Nothing changes in the source.
+/// files; the others disappear from the folder. Managed NTFS read-only ACLs and
+/// `FILE_ATTRIBUTE_READONLY` flags are cleared before unregistering so no locked
+/// items remain on disk. Nothing changes in the source.
 pub fn unregister(presentation: &Presentation) -> Result<(), Error> {
     let id = identity(presentation)?;
     if id.is_registered().map_err(system("reading the registration"))? {
+        if let Ok(info) = id.info() {
+            clear_all_readonly_state(&info.path());
+        }
         id.unregister().map_err(system("removing the registration"))?;
     }
     Ok(())
+}
+
+pub(crate) fn is_dir_listed(path: &Path) -> bool {
+    listed(path)
 }
 
 /// Has Windows already populated this folder's children?
@@ -464,7 +613,7 @@ fn listed(path: &Path) -> bool {
 
 /// Opens a file or directory for placeholder metadata/attribute operations
 /// without hydrating file contents or contesting Explorer's read handles.
-fn open_attr_placeholder(path: &Path, write_attrs: bool) -> std::io::Result<Placeholder> {
+pub(crate) fn open_attr_placeholder(path: &Path, write_attrs: bool) -> std::io::Result<Placeholder> {
     let access = if write_attrs {
         FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES
     } else {
@@ -480,7 +629,7 @@ fn open_attr_placeholder(path: &Path, write_attrs: bool) -> std::io::Result<Plac
 /// Reads a placeholder's metadata without hydrating it or acquiring an oplock.
 /// Uses a compact 512-byte identity buffer first (covering normal `id\0version` marks)
 /// and falls back to the full 4 KiB buffer only if needed.
-fn placeholder_info(path: &Path) -> Option<PlaceholderInfo> {
+pub(crate) fn placeholder_info(path: &Path) -> Option<PlaceholderInfo> {
     let placeholder = open_attr_placeholder(path, false)
         .ok()
         .or_else(|| Placeholder::open(path).ok())?;
@@ -497,7 +646,7 @@ fn mark_at(path: &Path) -> Option<Vec<u8>> {
 }
 
 /// Sets a placeholder's pin state on a file or directory without hydrating it.
-fn set_pin_state(path: &Path, state: PinState) -> Result<(), String> {
+pub(crate) fn set_pin_state(path: &Path, state: PinState) -> Result<(), String> {
     let first = match open_attr_placeholder(path, true)
         .map_err(|e| e.to_string())
         .and_then(|mut p| p.mark_pin(state, PinOptions::default()).map(|_| ()).map_err(|e| e.to_string()))
@@ -516,6 +665,7 @@ fn set_pin_state(path: &Path, state: PinState) -> Result<(), String> {
 /// Turns an ordinary file into one of ours, known as sent: it carries the
 /// mark and counts as in sync when `in_sync` is true.
 fn mark_file_state(path: &Path, blob: Vec<u8>, in_sync: bool) -> Result<(), String> {
+    let _ro = WritableFileGuard::acquire(path);
     let options = || {
         let base = ConvertOptions::default().blob(blob.clone());
         if in_sync {
@@ -745,6 +895,7 @@ pub fn disk_usage(root: &Path) -> (u64, u64) {
 /// then falls back to `CfDehydratePlaceholder` (`FileExt::dehydrate`) on an
 /// exclusive metadata-only handle.
 fn dehydrate_file(path: &Path, blob: &[u8]) -> Result<(), String> {
+    let _ro_guard = WritableFileGuard::acquire(path);
     let first = Placeholder::options()
         .exclusive()
         .write_access()
@@ -798,6 +949,7 @@ fn free_file(path: &Path) -> Option<u64> {
     }
     let blob = info.blob().to_vec();
     dehydrate_file(path, &blob).ok()?;
+    tell_shell_item(path.to_owned());
     if let Some(parent) = path.parent() {
         tell_shell(parent.to_owned());
     }
@@ -815,14 +967,23 @@ fn remove_synced(path: &Path) -> bool {
         return false;
     }
     if !meta.is_dir() {
-        return in_sync(path) && std::fs::remove_file(path).is_ok();
+        let mut _ro = WritableFileGuard::acquire(path);
+        let removed = in_sync(path) && std::fs::remove_file(path).is_ok();
+        if removed {
+            _ro.disarm();
+        }
+        return removed;
     }
+    let mut _dir_guard = WritableDirGuard::acquire(path);
     // An unpopulated partial directory is normally empty: remove it directly
     // without `read_dir`. If an older build left placeholders inside it, fall
     // through only on `DirectoryNotEmpty` to clean up already-present entries.
     if !listed(path) {
         match std::fs::remove_dir(path) {
-            Ok(()) => return true,
+            Ok(()) => {
+                _dir_guard.disarm();
+                return true;
+            }
             Err(e) if e.kind() == std::io::ErrorKind::DirectoryNotEmpty => {}
             Err(_) => return false,
         }
@@ -833,7 +994,12 @@ fn remove_synced(path: &Path) -> bool {
             empty &= remove_synced(&child.path());
         }
     }
-    empty && std::fs::remove_dir(path).is_ok()
+    if empty && std::fs::remove_dir(path).is_ok() {
+        _dir_guard.disarm();
+        true
+    } else {
+        false
+    }
 }
 
 /// Downloads the new remote content of a pinned ("Always keep on this device")
@@ -865,6 +1031,7 @@ fn update_pinned(path: &Path, entry: &Entry, new_mark: &[u8], filter: &Filter) -
         return Err(e);
     }
     let replace_res = filter.as_own(&entry.id, || -> Result<(), String> {
+        let mut ro_guard = WritableFileGuard::acquire(path);
         if !in_sync(path) {
             return Err("local edits appeared during download".into());
         }
@@ -878,13 +1045,18 @@ fn update_pinned(path: &Path, entry: &Entry, new_mark: &[u8], filter: &Filter) -
         std::io::copy(&mut src, &mut dst).map_err(|e| e.to_string())?;
         dst.sync_all().map_err(|e| e.to_string())?;
         drop(dst);
-        with_mark(path, |placeholder| {
+        let res = with_mark(path, |placeholder| {
             let options = UpdateOptions::default()
                 .metadata(metadata(entry))
                 .blob(new_mark)
                 .mark_in_sync();
             placeholder.update(options, None).map(|_| ())
-        })
+        });
+        if res.is_ok() {
+            ro_guard.disarm();
+            let _ = set_file_readonly(path, entry.read_only || entry.locked);
+        }
+        res
     });
     let _ = std::fs::remove_file(&tmp);
     replace_res
@@ -896,10 +1068,13 @@ fn reconcile(dir: &Path, folder_id: &str, filter: &Filter, done: &mut Refreshed)
     }
     let mut subdirs: Vec<(PathBuf, String)> = Vec::new();
     {
+        let mut dir_changed = false;
+        let mut updated_items: Vec<PathBuf> = Vec::new();
         let source = filter.source.as_ref();
         let wanted = source.children(folder_id).map_err(Error::Source)?;
         let by_id: HashMap<&str, &Entry> = wanted.iter().map(|e| (e.id.as_str(), e)).collect();
         let mut present = HashSet::new();
+        let _dir_guard = WritableDirGuard::acquire(dir);
         for item in std::fs::read_dir(dir).map_err(system("reading the folder"))? {
             let item = item.map_err(system("reading the folder"))?;
             let mut path = item.path();
@@ -920,6 +1095,7 @@ fn reconcile(dir: &Path, folder_id: &str, filter: &Filter, done: &mut Refreshed)
                 // Gone from the source. What was changed here and not sent stays.
                 if filter.as_own(id, || remove_synced(&path)) {
                     done.removed += 1;
+                    dir_changed = true;
                 } else {
                     filter.note(format!("kept {}: changed here and gone from OneDrive", path.display()));
                     done.skipped += 1;
@@ -941,22 +1117,46 @@ fn reconcile(dir: &Path, folder_id: &str, filter: &Filter, done: &mut Refreshed)
                     done.skipped += 1;
                     continue;
                 }
-                if let Err(e) = filter.as_own(id, || std::fs::rename(&path, &target)) {
+                if let Err(e) = filter.as_own(id, || {
+                    let mut ro = WritableFileGuard::acquire(&path);
+                    let res = std::fs::rename(&path, &target);
+                    if res.is_ok() {
+                        ro.disarm();
+                    }
+                    res
+                }) {
                     filter.note(format!("renaming {}: {e}", path.display()));
                     done.skipped += 1;
                     continue;
                 }
+                if !entry.is_folder {
+                    let _ = set_file_readonly(&target, entry.read_only || entry.locked);
+                }
                 done.renamed += 1;
+                dir_changed = true;
                 path = target;
             }
+            let flags_changed = read_mark_shared(&found) != entry.shared
+                || read_mark_read_only(&found) != entry.read_only
+                || read_mark_locked(&found) != entry.locked;
             if entry.is_folder {
-                if read_mark_shared(&found) != entry.shared {
+                if flags_changed {
                     let new_mark = mark(entry);
                     let _ = with_mark(&path, |p| {
                         p.update(UpdateOptions::default().blob(&new_mark).mark_in_sync(), None)
                             .map(|_| ())
                     });
-                    queue_shared_badge(path.clone(), entry.shared, &filter.shared_icon, &filter.shared_label);
+                    let _ = set_dir_readonly_acl(&path, entry.read_only);
+                    queue_item_badges(
+                        path.clone(),
+                        entry.shared,
+                        entry.read_only || entry.locked,
+                        &filter.shared_icon,
+                        &filter.shared_label,
+                        &filter.readonly_icon,
+                        &filter.readonly_label,
+                    );
+                    updated_items.push(path.clone());
                 }
                 subdirs.push((path, entry.id.clone()));
             } else if version != entry.version
@@ -985,6 +1185,7 @@ fn reconcile(dir: &Path, folder_id: &str, filter: &Filter, done: &mut Refreshed)
                         && std::fs::metadata(&path).is_ok_and(|m| m.is_file() && m.len() == entry.size)
                         && bd_hash::hash_file(&path).ok().is_some_and(|h| h == entry.version));
                 let changed: Result<(), String> = if office_cohabit_match {
+                    let _ro = WritableFileGuard::acquire(&path);
                     with_mark(&path, |placeholder| {
                         let options = UpdateOptions::default()
                             .metadata(metadata(entry))
@@ -995,6 +1196,7 @@ fn reconcile(dir: &Path, folder_id: &str, filter: &Filter, done: &mut Refreshed)
                 } else if is_pinned {
                     update_pinned(&path, entry, &new_mark, filter)
                 } else {
+                    let _ro = WritableFileGuard::acquire(&path);
                     // Dropping the local copy needs the file for ourselves alone.
                     Placeholder::options()
                         .write_access()
@@ -1015,23 +1217,47 @@ fn reconcile(dir: &Path, folder_id: &str, filter: &Filter, done: &mut Refreshed)
                 };
                 match changed {
                     Ok(()) => {
-                        if read_mark_shared(&found) != entry.shared {
-                            queue_shared_badge(path.clone(), entry.shared, &filter.shared_icon, &filter.shared_label);
+                        let ro_badge = entry.read_only || entry.locked;
+                        let _ = set_file_readonly(&path, ro_badge);
+                        if flags_changed {
+                            queue_item_badges(
+                                path.clone(),
+                                entry.shared,
+                                ro_badge,
+                                &filter.shared_icon,
+                                &filter.shared_label,
+                                &filter.readonly_icon,
+                                &filter.readonly_label,
+                            );
                         }
                         done.updated += 1;
+                        updated_items.push(path);
                     }
                     Err(e) => {
                         filter.note(format!("updating {}: {e}", path.display()));
                         done.skipped += 1
                     }
                 }
-            } else if read_mark_shared(&found) != entry.shared {
+            } else if flags_changed {
                 let new_mark = mark(entry);
+                let ro_badge = entry.read_only || entry.locked;
+                let mut ro_guard = WritableFileGuard::acquire(&path);
                 let _ = with_mark(&path, |p| {
                     p.update(UpdateOptions::default().blob(&new_mark).mark_in_sync(), None)
                         .map(|_| ())
                 });
-                queue_shared_badge(path.clone(), entry.shared, &filter.shared_icon, &filter.shared_label);
+                ro_guard.disarm();
+                let _ = set_file_readonly(&path, ro_badge);
+                queue_item_badges(
+                    path.clone(),
+                    entry.shared,
+                    ro_badge,
+                    &filter.shared_icon,
+                    &filter.shared_label,
+                    &filter.readonly_icon,
+                    &filter.readonly_label,
+                );
+                updated_items.push(path);
             }
         }
         for entry in wanted.iter().filter(|e| !present.contains(&e.id)) {
@@ -1049,6 +1275,8 @@ fn reconcile(dir: &Path, folder_id: &str, filter: &Filter, done: &mut Refreshed)
                 });
                 match converted {
                     Ok(()) => {
+                        apply_item_permissions(&local, entry, filter);
+                        updated_items.push(local.clone());
                         subdirs.push((local, entry.id.clone()));
                         continue;
                     }
@@ -1072,7 +1300,11 @@ fn reconcile(dir: &Path, folder_id: &str, filter: &Filter, done: &mut Refreshed)
                         .is_some_and(|h| h == entry.version);
                 if hash_matches {
                     match mark_file(&local, mark(entry)) {
-                        Ok(()) => continue,
+                        Ok(()) => {
+                            apply_item_permissions(&local, entry, filter);
+                            updated_items.push(local);
+                            continue;
+                        }
                         Err(e) => {
                             filter.note(format!("marking {}: {e}", local.display()));
                             done.skipped += 1;
@@ -1091,15 +1323,21 @@ fn reconcile(dir: &Path, folder_id: &str, filter: &Filter, done: &mut Refreshed)
             }
             match placeholder(entry).create(dir) {
                 Ok(_) => {
-                    if entry.shared {
-                        queue_shared_badge(local, true, &filter.shared_icon, &filter.shared_label);
-                    }
+                    apply_item_permissions(&local, entry, filter);
                     done.created += 1;
+                    dir_changed = true;
                 }
                 Err(e) => {
                     filter.note(format!("creating {} in {}: {e}", entry.name, dir.display()));
                     done.skipped += 1
                 }
+            }
+        }
+        if dir_changed || updated_items.len() > 8 {
+            tell_shell(dir.to_owned());
+        } else {
+            for item_path in updated_items {
+                tell_shell_item(item_path);
             }
         }
     }
@@ -1580,6 +1818,9 @@ struct Filter {
     /// Icon resource & tooltip for the Status-column Shared (`👤`) badge.
     shared_icon: String,
     shared_label: String,
+    /// Icon resource & tooltip for the Status-column Read-only padlock badge.
+    readonly_icon: String,
+    readonly_label: String,
 }
 
 /// What became of one local path.
@@ -1777,7 +2018,9 @@ impl Filter {
                 }
                 let path = child.path();
                 let name = child.file_name().to_string_lossy().into_owned();
-                if self.source.stays_local(&name) {
+                if self.source.stays_local(&name)
+                    || (same_path(&dir, root) && crate::takeover::is_personal_vault_name(&name))
+                {
                     continue;
                 }
                 let attrs = std::fs::symlink_metadata(&path)
@@ -1864,7 +2107,10 @@ impl Filter {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
-        if self.source.stays_local(&name) {
+        if self.source.stays_local(&name)
+            || (path.parent().is_some_and(|p| same_path(p, &self.root))
+                && crate::takeover::is_personal_vault_name(&name))
+        {
             return Outcome::Nothing;
         }
         // Defer all uploads & placeholder updates while Word/Excel/PowerPoint has this
@@ -1992,8 +2238,9 @@ impl Filter {
                         .convert_to_placeholder(ConvertOptions::default().blob(mark(&entry)).mark_in_sync(), None)
                         .map(|_| ())
                 });
-                if let Err(e) = converted {
-                    self.note(format!("marking folder {}: {e}", path.display()));
+                match converted {
+                    Ok(()) => tell_shell_item(path.to_owned()),
+                    Err(e) => self.note(format!("marking folder {}: {e}", path.display())),
                 }
                 // Reconcile this folder so any cloud-only siblings appear alongside local files.
                 self.stale.store(true, Ordering::SeqCst);
@@ -2009,9 +2256,12 @@ impl Filter {
                             .convert_to_placeholder(ConvertOptions::default().blob(mark(&entry)).mark_in_sync(), None)
                             .map(|_| ())
                     });
-                    if let Err(e) = converted {
-                        self.note(format!("marking folder {}: {e}", path.display()));
-                        self.stale.store(true, Ordering::SeqCst);
+                    match converted {
+                        Ok(()) => tell_shell_item(path.to_owned()),
+                        Err(e) => {
+                            self.note(format!("marking folder {}: {e}", path.display()));
+                            self.stale.store(true, Ordering::SeqCst);
+                        }
                     }
                     // What was put in it meanwhile is next.
                     if let Ok(children) = std::fs::read_dir(path) {
@@ -2063,9 +2313,12 @@ impl Filter {
                         && meta.len() == old.size
                         && bd_hash::hash_file(path).ok().is_some_and(|h| h == old.version)
                     {
-                        if let Err(e) = mark_file(path, mark(old)) {
-                            self.note(format!("marking {}: {e}", path.display()));
-                            self.stale.store(true, Ordering::SeqCst);
+                        match mark_file(path, mark(old)) {
+                            Ok(()) => tell_shell_item(path.to_owned()),
+                            Err(e) => {
+                                self.note(format!("marking {}: {e}", path.display()));
+                                self.stale.store(true, Ordering::SeqCst);
+                            }
                         }
                         return Outcome::Nothing;
                     }
@@ -2086,6 +2339,7 @@ impl Filter {
                             self.note(format!("marking {}: {e}", path.display()));
                             self.stale.store(true, Ordering::SeqCst);
                         } else if unchanged {
+                            tell_shell_item(path.to_owned());
                             let local_len = before_stat.map_or(0, |(len, _)| len);
                             let is_pinned = std::fs::symlink_metadata(path)
                                 .is_ok_and(|m| m.file_attributes() & FILE_ATTRIBUTE_PINNED != 0);
@@ -2129,6 +2383,7 @@ impl Filter {
                     if let Err(e) = with_mark(path, |p| p.mark_in_sync(true, None).map(|_| ())) {
                         return self.record_pin_failure(key, path, "marking in sync", &e);
                     }
+                    tell_shell_item(path.to_owned());
                     return self.apply_pin_intent(path, &meta, info);
                 }
                 if busy(path) {
@@ -2137,7 +2392,9 @@ impl Filter {
                 // Cohabitation with Office saves: if the bytes on disk already match
                 // the known remote QuickXorHash, mark in-sync without a redundant upload.
                 if !version.is_empty() && bd_hash::hash_file(path).ok().is_some_and(|h| h == version) {
-                    let _ = with_mark(path, |p| p.mark_in_sync(true, None).map(|_| ()));
+                    if with_mark(path, |p| p.mark_in_sync(true, None).map(|_| ())).is_ok() {
+                        tell_shell_item(path.to_owned());
+                    }
                     return Outcome::Nothing;
                 }
                 let before_stat = std::fs::metadata(path).ok().map(|m| (m.len(), m.modified().ok()));
@@ -2158,6 +2415,7 @@ impl Filter {
                             self.note(format!("marking {} as sent: {e}", path.display()));
                             self.stale.store(true, Ordering::SeqCst);
                         } else if unchanged {
+                            tell_shell_item(path.to_owned());
                             let local_len = before_stat.map_or(0, |(len, _)| len);
                             let is_pinned = std::fs::symlink_metadata(path)
                                 .is_ok_and(|m| m.file_attributes() & FILE_ATTRIBUTE_PINNED != 0);
@@ -2266,6 +2524,7 @@ impl Filter {
                                 &self.folder_label(),
                                 format!("Freed space: {rel} ({on_disk} B)"),
                             );
+                            tell_shell_item(path.to_owned());
                             if let Some(parent) = path.parent() {
                                 tell_shell(parent.to_owned());
                             }
@@ -2289,6 +2548,7 @@ impl Filter {
                             &self.folder_label(),
                             format!("Cleared unpinned flag (already online-only): {rel}"),
                         );
+                        tell_shell_item(path.to_owned());
                         if let Some(parent) = path.parent() {
                             tell_shell(parent.to_owned());
                         }
@@ -2318,6 +2578,7 @@ impl Filter {
                                 &self.folder_label(),
                                 format!("Downloaded for offline use (Always keep): {rel}"),
                             );
+                            tell_shell_item(path.to_owned());
                             if let Some(parent) = path.parent() {
                                 tell_shell(parent.to_owned());
                             }
@@ -2437,8 +2698,11 @@ impl Filter {
                 // Windows marks a renamed item as changed; its content is not.
                 Ok(()) => {
                     let path = request.path();
-                    if !path.is_dir() && unmodified(&path) {
-                        let _ = with_mark(&path, |p| p.mark_in_sync(true, None).map(|_| ()));
+                    if !path.is_dir()
+                        && unmodified(&path)
+                        && with_mark(&path, |p| p.mark_in_sync(true, None).map(|_| ())).is_ok()
+                    {
+                        tell_shell_item(path);
                     }
                 }
                 Err(reason) => {
@@ -2530,12 +2794,9 @@ impl SyncFilter for Filter {
             }
         }
         let dir_path = request.path();
-        if !self.shared_icon.is_empty() {
-            for entry in &entries {
-                if entry.shared {
-                    queue_shared_badge(dir_path.join(&entry.name), true, &self.shared_icon, &self.shared_label);
-                }
-            }
+        for entry in &entries {
+            let child_path = dir_path.join(&entry.name);
+            apply_item_permissions(&child_path, entry, self);
         }
         // Explorer listed the folder before its content had its cloud
         // state: without this it shows no status until the folder is
@@ -2576,6 +2837,8 @@ impl SyncFilter for Filter {
                 .map_err(|_| CloudErrorKind::Unsuccessful)?;
             let _ = ticket.report_progress(total, offset + len - range.start);
         }
+        // Let Explorer refresh the Status icon once hydration finishes.
+        tell_shell_item(request.path());
         Ok(())
     }
 
@@ -2592,14 +2855,16 @@ impl SyncFilter for Filter {
     }
 
     fn dehydrated(&self, request: Request, _info: info::Dehydrated) {
+        let path = request.path();
         bd_activity::log_info(
             "folder",
             &self.folder_label(),
-            format!("Dehydration completed: {}", self.rel_what(&request.path())),
+            format!("Dehydration completed: {}", self.rel_what(&path)),
         );
-        if let Some(parent) = request.path().parent() {
+        if let Some(parent) = path.parent() {
             tell_shell(parent.to_owned());
         }
+        tell_shell_item(path);
     }
 
     fn delete(&self, request: Request, ticket: ticket::Delete, info: info::Delete) -> CResult<()> {
@@ -2802,5 +3067,22 @@ mod tests {
         assert!(!is_atomic_swap_backup("Budget.xlsx", "1234567"));
         assert!(!is_atomic_swap_backup("README", "8F3A12B0"));
         assert!(!is_atomic_swap_backup("notes.txt", "~notes.txt"));
+    }
+
+    #[test]
+    fn shell_path_wide_strips_extended_prefixes_and_terminates() {
+        let decode = |w: Vec<u16>| {
+            assert_eq!(w.last(), Some(&0));
+            String::from_utf16(&w[..w.len() - 1]).unwrap()
+        };
+        assert_eq!(decode(shell_path_wide(Path::new(r"C:\Users\Alice\Docs"))), r"C:\Users\Alice\Docs");
+        assert_eq!(
+            decode(shell_path_wide(Path::new(r"\\?\C:\Users\Alice\Docs"))),
+            r"C:\Users\Alice\Docs"
+        );
+        assert_eq!(
+            decode(shell_path_wide(Path::new(r"\\?\UNC\server\share\Docs"))),
+            r"\\server\share\Docs"
+        );
     }
 }

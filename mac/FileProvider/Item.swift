@@ -1,8 +1,8 @@
 import FileProvider
 import UniformTypeIdentifiers
 
-/// A OneDrive item as Finder sees it. Write capabilities (`canWrite`, `canAdd`)
-/// reflect the user's OneDrive and SharePoint permissions.
+/// A OneDrive item as Finder sees it. Granular write capabilities
+/// (`canWrite`, `canAdd`, `canDelete`) reflect the user's OneDrive and SharePoint permissions.
 final class Item: NSObject, NSFileProviderItem {
     let itemIdentifier: NSFileProviderItemIdentifier
     let parentItemIdentifier: NSFileProviderItemIdentifier
@@ -13,6 +13,7 @@ final class Item: NSObject, NSFileProviderItem {
     let itemVersion: NSFileProviderItemVersion
     let canWrite: Bool
     let canAdd: Bool
+    let canDelete: Bool
     let isShared: Bool
 
     /// `rootID` is the identifier of the drive root: Finder always refers to it
@@ -38,9 +39,10 @@ final class Item: NSObject, NSFileProviderItem {
         let content = (d["contentVersion"] as? String ?? version)
         canWrite = d["canWrite"] as? Bool ?? false
         canAdd = d["canAdd"] as? Bool ?? false
+        canDelete = (d["canDelete"] as? Bool) ?? canWrite
         isShared = d["shared"] as? Bool ?? false
         // Rights and shared state are part of the version: if they change, Finder reads the item again.
-        let rights = (canWrite ? "w" : "") + (canAdd ? "a" : "") + (isShared ? "s" : "")
+        let rights = (canWrite ? "w" : "") + (canAdd ? "a" : "") + (canDelete ? "d" : "") + (isShared ? "s" : "")
         itemVersion = NSFileProviderItemVersion(
             contentVersion: Data(content.utf8),
             metadataVersion: Data((version + Item.rightsMark + rights).utf8)
@@ -72,13 +74,16 @@ final class Item: NSObject, NSFileProviderItem {
     }
 
     /// No `.allowsTrashing`: there is no local trash, a deletion goes straight
-    /// to the OneDrive recycle bin.
+    /// to the OneDrive recycle bin. Granular SharePoint roles (e.g. Contribute
+    /// without Delete) are reflected directly in Finder capabilities.
     var capabilities: NSFileProviderItemCapabilities {
         var caps: NSFileProviderItemCapabilities = isFolder ? [.allowsReading, .allowsContentEnumerating] : [.allowsReading]
         if canWrite {
-            caps.formUnion([.allowsRenaming, .allowsReparenting, .allowsDeleting])
+            caps.insert(.allowsRenaming)
             if !isFolder { caps.insert(.allowsWriting) }
+            if canDelete { caps.insert(.allowsReparenting) }
         }
+        if canDelete { caps.insert(.allowsDeleting) }
         if canAdd { caps.insert(.allowsAddingSubItems) }
         return caps
     }

@@ -5,9 +5,9 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+bd-model.workspace = true
 bd-store.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
-bd-model.workspace = true
 tempfile = "3"

@@ -1,7 +1,9 @@
 //! The engine's three trees: remote (`items`), local (`local_nodes`) and
 //! synced (`synced`, the last state both sides agreed on).
 
-use bd_model::RemoteItem;
+use std::collections::HashMap;
+
+use bd_model::{extract_etag_guid, ItemPermissions, RemoteItem};
 use rusqlite::{params, OptionalExtension, Row};
 
 use crate::{Result, Store};
@@ -96,6 +98,19 @@ ALTER TABLE items ADD COLUMN shared INTEGER NOT NULL DEFAULT 0;
 UPDATE drives SET delta_link = NULL, resume_link = NULL;
 "#;
 
+pub(crate) const SCHEMA_V10: &str = r#"
+-- Granular per-item SharePoint/OneDrive permissions bitmask (`ItemPermissions`),
+-- SharePoint checkout owner, indexed `unique_id` for O(log N) SharePoint REST permission
+-- sync, and library-level permission metadata.
+ALTER TABLE items ADD COLUMN perms INTEGER NOT NULL DEFAULT 7;
+ALTER TABLE items ADD COLUMN checked_out_by TEXT;
+ALTER TABLE items ADD COLUMN unique_id TEXT;
+UPDATE items SET perms = 0 WHERE read_only = 1;
+CREATE INDEX IF NOT EXISTS items_unique_id ON items (drive_id, unique_id) WHERE unique_id IS NOT NULL;
+ALTER TABLE drives ADD COLUMN perms_synced_at INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE drives ADD COLUMN force_checkout INTEGER NOT NULL DEFAULT 0;
+"#;
+
 pub(crate) const SCHEMA_V3: &str = r#"
 -- Node parked by the engine under a temporary name: not a rename by the user.
 ALTER TABLE local_nodes ADD COLUMN parked INTEGER NOT NULL DEFAULT 0;
@@ -121,6 +136,10 @@ pub struct RemoteRow {
     pub read_only: bool,
     /// True when Graph reports a `shared` facet on this item or folder.
     pub shared: bool,
+    /// Granular effective permissions (`AddListItems`, `EditListItems`, `DeleteListItems`, checkout lock).
+    pub perms: ItemPermissions,
+    /// Email/ID of the user who currently has this item checked out on SharePoint, if any.
+    pub checked_out_by: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -160,26 +179,30 @@ pub fn clean_name(name: &str) -> &str {
     name.split('/').next().unwrap_or(name)
 }
 
-const REMOTE_COLS: &str = "local_id, remote_id, remote_parent_id, name, is_folder, remote_size, remote_hash, remote_etag, remote_deleted, package, remote_modified, read_only, shared";
+const REMOTE_COLS: &str = "local_id, remote_id, remote_parent_id, name, is_folder, remote_size, remote_hash, remote_etag, remote_deleted, package, remote_modified, read_only, shared, perms, checked_out_by";
 const LOCAL_COLS: &str = "node_id, parent_node, name, is_folder, size, mtime_ns, hash, present, file_id, parked";
 const SYNCED_COLS: &str =
     "remote_id, node_id, parent_remote_id, name, is_folder, hash, etag, local_size, local_mtime_ns";
 
 fn remote_row(r: &Row<'_>) -> rusqlite::Result<RemoteRow> {
+    let is_folder: bool = r.get(4)?;
+    let perms = ItemPermissions::from_bits(r.get::<_, i64>(13)? as u8);
     Ok(RemoteRow {
         local_id: r.get(0)?,
         id: r.get(1)?,
         parent_id: r.get(2)?,
         name: r.get(3)?,
-        is_folder: r.get(4)?,
+        is_folder,
         size: r.get::<_, i64>(5)? as u64,
         hash: r.get(6)?,
         etag: r.get(7)?,
         deleted: r.get(8)?,
         package: r.get(9)?,
         modified: r.get(10)?,
-        read_only: r.get(11)?,
+        read_only: perms.is_read_only(is_folder) || r.get::<_, bool>(11)?,
         shared: r.get(12)?,
+        perms,
+        checked_out_by: r.get(14)?,
     })
 }
 
@@ -355,6 +378,8 @@ impl Store {
              WHERE drive_id = ?1 AND change_seq > ?2 ORDER BY change_seq LIMIT ?3"
         ))?;
         let rows = st.query_map(params![drive, anchor, limit], |r| {
+            let is_folder: bool = r.get(5)?;
+            let perms = ItemPermissions::from_bits(r.get::<_, i64>(14)? as u8);
             Ok((
                 r.get(0)?,
                 RemoteRow {
@@ -362,15 +387,17 @@ impl Store {
                     id: r.get(2)?,
                     parent_id: r.get(3)?,
                     name: r.get(4)?,
-                    is_folder: r.get(5)?,
+                    is_folder,
                     size: r.get::<_, i64>(6)? as u64,
                     hash: r.get(7)?,
                     etag: r.get(8)?,
                     deleted: r.get(9)?,
                     package: r.get(10)?,
                     modified: r.get(11)?,
-                    read_only: r.get(12)?,
+                    read_only: perms.is_read_only(is_folder) || r.get::<_, bool>(12)?,
                     shared: r.get(13)?,
+                    perms,
+                    checked_out_by: r.get(15)?,
                 },
             ))
         })?;
@@ -443,13 +470,27 @@ impl Store {
     }
 
     /// Records the state of an item we just wrote on the server ourselves.
+    /// On INSERT, inherits the parent folder's permissions (minus checkout lock) so newly
+    /// created items inside restricted SharePoint folders (e.g. Contribute without Delete)
+    /// immediately reflect the folder's effective permissions.
     pub fn remote_put(&self, drive: i64, it: &RemoteItem) -> Result<()> {
+        let unique_id = it.etag.as_deref().and_then(extract_etag_guid);
+        let default_perms = ItemPermissions::FULL.bits() as i64;
         self.conn
             .prepare_cached(
                 "INSERT INTO items (drive_id, remote_id, remote_parent_id, name, is_folder, remote_size,
                                     remote_etag, remote_ctag, remote_hash, remote_modified, package, shared,
-                                    remote_deleted, dirty, remote_epoch)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 0, 0,
+                                    checked_out_by, unique_id, perms, read_only, remote_deleted, dirty, remote_epoch)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14,
+                         COALESCE(
+                             (SELECT perms & ~8 FROM items WHERE drive_id = ?1 AND remote_id = ?3 AND remote_deleted = 0),
+                             ?15
+                         ),
+                         CASE
+                             WHEN ?5 != 0 THEN ((COALESCE((SELECT perms & ~8 FROM items WHERE drive_id = ?1 AND remote_id = ?3 AND remote_deleted = 0), ?15) & 1) = 0 OR (COALESCE((SELECT perms & ~8 FROM items WHERE drive_id = ?1 AND remote_id = ?3 AND remote_deleted = 0), ?15) & 16) != 0)
+                             ELSE ((COALESCE((SELECT perms & ~8 FROM items WHERE drive_id = ?1 AND remote_id = ?3 AND remote_deleted = 0), ?15) & 2) = 0 OR (COALESCE((SELECT perms & ~8 FROM items WHERE drive_id = ?1 AND remote_id = ?3 AND remote_deleted = 0), ?15) & 24) != 0)
+                         END,
+                         0, 0,
                          (SELECT remote_epoch FROM drives WHERE drive_id = ?1))
                  ON CONFLICT (drive_id, remote_id) DO UPDATE SET
                     remote_parent_id = excluded.remote_parent_id, name = excluded.name,
@@ -457,6 +498,8 @@ impl Store {
                     remote_etag = excluded.remote_etag, remote_ctag = excluded.remote_ctag,
                     remote_hash = excluded.remote_hash, remote_modified = excluded.remote_modified,
                     package = excluded.package, shared = excluded.shared,
+                    checked_out_by = excluded.checked_out_by,
+                    unique_id = COALESCE(excluded.unique_id, unique_id),
                     remote_deleted = 0, dirty = 0, remote_epoch = excluded.remote_epoch",
             )?
             .execute(params![
@@ -471,7 +514,10 @@ impl Store {
                 it.quick_xor_hash,
                 it.modified,
                 it.package,
-                it.shared
+                it.shared,
+                it.checked_out_by,
+                unique_id,
+                default_perms
             ])?;
         Ok(())
     }
@@ -479,6 +525,8 @@ impl Store {
     /// Like `remote_put`, and also lists it among the changes: system
     /// integrations (Finder) will see it at the next “what is new?”.
     pub fn remote_record_write(&self, drive: i64, it: &RemoteItem) -> Result<()> {
+        let unique_id = it.etag.as_deref().and_then(extract_etag_guid);
+        let default_perms = ItemPermissions::FULL.bits() as i64;
         self.immediate_tx(|conn| {
             let seq: i64 = conn.query_row(
                 "UPDATE drives SET change_seq = change_seq + 1 WHERE drive_id = ?1 RETURNING change_seq",
@@ -488,8 +536,17 @@ impl Store {
             conn.prepare_cached(
                 "INSERT INTO items (drive_id, remote_id, remote_parent_id, name, is_folder, remote_size,
                                     remote_etag, remote_ctag, remote_hash, remote_modified, package, shared,
-                                    remote_deleted, dirty, change_seq, remote_epoch)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 0, 0, ?13,
+                                    checked_out_by, unique_id, perms, read_only, remote_deleted, dirty, change_seq, remote_epoch)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14,
+                         COALESCE(
+                             (SELECT perms & ~8 FROM items WHERE drive_id = ?1 AND remote_id = ?3 AND remote_deleted = 0),
+                             ?16
+                         ),
+                         CASE
+                             WHEN ?5 != 0 THEN ((COALESCE((SELECT perms & ~8 FROM items WHERE drive_id = ?1 AND remote_id = ?3 AND remote_deleted = 0), ?16) & 1) = 0 OR (COALESCE((SELECT perms & ~8 FROM items WHERE drive_id = ?1 AND remote_id = ?3 AND remote_deleted = 0), ?16) & 16) != 0)
+                             ELSE ((COALESCE((SELECT perms & ~8 FROM items WHERE drive_id = ?1 AND remote_id = ?3 AND remote_deleted = 0), ?16) & 2) = 0 OR (COALESCE((SELECT perms & ~8 FROM items WHERE drive_id = ?1 AND remote_id = ?3 AND remote_deleted = 0), ?16) & 24) != 0)
+                         END,
+                         0, 0, ?15,
                          (SELECT remote_epoch FROM drives WHERE drive_id = ?1))
                  ON CONFLICT (drive_id, remote_id) DO UPDATE SET
                     remote_parent_id = excluded.remote_parent_id, name = excluded.name,
@@ -497,6 +554,8 @@ impl Store {
                     remote_etag = excluded.remote_etag, remote_ctag = excluded.remote_ctag,
                     remote_hash = excluded.remote_hash, remote_modified = excluded.remote_modified,
                     package = excluded.package, shared = excluded.shared,
+                    checked_out_by = excluded.checked_out_by,
+                    unique_id = COALESCE(excluded.unique_id, unique_id),
                     remote_deleted = 0, dirty = 0, change_seq = excluded.change_seq,
                     remote_epoch = excluded.remote_epoch",
             )?
@@ -513,7 +572,10 @@ impl Store {
                 it.modified,
                 it.package,
                 it.shared,
-                seq
+                it.checked_out_by,
+                unique_id,
+                seq,
+                default_perms
             ])?;
             Ok(())
         })
@@ -613,51 +675,211 @@ impl Store {
     /// Marks an item or folder as read-only (or writable again) and bumps `change_seq`
     /// so Finder / Explorer / FUSE immediately update its write capabilities.
     pub fn remote_set_read_only(&self, drive: i64, id: &str, read_only: bool) -> Result<()> {
+        let perms = if read_only {
+            ItemPermissions::READ_ONLY
+        } else {
+            ItemPermissions::FULL
+        };
+        let _ = self.remote_set_perms(drive, id, perms)?;
+        Ok(())
+    }
+
+    /// Sets exact granular `ItemPermissions` on one item, bumping `change_seq` only if changed.
+    pub fn remote_set_perms(&self, drive: i64, id: &str, perms: ItemPermissions) -> Result<bool> {
+        self.remote_update_perms(drive, id, |_| perms)
+    }
+
+    fn remote_update_perms(
+        &self,
+        drive: i64,
+        id: &str,
+        update: impl FnOnce(ItemPermissions) -> ItemPermissions,
+    ) -> Result<bool> {
+        let mut update = Some(update);
         self.immediate_tx(|conn| {
+            let row: Option<(bool, i64, bool)> = conn
+                .prepare_cached("SELECT is_folder, perms, read_only FROM items WHERE drive_id = ?1 AND remote_id = ?2")?
+                .query_row(params![drive, id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                .optional()?;
+            let Some((is_folder, old_bits, old_read_only)) = row else {
+                return Ok(false);
+            };
+            let current = ItemPermissions::from_bits(u8::try_from(old_bits).unwrap_or(ItemPermissions::FULL.bits()));
+            let next = update.take().expect("called once")(current);
+            let new_bits = next.bits() as i64;
+            let read_only = next.is_read_only(is_folder);
+            if old_bits == new_bits && old_read_only == read_only {
+                return Ok(false);
+            }
             let seq: i64 =
                 conn.query_row("SELECT change_seq FROM drives WHERE drive_id = ?1", [drive], |r| {
                     r.get::<_, i64>(0)
                 })? + 1;
-            let changed = conn.execute(
-                "UPDATE items SET read_only = ?3, change_seq = ?4
-                 WHERE drive_id = ?1 AND remote_id = ?2 AND read_only != ?3",
-                params![drive, id, read_only, seq],
+            conn.execute(
+                "UPDATE items SET perms = ?3, read_only = ?4, change_seq = ?5
+                 WHERE drive_id = ?1 AND remote_id = ?2",
+                params![drive, id, new_bits, read_only, seq],
             )?;
-            if changed > 0 {
+            conn.execute(
+                "UPDATE drives SET change_seq = ?2 WHERE drive_id = ?1",
+                params![drive, seq],
+            )?;
+            Ok(true)
+        })
+    }
+
+    /// Clears a single permission bit (e.g. `ADD` after a 403 on create, `DELETE` after a 403 on delete).
+    pub fn remote_clear_perm_bit(&self, drive: i64, id: &str, bit: u8) -> Result<bool> {
+        self.remote_update_perms(drive, id, |p| p.without(bit))
+    }
+
+    /// Sets a single permission/lock bit (e.g. `CHECKED_OUT_OTHER` after a 423 Locked response).
+    pub fn remote_set_perm_bit(&self, drive: i64, id: &str, bit: u8) -> Result<bool> {
+        self.remote_update_perms(drive, id, |p| p.with(bit))
+    }
+
+    /// Unix timestamp (seconds) when SharePoint REST permissions were last synced for this drive.
+    pub fn drive_perms_synced_at(&self, drive: i64) -> Result<i64> {
+        Ok(self.conn.query_row(
+            "SELECT perms_synced_at FROM drives WHERE drive_id = ?1",
+            [drive],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// Records the last SharePoint REST permission sync timestamp and library `ForceCheckout` flag.
+    pub fn drive_set_perms_meta(&self, drive: i64, synced_at: i64, force_checkout: bool) -> Result<()> {
+        self.conn.execute(
+            "UPDATE drives SET perms_synced_at = ?2, force_checkout = ?3 WHERE drive_id = ?1",
+            params![drive, synced_at, force_checkout],
+        )?;
+        Ok(())
+    }
+
+    /// Ensures existing rows upgraded from older schemas have `unique_id` populated from `remote_etag`.
+    pub fn backfill_unique_ids(&self, drive: i64) -> Result<usize> {
+        let missing: Vec<(i64, String)> = {
+            let mut sel = self.conn.prepare_cached(
+                "SELECT local_id, remote_etag FROM items
+                 WHERE drive_id = ?1 AND unique_id IS NULL AND remote_etag IS NOT NULL AND remote_deleted = 0",
+            )?;
+            let rows = sel.query_map([drive], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            rows.collect::<rusqlite::Result<_>>()?
+        };
+        if missing.is_empty() {
+            return Ok(0);
+        }
+        let mut updated = 0usize;
+        for chunk in missing.chunks(2000) {
+            self.immediate_tx(|conn| {
+                let mut upd = conn.prepare_cached("UPDATE items SET unique_id = ?2 WHERE local_id = ?1")?;
+                for (lid, etag) in chunk {
+                    if let Some(guid) = extract_etag_guid(etag) {
+                        upd.execute(params![lid, guid])?;
+                        updated += 1;
+                    }
+                }
+                Ok(())
+            })?;
+        }
+        Ok(updated)
+    }
+
+    /// Applies one streamed page of SharePoint REST `EffectiveBasePermissions` updates
+    /// (matched by indexed `unique_id`, plus optional root folder permissions).
+    /// Bumps `change_seq` ONLY for rows whose effective permissions changed.
+    pub fn remote_apply_sharepoint_perms_page(
+        &self,
+        drive: i64,
+        root_perms: Option<ItemPermissions>,
+        by_unique_id: &HashMap<String, ItemPermissions>,
+    ) -> Result<usize> {
+        self.immediate_tx(|conn| {
+            let mut seq: i64 =
+                conn.query_row("SELECT change_seq FROM drives WHERE drive_id = ?1", [drive], |r| r.get(0))?;
+            let start_seq = seq;
+            let mut changed = 0usize;
+
+            if let Some(rp) = root_perms {
+                let root: Option<(i64, i64)> = conn
+                    .prepare_cached(
+                        "SELECT local_id, perms FROM items
+                         WHERE drive_id = ?1 AND remote_parent_id IS NULL AND remote_deleted = 0 LIMIT 1",
+                    )?
+                    .query_row([drive], |r| Ok((r.get(0)?, r.get(1)?)))
+                    .optional()?;
+                if let Some((lid, old_bits)) = root {
+                    let new_bits = rp.bits() as i64;
+                    if old_bits != new_bits {
+                        seq += 1;
+                        conn.execute(
+                            "UPDATE items SET perms = ?2, read_only = ?3, change_seq = ?4 WHERE local_id = ?1",
+                            params![lid, new_bits, rp.is_read_only(true), seq],
+                        )?;
+                        changed += 1;
+                    }
+                }
+            }
+
+            if !by_unique_id.is_empty() {
+                let mut find = conn.prepare_cached(
+                    "SELECT local_id, is_folder, perms FROM items
+                     WHERE drive_id = ?1 AND unique_id = ?2 AND remote_deleted = 0",
+                )?;
+                let mut upd = conn.prepare_cached(
+                    "UPDATE items SET perms = ?2, read_only = ?3, change_seq = ?4 WHERE local_id = ?1",
+                )?;
+                for (guid, perms) in by_unique_id {
+                    let rows: Vec<(i64, bool, i64)> = find
+                        .query_map(params![drive, guid], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                        .collect::<rusqlite::Result<_>>()?;
+                    for (lid, is_folder, old_bits) in rows {
+                        let new_bits = perms.bits() as i64;
+                        if old_bits != new_bits {
+                            seq += 1;
+                            upd.execute(params![lid, new_bits, perms.is_read_only(is_folder), seq])?;
+                            changed += 1;
+                        }
+                    }
+                }
+            }
+
+            if seq != start_seq {
                 conn.execute(
                     "UPDATE drives SET change_seq = ?2 WHERE drive_id = ?1",
                     params![drive, seq],
                 )?;
             }
-            Ok(())
+            Ok(changed)
         })
     }
 
-    /// Clears cached read-only flags on a drive (e.g. on an explicit user refresh)
-    /// so newly granted OneDrive/SharePoint permissions take effect immediately.
-    pub fn remote_clear_read_only(&self, drive: i64) -> Result<usize> {
-        let ids: Vec<i64> = {
+    /// Applies library-wide root permissions (and `ForceCheckout`) to every live item on
+    /// a drive when item-level SharePoint REST enumeration is unavailable (fallback path).
+    pub fn remote_apply_drive_default_perms(&self, drive: i64, perms: ItemPermissions) -> Result<usize> {
+        let targets: Vec<(i64, bool)> = {
             let mut sel = self.conn.prepare_cached(
-                "SELECT local_id FROM items
-                 WHERE drive_id = ?1 AND remote_deleted = 0 AND read_only = 1
+                "SELECT local_id, is_folder FROM items
+                 WHERE drive_id = ?1 AND remote_deleted = 0 AND perms != ?2
                  ORDER BY local_id",
             )?;
-            let rows = sel.query_map([drive], |r| r.get(0))?;
+            let rows = sel.query_map(params![drive, perms.bits() as i64], |r| Ok((r.get(0)?, r.get(1)?)))?;
             rows.collect::<rusqlite::Result<_>>()?
         };
-        if ids.is_empty() {
+        if targets.is_empty() {
             return Ok(0);
         }
-        for chunk in ids.chunks(2000) {
+        let bits = perms.bits() as i64;
+        for chunk in targets.chunks(2000) {
             self.immediate_tx(|conn| {
                 let mut seq: i64 =
                     conn.query_row("SELECT change_seq FROM drives WHERE drive_id = ?1", [drive], |r| r.get(0))?;
                 let mut upd = conn.prepare_cached(
-                    "UPDATE items SET read_only = 0, change_seq = ?2 WHERE local_id = ?1",
+                    "UPDATE items SET perms = ?2, read_only = ?3, change_seq = ?4 WHERE local_id = ?1",
                 )?;
-                for lid in chunk {
+                for &(lid, is_folder) in chunk {
                     seq += 1;
-                    upd.execute(params![lid, seq])?;
+                    upd.execute(params![lid, bits, perms.is_read_only(is_folder), seq])?;
                 }
                 conn.execute(
                     "UPDATE drives SET change_seq = ?2 WHERE drive_id = ?1",
@@ -666,7 +888,58 @@ impl Store {
                 Ok(())
             })?;
         }
-        Ok(ids.len())
+        Ok(targets.len())
+    }
+
+    /// Clears cached reactive read-only flags on a drive (e.g. on an explicit user refresh
+    /// for drives without authoritative SharePoint REST permission sync) so newly granted
+    /// permissions take effect immediately, while preserving checkout lock bits.
+    pub fn remote_clear_read_only(&self, drive: i64) -> Result<usize> {
+        let full = ItemPermissions::FULL.bits() as i64;
+        let targets: Vec<(i64, bool, i64, bool)> = {
+            let mut sel = self.conn.prepare_cached(
+                "SELECT local_id, is_folder, perms, read_only FROM items
+                 WHERE drive_id = ?1 AND remote_deleted = 0 AND ((perms & ?2) != ?2 OR (read_only = 1 AND (perms & 24) = 0))
+                 ORDER BY local_id",
+            )?;
+            let rows = sel.query_map(params![drive, full], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
+            rows.collect::<rusqlite::Result<_>>()?
+        };
+        if targets.is_empty() {
+            return Ok(0);
+        }
+        let mut changed = 0usize;
+        for chunk in targets.chunks(2000) {
+            self.immediate_tx(|conn| {
+                let mut seq: i64 =
+                    conn.query_row("SELECT change_seq FROM drives WHERE drive_id = ?1", [drive], |r| r.get(0))?;
+                let start_seq = seq;
+                let mut upd = conn.prepare_cached(
+                    "UPDATE items SET perms = ?2, read_only = ?3, change_seq = ?4 WHERE local_id = ?1",
+                )?;
+                for &(lid, is_folder, old_bits, old_ro) in chunk {
+                    let restored = ItemPermissions::from_bits(
+                        (u8::try_from(old_bits).unwrap_or(0) & (ItemPermissions::CHECKED_OUT_OTHER | ItemPermissions::REQUIRE_CHECKOUT))
+                            | ItemPermissions::FULL.bits(),
+                    );
+                    let new_bits = restored.bits() as i64;
+                    let new_ro = restored.is_read_only(is_folder);
+                    if new_bits != old_bits || new_ro != old_ro {
+                        seq += 1;
+                        upd.execute(params![lid, new_bits, new_ro, seq])?;
+                        changed += 1;
+                    }
+                }
+                if seq != start_seq {
+                    conn.execute(
+                        "UPDATE drives SET change_seq = ?2 WHERE drive_id = ?1",
+                        params![drive, seq],
+                    )?;
+                }
+                Ok(())
+            })?;
+        }
+        Ok(changed)
     }
 
     pub fn remote_forget(&self, drive: i64, id: &str) -> Result<()> {

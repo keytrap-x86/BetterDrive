@@ -12,6 +12,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 
+use bd_model::ItemPermissions;
 use bd_store::{RemoteRow, Store};
 
 #[derive(Debug, thiserror::Error)]
@@ -41,6 +42,8 @@ pub struct Item {
     pub content_version: String,
     /// True when OneDrive/SharePoint denied write permission on this item or folder.
     pub read_only: bool,
+    /// Granular effective SharePoint/OneDrive permissions (`Add`, `Edit`, `Delete`, checkout lock).
+    pub perms: ItemPermissions,
     /// True when Graph reports a `shared` facet on this item or folder.
     pub shared: bool,
 }
@@ -264,7 +267,8 @@ fn to_item(r: RemoteRow) -> Item {
         modified: r.modified,
         version,
         content_version,
-        read_only: r.read_only,
+        read_only: r.read_only || r.perms.is_read_only(r.is_folder),
+        perms: r.perms,
         shared: r.shared,
     }
 }
@@ -287,6 +291,7 @@ mod tests {
             modified: Some("2026-12-05T10:00:00Z".into()),
             package,
             shared: false,
+            checked_out_by: None,
         })
     }
 

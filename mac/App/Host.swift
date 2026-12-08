@@ -67,6 +67,18 @@ final class HostServices: NSObject, UNUserNotificationCenterDelegate {
     private var actionItems: [NSMenuItem] = []
     private var updater: SPUStandardUpdaterController?
 
+    // On-demand UI child process (`--ui-window`) coordination:
+    // Parent owns the menu bar icon + Sparkle + background sync (zero GPUI/Metal);
+    // UI child runs GPUI while open and exits on window close to release 100% of GPU/UI RAM.
+    private static let ipcPrefix = "\u{001E}BDIPC:"
+    private(set) var isUIChild = false
+    private let uiProcessLock = NSLock()
+    private var uiProcess: Process?
+    private var uiStdinPipe: Pipe?
+    private var uiStdoutPipe: Pipe?
+    private var uiStdoutBuffer = Data()
+    private let ipcWriteLock = NSLock()
+
     private let lock = NSLock()
     private var domains: [String: DomainEntry] = [
         "onedrive": DomainEntry()
@@ -309,10 +321,206 @@ final class HostServices: NSObject, UNUserNotificationCenterDelegate {
         NSFileProviderManager(for: dom)?.signalEnumerator(for: .workingSet) { _ in }
     }
 
+    // MARK: On-demand UI child process (--ui-window)
+
+    /// Configures this process as the ephemeral GPUI window child spawned by the
+    /// resident menu-bar parent. Starts reading newline-delimited commands on stdin.
+    func configureAsUIChild() {
+        isUIChild = true
+        DispatchQueue.global(qos: .utility).async {
+            while let line = Swift.readLine(strippingNewline: true) {
+                switch line {
+                case "show":
+                    bd_app_command(0)
+                    onMain { NSApp.activate(ignoringOtherApps: true) }
+                case "refresh":
+                    bd_app_command(1)
+                case "open_folder":
+                    bd_app_command(2)
+                case "quit":
+                    bd_app_command(3)
+                    return
+                default:
+                    break
+                }
+            }
+            // Parent exited (stdin EOF): exit cleanly so an orphaned UI child never lingers.
+            bd_app_command(3)
+        }
+    }
+
+    private func emitIPC(_ payload: [String: Any]) {
+        guard isUIChild,
+              let data = try? JSONSerialization.data(withJSONObject: payload),
+              let json = String(data: data, encoding: .utf8)
+        else { return }
+        let line = Self.ipcPrefix + json + "\n"
+        guard let bytes = line.data(using: .utf8) else { return }
+        ipcWriteLock.lock()
+        defer { ipcWriteLock.unlock() }
+        try? FileHandle.standardOutput.write(contentsOf: bytes)
+    }
+
+    func requestQuitAll() {
+        if isUIChild {
+            emitIPC(["op": "quit_all"])
+        } else {
+            onMain { self.quit() }
+        }
+    }
+
+    /// Spawns `--ui-window` on demand, or activates the existing UI child if already open.
+    func openUIWindow() {
+        guard !isUIChild else {
+            bd_app_command(0)
+            onMain { NSApp.activate(ignoringOtherApps: true) }
+            return
+        }
+        uiProcessLock.lock()
+        if let proc = uiProcess, proc.isRunning {
+            let pid = proc.processIdentifier
+            let pipe = uiStdinPipe
+            uiProcessLock.unlock()
+            sendCommandLine("show", via: pipe)
+            onMain {
+                NSRunningApplication(processIdentifier: pid)?
+                    .activate(options: [.activateIgnoringOtherApps, .activateAllWindows])
+            }
+            return
+        }
+        guard let executableURL = Bundle.main.executableURL else {
+            uiProcessLock.unlock()
+            return
+        }
+        let proc = Process()
+        proc.executableURL = executableURL
+        proc.arguments = ["--ui-window"]
+        var env = ProcessInfo.processInfo.environment
+        env["BD_UI_CHILD"] = "1"
+        proc.environment = env
+
+        let inPipe = Pipe()
+        let outPipe = Pipe()
+        proc.standardInput = inPipe
+        proc.standardOutput = outPipe
+
+        uiStdoutBuffer.removeAll(keepingCapacity: false)
+        outPipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
+            let chunk = handle.availableData
+            guard let self else { return }
+            if chunk.isEmpty {
+                handle.readabilityHandler = nil
+                return
+            }
+            self.handleChildStdout(chunk)
+        }
+
+        proc.terminationHandler = { [weak self] finished in
+            guard let self else { return }
+            outPipe.fileHandleForReading.readabilityHandler = nil
+            self.uiProcessLock.lock()
+            let wasCurrent = (self.uiProcess === finished)
+            if wasCurrent {
+                self.uiProcess = nil
+                self.uiStdinPipe = nil
+                self.uiStdoutPipe = nil
+                self.uiStdoutBuffer.removeAll(keepingCapacity: false)
+            }
+            self.uiProcessLock.unlock()
+            if wasCurrent {
+                bd_app_daemon_set_ui_open(0)
+            }
+        }
+
+        do {
+            bd_app_daemon_set_ui_open(1)
+            try proc.run()
+            uiProcess = proc
+            uiStdinPipe = inPipe
+            uiStdoutPipe = outPipe
+            uiProcessLock.unlock()
+        } catch {
+            uiProcessLock.unlock()
+            bd_app_daemon_set_ui_open(0)
+        }
+    }
+
+    private func sendCommandLine(_ command: String, via pipe: Pipe?) {
+        guard let pipe, let data = "\(command)\n".data(using: .utf8) else { return }
+        try? pipe.fileHandleForWriting.write(contentsOf: data)
+    }
+
+    private func handleChildStdout(_ chunk: Data) {
+        uiProcessLock.lock()
+        uiStdoutBuffer.append(chunk)
+        var lines: [String] = []
+        while let nl = uiStdoutBuffer.firstIndex(of: 0x0A) {
+            let lineData = uiStdoutBuffer.subdata(in: uiStdoutBuffer.startIndex..<nl)
+            uiStdoutBuffer.removeSubrange(uiStdoutBuffer.startIndex...nl)
+            if let line = String(data: lineData, encoding: .utf8) {
+                lines.append(line)
+            }
+        }
+        uiProcessLock.unlock()
+
+        for line in lines where line.hasPrefix(Self.ipcPrefix) {
+            let jsonText = String(line.dropFirst(Self.ipcPrefix.count))
+            guard let data = jsonText.data(using: .utf8),
+                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let op = obj["op"] as? String
+            else { continue }
+            switch op {
+            case "menu":
+                if let summary = obj["summary"] as? String {
+                    let alert = obj["alert"] as? Bool ?? false
+                    onMain { self.setMenu(summary: summary, alert: alert) }
+                }
+            case "labels":
+                if let titles = obj["titles"] as? [String], titles.count >= 5 {
+                    onMain { self.setMenuLabels(titles) }
+                }
+            case "check_updates":
+                onMain { self.checkUpdates() }
+            case "quit_all":
+                onMain { self.quit() }
+            default:
+                break
+            }
+        }
+    }
+
+    func terminateUIChild() {
+        uiProcessLock.lock()
+        let proc = uiProcess
+        let pipe = uiStdinPipe
+        uiProcess = nil
+        uiStdinPipe = nil
+        uiStdoutPipe = nil
+        uiProcessLock.unlock()
+        guard let proc, proc.isRunning else { return }
+        sendCommandLine("quit", via: pipe)
+        try? pipe?.fileHandleForWriting.close()
+        // Wait briefly for clean GPUI teardown, then terminate if still alive.
+        let deadline = Date().addingTimeInterval(1.0)
+        while proc.isRunning && Date() < deadline {
+            Thread.sleep(forTimeInterval: 0.02)
+        }
+        if proc.isRunning {
+            proc.terminate()
+        }
+    }
+
     // MARK: Menu bar and updates
 
     /// Call once the app has launched, on the main thread.
     func ready() {
+        if isUIChild {
+            // The resident parent already owns NSStatusItem, Sparkle, and notification delegation.
+            return
+        }
+        if statusItem != nil {
+            return
+        }
         UNUserNotificationCenter.current().delegate = self
         if updatesAvailable {
             updater = SPUStandardUpdaterController(startingUpdater: true, updaterDelegate: nil, userDriverDelegate: nil)
@@ -323,7 +531,7 @@ final class HostServices: NSObject, UNUserNotificationCenterDelegate {
         summary.isEnabled = false
         menu.addItem(summary)
         menu.addItem(.separator())
-        // Titles come from the window, in its language: see setMenuLabels.
+        // Titles come from the window or daemon, in the active language: see setMenuLabels.
         let open = entry(labels[0], #selector(openWindow))
         let folder = entry(labels[1], #selector(openFolderFromMenu))
         let refresh = entry(labels[2], #selector(refreshNow))
@@ -355,6 +563,10 @@ final class HostServices: NSObject, UNUserNotificationCenterDelegate {
     private var labels = ["Open BetterDrive", "Open folder", "Refresh now", "Check for updates…", "Quit BetterDrive"]
 
     func setMenuLabels(_ titles: [String]) {
+        if isUIChild {
+            emitIPC(["op": "labels", "titles": titles])
+            return
+        }
         labels = titles
         for (item, title) in zip(actionItems, titles) { item.title = title }
     }
@@ -362,6 +574,15 @@ final class HostServices: NSObject, UNUserNotificationCenterDelegate {
     /// BetterDrive's own icon (filled cloud with a double chevron), as a template
     /// image: macOS tints it for a light or dark menu bar.
     func setMenu(summary: String, alert: Bool) {
+        if isUIChild {
+            if summary == currentSummary && alert == currentAlert {
+                return
+            }
+            currentSummary = summary
+            currentAlert = alert
+            emitIPC(["op": "menu", "summary": summary, "alert": alert])
+            return
+        }
         if summary == currentSummary && alert == currentAlert && statusItem?.button?.toolTip != nil {
             return
         }
@@ -377,17 +598,56 @@ final class HostServices: NSObject, UNUserNotificationCenterDelegate {
     }
 
     @objc private func openWindow() {
-        bd_app_command(0)
-        NSApp.activate(ignoringOtherApps: true)
+        openUIWindow()
     }
 
-    @objc private func openFolderFromMenu() { bd_app_command(2) }
+    @objc private func openFolderFromMenu() {
+        if isUIChild {
+            bd_app_command(2)
+            return
+        }
+        uiProcessLock.lock()
+        let running = uiProcess?.isRunning == true
+        let pipe = uiStdinPipe
+        uiProcessLock.unlock()
+        if running {
+            sendCommandLine("open_folder", via: pipe)
+        } else {
+            openFolder(domainID: "onedrive")
+        }
+    }
 
-    @objc private func refreshNow() { bd_app_command(1) }
+    @objc private func refreshNow() {
+        if isUIChild {
+            bd_app_command(1)
+            return
+        }
+        uiProcessLock.lock()
+        let running = uiProcess?.isRunning == true
+        let pipe = uiStdinPipe
+        uiProcessLock.unlock()
+        if running {
+            sendCommandLine("refresh", via: pipe)
+        } else {
+            bd_app_daemon_refresh()
+        }
+    }
 
-    @objc func checkUpdates() { updater?.checkForUpdates(nil) }
+    @objc func checkUpdates() {
+        if isUIChild {
+            emitIPC(["op": "check_updates"])
+            return
+        }
+        updater?.checkForUpdates(nil)
+    }
 
-    @objc private func quit() { NSApp.terminate(nil) }
+    @objc private func quit() {
+        if !isUIChild {
+            terminateUIChild()
+            bd_app_daemon_stop()
+        }
+        NSApp.terminate(nil)
+    }
 
     func setWindowVisible(_ visible: Bool) {
         onMain {
@@ -984,6 +1244,9 @@ func bd_host_login_item(_ action: Int32) -> Int32 { HostServices.shared.loginIte
 
 @_cdecl("bd_host_launched_at_login")
 func bd_host_launched_at_login() -> Int32 { HostServices.shared.launchedAsLoginItem() ? 1 : 0 }
+
+@_cdecl("bd_host_request_quit_all")
+func bd_host_request_quit_all() { HostServices.shared.requestQuitAll() }
 
 @_cdecl("bd_host_window_visible")
 func bd_host_window_visible(_ visible: Int32) { HostServices.shared.setWindowVisible(visible != 0) }

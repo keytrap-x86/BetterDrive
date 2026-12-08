@@ -1,0 +1,13 @@
+[package]
+name = "probe-onedrive-takeover-win"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Windows pre-flight audit and safe local sandbox test for OneDrive in-place Cloud Files takeover"
+
+[target.'cfg(windows)'.dependencies]
+bd-cloudfiles = { path = "../../crates/bd-cloudfiles" }
+bd-hash = { path = "../../crates/bd-hash" }
+cloud-filter = "0.1"
+serde_json.workspace = true
+winreg = "0.56"

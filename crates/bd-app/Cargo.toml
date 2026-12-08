@@ -32,6 +32,8 @@ chrono = { version = "0.4", default-features = false, features = ["clock"] }
 libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
+bd-cloudfiles = { path = "../bd-cloudfiles" }
+bd-hash.workspace = true
 bd-mount = { path = "../bd-mount" }
 dirs = "5"
 tray-icon = "0.28"
@@ -40,6 +42,8 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage
 notify-rust = "4"
 
 [target.'cfg(target_os = "linux")'.dependencies]
+bd-fuse = { path = "../bd-fuse" }
+bd-hash.workspace = true
 bd-mount = { path = "../bd-mount" }
 dirs = "5"
 notify-rust = "4"

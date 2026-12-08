@@ -272,6 +272,7 @@ pub struct SetupChoices {
     pub folder: bool,
     pub launch_at_login: bool,
     pub stop_onedrive: bool,
+    pub take_over_in_place: bool,
     pub migrate_folders: bool,
     pub import_settings: bool,
 }
@@ -282,6 +283,7 @@ impl Default for SetupChoices {
             folder: true,
             launch_at_login: true,
             stop_onedrive: true,
+            take_over_in_place: true,
             migrate_folders: true,
             import_settings: true,
         }
@@ -407,6 +409,10 @@ pub struct AppState {
     pub onedrive_stopped: bool,
     /// This platform can migrate redirected profile folders (Desktop, Documents, …).
     pub supports_profile_migration: bool,
+    /// This platform supports taking over an existing OneDrive folder in-place.
+    pub supports_in_place_takeover: bool,
+    /// True when this account took over an OneDrive folder in-place (reversible).
+    pub takeover_active: bool,
     /// Identifiers of profile folders currently migrated into BetterDrive.
     pub migrated_folders: Vec<String>,
     pub setup: SetupChoices,
@@ -682,9 +688,21 @@ impl AppState {
             last_refusal_sig: None,
             notice: None,
             frees_files: host.frees_files(),
-            activity: bd_activity::snapshot(),
-            logs: bd_activity::logs(),
-            log_seq: bd_activity::log_seq(),
+            activity: if crate::is_window_open() {
+                bd_activity::snapshot()
+            } else {
+                bd_activity::live_snapshot()
+            },
+            logs: if crate::is_window_open() {
+                bd_activity::logs()
+            } else {
+                Vec::new()
+            },
+            log_seq: if crate::is_window_open() {
+                bd_activity::log_seq()
+            } else {
+                0
+            },
             folder_enabled: host.folder_enabled(),
             folder_name: host.folder_name().map(Into::into),
             folder_place: place_of(host.as_ref()),
@@ -718,6 +736,8 @@ impl AppState {
             onedrive: None,
             onedrive_stopped: host.onedrive_stopped(),
             supports_profile_migration: host.supports_profile_migration(),
+            supports_in_place_takeover: host.supports_in_place_takeover(),
+            takeover_active: host.takeover_active(),
             migrated_folders: Vec::new(),
             setup: SetupChoices::default(),
             on_demand_actions: host.on_demand_actions(),
@@ -807,23 +827,37 @@ impl AppState {
         }
 
         // What the engine is doing, as it happens (sampled off the UI thread).
+        // When the window is closed in the system tray / menu bar, skip cloning
+        // 300-entry activity history and 500-entry logs — poll only live tasks/waits.
         let initial_log_seq = this.log_seq;
         cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
             let mut half_tick = 0u64;
             let mut seen_log_seq = initial_log_seq;
             loop {
-                cx.background_executor().timer(Duration::from_millis(500)).await;
+                let window_open = crate::is_window_open();
+                let interval = if window_open {
+                    Duration::from_millis(500)
+                } else {
+                    Duration::from_secs(2)
+                };
+                cx.background_executor().timer(interval).await;
+                let window_open = crate::is_window_open();
                 half_tick = half_tick.wrapping_add(1);
-                let poll_activity = half_tick.is_multiple_of(2);
-                let cur_log_seq = bd_activity::log_seq();
-                let logs_dirty = cur_log_seq != seen_log_seq;
+                let poll_activity = !window_open || half_tick.is_multiple_of(2);
+                let cur_log_seq = if window_open { bd_activity::log_seq() } else { seen_log_seq };
+                let logs_dirty = window_open && cur_log_seq != seen_log_seq;
                 if !poll_activity && !logs_dirty {
                     continue;
                 }
                 let (activity_and_prefs, next_logs) = cx
                     .background_spawn(async move {
                         let ap = if poll_activity {
-                            Some((bd_activity::snapshot(), bd_ffi::prefs::current()))
+                            let snap = if window_open {
+                                bd_activity::snapshot()
+                            } else {
+                                bd_activity::live_snapshot()
+                            };
+                            Some((snap, bd_ffi::prefs::current()))
                         } else {
                             None
                         };
@@ -888,8 +922,10 @@ impl AppState {
                             if reply["skipped"].as_bool() == Some(true) {
                                 return None;
                             }
-                            let changed =
-                                reply["upserted"].as_u64().unwrap_or(0) + reply["deleted"].as_u64().unwrap_or(0) > 0;
+                            let changed = reply["upserted"].as_u64().unwrap_or(0)
+                                + reply["deleted"].as_u64().unwrap_or(0)
+                                + reply["permsUpdated"].as_u64().unwrap_or(0)
+                                > 0;
                             if changed {
                                 host.signal();
                             }
@@ -1021,7 +1057,7 @@ impl AppState {
             settings,
             status: Status::info(read_summary((66_923, 0))),
             busy: false,
-            signed_in: std::env::var("BD_SETUP").as_deref() != Ok("signin"),
+            signed_in: !matches!(std::env::var("BD_SETUP").as_deref(), Ok("1" | "signin")),
             login_code: None,
             login_uri: None,
             login_gen: 0,
@@ -1113,12 +1149,41 @@ impl AppState {
                 running: true,
                 autostart: true,
                 accounts: vec!["sam@example.com".into()],
+                folders: vec![std::path::PathBuf::from(r"C:\Users\sam\OneDrive - Contoso")],
+                drives: vec![
+                    crate::host::DetectedDrive {
+                        kind: Some(crate::host::DetectedDriveKind::Personal),
+                        label: "OneDrive - Personal".into(),
+                        email: Some("sam@example.com".into()),
+                        folder: std::path::PathBuf::from(r"C:\Users\sam\OneDrive"),
+                        hydrated_files: 1_840,
+                        hydrated_bytes: 18_400_000_000,
+                        dehydrated_files: 65_083,
+                        pinned_count: 12,
+                        modified_local_count: 2,
+                        can_take_over_in_place: true,
+                        ..crate::host::DetectedDrive::default()
+                    },
+                    crate::host::DetectedDrive {
+                        kind: Some(crate::host::DetectedDriveKind::SharePointLibrary),
+                        label: "Finance - Documents".into(),
+                        email: Some("sam@example.com".into()),
+                        folder: std::path::PathBuf::from(r"C:\Users\sam\Contoso\Finance - Documents"),
+                        hydrated_files: 94,
+                        hydrated_bytes: 420_000_000,
+                        dehydrated_files: 1_120,
+                        can_take_over_in_place: true,
+                        ..crate::host::DetectedDrive::default()
+                    },
+                ],
                 upload_limit_kbps: 2048,
                 exclude: vec!["*.tmp".into()],
                 ..OneDriveFound::default()
             }),
             onedrive_stopped: false,
             supports_profile_migration: cfg!(windows),
+            supports_in_place_takeover: std::env::var_os("BD_SETUP").is_some() || host.supports_in_place_takeover(),
+            takeover_active: false,
             migrated_folders: Vec::new(),
             setup: SetupChoices::default(),
             on_demand_actions: true,
@@ -1136,6 +1201,42 @@ impl AppState {
 
     pub fn file_manager(&self) -> &'static str {
         self.host.file_manager()
+    }
+
+    /// Drops UI-only buffers (activity history, live logs, cached folder list)
+    /// when the main window closes into the system tray / menu bar.
+    pub fn trim_for_background(&mut self) {
+        self.logs = Vec::new();
+        self.log_seq = 0;
+        self.activity.recent = Vec::new();
+        if matches!(self.top_folders, FolderList::Loaded(_) | FolderList::Failed(_)) {
+            self.top_folders = FolderList::Idle;
+        }
+        if matches!(self.download_check, DownloadCheck::Ready(_)) {
+            self.download_check = DownloadCheck::Idle;
+        }
+    }
+
+    /// Re-hydrates full activity history and live logs when the main window opens.
+    pub fn on_window_opened(&mut self, cx: &mut Context<Self>) {
+        if self.bridge.is_none() {
+            // Demo mode: preserve synthetic demo activity/logs.
+            return;
+        }
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let (activity, log_seq, logs) = cx
+                .background_spawn(async move {
+                    (bd_activity::snapshot(), bd_activity::log_seq(), bd_activity::logs())
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.activity = activity;
+                this.log_seq = log_seq;
+                this.logs = logs;
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub fn folder_path_display(&self) -> Option<SharedString> {
@@ -1355,11 +1456,17 @@ impl AppState {
         cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
             let result = cx.background_spawn(async move { work(bridge, host) }).await;
             let _ = this.update(cx, |this, cx| {
+                let prev_notice = this.notice.as_ref().map(|n| n.text.clone());
                 this.busy = false;
                 this.status = match result {
                     Ok(value) => Status::info(done(this, value)),
                     Err(e) => Status::error(e),
                 };
+                if let Some(notice) = this.notice.clone() {
+                    if prev_notice.as_deref() != Some(notice.text.as_ref()) {
+                        this.tell(notice, cx);
+                    }
+                }
                 this.update_menu();
                 cx.notify();
             });
@@ -1467,6 +1574,10 @@ impl AppState {
     pub fn sign_in_with_scopes(&mut self, scopes: Option<&str>, cx: &mut Context<Self>) {
         let client_id = self.host.client_id();
         let Some(bridge) = self.bridge.clone() else {
+            // Demo mode: advance immediately into the guided wizard without network I/O.
+            self.signed_in = true;
+            self.status = Status::info(t!("status.connected"));
+            cx.notify();
             return;
         };
         if client_id.is_empty() {
@@ -1831,6 +1942,12 @@ impl AppState {
     /// Unlinks this computer: the folder leaves the file manager, the sign-in
     /// and everything read from OneDrive are forgotten. Nothing changes on OneDrive.
     pub fn sign_out(&mut self, cx: &mut Context<Self>) {
+        if self.bridge.is_none() {
+            self.signed_in = false;
+            self.settings.onboarded = false;
+            cx.notify();
+            return;
+        }
         let had_folder = self.folder_enabled == Some(true);
         self.run(
             t!("status.unlinking").into_owned(),
@@ -2327,8 +2444,71 @@ impl AppState {
         }
     }
 
+    /// Returns the detected OneDrive root folder that matches the signed-in account
+    /// and is eligible for safe in-place takeover, if any.
+    pub fn matching_takeover_drive(&self) -> Option<crate::host::DetectedDrive> {
+        if self.secondary || self.library || !self.supports_in_place_takeover {
+            return None;
+        }
+        let found = self.onedrive.as_ref()?;
+        let candidates: Vec<&crate::host::DetectedDrive> = found
+            .drives
+            .iter()
+            .filter(|d| {
+                d.can_take_over_in_place && d.kind != Some(crate::host::DetectedDriveKind::SharePointLibrary)
+            })
+            .collect();
+        if candidates.is_empty() {
+            return None;
+        }
+        if let Some(account) = &self.account {
+            let wanted_kind = if account.personal {
+                crate::host::DetectedDriveKind::Personal
+            } else {
+                crate::host::DetectedDriveKind::Business
+            };
+            if !account.email.is_empty() {
+                if let Some(exact) = candidates.iter().find(|d| {
+                    d.email
+                        .as_deref()
+                        .is_some_and(|e| e.eq_ignore_ascii_case(account.email.as_ref()))
+                        && d.kind.is_none_or(|k| k == wanted_kind)
+                }) {
+                    return Some((*exact).clone());
+                }
+            }
+            let same_kind: Vec<_> = candidates
+                .iter()
+                .filter(|d| d.kind == Some(wanted_kind))
+                .copied()
+                .collect();
+            if same_kind.len() == 1 {
+                return Some(same_kind[0].clone());
+            }
+        }
+        // Single detected root with no email metadata (e.g. Linux `onedrive` CLI).
+        if candidates.len() == 1 && candidates[0].email.is_none() {
+            return Some(candidates[0].clone());
+        }
+        None
+    }
+
     pub fn toggle_setup(&mut self, change: impl FnOnce(&mut SetupChoices), cx: &mut Context<Self>) {
         change(&mut self.setup);
+        cx.notify();
+    }
+
+    /// Leaves the onboarding / migration wizard without touching or migrating OneDrive.
+    pub fn skip_setup(&mut self, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        self.setup.take_over_in_place = false;
+        self.setup.stop_onedrive = false;
+        self.setup.migrate_folders = false;
+        self.setup.import_settings = false;
+        self.settings.onboarded = true;
+        self.settings.save();
         cx.notify();
     }
 
@@ -2344,14 +2524,20 @@ impl AppState {
             // The app itself was set up with the first account.
             choices.launch_at_login = false;
             choices.stop_onedrive = false;
+            choices.take_over_in_place = false;
             choices.migrate_folders = false;
             choices.import_settings = false;
         }
+        let takeover_drive = if choices.folder && choices.take_over_in_place {
+            self.matching_takeover_drive()
+        } else {
+            None
+        };
         let current_name = self.folder_name.clone();
         let place_changed = self.place_changed;
-        // Validate and persist the chosen folder name BEFORE leaving Setup so invalid
-        // or colliding folder names stay on Step 2 with a clear error message.
-        if choices.folder {
+        // Validate and persist the chosen folder name BEFORE leaving Setup (skipped when
+        // taking over an existing OneDrive folder in-place, which adopts its exact path).
+        if choices.folder && takeover_drive.is_none() {
             if let Some(name) = folder_name.as_deref().map(str::trim) {
                 if place_changed || current_name.as_deref() != Some(name) {
                     if let Err(e) = self.host.set_folder_name(name) {
@@ -2365,9 +2551,12 @@ impl AppState {
         }
         self.place_changed = false;
         let found = self.onedrive.clone();
-        // Only stop OneDrive when the checkbox was actually shown (running or autostart).
-        let stop_onedrive = choices.stop_onedrive && found.as_ref().is_some_and(|f| f.running || f.autostart);
-        let migrate_folders = choices.migrate_folders
+        // Only stop OneDrive separately when not already stopped by in-place takeover.
+        let stop_onedrive = takeover_drive.is_none()
+            && choices.stop_onedrive
+            && found.as_ref().is_some_and(|f| f.running || f.autostart);
+        let migrate_folders = takeover_drive.is_none()
+            && choices.migrate_folders
             && choices.folder
             && !self.library
             && self.supports_profile_migration
@@ -2378,10 +2567,32 @@ impl AppState {
             .map(|a| a.email.to_string())
             .filter(|e| !e.is_empty());
         let mut prefs = self.prefs.clone();
-        // Enter the main window immediately so progress streams in the Hero card
-        // and Activity feed instead of trapping the user on Setup Step 2.
-        self.settings.onboarded = true;
-        self.settings.save();
+        if self.bridge.is_none() {
+            // Demo mode: complete the wizard cleanly without touching the host OS.
+            self.settings.onboarded = true;
+            self.settings.save();
+            if let Some(drive) = takeover_drive {
+                self.takeover_active = true;
+                self.onedrive_stopped = true;
+                self.folder_name = Some(drive.label.clone().into());
+                self.tell(
+                    Status::info(
+                        t!(
+                            "status.takeover_done",
+                            folder = drive.label,
+                            size = human_size(drive.hydrated_bytes),
+                            pins = drive.pinned_count
+                        )
+                        .into_owned(),
+                    ),
+                    cx,
+                );
+            } else if stop_onedrive {
+                self.onedrive_stopped = true;
+            }
+            cx.notify();
+            return;
+        }
         self.watch_read(false, cx);
         self.run(
             t!("status.reading").into_owned(),
@@ -2407,9 +2618,24 @@ impl AppState {
                 } else {
                     host.launch_at_login()
                 };
-                // The first sync: read the list of files in the background, then enable the folder.
+                // Phase 2: enumerate the full remote tree into SQLite while OneDrive is still untouched.
                 call(&bridge, "refresh", json!({}))?;
-                if choices.folder {
+                let mut takeover_notice: Option<String> = None;
+                if let Some(drive) = takeover_drive {
+                    // In-place takeover is explicit: if it fails, surface the error directly
+                    // instead of silently creating a duplicate side-by-side folder.
+                    let account_data_dir = host.data_dir()?;
+                    let summary = host.take_over_onedrive_folder(&drive.folder, &account_data_dir)?;
+                    takeover_notice = Some(
+                        t!(
+                            "status.takeover_done",
+                            folder = drive.label,
+                            size = human_size(summary.hydrated_kept_bytes),
+                            pins = summary.pins_restored
+                        )
+                        .into_owned(),
+                    );
+                } else if choices.folder {
                     host.set_folder(true)?;
                 }
                 // Migrate Windows profile folders AFTER the BetterDrive folder is ready
@@ -2434,23 +2660,30 @@ impl AppState {
                 let saved = call(&bridge, "prefs", json!({}))?;
                 let onedrive = host.find_onedrive();
                 let onedrive_stopped = host.onedrive_stopped();
+                let takeover_active = host.takeover_active();
                 let migrated_folders = host.migrated_folders();
                 Ok((
                     launch,
                     serde_json::from_value::<Prefs>(saved).unwrap_or_default(),
                     onedrive,
                     onedrive_stopped,
+                    takeover_active,
                     migrated_folders,
+                    takeover_notice,
                     migrate_err.or(onedrive_err),
                 ))
             },
-            |this, (launch, prefs, onedrive, onedrive_stopped, migrated_folders, setup_err)| {
+            |this, (launch, prefs, onedrive, onedrive_stopped, takeover_active, migrated_folders, takeover_notice, setup_err)| {
+                this.settings.onboarded = true;
+                this.settings.save();
                 this.launch_at_login = launch;
                 this.prefs = prefs;
                 this.folder_enabled = this.host.folder_enabled().or(this.folder_enabled);
                 this.folder_name = this.host.folder_name().map(Into::into);
+                this.folder_place = place_of(this.host.as_ref());
                 this.onedrive = onedrive;
                 this.onedrive_stopped = onedrive_stopped;
+                this.takeover_active = takeover_active;
                 this.migrated_folders = migrated_folders;
                 this.last_sync = Some(now());
                 if !this.secondary {
@@ -2458,6 +2691,8 @@ impl AppState {
                 }
                 if let Some(err) = setup_err {
                     this.notice = Some(Status::error(err));
+                } else if let Some(msg) = takeover_notice {
+                    this.notice = Some(Status::info(msg));
                 }
                 this.idle_status().text.to_string()
             },
@@ -2727,21 +2962,40 @@ impl AppState {
     }
 
     /// Starts OneDrive again and lets it start at sign-in, as before the setup.
+    /// When an in-place takeover is active, unregisters BetterDrive's sync root
+    /// first so OneDrive cleanly re-adopts plain NTFS files without placeholder conflicts.
     pub fn restore_onedrive(&mut self, cx: &mut Context<Self>) {
+        let active_takeover = self.takeover_active;
         self.run(
             t!("status.restoring_onedrive").into_owned(),
             cx,
-            |_, host| {
-                host.restore_onedrive()?;
-                Ok((host.find_onedrive(), host.onedrive_stopped(), host.migrated_folders()))
+            move |_, host| {
+                if active_takeover {
+                    host.revert_onedrive_takeover()?;
+                } else {
+                    host.restore_onedrive()?;
+                }
+                Ok((
+                    host.find_onedrive(),
+                    host.onedrive_stopped(),
+                    host.takeover_active(),
+                    host.migrated_folders(),
+                ))
             },
-            |this, (onedrive, stopped, migrated)| {
+            |this, (onedrive, stopped, takeover, migrated)| {
                 this.onedrive = onedrive;
                 this.onedrive_stopped = stopped;
+                this.takeover_active = takeover;
+                this.folder_enabled = this.host.folder_enabled().or(this.folder_enabled);
                 this.migrated_folders = migrated;
                 t!("status.onedrive_restored").into_owned()
             },
         );
+    }
+
+    /// Cleanly reverts an active in-place OneDrive folder takeover and restarts OneDrive.
+    pub fn revert_onedrive_takeover(&mut self, cx: &mut Context<Self>) {
+        self.restore_onedrive(cx);
     }
 
     /// Migrates Windows profile folders (Desktop, Documents, …) from OneDrive into

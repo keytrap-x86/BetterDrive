@@ -231,16 +231,22 @@ fn decode(name: &str) -> Option<String> {
 
 impl Shared {
     pub fn new(source: Arc<dyn Source>, root_id: &str, cache: Cache, aside: PathBuf) -> Self {
+        let root_entry = source.root_entry().unwrap_or(Entry {
+            id: root_id.to_owned(),
+            name: String::new(),
+            is_folder: true,
+            size: 0,
+            modified: None,
+            version: String::new(),
+            shared: false,
+            read_only: false,
+            locked: false,
+            can_add: true,
+            can_edit: true,
+            can_delete: false,
+        });
         let root = Node {
-            kind: Kind::Remote(Entry {
-                id: root_id.to_owned(),
-                name: String::new(),
-                is_folder: true,
-                size: 0,
-                modified: None,
-                version: String::new(),
-                shared: false,
-            }),
+            kind: Kind::Remote(root_entry),
             parent_id: String::new(),
             lookups: 1,
         };
@@ -284,6 +290,9 @@ impl Shared {
     fn invalidate(&self, folder_id: &str) {
         if let Ok(mut dirs) = self.dirs.lock() {
             dirs.remove(folder_id);
+        }
+        if let Ok(mut writable) = self.writable.lock() {
+            writable.remove(&format!("d:{folder_id}"));
         }
     }
 
@@ -347,19 +356,45 @@ impl Shared {
         Ok(listing.by_name.get(name).map(|&i| Found::Remote(listing.entries[i].clone())))
     }
 
+    fn cache_writable(&self, key: String, answer: bool) {
+        if let Ok(mut known) = self.writable.lock() {
+            if known.len() >= 4096 {
+                known.retain(|_, (at, _)| at.elapsed() < WRITABLE);
+                if known.len() >= 4096 {
+                    known.clear();
+                }
+            }
+            known.insert(key, (Instant::now(), answer));
+        }
+    }
+
     /// May things be created in this folder?
     fn is_writable(&self, folder_id: &str) -> bool {
+        let key = format!("d:{folder_id}");
         if let Ok(known) = self.writable.lock() {
-            if let Some(&(at, answer)) = known.get(folder_id) {
+            if let Some(&(at, answer)) = known.get(&key) {
                 if at.elapsed() < WRITABLE {
                     return answer;
                 }
             }
         }
         let answer = self.source.check_create(folder_id, "betterdrive-write-probe").is_ok();
-        if let Ok(mut known) = self.writable.lock() {
-            known.insert(folder_id.to_owned(), (Instant::now(), answer));
+        self.cache_writable(key, answer);
+        answer
+    }
+
+    /// May this specific file be edited?
+    fn is_file_writable(&self, file_id: &str) -> bool {
+        let key = format!("f:{file_id}");
+        if let Ok(known) = self.writable.lock() {
+            if let Some(&(at, answer)) = known.get(&key) {
+                if at.elapsed() < WRITABLE {
+                    return answer;
+                }
+            }
         }
+        let answer = self.source.check_replace(file_id).is_ok();
+        self.cache_writable(key, answer);
         answer
     }
 
@@ -383,10 +418,14 @@ impl Shared {
         }
     }
 
-    fn remote_attr(&self, ino: u64, entry: &Entry, parent_id: &str) -> FileAttr {
+    fn remote_attr(&self, ino: u64, entry: &Entry, _parent_id: &str) -> FileAttr {
         let mut modified = UNIX_EPOCH + Duration::from_secs(entry.modified.unwrap_or(0).max(0) as u64);
         if entry.is_folder {
-            let perm = if self.is_writable(&entry.id) { 0o755 } else { 0o555 };
+            let perm = if entry.can_add && self.is_writable(&entry.id) {
+                0o755
+            } else {
+                0o555
+            };
             return self.attr(ino, FileType::Directory, 4096, modified, perm);
         }
         let mut size = entry.size;
@@ -394,7 +433,11 @@ impl Shared {
             size = local_size;
             modified = local_date.unwrap_or(modified);
         }
-        let perm = if self.is_writable(parent_id) { 0o644 } else { 0o444 };
+        let perm = if entry.can_edit && self.is_file_writable(&entry.id) {
+            0o644
+        } else {
+            0o444
+        };
         self.attr(ino, FileType::RegularFile, size, modified, perm)
     }
 
@@ -427,10 +470,13 @@ impl Shared {
             }
             Kind::Remote(entry) => {
                 // The source may know better than what was seen at the last look.
-                let fresh = (ino.0 != 1)
-                    .then(|| self.listing(&node.parent_id).ok())
-                    .flatten()
-                    .and_then(|listing| listing.by_id.get(&entry.id).map(|&i| listing.entries[i].clone()));
+                let fresh = if ino.0 == 1 {
+                    self.source.root_entry()
+                } else {
+                    self.listing(&node.parent_id)
+                        .ok()
+                        .and_then(|listing| listing.by_id.get(&entry.id).map(|&i| listing.entries[i].clone()))
+                };
                 if let Some(fresh) = &fresh {
                     if let Some(kept) = lock(&self.nodes)?.by_ino.get_mut(&ino.0) {
                         kept.kind = Kind::Remote(fresh.clone());

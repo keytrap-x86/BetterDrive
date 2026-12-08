@@ -8,17 +8,30 @@ use std::process::{Command, Stdio};
 
 use serde::{Deserialize, Serialize};
 
-use crate::host::OneDriveFound;
+use crate::host::{DetectedDrive, DetectedDriveKind, OneDriveFound};
 
 /// What was changed, kept to put it back.
 const UNDO_FILE: &str = "onedrive-stopped.json";
+const TAKEOVER_FILE: &str = "takeover-state.json";
 
 #[derive(Serialize, Deserialize)]
 struct Undo {
     /// The service that was stopped, and whether it started at sign-in.
+    #[serde(default)]
     unit: String,
+    #[serde(default)]
     enabled: bool,
+    #[serde(default)]
     active: bool,
+    /// XDG autostart `.desktop` files moved aside (`original -> backup`).
+    #[serde(default)]
+    disabled_autostart: Vec<(PathBuf, PathBuf)>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct LinuxTakeoverRecord {
+    pub folder: PathBuf,
+    pub backup: PathBuf,
 }
 
 /// What the client's configuration file says that matters here.
@@ -92,21 +105,58 @@ fn is_enabled(unit: &str) -> bool {
     systemctl(&["is-enabled", unit]).is_some_and(|(_, state)| state == "enabled")
 }
 
-/// The client's service that runs or starts at sign-in, if any.
-fn unit() -> Option<(String, bool, bool)> {
+/// All matching user systemd units for the Linux `onedrive` client that are enabled or active.
+fn units() -> Vec<(String, bool, bool)> {
     let mut candidates = vec!["onedrive.service".to_owned()];
-    if let Ok(user) = std::env::var("USER") {
-        if !user.is_empty() && user.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.')) {
-            candidates.push(format!("onedrive@{user}.service"));
-        }
+    if let Ok(user) = std::env::var("USER")
+        && !user.is_empty()
+        && user.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+    {
+        candidates.push(format!("onedrive@{user}.service"));
     }
+    let mut found = Vec::new();
     for candidate in candidates {
         let (enabled, active) = (is_enabled(&candidate), is_active(&candidate));
         if enabled || active {
-            return Some((candidate, enabled, active));
+            found.push((candidate, enabled, active));
         }
     }
-    None
+    found
+}
+
+fn onedrive_process_running() -> bool {
+    let uid = unsafe { libc::getuid() }.to_string();
+    Command::new("pgrep")
+        .args(["-u", &uid, "-x", "onedrive"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+fn stop_onedrive_processes() -> bool {
+    if !onedrive_process_running() {
+        return true;
+    }
+    let uid = unsafe { libc::getuid() }.to_string();
+    let _ = Command::new("pkill")
+        .args(["-TERM", "-u", &uid, "-x", "onedrive"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    for _ in 0..20 {
+        if !onedrive_process_running() {
+            return true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(150));
+    }
+    let _ = Command::new("pkill")
+        .args(["-KILL", "-u", &uid, "-x", "onedrive"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    !onedrive_process_running()
 }
 
 fn is_known_unit(name: &str) -> bool {
@@ -117,23 +167,86 @@ fn is_known_unit(name: &str) -> bool {
             .is_some_and(|u| !u.is_empty() && u.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.')))
 }
 
+fn find_autostart_files() -> Vec<PathBuf> {
+    let Some(autostart_dir) = dirs::config_dir().map(|d| d.join("autostart")) else {
+        return Vec::new();
+    };
+    let Ok(entries) = std::fs::read_dir(autostart_dir) else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.extension().is_some_and(|ext| ext == "desktop")
+                && p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.to_ascii_lowercase().contains("onedrive"))
+        })
+        .collect()
+}
+
+fn system_onedrive_unit() -> Option<String> {
+    let user = std::env::var("USER").ok()?;
+    if user.is_empty() || !user.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.')) {
+        return None;
+    }
+    let unit = format!("onedrive@{user}.service");
+    let active = Command::new("systemctl")
+        .args(["is-active", &unit])
+        .stderr(Stdio::null())
+        .output()
+        .is_ok_and(|o| String::from_utf8_lossy(&o.stdout).trim() == "active");
+    active.then_some(unit)
+}
+
 pub fn find() -> Option<OneDriveFound> {
     let home = dirs::home_dir()?;
     let config_file = dirs::config_dir()?.join("onedrive/config");
     let text = std::fs::read_to_string(&config_file).ok();
-    let service = unit();
-    if !installed() && text.is_none() && service.is_none() {
+    let services = units();
+    let autostart_files = find_autostart_files();
+    let sys_unit = system_onedrive_unit();
+    let proc_running = onedrive_process_running();
+    if !installed() && text.is_none() && services.is_empty() && autostart_files.is_empty() && sys_unit.is_none() && !proc_running {
         return None;
     }
     let config = parse_config(text.as_deref().unwrap_or(""));
     let folder = expand(config.sync_dir.as_deref().unwrap_or("~/OneDrive"), &home);
+    let mut drives = Vec::new();
+    let mut folders = Vec::new();
+    if folder.is_dir() {
+        let (files, bytes) = crate::host::dir_disk_usage(&folder);
+        let label = folder
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "OneDrive".to_owned());
+        let mut warnings = Vec::new();
+        if let Some(unit) = &sys_unit {
+            warnings.push(rust_i18n::t!("wizard.warn_linux_system_service", unit = unit).into_owned());
+        }
+        drives.push(DetectedDrive {
+            kind: Some(DetectedDriveKind::Personal),
+            label,
+            folder: folder.clone(),
+            hydrated_files: files,
+            hydrated_bytes: bytes,
+            can_take_over_in_place: sys_unit.is_none(),
+            warnings,
+            ..DetectedDrive::default()
+        });
+        folders.push(folder);
+    }
     Some(OneDriveFound {
-        running: service.as_ref().is_some_and(|(_, _, active)| *active),
-        autostart: service.as_ref().is_some_and(|(_, enabled, _)| *enabled),
+        running: services.iter().any(|(_, _, active)| *active) || sys_unit.is_some() || proc_running,
+        autostart: services.iter().any(|(_, enabled, _)| *enabled) || !autostart_files.is_empty(),
         accounts: Vec::new(),
-        folders: if folder.is_dir() { vec![folder] } else { Vec::new() },
+        folders,
+        drives,
         redirected: Vec::new(),
         redirected_folders: Vec::new(),
+        gpo_policies: Vec::new(),
+        open_office_apps: Vec::new(),
         download_limit_kbps: config.rate_limit.saturating_add(1023) / 1024,
         upload_limit_kbps: config.rate_limit.saturating_add(1023) / 1024,
         exclude: config.exclude,
@@ -144,20 +257,71 @@ pub fn stopped(data_dir: &Path) -> bool {
     data_dir.join(UNDO_FILE).exists()
 }
 
-/// Stops the client's service and keeps it from starting at sign-in.
+pub fn takeover_active(account_data_dir: &Path) -> bool {
+    account_data_dir.join(TAKEOVER_FILE).is_file()
+}
+
+pub fn load_takeover_record(account_data_dir: &Path) -> Option<LinuxTakeoverRecord> {
+    std::fs::read(account_data_dir.join(TAKEOVER_FILE))
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+}
+
+pub fn save_takeover_record(account_data_dir: &Path, rec: &LinuxTakeoverRecord) -> Result<(), String> {
+    let text = serde_json::to_vec_pretty(rec).map_err(|e| e.to_string())?;
+    std::fs::write(account_data_dir.join(TAKEOVER_FILE), text).map_err(|e| e.to_string())
+}
+
+pub fn clear_takeover_record(account_data_dir: &Path) {
+    let _ = std::fs::remove_file(account_data_dir.join(TAKEOVER_FILE));
+}
+
+/// Stops the client's service(s), disables any XDG autostart entries, and terminates
+/// any lingering user `onedrive` monitor process.
 pub fn stop(data_dir: &Path) -> Result<(), String> {
-    let Some((unit, enabled, active)) = unit() else {
-        return Ok(());
-    };
-    let (ok, _) = systemctl(&["disable", "--now", &unit]).ok_or("systemctl is not available")?;
-    if !ok || is_active(&unit) {
-        return Err(rust_i18n::t!("error.onedrive_running").into_owned());
+    if let Some(sys_unit) = system_onedrive_unit() {
+        return Err(rust_i18n::t!("wizard.err_linux_system_service_active", unit = sys_unit).into_owned());
     }
     let undo_path = data_dir.join(UNDO_FILE);
-    if !undo_path.exists() {
-        let undo = Undo { unit, enabled, active };
+    let mut undo = std::fs::read_to_string(&undo_path)
+        .ok()
+        .and_then(|t| serde_json::from_str::<Undo>(&t).ok())
+        .unwrap_or(Undo {
+            unit: String::new(),
+            enabled: false,
+            active: false,
+            disabled_autostart: Vec::new(),
+        });
+    for (u, enabled, active) in units() {
+        let (ok, _) = systemctl(&["disable", "--now", &u])
+            .ok_or_else(|| rust_i18n::t!("wizard.err_linux_systemctl_missing").into_owned())?;
+        if !ok || is_active(&u) {
+            return Err(rust_i18n::t!("error.onedrive_running").into_owned());
+        }
+        if undo.unit.is_empty() {
+            undo.unit = u;
+            undo.enabled = enabled;
+            undo.active = active;
+        }
+    }
+    let backup_dir = data_dir.join("disabled-autostart");
+    for file in find_autostart_files() {
+        if let Some(name) = file.file_name() {
+            let _ = std::fs::create_dir_all(&backup_dir);
+            let dst = backup_dir.join(name);
+            if std::fs::rename(&file, &dst).is_ok()
+                && !undo.disabled_autostart.iter().any(|(orig, _)| orig == &file)
+            {
+                undo.disabled_autostart.push((file, dst));
+            }
+        }
+    }
+    if !undo.unit.is_empty() || !undo.disabled_autostart.is_empty() {
         let note = serde_json::to_string(&undo).map_err(|e| e.to_string())?;
         std::fs::write(&undo_path, note).map_err(|e| e.to_string())?;
+    }
+    if !stop_onedrive_processes() {
+        return Err(rust_i18n::t!("error.onedrive_running").into_owned());
     }
     Ok(())
 }
@@ -167,19 +331,31 @@ pub fn restore(data_dir: &Path) -> Result<(), String> {
     let file = data_dir.join(UNDO_FILE);
     let text = std::fs::read_to_string(&file).map_err(|e| e.to_string())?;
     let undo: Undo = serde_json::from_str(&text).map_err(|e| e.to_string())?;
-    if !is_known_unit(&undo.unit) {
-        return Err("unknown service".into());
-    }
-    if undo.enabled {
-        let (ok, _) = systemctl(&["enable", &undo.unit]).ok_or("systemctl is not available")?;
-        if !ok {
-            return Err("could not re-enable OneDrive service".into());
+    if !undo.unit.is_empty() {
+        if !is_known_unit(&undo.unit) {
+            return Err(rust_i18n::t!("wizard.err_linux_unknown_service").into_owned());
+        }
+        if undo.enabled {
+            let (ok, _) = systemctl(&["enable", &undo.unit])
+                .ok_or_else(|| rust_i18n::t!("wizard.err_linux_systemctl_missing").into_owned())?;
+            if !ok {
+                return Err(rust_i18n::t!("wizard.err_linux_reenable_failed").into_owned());
+            }
+        }
+        if undo.active {
+            let (ok, _) = systemctl(&["start", &undo.unit])
+                .ok_or_else(|| rust_i18n::t!("wizard.err_linux_systemctl_missing").into_owned())?;
+            if !ok {
+                return Err(rust_i18n::t!("wizard.err_linux_restart_failed").into_owned());
+            }
         }
     }
-    if undo.active {
-        let (ok, _) = systemctl(&["start", &undo.unit]).ok_or("systemctl is not available")?;
-        if !ok {
-            return Err("could not restart OneDrive service".into());
+    for (orig, backup) in &undo.disabled_autostart {
+        if backup.exists() {
+            if let Some(parent) = orig.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let _ = std::fs::rename(backup, orig);
         }
     }
     std::fs::remove_file(file).map_err(|e| e.to_string())

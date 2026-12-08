@@ -258,6 +258,7 @@ impl Accounts {
         let title = link.title();
         // Forward the already-validated original link so percent-encoding in `webUrl` is preserved.
         let address = raw_link.to_owned();
+        let consent_bridge = bridge.clone();
         cx.spawn(
             async move |this: gpui_kit::WeakEntity<Self>, cx: &mut gpui_kit::AsyncApp| {
                 let found = cx
@@ -292,6 +293,11 @@ impl Accounts {
                             return;
                         }
                     }
+                    let sp_consent_scope = found.as_ref().ok().and_then(|reply| {
+                        (reply["needsSharepointRestConsent"].as_bool() == Some(true))
+                            .then(|| reply["sharepointScope"].as_str().filter(|s| !s.is_empty()).map(str::to_owned))
+                            .flatten()
+                    });
                     let drive = found.map_err(|(_, msg)| msg).and_then(|reply| {
                         reply["driveId"]
                             .as_str()
@@ -327,9 +333,18 @@ impl Accounts {
                             let _ = host.set_folder_name(&title);
                             let entity = cx.new(|cx| AppState::new(host, cx));
                             this._watchers.push(Self::watch_account(&entity, cx));
-                            this.list.push(entity);
+                            this.list.push(entity.clone());
                             this.current = this.list.len() - 1;
                             this.sync_tray(cx);
+                            if let Some(scope) = sp_consent_scope {
+                                this.request_sharepoint_rest_consent(
+                                    consent_bridge.clone(),
+                                    entity,
+                                    scope,
+                                    email.clone(),
+                                    cx,
+                                );
+                            }
                         }
                         Err(e) => this.shown().update(cx, |state, cx| state.report(Err(e), cx)),
                     }
@@ -340,6 +355,67 @@ impl Accounts {
         .detach();
     }
 
+    /// Runs a one-time dynamic browser consent for `https://<tenant>.sharepoint.com/AllSites.Read`
+    /// on the owning work account so BetterDrive can proactively sync SharePoint permissions
+    /// without requiring a separate Entra app registration. Falls back silently if dismissed.
+    fn request_sharepoint_rest_consent(
+        &self,
+        owner_bridge: Arc<bd_ffi::Bridge>,
+        library_entity: Entity<AppState>,
+        scope: String,
+        login_hint: String,
+        cx: &mut Context<Self>,
+    ) {
+        use rust_i18n::t;
+
+        let client_id = self.host.client_id();
+        if client_id.is_empty() {
+            return;
+        }
+        let lib_weak = library_entity.downgrade();
+        cx.spawn(async move |_, cx: &mut gpui_kit::AsyncApp| {
+            let begin_bridge = owner_bridge.clone();
+            let begin = cx
+                .background_spawn(async move {
+                    crate::state::call(
+                        &begin_bridge,
+                        "consent_scope_begin",
+                        serde_json::json!({
+                            "client_id": client_id,
+                            "scope": scope,
+                            "login_hint": login_hint,
+                        }),
+                    )
+                })
+                .await;
+            let Ok(reply) = begin else {
+                return;
+            };
+            let uri = reply["uri"].as_str().unwrap_or("").to_owned();
+            if uri.is_empty() {
+                return;
+            }
+            let _ = lib_weak.update(cx, |state, cx| {
+                cx.open_url(&uri);
+                state.show_notice(t!("library.consent_permissions").into_owned(), cx);
+            });
+            let finish = cx
+                .background_spawn(async move {
+                    crate::state::call(&owner_bridge, "consent_scope_finish", serde_json::json!({}))
+                })
+                .await;
+            if finish.is_ok() {
+                let _ = lib_weak.update(cx, |state, cx| {
+                    state.show_notice(t!("library.consent_permissions_done").into_owned(), cx);
+                    if state.settings.onboarded && !state.busy {
+                        state.refresh(cx);
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
     /// Takes a further account out of the window and forgets its data. The
     /// caller has already removed its folder and signed it out.
     pub fn forget(&mut self, index: usize, cx: &mut Context<Self>) {
@@ -347,6 +423,9 @@ impl Accounts {
             return;
         }
         let state = self.list.remove(index);
+        if index < self._watchers.len() {
+            drop(self._watchers.remove(index));
+        }
         let dir = state.read(cx).host.data_dir().ok();
         let was_enabled = state.read(cx).folder_enabled == Some(true);
         let host = state.read(cx).host.clone();

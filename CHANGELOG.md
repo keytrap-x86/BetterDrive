@@ -3,6 +3,24 @@
 What changed in each version of BetterDrive. The release notes on GitHub are
 taken from this file.
 
+## [0.3.27]
+
+### Added
+- **macOS on-demand window process (`--ui-window`)**:
+  - The resident macOS menu-bar host now runs purely with AppKit (`NSStatusItem`, Sparkle, notifications) and a lightweight zero-GPUI Rust background refresher (`bd_app_daemon_start`), never loading GPUI, Metal, `MTLCompiler`, or UI fonts while idle in the menu bar.
+  - Opening the window spawns the same sandboxed executable with `--ui-window` and syncs menu status, labels, updates, and quit cleanly over stdin/stdout IPC. Closing the window exits the UI child process immediately, releasing 100% of GPU and UI memory back to macOS (`Cmd+Q` quits both processes).
+- **Automatic OneDrive → BetterDrive Migration Wizard & in-place takeover**:
+  - Multi-step onboarding wizard with pre-flight discovery of existing OneDrive & SharePoint drives, non-destructive in-place takeover on Windows & Linux (preserving hydrated files with zero re-download and full reversibility via Settings), and guided parallel File Provider setup on macOS.
+  - Added the Featherweight Aero outlined wordmark (`wordmark-light`/`dark`/`mono`) and animated solar-corona welcome hero with instant theme switching.
+- **Granular SharePoint & OneDrive permissions enforcement**:
+  - Reads SharePoint effective permissions and item checkout/lock states so read-only / contribute-without-delete items are enforced locally across macOS File Provider, Windows Cloud Files (with ACLs and read-only overlays), and Linux FUSE.
+
+### Changed
+- **Drastic RAM reduction (idle tray & active window)**:
+  - Starts GPUI in headless mode when launched in the background, defers font registration and theme initialization until a window opens, detaches the GPU / display connection 300 ms after the window closes, wraps the root view in a window-scoped `RetainAllImageCache`, trims UI caches & SQLite page caches on close, and calls OS memory reclamation (`malloc_zone_pressure_relief`, `K32EmptyWorkingSet`, `malloc_trim`).
+  - Extracted the 1 Hz sidebar telemetry sparkline into an isolated `TelemetryFooter` entity that pauses when unfocused and borrows recent activity without cloning; made all 6 text inputs and the Transfer Rules accordion lazy; eliminated per-frame `LogEntry` cloning in Live Logs; trimmed bundled Lucide icons to the 59 actually used; resized wordmark PNGs to Retina display dimensions; and switched Windows RAM telemetry to `PrivateWorkingSetSize`.
+  - Consolidated the entire engine onto a single process-wide 2-worker Tokio runtime (`bd_ffi::shared_runtime()`), shared `reqwest::Client` / `rustls` TLS pools across auth, Graph, SharePoint, and updater calls, and reduced per-connection SQLite `cache_size` from 2 MiB to 1 MiB.
+
 ## [0.3.26]
 
 ### Changed

@@ -50,12 +50,10 @@ pub fn take() {
     }
 }
 
-/// Gives the links back: to the program that had them, or to whatever the
-/// computer registers for everyone. Also removes BetterDrive's per-user
-/// Office double-click hooks and any legacy COM registry entries.
-pub fn release() {
-    crate::explorer_win::release_context_menu();
-    crate::explorer_win::release_office_double_click();
+/// Gives only the `odopen:` SharePoint "Sync" link registration back to OneDrive
+/// (leaving BetterDrive's Explorer context menu and Office double-click hooks intact
+/// while other BetterDrive folders remain mounted).
+pub fn release_odopen_only() {
     let hkcu = RegKey::predef(HKEY_CURRENT_USER);
     if !current(&hkcu).is_some_and(|command| is_ours(&command)) {
         return;
@@ -78,4 +76,13 @@ pub fn release() {
     if let Ok(own) = hkcu.open_subkey_with_flags(OWN_KEY, winreg::enums::KEY_SET_VALUE) {
         let _ = own.delete_value(PREVIOUS_VALUE);
     }
+}
+
+/// Gives the links back: to the program that had them, or to whatever the
+/// computer registers for everyone. Also removes BetterDrive's per-user
+/// Office double-click hooks and any legacy COM registry entries.
+pub fn release() {
+    crate::explorer_win::release_context_menu();
+    crate::explorer_win::release_office_double_click();
+    release_odopen_only();
 }

@@ -40,6 +40,11 @@ impl Drive {
             modified: Some(1_700_000_000),
             version: "v1".into(),
             shared: false,
+            read_only: false,
+            locked: false,
+            can_add: true,
+            can_edit: true,
+            can_delete: true,
         };
         let item = Item {
             entry,

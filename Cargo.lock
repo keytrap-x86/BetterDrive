@@ -724,7 +724,7 @@ checksum = "ac07cdecf99051d9a5238b80f35af32cdeba5b336e55d957b318b50137e18da5"
 
 [[package]]
 name = "bd-activity"
-version = "0.3.26"
+version = "0.3.27"
 dependencies = [
  "serde",
  "serde_json",
@@ -733,10 +733,13 @@ dependencies = [
 
 [[package]]
 name = "bd-app"
-version = "0.3.26"
+version = "0.3.27"
 dependencies = [
  "bd-activity",
+ "bd-cloudfiles",
  "bd-ffi",
+ "bd-fuse",
+ "bd-hash",
  "bd-mount",
  "chrono",
  "dirs 5.0.1",
@@ -757,7 +760,7 @@ dependencies = [
 
 [[package]]
 name = "bd-auth"
-version = "0.3.26"
+version = "0.3.27"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -774,17 +777,18 @@ dependencies = [
 
 [[package]]
 name = "bd-cloudfiles"
-version = "0.3.26"
+version = "0.3.27"
 dependencies = [
  "bd-activity",
  "bd-hash",
  "cloud-filter",
+ "serde",
  "windows-sys 0.61.2",
 ]
 
 [[package]]
 name = "bd-ffi"
-version = "0.3.26"
+version = "0.3.27"
 dependencies = [
  "base64 0.22.1",
  "bd-activity",
@@ -808,7 +812,7 @@ dependencies = [
 
 [[package]]
 name = "bd-fuse"
-version = "0.3.26"
+version = "0.3.27"
 dependencies = [
  "bd-cloudfiles",
  "fuser",
@@ -817,7 +821,7 @@ dependencies = [
 
 [[package]]
 name = "bd-graph"
-version = "0.3.26"
+version = "0.3.27"
 dependencies = [
  "async-trait",
  "bd-activity",
@@ -838,21 +842,21 @@ dependencies = [
 
 [[package]]
 name = "bd-hash"
-version = "0.3.26"
+version = "0.3.27"
 dependencies = [
  "base64 0.22.1",
 ]
 
 [[package]]
 name = "bd-model"
-version = "0.3.26"
+version = "0.3.27"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "bd-mount"
-version = "0.3.26"
+version = "0.3.27"
 dependencies = [
  "bd-activity",
  "bd-auth",
@@ -860,10 +864,12 @@ dependencies = [
  "bd-ffi",
  "bd-fuse",
  "bd-graph",
+ "bd-model",
  "bd-provider",
  "bd-store",
  "bd-sync",
  "chrono",
+ "serde_json",
  "tempfile",
  "tokio",
  "tracing",
@@ -871,7 +877,7 @@ dependencies = [
 
 [[package]]
 name = "bd-provider"
-version = "0.3.26"
+version = "0.3.27"
 dependencies = [
  "bd-model",
  "bd-store",
@@ -881,7 +887,7 @@ dependencies = [
 
 [[package]]
 name = "bd-store"
-version = "0.3.26"
+version = "0.3.27"
 dependencies = [
  "bd-model",
  "rusqlite",
@@ -890,7 +896,7 @@ dependencies = [
 
 [[package]]
 name = "bd-sync"
-version = "0.3.26"
+version = "0.3.27"
 dependencies = [
  "async-trait",
  "bd-graph",
@@ -907,7 +913,7 @@ dependencies = [
 
 [[package]]
 name = "betterdrive"
-version = "0.3.26"
+version = "0.3.27"
 dependencies = [
  "anyhow",
  "bd-auth",
@@ -6181,6 +6187,17 @@ dependencies = [
  "base64 0.22.1",
  "bd-hash",
  "sha2 0.10.9",
+ "winreg",
+]
+
+[[package]]
+name = "probe-onedrive-takeover-win"
+version = "0.1.0"
+dependencies = [
+ "bd-cloudfiles",
+ "bd-hash",
+ "cloud-filter",
+ "serde_json",
  "winreg",
 ]
 

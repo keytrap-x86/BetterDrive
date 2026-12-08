@@ -33,6 +33,11 @@ fn file(id: &str, name: &str, size: usize, version: &str) -> Entry {
         modified: Some(1_700_000_000),
         version: version.into(),
         shared: false,
+        read_only: false,
+        locked: false,
+        can_add: true,
+        can_edit: true,
+        can_delete: true,
     }
 }
 
@@ -45,6 +50,11 @@ fn folder(id: &str, name: &str) -> Entry {
         modified: None,
         version: String::new(),
         shared: false,
+        read_only: false,
+        locked: false,
+        can_add: true,
+        can_edit: true,
+        can_delete: true,
     }
 }
 
@@ -295,6 +305,8 @@ fn a_folder_is_listed_downloaded_on_read_and_follows_the_source() {
         icon: r"%SystemRoot%\system32\imageres.dll,-1043".into(),
         shared_icon: String::new(),
         shared_label: "Shared".into(),
+        readonly_icon: String::new(),
+        readonly_label: "Read-only".into(),
         version: "0.0.1".into(),
     };
     let _cleanup = Cleanup(presentation.clone(), base.clone());

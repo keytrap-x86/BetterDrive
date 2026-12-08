@@ -43,7 +43,7 @@ use std::collections::HashMap;
 use std::ffi::{c_char, CStr, CString};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 pub use bd_auth::SHAREPOINT_SCOPES;
 use bd_auth::{Authenticator, BrowserLogin, DeviceCode, DEFAULT_SCOPES};
@@ -64,9 +64,49 @@ struct PendingLogin {
     cancel: Arc<AtomicBool>,
 }
 
+struct PendingConsent {
+    client_id: String,
+    scope: String,
+    login: BrowserLogin,
+    cancel: Arc<AtomicBool>,
+}
+
+/// Process-wide shared Tokio runtime reused across all `Bridge` accounts and
+/// Windows/Linux mount engines, avoiding 2 worker threads + I/O driver per account.
+pub fn shared_runtime() -> Result<&'static tokio::runtime::Runtime, String> {
+    static RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
+    if let Some(rt) = RUNTIME.get() {
+        return Ok(rt);
+    }
+    let built = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .thread_name("bd-async")
+        .enable_all()
+        .build()
+        .map_err(|e| e.to_string())?;
+    Ok(RUNTIME.get_or_init(|| built))
+}
+
+/// Lazily initialized HTTPS-only client shared by release checks and update downloads.
+fn shared_update_http() -> Result<reqwest::Client, reqwest::Error> {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    if let Some(client) = CLIENT.get() {
+        return Ok(client.clone());
+    }
+    let built = reqwest::Client::builder()
+        .user_agent("BetterDrive")
+        .https_only(true)
+        .pool_max_idle_per_host(2)
+        .pool_idle_timeout(std::time::Duration::from_secs(30))
+        .connect_timeout(std::time::Duration::from_secs(30))
+        .read_timeout(std::time::Duration::from_secs(60))
+        .build()?;
+    Ok(CLIENT.get_or_init(|| built).clone())
+}
+
 pub struct Bridge {
     inner: Mutex<Inner>,
-    runtime: tokio::runtime::Runtime,
+    runtime: &'static tokio::runtime::Runtime,
     /// One for the whole bridge: the access token is kept in memory and shared
     /// between transfers, instead of being requested again on every call.
     auth: Arc<Authenticator>,
@@ -81,6 +121,10 @@ pub struct Bridge {
     pending_login: Mutex<Option<PendingLogin>>,
     /// Cancel handle for an in-flight `login_finish` poll.
     active_login_cancel: Mutex<Option<Arc<AtomicBool>>>,
+    /// Secondary-scope dynamic consent in progress (isolated from interactive sign-in).
+    pending_consent: Mutex<Option<PendingConsent>>,
+    /// Cancel handle for an in-flight `consent_scope_finish` poll.
+    active_consent_cancel: Mutex<Option<Arc<AtomicBool>>>,
     data_dir: PathBuf,
     /// Microsoft refused the stored sign-in: the person must sign in again.
     needs_sign_in: AtomicBool,
@@ -192,6 +236,15 @@ enum Request {
     LoginFinish,
     #[serde(rename = "login_cancel")]
     LoginCancel,
+    #[serde(rename = "consent_scope_begin")]
+    ConsentScopeBegin {
+        client_id: String,
+        scope: String,
+        #[serde(default)]
+        login_hint: Option<String>,
+    },
+    #[serde(rename = "consent_scope_finish")]
+    ConsentScopeFinish,
     /// How far the read in progress is. Answered without waiting for it.
     Progress,
     Refresh {
@@ -320,12 +373,8 @@ impl Bridge {
             .map_err(|e| e.to_string())?
             .first()
             .map(|d| d.drive_id);
-        // Several threads call the bridge (including transfers and long sign-in waits).
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .enable_all()
-            .build()
-            .map_err(|e| e.to_string())?;
+        // Reuse one process-wide Tokio runtime across all accounts and mounts.
+        let runtime = shared_runtime()?;
         let inner = match drive {
             Some(drive) => Inner::Ready {
                 provider: Provider::new(store, drive),
@@ -346,6 +395,8 @@ impl Bridge {
             refusals_path: data_dir.join(REFUSALS_FILE),
             pending_login: Mutex::new(None),
             active_login_cancel: Mutex::new(None),
+            pending_consent: Mutex::new(None),
+            active_consent_cancel: Mutex::new(None),
             data_dir: data_dir.to_owned(),
             needs_sign_in: AtomicBool::new(false),
             reading: AtomicU64::new(0),
@@ -355,6 +406,22 @@ impl Bridge {
     /// The data folder this bridge was opened on.
     pub fn data_dir(&self) -> &Path {
         &self.data_dir
+    }
+
+    /// Releases cached SQLite pages across all connections held by this bridge.
+    pub fn shrink_memory(&self) {
+        if let Ok(inner) = self.inner.lock() {
+            match &*inner {
+                Inner::NoAccount(store) => store.shrink_memory(),
+                Inner::Ready { provider, .. } => provider.store().shrink_memory(),
+                Inner::Moving => {}
+            }
+        }
+        if let Ok(mut refresh) = self.refresh_provider.lock() {
+            if let Some((_, provider)) = refresh.as_mut() {
+                provider.store().shrink_memory();
+            }
+        }
     }
 
     pub fn call(&self, request: &str) -> String {
@@ -400,6 +467,12 @@ impl Bridge {
             } => return self.login_begin(client_id, scopes, mode),
             Request::LoginFinish => return self.login_finish(),
             Request::LoginCancel => return self.login_cancel(),
+            Request::ConsentScopeBegin {
+                client_id,
+                scope,
+                login_hint,
+            } => return self.consent_scope_begin(client_id, scope, login_hint),
+            Request::ConsentScopeFinish => return self.consent_scope_finish(),
             Request::Prefs => return Ok(json!(*prefs::sync(&self.data_dir))),
             Request::SetPrefs { prefs: mut wanted } => {
                 let mut seen_patterns = std::collections::HashSet::new();
@@ -480,7 +553,20 @@ impl Bridge {
                     .runtime
                     .block_on(graph.library_drive(&link.host, &link.site_id, &link.web_id, &link.list_id))
                     .map_err(|e| self.graph_failure(e))?;
-                return Ok(json!({ "driveId": drive }));
+                let sp_scope = bd_graph::sharepoint::sharepoint_scope_for_url(&link.web_url);
+                let needs_sp_rest_consent = match sp_scope.as_deref() {
+                    Some(scope) => match self.runtime.block_on(self.auth.access_token_for_scope(scope)) {
+                        Ok(_) => false,
+                        Err(e) if e.is_permanent_rejection() => true,
+                        Err(_) => false,
+                    },
+                    None => false,
+                };
+                return Ok(json!({
+                    "driveId": drive,
+                    "sharepointScope": sp_scope,
+                    "needsSharepointRestConsent": needs_sp_rest_consent,
+                }));
             }
             Request::ShareLink { path, id } => {
                 // View-only links may be made for any item (the person's choice):
@@ -518,6 +604,8 @@ impl Bridge {
             Request::LoginBegin { .. }
             | Request::LoginFinish
             | Request::LoginCancel
+            | Request::ConsentScopeBegin { .. }
+            | Request::ConsentScopeFinish
             | Request::Refusals
             | Request::ClearRefusals
             | Request::Prefs
@@ -807,12 +895,32 @@ impl Bridge {
         drop(doing);
         self.reading.store(0, Ordering::Relaxed);
         let _ = std::fs::write(&stamp, b"");
+        let mut perms_updated = 0usize;
         if let Ok(scan) = &scan {
             self.needs_sign_in.store(false, Ordering::Relaxed);
-            // Explicit user refresh clears cached read-only flags so newly granted
-            // OneDrive/SharePoint permissions take effect immediately.
-            if min_interval.is_none() {
-                let _ = scan_provider.store().remote_clear_read_only(drive);
+            if library::load(&self.data_dir).is_some() {
+                if min_interval.is_none() {
+                    self.auth.clear_scope_cooldowns();
+                }
+                let force_perms = min_interval.is_none() || scan.upserted > 0;
+                perms_updated = self
+                    .runtime
+                    .block_on(library::sync_permissions(
+                        &self.data_dir,
+                        &self.auth,
+                        scan_provider.store(),
+                        drive,
+                        force_perms,
+                    ))
+                    .unwrap_or(0);
+                // If SharePoint REST permissions have never succeeded (e.g. tenant lacks AllSites.Read),
+                // allow explicit refresh to clear stale reactive 403 flags.
+                if min_interval.is_none() && scan_provider.store().drive_perms_synced_at(drive).unwrap_or(0) == 0 {
+                    perms_updated += scan_provider.store().remote_clear_read_only(drive).unwrap_or(0);
+                }
+            } else if min_interval.is_none() {
+                // Non-SharePoint drive: explicit user refresh clears cached reactive read-only flags.
+                perms_updated += scan_provider.store().remote_clear_read_only(drive).unwrap_or(0);
             }
             tell_remote_changes(&account, scan_provider, drive, before, scan.upserted, scan.deleted);
         }
@@ -827,7 +935,13 @@ impl Bridge {
             Failure::new("network", e)
         })?;
         let anchor = scan_provider.anchor().map_err(provider_failure)?;
-        Ok(json!({ "pages": scan.pages, "upserted": scan.upserted, "deleted": scan.deleted, "anchor": anchor }))
+        Ok(json!({
+            "pages": scan.pages,
+            "upserted": scan.upserted,
+            "deleted": scan.deleted,
+            "permsUpdated": perms_updated,
+            "anchor": anchor,
+        }))
     }
 
     /// Ensures the account/drive is attached in `self.inner` without holding the
@@ -927,10 +1041,31 @@ impl Bridge {
         if current_prefs.paused {
             return Err(Failure::new("paused", "sync is paused"));
         }
-        let ro_target = match &op {
-            write::Op::CreateFolder { parent, .. } | write::Op::CreateFile { parent, .. } => Some(parent.clone()),
-            write::Op::Replace { id, .. } | write::Op::Delete { id, .. } => Some(id.clone()),
-            write::Op::Move { .. } => None,
+        let reactive_perm_target = match &op {
+            write::Op::CreateFolder { parent, .. } | write::Op::CreateFile { parent, .. } => {
+                Some((parent.clone(), bd_model::ItemPermissions::ADD))
+            }
+            write::Op::Replace { id, .. } => Some((id.clone(), bd_model::ItemPermissions::EDIT)),
+            write::Op::Delete { id, .. } => Some((id.clone(), bd_model::ItemPermissions::DELETE)),
+            write::Op::Move { id, parent, .. } => {
+                // Only attribute a 403 on a same-folder rename unambiguously to the item's EDIT right.
+                let same_parent = self
+                    .locked()
+                    .ok()
+                    .and_then(|inner| {
+                        let p = inner.provider().ok()?;
+                        let d = inner.drive().ok()?;
+                        p.store().remote_get(d, id).ok().flatten()
+                    })
+                    .is_some_and(|r| r.parent_id.as_deref() == Some(parent.as_str()));
+                same_parent.then(|| (id.clone(), bd_model::ItemPermissions::EDIT))
+            }
+        };
+        let lock_target = match &op {
+            write::Op::Replace { id, .. } | write::Op::Delete { id, .. } | write::Op::Move { id, .. } => {
+                Some(id.clone())
+            }
+            _ => None,
         };
         // What the person attempted (full relative path where known), for refusals & Activity.
         let (action, what, kind, activity_size, keyed_src) = {
@@ -992,9 +1127,17 @@ impl Bridge {
         let done = self.write_inner(op, kind, &what, activity_size, keyed_src.as_deref());
         if let Err(e) = &done {
             if matches!(e, write::WriteError::AccessDenied(_)) {
-                if let (Some(target), Ok(inner)) = (ro_target, self.locked()) {
+                if let (Some((target, bit)), Ok(inner)) = (reactive_perm_target, self.locked()) {
                     if let (Ok(provider), Ok(drive)) = (inner.provider(), inner.drive()) {
-                        let _ = provider.store().remote_set_read_only(drive, &target, true);
+                        let _ = provider.store().remote_clear_perm_bit(drive, &target, bit);
+                    }
+                }
+            } else if matches!(e, write::WriteError::Locked(_)) {
+                if let (Some(target), Ok(inner)) = (lock_target, self.locked()) {
+                    if let (Ok(provider), Ok(drive)) = (inner.provider(), inner.drive()) {
+                        let _ = provider
+                            .store()
+                            .remote_set_perm_bit(drive, &target, bd_model::ItemPermissions::CHECKED_OUT_OTHER);
                     }
                 }
             }
@@ -1255,6 +1398,73 @@ impl Bridge {
         Ok(json!({ "owner": owner, "kind": kind }))
     }
 
+    fn consent_scope_begin(&self, client_id: String, scope: String, login_hint: Option<String>) -> Reply {
+        if client_id.trim().is_empty() || scope.trim().is_empty() {
+            return Err(Failure::new("bad_request", "missing client_id or scope"));
+        }
+        let login = self
+            .runtime
+            .block_on(self.auth.begin_scope_consent(&client_id, &scope, login_hint.as_deref()))
+            .map_err(|e| Failure::new("network", e))?;
+        let reply = json!({
+            "uri": login.authorize_url,
+            "expiresIn": login.expires_in,
+        });
+        let cancel = Arc::new(AtomicBool::new(false));
+        if let Ok(mut active) = self.active_consent_cancel.lock() {
+            if let Some(prev) = active.take() {
+                prev.store(true, Ordering::Relaxed);
+            }
+        }
+        let mut pending = self
+            .pending_consent
+            .lock()
+            .map_err(|_| Failure::new("internal", "poisoned lock"))?;
+        if let Some(prev) = pending.replace(PendingConsent {
+            client_id,
+            scope,
+            login,
+            cancel,
+        }) {
+            prev.cancel.store(true, Ordering::Relaxed);
+        }
+        Ok(reply)
+    }
+
+    fn consent_scope_finish(&self) -> Reply {
+        let pending = self
+            .pending_consent
+            .lock()
+            .map_err(|_| Failure::new("internal", "poisoned lock"))?
+            .take();
+        let Some(PendingConsent {
+            client_id,
+            scope,
+            login,
+            cancel,
+        }) = pending
+        else {
+            return Err(Failure::new(
+                "bad_request",
+                "no scope consent in progress: call consent_scope_begin first",
+            ));
+        };
+        if let Ok(mut active) = self.active_consent_cancel.lock() {
+            *active = Some(cancel.clone());
+        }
+        let finished = self
+            .runtime
+            .block_on(self.auth.finish_scope_consent_cancellable(&client_id, &scope, login, &cancel));
+        if let Ok(mut active) = self.active_consent_cancel.lock() {
+            *active = None;
+        }
+        finished.map_err(|e| match e {
+            bd_auth::AuthError::Cancelled => Failure::new("cancelled", e),
+            other => Failure::new("consent_failed", other),
+        })?;
+        Ok(json!({ "ok": true }))
+    }
+
     /// Asks GitHub for the latest release: its version, its page and its
     /// files. Nothing about this computer or the account is sent.
     fn latest_release(&self, repo: &str) -> Reply {
@@ -1263,13 +1473,9 @@ impl Bridge {
         }
         let url = format!("https://api.github.com/repos/{repo}/releases/latest");
         let fetched: Result<Value, reqwest::Error> = self.runtime.block_on(async {
-            reqwest::Client::builder()
-                .user_agent("BetterDrive")
-                .https_only(true)
-                .connect_timeout(std::time::Duration::from_secs(15))
-                .timeout(std::time::Duration::from_secs(20))
-                .build()?
+            shared_update_http()?
                 .get(&url)
+                .timeout(std::time::Duration::from_secs(20))
                 .header("Accept", "application/vnd.github+json")
                 .send()
                 .await?
@@ -1321,12 +1527,7 @@ impl Bridge {
         let tmp = dir.join(format!(".{name}.tmp-{}", std::process::id()));
 
         let stream_res: Result<String, Failure> = self.runtime.block_on(async {
-            let mut resp = reqwest::Client::builder()
-                .user_agent("BetterDrive")
-                .https_only(true)
-                .connect_timeout(std::time::Duration::from_secs(30))
-                .read_timeout(std::time::Duration::from_secs(60))
-                .build()
+            let mut resp = shared_update_http()
                 .map_err(|e| Failure::new("network", e))?
                 .get(url)
                 .send()
@@ -1670,10 +1871,11 @@ fn tell_remote_changes(account: &str, provider: &Provider, drive: i64, before: i
     }
 }
 
-/// Serializes an item with its effective write rights (`canWrite` and `canAdd`),
-/// reflecting the user's OneDrive/SharePoint permissions (`read_only`).
+/// Serializes an item with its effective granular write rights (`canWrite`,
+/// `canAdd`, `canDelete`, `readOnly`, `locked`), reflecting the user's real
+/// OneDrive/SharePoint permissions.
 fn item_json(i: &Item) -> Value {
-    let writable = !i.read_only;
+    let not_root = i.parent_id.is_some();
     json!({
         "id": i.id,
         "parent": i.parent_id,
@@ -1683,8 +1885,11 @@ fn item_json(i: &Item) -> Value {
         "modified": i.modified,
         "version": i.version,
         "contentVersion": i.content_version,
-        "canWrite": writable && i.parent_id.is_some(),
-        "canAdd": i.is_folder && writable,
+        "canWrite": i.perms.can_edit() && not_root,
+        "canAdd": i.is_folder && i.perms.can_add(),
+        "canDelete": i.perms.can_delete() && not_root,
+        "readOnly": i.perms.is_read_only(i.is_folder),
+        "locked": i.perms.is_locked(),
         "shared": i.shared,
     })
 }
@@ -1746,8 +1951,7 @@ pub unsafe extern "C" fn bd_open(data_dir: *const c_char) -> *mut BdHandle {
 pub unsafe extern "C" fn bd_close(handle: *mut BdHandle) {
     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         if !handle.is_null() {
-            let boxed = Box::from_raw(handle);
-            boxed.0.runtime.shutdown_background();
+            drop(Box::from_raw(handle));
         }
     }));
 }
@@ -1811,6 +2015,7 @@ mod tests {
             modified: None,
             package: false,
             shared: false,
+            checked_out_by: None,
         })
     }
 

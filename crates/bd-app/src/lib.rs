@@ -27,7 +27,9 @@ mod view;
 mod windows;
 
 use std::borrow::Cow;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
 use futures::channel::mpsc::{unbounded, UnboundedSender};
 use futures::StreamExt as _;
@@ -35,8 +37,9 @@ use gpui_kit::component::{Theme, ThemeMode, TitleBar};
 #[cfg(target_os = "macos")]
 use gpui_kit::KeyBinding;
 use gpui_kit::{
-    actions, px, size, AnyWindowHandle, App, AppContext as _, AssetSource, AsyncApp, Bounds, Entity, Global, Menu,
-    MenuItem, QuitMode, SharedString, Window, WindowBounds, WindowOptions,
+    actions, px, size, AnyWindowHandle, App, AppContext as _, AssetSource, AsyncApp, Bounds, Entity, Global,
+    GraphicalEnvironment, Menu, MenuItem, QuitMode, SharedString, TitlebarOptions, Window, WindowBounds, WindowOptions,
+    WindowingRequest,
 };
 use rust_i18n::t;
 
@@ -178,6 +181,10 @@ pub fn run_helper() -> bool {
 
 /// Was the app started by the system at sign-in (no window wanted)?
 pub fn started_in_background() -> bool {
+    #[cfg(all(target_os = "macos", feature = "mac-host"))]
+    if mac::is_ui_child() {
+        return false;
+    }
     let arg = std::env::args().any(|a| a == "--background");
     #[cfg(all(target_os = "macos", feature = "mac-host"))]
     {
@@ -209,38 +216,73 @@ pub fn send(command: Command) {
     }
 }
 
-/// GPUI Kit's icons, plus BetterDrive's own images (`bd/…`).
+/// BetterDrive's embedded images (`bd/…`) plus only the exact Lucide icons used
+/// by BetterDrive and its active `gpui-component` controls (avoiding embedding
+/// unused default icons).
 struct Assets;
 
-// Icons the window uses beyond the default set of GPUI Kit.
 gpui_kit::assets::icon_assets!(
-    ExtraIcons,
+    AppIcons,
     [
-        UserRound,
-        Timer,
-        Lock,
-        LockOpen,
-        Power,
-        SunMoon,
-        Languages,
         Activity,
-        ScrollText,
-        Trash,
-        Link,
-        HardDriveDownload,
+        ArrowDown,
+        ArrowUp,
+        Ban,
+        Check,
+        ChevronDown,
+        ChevronLeft,
+        ChevronRight,
+        CircleAlert,
+        CircleCheck,
+        CircleUser,
+        CircleX,
+        Close,
+        Copy,
+        Delete,
+        Ellipsis,
+        ExternalLink,
         File,
-        FileText,
-        FileSpreadsheet,
-        Presentation,
-        FileImage,
-        FileVideoCamera,
-        FileMusic,
         FileArchive,
         FileCode,
+        FileImage,
+        FileMusic,
+        FileSpreadsheet,
+        FileText,
+        FileVideoCamera,
+        Folder,
+        FolderInput,
+        FolderOpen,
+        Globe,
+        HardDrive,
+        HardDriveDownload,
+        Languages,
+        Link,
+        Loader,
+        Lock,
+        LockOpen,
+        Moon,
         Package,
-        ChevronRight,
-        ChevronDown,
-        SlidersHorizontal
+        Pause,
+        Play,
+        Plus,
+        Power,
+        Presentation,
+        RefreshCw,
+        Replace,
+        ScrollText,
+        Search,
+        Settings,
+        SlidersHorizontal,
+        Sun,
+        SunMoon,
+        Timer,
+        Trash,
+        TriangleAlert,
+        UserRound,
+        WindowClose,
+        WindowMaximize,
+        WindowMinimize,
+        WindowRestore
     ]
 );
 
@@ -249,25 +291,83 @@ impl AssetSource for Assets {
         match path {
             "bd/cloud.svg" => Ok(Some(Cow::Borrowed(include_bytes!("../assets/cloud.svg")))),
             "bd/app-icon.png" => Ok(Some(Cow::Borrowed(include_bytes!("../assets/app-icon.png")))),
+            "bd/wordmark-light.png" => Ok(Some(Cow::Borrowed(include_bytes!("../assets/wordmark-light.png")))),
+            "bd/wordmark-dark.png" => Ok(Some(Cow::Borrowed(include_bytes!("../assets/wordmark-dark.png")))),
+            "bd/wordmark-mono-light.png" => Ok(Some(Cow::Borrowed(include_bytes!("../assets/wordmark-mono-light.png")))),
+            "bd/wordmark-mono-dark.png" => Ok(Some(Cow::Borrowed(include_bytes!("../assets/wordmark-mono-dark.png")))),
             "bd/onedrive.png" => Ok(Some(Cow::Borrowed(include_bytes!("../assets/onedrive.png")))),
             "bd/sharepoint.png" => Ok(Some(Cow::Borrowed(include_bytes!("../assets/sharepoint.png")))),
-            _ => match ExtraIcons.load(path) {
-                Ok(Some(bytes)) => Ok(Some(bytes)),
-                _ => gpui_kit::assets::Assets.load(path),
-            },
+            _ => AppIcons.load(path),
         }
     }
     fn list(&self, path: &str) -> gpui_kit::Result<Vec<SharedString>> {
-        gpui_kit::assets::Assets.list(path)
+        AppIcons.list(path)
+    }
+}
+
+static WINDOW_OPEN: AtomicBool = AtomicBool::new(false);
+
+/// True while the main GPUI window is open on screen.
+pub(crate) fn is_window_open() -> bool {
+    WINDOW_OPEN.load(Ordering::Relaxed)
+}
+
+/// Asks the OS allocator / virtual memory manager to release freed heap pages back
+/// to the system after closing the window and detaching GPU resources.
+pub(crate) fn reclaim_os_memory() {
+    #[cfg(target_os = "macos")]
+    {
+        extern "C" {
+            fn malloc_zone_pressure_relief(zone: *mut libc::c_void, goal: libc::size_t) -> libc::size_t;
+        }
+        // SAFETY: Passing NULL reliefs all malloc zones; goal 0 relieves as much as possible.
+        unsafe {
+            let _ = malloc_zone_pressure_relief(std::ptr::null_mut(), 0);
+        }
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::ProcessStatus::K32EmptyWorkingSet;
+        use windows_sys::Win32::System::Threading::{GetCurrentProcess, SetProcessWorkingSetSize};
+        // SAFETY: Standard Win32 working-set trim for the current process handle.
+        unsafe {
+            let process = GetCurrentProcess();
+            let _ = SetProcessWorkingSetSize(process, usize::MAX, usize::MAX);
+            let _ = K32EmptyWorkingSet(process);
+        }
+    }
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        extern "C" {
+            fn malloc_trim(pad: libc::size_t) -> libc::c_int;
+        }
+        // SAFETY: Standard glibc heap trim releasing free arenas back to the OS.
+        unsafe {
+            let _ = malloc_trim(0);
+        }
     }
 }
 
 struct Shell {
     accounts: Entity<Accounts>,
     window: Option<AnyWindowHandle>,
+    ui_initialized: bool,
+    opening_window: bool,
+    cleanup_gen: u64,
 }
 
 impl Global for Shell {}
+
+fn ensure_ui_initialized(cx: &mut App) {
+    if cx.global::<Shell>().ui_initialized {
+        return;
+    }
+    theme::register_fonts(cx);
+    gpui_kit::init(cx);
+    gpui_kit::base::apply_system_reduce_motion(cx);
+    theme::apply_theme(cx);
+    cx.global_mut::<Shell>().ui_initialized = true;
+}
 
 pub(crate) fn refresh_app_menus(cx: &mut App) {
     cx.set_menus(vec![Menu::new("BetterDrive").items([
@@ -280,6 +380,9 @@ pub(crate) fn refresh_app_menus(cx: &mut App) {
 
 /// Applies the appearance choice: light, dark, or whatever the system uses now.
 pub(crate) fn apply_appearance(appearance: Appearance, window: Option<&mut Window>, cx: &mut App) {
+    if !cx.global::<Shell>().ui_initialized {
+        return;
+    }
     match appearance {
         Appearance::System => Theme::sync_system_appearance(window, cx),
         Appearance::Light => Theme::change(ThemeMode::Light, window, cx),
@@ -288,7 +391,8 @@ pub(crate) fn apply_appearance(appearance: Appearance, window: Option<&mut Windo
     theme::apply_theme(cx);
 }
 
-pub(crate) fn show_window(cx: &mut App) {
+fn open_main_window(cx: &mut App) {
+    ensure_ui_initialized(cx);
     gpui_kit::base::apply_system_reduce_motion(cx);
     let shell = cx.global::<Shell>();
     let accounts = shell.accounts.clone();
@@ -311,6 +415,11 @@ pub(crate) fn show_window(cx: &mut App) {
             return;
         }
     }
+    WINDOW_OPEN.store(true, Ordering::Relaxed);
+    let states = accounts.read(cx).list.clone();
+    for state in states {
+        state.update(cx, |state, cx| state.on_window_opened(cx));
+    }
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
             None,
@@ -318,6 +427,10 @@ pub(crate) fn show_window(cx: &mut App) {
             cx,
         ))),
         window_min_size: Some(size(px(680.), px(480.))),
+        titlebar: Some(TitlebarOptions {
+            title: Some("BetterDrive".into()),
+            ..TitleBar::title_bar_options()
+        }),
         ..TitleBar::window_options()
     };
     let opened = gpui_kit::open_window(options, cx, |window, cx| {
@@ -337,20 +450,73 @@ pub(crate) fn show_window(cx: &mut App) {
                 host.set_window_visible(true);
             }
         }
-        Err(e) => eprintln!("BetterDrive: cannot open the window: {e}"),
+        Err(e) => {
+            WINDOW_OPEN.store(false, Ordering::Relaxed);
+            eprintln!("BetterDrive: cannot open the window: {e}");
+        }
     }
+}
+
+pub(crate) fn show_window(cx: &mut App) {
+    let existing = {
+        let shell = cx.global_mut::<Shell>();
+        // Cancel any pending background teardown task if the user reopened quickly.
+        shell.cleanup_gen = shell.cleanup_gen.wrapping_add(1);
+        if shell.opening_window {
+            return;
+        }
+        shell.window.map(|w| (w, shell.accounts.clone()))
+    };
+    if let Some((window, accounts)) = existing {
+        let host = accounts.read(cx).first().read(cx).host.clone();
+        host.set_window_visible(true);
+        #[cfg(windows)]
+        {
+            if window.update(cx, |_, _, _| ()).is_ok() && windows::focus_existing_window() {
+                return;
+            }
+        }
+        #[cfg(not(windows))]
+        if window.update(cx, |_, window, _| window.activate_window()).is_ok() {
+            cx.activate(true);
+            return;
+        }
+    }
+
+    // Re-attach GPU / display server when waking up from headless tray mode.
+    if cx.graphical_environment().is_none() {
+        cx.global_mut::<Shell>().opening_window = true;
+        let env = GraphicalEnvironment::detect();
+        cx.spawn(async move |cx: &mut AsyncApp| {
+            let task = cx.update(|cx| cx.request_windowing(WindowingRequest::Windowed(env)));
+            if let Err(err) = task.await {
+                if !err.to_string().contains("already windowed") {
+                    eprintln!("BetterDrive: cannot re-attach graphical session: {err}");
+                }
+            }
+            cx.update(|cx| {
+                cx.global_mut::<Shell>().opening_window = false;
+                open_main_window(cx);
+            });
+        })
+        .detach();
+        return;
+    }
+
+    open_main_window(cx);
 }
 
 /// Runs the app; returns only when it quits. `demo`: sample state, no engine.
 pub fn run(host: Arc<dyn Host>, demo: bool) {
-    let app = gpui_kit::application().with_assets(Assets);
+    let start_hidden = !demo && started_in_background();
+    let mut app = gpui_kit::application().with_assets(Assets);
+    if start_hidden {
+        // Defer DirectX / Vulkan / Dock activation until the user opens the window.
+        app = app.with_windowing(WindowingRequest::Headless);
+    }
     // Click on the Dock icon while the window is closed.
     app.on_reopen(show_window);
     app.run(move |cx| {
-        theme::register_fonts(cx);
-        gpui_kit::init(cx);
-        gpui_kit::base::apply_system_reduce_motion(cx);
-        theme::apply_theme(cx);
         // Stay alive in the system tray / menu bar when the main window is closed;
         // `on_window_closed` below explicitly quits when `host.quit_on_close()` is true.
         cx.set_quit_mode(QuitMode::Explicit);
@@ -361,7 +527,13 @@ pub fn run(host: Arc<dyn Host>, demo: bool) {
                 Accounts::new(host.clone(), cx)
             }
         });
-        cx.set_global(Shell { accounts, window: None });
+        cx.set_global(Shell {
+            accounts,
+            window: None,
+            ui_initialized: false,
+            opening_window: false,
+            cleanup_gen: 0,
+        });
 
         let (sender, mut receiver) = unbounded();
         {
@@ -395,7 +567,11 @@ pub fn run(host: Arc<dyn Host>, demo: bool) {
         .detach();
 
         // App menu actions.
-        cx.on_action(|_: &Quit, cx| cx.quit());
+        let quitting = host.clone();
+        cx.on_action(move |_: &Quit, cx| {
+            quitting.request_quit_all();
+            cx.quit();
+        });
         cx.on_action(|_: &ShowMain, cx| show_window(cx));
         cx.on_action(|_: &RefreshAll, cx| {
             let states = cx.global::<Shell>().accounts.read(cx).list.clone();
@@ -410,12 +586,74 @@ pub fn run(host: Arc<dyn Host>, demo: bool) {
         let closing = host.clone();
         cx.on_window_closed(move |cx, _| {
             if cx.windows().is_empty() {
-                cx.global_mut::<Shell>().window = None;
+                WINDOW_OPEN.store(false, Ordering::Relaxed);
+                let gen = {
+                    let shell = cx.global_mut::<Shell>();
+                    shell.window = None;
+                    shell.cleanup_gen = shell.cleanup_gen.wrapping_add(1);
+                    shell.cleanup_gen
+                };
                 closing.set_window_visible(false);
-            }
-            // Asked each time: on Linux it depends on the desktop having a tray.
-            if closing.quit_on_close() && cx.windows().is_empty() {
-                cx.quit();
+                // Asked each time: on Linux it depends on the desktop having a tray.
+                if closing.quit_on_close() {
+                    cx.quit();
+                    return;
+                }
+                // Release GPU device/swapchain, UI-only caches, SQLite page caches, and
+                // freed allocator pages once the window finishes tearing down.
+                cx.spawn(async move |cx: &mut AsyncApp| {
+                    cx.background_executor().timer(Duration::from_millis(300)).await;
+                    let should_trim = cx.update(|cx| {
+                        cx.windows().is_empty()
+                            && !cx.global::<Shell>().opening_window
+                            && cx.global::<Shell>().cleanup_gen == gen
+                    });
+                    if !should_trim {
+                        return;
+                    }
+                    let bridges: Vec<Arc<bd_ffi::Bridge>> = cx.update(|cx| {
+                        let states = cx.global::<Shell>().accounts.read(cx).list.clone();
+                        let mut bridges = Vec::new();
+                        for state in states {
+                            state.update(cx, |s, _| {
+                                s.trim_for_background();
+                                if let Some(b) = s.bridge() {
+                                    bridges.push(b);
+                                }
+                            });
+                        }
+                        bridges
+                    });
+                    cx.background_spawn(async move {
+                        for bridge in bridges {
+                            bridge.shrink_memory();
+                        }
+                    })
+                    .await;
+                    let detach_task = cx.update(|cx| {
+                        if cx.windows().is_empty()
+                            && !cx.global::<Shell>().opening_window
+                            && cx.global::<Shell>().cleanup_gen == gen
+                        {
+                            Some(cx.request_windowing(WindowingRequest::Headless))
+                        } else {
+                            None
+                        }
+                    });
+                    if let Some(task) = detach_task {
+                        let _ = task.await;
+                    }
+                    cx.background_executor().timer(Duration::from_millis(100)).await;
+                    let still_hidden = cx.update(|cx| {
+                        cx.windows().is_empty()
+                            && !cx.global::<Shell>().opening_window
+                            && cx.global::<Shell>().cleanup_gen == gen
+                    });
+                    if still_hidden {
+                        reclaim_os_memory();
+                    }
+                })
+                .detach();
             }
         })
         .detach();
@@ -438,8 +676,33 @@ pub fn run(host: Arc<dyn Host>, demo: bool) {
         {
             host.take_sync_links();
         }
-        if !started_in_background() {
+        if !start_hidden {
             show_window(cx);
+        } else {
+            // Trim any one-shot startup allocations (SQLite migrations, settings load).
+            cx.spawn(async move |cx: &mut AsyncApp| {
+                cx.background_executor().timer(Duration::from_secs(2)).await;
+                let still_hidden = cx.update(|cx| cx.windows().is_empty() && !cx.global::<Shell>().opening_window);
+                if still_hidden {
+                    let bridges: Vec<Arc<bd_ffi::Bridge>> = cx.update(|cx| {
+                        cx.global::<Shell>()
+                            .accounts
+                            .read(cx)
+                            .list
+                            .iter()
+                            .filter_map(|s| s.read(cx).bridge())
+                            .collect()
+                    });
+                    cx.background_spawn(async move {
+                        for bridge in bridges {
+                            bridge.shrink_memory();
+                        }
+                    })
+                    .await;
+                    reclaim_os_memory();
+                }
+            })
+            .detach();
         }
         take_link(cx);
     });

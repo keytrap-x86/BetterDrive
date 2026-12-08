@@ -126,6 +126,9 @@ pub struct OfficeFileProps {
     /// Account/user CID GUID string.
     #[serde(default)]
     pub cid: String,
+    /// True when the signed-in user does not have edit permission (or the file is locked).
+    #[serde(default)]
+    pub read_only: bool,
 }
 
 impl OfficeFileProps {
@@ -161,7 +164,8 @@ pub struct RootConfig {
     /// Root cloud namespace URL ending with `/` (written to `UrlNamespace`).
     /// - Business: `https://<tenant>-my.sharepoint.com/personal/<user>/Documents/`
     /// - SharePoint library: `https://<tenant>.sharepoint.com/sites/<site>/<library>/`
-    /// - Personal: `https://d.docs.live.net/<cid>/`
+    /// - Personal (ODSP-migrated): `https://my.microsoftpersonalcontent.com/personal/<cid>/Documents/`
+    /// - Personal (legacy fallback): `https://d.docs.live.net/<16-hex-cid>/`
     pub url_namespace: Option<String>,
     /// Parent SharePoint site URL (written to `WebUrl` for `mysite` / `teamsite`).
     pub web_url: Option<String>,
@@ -224,14 +228,24 @@ impl RootConfig {
                 None,
             )
         } else if account_kind == AccountKind::Personal {
-            let cid_val = (!drive_remote_id.is_empty()).then(|| drive_remote_id.to_ascii_lowercase());
-            let ns = cid_val.as_deref().map(|c| format!("https://d.docs.live.net/{c}/"));
-            (
-                "personal".to_owned(),
-                ns.clone(),
-                ns,
-                cid_val,
-            )
+            let cid_val = (!drive_remote_id.is_empty()).then(|| normalize_personal_cid(&drive_remote_id));
+            // Modern Personal OneDrive accounts migrated to SharePoint Personal Content return a
+            // real ODSP Cobalt namespace in Graph `drive.webUrl` (e.g.
+            // `https://my.microsoftpersonalcontent.com/personal/<cid>/Documents`).
+            // Using legacy `https://d.docs.live.net/<cid>/` on those accounts triggers a broken
+            // NTLM credential prompt in desktop Office, so prefer the ODSP `webUrl` whenever
+            // present and fall back to `d.docs.live.net` only for legacy unmigrated accounts.
+            let (ns, site_url) = match personal_content_namespace(raw_drive_web_url.as_deref()) {
+                Some(content_ns) => {
+                    let parent = parent_site_url(&content_ns);
+                    (Some(content_ns), parent)
+                }
+                None => {
+                    let legacy = cid_val.as_deref().map(|c| format!("https://d.docs.live.net/{c}/"));
+                    (legacy.clone(), legacy)
+                }
+            };
+            ("personal".to_owned(), ns, site_url, cid_val)
         } else {
             let ns = raw_drive_web_url
                 .as_deref()
@@ -271,16 +285,43 @@ impl RootConfig {
 }
 
 fn drive_remote_id_from_store(store: &Store, drive_id: i64) -> Option<String> {
-    store
-        .list_drives()
-        .ok()?
-        .into_iter()
-        .find(|d| d.drive_id == drive_id)
-        .and_then(|_| {
-            // `Store` keeps `drives.remote_id`; read via `remote_root` prefix for Personal (`<CID>!...`).
-            let root = store.remote_root(drive_id).ok().flatten()?;
-            root.split_once('!').map(|(cid, _)| cid.to_owned())
-        })
+    if let Ok(Some(remote_id)) = store.drive_remote_id(drive_id) {
+        return Some(remote_id);
+    }
+    let root = store.remote_root(drive_id).ok().flatten()?;
+    root.split_once('!').map(|(cid, _)| cid.to_owned())
+}
+
+/// Normalizes a Personal OneDrive CID to lowercase hex, zero-padding short hex CIDs
+/// (1–15 hex chars when Graph omits leading zeros) to the 16-char form expected by `d.docs.live.net`.
+fn normalize_personal_cid(raw: &str) -> String {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    if !trimmed.is_empty() && trimmed.len() < 16 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        format!("{trimmed:0>16}")
+    } else {
+        trimmed
+    }
+}
+
+/// Extracts a direct ODSP/SharePoint document namespace from a Personal OneDrive drive's `webUrl`
+/// (e.g. `https://my.microsoftpersonalcontent.com/personal/<cid>/Documents` -> `...Documents/`),
+/// ignoring web-portal URLs (`onedrive.live.com`, `1drv.ms`, or query-string URLs).
+fn personal_content_namespace(raw_web_url: Option<&str>) -> Option<String> {
+    let raw = raw_web_url?.trim();
+    let rest = raw.strip_prefix("https://")?;
+    if rest.contains('?') || rest.contains('#') {
+        return None;
+    }
+    let (host, path) = rest.split_once('/')?;
+    if host.is_empty()
+        || path.trim_matches('/').is_empty()
+        || host.eq_ignore_ascii_case("onedrive.live.com")
+        || host.eq_ignore_ascii_case("1drv.ms")
+    {
+        return None;
+    }
+    let ns = normalize_url_namespace(raw);
+    (!ns.is_empty()).then_some(ns)
 }
 
 /// Decodes percent-encoding (e.g. `Documents%20partages` → `Documents partages`) and
@@ -624,6 +665,17 @@ pub fn build_office_open_uri(remote_url: &str, name: &str) -> Option<String> {
     Some(format!("{scheme}:ofe|u|{encoded}"))
 }
 
+/// Builds a read-only Office URI (`ms-word:ofv|u|https://...`) for files where the
+/// signed-in user only has View/Read permission (or the file is checked out/locked).
+pub fn build_office_view_uri(remote_url: &str, name: &str) -> Option<String> {
+    let scheme = office_uri_scheme(name)?;
+    if !remote_url.starts_with("https://") {
+        return None;
+    }
+    let encoded = percent_encode_url_path(remote_url);
+    Some(format!("{scheme}:ofv|u|{encoded}"))
+}
+
 fn percent_encode_url_path(url: &str) -> String {
     let Some((scheme_rest, path)) = url.split_once("://").and_then(|(s, r)| {
         r.find('/').map(|idx| (format!("{s}://{}", &r[..idx]), &r[idx..]))
@@ -651,6 +703,18 @@ fn percent_encode_url_path(url: &str) -> String {
         }
     }
     out
+}
+
+/// Lightweight offline metadata for launching a synced Office file via `ms-word:` /
+/// `ms-excel:` / `ms-powerpoint:` URI schemes without requiring a non-null `quickXorHash`
+/// when Cloud Files already guarantees the placeholder is in sync.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OfficeOpenTarget {
+    pub remote_uri: String,
+    pub file_size: u64,
+    /// Base64 `QuickXorHash` from SQLite, if Graph populated it.
+    pub quick_xor_hash_b64: Option<String>,
+    pub read_only: bool,
 }
 
 /// Shared, thread-safe Office integration engine used by platform adapters.
@@ -779,6 +843,63 @@ impl OfficeCore {
         Ok(())
     }
 
+    /// Resolves the cloud URI target for `local_path` purely from local SQLite + root config
+    /// without failing when `items.remote_hash` (`quickXorHash`) is `NULL` (e.g. Personal OneDrive
+    /// before async hash indexing). Strictly zero network I/O.
+    pub fn open_target_for_path(&self, local_path: &Path) -> Result<Option<OfficeOpenTarget>, OfficeError> {
+        let Some((root, rel_segments)) = self.match_root(local_path) else {
+            return Ok(None);
+        };
+        if rel_segments.is_empty() {
+            return Ok(None);
+        }
+        let Some(last) = rel_segments.last() else {
+            return Ok(None);
+        };
+        if is_office_temp_file(last) {
+            return Ok(None);
+        }
+        let db_path = root.data_dir.join("state.db");
+        if !db_path.is_file() {
+            return Ok(None);
+        }
+        let store = Store::open(&db_path)?;
+        let Some(drive_id) = resolve_drive_id(&store)? else {
+            return Ok(None);
+        };
+        let Some(mut current_id) = store.remote_root(drive_id)? else {
+            return Ok(None);
+        };
+        let mut found: Option<RemoteRow> = None;
+        for segment in &rel_segments {
+            match store.remote_child(drive_id, &current_id, segment)? {
+                Some(child) if !child.deleted && !child.package => {
+                    current_id = child.id.clone();
+                    found = Some(child);
+                }
+                _ => return Ok(None),
+            }
+        }
+        let Some(row) = found else {
+            return Ok(None);
+        };
+        if row.is_folder || row.deleted || row.package {
+            return Ok(None);
+        }
+        let rel_path = rel_segments.join("/");
+        let Some(remote_uri) = build_remote_uri(&root, &row, &rel_path) else {
+            return Ok(None);
+        };
+        let read_only = row.read_only || row.perms.is_read_only(false);
+        let quick_xor_hash_b64 = row.hash.filter(|h| !h.is_empty());
+        Ok(Some(OfficeOpenTarget {
+            remote_uri,
+            file_size: row.size,
+            quick_xor_hash_b64,
+            read_only,
+        }))
+    }
+
     /// Resolves Office properties for `local_path` purely from local SQLite + sidecar hash store.
     /// Strictly zero network I/O.
     pub fn props_for_path(&self, local_path: &Path) -> Result<Option<OfficeFileProps>, OfficeError> {
@@ -905,7 +1026,8 @@ impl OfficeCore {
         };
         let file_identifier = extract_file_identifier(row);
         let etag_version = extract_etag_version(row.etag.as_deref());
-        let supports_coauth = !row.read_only && is_coauth_supported_filename(&row.name);
+        let read_only = row.read_only || row.perms.is_read_only(false);
+        let supports_coauth = !read_only && is_coauth_supported_filename(&row.name);
         let session_id = self.next_session_id();
         let (local_path_str, file_size, last_write_filetime) = match local_path {
             Some(p) => {
@@ -946,6 +1068,7 @@ impl OfficeCore {
             library_type: root.library_type.clone(),
             etag_version,
             cid,
+            read_only,
         };
         Ok(props.is_ready_for_windows().then_some(props))
     }
@@ -1135,6 +1258,7 @@ mod tests {
                         modified: None,
                         package: false,
                         shared: false,
+                        checked_out_by: None,
                     }),
                     RemoteChange::Upsert(RemoteItem {
                         id: "BUREAU".into(),
@@ -1148,6 +1272,7 @@ mod tests {
                         modified: None,
                         package: false,
                         shared: false,
+                        checked_out_by: None,
                     }),
                     RemoteChange::Upsert(RemoteItem {
                         id: "CONGES".into(),
@@ -1161,6 +1286,7 @@ mod tests {
                         modified: None,
                         package: false,
                         shared: false,
+                        checked_out_by: None,
                     }),
                     RemoteChange::Upsert(RemoteItem {
                         id: "FILE1".into(),
@@ -1174,6 +1300,7 @@ mod tests {
                         modified: Some("2026-12-08T08:00:00Z".into()),
                         package: false,
                         shared: false,
+                        checked_out_by: None,
                     }),
                 ],
                 None,
@@ -1272,7 +1399,7 @@ mod tests {
         );
         assert_eq!(cfg.web_url.as_deref(), Some("https://contoso.sharepoint.com/sites/Team"));
 
-        // Personal OneDrive
+        // Personal OneDrive (legacy without ODSP webUrl -> falls back to d.docs.live.net)
         let pdir = tempfile::tempdir().unwrap();
         let pstore = Store::open(&pdir.path().join("state.db")).unwrap();
         let pacc = pstore
@@ -1294,6 +1421,50 @@ mod tests {
         assert_eq!(
             pcfg.url_namespace.as_deref(),
             Some("https://d.docs.live.net/8f3a12b4c5d6e7f8/")
+        );
+
+        // Personal OneDrive (modern ODSP-migrated with my.microsoftpersonalcontent.com webUrl)
+        let mdir = tempfile::tempdir().unwrap();
+        let mstore = Store::open(&mdir.path().join("state.db")).unwrap();
+        let macc = mstore
+            .upsert_account(AccountKind::Personal, None, "alex@example.com")
+            .unwrap();
+        mstore.upsert_drive(macc, "0123456789ABCDEF").unwrap();
+        std::fs::write(
+            mdir.path().join(crate::ACCOUNT_FILE),
+            serde_json::json!({
+                "driveId": "0123456789ABCDEF",
+                "driveType": "personal",
+                "webUrl": "https://my.microsoftpersonalcontent.com/personal/0123456789abcdef/Documents",
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let mcfg = RootConfig::from_data_dir(mdir.path(), mdir.path().join("mount")).unwrap();
+        assert_eq!(mcfg.library_type, "personal");
+        assert_eq!(mcfg.cid.as_deref(), Some("0123456789abcdef"));
+        assert_eq!(
+            mcfg.url_namespace.as_deref(),
+            Some("https://my.microsoftpersonalcontent.com/personal/0123456789abcdef/Documents/")
+        );
+        assert_eq!(
+            mcfg.web_url.as_deref(),
+            Some("https://my.microsoftpersonalcontent.com/personal/0123456789abcdef")
+        );
+
+        // Personal OneDrive without account.json (upgraded install) reads drives.remote_id
+        // directly from SQLite and zero-pads short hex CIDs to 16 chars.
+        let udir = tempfile::tempdir().unwrap();
+        let ustore = Store::open(&udir.path().join("state.db")).unwrap();
+        let uacc = ustore
+            .upsert_account(AccountKind::Personal, None, "legacy@outlook.com")
+            .unwrap();
+        ustore.upsert_drive(uacc, "1234567890abcde").unwrap();
+        let ucfg = RootConfig::from_data_dir(udir.path(), udir.path().join("mount")).unwrap();
+        assert_eq!(ucfg.cid.as_deref(), Some("01234567890abcde"));
+        assert_eq!(
+            ucfg.url_namespace.as_deref(),
+            Some("https://d.docs.live.net/01234567890abcde/")
         );
     }
 
@@ -1339,6 +1510,14 @@ mod tests {
             Some("ms-excel:ofe|u|https://contoso.sharepoint.com/sites/Team/Documents%20partages/Cong%C3%A9s.xlsx"),
         );
         assert_eq!(build_office_open_uri("http://insecure/a.docx", "a.docx"), None);
+        assert_eq!(
+            build_office_view_uri(
+                "https://contoso.sharepoint.com/sites/Team/Documents%20partages/Policy Guide.docx",
+                "Policy Guide.docx",
+            )
+            .as_deref(),
+            Some("ms-word:ofv|u|https://contoso.sharepoint.com/sites/Team/Documents%20partages/Policy%20Guide.docx"),
+        );
     }
 
     #[test]

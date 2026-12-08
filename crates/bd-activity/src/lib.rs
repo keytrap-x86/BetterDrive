@@ -752,6 +752,34 @@ pub fn snapshot() -> Snapshot {
     }
 }
 
+/// Lightweight snapshot of only currently running tasks and active waits — skips
+/// reloading the on-disk journal and avoids cloning up to `RECENT` history items.
+/// Used while the main window is closed in the system tray / menu bar.
+pub fn live_snapshot() -> Snapshot {
+    let mut state = state();
+    state.settle();
+    let now_inst = Instant::now();
+    Snapshot {
+        running: state
+            .tasks
+            .iter()
+            .map(|task| Running {
+                id: task.id,
+                account: task.account.clone(),
+                kind: task.kind,
+                what: task.what.clone(),
+                done: task.done,
+                total: task.total,
+                seconds: now_inst.saturating_duration_since(task.began).as_secs(),
+            })
+            .collect(),
+        waiting: state
+            .waiting
+            .map(|(why, until)| (why, until.saturating_duration_since(now_inst).as_secs().max(1))),
+        recent: Vec::new(),
+    }
+}
+
 /// Empties the journal.
 pub fn clear() {
     let mut state = state();

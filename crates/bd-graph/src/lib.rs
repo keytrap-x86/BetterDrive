@@ -6,12 +6,14 @@ mod http;
 pub mod limits;
 mod memory;
 mod readonly;
+pub mod sharepoint;
 mod wire;
 
 pub use fake::FakeDrive;
 pub use http::{AccountInfo, DriveInfo, GraphClient, ItemWebActions, GRAPH_BASE};
 pub use memory::{MemoryDrive, ROOT_ID as MEMORY_ROOT_ID};
 pub use readonly::ReadOnly;
+pub use sharepoint::{sharepoint_scope_for_url, SharePointClient, SharePointListMeta, SharePointPermsPage};
 pub use wire::parse_delta_page;
 
 use async_trait::async_trait;

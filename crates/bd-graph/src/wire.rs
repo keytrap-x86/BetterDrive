@@ -37,6 +37,29 @@ struct WireItem {
     package: Option<serde::de::IgnoredAny>,
     /// Present when the item is shared with others.
     shared: Option<serde::de::IgnoredAny>,
+    /// SharePoint publication / check-out state (`level: "checkout"`, `checkedOutBy`).
+    publication: Option<WirePublication>,
+}
+
+#[derive(Deserialize)]
+struct WirePublication {
+    #[serde(default)]
+    level: Option<String>,
+    #[serde(rename = "checkedOutBy")]
+    checked_out_by: Option<WireIdentitySet>,
+}
+
+#[derive(Deserialize)]
+struct WireIdentitySet {
+    user: Option<WireUserIdentity>,
+}
+
+#[derive(Deserialize)]
+struct WireUserIdentity {
+    email: Option<String>,
+    id: Option<String>,
+    #[serde(rename = "displayName")]
+    display_name: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -57,6 +80,20 @@ struct WireHashes {
 
 fn to_item(it: WireItem) -> RemoteItem {
     let is_root = it.root.is_some();
+    let checked_out_by = it.publication.and_then(|p| {
+        if p.level.as_deref().is_some_and(|l| l.eq_ignore_ascii_case("checkout")) {
+            let who = p.checked_out_by.and_then(|set| set.user).and_then(|u| {
+                u.email
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| u.id.filter(|s| !s.is_empty()))
+                    .or_else(|| u.display_name.filter(|s| !s.is_empty()))
+            });
+            // Even if Graph omits checkedOutBy details, preserve a sentinel so checkout state is known.
+            Some(who.unwrap_or_else(|| "checked_out".to_owned()))
+        } else {
+            None
+        }
+    });
     RemoteItem {
         // The root has no parent in our tree, even if Graph gives one.
         parent_id: if is_root { None } else { it.parent.and_then(|p| p.id) },
@@ -69,6 +106,7 @@ fn to_item(it: WireItem) -> RemoteItem {
         modified: it.modified,
         package: it.package.is_some(),
         shared: it.shared.is_some(),
+        checked_out_by,
         id: it.id,
     }
 }
@@ -159,6 +197,25 @@ mod tests {
         }
         match &page.changes[1] {
             RemoteChange::Upsert(p) => assert!(!p.shared),
+            _ => panic!(),
+        }
+    }
+
+    #[test]
+    fn parses_publication_checkout_facet() {
+        let body = br#"{
+          "value": [
+            {"id":"C1","name":"locked.docx","file":{},"publication":{"level":"checkout","checkedOutBy":{"user":{"email":"bob@contoso.com","displayName":"Bob"}}},"parentReference":{"id":"R"}},
+            {"id":"C2","name":"published.docx","file":{},"publication":{"level":"published"},"parentReference":{"id":"R"}}
+          ]
+        }"#;
+        let page = parse_delta_page(body).unwrap();
+        match &page.changes[0] {
+            RemoteChange::Upsert(c1) => assert_eq!(c1.checked_out_by.as_deref(), Some("bob@contoso.com")),
+            _ => panic!(),
+        }
+        match &page.changes[1] {
+            RemoteChange::Upsert(c2) => assert_eq!(c2.checked_out_by, None),
             _ => panic!(),
         }
     }
