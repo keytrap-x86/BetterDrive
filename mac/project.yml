@@ -26,8 +26,8 @@ settings:
       BD_DISPLAY_NAME: BetterDrive
   base:
     SWIFT_VERSION: "5.0"
-    MARKETING_VERSION: "0.3.21"
-    CURRENT_PROJECT_VERSION: "33"
+    MARKETING_VERSION: "0.3.22"
+    CURRENT_PROJECT_VERSION: "34"
     ENABLE_HARDENED_RUNTIME: YES
     # The Rust engine, built as a static library by build-rust.sh.
     SWIFT_OBJC_BRIDGING_HEADER: Shared/Bridging.h

@@ -3,6 +3,12 @@
 What changed in each version of BetterDrive. The release notes on GitHub are
 taken from this file.
 
+## [0.3.22]
+
+### Fixed
+- **Fix OneDrive CoAuth handshake echo bug**:
+  - `{5B72E028-5CD4-4425-BD1D-8CA8B6E720D3}, 1` is a bidirectional handshake key (Office sends `excel.exe`/`winword.exe` in `SaveProperties` and expects `onedrive.exe` capability JSON back from `RetrieveProperties`). Stops caching Office's incoming client JSON over our server handshake while still persisting Office's `ClockPrefix`/`ChecksumHash` (`pid=3`) and version blobs.
+
 ## [0.3.21]
 
 ### Fixed

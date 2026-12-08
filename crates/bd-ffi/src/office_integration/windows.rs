@@ -851,6 +851,10 @@ const PKEY_OD_PROTOCOL_FLAG: PROPERTYKEY = PROPERTYKEY {
     fmtid: FMTID_OD_HANDSHAKE,
     pid: 2,
 };
+const PKEY_OD_CLOCK_JSON: PROPERTYKEY = PROPERTYKEY {
+    fmtid: FMTID_OD_HANDSHAKE,
+    pid: 3,
+};
 const PKEY_OD_HASH_AUX_1: PROPERTYKEY = PROPERTYKEY {
     fmtid: GUID::from_u128(0xA8D2AC82_B4D2_4D60_98A8_AC9B00FBD6FC),
     pid: 1,
@@ -1379,7 +1383,13 @@ unsafe extern "system" fn ph_save_properties(this: *mut c_void, store: *mut c_vo
         if (ps_vtbl.get_value)(store, &pkey, &mut pv) >= 0 {
             if let Some(saved) = SavedProp::from_propvariant(&pv) {
                 logged.push(format!("({},{}={})", pkey.fmtid.format(), pkey.pid, saved.describe()));
-                if !matches!(saved, SavedProp::Empty) {
+                // Only cache round-trip metadata properties (never overwrite the bidirectional
+                // `PKEY_OD_APP_INFO_JSON` handshake where Office sends `excel.exe`/`winword.exe`
+                // and expects back `onedrive.exe` capabilities on `RetrieveProperties`).
+                let should_cache = pkey == PKEY_OD_CLOCK_JSON
+                    || pkey == PKEY_FILE_VERSION_BLOB
+                    || pkey == PKEY_OD_FILE_GUID_VER;
+                if should_cache && !matches!(saved, SavedProp::Empty) {
                     entry.insert(pkey, saved);
                 }
             } else {
