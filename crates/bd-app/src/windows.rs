@@ -159,8 +159,9 @@ thread_local! {
 }
 
 fn tray_icon_image() -> Option<Icon> {
-    // The executable's own icon; a plain image when it was built without one.
-    Icon::from_resource(1, Some((32, 32)))
+    // Cloud-only transparent icon (resource ID 8) optimized for Windows notification area;
+    // falls back to embedded 32x32 RGBA when built without Win32 resources.
+    Icon::from_resource(8, Some((32, 32)))
         .or_else(|_| Icon::from_rgba(include_bytes!("../windows/tray-32.rgba").to_vec(), 32, 32))
         .ok()
 }
@@ -278,7 +279,7 @@ impl WindowsHost {
         }
         let trouble = self.trouble.clone();
         let icon = std::env::current_exe()
-            .map(|exe| format!("{},0", exe.display()))
+            .map(|exe| format!("{},-8", exe.display()))
             .unwrap_or_else(|_| r"%SystemRoot%\system32\imageres.dll,-1043".into());
         let started = Engine::start(Config {
             data_dir: self.data_dir.clone(),

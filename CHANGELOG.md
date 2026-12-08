@@ -3,6 +3,20 @@
 What changed in each version of BetterDrive. The release notes on GitHub are
 taken from this file.
 
+## [0.3.26]
+
+### Changed
+- **Updated macOS Finder sidebar & menu bar cloud symbol**:
+  - Replaced the legacy `>>` chevron cloud in `bdsymbol.svg`, `MenuIcon.svg`, `MenuIconAlert.svg`, and `cloud.svg` with the new Horizon Dusk three-lobe overlapping cloud silhouette so the Finder sidebar and macOS menu bar match the new brand icon.
+- **Dedicated transparent cloud-only icon for Windows Explorer & system tray**:
+  - Added an 8-resolution transparent cloud-only `BetterDriveCloud.ico` (`16`–`256` px, resource ID `-8`) and updated `tray-32.rgba`, optically tuned for crisp small-size legibility on both light and dark Windows Explorer navigation panes, context submenus, and Windows/Linux system trays without a background tile.
+- **Faster GitHub Actions release builds**:
+  - Runs Windows x64 and Windows ARM64 builds in parallel on release tags and increases release `codegen-units` from `1` to `4` (keeping `lto = "thin"`).
+
+### Fixed
+- **French & narrow-window storage strip overlap**:
+  - Replaced the verbose online-only sentence in the local storage value slot with compact `0 o` / `0 B` + a truncated `· En ligne` / `· Online-only` hint, added proper truncation/overflow clamping across both halves, and stacked the Cloud/Local strip vertically on narrow windows.
+
 ## [0.3.25]
 
 ### Added

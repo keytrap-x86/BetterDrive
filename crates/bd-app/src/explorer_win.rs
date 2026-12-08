@@ -51,7 +51,7 @@ const CLASSES: [&str; 2] = ["*", "Directory"];
 struct Verb {
     key: &'static str,
     flag: &'static str,
-    /// Negative Win32 resource ID embedded in the executable by `build.rs` (`0` = app icon).
+    /// Negative Win32 resource ID embedded in the executable by `build.rs` (`-8` = cloud-only icon).
     icon_id: i32,
     /// Version history applies to files, not folders.
     files_only: bool,
@@ -65,7 +65,7 @@ const VERBS: [Verb; 6] = [
     Verb {
         key: "BetterDrive.0.OpenOffice",
         flag: OPEN_OFFICE_FLAG,
-        icon_id: 0,
+        icon_id: -8,
         files_only: true,
         office_only: true,
     },
@@ -253,7 +253,7 @@ pub fn refresh() {
             continue;
         };
         let _ = parent.set_value("MUIVerb", &"BetterDrive");
-        let _ = parent.set_value("Icon", &format!("{exe},0"));
+        let _ = parent.set_value("Icon", &format!("{exe},-8"));
         // Empty `SubCommands` tells Explorer to populate this cascading submenu from `.\shell\*`.
         let _ = parent.set_value("SubCommands", &"");
         let _ = parent.set_value("AppliesTo", &inside);
@@ -341,7 +341,7 @@ fn register_office_double_click(exe: &str, inside_applies_to: &str, label: &str)
             continue;
         };
         let _ = verb_key.set_value("MUIVerb", &label);
-        let _ = verb_key.set_value("Icon", &format!("{exe},0"));
+        let _ = verb_key.set_value("Icon", &format!("{exe},-8"));
         let _ = verb_key.set_value("AppliesTo", &inside_applies_to);
         if let Ok((cmd_key, _)) = verb_key.create_subkey("command") {
             let _ = cmd_key.set_value("", &format!(r#""{exe}" {OPEN_OFFICE_SMART_FLAG} "%1""#));
