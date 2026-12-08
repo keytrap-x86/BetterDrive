@@ -28,6 +28,49 @@
     <string>$(BD_APP_GROUP)</string>
     <key>NSExtension</key>
     <dict>
+        <key>NSExtensionFileProviderActions</key>
+        <array>
+            <dict>
+                <key>NSExtensionFileProviderActionIdentifier</key>
+                <string>io.github.keytrap-x86.betterdrive.action.share</string>
+                <key>NSExtensionFileProviderActionName</key>
+                <string>Share</string>
+                <key>NSExtensionFileProviderActionActivationRule</key>
+                <string>fileproviderItems.@count == 1 AND SUBQUERY(fileproviderItems, $item, $item.userInfo.isItem == YES).@count == 1</string>
+            </dict>
+            <dict>
+                <key>NSExtensionFileProviderActionIdentifier</key>
+                <string>io.github.keytrap-x86.betterdrive.action.copyLink</string>
+                <key>NSExtensionFileProviderActionName</key>
+                <string>Copy link</string>
+                <key>NSExtensionFileProviderActionActivationRule</key>
+                <string>fileproviderItems.@count == 1 AND SUBQUERY(fileproviderItems, $item, $item.userInfo.isItem == YES).@count == 1</string>
+            </dict>
+            <dict>
+                <key>NSExtensionFileProviderActionIdentifier</key>
+                <string>io.github.keytrap-x86.betterdrive.action.manageAccess</string>
+                <key>NSExtensionFileProviderActionName</key>
+                <string>Manage access</string>
+                <key>NSExtensionFileProviderActionActivationRule</key>
+                <string>fileproviderItems.@count == 1 AND SUBQUERY(fileproviderItems, $item, $item.userInfo.isItem == YES).@count == 1</string>
+            </dict>
+            <dict>
+                <key>NSExtensionFileProviderActionIdentifier</key>
+                <string>io.github.keytrap-x86.betterdrive.action.viewOnline</string>
+                <key>NSExtensionFileProviderActionName</key>
+                <string>View online</string>
+                <key>NSExtensionFileProviderActionActivationRule</key>
+                <string>fileproviderItems.@count == 1 AND SUBQUERY(fileproviderItems, $item, $item.userInfo.isItem == YES).@count == 1</string>
+            </dict>
+            <dict>
+                <key>NSExtensionFileProviderActionIdentifier</key>
+                <string>io.github.keytrap-x86.betterdrive.action.versionHistory</string>
+                <key>NSExtensionFileProviderActionName</key>
+                <string>Version history</string>
+                <key>NSExtensionFileProviderActionActivationRule</key>
+                <string>fileproviderItems.@count == 1 AND SUBQUERY(fileproviderItems, $item, $item.userInfo.isFile == YES).@count == 1</string>
+            </dict>
+        </array>
         <key>NSExtensionFileProviderDocumentGroup</key>
         <string>$(BD_APP_GROUP)</string>
         <key>NSExtensionFileProviderSupportsEnumeration</key>

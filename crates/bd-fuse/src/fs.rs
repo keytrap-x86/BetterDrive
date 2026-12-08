@@ -239,6 +239,7 @@ impl Shared {
                 size: 0,
                 modified: None,
                 version: String::new(),
+                shared: false,
             }),
             parent_id: String::new(),
             lookups: 1,

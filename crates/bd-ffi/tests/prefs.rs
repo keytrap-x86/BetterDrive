@@ -19,6 +19,7 @@ fn item(id: &str, parent: Option<&str>, name: &str, folder: bool) -> RemoteChang
         quick_xor_hash: None,
         modified: None,
         package: false,
+        shared: false,
     })
 }
 

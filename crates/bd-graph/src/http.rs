@@ -32,7 +32,16 @@ const MAX_BACKOFF: Duration = Duration::from_secs(300);
 const MAX_CONCURRENT_REQUESTS: usize = 6;
 
 const DELTA_SELECT: &str =
-    "id,name,size,eTag,cTag,lastModifiedDateTime,parentReference,folder,file,package,deleted,root";
+    "id,name,size,eTag,cTag,lastModifiedDateTime,parentReference,folder,file,package,deleted,root,shared";
+
+/// Native OneDrive / SharePoint browser action URLs for an item.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ItemWebActions {
+    pub view_online: String,
+    pub share: String,
+    pub manage_access: String,
+    pub version_history: String,
+}
 
 #[derive(Debug, Clone)]
 pub struct DriveInfo {
@@ -487,16 +496,18 @@ impl GraphClient {
 
     /// The address of an item on the OneDrive website.
     pub async fn web_url(&self, id: &str) -> Result<String> {
-        let body = self.get(&format!("{}?$select=webUrl", self.item_url(id))).await?;
+        Ok(self.item_web_actions(id).await?.view_online)
+    }
+
+    /// Native OneDrive / SharePoint URLs for View online, Share, Manage access,
+    /// and Version history. Uses `sharepointIds` for SharePoint / OneDrive for
+    /// Business dialogs and falls back to `webUrl` for Personal OneDrive.
+    pub async fn item_web_actions(&self, id: &str) -> Result<ItemWebActions> {
+        let body = self
+            .get(&format!("{}?$select=id,webUrl,sharepointIds", self.item_url(id)))
+            .await?;
         let v: serde_json::Value = serde_json::from_slice(&body)?;
-        v["webUrl"]
-            .as_str()
-            .filter(|u| !u.is_empty())
-            .map(str::to_owned)
-            .ok_or_else(|| GraphError::Status {
-                status: 502,
-                body: "missing webUrl in Graph response".into(),
-            })
+        parse_item_web_actions(&v)
     }
 
     /// A link that lets others view an item, never change it. OneDrive
@@ -908,5 +919,90 @@ impl DeltaSource for GraphClient {
         };
         let body = self.get(url).await?;
         Ok(parse_delta_page(&body)?)
+    }
+}
+
+fn parse_item_web_actions(v: &serde_json::Value) -> Result<ItemWebActions> {
+    let view_online = v["webUrl"]
+        .as_str()
+        .filter(|u| !u.is_empty())
+        .map(str::to_owned)
+        .ok_or_else(|| GraphError::Status {
+            status: 502,
+            body: "missing webUrl in Graph response".into(),
+        })?;
+    let sp = &v["sharepointIds"];
+    let site = sp["siteUrl"].as_str().unwrap_or_default().trim_end_matches('/');
+    let list = sp["listId"]
+        .as_str()
+        .unwrap_or_default()
+        .trim_matches(|c| c == '{' || c == '}');
+    let item_id = sp["listItemId"].as_str().unwrap_or_default().trim();
+    let (share, manage_access, version_history) =
+        if site.starts_with("https://") && !list.is_empty() && !item_id.is_empty() {
+            (
+                format!("{site}/_layouts/15/sharedialog.aspx?listId={list}&listItemId={item_id}&clientId=sharePoint&ma=0"),
+                format!("{site}/_layouts/15/sharedialog.aspx?listId={list}&listItemId={item_id}&clientId=sharePoint&ma=1"),
+                format!("{site}/_layouts/15/Versions.aspx?list=%7B{list}%7D&ID={item_id}"),
+            )
+        } else {
+            (view_online.clone(), view_online.clone(), view_online.clone())
+        };
+    Ok(ItemWebActions {
+        view_online,
+        share,
+        manage_access,
+        version_history,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn item_web_actions_builds_sharepoint_dialogs() {
+        let v = serde_json::json!({
+            "id": "01ABC",
+            "webUrl": "https://contoso.sharepoint.com/sites/Team/Documents/Plan.xlsx",
+            "sharepointIds": {
+                "siteUrl": "https://contoso.sharepoint.com/sites/Team/",
+                "listId": "{11111111-2222-3333-4444-555555555555}",
+                "listItemId": "42"
+            }
+        });
+        let a = parse_item_web_actions(&v).unwrap();
+        assert_eq!(a.view_online, "https://contoso.sharepoint.com/sites/Team/Documents/Plan.xlsx");
+        assert_eq!(
+            a.share,
+            "https://contoso.sharepoint.com/sites/Team/_layouts/15/sharedialog.aspx?listId=11111111-2222-3333-4444-555555555555&listItemId=42&clientId=sharePoint&ma=0"
+        );
+        assert_eq!(
+            a.manage_access,
+            "https://contoso.sharepoint.com/sites/Team/_layouts/15/sharedialog.aspx?listId=11111111-2222-3333-4444-555555555555&listItemId=42&clientId=sharePoint&ma=1"
+        );
+        assert_eq!(
+            a.version_history,
+            "https://contoso.sharepoint.com/sites/Team/_layouts/15/Versions.aspx?list=%7B11111111-2222-3333-4444-555555555555%7D&ID=42"
+        );
+    }
+
+    #[test]
+    fn item_web_actions_falls_back_to_web_url_on_personal_drive() {
+        let v = serde_json::json!({
+            "id": "ABC123",
+            "webUrl": "https://1drv.ms/x/s!Example"
+        });
+        let a = parse_item_web_actions(&v).unwrap();
+        assert_eq!(a.view_online, "https://1drv.ms/x/s!Example");
+        assert_eq!(a.share, "https://1drv.ms/x/s!Example");
+        assert_eq!(a.manage_access, "https://1drv.ms/x/s!Example");
+        assert_eq!(a.version_history, "https://1drv.ms/x/s!Example");
+    }
+
+    #[test]
+    fn item_web_actions_errors_without_web_url() {
+        let v = serde_json::json!({ "id": "ABC123" });
+        assert!(parse_item_web_actions(&v).is_err());
     }
 }

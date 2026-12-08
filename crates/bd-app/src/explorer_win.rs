@@ -2,11 +2,12 @@
 //! and folders of the BetterDrive folder.
 //!
 //! "Free up space" and "Always keep on this device" are Windows' own, shown
-//! for every folder served through Cloud Files. The two entries added here
-//! are ordinary shell verbs kept under the person's registry key (no
-//! administrator rights): each starts a short-lived copy of the app with a
-//! flag and the item's path. Windows 11 lists such verbs under "Show more
-//! options"; the first level of its menu only takes packaged apps.
+//! for every folder served through Cloud Files. The five entries added here
+//! (Share, Copy link, Manage access, View online, Version history) are
+//! ordinary shell verbs kept under the person's registry key (no administrator
+//! rights): each starts a short-lived copy of the app with a flag and the
+//! item's path. Windows 11 lists such verbs under "Show more options"; the
+//! first level of its menu only takes packaged apps.
 
 use std::path::Path;
 use std::sync::Mutex;
@@ -18,19 +19,72 @@ use winreg::RegKey;
 
 static REFRESH_LOCK: Mutex<()> = Mutex::new(());
 
+/// Passed to a helper copy of the app with the path of an item: open the
+/// OneDrive / SharePoint share dialog for that item.
+pub const SHARE_FLAG: &str = "--share";
 /// Passed to a helper copy of the app with the path of an item: put a
 /// view-only sharing link in the clipboard.
 pub const COPY_LINK_FLAG: &str = "--copy-link";
+/// Passed to a helper copy of the app with the path of an item: open the
+/// OneDrive / SharePoint manage-access dialog for that item.
+pub const MANAGE_ACCESS_FLAG: &str = "--manage-access";
 /// Passed to a helper copy of the app with the path of an item: open it on
 /// the OneDrive website.
 pub const VIEW_ONLINE_FLAG: &str = "--view-online";
+/// Passed to a helper copy of the app with the path of an item: open its
+/// version history on SharePoint / OneDrive.
+pub const VERSION_HISTORY_FLAG: &str = "--version-history";
 
 /// Files, then folders.
 const CLASSES: [&str; 2] = ["*", "Directory"];
-const VERBS: [(&str, &str); 2] = [
-    ("BetterDrive.CopyLink", COPY_LINK_FLAG),
-    ("BetterDrive.ViewOnline", VIEW_ONLINE_FLAG),
+
+struct Verb {
+    key: &'static str,
+    flag: &'static str,
+    /// Negative Win32 resource ID embedded in the executable by `build.rs`.
+    icon_id: i32,
+    /// Version history applies to files, not folders.
+    files_only: bool,
+}
+
+/// Ordered alphabetically by registry subkey so Explorer renders them in the
+/// exact OneDrive menu order: Share, Copy link, Manage access, View online,
+/// Version history.
+const VERBS: [Verb; 5] = [
+    Verb {
+        key: "BetterDrive.1.Share",
+        flag: SHARE_FLAG,
+        icon_id: -3,
+        files_only: false,
+    },
+    Verb {
+        key: "BetterDrive.2.CopyLink",
+        flag: COPY_LINK_FLAG,
+        icon_id: -4,
+        files_only: false,
+    },
+    Verb {
+        key: "BetterDrive.3.ManageAccess",
+        flag: MANAGE_ACCESS_FLAG,
+        icon_id: -5,
+        files_only: false,
+    },
+    Verb {
+        key: "BetterDrive.4.ViewOnline",
+        flag: VIEW_ONLINE_FLAG,
+        icon_id: -6,
+        files_only: false,
+    },
+    Verb {
+        key: "BetterDrive.5.VersionHistory",
+        flag: VERSION_HISTORY_FLAG,
+        icon_id: -7,
+        files_only: true,
+    },
 ];
+
+/// Old verb names from earlier versions, cleaned up on refresh.
+const LEGACY_VERBS: [&str; 2] = ["BetterDrive.CopyLink", "BetterDrive.ViewOnline"];
 
 fn verb_key(class: &str, verb: &str) -> String {
     format!(r"Software\Classes\{class}\shell\{verb}")
@@ -66,8 +120,11 @@ pub fn refresh() {
         .collect();
     let hkcu = RegKey::predef(HKEY_CURRENT_USER);
     for class in CLASSES {
-        for (verb, _) in VERBS {
-            let _ = hkcu.delete_subkey_all(verb_key(class, verb));
+        for verb in &VERBS {
+            let _ = hkcu.delete_subkey_all(verb_key(class, verb.key));
+        }
+        for legacy in LEGACY_VERBS {
+            let _ = hkcu.delete_subkey_all(verb_key(class, legacy));
         }
     }
     let Ok(exe) = std::env::current_exe() else { return };
@@ -81,17 +138,27 @@ pub fn refresh() {
         .map(|folder| format!(r#"System.ItemPathDisplay:~<"{}\""#, folder.display()))
         .collect::<Vec<_>>()
         .join(" OR ");
-    let labels = [t!("item.copy_link"), t!("item.view_online")];
+    let labels = [
+        t!("item.share"),
+        t!("item.copy_link"),
+        t!("item.manage_access"),
+        t!("item.view_online"),
+        t!("item.version_history"),
+    ];
     for class in CLASSES {
-        for ((verb, flag), label) in VERBS.iter().zip(&labels) {
-            let Ok((key, _)) = hkcu.create_subkey(verb_key(class, verb)) else {
+        let is_dir = class == "Directory";
+        for (verb, label) in VERBS.iter().zip(&labels) {
+            if is_dir && verb.files_only {
+                continue;
+            }
+            let Ok((key, _)) = hkcu.create_subkey(verb_key(class, verb.key)) else {
                 continue;
             };
             let _ = key.set_value("MUIVerb", &label.to_string());
-            let _ = key.set_value("Icon", &format!("{exe},0"));
+            let _ = key.set_value("Icon", &format!("{exe},{}", verb.icon_id));
             let _ = key.set_value("AppliesTo", &inside);
             if let Ok((command, _)) = key.create_subkey("command") {
-                let _ = command.set_value("", &format!(r#""{exe}" {flag} "%1""#));
+                let _ = command.set_value("", &format!(r#""{exe}" {} "%1""#, verb.flag));
             }
         }
     }
@@ -142,23 +209,19 @@ fn act(flag: &str, item: &Path) -> Result<Option<String>, String> {
         .ok_or_else(|| t!("error.folder_unavailable").into_owned())?;
     let path = inside.to_string_lossy().replace('\\', "/");
     let bridge = bd_ffi::Bridge::open(&data_dir).map_err(|e| e.to_string())?;
-    let op = if flag == COPY_LINK_FLAG {
-        "share_link"
-    } else {
-        "web_url"
-    };
-    let reply: serde_json::Value = serde_json::from_str(&bridge.call(&json!({ "op": op, "path": path }).to_string()))
-        .map_err(|e| e.to_string())?;
-    let url = match reply["ok"]["url"].as_str() {
-        Some(url) if url.starts_with("https://") => url.to_owned(),
-        _ => {
-            return Err(reply["error"]
-                .as_str()
-                .unwrap_or("no answer from OneDrive")
-                .to_owned())
-        }
-    };
     if flag == COPY_LINK_FLAG {
+        let reply: serde_json::Value =
+            serde_json::from_str(&bridge.call(&json!({ "op": "share_link", "path": path }).to_string()))
+                .map_err(|e| e.to_string())?;
+        let url = match reply["ok"]["url"].as_str() {
+            Some(url) if url.starts_with("https://") => url.to_owned(),
+            _ => {
+                return Err(reply["error"]
+                    .as_str()
+                    .unwrap_or("no answer from OneDrive")
+                    .to_owned())
+            }
+        };
         copy_text(&url)?;
         let msg = if reply["ok"]["scope"].as_str() == Some("organization") {
             t!("item.link_copied_org")
@@ -167,6 +230,24 @@ fn act(flag: &str, item: &Path) -> Result<Option<String>, String> {
         };
         return Ok(Some(msg.into_owned()));
     }
+    let field = match flag {
+        SHARE_FLAG => "share",
+        MANAGE_ACCESS_FLAG => "manageAccess",
+        VERSION_HISTORY_FLAG => "versionHistory",
+        _ => "viewOnline",
+    };
+    let reply: serde_json::Value =
+        serde_json::from_str(&bridge.call(&json!({ "op": "item_actions", "path": path }).to_string()))
+            .map_err(|e| e.to_string())?;
+    let url = match reply["ok"][field].as_str() {
+        Some(url) if url.starts_with("https://") => url.to_owned(),
+        _ => {
+            return Err(reply["error"]
+                .as_str()
+                .unwrap_or("no answer from OneDrive")
+                .to_owned())
+        }
+    };
     open_url_shell(&url)?;
     Ok(None)
 }

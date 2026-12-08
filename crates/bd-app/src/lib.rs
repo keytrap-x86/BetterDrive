@@ -112,8 +112,9 @@ fn take_link(cx: &mut App) {
 
 /// Helper modes of the Windows app. `--download-all <folder>` reads every
 /// file of the folder (which downloads it) and prints the bytes read;
-/// `--copy-link <item>` and `--view-online <item>` are the entries of
-/// Explorer's menu. True when this was such a call and the process should exit.
+/// `--share`, `--copy-link`, `--manage-access`, `--view-online`, and
+/// `--version-history` are the entries of Explorer's context menu. True when
+/// this was such a call and the process should exit.
 #[cfg(windows)]
 pub fn run_helper() -> bool {
     let mut args = std::env::args().skip(1);
@@ -151,7 +152,11 @@ pub fn run_helper() -> bool {
         bd_ffi::office_integration::windows::OFFICE_COM_SERVER_FLAG => {
             bd_ffi::office_integration::windows::run_com_server();
         }
-        explorer_win::COPY_LINK_FLAG | explorer_win::VIEW_ONLINE_FLAG => {
+        explorer_win::SHARE_FLAG
+        | explorer_win::COPY_LINK_FLAG
+        | explorer_win::MANAGE_ACCESS_FLAG
+        | explorer_win::VIEW_ONLINE_FLAG
+        | explorer_win::VERSION_HISTORY_FLAG => {
             if let Some(item) = target {
                 explorer_win::run(&flag, &item);
             }

@@ -35,6 +35,8 @@ struct WireItem {
     root: Option<serde::de::IgnoredAny>,
     /// Present on a OneNote notebook (`{"type": "oneNote"}`), in addition to `folder`.
     package: Option<serde::de::IgnoredAny>,
+    /// Present when the item is shared with others.
+    shared: Option<serde::de::IgnoredAny>,
 }
 
 #[derive(Deserialize)]
@@ -66,6 +68,7 @@ fn to_item(it: WireItem) -> RemoteItem {
         quick_xor_hash: it.file.and_then(|f| f.hashes).and_then(|h| h.quick_xor),
         modified: it.modified,
         package: it.package.is_some(),
+        shared: it.shared.is_some(),
         id: it.id,
     }
 }
@@ -139,5 +142,24 @@ mod tests {
     fn last_page_carries_delta_link() {
         let page = parse_delta_page(br#"{"value":[],"@odata.deltaLink":"dl"}"#).unwrap();
         assert_eq!(page.delta_link.as_deref(), Some("dl"));
+    }
+
+    #[test]
+    fn parses_shared_facet() {
+        let body = br#"{
+          "value": [
+            {"id":"S","name":"shared.docx","file":{},"shared":{"scope":"organization"},"parentReference":{"id":"R"}},
+            {"id":"P","name":"private.docx","file":{},"parentReference":{"id":"R"}}
+          ]
+        }"#;
+        let page = parse_delta_page(body).unwrap();
+        match &page.changes[0] {
+            RemoteChange::Upsert(s) => assert!(s.shared),
+            _ => panic!(),
+        }
+        match &page.changes[1] {
+            RemoteChange::Upsert(p) => assert!(!p.shared),
+            _ => panic!(),
+        }
     }
 }

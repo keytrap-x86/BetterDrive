@@ -39,6 +39,7 @@ impl Drive {
             size: data.map_or(0, |d| d.len() as u64),
             modified: Some(1_700_000_000),
             version: "v1".into(),
+            shared: false,
         };
         let item = Item {
             entry,

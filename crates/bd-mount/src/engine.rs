@@ -515,6 +515,7 @@ fn entry_of(item: bd_provider::Item) -> Entry {
         is_folder: item.is_folder,
         size: item.size,
         version: item.content_version,
+        shared: item.shared,
     }
 }
 
@@ -536,6 +537,10 @@ fn registration_account(data_dir: &Path, account: &str) -> String {
 /// How the folder is registered: one registration per signed-in account.
 #[cfg(windows)]
 fn presentation(account: &str, icon: &str, name: &str) -> Presentation {
+    let shared_icon = icon
+        .rsplit_once(',')
+        .map(|(exe, _)| format!("{exe},-2"))
+        .unwrap_or_else(|| r"%SystemRoot%\system32\shell32.dll,29".into());
     Presentation {
         provider: "BetterDrive".into(),
         // `!` separates the parts of a registration's identity.
@@ -543,6 +548,8 @@ fn presentation(account: &str, icon: &str, name: &str) -> Presentation {
         // What the file manager shows: the name the person gave to the folder.
         display_name: name.to_owned(),
         icon: icon.to_owned(),
+        shared_icon,
+        shared_label: "Shared".into(),
         version: env!("CARGO_PKG_VERSION").into(),
     }
 }

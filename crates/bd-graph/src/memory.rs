@@ -86,6 +86,7 @@ impl MemoryDrive {
             quick_xor_hash: n.content.as_ref().map(|c| bd_hash::hash_bytes(c)),
             modified: None,
             package: n.package,
+            shared: false,
         }
     }
 

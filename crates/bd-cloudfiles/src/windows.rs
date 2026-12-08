@@ -19,7 +19,11 @@ use cloud_filter::root::{
 };
 use cloud_filter::utility::{FileTime, WriteAt as _};
 
-use crate::{chunks, mark, read_mark, Entry, Presentation, Refreshed, Sent, Source, SETTLE};
+use crate::{chunks, mark, read_mark, read_mark_shared, Entry, Presentation, Refreshed, Sent, Source, SETTLE};
+
+/// Custom state property ID registered on the Cloud Files sync root for the
+/// Explorer Status-column Shared (`👤`) badge.
+const SHARED_PROP_ID: i32 = 1;
 
 /// Two refusals of the same change closer than this are one attempt.
 const REPEAT: Duration = Duration::from_secs(2);
@@ -213,29 +217,41 @@ fn identity(presentation: &Presentation) -> Result<SyncRootId, Error> {
 pub fn mount(path: &Path, presentation: &Presentation, root_id: &str, source: Arc<dyn Source>) -> Result<Mount, Error> {
     let id = identity(presentation)?;
     let registered = id.is_registered().map_err(system("reading the registration"))?;
+    let wants_shared_prop = !presentation.shared_icon.is_empty();
     let needs_register = !registered
         || id.info().map_or(true, |existing| {
             !existing.allow_pinning()
                 || !existing
                     .hydration_policy()
                     .contains(HydrationPolicy::AutoDehydrationAllowed)
+                || (wants_shared_prop
+                    && !existing
+                        .item_property_definitions()
+                        .iter()
+                        .any(|(pid, _)| *pid == SHARED_PROP_ID))
         });
     if needs_register {
-        id.register(
-            SyncRootInfo::default()
-                .with_display_name(&presentation.display_name)
-                .with_icon(&presentation.icon)
-                .with_version(&presentation.version)
-                .with_allow_pinning(true)
-                // A file is downloaded whole the first time it is read.
-                .with_hydration_type(HydrationType::Full)
-                .with_hydration_policy(HydrationPolicy::AutoDehydrationAllowed)
-                // A folder is listed the first time it is opened.
-                .with_population_type(PopulationType::Full)
-                .with_path(path)
-                .map_err(system("folder path"))?,
-        )
-        .map_err(system("registering the folder"))?;
+        let mut info = SyncRootInfo::default()
+            .with_display_name(&presentation.display_name)
+            .with_icon(&presentation.icon)
+            .with_version(&presentation.version)
+            .with_allow_pinning(true)
+            // A file is downloaded whole the first time it is read.
+            .with_hydration_type(HydrationType::Full)
+            .with_hydration_policy(HydrationPolicy::AutoDehydrationAllowed)
+            // A folder is listed the first time it is opened.
+            .with_population_type(PopulationType::Full)
+            .with_path(path)
+            .map_err(system("folder path"))?;
+        if wants_shared_prop {
+            let label = if presentation.shared_label.is_empty() {
+                "Shared"
+            } else {
+                &presentation.shared_label
+            };
+            let _ = info.add_item_property_definition(SHARED_PROP_ID, label);
+        }
+        id.register(info).map_err(system("registering the folder"))?;
     }
     let stale = Arc::new(AtomicBool::new(false));
     let scan_dirty = Arc::new(AtomicBool::new(true));
@@ -255,6 +271,12 @@ pub fn mount(path: &Path, presentation: &Presentation, root_id: &str, source: Ar
         refused_dirs: Mutex::new(HashSet::new()),
         pin_retries: Mutex::new(HashMap::new()),
         deletes: deletes.clone(),
+        shared_icon: presentation.shared_icon.clone(),
+        shared_label: if presentation.shared_label.is_empty() {
+            "Shared".to_owned()
+        } else {
+            presentation.shared_label.clone()
+        },
     };
     let connection = Session::new()
         .block_implicit_hydration()
@@ -354,6 +376,48 @@ fn tell_shell(folder: PathBuf) {
         tx
     });
     let _ = tx.send(folder);
+}
+
+/// Applies or clears the Explorer Status-column Shared (`👤`) badge on a dedicated
+/// background worker thread so `fetch_placeholders` and `reconcile` never block on WinRT.
+fn queue_shared_badge(path: PathBuf, shared: bool, icon: &str, label: &str) {
+    if icon.is_empty() {
+        return;
+    }
+    use std::sync::{mpsc, OnceLock};
+    struct BadgeJob {
+        path: PathBuf,
+        shared: bool,
+        icon: String,
+        label: String,
+    }
+    static TX: OnceLock<mpsc::Sender<BadgeJob>> = OnceLock::new();
+    let tx = TX.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<BadgeJob>();
+        let _ = std::thread::Builder::new()
+            .name("betterdrive-shared-badges".into())
+            .spawn(move || {
+                while let Ok(job) = rx.recv() {
+                    if job.shared {
+                        let prop = cloud_filter::properties::ItemProperty {
+                            id: SHARED_PROP_ID,
+                            value: job.label,
+                            icon: job.icon,
+                        };
+                        let _ = cloud_filter::properties::set_item_properties(&job.path, &[prop]);
+                    } else {
+                        let _ = cloud_filter::properties::set_item_properties(&job.path, &[]);
+                    }
+                }
+            });
+        tx
+    });
+    let _ = tx.send(BadgeJob {
+        path,
+        shared,
+        icon: icon.to_owned(),
+        label: label.to_owned(),
+    });
 }
 
 /// Is the folder of this presentation registered with Windows?
@@ -870,6 +934,14 @@ fn reconcile(dir: &Path, folder_id: &str, filter: &Filter, done: &mut Refreshed)
                 path = target;
             }
             if entry.is_folder {
+                if read_mark_shared(&found) != entry.shared {
+                    let new_mark = mark(entry);
+                    let _ = with_mark(&path, |p| {
+                        p.update(UpdateOptions::default().blob(&new_mark).mark_in_sync(), None)
+                            .map(|_| ())
+                    });
+                    queue_shared_badge(path.clone(), entry.shared, &filter.shared_icon, &filter.shared_label);
+                }
                 subdirs.push((path, entry.id.clone()));
             } else if version != entry.version {
                 let new_mark = mark(entry);
@@ -912,12 +984,24 @@ fn reconcile(dir: &Path, folder_id: &str, filter: &Filter, done: &mut Refreshed)
                         .map_err(|e| e.to_string())
                 };
                 match changed {
-                    Ok(()) => done.updated += 1,
+                    Ok(()) => {
+                        if read_mark_shared(&found) != entry.shared {
+                            queue_shared_badge(path.clone(), entry.shared, &filter.shared_icon, &filter.shared_label);
+                        }
+                        done.updated += 1;
+                    }
                     Err(e) => {
                         filter.note(format!("updating {}: {e}", path.display()));
                         done.skipped += 1
                     }
                 }
+            } else if read_mark_shared(&found) != entry.shared {
+                let new_mark = mark(entry);
+                let _ = with_mark(&path, |p| {
+                    p.update(UpdateOptions::default().blob(&new_mark).mark_in_sync(), None)
+                        .map(|_| ())
+                });
+                queue_shared_badge(path.clone(), entry.shared, &filter.shared_icon, &filter.shared_label);
             }
         }
         for entry in wanted.iter().filter(|e| !present.contains(&e.id)) {
@@ -971,7 +1055,12 @@ fn reconcile(dir: &Path, folder_id: &str, filter: &Filter, done: &mut Refreshed)
                 continue;
             }
             match placeholder(entry).create(dir) {
-                Ok(_) => done.created += 1,
+                Ok(_) => {
+                    if entry.shared {
+                        queue_shared_badge(local, true, &filter.shared_icon, &filter.shared_label);
+                    }
+                    done.created += 1;
+                }
                 Err(e) => {
                     filter.note(format!("creating {} in {}: {e}", entry.name, dir.display()));
                     done.skipped += 1
@@ -1448,6 +1537,9 @@ struct Filter {
     pin_retries: Mutex<HashMap<String, PinRetry>>,
     /// Coalesced delete queue that collapses bottom-up child deletes into their parent folder.
     deletes: Arc<DeleteQueue>,
+    /// Icon resource & tooltip for the Status-column Shared (`👤`) badge.
+    shared_icon: String,
+    shared_label: String,
 }
 
 /// What became of one local path.
@@ -2224,16 +2316,24 @@ impl SyncFilter for Filter {
                 return Err(CloudErrorKind::Unsuccessful);
             }
         }
+        let dir_path = request.path();
+        if !self.shared_icon.is_empty() {
+            for entry in &entries {
+                if entry.shared {
+                    queue_shared_badge(dir_path.join(&entry.name), true, &self.shared_icon, &self.shared_label);
+                }
+            }
+        }
         // Explorer listed the folder before its content had its cloud
         // state: without this it shows no status until the folder is
         // opened again.
-        let rel = self.rel_what(&request.path());
+        let rel = self.rel_what(&dir_path);
         bd_activity::log_info(
             "folder",
             &self.folder_label(),
             format!("Explorer listed folder {} ({} item(s))", if rel.is_empty() { "/" } else { &rel }, entries.len()),
         );
-        tell_shell(request.path());
+        tell_shell(dir_path);
         Ok(())
     }
 

@@ -42,6 +42,8 @@ pub struct RemoteItem {
     /// Package (OneNote notebook): a folder on the server that clients do not
     /// sync as a folder. Its content must not be touched.
     pub package: bool,
+    /// True when Graph reports a `shared` facet on this item (shared with others).
+    pub shared: bool,
 }
 
 /// One change in the delta feed.

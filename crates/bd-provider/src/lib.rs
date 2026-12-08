@@ -41,6 +41,8 @@ pub struct Item {
     pub content_version: String,
     /// True when OneDrive/SharePoint denied write permission on this item or folder.
     pub read_only: bool,
+    /// True when Graph reports a `shared` facet on this item or folder.
+    pub shared: bool,
 }
 
 /// One page of a folder's children.
@@ -263,6 +265,7 @@ fn to_item(r: RemoteRow) -> Item {
         version,
         content_version,
         read_only: r.read_only,
+        shared: r.shared,
     }
 }
 
@@ -283,6 +286,7 @@ mod tests {
             quick_xor_hash: (!folder).then(|| format!("h-{id}")),
             modified: Some("2026-12-05T10:00:00Z".into()),
             package,
+            shared: false,
         })
     }
 

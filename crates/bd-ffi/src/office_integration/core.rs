@@ -878,6 +878,7 @@ mod tests {
                         quick_xor_hash: None,
                         modified: None,
                         package: false,
+                        shared: false,
                     }),
                     RemoteChange::Upsert(RemoteItem {
                         id: "BUREAU".into(),
@@ -890,6 +891,7 @@ mod tests {
                         quick_xor_hash: None,
                         modified: None,
                         package: false,
+                        shared: false,
                     }),
                     RemoteChange::Upsert(RemoteItem {
                         id: "CONGES".into(),
@@ -902,6 +904,7 @@ mod tests {
                         quick_xor_hash: None,
                         modified: None,
                         package: false,
+                        shared: false,
                     }),
                     RemoteChange::Upsert(RemoteItem {
                         id: "FILE1".into(),
@@ -914,6 +917,7 @@ mod tests {
                         quick_xor_hash: Some(qxor),
                         modified: Some("2026-12-08T08:00:00Z".into()),
                         package: false,
+                        shared: false,
                     }),
                 ],
                 None,

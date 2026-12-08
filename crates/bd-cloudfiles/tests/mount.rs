@@ -32,6 +32,7 @@ fn file(id: &str, name: &str, size: usize, version: &str) -> Entry {
         size: size as u64,
         modified: Some(1_700_000_000),
         version: version.into(),
+        shared: false,
     }
 }
 
@@ -43,6 +44,7 @@ fn folder(id: &str, name: &str) -> Entry {
         size: 0,
         modified: None,
         version: String::new(),
+        shared: false,
     }
 }
 
@@ -291,6 +293,8 @@ fn a_folder_is_listed_downloaded_on_read_and_follows_the_source() {
         account: format!("test-{}", std::process::id()),
         display_name: "BetterDrive test".into(),
         icon: r"%SystemRoot%\system32\imageres.dll,-1043".into(),
+        shared_icon: String::new(),
+        shared_label: "Shared".into(),
         version: "0.0.1".into(),
     };
     let _cleanup = Cleanup(presentation.clone(), base.clone());

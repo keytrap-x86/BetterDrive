@@ -1,3 +1,4 @@
+import AppKit
 @preconcurrency import FileProvider
 import os.log
 import UniformTypeIdentifiers
@@ -392,6 +393,72 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
                 completionHandler(nil)
             } catch {
                 self.log.error("delete: \(error.localizedDescription, privacy: .public)")
+                completionHandler(Enumerator.providerError(error))
+            }
+        }
+        return progress
+    }
+}
+
+extension FileProviderExtension: NSFileProviderCustomAction {
+    private static let actionShare = "io.github.keytrap-x86.betterdrive.action.share"
+    private static let actionCopyLink = "io.github.keytrap-x86.betterdrive.action.copyLink"
+    private static let actionManageAccess = "io.github.keytrap-x86.betterdrive.action.manageAccess"
+    private static let actionViewOnline = "io.github.keytrap-x86.betterdrive.action.viewOnline"
+    private static let actionVersionHistory = "io.github.keytrap-x86.betterdrive.action.versionHistory"
+
+    func performAction(identifier actionIdentifier: NSFileProviderExtensionActionIdentifier,
+                       onItemsWithIdentifiers itemIdentifiers: [NSFileProviderItemIdentifier],
+                       completionHandler: @escaping (Error?) -> Void) -> Progress {
+        let progress = Progress(totalUnitCount: 1)
+        guard let first = itemIdentifiers.first else {
+            progress.completedUnitCount = 1
+            completionHandler(nil)
+            return progress
+        }
+        enqueueTransfer(progress: progress) {
+            if progress.isCancelled {
+                completionHandler(CocoaError(.userCancelled))
+                return
+            }
+            do {
+                let (engine, rootID) = try self.queue.sync { try self.ready() }
+                let id = self.engineID(first, rootID: rootID)
+                let rawAction = actionIdentifier.rawValue
+                if rawAction == Self.actionCopyLink {
+                    let reply = try engine.call("share_link", ["id": id]) as? [String: Any]
+                    guard let urlString = reply?["url"] as? String, urlString.hasPrefix("https://") else {
+                        throw EngineError(code: "network", message: "OneDrive returned no sharing link")
+                    }
+                    DispatchQueue.main.sync {
+                        let pb = NSPasteboard.general
+                        pb.clearContents()
+                        pb.setString(urlString, forType: .string)
+                    }
+                    progress.completedUnitCount = 1
+                    completionHandler(nil)
+                    return
+                }
+                let field: String
+                switch rawAction {
+                case Self.actionShare: field = "share"
+                case Self.actionManageAccess: field = "manageAccess"
+                case Self.actionVersionHistory: field = "versionHistory"
+                default: field = "viewOnline"
+                }
+                let reply = try engine.call("item_actions", ["id": id]) as? [String: Any]
+                guard let urlString = reply?[field] as? String,
+                      urlString.hasPrefix("https://"),
+                      let url = URL(string: urlString) else {
+                    throw EngineError(code: "network", message: "OneDrive returned no link for action")
+                }
+                DispatchQueue.main.async {
+                    NSWorkspace.shared.open(url)
+                }
+                progress.completedUnitCount = 1
+                completionHandler(nil)
+            } catch {
+                self.log.error("action \(actionIdentifier.rawValue, privacy: .public): \(error.localizedDescription, privacy: .public)")
                 completionHandler(Enumerator.providerError(error))
             }
         }

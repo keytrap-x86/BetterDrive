@@ -248,6 +248,15 @@ enum Request {
     WebUrl {
         path: String,
     },
+    /// Native OneDrive / SharePoint action URLs (viewOnline, share, manageAccess, versionHistory),
+    /// looked up by relative `path` or remote `id`.
+    #[serde(rename = "item_actions")]
+    ItemActions {
+        #[serde(default)]
+        path: Option<String>,
+        #[serde(default)]
+        id: Option<String>,
+    },
     /// Downloads a file of a release into the data folder and checks it
     /// against the SHA-256 the release publishes for it.
     #[serde(rename = "download_update")]
@@ -262,10 +271,13 @@ enum Request {
     LibraryDrive {
         link: String,
     },
-    /// A view-only sharing link for an item, by its path.
+    /// A view-only sharing link for an item, by its path or remote id.
     #[serde(rename = "share_link")]
     ShareLink {
-        path: String,
+        #[serde(default)]
+        path: Option<String>,
+        #[serde(default)]
+        id: Option<String>,
     },
     /// Top-level folders, for choosing which ones this computer shows.
     #[serde(rename = "top_folders")]
@@ -429,6 +441,24 @@ impl Bridge {
                     .map_err(|e| self.graph_failure(e))?;
                 return Ok(json!({ "url": url }));
             }
+            Request::ItemActions { path, id } => {
+                let id = match (id.filter(|s| !s.is_empty()), path) {
+                    (Some(id), _) => id,
+                    (None, Some(path)) => self.locate(&path)?,
+                    (None, None) => return Err(Failure::new("bad_request", "missing path or id")),
+                };
+                let graph = self.graph()?;
+                let actions = self
+                    .runtime
+                    .block_on(graph.item_web_actions(&id))
+                    .map_err(|e| self.graph_failure(e))?;
+                return Ok(json!({
+                    "viewOnline": actions.view_online,
+                    "share": actions.share,
+                    "manageAccess": actions.manage_access,
+                    "versionHistory": actions.version_history,
+                }));
+            }
             Request::DownloadUpdate {
                 repo,
                 name,
@@ -452,10 +482,14 @@ impl Bridge {
                     .map_err(|e| self.graph_failure(e))?;
                 return Ok(json!({ "driveId": drive }));
             }
-            Request::ShareLink { path } => {
+            Request::ShareLink { path, id } => {
                 // View-only links may be made for any item (the person's choice):
                 // they are created on a click, one item at a time.
-                let id = self.locate(&path)?;
+                let id = match (id.filter(|s| !s.is_empty()), path) {
+                    (Some(id), _) => id,
+                    (None, Some(path)) => self.locate(&path)?,
+                    (None, None) => return Err(Failure::new("bad_request", "missing path or id")),
+                };
                 let graph = self.graph()?;
                 // A personal OneDrive has no organization to limit the link to.
                 let personal = self
@@ -490,6 +524,7 @@ impl Bridge {
             | Request::SetPrefs { .. }
             | Request::LatestRelease { .. }
             | Request::WebUrl { .. }
+            | Request::ItemActions { .. }
             | Request::ShareLink { .. }
             | Request::LibraryDrive { .. }
             | Request::DownloadUpdate { .. }
@@ -1650,6 +1685,7 @@ fn item_json(i: &Item) -> Value {
         "contentVersion": i.content_version,
         "canWrite": writable && i.parent_id.is_some(),
         "canAdd": i.is_folder && writable,
+        "shared": i.shared,
     })
 }
 
@@ -1774,6 +1810,7 @@ mod tests {
             quick_xor_hash: None,
             modified: None,
             package: false,
+            shared: false,
         })
     }
 

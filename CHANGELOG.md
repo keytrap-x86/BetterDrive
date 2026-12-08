@@ -3,6 +3,17 @@
 What changed in each version of BetterDrive. The release notes on GitHub are
 taken from this file.
 
+## [0.3.15]
+
+### Added
+- **OneDrive-parity file & folder context menu on Windows Explorer and macOS Finder**:
+  - **Share** (*Partager*), **Copy link** (*Copier le lien*), **Manage access** (*Gérer l’accès*), **View online** (*Afficher en ligne*), and **Version history** (*Historique des versions*, files only), alongside the built-in *Always keep on this device* and *Free up space* actions.
+  - Opens native SharePoint / OneDrive for Business dialogs (`sharedialog.aspx` for Share & Manage access, `Versions.aspx` for Version history) and falls back cleanly to `webUrl` on Personal OneDrive.
+  - Embeds dedicated multi-resolution Fluent icons for every menu entry on Windows (`Shared`, `Share`, `Copy link`, `Manage access`, `View online`, `Version history`) and cleans up legacy verb keys automatically.
+- **Shared status icons (`👤`) in Windows Explorer & macOS Finder**:
+  - Syncs Microsoft Graph's `shared` facet into SQLite (schema v9, automatically re-evaluating shared state on next sync and refreshing icons whenever shared status changes).
+  - Displays the native Shared person badge next to the cloud status icon in Windows Explorer via Cloud Files item properties (`set_item_properties`), and exposes `NSFileProviderItem.isShared` to macOS Finder.
+
 ## [0.3.14]
 
 ### Added

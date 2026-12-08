@@ -89,6 +89,13 @@ pub(crate) const SCHEMA_V8: &str = r#"
 ALTER TABLE items ADD COLUMN read_only INTEGER NOT NULL DEFAULT 0;
 "#;
 
+pub(crate) const SCHEMA_V9: &str = r#"
+-- Track Graph's `shared` facet so Explorer and Finder show the native Shared badge.
+-- Reset the delta cursor once so existing items receive their shared status.
+ALTER TABLE items ADD COLUMN shared INTEGER NOT NULL DEFAULT 0;
+UPDATE drives SET delta_link = NULL, resume_link = NULL;
+"#;
+
 pub(crate) const SCHEMA_V3: &str = r#"
 -- Node parked by the engine under a temporary name: not a rename by the user.
 ALTER TABLE local_nodes ADD COLUMN parked INTEGER NOT NULL DEFAULT 0;
@@ -112,6 +119,8 @@ pub struct RemoteRow {
     pub modified: Option<String>,
     /// True when OneDrive/SharePoint denied write permission on this item or folder.
     pub read_only: bool,
+    /// True when Graph reports a `shared` facet on this item or folder.
+    pub shared: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -151,7 +160,7 @@ pub fn clean_name(name: &str) -> &str {
     name.split('/').next().unwrap_or(name)
 }
 
-const REMOTE_COLS: &str = "local_id, remote_id, remote_parent_id, name, is_folder, remote_size, remote_hash, remote_etag, remote_deleted, package, remote_modified, read_only";
+const REMOTE_COLS: &str = "local_id, remote_id, remote_parent_id, name, is_folder, remote_size, remote_hash, remote_etag, remote_deleted, package, remote_modified, read_only, shared";
 const LOCAL_COLS: &str = "node_id, parent_node, name, is_folder, size, mtime_ns, hash, present, file_id, parked";
 const SYNCED_COLS: &str =
     "remote_id, node_id, parent_remote_id, name, is_folder, hash, etag, local_size, local_mtime_ns";
@@ -170,6 +179,7 @@ fn remote_row(r: &Row<'_>) -> rusqlite::Result<RemoteRow> {
         package: r.get(9)?,
         modified: r.get(10)?,
         read_only: r.get(11)?,
+        shared: r.get(12)?,
     })
 }
 
@@ -360,6 +370,7 @@ impl Store {
                     package: r.get(10)?,
                     modified: r.get(11)?,
                     read_only: r.get(12)?,
+                    shared: r.get(13)?,
                 },
             ))
         })?;
@@ -436,16 +447,16 @@ impl Store {
         self.conn
             .prepare_cached(
                 "INSERT INTO items (drive_id, remote_id, remote_parent_id, name, is_folder, remote_size,
-                                    remote_etag, remote_ctag, remote_hash, remote_modified, package,
+                                    remote_etag, remote_ctag, remote_hash, remote_modified, package, shared,
                                     remote_deleted, dirty, remote_epoch)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 0, 0,
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 0, 0,
                          (SELECT remote_epoch FROM drives WHERE drive_id = ?1))
                  ON CONFLICT (drive_id, remote_id) DO UPDATE SET
                     remote_parent_id = excluded.remote_parent_id, name = excluded.name,
                     is_folder = excluded.is_folder, remote_size = excluded.remote_size,
                     remote_etag = excluded.remote_etag, remote_ctag = excluded.remote_ctag,
                     remote_hash = excluded.remote_hash, remote_modified = excluded.remote_modified,
-                    package = excluded.package,
+                    package = excluded.package, shared = excluded.shared,
                     remote_deleted = 0, dirty = 0, remote_epoch = excluded.remote_epoch",
             )?
             .execute(params![
@@ -459,7 +470,8 @@ impl Store {
                 it.ctag,
                 it.quick_xor_hash,
                 it.modified,
-                it.package
+                it.package,
+                it.shared
             ])?;
         Ok(())
     }
@@ -475,16 +487,16 @@ impl Store {
             )?;
             conn.prepare_cached(
                 "INSERT INTO items (drive_id, remote_id, remote_parent_id, name, is_folder, remote_size,
-                                    remote_etag, remote_ctag, remote_hash, remote_modified, package,
+                                    remote_etag, remote_ctag, remote_hash, remote_modified, package, shared,
                                     remote_deleted, dirty, change_seq, remote_epoch)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 0, 0, ?12,
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 0, 0, ?13,
                          (SELECT remote_epoch FROM drives WHERE drive_id = ?1))
                  ON CONFLICT (drive_id, remote_id) DO UPDATE SET
                     remote_parent_id = excluded.remote_parent_id, name = excluded.name,
                     is_folder = excluded.is_folder, remote_size = excluded.remote_size,
                     remote_etag = excluded.remote_etag, remote_ctag = excluded.remote_ctag,
                     remote_hash = excluded.remote_hash, remote_modified = excluded.remote_modified,
-                    package = excluded.package,
+                    package = excluded.package, shared = excluded.shared,
                     remote_deleted = 0, dirty = 0, change_seq = excluded.change_seq,
                     remote_epoch = excluded.remote_epoch",
             )?
@@ -500,6 +512,7 @@ impl Store {
                 it.quick_xor_hash,
                 it.modified,
                 it.package,
+                it.shared,
                 seq
             ])?;
             Ok(())

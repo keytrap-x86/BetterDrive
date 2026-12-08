@@ -25,17 +25,34 @@ pub struct Entry {
     /// Changes when the content changes: a file whose version differs from
     /// the one seen before is downloaded again the next time it is read.
     pub version: String,
+    /// True when the item is shared on OneDrive/SharePoint (renders the
+    /// native Shared icon badge in Explorer / Finder).
+    pub shared: bool,
 }
 
-/// What a placeholder remembers of its item: the identifier and the version.
+/// What a placeholder remembers of its item: identifier, version, and optional shared flag.
 pub fn mark(entry: &Entry) -> Vec<u8> {
-    format!("{}\n{}", entry.id, entry.version).into_bytes()
+    if entry.shared {
+        format!("{}\n{}\n1", entry.id, entry.version).into_bytes()
+    } else {
+        format!("{}\n{}", entry.id, entry.version).into_bytes()
+    }
 }
 
 /// The identifier and the version written by [`mark`].
 pub fn read_mark(mark: &[u8]) -> Option<(&str, &str)> {
     let text = std::str::from_utf8(mark).ok()?;
-    Some(text.split_once('\n').unwrap_or((text, "")))
+    let (id, rest) = text.split_once('\n').unwrap_or((text, ""));
+    let version = rest.split_once('\n').map_or(rest, |(v, _)| v);
+    Some((id, version))
+}
+
+/// Whether [`mark`] recorded this item as shared.
+pub fn read_mark_shared(mark: &[u8]) -> bool {
+    let Ok(text) = std::str::from_utf8(mark) else {
+        return false;
+    };
+    text.split('\n').nth(2) == Some("1")
 }
 
 /// What `Mount::send_local_changes` sent to the source.
@@ -133,6 +150,10 @@ pub struct Presentation {
     pub display_name: String,
     /// Icon resource, for example `C:\path\app.exe,0`.
     pub icon: String,
+    /// Icon resource for the Shared badge in Explorer's Status column, e.g. `C:\path\app.exe,-2`.
+    pub shared_icon: String,
+    /// Localized label/tooltip for the Shared badge (e.g. `"Shared"` / `"Partagé"`).
+    pub shared_label: String,
     pub version: String,
 }
 
@@ -257,8 +278,13 @@ mod tests {
             size: 1,
             modified: None,
             version: "v2".into(),
+            shared: false,
         };
         assert_eq!(read_mark(&mark(&entry)), Some(("A!1", "v2")));
+        assert!(!read_mark_shared(&mark(&entry)));
+        let shared_entry = Entry { shared: true, ..entry };
+        assert_eq!(read_mark(&mark(&shared_entry)), Some(("A!1", "v2")));
+        assert!(read_mark_shared(&mark(&shared_entry)));
         assert_eq!(read_mark(b"old-style"), Some(("old-style", "")));
         assert_eq!(read_mark(&[0xff]), None);
     }

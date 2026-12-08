@@ -51,6 +51,7 @@ impl FakeDrive {
                 quick_xor_hash: None,
                 modified: None,
                 package: false,
+                shared: false,
             };
         }
         let group = self.files_per_folder + 1;
@@ -76,6 +77,7 @@ impl FakeDrive {
                 quick_xor_hash: None,
                 modified: Some("2026-11-30T08:15:00Z".into()),
                 package: false,
+                shared: false,
             }
         } else {
             RemoteItem {
@@ -89,6 +91,7 @@ impl FakeDrive {
                 quick_xor_hash: Some(format!("{:027X}=", n.wrapping_mul(0x9E37_79B9_7F4A_7C15))),
                 modified: Some("2026-11-30T08:15:00Z".into()),
                 package: false,
+                shared: false,
             }
         }
     }

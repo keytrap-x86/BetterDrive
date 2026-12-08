@@ -4,11 +4,27 @@
 fn main() {
     #[cfg(windows)]
     {
-        println!("cargo:rerun-if-changed=windows/BetterDrive.ico");
+        for icon in [
+            "windows/BetterDrive.ico",
+            "windows/Shared.ico",
+            "windows/Share.ico",
+            "windows/CopyLink.ico",
+            "windows/ManageAccess.ico",
+            "windows/ViewOnline.ico",
+            "windows/VersionHistory.ico",
+        ] {
+            println!("cargo:rerun-if-changed={icon}");
+        }
         if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
             let mut resource = winresource::WindowsResource::new();
             resource
                 .set_icon_with_id("windows/BetterDrive.ico", "1")
+                .set_icon_with_id("windows/Shared.ico", "2")
+                .set_icon_with_id("windows/Share.ico", "3")
+                .set_icon_with_id("windows/CopyLink.ico", "4")
+                .set_icon_with_id("windows/ManageAccess.ico", "5")
+                .set_icon_with_id("windows/ViewOnline.ico", "6")
+                .set_icon_with_id("windows/VersionHistory.ico", "7")
                 .set("ProductName", "BetterDrive")
                 .set("FileDescription", "BetterDrive")
                 .set("LegalCopyright", "MIT OR Apache-2.0");

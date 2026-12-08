@@ -16,7 +16,7 @@ pub enum StoreError {
 
 pub type Result<T> = std::result::Result<T, StoreError>;
 
-const SCHEMA_VERSION: i64 = 8;
+const SCHEMA_VERSION: i64 = 9;
 
 mod trees;
 pub use trees::{clean_name, LocalRow, RemoteRow, SyncedRow};
@@ -114,7 +114,7 @@ impl Store {
         conn.pragma_update(None, "cache_size", -2 * 1024)?;
         let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         // Migrations in order: a database at version N gets steps N.. .
-        let steps: [&str; 8] = [
+        let steps: [&str; 9] = [
             SCHEMA_V1,
             trees::SCHEMA_V2,
             trees::SCHEMA_V3,
@@ -123,6 +123,7 @@ impl Store {
             trees::SCHEMA_V6,
             trees::SCHEMA_V7,
             trees::SCHEMA_V8,
+            trees::SCHEMA_V9,
         ];
         if !(0..=SCHEMA_VERSION).contains(&version) {
             return Err(StoreError::SchemaTooNew(version));
@@ -244,8 +245,8 @@ impl Store {
             let mut upsert = tx.prepare_cached(
                 "INSERT INTO items (drive_id, remote_id, remote_parent_id, name, is_folder,
                                     remote_size, remote_etag, remote_ctag, remote_hash,
-                                    remote_modified, package, remote_deleted, dirty, change_seq, remote_epoch)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 0, 1, ?12, ?13)
+                                    remote_modified, package, shared, remote_deleted, dirty, change_seq, remote_epoch)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 0, 1, ?13, ?14)
                  ON CONFLICT (drive_id, remote_id) DO UPDATE SET
                     dirty = CASE WHEN remote_deleted = 0
                                       AND remote_parent_id IS excluded.remote_parent_id
@@ -257,6 +258,7 @@ impl Store {
                                       AND remote_hash IS excluded.remote_hash
                                       AND remote_modified IS excluded.remote_modified
                                       AND package = excluded.package
+                                      AND shared = excluded.shared
                                  THEN dirty ELSE 1 END,
                     change_seq = CASE WHEN remote_deleted = 0
                                            AND remote_parent_id IS excluded.remote_parent_id
@@ -268,6 +270,7 @@ impl Store {
                                            AND remote_hash IS excluded.remote_hash
                                            AND remote_modified IS excluded.remote_modified
                                            AND package = excluded.package
+                                           AND shared = excluded.shared
                                       THEN change_seq ELSE excluded.change_seq END,
                     remote_parent_id = excluded.remote_parent_id,
                     name             = excluded.name,
@@ -278,6 +281,7 @@ impl Store {
                     remote_hash      = excluded.remote_hash,
                     remote_modified  = excluded.remote_modified,
                     package          = excluded.package,
+                    shared           = excluded.shared,
                     remote_deleted   = 0,
                     read_only        = 0,
                     remote_epoch     = excluded.remote_epoch",
@@ -304,6 +308,7 @@ impl Store {
                             it.quick_xor_hash,
                             it.modified,
                             it.package,
+                            it.shared,
                             seq,
                             stamp_epoch,
                         ])?;
@@ -555,6 +560,7 @@ mod tests {
             quick_xor_hash: None,
             modified: None,
             package: false,
+            shared: false,
         })
     }
 
@@ -739,6 +745,7 @@ mod tests {
                 quick_xor_hash: None,
                 modified: None,
                 package: false,
+                shared: false,
             })
         };
         s.apply_delta_page(
@@ -764,5 +771,44 @@ mod tests {
         let visible = s.visible_counts(d, &["vid".to_owned()]).unwrap();
         assert_eq!(visible.files, 1);
         assert_eq!(visible.bytes, 1_000);
+    }
+
+    #[test]
+    fn shared_flag_persists_and_bumps_change_seq() {
+        let mut s = Store::open_in_memory().unwrap();
+        let d = drive(&s);
+        let mk = |shared: bool| {
+            RemoteChange::Upsert(RemoteItem {
+                id: "f1".into(),
+                parent_id: Some("root".into()),
+                name: "deck.pptx".into(),
+                is_folder: false,
+                size: 100,
+                etag: Some("e1".into()),
+                ctag: Some("c1".into()),
+                quick_xor_hash: None,
+                modified: None,
+                package: false,
+                shared,
+            })
+        };
+        s.apply_delta_page(d, &[item("root", None, "root", true), mk(false)], None, Some("d1"))
+            .unwrap();
+        let row1 = s.remote_get(d, "f1").unwrap().unwrap();
+        assert!(!row1.shared);
+        let seq1 = s.change_anchor(d).unwrap();
+
+        // Flipping `shared` alone (same eTag/cTag) must bump change_seq so Finder/Explorer refresh the icon.
+        s.apply_delta_page(d, &[mk(true)], None, Some("d2")).unwrap();
+        let row2 = s.remote_get(d, "f1").unwrap().unwrap();
+        assert!(row2.shared);
+        let seq2 = s.change_anchor(d).unwrap();
+        assert!(seq2 > seq1);
+
+        // Unsharing flips it back and bumps again.
+        s.apply_delta_page(d, &[mk(false)], None, Some("d3")).unwrap();
+        let row3 = s.remote_get(d, "f1").unwrap().unwrap();
+        assert!(!row3.shared);
+        assert!(s.change_anchor(d).unwrap() > seq2);
     }
 }

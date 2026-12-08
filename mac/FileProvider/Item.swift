@@ -13,6 +13,7 @@ final class Item: NSObject, NSFileProviderItem {
     let itemVersion: NSFileProviderItemVersion
     let canWrite: Bool
     let canAdd: Bool
+    let isShared: Bool
 
     /// `rootID` is the identifier of the drive root: Finder always refers to it
     /// as `.rootContainer`, never by its OneDrive identifier.
@@ -37,12 +38,21 @@ final class Item: NSObject, NSFileProviderItem {
         let content = (d["contentVersion"] as? String ?? version)
         canWrite = d["canWrite"] as? Bool ?? false
         canAdd = d["canAdd"] as? Bool ?? false
-        // Rights are part of the version: if they change, Finder reads the item again.
-        let rights = (canWrite ? "w" : "") + (canAdd ? "a" : "")
+        isShared = d["shared"] as? Bool ?? false
+        // Rights and shared state are part of the version: if they change, Finder reads the item again.
+        let rights = (canWrite ? "w" : "") + (canAdd ? "a" : "") + (isShared ? "s" : "")
         itemVersion = NSFileProviderItemVersion(
             contentVersion: Data(content.utf8),
             metadataVersion: Data((version + Item.rightsMark + rights).utf8)
         )
+    }
+
+    var userInfo: [AnyHashable: Any]? {
+        let isItem = itemIdentifier != .rootContainer
+        return [
+            "isItem": isItem,
+            "isFile": isItem && !isFolder,
+        ]
     }
 
     var contentType: UTType {
