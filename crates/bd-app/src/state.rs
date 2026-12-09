@@ -288,6 +288,7 @@ pub struct SetupChoices {
     pub take_over_in_place: bool,
     pub migrate_folders: bool,
     pub import_settings: bool,
+    pub copy_unsynced_files: bool,
 }
 
 impl Default for SetupChoices {
@@ -299,6 +300,7 @@ impl Default for SetupChoices {
             take_over_in_place: true,
             migrate_folders: true,
             import_settings: true,
+            copy_unsynced_files: true,
         }
     }
 }
@@ -2895,6 +2897,7 @@ impl AppState {
             // migration and in-place takeover remain available for secondary accounts.
             choices.launch_at_login = false;
             choices.import_settings = false;
+            choices.copy_unsynced_files = false;
         }
         let takeover_drive = if choices.folder && choices.take_over_in_place {
             self.matching_takeover_drive()
@@ -2935,6 +2938,14 @@ impl AppState {
             .map(|a| a.email.to_string())
             .filter(|e| !e.is_empty());
         let account_personal = self.account.as_ref().map(|a| a.personal);
+        let is_library = self.library;
+        let audit_and_copy_unsynced = takeover_drive.is_none()
+            && choices.folder
+            && !self.secondary
+            && !self.library
+            && found
+                .as_ref()
+                .is_some_and(|f| !f.drives.is_empty() && !f.needs_folder_access);
         let mut prefs = self.prefs.clone();
         if self.bridge.is_none() {
             // Demo mode: complete the wizard cleanly without touching the host OS.
@@ -3020,7 +3031,7 @@ impl AppState {
                 let takeover_verified = takeover_drive
                     .as_ref()
                     .is_some_and(|drive| loaded_account.as_ref().is_some_and(|acc| drive_matches_account(drive, acc)));
-                let takeover_notice = match apply_setup_folder(
+                let mut takeover_notice = match apply_setup_folder(
                     host.as_ref(),
                     choices.folder,
                     takeover_drive.as_ref(),
@@ -3035,6 +3046,46 @@ impl AppState {
                     }
                     Err(error) => return Err(error),
                 };
+                // On parallel-domain hosts (macOS), audit 100% materialized OneDrive files
+                // by QuickXorHash against state.db and copy confirmed unsynced files into
+                // the mounted BetterDrive domain without altering source files.
+                let mut audited_counts: Vec<(std::path::PathBuf, u64)> = Vec::new();
+                if audit_and_copy_unsynced {
+                    if let Ok(account_data_dir) = host.data_dir() {
+                        if let Ok(audit_results) = host.audit_onedrive_unsynced(&account_data_dir) {
+                            let mut total_copied = 0u64;
+                            for (drive_folder, unsynced_paths) in audit_results {
+                                audited_counts.push((drive_folder.clone(), unsynced_paths.len() as u64));
+                                if !choices.copy_unsynced_files || unsynced_paths.is_empty() || is_library {
+                                    continue;
+                                }
+                                let matches_account = found
+                                    .as_ref()
+                                    .and_then(|f| f.drives.iter().find(|d| d.folder == drive_folder))
+                                    .is_some_and(|d| {
+                                        if d.kind == Some(crate::host::DetectedDriveKind::SharePointLibrary) {
+                                            return false;
+                                        }
+                                        match effective_personal {
+                                            Some(true) => d.kind == Some(crate::host::DetectedDriveKind::Personal),
+                                            Some(false) => d.kind == Some(crate::host::DetectedDriveKind::Business),
+                                            None => true,
+                                        }
+                                    });
+                                if matches_account {
+                                    if let Ok(copied) = host.copy_onedrive_unsynced(&drive_folder, &unsynced_paths) {
+                                        total_copied += copied;
+                                    }
+                                }
+                            }
+                            if total_copied > 0 && takeover_notice.is_none() {
+                                takeover_notice = Some(
+                                    t!("status.unsynced_copied", count = total_copied).into_owned(),
+                                );
+                            }
+                        }
+                    }
+                }
                 // Migrate Windows profile folders AFTER the BetterDrive folder is ready
                 // and BEFORE stopping OneDrive so Explorer stops touching OneDrive's root.
                 let migrate_result: Option<Result<MigrationReport, String>> = if migrate_folders {
@@ -3060,7 +3111,16 @@ impl AppState {
                     None
                 };
                 let saved = call(&bridge, "prefs", json!({}))?;
-                let host_state = HostTakeoverSnapshot::capture(host.as_ref());
+                let mut host_state = HostTakeoverSnapshot::capture(host.as_ref());
+                if !audited_counts.is_empty() {
+                    if let Some(ref mut od) = host_state.onedrive {
+                        for (folder, count) in audited_counts {
+                            if let Some(drive) = od.drives.iter_mut().find(|d| d.folder == folder) {
+                                drive.modified_local_count = count;
+                            }
+                        }
+                    }
+                }
                 let migrated_folders = host.migrated_folders();
                 Ok(SetupOutcome::Completed {
                     launch,
@@ -3434,6 +3494,32 @@ impl AppState {
     /// and/or Windows profile folders still redirected into the old OneDrive folder).
     pub fn onedrive_warning_count(&self) -> usize {
         onedrive_warning_count(self.onedrive.as_ref(), self.supports_profile_migration)
+    }
+
+    /// Prompts the user to grant read-only access to `~/Library/CloudStorage` (macOS App Sandbox)
+    /// and updates the discovered OneDrive folder inventory.
+    pub fn request_onedrive_folder_access(&mut self, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        let host = self.host.clone();
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let result = cx
+                .background_spawn(async move { host.request_onedrive_folder_access() })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                match result {
+                    Ok(found) => {
+                        this.onedrive = found;
+                    }
+                    Err(e) => {
+                        this.status = Status::error(e);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// Re-reads the live OneDrive and migrated profile-folder state off the UI thread.

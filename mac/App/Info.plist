@@ -17,10 +17,10 @@
     <key>CFBundleURLTypes</key>
     <array>
         <dict>
+            <key>CFBundleURLName</key>
+            <string>com.microsoft.odopen</string>
             <key>CFBundleTypeRole</key>
             <string>Viewer</string>
-            <key>CFBundleURLName</key>
-            <string>SharePoint Sync Link</string>
             <key>CFBundleURLSchemes</key>
             <array>
                 <string>odopen</string>

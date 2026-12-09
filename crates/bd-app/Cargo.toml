@@ -20,6 +20,7 @@ mac-host = []
 [dependencies]
 bd-activity.workspace = true
 bd-ffi.workspace = true
+bd-hash.workspace = true
 bd-model.workspace = true
 gpui-kit = { version = "0.12", default-features = false, features = ["gpui-pre", "component", "assets"] }
 serde_json.workspace = true
@@ -36,7 +37,6 @@ libc.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 bd-cloudfiles.workspace = true
-bd-hash.workspace = true
 bd-mount.workspace = true
 dirs.workspace = true
 tray-icon = "0.28"
@@ -46,7 +46,6 @@ notify-rust.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 bd-fuse.workspace = true
-bd-hash.workspace = true
 bd-mount.workspace = true
 dirs.workspace = true
 gpui-kit = { version = "0.12", default-features = false, features = ["x11"] }
@@ -59,6 +58,7 @@ winresource = "0.1"
 
 [dev-dependencies]
 bd-store.workspace = true
+rusqlite.workspace = true
 tempfile.workspace = true
 
 [lints]

@@ -376,6 +376,7 @@ fn build_found(
         upload_limit_kbps: config.rate_limit.saturating_add(1023) / 1024,
         exclude: config.exclude,
         selective_sync_exclusions: Vec::new(),
+        ..OneDriveFound::default()
     }
 }
 
