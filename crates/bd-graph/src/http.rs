@@ -758,6 +758,10 @@ fn same_origin(base: &str, candidate: &str) -> bool {
 
 #[async_trait]
 impl RemoteDrive for GraphClient {
+    async fn get_item(&mut self, id: &str) -> Result<RemoteItem> {
+        GraphClient::get_item(self, id).await
+    }
+
     async fn download(&mut self, id: &str, dest: &Path) -> Result<()> {
         // Graph answers with a redirect to a pre-authenticated URL; reqwest
         // follows it without sending the token there. Content goes to disk block by block.

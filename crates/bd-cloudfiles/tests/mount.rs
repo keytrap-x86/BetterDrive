@@ -10,7 +10,7 @@ use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use bd_cloudfiles::{mount, unregister, Entry, Presentation, Refreshed, Source, CHUNK};
+use bd_cloudfiles::{mount, unregister, Entry, Presentation, Refreshed, ReplaceOutcome, Source, CHUNK};
 
 struct Memory {
     children: Mutex<HashMap<&'static str, Vec<Entry>>>,
@@ -212,15 +212,30 @@ impl Source for Memory {
         Ok(entry)
     }
 
-    fn replace(&self, id: &str, version: &str, content: &Path) -> Result<Entry, String> {
+    fn replace(&self, id: &str, version: &str, content: &Path) -> Result<ReplaceOutcome, String> {
         self.allowed(id)?;
         let bytes = std::fs::read(content).map_err(|e| e.to_string())?;
         let mut children = self.children.lock().unwrap();
-        let entry = children
-            .values_mut()
-            .flatten()
-            .find(|e| e.id == id)
+        let (parent_id, idx) = children
+            .iter()
+            .find_map(|(&folder, list)| {
+                list.iter()
+                    .position(|e| e.id == id)
+                    .map(|idx| (folder, idx))
+            })
             .ok_or("unknown item")?;
+        if !version.is_empty() && children[parent_id][idx].version != version {
+            let server = children[parent_id][idx].clone();
+            let conflict_name = bd_model::names::conflict_name(&server.name, "PC", 1);
+            let conflict_id: &'static str = Box::leak(format!("conflict-{conflict_name}").into_boxed_str());
+            let conflict = file(conflict_id, &conflict_name, bytes.len(), "c1");
+            children.get_mut(parent_id).unwrap().push(conflict.clone());
+            self.contents.lock().unwrap().insert(conflict_id, bytes);
+            self.writable.lock().unwrap().push(conflict_id);
+            self.log.lock().unwrap().push(format!("conflict {id} -> {conflict_name}"));
+            return Ok(ReplaceOutcome::Conflicted { server, conflict });
+        }
+        let entry = &mut children.get_mut(parent_id).unwrap()[idx];
         entry.size = bytes.len() as u64;
         entry.version = format!("{version}+");
         let entry = entry.clone();
@@ -228,7 +243,7 @@ impl Source for Memory {
         let key = *contents.keys().find(|k| **k == id).ok_or("unknown content")?;
         contents.insert(key, bytes);
         self.log.lock().unwrap().push(format!("replace {id}"));
-        Ok(entry)
+        Ok(ReplaceOutcome::Replaced(entry))
     }
 
     fn refused(&self, action: &str, what: &str, _reason: &str) {
@@ -631,6 +646,48 @@ finally { $f.Dispose() }
             attrs & FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS,
             0,
             "file was not dehydrated after external CfDehydratePlaceholder"
+        );
+
+        // Concurrent remote + local edit resolves via conflict copy:
+        // original placeholder aligns back to server (in-sync), conflict copy
+        // appears alongside it, and `refresh()` reports `skipped == 0`.
+        let (ok, text) = act(&format!(
+            "[IO.File]::WriteAllText({}, 'local conflict edit')",
+            at("Papers\\local.txt")
+        ));
+        assert!(ok, "writing conflicting local edit failed: {text}");
+        {
+            let mut children = memory.children.lock().unwrap();
+            let entry = children
+                .get_mut("d-papers")
+                .unwrap()
+                .iter_mut()
+                .find(|e| e.name == "local.txt")
+                .unwrap();
+            entry.version = "remote-v99".into();
+            entry.size = b"server winning bytes".len() as u64;
+            let id = entry.id.clone();
+            let mut contents = memory.contents.lock().unwrap();
+            let key = *contents.keys().find(|k| **k == id).unwrap();
+            contents.insert(key, b"server winning bytes".to_vec());
+        }
+        std::thread::sleep(bd_cloudfiles::SETTLE + std::time::Duration::from_millis(400));
+        let sent = mounted.send_local_changes();
+        assert_eq!(sent.replaced, 1, "expected resolved conflict to count as replaced: {sent:?}");
+        assert_eq!(sent.refused, 0, "resolved conflict must not be refused: {sent:?}");
+        assert!(
+            bd_cloudfiles::is_placeholder_in_sync(&local_path),
+            "conflicted placeholder must be marked in-sync after conflict copy upload"
+        );
+        let conflict_path = root.join("Papers").join("local (conflict PC).txt");
+        assert!(
+            conflict_path.exists(),
+            "conflict copy placeholder should appear alongside original"
+        );
+        let refreshed = mounted.refresh().expect("refresh after conflict");
+        assert_eq!(
+            refreshed.skipped, 0,
+            "reconcile must not skip resolved conflict placeholder: {refreshed:?}"
         );
     }
 

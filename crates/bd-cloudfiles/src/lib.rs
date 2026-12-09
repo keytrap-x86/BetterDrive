@@ -91,6 +91,16 @@ pub fn read_mark_locked(mark: &[u8]) -> bool {
     mark_flags(mark).contains('l')
 }
 
+/// Result of replacing a file's content in the source.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReplaceOutcome {
+    /// The local bytes replaced the remote file cleanly.
+    Replaced(Entry),
+    /// A version conflict was resolved by keeping the server's version under
+    /// the original name and uploading the local bytes as `conflict`.
+    Conflicted { server: Entry, conflict: Entry },
+}
+
 /// What `Mount::send_local_changes` sent to the source.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct Sent {
@@ -152,8 +162,10 @@ pub trait Source: Send + Sync + 'static {
         Err("read-only".into())
     }
     /// A file was modified locally: send its new content, if the source
-    /// still holds the version the change started from.
-    fn replace(&self, _id: &str, _version: &str, _content: &std::path::Path) -> Result<Entry, String> {
+    /// still holds the version the change started from. On a version conflict,
+    /// the source resolves it by preserving the server item and uploading a
+    /// conflict copy, returning [`ReplaceOutcome::Conflicted`].
+    fn replace(&self, _id: &str, _version: &str, _content: &std::path::Path) -> Result<ReplaceOutcome, String> {
         Err("read-only".into())
     }
     /// May a file or folder with this name be created in this folder? For
@@ -380,5 +392,38 @@ mod tests {
         assert_eq!(read_everything_cancellable(&dir, &active), (1, 64));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn replace_outcome_distinguishes_clean_and_conflicted() {
+        let server = Entry {
+            id: "srv".into(),
+            name: "report.docx".into(),
+            is_folder: false,
+            size: 10,
+            modified: None,
+            version: "v2".into(),
+            shared: false,
+            read_only: false,
+            locked: false,
+            can_add: false,
+            can_edit: true,
+            can_delete: true,
+        };
+        let conflict = Entry {
+            id: "cnf".into(),
+            name: "report (conflict PC).docx".into(),
+            ..server.clone()
+        };
+        let clean = ReplaceOutcome::Replaced(server.clone());
+        let conflicted = ReplaceOutcome::Conflicted {
+            server: server.clone(),
+            conflict: conflict.clone(),
+        };
+        assert_ne!(clean, conflicted);
+        assert!(matches!(
+            conflicted,
+            ReplaceOutcome::Conflicted { server: s, conflict: c } if s.id == "srv" && c.name == "report (conflict PC).docx"
+        ));
     }
 }

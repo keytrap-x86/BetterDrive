@@ -366,6 +366,7 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
                     }
                     moved = true
                 }
+                var shouldFetchContent = false
                 if changedFields.contains(.contents), let newContents {
                     if let size = (try? newContents.resourceValues(forKeys: [.fileSizeKey]).fileSize), size > 0 {
                         progress.totalUnitCount = Int64(size)
@@ -374,6 +375,10 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
                     // After a move, the version changed because of us: stop comparing it.
                     if !moved, let base = Item.engineVersion(of: version) { params["base"] = base }
                     reply = try engine.call("replace", params)
+                    if let dict = reply as? [String: Any], dict["conflict"] != nil {
+                        shouldFetchContent = true
+                        NSFileProviderManager(for: self.domain)?.signalEnumerator(for: .workingSet) { _ in }
+                    }
                 }
                 // Other fields (tags, last opened date…) do not go to OneDrive.
                 let current = try reply ?? engine.call("item", ["id": id])
@@ -382,7 +387,7 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
                     return
                 }
                 progress.completedUnitCount = progress.totalUnitCount
-                completionHandler(result, [], false, nil)
+                completionHandler(result, [], shouldFetchContent, nil)
             } catch {
                 self.log.error("modify \(name, privacy: .public): \(error.localizedDescription, privacy: .public)")
                 completionHandler(nil, [], false, Enumerator.providerError(error))

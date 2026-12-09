@@ -48,4 +48,7 @@ impl<R: DeltaSource> RemoteDrive for ReadOnly<R> {
     async fn has_children(&mut self, _: &str) -> Result<bool> {
         refused("list children")
     }
+    async fn get_item(&mut self, _: &str) -> Result<RemoteItem> {
+        refused("read item")
+    }
 }

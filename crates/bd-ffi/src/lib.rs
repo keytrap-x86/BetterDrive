@@ -1276,12 +1276,29 @@ impl Bridge {
             }
         }
         match done.map_err(write_failure)? {
-            Some(item) => {
+            write::Recorded::Wrote(item) => {
                 let inner = self.locked()?;
                 let fresh = inner.provider()?.item(&item.id).map_err(provider_failure)?;
                 Ok(fresh.as_ref().map(item_json).unwrap_or(Value::Null))
             }
-            None => Ok(Value::Null),
+            write::Recorded::Conflicted { server, conflict } => {
+                let account = self.data_dir.to_string_lossy().into_owned();
+                bd_activity::log_info(
+                    "sync",
+                    &account,
+                    format!("Saved conflict copy “{}” alongside “{}”", conflict.name, server.name),
+                );
+                let inner = self.locked()?;
+                let provider = inner.provider()?;
+                let fresh_server = provider.item(&server.id).map_err(provider_failure)?;
+                let fresh_conflict = provider.item(&conflict.id).map_err(provider_failure)?;
+                let mut reply = fresh_server.as_ref().map(item_json).unwrap_or(Value::Null);
+                if let (Some(obj), Some(conflict_item)) = (reply.as_object_mut(), fresh_conflict.as_ref()) {
+                    obj.insert("conflict".into(), item_json(conflict_item));
+                }
+                Ok(reply)
+            }
+            write::Recorded::Deleted => Ok(Value::Null),
         }
     }
 
@@ -1292,50 +1309,56 @@ impl Bridge {
         what: &str,
         size: u64,
         keyed_src: Option<&str>,
-    ) -> Result<Option<bd_model::RemoteItem>, write::WriteError> {
+    ) -> Result<write::Recorded, write::WriteError> {
         use write::WriteError as W;
-        let lock = || self.locked().map_err(|f| W::NotSignedIn(f.message));
-        // 1. Check, lock held. No network call before this succeeds.
-        let (plan, drive) = {
-            let inner = lock()?;
-            let provider = inner.provider().map_err(|f| W::NotSignedIn(f.message))?;
-            let drive = inner.drive().map_err(|f| W::NotSignedIn(f.message))?;
-            (
-                write::Guard {
+        struct BridgeGuard<'a>(&'a Bridge);
+        impl write::GuardAccess for BridgeGuard<'_> {
+            fn with_guard<T>(
+                &mut self,
+                f: impl FnOnce(&write::Guard<'_>) -> Result<T, write::WriteError>,
+            ) -> Result<T, write::WriteError> {
+                let inner = self.0.locked().map_err(|e| W::NotSignedIn(e.message))?;
+                let provider = inner.provider().map_err(|e| W::NotSignedIn(e.message))?;
+                let drive = inner.drive().map_err(|e| W::NotSignedIn(e.message))?;
+                let guard = write::Guard {
                     store: provider.store(),
                     drive,
                     scope: write::WriteScope::All,
-                }
-                .check(op)?,
-                drive,
-            )
-        };
-        // 2. Send, without the lock. Record in Activity so macOS Finder writes appear in the app.
-        let mut graph = self.graph().map_err(|f| W::NotSignedIn(f.message))?;
-        let account = self.data_dir.to_string_lossy().into_owned();
-        let mut doing = bd_activity::begin(&account, kind, what, size);
-        if let Some(key) = keyed_src {
-            doing = doing.keyed(key);
+                };
+                f(&guard)
+            }
         }
-        let done = match self.runtime.block_on(plan.run(&mut graph)) {
-            Ok(done) => {
-                doing.done();
-                done
+        let account = self.data_dir.to_string_lossy().into_owned();
+        let conflict_label = bd_model::names::computer_name();
+        let mut access = BridgeGuard(self);
+        let mut doing = None;
+        let result = self.runtime.block_on(write::execute_with(
+            &mut access,
+            || self.graph().map_err(|f| W::NotSignedIn(f.message)),
+            op,
+            &conflict_label,
+            || {
+                let mut t = bd_activity::begin(&account, kind, what, size);
+                if let Some(key) = keyed_src {
+                    t = t.keyed(key);
+                }
+                doing = Some(t);
+            },
+        ));
+        match result {
+            Ok(recorded) => {
+                if let Some(t) = doing {
+                    t.done();
+                }
+                Ok(recorded)
             }
             Err(e) => {
-                doing.failed(&e.to_string());
-                return Err(e);
+                if let Some(t) = doing {
+                    t.failed(&e.to_string());
+                }
+                Err(e)
             }
-        };
-        // 3. Record, lock held.
-        let inner = lock()?;
-        let provider = inner.provider().map_err(|f| W::NotSignedIn(f.message))?;
-        write::Guard {
-            store: provider.store(),
-            drive,
-            scope: write::WriteScope::All,
         }
-        .record(done)
     }
 
     /// Adds a refusal to the journal the app shows. Must never make the call fail.

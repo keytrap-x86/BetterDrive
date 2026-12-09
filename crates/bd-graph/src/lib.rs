@@ -92,4 +92,7 @@ pub trait RemoteDrive: DeltaSource {
     /// Returns `true` if a remote folder currently has at least one live child.
     /// Used before non-recursive folder deletes so unseen remote children are never destroyed.
     async fn has_children(&mut self, id: &str) -> Result<bool>;
+
+    /// Fetches the latest metadata for a single item from the server.
+    async fn get_item(&mut self, id: &str) -> Result<bd_model::RemoteItem>;
 }

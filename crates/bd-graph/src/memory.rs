@@ -170,6 +170,13 @@ impl MemoryDrive {
         Ok(())
     }
 
+    /// Simulates a SharePoint metadata-only eTag bump without changing file bytes.
+    pub fn bump_etag(&mut self, id: &str) -> Result<()> {
+        self.live(id)?;
+        self.bump(id);
+        Ok(())
+    }
+
     pub fn rename(&mut self, id: &str, new_parent: &str, new_name: &str) -> Result<()> {
         self.live(id)?;
         self.live(new_parent)?;
@@ -374,6 +381,11 @@ impl RemoteDrive for MemoryDrive {
             .nodes
             .values()
             .any(|n| !n.deleted && n.parent.as_deref() == Some(id)))
+    }
+
+    async fn get_item(&mut self, id: &str) -> Result<RemoteItem> {
+        let n = self.live(id)?;
+        Ok(self.to_item(id, n))
     }
 }
 

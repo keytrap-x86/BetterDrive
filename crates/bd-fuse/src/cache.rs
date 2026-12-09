@@ -241,22 +241,6 @@ impl Content {
             let _ = write_atomic(&self.note(), note.as_bytes());
         }
     }
-
-    /// Gives the modified content away (to be kept beside the file after a
-    /// conflict) and goes back to holding nothing.
-    pub fn set_aside(&mut self, to: &Path) -> std::io::Result<()> {
-        if let Some(dir) = to.parent() {
-            std::fs::create_dir_all(dir)?;
-        }
-        std::fs::rename(&self.path, to)?;
-        self.file = open(&self.path)?;
-        self.dirty = None;
-        self.size = 0;
-        self.version = String::new();
-        self.have = Vec::new();
-        let _ = std::fs::remove_file(self.note());
-        Ok(())
-    }
 }
 
 fn open(path: &Path) -> std::io::Result<File> {

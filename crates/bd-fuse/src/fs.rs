@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use bd_cloudfiles::{Entry, Sent, Source, SETTLE};
+use bd_cloudfiles::{Entry, ReplaceOutcome, Sent, Source, SETTLE};
 use fuser::{
     Errno, FileAttr, FileHandle, FileType, Filesystem, FopenFlags, Generation, INodeNo, LockOwner, OpenAccMode,
     OpenFlags, RenameFlags, ReplyAttr, ReplyCreate, ReplyData, ReplyDirectory, ReplyEmpty, ReplyEntry, ReplyOpen,
@@ -23,7 +23,7 @@ use fuser::{
 };
 
 use crate::cache::{Cache, Content, Dirty};
-use crate::{conflict_name, is_indexer, is_scratch};
+use crate::{is_indexer, is_scratch};
 
 /// How long Linux may remember a name or a size without asking again.
 const TTL: Duration = Duration::from_secs(1);
@@ -183,6 +183,9 @@ pub struct Shared {
     refusals: Mutex<HashMap<String, Instant>>,
     /// Files aside that the source refused, with the date they had then.
     refused_local: Mutex<HashMap<PathBuf, SystemTime>>,
+    /// Modified remote files whose upload was permanently refused, keyed by item id
+    /// with `(wrote, size)` so we don't retry or spam refusals until edited again.
+    refused_modified: Mutex<HashMap<String, (Instant, u64)>>,
     uid: u32,
     gid: u32,
 }
@@ -267,6 +270,7 @@ impl Shared {
             writable: Mutex::new(HashMap::new()),
             refusals: Mutex::new(HashMap::new()),
             refused_local: Mutex::new(HashMap::new()),
+            refused_modified: Mutex::new(HashMap::new()),
             // SAFETY: these calls cannot fail and touch no memory.
             uid: unsafe { libc::getuid() },
             gid: unsafe { libc::getgid() },
@@ -559,52 +563,68 @@ impl Shared {
             Kind::Local { name } => {
                 let path = self.local_path(&node.parent_id, &name);
                 let mut open = lock(&self.local)?;
-                let file = File::options().read(true).write(write).open(&path).map_err(Errno::from)?;
-                *open.entry(path.clone()).or_insert(0) += 1;
-                drop(open);
-                self.register(Handle::Local { file, path })
-            }
-            Kind::Remote(entry) if entry.is_folder => Err(Errno::EISDIR),
-            Kind::Remote(entry) => {
-                if write && self.source.check_replace(&entry.id).is_err() {
-                    // Told to the program at once; not worth a line in the journal.
-                    return Err(Errno::EACCES);
-                }
-                let content = self.cache.get(&entry).map_err(errno)?;
-                {
-                    let mut guard = match lock(&content) {
-                        Ok(g) => g,
-                        Err(e) => {
-                            self.cache.evict_if_idle(&entry.id);
-                            return Err(e);
-                        }
-                    };
-                    if !guard.is_complete() && asked_by_indexer(pid) {
-                        // It would download the whole drive, one file after the other.
-                        // Release the cache entry so the FD is not leaked (opens was not incremented).
-                        drop(guard);
-                        self.cache.evict_if_idle(&entry.id);
-                        return Err(Errno::EACCES);
+                match File::options().read(true).write(write).open(&path) {
+                    Ok(file) => {
+                        *open.entry(path.clone()).or_insert(0) += 1;
+                        self.register(Handle::Local { file, path })
                     }
-                    guard.opens += 1;
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        drop(open);
+                        // `send_created` may have just migrated this file to `Kind::Remote`.
+                        let refreshed = self.node(ino)?;
+                        match refreshed.kind {
+                            Kind::Remote(entry) => self.open_remote_node(entry, refreshed.parent_id, write, pid),
+                            Kind::Local { .. } => Err(Errno::ENOENT),
+                        }
+                    }
+                    Err(e) => Err(Errno::from(e)),
                 }
-                let id = entry.id.clone();
-                let res = self.register(Handle::Remote {
-                    content,
-                    how: Dirty {
-                        base: entry.version,
-                        parent_id: node.parent_id,
-                        name: entry.name,
-                    },
-                    id: entry.id,
-                    write,
-                });
-                if res.is_err() {
-                    self.cache.closed(&id);
-                }
-                res
             }
+            Kind::Remote(entry) => self.open_remote_node(entry, node.parent_id, write, pid),
         }
+    }
+
+    fn open_remote_node(&self, entry: Entry, parent_id: String, write: bool, pid: u32) -> Result<FileHandle, Errno> {
+        if entry.is_folder {
+            return Err(Errno::EISDIR);
+        }
+        if write && self.source.check_replace(&entry.id).is_err() {
+            // Told to the program at once; not worth a line in the journal.
+            return Err(Errno::EACCES);
+        }
+        let content = self.cache.get(&entry).map_err(errno)?;
+        {
+            let mut guard = match lock(&content) {
+                Ok(g) => g,
+                Err(e) => {
+                    self.cache.evict_if_idle(&entry.id);
+                    return Err(e);
+                }
+            };
+            if !guard.is_complete() && asked_by_indexer(pid) {
+                // It would download the whole drive, one file after the other.
+                // Release the cache entry so the FD is not leaked (opens was not incremented).
+                drop(guard);
+                self.cache.evict_if_idle(&entry.id);
+                return Err(Errno::EACCES);
+            }
+            guard.opens += 1;
+        }
+        let id = entry.id.clone();
+        let res = self.register(Handle::Remote {
+            content,
+            how: Dirty {
+                base: entry.version,
+                parent_id,
+                name: entry.name,
+            },
+            id: entry.id,
+            write,
+        });
+        if res.is_err() {
+            self.cache.closed(&id);
+        }
+        res
     }
 
     fn close(&self, fh: FileHandle) {
@@ -878,6 +898,13 @@ impl Shared {
                 sent.waiting += 1;
                 return;
             }
+            if self
+                .refused_modified
+                .lock()
+                .is_ok_and(|r| r.get(&guard.id) == Some(&(guard.wrote, guard.size)))
+            {
+                return;
+            }
             guard.sync_data();
             let seq = self.next_fh.fetch_add(1, Ordering::Relaxed);
             let stage = guard
@@ -892,22 +919,17 @@ impl Shared {
         };
 
         self.invalidate(&how.parent_id);
-        // Never over a version this computer has not seen.
-        let theirs = self
-            .listing(&how.parent_id)
-            .ok()
-            .and_then(|listing| listing.by_id.get(&id).map(|&i| listing.entries[i].version.clone()));
-        let result = match theirs {
-            Some(version) if version != how.base => Err((false, "the file changed on OneDrive meanwhile".to_owned())),
-            _ => self
-                .source
-                .replace(&id, &how.base, &stage)
-                .map_err(|reason| (self.source.passing(), reason)),
-        };
+        let result = self
+            .source
+            .replace(&id, &how.base, &stage)
+            .map_err(|reason| (self.source.passing(), reason));
         let _ = std::fs::remove_file(&stage);
 
         match result {
-            Ok(entry) => {
+            Ok(ReplaceOutcome::Replaced(entry)) => {
+                if let Ok(mut refused) = self.refused_modified.lock() {
+                    refused.remove(&id);
+                }
                 let evict = {
                     let Ok(mut guard) = content.lock() else { return };
                     if guard.dirty.as_ref() != Some(&how) {
@@ -928,49 +950,41 @@ impl Shared {
                 }
                 sent.replaced += 1;
             }
-            Err((true, _)) => sent.waiting += 1,
-            Err((false, reason)) => {
-                // Choose a free conflict name without holding the per-file mutex.
-                let mut name = conflict_name(&how.name, 1);
-                let mut n = 1u32;
-                let mut free = false;
-                while n <= 1000 {
-                    match self.find(&how.parent_id, &name) {
-                        Ok(None) => {
-                            free = true;
-                            break;
-                        }
-                        Ok(Some(_)) => {
-                            n += 1;
-                            name = conflict_name(&how.name, n);
-                        }
-                        Err(_) => {
-                            // Cannot verify conflict name availability right now: retry later.
-                            sent.waiting += 1;
-                            return;
-                        }
-                    }
+            Ok(ReplaceOutcome::Conflicted { server, .. }) => {
+                if let Ok(mut refused) = self.refused_modified.lock() {
+                    refused.remove(&id);
                 }
-                if !free {
-                    sent.waiting += 1;
-                    return;
-                }
-                let aside_ok = {
+                // The shared engine already uploaded the local snapshot as a conflict copy
+                // and recorded both `server` and the conflict copy in `bd-store`.
+                let drop_dirty = {
                     let Ok(mut guard) = content.lock() else { return };
                     if guard.dirty.as_ref() != Some(&how) {
-                        return;
-                    }
-                    if guard.opens > 0 {
+                        false
+                    } else if guard.wrote == snap_wrote && guard.size == snap_size && guard.opens == 0 {
+                        true
+                    } else {
+                        // Newer edits arrived while the conflict copy was uploading: keep
+                        // them dirty on top of `server` so they are never lost.
+                        guard.rebased(&server);
                         sent.waiting += 1;
-                        return;
+                        false
                     }
-                    guard.set_aside(&self.local_path(&how.parent_id, &name)).is_ok()
                 };
-                if aside_ok {
+                if drop_dirty {
                     self.cache.forget(&id);
-                    self.source.refused("replace", &how.name, &reason);
-                    sent.refused += 1;
                 }
+                sent.replaced += 1;
+            }
+            Err((true, _)) => sent.waiting += 1,
+            Err((false, reason)) => {
+                // Non-conflict permanent error (AccessDenied, QuotaExceeded, Locked, ReadOnly,
+                // OutOfScope): record the refusal without calling `set_aside` or creating
+                // spurious `(conflict)` files.
+                if let Ok(mut refused) = self.refused_modified.lock() {
+                    refused.insert(id.clone(), (snap_wrote, snap_size));
+                }
+                self.source.refused("replace", &how.name, &reason);
+                sent.refused += 1;
             }
         }
         self.invalidate(&how.parent_id);
@@ -996,28 +1010,41 @@ impl Shared {
         // Release `self.local` before network upload so other local files stay responsive.
         match self.source.create_file(parent_id, name, path) {
             Ok(entry) => {
-                let Ok(open) = self.local.lock() else { return };
-                if open.contains_key(path) {
-                    // Re-opened while uploading: keep local file intact so open writes are not lost.
-                    drop(open);
-                    self.invalidate(parent_id);
-                    sent.created += 1;
-                    sent.waiting += 1;
-                    return;
-                }
-                let unchanged = std::fs::metadata(path)
-                    .is_ok_and(|m| m.len() == len && m.modified().unwrap_or(UNIX_EPOCH) == modified);
-                // The file sent is the content of the new item: keep it.
+                let Ok(mut open) = self.local.lock() else { return };
+                let reopened = open.contains_key(path);
+                let unchanged = !reopened
+                    && std::fs::metadata(path)
+                        .is_ok_and(|m| m.len() == len && m.modified().unwrap_or(UNIX_EPOCH) == modified);
+                let how = Dirty {
+                    base: entry.version.clone(),
+                    parent_id: parent_id.to_owned(),
+                    name: name.to_owned(),
+                };
+                // The file sent is the content of the new item: move it into the remote
+                // cache entry. If it was reopened while uploading, upgrade its open local
+                // handles to remote handles so follow-up writes upload via `send_modified`.
                 let kept = self.cache.get(&entry).and_then(|content| {
-                    let mut content = content.lock().map_err(|_| libc::EIO)?;
-                    let how = Dirty {
-                        base: entry.version.clone(),
-                        parent_id: parent_id.to_owned(),
-                        name: name.to_owned(),
-                    };
-                    content.take(path, &how)?;
-                    if unchanged {
-                        content.sent(&entry);
+                    let mut guard = content.lock().map_err(|_| libc::EIO)?;
+                    guard.take(path, &how)?;
+                    if reopened {
+                        let mut upgraded = 0u32;
+                        if let Ok(mut handles) = self.handles.lock() {
+                            for handle in handles.values_mut() {
+                                if matches!(&**handle, Handle::Local { path: p, .. } if p == path) {
+                                    *handle = Arc::new(Handle::Remote {
+                                        content: content.clone(),
+                                        id: entry.id.clone(),
+                                        write: true,
+                                        how: how.clone(),
+                                    });
+                                    upgraded += 1;
+                                }
+                            }
+                        }
+                        guard.opens += upgraded;
+                        open.remove(path);
+                    } else if unchanged {
+                        guard.sent(&entry);
                     }
                     Ok(())
                 });
@@ -1030,9 +1057,11 @@ impl Shared {
                 } else {
                     sent.waiting += 1;
                 }
-                if let Ok(mut nodes) = self.nodes.lock() {
-                    if let Some(ino) = nodes.known(&local_key(parent_id, name)) {
-                        nodes.rebind(ino, Kind::Remote(entry), parent_id);
+                if kept.is_ok() || unchanged {
+                    if let Ok(mut nodes) = self.nodes.lock() {
+                        if let Some(ino) = nodes.known(&local_key(parent_id, name)) {
+                            nodes.rebind(ino, Kind::Remote(entry), parent_id);
+                        }
                     }
                 }
                 self.invalidate(parent_id);
@@ -1386,7 +1415,8 @@ impl Filesystem for Fs {
     ) {
         let s = &self.0;
         let made = s.make_local(parent, name).and_then(|(_, path, file, attr)| {
-            *lock(&s.local)?.entry(path.clone()).or_insert(0) += 1;
+            let mut open = lock(&s.local)?;
+            *open.entry(path.clone()).or_insert(0) += 1;
             Ok((attr, s.register(Handle::Local { file, path })?))
         });
         match made {

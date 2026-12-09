@@ -5,9 +5,9 @@ use std::time::Duration;
 use bd_auth::Authenticator;
 #[cfg(windows)]
 use bd_cloudfiles::Presentation;
-use bd_cloudfiles::{Entry, Source};
+use bd_cloudfiles::{Entry, ReplaceOutcome, Source};
 use bd_ffi::write::{self, Guard, Op, Plan, WriteError};
-use bd_graph::{GraphClient, RemoteDrive};
+use bd_graph::GraphClient;
 use bd_provider::Provider;
 use bd_store::Store;
 use bd_sync::observe_remote;
@@ -160,6 +160,12 @@ impl Drop for Engine {
     }
 }
 
+enum SendOutcome {
+    Wrote(Entry),
+    Conflicted { server: Entry, conflict: Entry },
+    Deleted,
+}
+
 struct Drive {
     provider: Mutex<Provider>,
     graph: GraphClient,
@@ -257,7 +263,7 @@ impl Drive {
     }
 
     /// Checks, sends to OneDrive, records what OneDrive did.
-    fn send(&self, op: Op) -> Result<Option<Entry>, String> {
+    fn send(&self, op: Op) -> Result<SendOutcome, String> {
         if bd_ffi::prefs::sync(&self.data_dir).paused {
             LAST.set("network");
             return Err("sync is paused".into());
@@ -282,45 +288,41 @@ impl Drive {
             Op::Replace { id, .. } | Op::Delete { id, .. } | Op::Move { id, .. } => Some(id.clone()),
             _ => None,
         };
-        let replace_ctx = match &op {
-            Op::Replace { id, src, base } => {
-                let old_size = self
-                    .locked()
-                    .ok()
-                    .and_then(|p| p.store().remote_get(self.drive_id, id).ok().flatten())
-                    .map(|r| r.size);
-                Some((id.clone(), src.clone(), base.clone(), old_size))
-            }
-            _ => None,
-        };
-        let plan = self.check(op)?;
-        let doing = bd_activity::begin(&self.account, kind, &what, total).keyed(&key);
-        // The lock is not held during the network call.
-        let mut run_result = self.runtime.block_on(plan.run(&mut self.graph.clone()));
-        // SharePoint frequently bumps a file's metadata `eTag` right after creation or
-        // property indexing without modifying its content bytes. If `upload_replace` hits
-        // `412 Precondition Failed` (`WriteError::Changed`), re-check the live server item:
-        // only retry once with the fresh `eTag` if the server's content hash (or 0-byte size)
-        // is still unchanged, so genuine concurrent edits are never overwritten.
-        if let (Err(WriteError::Changed), Some((id, src, base, old_size))) = (&run_result, replace_ctx) {
-            let mut graph = self.graph.clone();
-            if let Ok(latest) = self.runtime.block_on(graph.get_item(&id)) {
-                let content_unchanged = (old_size == Some(0) && latest.size == 0)
-                    || (base.is_some() && latest.quick_xor_hash.as_deref() == base.as_deref());
-                if content_unchanged {
-                    if let Some(fresh_etag) = latest.etag.as_deref().filter(|e| !e.is_empty()) {
-                        if let Ok(item) = self
-                            .runtime
-                            .block_on(graph.upload_replace(&id, fresh_etag, &src))
-                        {
-                            run_result = Ok(bd_ffi::write::Done::Wrote(item));
-                        }
-                    }
-                }
+        struct DriveGuard<'a>(&'a Drive);
+        impl bd_ffi::write::GuardAccess for DriveGuard<'_> {
+            fn with_guard<T>(
+                &mut self,
+                f: impl FnOnce(&Guard<'_>) -> Result<T, WriteError>,
+            ) -> Result<T, WriteError> {
+                let provider = self.0.locked().map_err(WriteError::NotSignedIn)?;
+                let guard = Guard {
+                    store: provider.store(),
+                    drive: self.0.drive_id,
+                    scope: self.0.scope(),
+                };
+                f(&guard)
             }
         }
-        let done = match run_result {
-            Ok(done) => done,
+        let mut graph = self.graph.clone();
+        let conflict_label = bd_model::names::computer_name();
+        let mut access = DriveGuard(self);
+        let mut doing = None;
+        let result = self.runtime.block_on(bd_ffi::write::execute(
+            &mut access,
+            &mut graph,
+            op,
+            &conflict_label,
+            || {
+                doing = Some(bd_activity::begin(&self.account, kind, &what, total).keyed(&key));
+            },
+        ));
+        let recorded = match result {
+            Ok(recorded) => {
+                if let Some(t) = doing {
+                    t.done();
+                }
+                recorded
+            }
             Err(e) => {
                 if matches!(e, WriteError::AccessDenied(_)) {
                     if let (Some((target, bit)), Ok(provider)) = (reactive_perm_target, self.locked()) {
@@ -336,26 +338,51 @@ impl Drive {
                     }
                 }
                 let reason = self.fail(e);
-                doing.failed(&reason);
+                if let Some(t) = doing {
+                    t.failed(&reason);
+                }
                 return Err(reason);
             }
         };
-        doing.done();
         let provider = self.locked()?;
-        let guard = Guard {
-            store: provider.store(),
-            drive: self.drive_id,
-            scope: self.scope(),
-        };
-        let Some(item) = guard.record(done).map_err(|e| self.fail(e))? else {
-            return Ok(None);
-        };
-        let item = provider.item(&item.id).map_err(|e| e.to_string())?;
-        Ok(item.map(entry_of))
+        match recorded {
+            bd_ffi::write::Recorded::Wrote(item) => {
+                let entry = provider
+                    .item(&item.id)
+                    .map_err(|e| e.to_string())?
+                    .map(entry_of)
+                    .ok_or_else(|| "the item is not visible".to_owned())?;
+                Ok(SendOutcome::Wrote(entry))
+            }
+            bd_ffi::write::Recorded::Conflicted { server, conflict } => {
+                bd_activity::log_info(
+                    "sync",
+                    &self.account,
+                    format!("Saved conflict copy “{}” alongside “{}”", conflict.name, server.name),
+                );
+                let server_entry = provider
+                    .item(&server.id)
+                    .map_err(|e| e.to_string())?
+                    .map(entry_of)
+                    .ok_or_else(|| "the server item is not visible".to_owned())?;
+                let conflict_entry = provider
+                    .item(&conflict.id)
+                    .map_err(|e| e.to_string())?
+                    .map(entry_of)
+                    .ok_or_else(|| "the conflict copy is not visible".to_owned())?;
+                Ok(SendOutcome::Conflicted {
+                    server: server_entry,
+                    conflict: conflict_entry,
+                })
+            }
+            bd_ffi::write::Recorded::Deleted => Ok(SendOutcome::Deleted),
+        }
     }
 
     fn write(&self, action: &'static str, op: Op) -> Result<Entry, String> {
-        let entry = self.send(op)?.ok_or("the item is not visible")?;
+        let SendOutcome::Wrote(entry) = self.send(op)? else {
+            return Err("the item is not visible".into());
+        };
         (self.on_event)(Event::Sent {
             action,
             what: entry.name.clone(),
@@ -508,17 +535,32 @@ impl Source for Drive {
         self.write("create_file", op)
     }
 
-    fn replace(&self, id: &str, version: &str, content: &Path) -> Result<Entry, String> {
+    fn replace(&self, id: &str, version: &str, content: &Path) -> Result<ReplaceOutcome, String> {
         // Require the version the local folder was based on to still match OneDrive
-        // so concurrent remote edits are never silently overwritten.
-        self.write(
-            "replace",
-            Op::Replace {
-                id: id.to_owned(),
-                src: content.to_owned(),
-                base: (!version.is_empty()).then(|| version.to_owned()),
-            },
-        )
+        // so concurrent remote edits are never silently overwritten; conflicts are
+        // resolved in the shared engine by uploading a conflict copy.
+        let op = Op::Replace {
+            id: id.to_owned(),
+            src: content.to_owned(),
+            base: (!version.is_empty()).then(|| version.to_owned()),
+        };
+        match self.send(op)? {
+            SendOutcome::Wrote(entry) => {
+                (self.on_event)(Event::Sent {
+                    action: "replace",
+                    what: entry.name.clone(),
+                });
+                Ok(ReplaceOutcome::Replaced(entry))
+            }
+            SendOutcome::Conflicted { server, conflict } => {
+                (self.on_event)(Event::Sent {
+                    action: "conflict",
+                    what: conflict.name.clone(),
+                });
+                Ok(ReplaceOutcome::Conflicted { server, conflict })
+            }
+            SendOutcome::Deleted => Err("the item is not visible".into()),
+        }
     }
 
     fn check_create(&self, parent_id: &str, name: &str) -> Result<(), String> {
