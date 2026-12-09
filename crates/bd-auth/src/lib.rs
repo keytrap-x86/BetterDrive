@@ -149,7 +149,7 @@ const BROWSER_LOGIN_TIMEOUT_SECS: u64 = 600;
 
 fn random_b64url(len: usize) -> Result<String> {
     let mut buf = vec![0u8; len];
-    getrandom::getrandom(&mut buf)
+    getrandom::fill(&mut buf)
         .map_err(|e| std::io::Error::other(format!("OS randomness unavailable: {e}")))?;
     Ok(URL_SAFE_NO_PAD.encode(&buf))
 }

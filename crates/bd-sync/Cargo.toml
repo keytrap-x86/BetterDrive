@@ -18,5 +18,5 @@ unicode-normalization.workspace = true
 winapi-util = "0.1.11"
 
 [dev-dependencies]
-tempfile = "3"
+tempfile.workspace = true
 tokio.workspace = true

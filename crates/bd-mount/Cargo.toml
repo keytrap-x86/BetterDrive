@@ -6,10 +6,10 @@ license.workspace = true
 description = "Windows and Linux: serves the signed-in OneDrive as a folder from the engine's database (used by the app and the command-line tool)"
 
 [dependencies]
-bd-ffi = { path = "../bd-ffi" }
+bd-ffi.workspace = true
 
 [target.'cfg(any(windows, target_os = "linux"))'.dependencies]
-bd-cloudfiles = { path = "../bd-cloudfiles" }
+bd-cloudfiles.workspace = true
 bd-activity.workspace = true
 bd-model.workspace = true
 bd-provider.workspace = true
@@ -20,10 +20,10 @@ bd-sync.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
 tracing.workspace = true
-chrono = { version = "0.4", default-features = false, features = ["std"] }
+chrono = { workspace = true, features = ["std"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-bd-fuse = { path = "../bd-fuse" }
+bd-fuse.workspace = true
 
 [dev-dependencies]
-tempfile = "3"
+tempfile.workspace = true

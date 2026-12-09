@@ -82,6 +82,12 @@ jobs:
       - name: Lint
         if: runner.os == 'Linux'
         run: cargo clippy --workspace --exclude bd-app --all-targets -- -D warnings
+      - name: Workspace dependency inheritance
+        if: runner.os == 'Linux'
+        run: python3 .github/check-workspace-deps.py
+      - name: Dependency audit (cargo-deny)
+        if: runner.os == 'Linux'
+        uses: EmbarkStudios/cargo-deny-action@v2
       # The window (bd-app, GPUI) needs graphics libraries: it is built with
       # the app, not here.
       - run: cargo test --workspace --exclude bd-app
