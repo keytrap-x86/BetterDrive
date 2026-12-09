@@ -15,7 +15,7 @@ mod mac;
 pub(crate) mod motion;
 #[cfg(target_os = "linux")]
 mod onedrive_linux;
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(all(target_os = "macos", feature = "mac-host"), test))]
 mod onedrive_mac;
 #[cfg(windows)]
 mod onedrive_win;

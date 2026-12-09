@@ -326,6 +326,7 @@ impl Host for MacHost {
         let rel = c_string(what);
         let uri = c_string(office_uri);
         let web = c_string(web_url);
+        // SAFETY: `domain`, `rel`, `uri`, and `web` are valid NUL-terminated C strings living through the call.
         unsafe { bd_host_open_office_item(domain.as_ptr(), rel.as_ptr(), uri.as_ptr(), web.as_ptr()) != 0 }
     }
     fn reveal_item(&self, what: &str) -> bool {
@@ -540,8 +541,9 @@ impl Host for MacHost {
     }
     fn restore_onedrive(&self) -> Result<(), String> {
         let marker = self.data_dir()?.join(STOPPED_FILE);
-        // SAFETY: `bd_host_restore_sync_links` and `bd_host_onedrive` take no pointer arguments.
+        // SAFETY: `bd_host_restore_sync_links` takes no pointer arguments.
         let _ = unsafe { bd_host_restore_sync_links() };
+        // SAFETY: `bd_host_onedrive` takes an action code integer with no pointer arguments.
         let launched = unsafe { bd_host_onedrive(2) } == 1;
         match std::fs::remove_file(marker) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.to_string()),
