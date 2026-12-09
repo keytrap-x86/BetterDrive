@@ -33,9 +33,10 @@ use crate::telemetry::{format_net_rate, TelemetrySampler};
 use crate::theme::Tokens;
 use crate::ui::{
     actions, alert_card, animated_checkbox, animated_switch, btn_danger, btn_ghost, btn_icon, btn_primary,
-    btn_primary_lg, btn_secondary, btn_secondary_lg, card, detail, disclosure_header, divider, divider_inset,
-    empty_state, filter_toggle, focus_handle, heading, hero_card, icon_tile, row, sample_entrance, section, segmented,
-    state_detail, status_pill, telemetry_chip, tinted_row, ButtonCursorExt as _,
+    btn_primary_lg, btn_secondary, btn_secondary_lg, card, count_badge, detail, disclosure_header, divider,
+    divider_inset, empty_state, filter_toggle, focus_handle, heading, hero_card, icon_tile, row, sample_entrance,
+    section, segmented, severity_tag, state_detail, status_pill, telemetry_chip, tinted_row, ButtonCursorExt as _,
+    SemanticTone,
 };
 
 /// Concise, localized recovery guidance shown inline beneath a write refusal.
@@ -3624,15 +3625,8 @@ impl MainView {
                         icon: IconName,
                         label: SharedString,
                         count: usize,
-                        badge_color: Hsla| {
+                        badge_tone: SemanticTone| {
             let active = current == page;
-            let badge = (count > 0).then(|| {
-                if count > 99 {
-                    SharedString::from("99+")
-                } else {
-                    SharedString::from(count.to_string())
-                }
-            });
             let fh = focus_handle(id, window, cx);
             h_flex()
                 .id(id)
@@ -3662,25 +3656,7 @@ impl MainView {
                     tokens.icon
                 }))
                 .child(div().flex_1().min_w_0().whitespace_nowrap().truncate().child(label))
-                .when_some(badge, |item, count_text| {
-                    item.child(
-                        div()
-                            .min_w(px(18.))
-                            .h(px(18.))
-                            .px_1p5()
-                            .flex()
-                            .flex_none()
-                            .items_center()
-                            .justify_center()
-                            .rounded_full()
-                            .bg(badge_color)
-                            .text_size(px(11.))
-                            .line_height(px(11.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(gpui_kit::white())
-                            .child(count_text),
-                    )
-                })
+                .when(count > 0, |item| item.child(count_badge(count, badge_tone, tokens)))
                 .on_click(cx.listener(move |this, _, _, cx| this.show(page, cx)))
                 .on_key_down(cx.listener(move |this, ev: &gpui_kit::KeyDownEvent, _, cx| {
                     if matches!(ev.keystroke.key.as_str(), "enter" | "space") {
@@ -3694,7 +3670,7 @@ impl MainView {
             IconName::RefreshCw,
             text(t!("page.sync")),
             refusal_count,
-            tokens.danger,
+            SemanticTone::Danger,
         );
         let nav_activity = item(
             "nav-activity",
@@ -3702,7 +3678,7 @@ impl MainView {
             IconName::Activity,
             text(t!("page.activity")),
             activity_error_count,
-            tokens.warning,
+            SemanticTone::Warning,
         );
         let nav_settings = item(
             "nav-settings",
@@ -3710,7 +3686,7 @@ impl MainView {
             IconName::Settings,
             text(t!("page.settings")),
             0,
-            tokens.danger,
+            SemanticTone::Danger,
         );
 
         let nav_group = div()
@@ -6262,8 +6238,13 @@ impl MainView {
                 .collect(),
         );
         let live_badge = status_pill(
-            if paused { palette.warning } else { palette.success },
+            if paused {
+                SemanticTone::Warning
+            } else {
+                SemanticTone::Success
+            },
             text(if paused { t!("logs.paused") } else { t!("logs.live") }),
+            palette,
         );
         let view_logs_filter = cx.entity().clone();
         let logs_filter_idx = match filter {
@@ -6444,10 +6425,10 @@ impl MainView {
                             .map(|t| t.with_timezone(&chrono::Local).format("%H:%M:%S").to_string())
                             .unwrap_or_default()
                             .into();
-                        let (lvl_text, lvl_color) = match entry.level {
-                            LogLevel::Info => ("INFO", palette.primary),
-                            LogLevel::Warn => ("WARN", palette.warning),
-                            LogLevel::Error => ("ERR", palette.danger),
+                        let (lvl_text, lvl_tone) = match entry.level {
+                            LogLevel::Info => ("INFO", SemanticTone::Info),
+                            LogLevel::Warn => ("WARN", SemanticTone::Warning),
+                            LogLevel::Error => ("ERR", SemanticTone::Danger),
                         };
                         let area = area_label(&entry.area);
                         let account_label: &str = account_names
@@ -6513,19 +6494,7 @@ impl MainView {
                                                     .flex_none()
                                                     .child(ts),
                                             )
-                                            .child(
-                                                div()
-                                                    .px_1p5()
-                                                    .py_0p5()
-                                                    .rounded(px(4.))
-                                                    .bg(lvl_color.opacity(0.14))
-                                                    .text_xs()
-                                                    .font_family(mono.clone())
-                                                    .font_weight(FontWeight::MEDIUM)
-                                                    .text_color(lvl_color)
-                                                    .flex_none()
-                                                    .child(lvl_text),
-                                            )
+                                            .child(severity_tag(lvl_text, lvl_tone, palette))
                                             .child(
                                                 div()
                                                     .flex_1()
