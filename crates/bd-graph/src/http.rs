@@ -724,20 +724,68 @@ impl GraphClient {
         start.parse::<u64>().ok()
     }
 
-    /// Upload by session, in chunks: resumable, and memory bounded to one chunk.
+    /// Upload by simple PUT (bounded to `simple_upload_max`), reading from the
+    /// already-open handle, verifying file stability, and computing QuickXorHash.
+    async fn upload_simple(
+        &self,
+        url: &str,
+        if_match: Option<&str>,
+        src: &Path,
+        mut file: tokio::fs::File,
+        initial: FileStamp,
+    ) -> Result<RemoteItem> {
+        let limit = self.simple_upload_max.saturating_add(1);
+        let cap = usize::try_from(initial.size).unwrap_or(0).min(1024 * 1024);
+        let mut buf = Vec::with_capacity(cap);
+        (&mut file).take(limit).read_to_end(&mut buf).await?;
+        if (buf.len() as u64) > self.simple_upload_max || (buf.len() as u64) != initial.size {
+            return Err(GraphError::LocalFileChanged);
+        }
+        verify_unchanged(&file, src, initial).await?;
+
+        let mut hasher = bd_hash::QuickXor::new();
+        hasher.update(&buf);
+        let uploaded_hash = hasher.finalize_base64();
+
+        let content = bytes::Bytes::from(buf);
+        limits::pace(Direction::Upload, content.len() as u64).await;
+        let resp = self
+            .send(true, || {
+                let req = self
+                    .http
+                    .put(url)
+                    .header(header::CONTENT_TYPE, "application/octet-stream")
+                    .header(header::CONTENT_LENGTH, content.len())
+                    .body(content.clone());
+                match if_match {
+                    Some(e) => req.header(header::IF_MATCH, e),
+                    None => req,
+                }
+            })
+            .await?;
+        let mut item = Self::item_from(resp).await?;
+        fill_missing_hash(&mut item, uploaded_hash);
+        Ok(item)
+    }
+
+    /// Upload by session, in chunks: resumable, memory bounded to one chunk,
+    /// with per-chunk stability checks and streaming QuickXorHash.
     async fn upload_session(
         &self,
         create_url: String,
         if_match: Option<&str>,
         conflict: &str,
         src: &Path,
-        size: u64,
+        mut file: tokio::fs::File,
+        initial: FileStamp,
     ) -> Result<RemoteItem> {
         #[derive(Deserialize)]
         struct Session {
             #[serde(rename = "uploadUrl")]
             upload_url: String,
         }
+        let size = initial.size;
+        verify_unchanged(&file, src, initial).await?;
         let body = serde_json::json!({ "item": { "@microsoft.graph.conflictBehavior": conflict } });
         let resp = self
             .send(true, || {
@@ -750,16 +798,32 @@ impl GraphClient {
             .await?;
         let session: Session = serde_json::from_slice(&resp.bytes().await?)?;
 
-        let mut file = tokio::fs::File::open(src).await?;
         let mut offset = 0u64;
         let mut resyncs = 0u32;
+        let mut hasher = bd_hash::QuickXor::new();
+        let mut hashed_offset = 0u64;
         loop {
-            file.seek(std::io::SeekFrom::Start(offset)).await?;
+            if let Err(e) = verify_unchanged(&file, src, initial).await {
+                let _ = self.http.delete(&session.upload_url).send().await;
+                return Err(e);
+            }
+            if let Err(e) = file.seek(std::io::SeekFrom::Start(offset)).await {
+                let _ = self.http.delete(&session.upload_url).send().await;
+                return Err(e.into());
+            }
             let want = (size - offset).min(self.chunk_size as u64) as usize;
             let mut buf = vec![0u8; want];
             if let Err(e) = file.read_exact(&mut buf).await {
                 let _ = self.http.delete(&session.upload_url).send().await;
+                if e.kind() == std::io::ErrorKind::UnexpectedEof {
+                    return Err(GraphError::LocalFileChanged);
+                }
                 return Err(e.into());
+            }
+            // Re-verify before transmitting (including before the final committing chunk).
+            if let Err(e) = verify_unchanged(&file, src, initial).await {
+                let _ = self.http.delete(&session.upload_url).send().await;
+                return Err(e);
             }
             let range = format!("bytes {}-{}/{}", offset, offset + want as u64 - 1, size);
             // Zero-copy conversion from Vec into Bytes (halves peak upload RAM).
@@ -795,6 +859,19 @@ impl GraphClient {
                         if let Some(next_start) = self.session_next_offset(&session.upload_url).await {
                             if next_start < size && (next_start != offset || matches!(e, GraphError::Http(_))) {
                                 resyncs += 1;
+                                if let Err(sync_err) = sync_hasher_to(
+                                    &mut file,
+                                    src,
+                                    initial,
+                                    &mut hasher,
+                                    &mut hashed_offset,
+                                    next_start,
+                                )
+                                .await
+                                {
+                                    let _ = self.http.delete(&session.upload_url).send().await;
+                                    return Err(sync_err);
+                                }
                                 offset = next_start;
                                 bd_activity::progress(&src.to_string_lossy(), offset);
                                 continue;
@@ -806,12 +883,131 @@ impl GraphClient {
                     return Err(e);
                 }
             };
+            hasher.update(&chunk);
+            hashed_offset += want as u64;
             offset += want as u64;
             bd_activity::progress(&src.to_string_lossy(), offset);
             if offset >= size {
-                return Self::item_from(resp).await;
+                let mut item = Self::item_from(resp).await?;
+                fill_missing_hash(&mut item, hasher.finalize_base64());
+                return Ok(item);
             }
         }
+    }
+}
+
+/// Snapshot of a local file's size, modification time, and platform identity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FileStamp {
+    size: u64,
+    mtime: Option<std::time::SystemTime>,
+    identity: Option<(u64, u64)>,
+}
+
+#[cfg(unix)]
+fn file_identity_from_metadata(m: &std::fs::Metadata) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    Some((m.dev(), m.ino()))
+}
+
+#[cfg(windows)]
+fn file_identity_from_handle(file: &tokio::fs::File) -> Option<(u64, u64)> {
+    use std::os::windows::io::AsRawHandle;
+    // SAFETY: `file` remains open for the duration of `HandleRef`.
+    let handle = unsafe { winapi_util::HandleRef::from_raw_handle(file.as_raw_handle()) };
+    winapi_util::file::information(&handle)
+        .ok()
+        .map(|info| (info.volume_serial_number(), info.file_index()))
+}
+
+#[cfg(windows)]
+fn file_identity_from_path(path: &Path) -> Option<(u64, u64)> {
+    winapi_util::Handle::from_path_any(path)
+        .and_then(|h| winapi_util::file::information(&h))
+        .ok()
+        .map(|info| (info.volume_serial_number(), info.file_index()))
+}
+
+async fn stamp_from_file(file: &tokio::fs::File) -> std::io::Result<FileStamp> {
+    let m = file.metadata().await?;
+    #[cfg(unix)]
+    let identity = file_identity_from_metadata(&m);
+    #[cfg(windows)]
+    let identity = file_identity_from_handle(file);
+    #[cfg(not(any(unix, windows)))]
+    let identity = None;
+    Ok(FileStamp {
+        size: m.len(),
+        mtime: m.modified().ok(),
+        identity,
+    })
+}
+
+async fn stamp_from_path(path: &Path) -> std::io::Result<FileStamp> {
+    let m = tokio::fs::metadata(path).await?;
+    #[cfg(unix)]
+    let identity = file_identity_from_metadata(&m);
+    #[cfg(windows)]
+    let identity = file_identity_from_path(path);
+    #[cfg(not(any(unix, windows)))]
+    let identity = None;
+    Ok(FileStamp {
+        size: m.len(),
+        mtime: m.modified().ok(),
+        identity,
+    })
+}
+
+async fn verify_unchanged(file: &tokio::fs::File, src: &Path, initial: FileStamp) -> Result<()> {
+    let handle_stamp = stamp_from_file(file).await.map_err(|_| GraphError::LocalFileChanged)?;
+    if handle_stamp != initial {
+        return Err(GraphError::LocalFileChanged);
+    }
+    let path_stamp = stamp_from_path(src).await.map_err(|_| GraphError::LocalFileChanged)?;
+    if path_stamp != initial {
+        return Err(GraphError::LocalFileChanged);
+    }
+    Ok(())
+}
+
+async fn sync_hasher_to(
+    file: &mut tokio::fs::File,
+    src: &Path,
+    initial: FileStamp,
+    hasher: &mut bd_hash::QuickXor,
+    hashed_offset: &mut u64,
+    target_offset: u64,
+) -> Result<()> {
+    if target_offset < *hashed_offset {
+        *hasher = bd_hash::QuickXor::new();
+        *hashed_offset = 0;
+    }
+    if target_offset == *hashed_offset {
+        return Ok(());
+    }
+    verify_unchanged(file, src, initial).await?;
+    file.seek(std::io::SeekFrom::Start(*hashed_offset)).await?;
+    let mut buf = [0u8; 64 * 1024];
+    while *hashed_offset < target_offset {
+        let want = (target_offset - *hashed_offset).min(buf.len() as u64) as usize;
+        match file.read_exact(&mut buf[..want]).await {
+            Ok(_) => {
+                hasher.update(&buf[..want]);
+                *hashed_offset += want as u64;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
+                return Err(GraphError::LocalFileChanged);
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+    verify_unchanged(file, src, initial).await?;
+    Ok(())
+}
+
+fn fill_missing_hash(item: &mut RemoteItem, computed: String) {
+    if item.quick_xor_hash.is_none() && !item.is_folder {
+        item.quick_xor_hash = Some(computed);
     }
 }
 
@@ -982,59 +1178,39 @@ impl RemoteDrive for GraphClient {
     }
 
     async fn upload_new(&mut self, parent_id: &str, name: &str, src: &Path) -> Result<RemoteItem> {
-        let size = tokio::fs::metadata(src).await?.len();
+        let file = tokio::fs::File::open(src).await?;
+        let initial = stamp_from_file(&file).await?;
         let base = self.child_url(parent_id, name);
-        if size > 0 && size > self.simple_upload_max {
+        if initial.size > 0 && initial.size > self.simple_upload_max {
             return self
-                .upload_session(format!("{base}/createUploadSession"), None, "fail", src, size)
+                .upload_session(format!("{base}/createUploadSession"), None, "fail", src, file, initial)
                 .await;
         }
-        let content = bytes::Bytes::from(tokio::fs::read(src).await?);
-        limits::pace(Direction::Upload, content.len() as u64).await;
         let url = format!("{base}/content?@microsoft.graph.conflictBehavior=fail");
-        let resp = self
-            .send(true, || {
-                self.http
-                    .put(&url)
-                    .header(header::CONTENT_TYPE, "application/octet-stream")
-                    .header(header::CONTENT_LENGTH, content.len())
-                    .body(content.clone())
-            })
-            .await?;
-        Self::item_from(resp).await
+        self.upload_simple(&url, None, src, file, initial).await
     }
 
     async fn upload_replace(&mut self, id: &str, if_match: &str, src: &Path) -> Result<RemoteItem> {
         if if_match.is_empty() {
             return Err(GraphError::PreconditionFailed);
         }
-        let size = tokio::fs::metadata(src).await?.len();
+        let file = tokio::fs::File::open(src).await?;
+        let initial = stamp_from_file(&file).await?;
         let base = self.item_url(id);
-        if size > 0 && size > self.simple_upload_max {
+        if initial.size > 0 && initial.size > self.simple_upload_max {
             return self
                 .upload_session(
                     format!("{base}/createUploadSession"),
                     Some(if_match),
                     "replace",
                     src,
-                    size,
+                    file,
+                    initial,
                 )
                 .await;
         }
-        let content = bytes::Bytes::from(tokio::fs::read(src).await?);
-        limits::pace(Direction::Upload, content.len() as u64).await;
         let url = format!("{base}/content");
-        let resp = self
-            .send(true, || {
-                self.http
-                    .put(&url)
-                    .header(header::CONTENT_TYPE, "application/octet-stream")
-                    .header(header::CONTENT_LENGTH, content.len())
-                    .header(header::IF_MATCH, if_match)
-                    .body(content.clone())
-            })
-            .await?;
-        Self::item_from(resp).await
+        self.upload_simple(&url, Some(if_match), src, file, initial).await
     }
 
     async fn create_folder(&mut self, parent_id: &str, name: &str) -> Result<RemoteItem> {
@@ -1264,5 +1440,40 @@ mod tests {
         );
         assert_eq!(cache.get(&key, t0 + Duration::from_secs(10)), None);
         assert!(cache.entries.is_empty());
+    }
+
+    #[tokio::test]
+    async fn simple_upload_aborts_without_sending_when_file_grows_past_limit() {
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("PUT"))
+            .respond_with(ResponseTemplate::new(413))
+            .expect(0)
+            .mount(&server)
+            .await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("growing.bin");
+        std::fs::write(&src, b"small").unwrap();
+
+        let file = tokio::fs::File::open(&src).await.unwrap();
+        let initial = stamp_from_file(&file).await.unwrap();
+        assert!(initial.size <= 64);
+
+        // Grow the file past simple_upload_max between metadata inspection and transfer.
+        std::fs::write(&src, vec![b'x'; 200]).unwrap();
+
+        let client = GraphClient::with_base(Arc::new(bd_auth::StaticToken("tok".into())), &server.uri())
+            .unwrap()
+            .with_upload_limits(64, 32);
+        let url = format!("{}/me/drive/items/P:/growing.bin:/content", server.uri());
+        let err = client.upload_simple(&url, None, &src, file, initial).await.unwrap_err();
+        assert!(matches!(err, GraphError::LocalFileChanged), "got {err:?}");
+        assert!(
+            server.received_requests().await.unwrap().is_empty(),
+            "no HTTP request (and no 413) should be sent when file grows past simple_upload_max"
+        );
     }
 }

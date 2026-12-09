@@ -47,6 +47,9 @@ pub enum GraphError {
     /// 507: OneDrive storage quota exceeded.
     #[error("storage quota exceeded (507): {0}")]
     QuotaExceeded(String),
+    /// The local source file changed (size, mtime, or identity) while uploading.
+    #[error("the local file changed during upload")]
+    LocalFileChanged,
     #[error("io : {0}")]
     Io(#[from] std::io::Error),
     #[error("Graph response {status}: {body}")]

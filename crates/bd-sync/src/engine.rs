@@ -1254,15 +1254,18 @@ impl<R: RemoteDrive> Engine<R> {
                 Ok(Outcome::Done)
             }
             (false, true) => {
+                if !self.unchanged_on_disk(&l)? {
+                    return Ok(Outcome::Deferred);
+                }
                 let path = self.path_of(l.node_id)?;
                 let etag = r.etag.clone().unwrap_or_default();
                 match self.remote.upload_replace(&r.id, &etag, &path).await {
-                    Ok(item) => {
-                        self.after_upload(&item, &l)?;
-                        Ok(Outcome::Done)
+                    Ok(item) => self.after_upload(&item, &l),
+                    // The server has a version we have not seen, or the local file
+                    // changed while uploading: defer to the next pass.
+                    Err(GraphError::PreconditionFailed | GraphError::NotFound | GraphError::LocalFileChanged) => {
+                        Ok(Outcome::Deferred)
                     }
-                    // The server has a version we have not seen: at the next delta.
-                    Err(GraphError::PreconditionFailed | GraphError::NotFound) => Ok(Outcome::Deferred),
                     Err(GraphError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => Ok(Outcome::Deferred),
                     Err(e) => Err(e.into()),
                 }
@@ -1630,6 +1633,9 @@ impl<R: RemoteDrive> Engine<R> {
                 return Ok(Outcome::Requeued);
             }
         }
+        if !l.is_folder && !self.unchanged_on_disk(l)? {
+            return Ok(Outcome::Deferred);
+        }
         let path = self.path_of(l.node_id)?;
         let result = if l.is_folder {
             self.remote.create_folder(&ps.remote_id, &l.name).await
@@ -1645,13 +1651,15 @@ impl<R: RemoteDrive> Engine<R> {
                         Ok(())
                     })?;
                     self.report.folders_created_remote += 1;
+                    Ok(Outcome::Done)
                 } else {
-                    self.after_upload(&item, l)?;
+                    self.after_upload(&item, l)
                 }
-                Ok(Outcome::Done)
             }
-            // Name already taken or parent gone on the server, not seen yet: at the next delta.
-            Err(GraphError::NameConflict | GraphError::NotFound) => Ok(Outcome::Deferred),
+            // Name already taken, parent gone on the server, or local file changed while uploading: defer.
+            Err(GraphError::NameConflict | GraphError::NotFound | GraphError::LocalFileChanged) => {
+                Ok(Outcome::Deferred)
+            }
             Err(GraphError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => Ok(Outcome::Deferred),
             Err(e) => Err(e.into()),
         }
@@ -1772,23 +1780,42 @@ impl<R: RemoteDrive> Engine<R> {
         })
     }
 
-    fn after_upload(&mut self, item: &RemoteItem, l: &LocalRow) -> Result<()> {
-        // If Graph omitted `quickXorHash` in the upload response, fall back to the
-        // local hash so `synced.hash` is populated and doesn't trigger a re-upload loop.
-        let mut item = item.clone();
-        if item.quick_xor_hash.is_none() && !item.is_folder {
-            item.quick_xor_hash = self.local_hash(l)?;
-        }
+    fn after_upload(&mut self, item: &RemoteItem, l: &LocalRow) -> Result<Outcome> {
+        let unchanged = self.unchanged_on_disk(l)?;
         self.store.in_transaction(|| -> Result<()> {
-            self.store.remote_put(self.drive, &item)?;
-            if let Some(h) = &item.quick_xor_hash {
-                self.store.local_set_hash(l.node_id, h)?;
+            self.store.remote_put(self.drive, item)?;
+            self.store.synced_put(
+                self.drive,
+                &SyncedRow {
+                    remote_id: item.id.clone(),
+                    node_id: l.node_id,
+                    parent_remote_id: item.parent_id.clone(),
+                    name: item.name.clone(),
+                    is_folder: item.is_folder,
+                    hash: item.quick_xor_hash.clone(),
+                    etag: item.etag.clone(),
+                    local_size: l.size,
+                    local_mtime_ns: l.mtime_ns,
+                },
+            )?;
+            if unchanged {
+                if let Some(h) = &item.quick_xor_hash {
+                    self.store.local_set_hash(l.node_id, h)?;
+                }
+                self.store.local_set_dirty(l.node_id, false)?;
+            } else {
+                // The local file changed while uploading: keep it dirty and do not
+                // overwrite `local_nodes.hash` with the uploaded version's hash.
+                self.store.local_set_dirty(l.node_id, true)?;
             }
-            self.link_item(&item, l)?;
             Ok(())
         })?;
         self.report.uploaded += 1;
-        Ok(())
+        if unchanged {
+            Ok(Outcome::Done)
+        } else {
+            Ok(Outcome::Deferred)
+        }
     }
 
     fn settle(&self, r: &RemoteRow, l: &LocalRow) -> Result<()> {

@@ -1088,3 +1088,268 @@ async fn chunked_upload_new_omits_if_match() {
         .any(|r| r.headers.contains_key("if-match"));
     assert!(!sent_if_match, "upload_new must not send If-Match");
 }
+
+fn item_json_without_hash(id: &str, name: &str, size: u64, etag: &str) -> serde_json::Value {
+    serde_json::json!({
+        "id": id, "name": name, "size": size, "eTag": etag, "cTag": "c",
+        "parentReference": {"id": "PARENT"},
+        "file": {}
+    })
+}
+
+struct MutateFileResponder {
+    path: std::path::PathBuf,
+    new_bytes: Vec<u8>,
+    response: ResponseTemplate,
+}
+
+impl wiremock::Respond for MutateFileResponder {
+    fn respond(&self, _request: &wiremock::Request) -> ResponseTemplate {
+        std::fs::write(&self.path, &self.new_bytes).unwrap();
+        let next_mtime = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_900_000_000);
+        std::fs::File::options()
+            .write(true)
+            .open(&self.path)
+            .unwrap()
+            .set_modified(next_mtime)
+            .unwrap();
+        self.response.clone()
+    }
+}
+
+#[tokio::test]
+async fn session_upload_mutated_between_chunks_deletes_session_and_returns_local_file_changed() {
+    let server = MockServer::start().await;
+    let upload_url = format!("{}/session/mutate", server.uri());
+    Mock::given(method("POST"))
+        .and(path("/me/drive/items/PARENT:/mut%2Ebin:/createUploadSession"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({ "uploadUrl": upload_url })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("mut.bin");
+    let data: Vec<u8> = (0..2500u32).map(|i| (i % 251) as u8).collect();
+    std::fs::write(&src, &data).unwrap();
+
+    // Mutate the file while chunk 1 is being processed by the server.
+    let mut mutated = data.clone();
+    mutated[1500] ^= 0xFF;
+    Mock::given(method("PUT"))
+        .and(path("/session/mutate"))
+        .and(header("content-range", "bytes 0-999/2500"))
+        .respond_with(MutateFileResponder {
+            path: src.clone(),
+            new_bytes: mutated,
+            response: ResponseTemplate::new(202).set_body_json(serde_json::json!({"nextExpectedRanges": ["1000-"]})),
+        })
+        .expect(1)
+        .mount(&server)
+        .await;
+    // Chunk 2 must never be sent once the file changed.
+    Mock::given(method("PUT"))
+        .and(path("/session/mutate"))
+        .and(header("content-range", "bytes 1000-1999/2500"))
+        .respond_with(ResponseTemplate::new(202))
+        .expect(0)
+        .mount(&server)
+        .await;
+    // The client must cancel the partial upload session with HTTP DELETE.
+    Mock::given(method("DELETE"))
+        .and(path("/session/mutate"))
+        .respond_with(ResponseTemplate::new(204))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let mut c = client(&server).with_upload_limits(2000, 1000);
+    let err = c.upload_new("PARENT", "mut.bin", &src).await.unwrap_err();
+    assert!(matches!(err, GraphError::LocalFileChanged), "got {err:?}");
+}
+
+#[tokio::test]
+async fn session_upload_truncated_between_chunks_deletes_session_and_returns_local_file_changed() {
+    let server = MockServer::start().await;
+    let upload_url = format!("{}/session/trunc", server.uri());
+    Mock::given(method("POST"))
+        .and(path("/me/drive/items/PARENT:/trunc%2Ebin:/createUploadSession"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({ "uploadUrl": upload_url })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("trunc.bin");
+    let data: Vec<u8> = (0..2500u32).map(|i| (i % 199) as u8).collect();
+    std::fs::write(&src, &data).unwrap();
+
+    Mock::given(method("PUT"))
+        .and(path("/session/trunc"))
+        .and(header("content-range", "bytes 0-999/2500"))
+        .respond_with(MutateFileResponder {
+            path: src.clone(),
+            new_bytes: b"short".to_vec(),
+            response: ResponseTemplate::new(202).set_body_json(serde_json::json!({"nextExpectedRanges": ["1000-"]})),
+        })
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("DELETE"))
+        .and(path("/session/trunc"))
+        .respond_with(ResponseTemplate::new(204))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let mut c = client(&server).with_upload_limits(2000, 1000);
+    let err = c.upload_new("PARENT", "trunc.bin", &src).await.unwrap_err();
+    assert!(matches!(err, GraphError::LocalFileChanged), "got {err:?}");
+}
+
+#[tokio::test]
+async fn uploads_populate_missing_quick_xor_hash_for_simple_and_session_uploads() {
+    let server = MockServer::start().await;
+
+    // 1. Simple upload where Graph omits quickXorHash.
+    let small_bytes = b"hello without hash";
+    Mock::given(method("PUT"))
+        .and(path("/me/drive/items/PARENT:/small%2Etxt:/content"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(item_json_without_hash(
+            "SMALL",
+            "small.txt",
+            small_bytes.len() as u64,
+            "e1",
+        )))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    // 2. Session upload where Graph omits quickXorHash.
+    let upload_url = format!("{}/session/nohash", server.uri());
+    Mock::given(method("POST"))
+        .and(path("/me/drive/items/PARENT:/big%2Ebin:/createUploadSession"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({ "uploadUrl": upload_url })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let big_bytes: Vec<u8> = (0..2500u32).map(|i| ((i * 31) % 251) as u8).collect();
+    for (range, chunk, last) in [
+        ("bytes 0-999/2500", &big_bytes[0..1000], false),
+        ("bytes 1000-1999/2500", &big_bytes[1000..2000], false),
+        ("bytes 2000-2499/2500", &big_bytes[2000..2500], true),
+    ] {
+        let resp = if last {
+            ResponseTemplate::new(201).set_body_json(item_json_without_hash(
+                "BIG",
+                "big.bin",
+                big_bytes.len() as u64,
+                "e2",
+            ))
+        } else {
+            ResponseTemplate::new(202).set_body_json(serde_json::json!({"nextExpectedRanges": ["x-"]}))
+        };
+        Mock::given(method("PUT"))
+            .and(path("/session/nohash"))
+            .and(header("content-range", range))
+            .and(body_bytes(chunk.to_vec()))
+            .respond_with(resp)
+            .expect(1)
+            .mount(&server)
+            .await;
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let small_path = dir.path().join("small.txt");
+    std::fs::write(&small_path, small_bytes).unwrap();
+    let big_path = dir.path().join("big.bin");
+    std::fs::write(&big_path, &big_bytes).unwrap();
+
+    let mut c = client(&server).with_upload_limits(2000, 1000);
+    let small = c.upload_new("PARENT", "small.txt", &small_path).await.unwrap();
+    assert_eq!(
+        small.quick_xor_hash.as_deref(),
+        Some(bd_hash::hash_bytes(small_bytes).as_str())
+    );
+
+    let big = c.upload_new("PARENT", "big.bin", &big_path).await.unwrap();
+    assert_eq!(
+        big.quick_xor_hash.as_deref(),
+        Some(bd_hash::hash_bytes(&big_bytes).as_str())
+    );
+}
+
+#[tokio::test]
+async fn session_upload_resync_recomputes_quick_xor_hash_accurately() {
+    let server = MockServer::start().await;
+    let upload_url = format!("{}/session/resync", server.uri());
+    Mock::given(method("POST"))
+        .and(path("/me/drive/items/PARENT:/resync%2Ebin:/createUploadSession"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({ "uploadUrl": upload_url })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let data: Vec<u8> = (0..2500u32).map(|i| ((i * 17 + 5) % 251) as u8).collect();
+
+    // First attempt of chunk 2 fails with 416, and GET session rolls back to offset 0.
+    Mock::given(method("PUT"))
+        .and(path("/session/resync"))
+        .and(header("content-range", "bytes 1000-1999/2500"))
+        .respond_with(ResponseTemplate::new(416))
+        .up_to_n_times(1)
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/session/resync"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"nextExpectedRanges": ["0-"]})))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    // Chunk 1 will be sent twice (initially, and after rollback to 0).
+    Mock::given(method("PUT"))
+        .and(path("/session/resync"))
+        .and(header("content-range", "bytes 0-999/2500"))
+        .and(body_bytes(data[0..1000].to_vec()))
+        .respond_with(ResponseTemplate::new(202).set_body_json(serde_json::json!({"nextExpectedRanges": ["1000-"]})))
+        .expect(2)
+        .mount(&server)
+        .await;
+    // Second attempt of chunk 2 succeeds.
+    Mock::given(method("PUT"))
+        .and(path("/session/resync"))
+        .and(header("content-range", "bytes 1000-1999/2500"))
+        .and(body_bytes(data[1000..2000].to_vec()))
+        .respond_with(ResponseTemplate::new(202).set_body_json(serde_json::json!({"nextExpectedRanges": ["2000-"]})))
+        .expect(1)
+        .mount(&server)
+        .await;
+    // Final chunk returns item without quickXorHash.
+    Mock::given(method("PUT"))
+        .and(path("/session/resync"))
+        .and(header("content-range", "bytes 2000-2499/2500"))
+        .and(body_bytes(data[2000..2500].to_vec()))
+        .respond_with(ResponseTemplate::new(201).set_body_json(item_json_without_hash(
+            "RS1",
+            "resync.bin",
+            data.len() as u64,
+            "e1",
+        )))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("resync.bin");
+    std::fs::write(&src, &data).unwrap();
+
+    let mut c = client(&server).with_upload_limits(2000, 1000);
+    let item = c.upload_new("PARENT", "resync.bin", &src).await.unwrap();
+    assert_eq!(item.id, "RS1");
+    assert_eq!(
+        item.quick_xor_hash.as_deref(),
+        Some(bd_hash::hash_bytes(&data).as_str())
+    );
+}

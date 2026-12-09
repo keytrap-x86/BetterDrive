@@ -374,11 +374,15 @@ impl Drive {
                     || (base.is_some() && latest.quick_xor_hash.as_deref() == base.as_deref());
                 if content_unchanged {
                     if let Some(fresh_etag) = latest.etag.as_deref().filter(|e| !e.is_empty()) {
-                        if let Ok(item) = self
+                        match self
                             .runtime
                             .block_on(graph.upload_replace(&id, fresh_etag, &src))
                         {
-                            run_result = Ok(bd_ffi::write::Done::Wrote(item));
+                            Ok(item) => run_result = Ok(bd_ffi::write::Done::Wrote(item)),
+                            Err(bd_graph::GraphError::LocalFileChanged) => {
+                                run_result = Err(WriteError::LocalFileChanged);
+                            }
+                            Err(_) => {}
                         }
                     }
                 }
@@ -628,8 +632,12 @@ impl Source for Drive {
     }
 
     fn passing(&self) -> bool {
-        // No network, expired sign-in, busy database: the change waits.
-        matches!(LAST.get(), "network" | "not_signed_in" | "internal")
+        // No network, expired sign-in, busy database, or local file changed
+        // mid-upload: the change waits and is retried on the next tick.
+        matches!(
+            LAST.get(),
+            "network" | "not_signed_in" | "internal" | "local_file_changed"
+        )
     }
 
     fn refused(&self, action: &str, what: &str, reason: &str) {
@@ -645,8 +653,8 @@ impl Source for Drive {
                 "create_folder" => bd_activity::Kind::CreateFolder,
                 _ => bd_activity::Kind::Upload,
             };
-            // Changes that only wait (no network…) were already told as failed.
-            if !matches!(code, "network" | "not_signed_in" | "internal") {
+            // Changes that only wait (no network, local file changed…) were already told as failed.
+            if !matches!(code, "network" | "not_signed_in" | "internal" | "local_file_changed") {
                 bd_activity::note(&self.account, kind, what, bd_activity::Outcome::Refused, 0, reason);
             }
             bd_ffi::append_refusal(&self.data_dir.join(bd_ffi::REFUSALS_FILE), action, what, code, reason);
