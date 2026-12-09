@@ -10,7 +10,19 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
+fn log_level() -> tracing::Level {
+    match std::env::var("BETTERDRIVE_LOG").as_deref() {
+        Ok("debug") => tracing::Level::DEBUG,
+        Ok("info") => tracing::Level::INFO,
+        _ => tracing::Level::WARN,
+    }
+}
+
 fn main() {
+    tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
+        .with_max_level(log_level())
+        .init();
     let demo = std::env::args().any(|a| a == "--demo");
     #[cfg(windows)]
     if bd_app::run_helper() {

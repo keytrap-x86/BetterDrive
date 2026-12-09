@@ -9,7 +9,7 @@ use std::path::Path;
 use async_trait::async_trait;
 use bd_model::{DeltaPage, RemoteChange, RemoteItem};
 
-use crate::{DeltaSource, GraphError, RemoteDrive, Result};
+use crate::{DeltaSource, DownloadExpectation, DownloadReceipt, GraphError, RemoteDrive, Result};
 
 #[derive(Clone)]
 struct Node {
@@ -29,6 +29,7 @@ pub struct MemoryDrive {
     seq: u64,
     next_id: u64,
     page_size: usize,
+    omit_hashes: bool,
     /// Journal of the writes received through the RemoteDrive interface, for ordering tests.
     pub log: Vec<String>,
 }
@@ -61,12 +62,20 @@ impl MemoryDrive {
             seq: 1,
             next_id: 1,
             page_size: 50,
+            omit_hashes: false,
             log: Vec::new(),
         }
     }
 
     pub fn page_size(mut self, n: usize) -> Self {
         self.page_size = n.max(1);
+        self
+    }
+
+    /// Omit `quick_xor_hash` on file items, simulating SharePoint / OneDrive for
+    /// Business accounts that do not populate `file.hashes.quickXorHash`.
+    pub fn without_hashes(mut self) -> Self {
+        self.omit_hashes = true;
         self
     }
 
@@ -83,7 +92,11 @@ impl MemoryDrive {
             size: n.content.as_ref().map(|c| c.len() as u64).unwrap_or(0),
             etag: Some(Self::etag(id, n.version)),
             ctag: Some(format!("c{}", n.version)),
-            quick_xor_hash: n.content.as_ref().map(|c| bd_hash::hash_bytes(c)),
+            quick_xor_hash: if self.omit_hashes {
+                None
+            } else {
+                n.content.as_ref().map(|c| bd_hash::hash_bytes(c))
+            },
             modified: None,
             package: n.package,
             shared: false,
@@ -170,7 +183,7 @@ impl MemoryDrive {
         Ok(())
     }
 
-    /// Simulates a SharePoint metadata-only eTag bump without changing file bytes.
+    /// Bumps an item's eTag/version without changing its content (e.g. a SharePoint metadata edit).
     pub fn bump_etag(&mut self, id: &str) -> Result<()> {
         self.live(id)?;
         self.bump(id);
@@ -332,10 +345,39 @@ impl DeltaSource for MemoryDrive {
 
 #[async_trait]
 impl RemoteDrive for MemoryDrive {
-    async fn download(&mut self, id: &str, dest: &Path) -> Result<()> {
-        let content = self.live(id)?.content.clone().ok_or(GraphError::NotFound)?;
+    async fn download(
+        &mut self,
+        id: &str,
+        dest: &Path,
+        expected: &DownloadExpectation,
+    ) -> Result<DownloadReceipt> {
+        let n = self.live(id)?;
+        if expected
+            .if_match
+            .as_deref()
+            .is_some_and(|m| !m.is_empty() && Self::etag(id, n.version) != m)
+        {
+            return Err(GraphError::PreconditionFailed);
+        }
+        let content = n.content.clone().ok_or(GraphError::NotFound)?;
+        let bytes = content.len() as u64;
+        if let Some(exp_size) = expected.size {
+            if bytes != exp_size {
+                return Err(GraphError::IntegrityMismatch(format!(
+                    "file size mismatch: expected {exp_size} bytes, received {bytes}"
+                )));
+            }
+        }
+        let quick_xor_hash = bd_hash::hash_bytes(&content);
+        if let Some(exp_hash) = expected.quick_xor_hash.as_deref().filter(|h| !h.is_empty()) {
+            if quick_xor_hash != exp_hash {
+                return Err(GraphError::IntegrityMismatch(format!(
+                    "quickXorHash mismatch: expected {exp_hash}, got {quick_xor_hash}"
+                )));
+            }
+        }
         std::fs::write(dest, content)?;
-        Ok(())
+        Ok(DownloadReceipt { bytes, quick_xor_hash })
     }
 
     async fn upload_new(&mut self, parent_id: &str, name: &str, src: &Path) -> Result<RemoteItem> {
@@ -350,8 +392,10 @@ impl RemoteDrive for MemoryDrive {
         if Self::etag(id, n.version) != if_match {
             return Err(GraphError::PreconditionFailed);
         }
+        let name = n.name.clone();
         let content = std::fs::read(src)?;
         self.write(id, &content)?;
+        self.log.push(format!("replace {name}"));
         Ok(self.to_item(id, &self.nodes[id]))
     }
 
@@ -360,7 +404,17 @@ impl RemoteDrive for MemoryDrive {
         Ok(self.to_item(&id, &self.nodes[&id]))
     }
 
-    async fn move_item(&mut self, id: &str, new_parent_id: &str, new_name: &str) -> Result<RemoteItem> {
+    async fn move_item(
+        &mut self,
+        id: &str,
+        new_parent_id: &str,
+        new_name: &str,
+        if_match: Option<&str>,
+    ) -> Result<RemoteItem> {
+        let n = self.live(id)?;
+        if if_match.is_some_and(|m| Self::etag(id, n.version) != m) {
+            return Err(GraphError::PreconditionFailed);
+        }
         self.rename(id, new_parent_id, new_name)?;
         self.log.push(format!("move {new_name}"));
         Ok(self.to_item(id, &self.nodes[id]))
@@ -375,17 +429,17 @@ impl RemoteDrive for MemoryDrive {
         self.remove(id)
     }
 
+    async fn get_item(&mut self, id: &str) -> Result<RemoteItem> {
+        let n = self.live(id)?;
+        Ok(self.to_item(id, n))
+    }
+
     async fn has_children(&mut self, id: &str) -> Result<bool> {
         self.live(id)?;
         Ok(self
             .nodes
             .values()
             .any(|n| !n.deleted && n.parent.as_deref() == Some(id)))
-    }
-
-    async fn get_item(&mut self, id: &str) -> Result<RemoteItem> {
-        let n = self.live(id)?;
-        Ok(self.to_item(id, n))
     }
 }
 

@@ -7,7 +7,7 @@ use std::path::Path;
 use async_trait::async_trait;
 use bd_model::{DeltaPage, RemoteItem};
 
-use crate::{DeltaSource, GraphError, RemoteDrive, Result};
+use crate::{DeltaSource, DownloadExpectation, DownloadReceipt, GraphError, RemoteDrive, Result};
 
 pub struct ReadOnly<R>(pub R);
 
@@ -27,7 +27,7 @@ impl<R: DeltaSource> DeltaSource for ReadOnly<R> {
 
 #[async_trait]
 impl<R: DeltaSource> RemoteDrive for ReadOnly<R> {
-    async fn download(&mut self, _: &str, _: &Path) -> Result<()> {
+    async fn download(&mut self, _: &str, _: &Path, _: &DownloadExpectation) -> Result<DownloadReceipt> {
         refused("download")
     }
     async fn upload_new(&mut self, _: &str, _: &str, _: &Path) -> Result<RemoteItem> {
@@ -39,16 +39,16 @@ impl<R: DeltaSource> RemoteDrive for ReadOnly<R> {
     async fn create_folder(&mut self, _: &str, _: &str) -> Result<RemoteItem> {
         refused("folder creation")
     }
-    async fn move_item(&mut self, _: &str, _: &str, _: &str) -> Result<RemoteItem> {
+    async fn move_item(&mut self, _: &str, _: &str, _: &str, _: Option<&str>) -> Result<RemoteItem> {
         refused("move")
     }
     async fn delete(&mut self, _: &str, _: Option<&str>) -> Result<()> {
         refused("delete")
     }
+    async fn get_item(&mut self, _: &str) -> Result<RemoteItem> {
+        refused("get item")
+    }
     async fn has_children(&mut self, _: &str) -> Result<bool> {
         refused("list children")
-    }
-    async fn get_item(&mut self, _: &str) -> Result<RemoteItem> {
-        refused("read item")
     }
 }

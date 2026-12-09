@@ -20,7 +20,7 @@ struct Item {
     data: Vec<u8>,
 }
 
-type CreateHook = Box<dyn Fn(&str) + Send>;
+type CreateHook = Box<dyn FnOnce(&str, &str) + Send>;
 
 /// A drive where only the folder `d-test` and what it holds may change.
 #[derive(Default)]
@@ -31,10 +31,10 @@ struct Drive {
     offline: AtomicBool,
     /// When set, `replace` fails with this permanent non-conflict error.
     replace_error: Mutex<Option<String>>,
+    counter: Mutex<u32>,
     /// Optional hook invoked during `create_file` to simulate concurrent local
     /// reopens while the initial upload is in flight.
     on_create_file: Mutex<Option<CreateHook>>,
-    counter: Mutex<u32>,
 }
 
 impl Drive {
@@ -46,12 +46,14 @@ impl Drive {
             size: data.map_or(0, |d| d.len() as u64),
             modified: Some(1_700_000_000),
             version: "v1".into(),
+            hash: None,
             shared: false,
             read_only: false,
             locked: false,
             can_add: true,
             can_edit: true,
             can_delete: true,
+            writable: None,
         };
         let item = Item {
             entry,
@@ -187,10 +189,11 @@ impl Source for Drive {
 
     fn create_file(&self, parent_id: &str, name: &str, content: &Path) -> Result<Entry, String> {
         self.check_create(parent_id, name)?;
-        let data = std::fs::read(content).map_err(|e| e.to_string())?;
-        if let Some(hook) = self.on_create_file.lock().unwrap().take() {
-            hook(name);
+        let hook = self.on_create_file.lock().unwrap().take();
+        if let Some(hook) = hook {
+            hook(parent_id, name);
         }
+        let data = std::fs::read(content).map_err(|e| e.to_string())?;
         let id = self.next("f-new");
         self.add(&id, parent_id, name, Some(&data));
         self.note(format!("create_file {parent_id}/{name}"));
@@ -466,7 +469,7 @@ fn a_folder_is_listed_read_on_demand_and_follows_the_source() {
     let reopen_path = root.join("Test/reopen.txt");
     let open_handle: Arc<Mutex<Option<std::fs::File>>> = Arc::new(Mutex::new(None));
     let open_handle_hook = open_handle.clone();
-    *drive.on_create_file.lock().unwrap() = Some(Box::new(move |name| {
+    *drive.on_create_file.lock().unwrap() = Some(Box::new(move |_, name| {
         if name == "reopen.txt" {
             let f = std::fs::OpenOptions::new()
                 .read(true)
@@ -486,6 +489,10 @@ fn a_folder_is_listed_read_on_demand_and_follows_the_source() {
         f.seek(SeekFrom::End(0)).unwrap();
         f.write_all(b" + v2").unwrap();
     }
+    // Give FUSE release a moment, promote the deferred CreatedLocal entry, then settle and replace.
+    std::thread::sleep(Duration::from_millis(100));
+    let promoted = mounted.send_local_changes();
+    assert_eq!((promoted.created, promoted.waiting, promoted.replaced, promoted.refused), (0, 1, 0, 0));
     let sent = settle_and_send(&mounted);
     assert_eq!((sent.created, sent.replaced, sent.refused), (0, 1, 0));
     assert_eq!(drive.data_of(&reopen_id), b"v1 + v2");
@@ -514,6 +521,170 @@ fn a_folder_is_listed_read_on_demand_and_follows_the_source() {
     let sent = settle_and_send(&mounted);
     assert_eq!((sent.created, sent.replaced), (1, 1));
     assert_eq!(drive.data_of(&new_id), b"edited before stopping");
+
+    drop(mounted);
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn created_file_reopened_read_only_during_upload_promotes_immediately() {
+    if !available() {
+        eprintln!("skipped: FUSE is not available on this machine");
+        return;
+    }
+    let base: PathBuf = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("bd-fuse-ro-reopen-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+
+    let drive = Arc::new(Drive::default());
+    drive.add("d-test", "root", "Test", None);
+
+    let mounted = match start(&base, &drive) {
+        Ok(mounted) => mounted,
+        Err(e) if std::env::var_os("BD_FUSE_REQUIRED").is_none() => {
+            eprintln!("skipped: {e}");
+            return;
+        }
+        Err(e) => panic!("{e}"),
+    };
+    let root = base.join("root");
+
+    std::fs::write(root.join("Test/ro.txt"), b"initial content").unwrap();
+    std::thread::sleep(SETTLE + Duration::from_millis(300));
+
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    *drive.on_create_file.lock().unwrap() = Some(Box::new(move |_, _| {
+        entered_tx.send(()).unwrap();
+        release_rx.recv().unwrap();
+    }));
+
+    let uploader = std::thread::spawn(move || {
+        let sent = mounted.send_local_changes();
+        (mounted, sent)
+    });
+
+    entered_rx.recv().unwrap();
+    let mut reader = std::fs::File::open(root.join("Test/ro.txt")).unwrap();
+    let mut buf = Vec::new();
+    reader.read_to_end(&mut buf).unwrap();
+    assert_eq!(buf, b"initial content");
+
+    release_tx.send(()).unwrap();
+    let (mounted, sent) = uploader.join().unwrap();
+    assert_eq!((sent.created, sent.waiting, sent.replaced, sent.refused), (1, 0, 0, 0));
+    assert!(drive.refused.lock().unwrap().is_empty());
+
+    let id = drive.id_of("d-test", "ro.txt").unwrap();
+    assert_eq!(drive.data_of(&id), b"initial content");
+
+    // Existing read-only descriptor remains usable after promotion.
+    reader.seek(SeekFrom::Start(0)).unwrap();
+    buf.clear();
+    reader.read_to_end(&mut buf).unwrap();
+    assert_eq!(buf, b"initial content");
+    drop(reader);
+
+    // Subsequent sync does not repeat create_file or record refusals.
+    assert_eq!(mounted.send_local_changes(), Sent::default());
+    assert!(drive.refused.lock().unwrap().is_empty());
+    assert_eq!(drive.take_log(), ["create_file d-test/ro.txt"]);
+
+    // Follow-up edit syncs cleanly via replace, confirming inode was rebound to Remote.
+    std::fs::write(root.join("Test/ro.txt"), b"follow-up edit").unwrap();
+    let sent = settle_and_send(&mounted);
+    assert_eq!((sent.created, sent.waiting, sent.replaced, sent.refused), (0, 0, 1, 0));
+    assert!(drive.refused.lock().unwrap().is_empty());
+    assert_eq!(drive.data_of(&id), b"follow-up edit");
+    assert_eq!(std::fs::read(root.join("Test/ro.txt")).unwrap(), b"follow-up edit");
+    assert_eq!(drive.take_log(), [format!("replace {id}")]);
+
+    drop(mounted);
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn created_file_reopened_for_write_during_upload_defers_promotion_and_replaces() {
+    if !available() {
+        eprintln!("skipped: FUSE is not available on this machine");
+        return;
+    }
+    let base: PathBuf = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("bd-fuse-rw-reopen-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+
+    let drive = Arc::new(Drive::default());
+    drive.add("d-test", "root", "Test", None);
+
+    let mounted = match start(&base, &drive) {
+        Ok(mounted) => mounted,
+        Err(e) if std::env::var_os("BD_FUSE_REQUIRED").is_none() => {
+            eprintln!("skipped: {e}");
+            return;
+        }
+        Err(e) => panic!("{e}"),
+    };
+    let root = base.join("root");
+
+    std::fs::write(root.join("Test/rw.txt"), b"v1 content").unwrap();
+    std::thread::sleep(SETTLE + Duration::from_millis(300));
+
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    *drive.on_create_file.lock().unwrap() = Some(Box::new(move |_, _| {
+        entered_tx.send(()).unwrap();
+        release_rx.recv().unwrap();
+    }));
+
+    let uploader = std::thread::spawn(move || {
+        let sent = mounted.send_local_changes();
+        (mounted, sent)
+    });
+
+    entered_rx.recv().unwrap();
+    let mut writer = std::fs::OpenOptions::new()
+        .write(true)
+        .truncate(true)
+        .open(root.join("Test/rw.txt"))
+        .unwrap();
+    writer.write_all(b"v2 edited while uploading").unwrap();
+    writer.flush().unwrap();
+
+    release_tx.send(()).unwrap();
+    let (mounted, sent) = uploader.join().unwrap();
+    assert_eq!((sent.created, sent.waiting, sent.replaced, sent.refused), (1, 1, 0, 0));
+    assert!(drive.refused.lock().unwrap().is_empty());
+
+    // Staged upload sent the v1 snapshot, not the live v2 edits.
+    let id = drive.id_of("d-test", "rw.txt").unwrap();
+    assert_eq!(drive.data_of(&id), b"v1 content");
+
+    // While the writer stays open, another tick waits without repeating create_file.
+    let sent = mounted.send_local_changes();
+    assert_eq!((sent.created, sent.waiting, sent.replaced, sent.refused), (0, 1, 0, 0));
+    assert!(drive.refused.lock().unwrap().is_empty());
+
+    // Closing the writer lets the next tick promote the stored entry without repeating create_file.
+    // Give the kernel's asynchronous FUSE release a moment to reach Shared::close.
+    drop(writer);
+    std::thread::sleep(Duration::from_millis(100));
+    let sent = mounted.send_local_changes();
+    assert_eq!((sent.created, sent.waiting, sent.replaced, sent.refused), (0, 1, 0, 0));
+    assert!(drive.refused.lock().unwrap().is_empty());
+
+    // After settling, the newer edits sync cleanly through send_modified / replace.
+    let sent = settle_and_send(&mounted);
+    assert_eq!((sent.created, sent.waiting, sent.replaced, sent.refused), (0, 0, 1, 0));
+    assert!(drive.refused.lock().unwrap().is_empty());
+    assert_eq!(drive.data_of(&id), b"v2 edited while uploading");
+    assert_eq!(
+        std::fs::read(root.join("Test/rw.txt")).unwrap(),
+        b"v2 edited while uploading"
+    );
+    assert_eq!(
+        drive.take_log(),
+        ["create_file d-test/rw.txt".to_owned(), format!("replace {id}")]
+    );
 
     drop(mounted);
     let _ = std::fs::remove_dir_all(&base);
