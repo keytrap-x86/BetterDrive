@@ -1,6 +1,7 @@
 //! Types shared by every core crate. No OS or network dependency.
 
 pub mod names;
+pub mod ooxml;
 
 use serde::{Deserialize, Serialize};
 

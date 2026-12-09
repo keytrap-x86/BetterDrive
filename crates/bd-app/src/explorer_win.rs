@@ -55,62 +55,52 @@ struct Verb {
     icon_id: i32,
     /// Version history applies to files, not folders.
     files_only: bool,
-    /// Restricts the verb to Microsoft Office document extensions.
-    office_only: bool,
 }
 
 /// Ordered alphabetically by registry subkey so Explorer renders them in the
-/// exact OneDrive menu order (with Open with AutoSave at the top for Office docs).
-const VERBS: [Verb; 6] = [
-    Verb {
-        key: "BetterDrive.0.OpenOffice",
-        flag: OPEN_OFFICE_FLAG,
-        icon_id: -8,
-        files_only: true,
-        office_only: true,
-    },
+/// exact OneDrive menu order.
+const VERBS: [Verb; 5] = [
     Verb {
         key: "BetterDrive.1.Share",
         flag: SHARE_FLAG,
         icon_id: -3,
         files_only: false,
-        office_only: false,
     },
     Verb {
         key: "BetterDrive.2.CopyLink",
         flag: COPY_LINK_FLAG,
         icon_id: -4,
         files_only: false,
-        office_only: false,
     },
     Verb {
         key: "BetterDrive.3.ManageAccess",
         flag: MANAGE_ACCESS_FLAG,
         icon_id: -5,
         files_only: false,
-        office_only: false,
     },
     Verb {
         key: "BetterDrive.4.ViewOnline",
         flag: VIEW_ONLINE_FLAG,
         icon_id: -6,
         files_only: false,
-        office_only: false,
     },
     Verb {
         key: "BetterDrive.5.VersionHistory",
         flag: VERSION_HISTORY_FLAG,
         icon_id: -7,
         files_only: true,
-        office_only: false,
     },
 ];
 
 /// Top-level cascading submenu key under `HKCU\Software\Classes\<class>\shell\`.
 const SUBMENU_KEY: &str = "BetterDrive";
 
-/// Old top-level verb names from earlier versions, cleaned up on refresh and uninstall.
-const LEGACY_VERBS: [&str; 2] = ["BetterDrive.CopyLink", "BetterDrive.ViewOnline"];
+/// Old verb names from earlier versions, retroactively cleaned up on refresh and uninstall.
+const LEGACY_VERBS: [&str; 3] = [
+    "BetterDrive.0.OpenOffice",
+    "BetterDrive.CopyLink",
+    "BetterDrive.ViewOnline",
+];
 
 const OFFICE_DOUBLE_CLICK_VERB: &str = "BetterDriveOpen";
 const OWN_REG_KEY: &str = r"Software\BetterDrive";
@@ -241,11 +231,7 @@ pub fn refresh() {
         })
         .collect::<Vec<_>>()
         .join(" OR ");
-    let inside_office = format!(
-        r#"({inside}) AND (System.FileExtension:=".docx" OR System.FileExtension:=".docm" OR System.FileExtension:=".xlsx" OR System.FileExtension:=".xlsm" OR System.FileExtension:=".xlsb" OR System.FileExtension:=".pptx" OR System.FileExtension:=".pptm")"#
-    );
     let labels = [
-        t!("item.open_office"),
         t!("item.share"),
         t!("item.copy_link"),
         t!("item.manage_access"),
@@ -271,15 +257,13 @@ pub fn refresh() {
             };
             let _ = key.set_value("MUIVerb", &label.to_string());
             let _ = key.set_value("Icon", &format!("{exe},{}", verb.icon_id));
-            if verb.office_only {
-                let _ = key.set_value("AppliesTo", &inside_office);
-            }
             if let Ok((command, _)) = key.create_subkey("command") {
                 let _ = command.set_value("", &format!(r#""{exe}" {} "%1""#, verb.flag));
             }
         }
     }
-    register_office_double_click(&exe, &inside, &labels[0]);
+    let open_label = t!("item.open");
+    register_office_double_click(&exe, &inside, &open_label);
     notify_shell_assoc_changed();
 }
 
@@ -439,7 +423,7 @@ fn register_office_double_click(exe: &str, inside_applies_to: &str, label: &str)
         };
         let applies_to = format_progid_applies_to(inside_applies_to, exts);
         let _ = verb_key.set_value("MUIVerb", &label);
-        let _ = verb_key.set_value("Icon", &format!("{exe},-8"));
+        let _ = verb_key.delete_value("Icon");
         let _ = verb_key.set_value("AppliesTo", &applies_to);
         let _ = verb_key.set_value("DefaultAppliesTo", &applies_to);
         if let Ok((cmd_key, _)) = verb_key.create_subkey("command") {
@@ -557,25 +541,107 @@ fn log_office_open(msg: &str) {
     }
 }
 
+/// Seeds a brand-new 0-byte `.docx`/`.xlsx`/`.pptx` file (created via Explorer
+/// "Right-click → New") with a minimal valid blank OOXML archive and uploads it
+/// synchronously so desktop Office opens it with AutoSave & co-authoring ON on
+/// the very first double-click instead of waiting for a manual save/close cycle.
+fn seed_and_upload_new_office_file(data_dir: &Path, rel: &Path, item: &Path) -> bool {
+    let Some(name) = item.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    let Ok(meta) = std::fs::symlink_metadata(item) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    if meta.len() == 0 {
+        let Some(blank) = bd_model::ooxml::blank_ooxml_for_name(name) else {
+            return false;
+        };
+        if std::fs::write(item, &blank).is_err() {
+            return false;
+        }
+    }
+    let Ok(bridge) = bd_ffi::Bridge::open(data_dir) else {
+        return false;
+    };
+    let root_reply: serde_json::Value = match serde_json::from_str(&bridge.call(r#"{"op":"root"}"#)) {
+        Ok(v) => v,
+        Err(_) => return false,
+    };
+    let Some(mut parent_id) = root_reply["ok"]["id"].as_str().map(str::to_owned) else {
+        return false;
+    };
+    if let Some(parent_rel) = rel.parent() {
+        for comp in parent_rel.components() {
+            let seg = comp.as_os_str().to_string_lossy();
+            if seg.is_empty() {
+                continue;
+            }
+            let child_req = json!({ "op": "child", "parent": parent_id, "name": seg }).to_string();
+            let child_reply: serde_json::Value = match serde_json::from_str(&bridge.call(&child_req)) {
+                Ok(v) => v,
+                Err(_) => return false,
+            };
+            let Some(next_id) = child_reply["ok"]["id"].as_str() else {
+                return false;
+            };
+            parent_id = next_id.to_owned();
+        }
+    }
+    let create_req = json!({
+        "op": "create_file",
+        "parent": parent_id,
+        "name": name,
+        "src": item.to_string_lossy(),
+    })
+    .to_string();
+    let create_reply: serde_json::Value = match serde_json::from_str(&bridge.call(&create_req)) {
+        Ok(v) => v,
+        Err(_) => return false,
+    };
+    create_reply.get("ok").is_some() || create_reply["code"].as_str() == Some("name_taken")
+}
+
 /// Smart double-click handler (`--open-office-smart <path>`):
 /// - For synced, unmodified (or cloud-only) Office files inside a registered BetterDrive folder:
 ///   opens directly in desktop Word/Excel/PowerPoint via `ms-word:`/`ms-excel:`/`ms-powerpoint:`
 ///   so native AutoSave & co-authoring turn on immediately.
-/// - For everything else (files outside BetterDrive, 0-byte brand-new files, or unsynced local
-///   edits): transparently invokes Windows' untouched `"open"` verb so the file opens locally
+/// - For brand-new 0-byte (or freshly created, not-yet-uploaded) `.docx`/`.xlsx`/`.pptx` files:
+///   seeds a minimal valid blank OOXML archive if 0 bytes, uploads it immediately, and opens
+///   the cloud URI so AutoSave & co-authoring work on the very first open.
+/// - For everything else (files outside BetterDrive, unsynced local edits, or offline PCs):
+///   transparently invokes Windows' untouched `"open"` verb so the file opens locally
 ///   with zero risk of losing unsynced edits or breaking non-BetterDrive files.
 pub fn open_office_smart(item: &Path) {
-    if let Some((data_dir, folder)) = accounts()
-        .into_iter()
-        .find(|(data_dir, folder)| bd_mount::is_registered(data_dir) && strip_prefix_ci(item, folder).is_some())
-    {
+    if let Some((data_dir, folder, rel)) = accounts().into_iter().find_map(|(data_dir, folder)| {
+        if !bd_mount::is_registered(&data_dir) {
+            return None;
+        }
+        let rel = strip_prefix_ci(item, &folder)?;
+        Some((data_dir, folder, rel))
+    }) {
         let cloud_in_sync = bd_mount::is_placeholder_in_sync(item);
-        match bd_ffi::office_integration::windows::resolve_office_open_uri_with_sync_state(
+        let mut decision = bd_ffi::office_integration::windows::resolve_office_open_uri_with_sync_state(
             &data_dir,
             &folder,
             item,
             cloud_in_sync,
-        ) {
+        );
+        if matches!(
+            decision,
+            bd_ffi::office_integration::windows::OfficeOpenDecision::OpenLocal("zero_bytes_local" | "not_in_db")
+        ) && seed_and_upload_new_office_file(&data_dir, &rel, item)
+        {
+            decision = bd_ffi::office_integration::windows::resolve_office_open_uri_with_sync_state(
+                &data_dir,
+                &folder,
+                item,
+                true,
+            );
+        }
+        match decision {
             bd_ffi::office_integration::windows::OfficeOpenDecision::OpenCloudUri(uri) => {
                 match open_url_shell(&uri) {
                     Ok(()) => {

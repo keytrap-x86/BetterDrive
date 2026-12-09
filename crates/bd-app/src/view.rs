@@ -275,8 +275,15 @@ fn text(value: std::borrow::Cow<'_, str>) -> SharedString {
 }
 
 /// The BetterDrive app icon mark clipped analytically by GPUI's rounded-rect shader (zero alpha fringe).
+/// Uses a dedicated 40×40 optically downsampled asset at titlebar sizes (`<= 24px`) so 1× Windows DPI
+/// displays stay crisp instead of mipmap-less 13× downsampling.
 fn logo(side: f32) -> impl IntoElement {
     let radius = px(side * 0.224);
+    let asset = if side <= 24.0 {
+        "bd/app-icon-sm.png"
+    } else {
+        "bd/app-icon.png"
+    };
     div()
         .size(px(side))
         .flex_none()
@@ -284,7 +291,7 @@ fn logo(side: f32) -> impl IntoElement {
         .overflow_hidden()
         .border_1()
         .border_color(Hsla::from(rgb(0x2E2859)).opacity(0.18))
-        .child(img("bd/app-icon.png").size_full().rounded(radius))
+        .child(img(asset).size_full().rounded(radius))
 }
 
 /// Aspect ratio (`width / height`) of the outlined Featherweight Aero (Sora) wordmark assets (`710 × 113`).
@@ -301,15 +308,25 @@ fn wordmark(height: f32, palette: Tokens) -> impl IntoElement {
     img(asset).w(px(height * WORDMARK_ASPECT)).h(px(height)).flex_none()
 }
 
-/// Monochrome Sora wordmark for compact window chrome (`<24px`) where single-ink
-/// restraint keeps visual focus on the Liquid Glass app icon.
-fn wordmark_mono(height: f32, palette: Tokens) -> impl IntoElement {
-    let asset = if palette.dark {
-        "bd/wordmark-mono-dark.png"
-    } else {
-        "bd/wordmark-mono-light.png"
-    };
-    img(asset).w(px(height * WORDMARK_ASPECT)).h(px(height)).flex_none()
+/// Crisp native-text titlebar wordmark ("Better" Semibold + "Drive" Regular),
+/// shaped directly by DirectWrite / CoreText so hairlines never alias on 1× Windows DPI.
+fn titlebar_wordmark(palette: Tokens) -> impl IntoElement {
+    h_flex()
+        .items_baseline()
+        .text_size(px(14.))
+        .line_height(px(16.))
+        .child(
+            div()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(palette.fg)
+                .child("Better"),
+        )
+        .child(
+            div()
+                .font_weight(FontWeight::NORMAL)
+                .text_color(palette.fg.opacity(0.72))
+                .child("Drive"),
+        )
 }
 
 /// Official OneDrive or SharePoint brand icon, optically centered in a square box.
@@ -7436,8 +7453,8 @@ impl Render for MainView {
                             h_flex()
                                 .gap_2()
                                 .items_center()
-                                .child(logo(19.))
-                                .child(wordmark_mono(13.5, palette)),
+                                .child(logo(20.))
+                                .child(titlebar_wordmark(palette)),
                         ),
                 )
                 .child(content)

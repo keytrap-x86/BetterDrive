@@ -291,10 +291,9 @@ impl AssetSource for Assets {
         match path {
             "bd/cloud.svg" => Ok(Some(Cow::Borrowed(include_bytes!("../assets/cloud.svg")))),
             "bd/app-icon.png" => Ok(Some(Cow::Borrowed(include_bytes!("../assets/app-icon.png")))),
+            "bd/app-icon-sm.png" => Ok(Some(Cow::Borrowed(include_bytes!("../assets/app-icon-sm.png")))),
             "bd/wordmark-light.png" => Ok(Some(Cow::Borrowed(include_bytes!("../assets/wordmark-light.png")))),
             "bd/wordmark-dark.png" => Ok(Some(Cow::Borrowed(include_bytes!("../assets/wordmark-dark.png")))),
-            "bd/wordmark-mono-light.png" => Ok(Some(Cow::Borrowed(include_bytes!("../assets/wordmark-mono-light.png")))),
-            "bd/wordmark-mono-dark.png" => Ok(Some(Cow::Borrowed(include_bytes!("../assets/wordmark-mono-dark.png")))),
             "bd/onedrive.png" => Ok(Some(Cow::Borrowed(include_bytes!("../assets/onedrive.png")))),
             "bd/sharepoint.png" => Ok(Some(Cow::Borrowed(include_bytes!("../assets/sharepoint.png")))),
             _ => AppIcons.load(path),

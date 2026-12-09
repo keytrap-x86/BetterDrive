@@ -3,12 +3,18 @@
 What changed in each version of BetterDrive. The release notes on GitHub are
 taken from this file.
 
-## [0.3.28]
+## [0.3.29]
 
 ### Fixed
 - **macOS Finder stale read-only folder locks (`uchg`) after upgrading**:
   - Triggers a one-time local `NSFileProviderManager.reimportItems(below: .rootContainer)` on upgrade (zero network traffic) so macOS `fileproviderd` refreshes cached folder capabilities and right-click action metadata (`userInfo`) for folders that haven't had a remote delta since earlier versions.
   - Fixes deleting subfolders inside previously locked folders (such as `Bureau` / `Images`) where macOS deleted the subfolder's contents but refused to remove the subfolder itself with *"you don't have permission to access some of the items"*.
+- **Windows Explorer context menu cleanup (retroactive)**:
+  - Removed the duplicate *"Open with AutoSave"* / *"Ouvrir avec enregistrement auto"* entry from the `BetterDrive` Explorer submenu (retroactively scrubbing `BetterDrive.0.OpenOffice` from HKCU on startup/refresh/uninstall) and renamed the per-user Office double-click hook to standard *"Open"* / *"Ouvrir"* without an extra icon while keeping automatic double-click AutoSave & co-authoring intact.
+- **Instant AutoSave & Co-Authoring on brand-new 0-byte Office files (Windows)**:
+  - Automatically seeds brand-new 0-byte `.docx`, `.xlsx`, and `.pptx` files created via Explorer *"Right-click → New"* with a minimal spec-compliant blank OOXML archive and uploads them immediately (both on background Cloud Files sync and synchronously on first double-click), so Word, Excel, and PowerPoint open directly with AutoSave and Co-Authoring ON without requiring a manual save/close/reopen cycle.
+- **Crisp Windows titlebar BetterDrive logo & wordmark**:
+  - Replaced the raster monochrome titlebar wordmark PNG (which aliased on 100%/125% Windows DPI) with native GPU-shaped DirectWrite/CoreText text (`Better` Semibold + `Drive` Regular) and added a dedicated optically downsampled `40×40` `app-icon-sm.png` for the `20px` titlebar icon.
 
 ## [0.3.27]
 

@@ -2287,17 +2287,23 @@ impl Filter {
                 if busy(path) {
                     return Outcome::Wait;
                 }
-                // Brand-new 0-byte Office files created via Explorer "Right-click → New"
-                // are not valid OOXML archives yet: leave them local until Office saves
-                // real content into them (> 0 bytes), avoiding corrupt 0-byte cloud files,
-                // SharePoint metadata eTag bumps, and extra placeholder swaps on first save.
-                if meta.len() == 0 && is_office_ooxml(&name) {
-                    return Outcome::Nothing;
-                }
                 let Some(parent_id) = path.parent().and_then(|p| self.folder_id(p)) else {
                     return Outcome::Wait;
                 };
+                // Brand-new 0-byte Office files created via Explorer "Right-click → New"
+                // are not valid OOXML archives yet: seed `.docx`/`.xlsx`/`.pptx` with a
+                // minimal valid blank OOXML ZIP archive so BetterDrive uploads it right
+                // away and Office opens it with AutoSave & co-authoring ON on first open.
+                if meta.len() == 0 && is_office_ooxml(&name) {
+                    let Some(blank) = bd_model::ooxml::blank_ooxml_for_name(&name) else {
+                        return Outcome::Nothing;
+                    };
+                    if self.source.check_create(&parent_id, &name).is_err() || std::fs::write(path, &blank).is_err() {
+                        return Outcome::Nothing;
+                    }
+                }
                 let before_stat = std::fs::metadata(path).ok().map(|m| (m.len(), m.modified().ok()));
+                let local_len = before_stat.map_or(meta.len(), |(len, _)| len);
                 // Many programs save by writing a whole new file over the old
                 // one, which drops Windows' mark: the item is still the same
                 // for the source, so its content is replaced, not created twice.
@@ -2310,7 +2316,7 @@ impl Filter {
                 // (same size and QuickXorHash), adopt it in-place without re-uploading.
                 if let Some(old) = &same {
                     if !old.version.is_empty()
-                        && meta.len() == old.size
+                        && local_len == old.size
                         && bd_hash::hash_file(path).ok().is_some_and(|h| h == old.version)
                     {
                         match mark_file(path, mark(old)) {
