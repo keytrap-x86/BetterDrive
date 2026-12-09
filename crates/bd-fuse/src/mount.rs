@@ -56,9 +56,12 @@ pub fn mount(options: &Options, source: Arc<dyn Source>) -> Result<Mount, String
     if occupied {
         return Err(format!("{} is not empty: the drive needs an empty folder", folder.display()));
     }
+    bd_model::private_fs::create_private_dir_all(&options.data)
+        .map_err(|e| format!("creating {}: {e}", options.data.display()))?;
     let cache = Cache::open(&options.data.join("contents")).map_err(|e| format!("opening the cache: {e}"))?;
     let aside = options.data.join("aside");
-    std::fs::create_dir_all(&aside).map_err(|e| format!("creating {}: {e}", aside.display()))?;
+    bd_model::private_fs::create_private_dir_all(&aside)
+        .map_err(|e| format!("creating {}: {e}", aside.display()))?;
     let shared = Shared::new(source, &options.root_id, cache, aside);
     let mut config = Config::default();
     config.mount_options = vec![

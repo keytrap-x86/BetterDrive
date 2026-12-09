@@ -8,7 +8,6 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::os::unix::fs::{FileExt as _, MetadataExt as _};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -28,9 +27,12 @@ pub struct Content {
     path: PathBuf,
     file: File,
     pub version: String,
+    pub hash: Option<String>,
     pub size: u64,
     /// Which pieces of `CHUNK` bytes are on disk.
     have: Vec<bool>,
+    /// True once all pieces have been verified against `hash` (or no hash is expected).
+    verified: bool,
     pub dirty: Option<Dirty>,
     /// How many times the file is open in the folder.
     pub opens: u32,
@@ -44,25 +46,7 @@ pub struct Content {
 }
 
 fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
-    use std::io::Write as _;
-    static SERIAL: AtomicU64 = AtomicU64::new(0);
-    let serial = SERIAL.fetch_add(1, Ordering::Relaxed);
-    let tmp = path.with_extension(format!("tmp-{}-{serial}", std::process::id()));
-    let write_res = (|| -> std::io::Result<()> {
-        let mut f = File::create(&tmp)?;
-        f.write_all(data)?;
-        f.sync_all()?;
-        Ok(())
-    })();
-    if let Err(e) = write_res {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e);
-    }
-    if let Err(e) = std::fs::rename(&tmp, path) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e);
-    }
-    Ok(())
+    bd_model::private_fs::write_private_atomic_synced(path, data)
 }
 
 /// Stable across versions of the program: the cache outlives upgrades.
@@ -102,8 +86,10 @@ impl Content {
         self.file.set_len(0)?;
         self.file.set_len(entry.size)?;
         self.version = entry.version.clone();
+        self.hash = entry.hash.clone();
         self.size = entry.size;
         self.have = vec![false; pieces(entry.size)];
+        self.verified = false;
         self.stale = false;
         let _ = std::fs::remove_file(self.meta());
         Ok(())
@@ -117,6 +103,32 @@ impl Content {
         let map: String = self.have.iter().map(|&h| if h { '1' } else { '0' }).collect();
         let data = format!("{}\n{}\n{map}\n", self.version, self.size);
         let _ = write_atomic(&self.meta(), data.as_bytes());
+    }
+
+    /// Verifies the full cached file against `self.hash` using constant-memory streaming.
+    fn verify_hash(&mut self) -> Result<(), i32> {
+        let Some(expected) = self.hash.as_deref().filter(|h| !h.is_empty()) else {
+            self.verified = true;
+            return Ok(());
+        };
+        let mut hasher = bd_hash::QuickXor::new();
+        let mut buf = [0u8; 32 * 1024];
+        let mut offset = 0u64;
+        while offset < self.size {
+            let take = (self.size - offset).min(buf.len() as u64) as usize;
+            self.file.read_exact_at(&mut buf[..take], offset).map_err(io)?;
+            hasher.update(&buf[..take]);
+            offset += take as u64;
+        }
+        let actual = hasher.finalize_base64();
+        if actual != expected {
+            self.have.fill(false);
+            self.verified = false;
+            let _ = std::fs::remove_file(self.meta());
+            return Err(libc::EIO);
+        }
+        self.verified = true;
+        Ok(())
     }
 
     /// Is the whole content on this computer?
@@ -205,6 +217,12 @@ impl Content {
                         return Err("cache write failed".into());
                     }
                     guard.have[piece] = true;
+                    if guard.have.iter().all(|&have| have) && !guard.verified {
+                        if let Err(e) = guard.verify_hash() {
+                            errno_err = Some(e);
+                            return Err("hash mismatch".into());
+                        }
+                    }
                 }
                 Ok(())
             });
@@ -347,7 +365,7 @@ impl Content {
     /// Takes the content of another file of this computer as a modification.
     pub fn take(&mut self, from: &Path, how: &Dirty) -> Result<(), i32> {
         std::fs::rename(from, &self.path)
-            .or_else(|_| std::fs::copy(from, &self.path).and_then(|_| std::fs::remove_file(from)))
+            .or_else(|_| bd_model::private_fs::copy_private(from, &self.path).and_then(|_| std::fs::remove_file(from)))
             .map_err(io)?;
         self.file = open(&self.path).map_err(io)?;
         let _ = self.file.sync_all();
@@ -365,8 +383,10 @@ impl Content {
     /// The modification reached OneDrive as this version.
     pub fn sent(&mut self, entry: &Entry) {
         self.version = entry.version.clone();
+        self.hash = entry.hash.clone();
         self.size = self.file.metadata().map(|m| m.len()).unwrap_or(self.size);
         self.have = vec![true; pieces(self.size)];
+        self.verified = true;
         self.dirty = None;
         self.stale = false;
         let _ = std::fs::remove_file(self.note());
@@ -389,22 +409,42 @@ impl Content {
     /// Gives the modified content away (to be kept beside the file after a
     /// conflict) and goes back to holding nothing.
     pub fn set_aside(&mut self, to: &Path) -> std::io::Result<()> {
+        if to.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "unsafe aside path",
+            ));
+        }
+        let Some(file_name) = to.file_name().and_then(|n| n.to_str()) else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "unsafe aside filename",
+            ));
+        };
+        if !bd_model::names::is_safe_filename(file_name) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "unsafe aside filename",
+            ));
+        }
         if let Some(dir) = to.parent() {
-            std::fs::create_dir_all(dir)?;
+            bd_model::private_fs::create_private_dir_all(dir)?;
         }
         std::fs::rename(&self.path, to)?;
         self.file = open(&self.path)?;
         self.dirty = None;
         self.size = 0;
         self.version = String::new();
+        self.hash = None;
         self.have = Vec::new();
+        self.verified = false;
         let _ = std::fs::remove_file(self.note());
         Ok(())
     }
 }
 
 fn open(path: &Path) -> std::io::Result<File> {
-    File::options().read(true).write(true).create(true).truncate(false).open(path)
+    bd_model::private_fs::open_private(path)
 }
 
 pub struct Cache {
@@ -415,7 +455,7 @@ pub struct Cache {
 impl Cache {
     /// Opens the cache and takes back the modifications that were not sent.
     pub fn open(dir: &Path) -> std::io::Result<Self> {
-        std::fs::create_dir_all(dir)?;
+        bd_model::private_fs::create_private_dir_all(dir)?;
         let mut live = HashMap::new();
         for file in std::fs::read_dir(dir)?.flatten() {
             let note = file.path();
@@ -437,8 +477,10 @@ impl Cache {
                 path,
                 file,
                 version: base.to_owned(),
+                hash: None,
                 size,
                 have: vec![true; pieces(size)],
+                verified: false,
                 dirty: Some(Dirty {
                     base: base.to_owned(),
                     parent_id: parent_id.to_owned(),
@@ -475,8 +517,10 @@ impl Cache {
                     path,
                     file,
                     version: String::new(),
+                    hash: None,
                     size: 0,
                     have: Vec::new(),
+                    verified: false,
                     dirty: None,
                     opens: 0,
                     wrote: Instant::now(),
@@ -499,8 +543,10 @@ impl Cache {
             match known {
                 Some(have) if content.file.metadata().map_err(io)?.len() == entry.size => {
                     content.version = entry.version.clone();
+                    content.hash = entry.hash.clone();
                     content.size = entry.size;
                     content.have = have;
+                    content.verified = false;
                 }
                 _ => content.reset(entry).map_err(io)?,
             }
@@ -669,7 +715,7 @@ mod tests {
         }
     }
 
-    fn make_entry(id: &str, size: u64) -> Entry {
+    fn make_sized_entry(id: &str, size: u64) -> Entry {
         Entry {
             id: id.into(),
             name: "file.bin".into(),
@@ -677,9 +723,43 @@ mod tests {
             size,
             modified: None,
             version: "v1".into(),
+            hash: None,
             shared: false,
             read_only: false,
             locked: false,
+            writable: Some(true),
+            can_add: true,
+            can_edit: true,
+            can_delete: true,
+        }
+    }
+
+    struct StaticSource(Vec<u8>);
+
+    impl Source for StaticSource {
+        fn children(&self, _folder_id: &str) -> Result<Vec<Entry>, String> {
+            Ok(Vec::new())
+        }
+        fn read(&self, _file_id: &str, offset: u64, len: u64) -> Result<Vec<u8>, String> {
+            let start = offset as usize;
+            let end = (offset + len).min(self.0.len() as u64) as usize;
+            Ok(self.0[start..end].to_vec())
+        }
+    }
+
+    fn make_entry(id: &str, data: &[u8], hash: Option<String>) -> Entry {
+        Entry {
+            id: id.into(),
+            name: "f.bin".into(),
+            is_folder: false,
+            size: data.len() as u64,
+            modified: None,
+            version: "v1".into(),
+            hash,
+            shared: false,
+            read_only: false,
+            locked: false,
+            writable: Some(true),
             can_add: true,
             can_edit: true,
             can_delete: true,
@@ -706,7 +786,7 @@ mod tests {
         *src.release.lock().unwrap() = Some(release_rx);
         let source = Arc::new(src);
 
-        let content = cache.get(&make_entry("f1", size)).unwrap();
+        let content = cache.get(&make_sized_entry("f1", size)).unwrap();
         let content_bg = content.clone();
         let source_bg = source.clone();
         let reader1 = std::thread::spawn(move || Content::read_locked(&content_bg, &*source_bg, 0, 16).unwrap());
@@ -726,12 +806,43 @@ mod tests {
     }
 
     #[test]
+    fn hydrate_verifies_quick_xor_hash_and_rejects_corrupted_bytes() {
+        let dir = std::env::temp_dir().join(format!("bd-fuse-hash-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cache = Cache::open(&dir).unwrap();
+
+        let good_data = b"authentic linux fuse content".to_vec();
+        let bad_data = b"corrupted linux fuse content".to_vec();
+        let expected_hash = bd_hash::hash_bytes(&good_data);
+
+        // Corrupted source bytes must fail hydration with EIO and clear cached pieces.
+        let entry_bad = make_entry("BAD", &good_data, Some(expected_hash.clone()));
+        let content_bad = cache.get(&entry_bad).unwrap();
+        assert_eq!(Content::hydrate_locked(&content_bad, &StaticSource(bad_data)), Err(libc::EIO));
+        assert!(
+            !content_bad.lock().unwrap().is_complete(),
+            "corrupted file must not stay marked complete"
+        );
+
+        // Authentic source bytes must pass hydration.
+        let entry_good = make_entry("GOOD", &good_data, Some(expected_hash));
+        let content_good = cache.get(&entry_good).unwrap();
+        assert_eq!(
+            Content::hydrate_locked(&content_good, &StaticSource(good_data.clone())),
+            Ok(())
+        );
+        assert!(content_good.lock().unwrap().is_complete());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn truncate_hydrates_only_kept_chunks_and_releases_mutex() {
         let (dir, cache) = temp_cache("truncate-min");
         let size = 3 * CHUNK + 100;
         let data: Vec<u8> = (0..size as usize).map(|i| (i % 241) as u8).collect();
         let source = TestSource::new(data.clone());
-        let content = cache.get(&make_entry("f-trunc", size)).unwrap();
+        let content = cache.get(&make_sized_entry("f-trunc", size)).unwrap();
         let how = Dirty {
             base: "v1".into(),
             parent_id: "root".into(),
@@ -754,7 +865,7 @@ mod tests {
         let size = 3 * CHUNK;
         let data: Vec<u8> = (0..size as usize).map(|i| (i % 239) as u8).collect();
         let source = TestSource::new(data.clone());
-        let content = cache.get(&make_entry("f-write", size)).unwrap();
+        let content = cache.get(&make_sized_entry("f-write", size)).unwrap();
         let how = Dirty {
             base: "v1".into(),
             parent_id: "root".into(),
@@ -782,5 +893,110 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn set_aside_rejects_traversal_and_unsafe_filenames() {
+        let base = std::env::temp_dir().join(format!("bd-fuse-set-aside-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let cache_dir = base.join("cache");
+        let aside_dir = base.join("aside").join("parent");
+        let cache = Cache::open(&cache_dir).unwrap();
+        let entry = Entry {
+            id: "item-1".into(),
+            name: "doc.txt".into(),
+            is_folder: false,
+            size: 5,
+            modified: None,
+            version: "v1".into(),
+            hash: None,
+            shared: false,
+            read_only: false,
+            locked: false,
+            writable: Some(true),
+            can_add: true,
+            can_edit: true,
+            can_delete: true,
+        };
+        let content = cache.get(&entry).unwrap();
+        let mut guard = content.lock().unwrap();
+
+        let escape_target = aside_dir.join("../../canary.txt");
+        let err = guard.set_aside(&escape_target).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(!base.join("canary.txt").exists());
+
+        let drive_target = aside_dir.join("C:canary.txt");
+        let err = guard.set_aside(&drive_target).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(!drive_target.exists());
+
+        let safe_target = aside_dir.join("doc (conflict).txt");
+        guard.set_aside(&safe_target).unwrap();
+        assert!(safe_target.exists());
+
+        drop(guard);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn cache_dirs_and_files_enforce_private_permissions() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        let source = StaticSource(vec![b'a'; 16]);
+        let parent = std::env::temp_dir().join(format!("bd-fuse-cache-perms-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&parent);
+        std::fs::create_dir_all(&parent).unwrap();
+        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let cache_dir = parent.join("contents");
+        let cache = Cache::open(&cache_dir).unwrap();
+        assert_eq!(mode(&parent), 0o755, "parent above cache_dir must not be modified");
+        assert_eq!(mode(&cache_dir) & 0o077, 0);
+
+        let entry = Entry {
+            id: "file-1".into(),
+            name: "secret.txt".into(),
+            is_folder: false,
+            size: 16,
+            modified: Some(0),
+            version: "v1".into(),
+            hash: None,
+            shared: false,
+            read_only: false,
+            locked: false,
+            can_add: true,
+            can_edit: true,
+            can_delete: true,
+            writable: Some(true),
+        };
+        let content = cache.get(&entry).unwrap();
+        let _ = Content::read_locked(&content, &source, 0, 16).unwrap();
+        {
+            let guard = content.lock().unwrap();
+            guard.persist();
+            assert_eq!(mode(guard.path()) & 0o077, 0, "cached content must be 0600");
+            assert_eq!(mode(&guard.meta()) & 0o077, 0, ".meta sidecar must be 0600");
+        }
+        let dirty = Dirty {
+            base: "v1".into(),
+            parent_id: "root".into(),
+            name: "secret.txt".into(),
+        };
+        Content::write_locked(&content, &source, 0, b"updated", &dirty).unwrap();
+        {
+            let mut guard = content.lock().unwrap();
+            assert_eq!(mode(&guard.note()) & 0o077, 0, ".dirty sidecar must be 0600");
+
+            let aside_dir = parent.join("aside").join("root");
+            let aside_file = aside_dir.join("conflict.txt");
+            guard.set_aside(&aside_file).unwrap();
+            assert_eq!(mode(&aside_dir) & 0o077, 0, "aside dir must be 0700");
+            assert_eq!(mode(&aside_file) & 0o077, 0, "set_aside file must be 0600");
+        }
+
+        assert_eq!(mode(&parent), 0o755);
+        let _ = std::fs::remove_dir_all(&parent);
     }
 }
