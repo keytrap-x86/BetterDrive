@@ -1365,6 +1365,7 @@ impl MainView {
         let busy = state.busy;
         let signed_in = state.signed_in;
         let found = state.onedrive.clone();
+        let selected_drive = state.selected_migration_drive();
         let takeover_drive = state.matching_takeover_drive();
         let choices = state.setup;
         let place = state.folder_place.clone();
@@ -1414,10 +1415,22 @@ impl MainView {
 
         let using_takeover = choices.folder && choices.take_over_in_place && takeover_drive.is_some();
         let replaceable = found.as_ref().filter(|f| !secondary && (f.running || f.autostart));
-        let importable = found
-            .as_ref()
-            .filter(|_| !secondary)
-            .filter(|f| f.download_limit_kbps > 0 || f.upload_limit_kbps > 0 || !f.exclude.is_empty());
+        let importable_profile = selected_drive.as_ref().filter(|d| {
+            !secondary
+                && d.confdir.is_some()
+                && (d.rate_limit > 0
+                    || !d.skip_file.is_empty()
+                    || !d.skip_dir.is_empty()
+                    || d.sync_list.is_some())
+        });
+        let importable = if importable_profile.is_some() {
+            found.as_ref().filter(|_| !secondary)
+        } else {
+            found
+                .as_ref()
+                .filter(|_| !secondary)
+                .filter(|f| f.download_limit_kbps > 0 || f.upload_limit_kbps > 0 || !f.exclude.is_empty())
+        };
         let can_migrate_setup = !using_takeover
             && supports_profile_migration
             && !secondary
@@ -1842,6 +1855,8 @@ impl MainView {
             WizardStep::Detected => {
                 let mut list = card(palette);
                 let mut warnings: Vec<String> = Vec::new();
+                let multi_profile = detected_drives.len() > 1;
+                let selected_folder = selected_drive.as_ref().map(|d| d.folder.clone());
                 for (idx, drive) in detected_drives.iter().enumerate() {
                     if idx > 0 {
                         list = list.child(divider_inset(palette, 64.));
@@ -1852,7 +1867,18 @@ impl MainView {
                         }
                     }
                     let is_sp = drive.kind == Some(crate::host::DetectedDriveKind::SharePointLibrary);
+                    let is_selected = choices.selected_drive == Some(idx)
+                        || (choices.selected_drive.is_none()
+                            && selected_folder.as_ref() == Some(&drive.folder));
                     let mut badges = h_flex().gap_1p5().items_center().flex_wrap();
+                    if let Some(kind) = drive.kind {
+                        let kind_label = match kind {
+                            crate::host::DetectedDriveKind::Personal => text(t!("wizard.kind_personal")),
+                            crate::host::DetectedDriveKind::Business => text(t!("wizard.kind_business")),
+                            crate::host::DetectedDriveKind::SharePointLibrary => text(t!("wizard.kind_sharepoint")),
+                        };
+                        badges = badges.child(pill(kind_label, palette.muted, palette.surface_subtle));
+                    }
                     if drive.hydrated_bytes > 0 {
                         badges = badges.child(pill(
                             text(t!("wizard.badge_local", size = human_size(drive.hydrated_bytes))),
@@ -1874,44 +1900,79 @@ impl MainView {
                             palette.surface_subtle,
                         ));
                     }
-                    list = list.child(
-                        h_flex()
-                            .px_4()
-                            .py_3p5()
-                            .gap_3()
-                            .items_center()
-                            .child(service_hero_badge(is_sp, 36., palette))
-                            .child(
-                                v_flex()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .gap_1()
-                                    .child(
-                                        div()
-                                            .text_sm()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(palette.fg)
-                                            .truncate()
-                                            .child(drive.label.clone()),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(palette.muted)
-                                            .truncate()
-                                            .child(drive.folder.display().to_string()),
-                                    )
-                                    .child(badges),
-                            ),
-                    );
+                    let row_el = h_flex()
+                        .id(("wizard-detected-drive", idx))
+                        .px_4()
+                        .py_3p5()
+                        .gap_3()
+                        .items_center()
+                        .when(multi_profile, |r| {
+                            r.cursor_pointer()
+                                .when(is_selected, |el| {
+                                    el.bg(palette.primary.opacity(if palette.dark { 0.12 } else { 0.06 }))
+                                })
+                                .hover(|s| s.bg(palette.surface_subtle))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.state.update(cx, |s, cx| {
+                                        s.toggle_setup(|c| c.selected_drive = Some(idx), cx);
+                                    });
+                                }))
+                        })
+                        .when(multi_profile, |r| {
+                            r.child(
+                                div()
+                                    .size(px(16.))
+                                    .flex_none()
+                                    .rounded_full()
+                                    .border_2()
+                                    .border_color(if is_selected {
+                                        palette.primary
+                                    } else {
+                                        palette.border_strong
+                                    })
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .when(is_selected, |dot| {
+                                        dot.child(div().size(px(7.)).rounded_full().bg(palette.primary))
+                                    }),
+                            )
+                        })
+                        .child(service_hero_badge(is_sp, 36., palette))
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(palette.fg)
+                                        .truncate()
+                                        .child(drive.label.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(palette.muted)
+                                        .truncate()
+                                        .child(drive.folder.display().to_string()),
+                                )
+                                .child(badges),
+                        );
+                    list = list.child(row_el);
                 }
+
+                let detected_sub = if multi_profile {
+                    text(t!("wizard.select_profile_hint"))
+                } else {
+                    text(t!("wizard.detected_subtitle"))
+                };
 
                 v_flex()
                     .gap_4()
-                    .child(step_intro(
-                        text(t!("wizard.detected_title")),
-                        text(t!("wizard.detected_subtitle")),
-                    ))
+                    .child(step_intro(text(t!("wizard.detected_title")), detected_sub))
                     .child(list)
                     .children(warnings.into_iter().map(|warning| {
                         h_flex()
@@ -2445,14 +2506,29 @@ impl MainView {
 
                 if let Some(found) = importable {
                     let mut parts = Vec::new();
-                    if found.download_limit_kbps > 0 {
-                        parts.push(t!("setup.import_download", limit = found.download_limit_kbps).into_owned());
-                    }
-                    if found.upload_limit_kbps > 0 {
-                        parts.push(t!("setup.import_upload", limit = found.upload_limit_kbps).into_owned());
-                    }
-                    if !found.exclude.is_empty() {
-                        parts.push(t!("setup.import_exclude", count = found.exclude.len()).into_owned());
+                    if let Some(profile) = importable_profile {
+                        let kbps = profile.rate_limit.saturating_add(1023) / 1024;
+                        if kbps > 0 {
+                            parts.push(t!("setup.import_download", limit = kbps).into_owned());
+                            parts.push(t!("setup.import_upload", limit = kbps).into_owned());
+                        }
+                        let excl_count = profile.skip_file.len() + profile.skip_dir.len();
+                        if excl_count > 0 {
+                            parts.push(t!("setup.import_exclude", count = excl_count).into_owned());
+                        }
+                        if profile.sync_list.is_some() {
+                            parts.push(t!("setup.import_sync_list").into_owned());
+                        }
+                    } else {
+                        if found.download_limit_kbps > 0 {
+                            parts.push(t!("setup.import_download", limit = found.download_limit_kbps).into_owned());
+                        }
+                        if found.upload_limit_kbps > 0 {
+                            parts.push(t!("setup.import_upload", limit = found.upload_limit_kbps).into_owned());
+                        }
+                        if !found.exclude.is_empty() {
+                            parts.push(t!("setup.import_exclude", count = found.exclude.len()).into_owned());
+                        }
                     }
                     let view = cx.entity().clone();
                     summary = summary.child(divider(palette)).child(

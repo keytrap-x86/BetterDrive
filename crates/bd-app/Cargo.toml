@@ -53,6 +53,11 @@ ksni = { version = "0.3", default-features = false, features = ["blocking", "asy
 [target.'cfg(windows)'.build-dependencies]
 winresource = "0.1"
 
+[dev-dependencies]
+bd-model.workspace = true
+bd-store.workspace = true
+tempfile = "3"
+
 # The Debian package: `cargo deb -p bd-app` after a release build of bd-app and betterdrive.
 [package.metadata.deb]
 name = "betterdrive"

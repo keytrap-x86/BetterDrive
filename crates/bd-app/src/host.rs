@@ -147,6 +147,14 @@ pub struct DetectedDrive {
     /// True when this drive can be taken over in-place at its exact existing path.
     pub can_take_over_in_place: bool,
     pub warnings: Vec<String>,
+    /// Per-profile migration settings (Linux `onedrive` client profiles).
+    pub confdir: Option<PathBuf>,
+    pub drive_id: Option<String>,
+    pub sync_list: Option<PathBuf>,
+    pub skip_dir: Vec<String>,
+    pub skip_file: Vec<String>,
+    /// Bytes per second, for downloads and uploads alike. 0: no limit.
+    pub rate_limit: u64,
 }
 
 /// Summary returned after an in-place takeover of an existing OneDrive folder.

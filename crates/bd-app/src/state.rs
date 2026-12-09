@@ -275,6 +275,9 @@ pub struct SetupChoices {
     pub take_over_in_place: bool,
     pub migrate_folders: bool,
     pub import_settings: bool,
+    /// Index into `OneDriveFound.drives` explicitly confirmed by the user when
+    /// multiple profiles are detected.
+    pub selected_drive: Option<usize>,
 }
 
 impl Default for SetupChoices {
@@ -286,6 +289,7 @@ impl Default for SetupChoices {
             take_over_in_place: true,
             migrate_folders: true,
             import_settings: true,
+            selected_drive: None,
         }
     }
 }
@@ -2538,6 +2542,25 @@ impl AppState {
         }
     }
 
+    /// Returns the detected OneDrive profile currently selected for settings/sync_list
+    /// migration (either explicitly chosen by the user, auto-matched for takeover, or
+    /// the sole detected profile).
+    pub fn selected_migration_drive(&self) -> Option<crate::host::DetectedDrive> {
+        let found = self.onedrive.as_ref()?;
+        if let Some(idx) = self.setup.selected_drive {
+            if let Some(drive) = found.drives.get(idx) {
+                return Some(drive.clone());
+            }
+        }
+        if let Some(drive) = self.matching_takeover_drive() {
+            return Some(drive);
+        }
+        if found.drives.len() == 1 {
+            return Some(found.drives[0].clone());
+        }
+        None
+    }
+
     /// Returns the detected OneDrive root folder that matches the signed-in account
     /// and is eligible for safe in-place takeover, if any.
     pub fn matching_takeover_drive(&self) -> Option<crate::host::DetectedDrive> {
@@ -2545,6 +2568,13 @@ impl AppState {
             return None;
         }
         let found = self.onedrive.as_ref()?;
+        if let Some(idx) = self.setup.selected_drive {
+            return found
+                .drives
+                .get(idx)
+                .filter(|d| d.can_take_over_in_place)
+                .cloned();
+        }
         let candidates: Vec<&crate::host::DetectedDrive> = found
             .drives
             .iter()
@@ -2622,6 +2652,7 @@ impl AppState {
             choices.migrate_folders = false;
             choices.import_settings = false;
         }
+        let selected_drive = self.selected_migration_drive();
         let takeover_drive = if choices.folder && choices.take_over_in_place {
             self.matching_takeover_drive()
         } else {
@@ -2694,15 +2725,43 @@ impl AppState {
             move |bridge, host| {
                 let bridge = engine(bridge)?;
                 if let (true, Some(found)) = (choices.import_settings, &found) {
-                    if found.download_limit_kbps > 0 {
-                        prefs.download_limit_kbps = found.download_limit_kbps;
-                    }
-                    if found.upload_limit_kbps > 0 {
-                        prefs.upload_limit_kbps = found.upload_limit_kbps;
-                    }
-                    for pattern in found.exclude.iter().filter_map(|p| bd_ffi::prefs::normalize_pattern(p)) {
-                        if !prefs.exclude.contains(&pattern) {
-                            prefs.exclude.push(pattern);
+                    if let Some(profile) = selected_drive.as_ref().filter(|d| d.confdir.is_some()) {
+                        let kbps = profile.rate_limit.saturating_add(1023) / 1024;
+                        if kbps > 0 {
+                            prefs.download_limit_kbps = kbps;
+                            prefs.upload_limit_kbps = kbps;
+                        }
+                        for raw in &profile.skip_file {
+                            if let Some(pattern) = bd_ffi::prefs::normalize_pattern(raw) {
+                                if !prefs.exclude.iter().any(|p| p.eq_ignore_ascii_case(&pattern)) {
+                                    prefs.exclude.push(pattern);
+                                }
+                            } else if raw.contains(['/', '\\']) {
+                                if let Some(path_pat) = bd_ffi::prefs::normalize_path_pattern(raw) {
+                                    if !prefs.exclude_paths.iter().any(|p| p.eq_ignore_ascii_case(&path_pat)) {
+                                        prefs.exclude_paths.push(path_pat);
+                                    }
+                                }
+                            }
+                        }
+                        for raw in &profile.skip_dir {
+                            if let Some(path_pat) = bd_ffi::prefs::normalize_path_pattern(raw) {
+                                if !prefs.exclude_paths.iter().any(|p| p.eq_ignore_ascii_case(&path_pat)) {
+                                    prefs.exclude_paths.push(path_pat);
+                                }
+                            }
+                        }
+                    } else {
+                        if found.download_limit_kbps > 0 {
+                            prefs.download_limit_kbps = found.download_limit_kbps;
+                        }
+                        if found.upload_limit_kbps > 0 {
+                            prefs.upload_limit_kbps = found.upload_limit_kbps;
+                        }
+                        for pattern in found.exclude.iter().filter_map(|p| bd_ffi::prefs::normalize_pattern(p)) {
+                            if !prefs.exclude.contains(&pattern) {
+                                prefs.exclude.push(pattern);
+                            }
                         }
                     }
                     call(&bridge, "set_prefs", json!({ "prefs": prefs }))?;
@@ -2714,6 +2773,29 @@ impl AppState {
                 };
                 // Phase 2: enumerate the full remote tree into SQLite while OneDrive is still untouched.
                 let first_read = call(&bridge, "refresh", json!({}))?;
+                // Import Linux `sync_list` selective sync exclusions into `Prefs.hidden_folders`
+                // now that `state.db` holds the remote folder tree.
+                #[cfg(target_os = "linux")]
+                if choices.import_settings {
+                    if let Some(sync_list_path) = selected_drive.as_ref().and_then(|d| d.sync_list.as_ref()) {
+                        let account_label = account_email.as_deref().unwrap_or("linux");
+                        let hidden_ids = crate::onedrive_linux::resolve_sync_list_from_file(
+                            &bridge,
+                            sync_list_path,
+                            account_label,
+                        );
+                        let mut changed = false;
+                        for id in hidden_ids {
+                            if !prefs.hidden_folders.contains(&id) {
+                                prefs.hidden_folders.push(id);
+                                changed = true;
+                            }
+                        }
+                        if changed {
+                            call(&bridge, "set_prefs", json!({ "prefs": prefs }))?;
+                        }
+                    }
+                }
                 let mut synced_items = first_read["upserted"].as_u64().unwrap_or(0);
                 if synced_items == 0 {
                     if let Ok(stats) = call(&bridge, "drive_stats", json!({})) {

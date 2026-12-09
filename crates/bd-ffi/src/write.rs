@@ -115,7 +115,18 @@ pub enum Op {
 /// Is this the name of a file that is never sent: system and temporary
 /// files (.DS_Store, ._x, ~$x…) and the person's exclusions?
 pub fn stays_local(name: &str) -> bool {
-    is_ignored(name) || name.starts_with("._") || crate::prefs::current().excludes(name)
+    let prefs = crate::prefs::current();
+    is_ignored(name) || name.starts_with("._") || prefs.excludes(name) || prefs.excludes_path(name)
+}
+
+/// Is this relative path (from the drive root) excluded from syncing by
+/// system/temp rules, basename exclusions, or relative-path exclusions?
+pub fn stays_local_path(rel_path: &str) -> bool {
+    let basename = rel_path
+        .rsplit(['/', '\\'])
+        .find(|s| !s.is_empty())
+        .unwrap_or(rel_path);
+    is_ignored(basename) || basename.starts_with("._") || crate::prefs::current().excludes_path(rel_path)
 }
 
 /// A checked write, ready to go. Checking and recording touch the
@@ -243,6 +254,14 @@ impl Guard<'_> {
             return Err(WriteError::BadName(p));
         }
         if let Some(parent_path) = self.store.path_of(self.drive, parent)? {
+            let rel_path = if parent_path.is_empty() {
+                name.to_owned()
+            } else {
+                format!("{parent_path}/{name}")
+            };
+            if stays_local_path(&rel_path) {
+                return Err(WriteError::Ignored(name.to_owned()));
+            }
             let mut parts: Vec<&str> = parent_path.split('/').filter(|s| !s.is_empty()).collect();
             parts.push(name);
             if let Some(p) = bd_model::names::check_path(&parts) {
@@ -283,6 +302,11 @@ impl Guard<'_> {
                 let row = self.inside(id, true)?;
                 if row.is_folder {
                     return Err(WriteError::OutOfScope(row.name));
+                }
+                if let Some(rel_path) = self.store.path_of(self.drive, id)? {
+                    if !rel_path.is_empty() && stays_local_path(&rel_path) {
+                        return Err(WriteError::Ignored(row.name));
+                    }
                 }
                 if row.perms.is_locked() {
                     return Err(WriteError::Locked(row.name));

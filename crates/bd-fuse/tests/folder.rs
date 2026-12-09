@@ -213,6 +213,24 @@ impl Source for Drive {
         name.ends_with(".tmp")
     }
 
+    fn stays_local_in(&self, parent_id: &str, name: &str) -> bool {
+        if self.stays_local(name) {
+            return true;
+        }
+        // Build relative path from root to test path-based exclusions in FUSE.
+        let items = self.items.lock().unwrap();
+        let mut segs = vec![name.to_owned()];
+        let mut cur = parent_id.to_owned();
+        while cur != "root" {
+            let Some(item) = items.get(&cur) else { break };
+            segs.push(item.entry.name.clone());
+            cur = item.parent.clone();
+        }
+        segs.reverse();
+        let rel = segs.join("/");
+        rel == "Test/IgnoredDir" || rel.starts_with("Test/IgnoredDir/")
+    }
+
     fn passing(&self) -> bool {
         self.offline.load(Ordering::SeqCst)
     }
@@ -386,6 +404,17 @@ fn a_folder_is_listed_read_on_demand_and_follows_the_source() {
     assert_eq!(std::fs::read(root.join("Test/work.tmp")).unwrap(), b"scratch");
     assert!(drive.id_of("d-test", "work.tmp").is_none());
     std::fs::remove_file(root.join("Docs/work.tmp")).unwrap();
+
+    // Path-excluded directories and files inside them never upload to OneDrive.
+    assert!(std::fs::create_dir(root.join("Test/IgnoredDir")).is_err());
+    drive.add("d-ignored", "d-test", "IgnoredDir", None);
+    mounted.refresh();
+    std::fs::write(root.join("Test/IgnoredDir/local-only.txt"), "skip me").unwrap();
+    assert_eq!(settle_and_send(&mounted), Sent::default());
+    assert!(drive.id_of("d-ignored", "local-only.txt").is_none());
+    std::fs::remove_file(root.join("Test/IgnoredDir/local-only.txt")).unwrap();
+    drive.delete("d-ignored").unwrap();
+    mounted.refresh();
 
     // Without network a new file waits; it leaves when the network is back.
     drive.offline.store(true, Ordering::SeqCst);
