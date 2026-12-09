@@ -32,10 +32,10 @@ BetterDrive mounts your OneDrive and SharePoint libraries natively in **File Exp
 | **Native macOS 13+ integration** | ✅ | ✅ | Apple File Provider (`~/Library/CloudStorage`) |
 | **Native Linux desktop app & mount** | ✅ | ❌ | On-demand FUSE mount + GPUI desktop app + `.deb`/archive |
 | **Files on Demand (hydrate / free up space)** | ✅ | ✅ | Per-file & bulk *Download all* / *Free up space* with disk preflight check |
-| **Real-time delta sync (create, edit, move, delete)** | ✅ | ✅ | Automatic 10 s delta polling + safe conflict/refusal handling |
-| **Personal, Work/School & SharePoint libraries** | ✅ | ✅ | Multi-account side by side + SharePoint browser *"Sync"* links |
-| **Explorer / Finder context actions** | ✅ | ✅ | Dedicated `BetterDrive ▸` Explorer submenu (Win) & Finder actions (macOS): *Share*, *Copy link*, *Manage access*, *View online*, *Version history* |
-| **Microsoft Office AutoSave & Co-Authoring** | ✅ Win / ⚠️ macOS | ✅ | Native Office URI (`ms-word:`/`ms-excel:`/`ms-powerpoint:`) + atomic safe-save on Windows with zero OneDrive dependency; macOS File Provider XPC bridge in progress |
+| **Real-time delta sync (create, edit, move, delete)** | ✅ | ✅ | Direct Microsoft Graph Socket.IO push notifications with automatic polling fallback (60 s safety / 10 s fallback) + safe conflict/refusal handling |
+| **Personal, Work/School & SharePoint libraries** | ✅ | ✅ | Multi-account side by side + SharePoint browser *"Sync"* (`odopen://`) links on Windows, macOS & Linux |
+| **Explorer / Finder context actions** | ✅ | ✅ | Dedicated `BetterDrive ▸` Explorer submenu (Win) & Finder actions (macOS): *Open with AutoSave*, *Share*, *Copy link*, *Manage access*, *View online*, *Version history* |
+| **Microsoft Office AutoSave & Co-Authoring** | ✅ Win & macOS | ✅ | Native Office URI (`ms-word:`/`ms-excel:`/`ms-powerpoint:`) + atomic safe-save on Windows; Finder *Open with AutoSave* & in-app Office URI handoff on macOS (zero OneDrive dependency) |
 | **Windows Known Folder Move (Desktop, Documents…)** | ✅ | ✅ | Guided reversible profile folder migration & OneDrive handoff |
 | **Selective folder sync (Choose folders)** | ✅ | ✅ | Pick top-level folders kept on this computer |
 | **Exclusions & bandwidth limits** | ✅ | Partial | Custom filename/extension patterns + separate download/upload KB/s caps |
@@ -69,8 +69,8 @@ BetterDrive's native desktop window is built with [GPUI](https://www.gpui.rs) an
 | On-demand folder in file manager | ✅ Cloud Files API | ✅ File Provider | ✅ FUSE |
 | Automatic remote sync & two-way writes | ✅ | ✅ | ✅ |
 | Multiple accounts & SharePoint libraries | ✅ | ✅ | ✅ |
-| Context menu (*Share*, *Copy link*, *Manage access*, *View online*, *Version history*) | ✅ `BetterDrive ▸` submenu | ✅ Finder actions | ✅ In-app Activity menu |
-| Microsoft Office AutoSave & Co-Authoring | ✅ Double-click + context menu | ⚠️ In progress | — |
+| Context menu (*Open with AutoSave*, *Share*, *Copy link*, *Manage access*, *View online*, *Version history*) | ✅ `BetterDrive ▸` submenu | ✅ Finder actions | ✅ Dolphin, Nemo, Nautilus & in-app menu (emblems via `nautilus-python` / `nemo-python`) |
+| Microsoft Office AutoSave & Co-Authoring | ✅ Double-click + context menu | ✅ Finder *Open with AutoSave* + in-app menu | — |
 | Local disk usage & *Free up space* / *Download all* | ✅ | ✅ Instant index + Finder | ✅ |
 | Pause, exclusions, bandwidth limits, folder picker | ✅ | ✅ | ✅ |
 | Reversible OneDrive handoff & profile migration | ✅ Full (incl. Known Folders) | ✅ Quit + Login Items link | ✅ `onedrive` service |

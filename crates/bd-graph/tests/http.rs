@@ -14,7 +14,9 @@ use wiremock::matchers::{body_bytes, body_json, header, method, path, query_para
 use wiremock::{Match, Mock, MockServer, Request, Respond, ResponseTemplate};
 
 fn client(server: &MockServer) -> GraphClient {
-    GraphClient::with_base(Arc::new(StaticToken("jeton".into())), &server.uri()).unwrap()
+    GraphClient::with_base(Arc::new(StaticToken("jeton".into())), &server.uri())
+        .unwrap()
+        .with_retry_backoff(Duration::from_millis(1))
 }
 
 fn item_json(id: &str, name: &str, etag: &str) -> serde_json::Value {
@@ -221,11 +223,11 @@ async fn download_removes_partial_file_before_retrying_interrupted_stream() {
 fn download_uses_bufwriter_and_avoids_per_file_sync_all() {
     let src = include_str!("../src/http.rs");
     let start = src
-        .find("async fn download(")
-        .expect("GraphClient::download not found in http.rs");
+        .find("async fn download_cancellable(")
+        .expect("GraphClient::download_cancellable not found in http.rs");
     let end = src[start..]
-        .find("async fn upload_new(")
-        .expect("upload_new not found after download in http.rs");
+        .find("async fn upload_new_cancellable(")
+        .expect("upload_new_cancellable not found after download_cancellable in http.rs");
     let download_fn = &src[start..start + end];
 
     assert!(
@@ -1652,4 +1654,349 @@ async fn web_url_and_item_web_actions_reject_non_https_and_encode_sharepoint_ids
         c.view_link("2", "organization").await.unwrap(),
         "https://1drv.ms/u/s!ValidLink"
     );
+}
+
+#[tokio::test]
+async fn download_reports_progress_and_aborts_immediately_on_cancel_cleaning_temp_file() {
+    use bd_graph::CancelToken;
+    use std::sync::Mutex;
+    use tokio::io::AsyncWriteExt;
+
+    // 1. Progress callbacks fire during a multi-chunk download.
+    let server = MockServer::start().await;
+    let payload = vec![42u8; 256 * 1024];
+    Mock::given(method("GET"))
+        .and(path("/me/drive/items/DL1/content"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(payload.clone()))
+        .mount(&server)
+        .await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let dest = dir.path().join("dl.bin");
+    let seen = Arc::new(Mutex::new(Vec::<(u64, u64)>::new()));
+    let seen_cb = seen.clone();
+    let token = CancelToken::new();
+    let cb = move |done: u64, total: u64| {
+        seen_cb.lock().unwrap().push((done, total));
+    };
+    client(&server)
+        .download_cancellable(
+            "DL1",
+            &dest,
+            &DownloadExpectation::default(),
+            Some(&token),
+            Some(&cb),
+        )
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read(&dest).unwrap(), payload);
+    {
+        let events = seen.lock().unwrap();
+        assert!(!events.is_empty(), "expected at least one progress callback");
+        assert_eq!(events.last().copied(), Some((payload.len() as u64, payload.len() as u64)));
+        for w in events.windows(2) {
+            assert!(w[1].0 >= w[0].0, "progress must be monotonic: {w:?}");
+        }
+    }
+
+    // 2. Cancelling a stalled streaming download aborts promptly and removes the partial file.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let first_chunk_sent = Arc::new(tokio::sync::Notify::new());
+    let notify_server = first_chunk_sent.clone();
+    let server_task = tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        let mut req_buf = [0u8; 1024];
+        let _ = tokio::io::AsyncReadExt::read(&mut sock, &mut req_buf).await;
+        let headers = "HTTP/1.1 200 OK\r\nContent-Length: 1000000\r\n\r\n";
+        let _ = sock.write_all(headers.as_bytes()).await;
+        let _ = sock.write_all(&[9u8; 16384]).await;
+        let _ = sock.flush().await;
+        notify_server.notify_one();
+        // Stall indefinitely so only cancellation can terminate the download.
+        tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+    });
+
+    let slow_client = GraphClient::with_base(
+        Arc::new(StaticToken("jeton".into())),
+        &format!("http://{addr}"),
+    )
+    .unwrap();
+    let partial = dir.path().join("partial.bin");
+    let cancel = CancelToken::new();
+    let cancel_trigger = cancel.clone();
+    let saw_progress = Arc::new(tokio::sync::Notify::new());
+    let saw_progress_cb = saw_progress.clone();
+    let cancel_on_progress = move |done: u64, _total: u64| {
+        if done > 0 {
+            saw_progress_cb.notify_one();
+            cancel_trigger.cancel();
+        }
+    };
+
+    let started = std::time::Instant::now();
+    let err = slow_client
+        .download_cancellable(
+            "SLOW",
+            &partial,
+            &DownloadExpectation::default(),
+            Some(&cancel),
+            Some(&cancel_on_progress),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, GraphError::Cancelled), "expected Cancelled, got {err:?}");
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(5),
+        "cancellation should abort promptly, took {:?}",
+        started.elapsed()
+    );
+    assert!(!partial.exists(), "partial temp file must be deleted on cancellation");
+    server_task.abort();
+}
+
+#[tokio::test]
+async fn upload_session_reports_chunk_progress_and_supports_cancellation() {
+    use bd_graph::CancelToken;
+    use std::sync::Mutex;
+
+    let server = MockServer::start().await;
+    let upload_url = format!("{}/session/progress", server.uri());
+    Mock::given(method("POST"))
+        .and(path("/me/drive/items/PARENT:/big%2Ebin:/createUploadSession"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({ "uploadUrl": upload_url })))
+        .mount(&server)
+        .await;
+    let data: Vec<u8> = (0..2500u32).map(|i| (i % 251) as u8).collect();
+    for (range, last) in [
+        ("bytes 0-999/2500", false),
+        ("bytes 1000-1999/2500", false),
+        ("bytes 2000-2499/2500", true),
+    ] {
+        let resp = if last {
+            ResponseTemplate::new(201).set_body_json(item_json("BIGP", "big.bin", "e1"))
+        } else {
+            ResponseTemplate::new(202).set_body_json(serde_json::json!({"nextExpectedRanges": ["x-"]}))
+        };
+        Mock::given(method("PUT"))
+            .and(path("/session/progress"))
+            .and(header("content-range", range))
+            .respond_with(resp)
+            .mount(&server)
+            .await;
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("big.bin");
+    std::fs::write(&src, &data).unwrap();
+    let c = client(&server).with_upload_limits(2000, 1000);
+
+    // 1. Multi-chunk progress advances per chunk.
+    let progress = Arc::new(Mutex::new(Vec::<(u64, u64)>::new()));
+    let progress_cb = progress.clone();
+    let cb = move |done: u64, total: u64| {
+        progress_cb.lock().unwrap().push((done, total));
+    };
+    let item = c
+        .upload_new_cancellable("PARENT", "big.bin", &src, None, Some(&cb))
+        .await
+        .unwrap();
+    assert_eq!(item.id, "BIGP");
+    assert_eq!(
+        *progress.lock().unwrap(),
+        vec![(1000, 2500), (2000, 2500), (2500, 2500)]
+    );
+
+    // 2. Cancelling after the first chunk aborts the remaining chunks immediately.
+    let cancel = CancelToken::new();
+    let cancel_trigger = cancel.clone();
+    let cancelled_cb = move |done: u64, _total: u64| {
+        if done >= 1000 {
+            cancel_trigger.cancel();
+        }
+    };
+    let err = c
+        .upload_new_cancellable("PARENT", "big.bin", &src, Some(&cancel), Some(&cancelled_cb))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, GraphError::Cancelled), "expected Cancelled, got {err:?}");
+}
+
+#[tokio::test]
+async fn shared_with_me_and_cross_drive_delta_children_and_download() {
+    let server = MockServer::start().await;
+    let next_swm = format!("{}/swm-page-2", server.uri());
+    Mock::given(method("GET"))
+        .and(path("/me/drive/sharedWithMe"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "value": [{
+                "id": "SWM1",
+                "name": "Team Folder",
+                "remoteItem": {
+                    "id": "TARGETDIR",
+                    "folder": {"childCount": 1},
+                    "shared": {"scope": "users"},
+                    "parentReference": {"driveId": "DRVOWNER"}
+                }
+            }],
+            "@odata.nextLink": next_swm,
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/swm-page-2"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "value": [{
+                "id": "SWM2",
+                "name": "Report.docx",
+                "remoteItem": {
+                    "id": "TARGETFILE",
+                    "size": 11,
+                    "file": {},
+                    "shared": {"scope": "users"},
+                    "parentReference": {"driveId": "DRVOWNER"}
+                }
+            }]
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/drives/DRVOWNER/items/TARGETDIR/delta"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "value": [{
+                "id": "CHILD1",
+                "name": "hello.txt",
+                "size": 5,
+                "file": {},
+                "parentReference": {"id": "TARGETDIR"}
+            }],
+            "@odata.deltaLink": format!("{}/delta-token", server.uri()),
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/drives/DRVOWNER/items/TARGETDIR/children"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "value": [{
+                "id": "CHILD1",
+                "name": "hello.txt",
+                "size": 5,
+                "file": {},
+                "parentReference": {"id": "TARGETDIR"}
+            }]
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/drives/DRVOWNER/items/CHILD1/content"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(b"hello".to_vec()))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let mut c = client(&server);
+    let shared = DeltaSource::shared_with_me(&mut c).await.unwrap();
+    assert_eq!(shared.len(), 2);
+    assert!(shared[0].is_folder);
+    assert_eq!(shared[0].remote_drive_id.as_deref(), Some("DRVOWNER"));
+    assert_eq!(shared[0].remote_item_id.as_deref(), Some("TARGETDIR"));
+    assert!(!shared[1].is_folder);
+    assert_eq!(shared[1].size, 11);
+
+    let delta = DeltaSource::item_delta_page(&mut c, "DRVOWNER", "TARGETDIR", None)
+        .await
+        .unwrap();
+    assert_eq!(delta.changes.len(), 1);
+    assert!(delta.delta_link.is_some());
+
+    let (children, next) = DeltaSource::list_children_page(&mut c, "DRVOWNER", "TARGETDIR", None)
+        .await
+        .unwrap();
+    assert_eq!(children.len(), 1);
+    assert_eq!(children[0].name, "hello.txt");
+    assert!(next.is_none());
+
+    let dir = tempfile::tempdir().unwrap();
+    let dest = dir.path().join("hello.txt");
+    c.download_from_drive("DRVOWNER", "CHILD1", &dest, &DownloadExpectation::default())
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read(&dest).unwrap(), b"hello");
+}
+
+#[tokio::test]
+async fn socket_io_subscription_fetches_personal_and_sharepoint_endpoints() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/me/drive/root/subscriptions/socketIo"))
+        .and(header("authorization", "Bearer jeton"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "id": "sub-personal",
+            "notificationUrl": "https://f3hb0mpua.svc.ms/zbaehwg/callback?snthgk=abc",
+            "expirationDateTime": "2026-12-09T12:34:56Z"
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/drives/b%21sp%2Ddrive/root/subscriptions/socketIo"))
+        .and(header("authorization", "Bearer jeton"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "id": "sub-sp",
+            "notificationUrl": "https://sp.svc.ms/callback?token=xyz",
+            "expirationDateTime": "2026-12-09T14:00:00.000Z"
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let personal = client(&server).socket_io_subscription().await.unwrap();
+    assert_eq!(personal.id.as_deref(), Some("sub-personal"));
+    assert_eq!(
+        personal.notification_url,
+        "https://f3hb0mpua.svc.ms/zbaehwg/callback?snthgk=abc"
+    );
+    assert_eq!(
+        personal.expiration_date_time.as_deref(),
+        Some("2026-12-09T12:34:56Z")
+    );
+
+    let sp = client(&server)
+        .for_drive("b!sp-drive")
+        .socket_io_subscription()
+        .await
+        .unwrap();
+    assert_eq!(sp.id.as_deref(), Some("sub-sp"));
+    assert_eq!(sp.notification_url, "https://sp.svc.ms/callback?token=xyz");
+    assert_eq!(
+        sp.expiration_date_time.as_deref(),
+        Some("2026-12-09T14:00:00.000Z")
+    );
+}
+
+#[tokio::test]
+async fn socket_io_subscription_errors_without_notification_url_and_test_doubles_return_none() {
+    use bd_graph::{FakeDrive, MemoryDrive, PushSubscriptionSource};
+
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/me/drive/root/subscriptions/socketIo"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "id": "sub-empty"
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let err = client(&server).socket_io_subscription().await.unwrap_err();
+    assert!(matches!(err, GraphError::Status { status: 502, .. }));
+
+    let fake = FakeDrive::new(10);
+    assert_eq!(fake.socket_io_subscription().await.unwrap(), None);
+    let mem = MemoryDrive::new();
+    assert_eq!(mem.socket_io_subscription().await.unwrap(), None);
 }

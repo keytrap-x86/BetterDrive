@@ -9,7 +9,7 @@
 //! Entra ID groups, SharePoint site groups, custom permission levels, broken
 //! inheritance, and library checkout policies) in O(items / 2000) paginated calls.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -24,13 +24,29 @@ const USER_AGENT: &str = concat!("ISV|BetterDrive|BetterDrive/", env!("CARGO_PKG
 const MAX_ATTEMPTS: u32 = 5;
 const MAX_BACKOFF: Duration = Duration::from_secs(60);
 const PAGE_SIZE: u32 = 2000;
+const GET_CHANGES_FETCH_LIMIT: u32 = 1000;
+const MAX_ITEM_FETCH_CONCURRENCY: usize = 8;
 
 /// Library-level permission metadata from SharePoint REST.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SharePointListMeta {
     pub force_checkout: bool,
     pub root_perms: ItemPermissions,
     pub current_user_id: Option<i64>,
+    pub current_change_token: Option<String>,
+}
+
+/// Parsed result of SharePoint `POST /_api/web/lists(guid'...')/GetChanges`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SharePointChanges {
+    /// Newest `ChangeToken.StringValue` observed in the response, if any events were returned.
+    pub latest_token: Option<String>,
+    /// Deduplicated, sorted SharePoint numeric item IDs whose permissions or checkout state may have changed.
+    pub changed_item_ids: Vec<i64>,
+    /// True when a list-wide role definition, security policy, or list-scoped security change occurred.
+    pub list_wide_security_change: bool,
+    /// True when the response hit `FetchLimit` and additional changes may remain.
+    pub has_more: bool,
 }
 
 /// One streamed page of item-level effective permissions from SharePoint REST.
@@ -99,7 +115,7 @@ fn shared_sharepoint_http() -> Result<reqwest::Client> {
     let built = reqwest::Client::builder()
         .user_agent(USER_AGENT)
         .redirect(reqwest::redirect::Policy::none())
-        .pool_max_idle_per_host(2)
+        .pool_max_idle_per_host(MAX_ITEM_FETCH_CONCURRENCY)
         .pool_idle_timeout(Duration::from_secs(60))
         .connect_timeout(Duration::from_secs(20))
         .read_timeout(Duration::from_secs(45))
@@ -109,6 +125,22 @@ fn shared_sharepoint_http() -> Result<reqwest::Client> {
 
 impl SharePointClient {
     pub fn new(tokens: Arc<dyn TokenSource>, site_url: &str, list_id: &str) -> Result<Self> {
+        Self::new_inner(tokens, site_url, list_id, cfg!(test))
+    }
+
+    /// Test-only constructor allowing loopback `http://127.0.0.1` / `http://localhost` URLs
+    /// for mock-server integration tests in downstream crates.
+    #[doc(hidden)]
+    pub fn new_for_test(tokens: Arc<dyn TokenSource>, site_url: &str, list_id: &str) -> Result<Self> {
+        Self::new_inner(tokens, site_url, list_id, true)
+    }
+
+    fn new_inner(
+        tokens: Arc<dyn TokenSource>,
+        site_url: &str,
+        list_id: &str,
+        allow_http_loopback: bool,
+    ) -> Result<Self> {
         let http = shared_sharepoint_http()?;
         let clean_list = list_id
             .trim()
@@ -126,7 +158,8 @@ impl SharePointClient {
             body: "invalid SharePoint site URL".into(),
         })?;
         let scheme = parsed_site.scheme();
-        if scheme != "https" && !(cfg!(test) && scheme == "http") {
+        let is_loopback = matches!(parsed_site.host_str(), Some("127.0.0.1" | "localhost" | "::1"));
+        if scheme != "https" && !(allow_http_loopback && scheme == "http" && is_loopback) {
             return Err(GraphError::Status {
                 status: 400,
                 body: "SharePoint site URL must use https".into(),
@@ -213,6 +246,85 @@ impl SharePointClient {
         Err(GraphError::Throttled { attempts: MAX_ATTEMPTS })
     }
 
+    async fn post_json(&self, url: &str, payload: &Value, accept: &str) -> Result<Value> {
+        let mut refreshed = false;
+        let mut backoff = Duration::from_secs(2);
+        for attempt in 1..=MAX_ATTEMPTS {
+            let token = self.tokens.access_token().await?;
+            let sent = self
+                .http
+                .post(url)
+                .bearer_auth(token)
+                .header(header::ACCEPT, accept)
+                .header(header::CONTENT_TYPE, "application/json;odata=nometadata")
+                .json(payload)
+                .send()
+                .await;
+            let resp = match sent {
+                Ok(r) => r,
+                Err(e) if attempt < MAX_ATTEMPTS && (e.is_timeout() || e.is_connect() || e.is_request()) => {
+                    tokio::time::sleep(backoff).await;
+                    backoff = (backoff * 2).min(MAX_BACKOFF);
+                    continue;
+                }
+                Err(e) => return Err(e.into()),
+            };
+            let status = resp.status();
+            if status.is_success() {
+                let bytes = resp.bytes().await?;
+                return Ok(serde_json::from_slice(&bytes)?);
+            }
+            match status {
+                StatusCode::UNAUTHORIZED if !refreshed && attempt < MAX_ATTEMPTS => {
+                    refreshed = true;
+                    self.tokens.invalidate().await;
+                    continue;
+                }
+                StatusCode::UNAUTHORIZED => {
+                    let body = resp.text().await.unwrap_or_default();
+                    return Err(GraphError::Auth(bd_auth::AuthError::Rejected {
+                        code: "unauthorized".into(),
+                        description: body.chars().take(300).collect(),
+                    }));
+                }
+                StatusCode::FORBIDDEN => {
+                    let body = resp.text().await.unwrap_or_default();
+                    return Err(GraphError::AccessDenied(body.chars().take(300).collect()));
+                }
+                StatusCode::NOT_FOUND => return Err(GraphError::NotFound),
+                StatusCode::GONE => return Err(GraphError::ChangeTokenExpired),
+                StatusCode::TOO_MANY_REQUESTS
+                | StatusCode::SERVICE_UNAVAILABLE
+                | StatusCode::BAD_GATEWAY
+                | StatusCode::GATEWAY_TIMEOUT
+                    if attempt < MAX_ATTEMPTS =>
+                {
+                    let wait = resp
+                        .headers()
+                        .get(header::RETRY_AFTER)
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(|s| s.trim().parse::<u64>().ok())
+                        .map(|s| Duration::from_secs(s).min(MAX_BACKOFF))
+                        .unwrap_or(backoff);
+                    tokio::time::sleep(wait).await;
+                    backoff = (backoff * 2).min(MAX_BACKOFF);
+                    continue;
+                }
+                _ => {
+                    let body = resp.text().await.unwrap_or_default();
+                    if is_expired_change_token_response(status, &body) {
+                        return Err(GraphError::ChangeTokenExpired);
+                    }
+                    return Err(GraphError::Status {
+                        status: status.as_u16(),
+                        body: body.chars().take(300).collect(),
+                    });
+                }
+            }
+        }
+        Err(GraphError::Throttled { attempts: MAX_ATTEMPTS })
+    }
+
     /// Reads the total item count (`ItemCount`, matching SharePoint Site Contents)
     /// of this document library in a single O(1) metadata request.
     pub async fn item_count(&self) -> Result<u64> {
@@ -263,33 +375,136 @@ impl SharePointClient {
             })
     }
 
-    /// Reads library-level `ForceCheckout`, root `EffectiveBasePermissions`,
+    /// Reads library-level `ForceCheckout`, root `EffectiveBasePermissions`, `CurrentChangeToken`,
     /// and the signed-in user's SharePoint numeric `Id` (for checkout ownership checks).
     pub async fn list_meta(&self) -> Result<SharePointListMeta> {
+        self.list_meta_with_cached_user(None).await
+    }
+
+    /// Reads library-level `ForceCheckout`, root `EffectiveBasePermissions`, and `CurrentChangeToken`.
+    /// When `cached_user_id` is `Some`, reuses it without calling `/_api/web/currentuser`.
+    /// When `cached_user_id` is `None`, issues both GET requests in parallel via `tokio::join!`.
+    pub async fn list_meta_with_cached_user(&self, cached_user_id: Option<i64>) -> Result<SharePointListMeta> {
         let list_url = format!(
-            "{}/_api/web/lists(guid'{}')?$select=ForceCheckout,EffectiveBasePermissions",
+            "{}/_api/web/lists(guid'{}')?$select=ForceCheckout,EffectiveBasePermissions,CurrentChangeToken",
             self.site_url, self.list_id
         );
-        let list_json = self.get_json(&list_url).await?;
+        let (list_json, current_user_id) = if let Some(uid) = cached_user_id {
+            let list_json = self.get_json(&list_url).await?;
+            (list_json, Some(uid))
+        } else {
+            let user_url = format!("{}/_api/web/currentuser?$select=Id", self.site_url);
+            let (list_res, user_res) = tokio::join!(self.get_json(&list_url), self.get_json(&user_url));
+            let list_json = list_res?;
+            let uid = match user_res {
+                Ok(v) => v.get("d").unwrap_or(&v).get("Id").and_then(parse_i64),
+                Err(e) => {
+                    tracing::warn!("SharePoint currentuser lookup failed (own checkouts may show locked): {e}");
+                    None
+                }
+            };
+            (list_json, uid)
+        };
+
         let obj = list_json.get("d").unwrap_or(&list_json);
         let force_checkout = obj["ForceCheckout"].as_bool().unwrap_or(false);
         let low = parse_low_mask(&obj["EffectiveBasePermissions"]).unwrap_or(0x0000_000F);
         let root_perms = ItemPermissions::from_sp_low_mask(low, force_checkout, false);
-
-        let user_url = format!("{}/_api/web/currentuser?$select=Id", self.site_url);
-        let current_user_id = match self.get_json(&user_url).await {
-            Ok(v) => v.get("d").unwrap_or(&v).get("Id").and_then(parse_i64),
-            Err(e) => {
-                tracing::warn!("SharePoint currentuser lookup failed (own checkouts may show locked): {e}");
-                None
-            }
-        };
+        let current_change_token = obj.get("CurrentChangeToken").and_then(parse_change_token);
 
         Ok(SharePointListMeta {
             force_checkout,
             root_perms,
             current_user_id,
+            current_change_token,
         })
+    }
+
+    /// Queries the SharePoint list change log (`POST /_api/web/lists(guid'...')/GetChanges`)
+    /// starting after `change_token` for item, role assignment, role definition, and list changes.
+    pub async fn get_changes(&self, change_token: &str) -> Result<SharePointChanges> {
+        let url = format!("{}/_api/web/lists(guid'{}')/GetChanges", self.site_url, self.list_id);
+        let payload = serde_json::json!({
+            "query": {
+                "Add": true,
+                "Update": true,
+                "DeleteObject": true,
+                "Restore": true,
+                "Move": true,
+                "Item": true,
+                "List": true,
+                "RoleAssignmentAdd": true,
+                "RoleAssignmentDelete": true,
+                "RoleDefinitionAdd": true,
+                "RoleDefinitionDelete": true,
+                "RoleDefinitionUpdate": true,
+                "SecurityPolicy": true,
+                "FetchLimit": GET_CHANGES_FETCH_LIMIT,
+                "ChangeTokenStart": {
+                    "StringValue": change_token
+                }
+            }
+        });
+        let json = self
+            .post_json(&url, &payload, "application/json;odata=minimalmetadata")
+            .await?;
+        Ok(parse_changes(&json))
+    }
+
+    /// Fetches effective permissions for a small set of changed SharePoint item IDs
+    /// using indexed numeric `Id` lookups (`/_api/web/lists(guid'...')/items(<id>)`)
+    /// with bounded concurrency. Never uses unindexed `$filter` expressions.
+    pub async fn perms_for_item_ids(
+        &self,
+        item_ids: &[i64],
+        force_checkout: bool,
+        current_user_id: Option<i64>,
+    ) -> Result<HashMap<String, ItemPermissions>> {
+        if item_ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let sem = Arc::new(tokio::sync::Semaphore::new(MAX_ITEM_FETCH_CONCURRENCY));
+        let mut join_set = tokio::task::JoinSet::new();
+        for &item_id in item_ids {
+            let client = self.clone();
+            let sem = sem.clone();
+            join_set.spawn(async move {
+                let _permit = sem.acquire_owned().await.expect("semaphore not closed");
+                let url = format!(
+                    "{}/_api/web/lists(guid'{}')/items({item_id})?$select=Id,UniqueId,FSObjType,EffectiveBasePermissions,CheckoutUserId",
+                    client.site_url, client.list_id
+                );
+                match client.get_json(&url).await {
+                    Ok(json) => {
+                        let obj = json.get("d").unwrap_or(&json);
+                        Ok(parse_perm_item(obj, force_checkout, current_user_id))
+                    }
+                    Err(GraphError::NotFound) => Ok(None),
+                    Err(e) => Err(e),
+                }
+            });
+        }
+        let mut items = HashMap::with_capacity(item_ids.len());
+        while let Some(res) = join_set.join_next().await {
+            match res {
+                Ok(Ok(Some((guid, perms)))) => {
+                    items.insert(guid, perms);
+                }
+                Ok(Ok(None)) => {}
+                Ok(Err(e)) => {
+                    join_set.abort_all();
+                    return Err(e);
+                }
+                Err(join_err) => {
+                    join_set.abort_all();
+                    return Err(GraphError::Status {
+                        status: 500,
+                        body: format!("SharePoint item fetch task failed: {join_err}"),
+                    });
+                }
+            }
+        }
+        Ok(items)
     }
 
     /// Streams one page of item-level `EffectiveBasePermissions` and `CheckoutUserId`.
@@ -325,6 +540,18 @@ impl SharePointClient {
     }
 }
 
+fn parse_perm_item(row: &Value, force_checkout: bool, current_user_id: Option<i64>) -> Option<(String, ItemPermissions)> {
+    let guid = row.get("UniqueId").and_then(Value::as_str).and_then(normalize_guid)?;
+    let low = row.get("EffectiveBasePermissions").and_then(parse_low_mask)?;
+    let is_folder = row.get("FSObjType").and_then(parse_i64) == Some(1);
+    let checkout_uid = row.get("CheckoutUserId").and_then(parse_i64).filter(|&id| id > 0);
+    let checked_out_other = !is_folder && checkout_uid.is_some_and(|uid| current_user_id.is_none_or(|me| me != uid));
+    Some((
+        guid,
+        ItemPermissions::from_sp_low_mask(low, force_checkout, checked_out_other),
+    ))
+}
+
 fn parse_perms_page(json: &Value, force_checkout: bool, current_user_id: Option<i64>) -> SharePointPermsPage {
     let root = json.get("d").unwrap_or(json);
     let rows = root
@@ -335,20 +562,9 @@ fn parse_perms_page(json: &Value, force_checkout: bool, current_user_id: Option<
     if let Some(arr) = rows {
         items.reserve(arr.len());
         for row in arr {
-            let Some(guid) = row.get("UniqueId").and_then(Value::as_str).and_then(normalize_guid) else {
-                continue;
-            };
-            let Some(low) = row.get("EffectiveBasePermissions").and_then(parse_low_mask) else {
-                continue;
-            };
-            let is_folder = row.get("FSObjType").and_then(parse_i64) == Some(1);
-            let checkout_uid = row.get("CheckoutUserId").and_then(parse_i64).filter(|&id| id > 0);
-            let checked_out_other = !is_folder
-                && checkout_uid.is_some_and(|uid| current_user_id.is_none_or(|me| me != uid));
-            items.insert(
-                guid,
-                ItemPermissions::from_sp_low_mask(low, force_checkout, checked_out_other),
-            );
+            if let Some((guid, perms)) = parse_perm_item(row, force_checkout, current_user_id) {
+                items.insert(guid, perms);
+            }
         }
     }
     let next_link = root
@@ -359,6 +575,93 @@ fn parse_perms_page(json: &Value, force_checkout: bool, current_user_id: Option<
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
     SharePointPermsPage { items, next_link }
+}
+
+fn parse_change_token(v: &Value) -> Option<String> {
+    if let Some(s) = v.as_str() {
+        let trimmed = s.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_owned());
+        }
+    }
+    v.get("StringValue")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+fn parse_changes(json: &Value) -> SharePointChanges {
+    let root = json.get("d").unwrap_or(json);
+    let rows = root
+        .get("value")
+        .or_else(|| root.get("results"))
+        .and_then(Value::as_array);
+    let mut latest_token = None;
+    let mut item_ids = BTreeSet::new();
+    let mut list_wide_security_change = false;
+    let mut has_more = false;
+
+    if let Some(arr) = rows {
+        if arr.len() >= GET_CHANGES_FETCH_LIMIT as usize {
+            has_more = true;
+        }
+        for row in arr {
+            if let Some(tok) = row.get("ChangeToken").and_then(parse_change_token) {
+                latest_token = Some(tok);
+            }
+            let odata_type = row
+                .get("odata.type")
+                .or_else(|| row.get("@odata.type"))
+                .or_else(|| row.get("__metadata").and_then(|m| m.get("type")))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let change_type = row.get("ChangeType").and_then(parse_i64);
+            let item_id = row.get("ItemId").and_then(parse_i64).filter(|&id| id > 0);
+
+            // SharePoint SP.ChangeType enum values:
+            // 1=Add, 2=Update, 3=DeleteObject, 4=Rename, 5=MoveAway, 6=MoveInto, 7=Restore,
+            // 8=RoleAdd, 9=RoleDelete, 10=RoleUpdate, 11=AssignmentAdd, 12=AssignmentDelete,
+            // 13=MemberAdd, 14=MemberDelete, 15=SystemUpdate, 17=ScopeAdd, 18=ScopeDelete.
+            let is_role_def_change = matches!(change_type, Some(8..=10));
+            let is_security_policy = odata_type.eq_ignore_ascii_case("SP.ChangeSecurityPolicy");
+            let is_list_level = odata_type.eq_ignore_ascii_case("SP.ChangeList")
+                || (item_id.is_none() && matches!(change_type, Some(2 | 8..=12 | 17 | 18)));
+
+            if is_role_def_change || is_security_policy || is_list_level {
+                list_wide_security_change = true;
+                continue;
+            }
+            if let Some(id) = item_id {
+                // Deleted items do not need a permissions GET (Graph delta handles removal).
+                if change_type != Some(3) {
+                    item_ids.insert(id);
+                }
+            }
+        }
+    }
+
+    SharePointChanges {
+        latest_token,
+        changed_item_ids: item_ids.into_iter().collect(),
+        list_wide_security_change,
+        has_more,
+    }
+}
+
+fn is_expired_change_token_response(status: StatusCode, body: &str) -> bool {
+    if status == StatusCode::GONE {
+        return true;
+    }
+    if !matches!(status, StatusCode::BAD_REQUEST | StatusCode::INTERNAL_SERVER_ERROR) {
+        return false;
+    }
+    let lower = body.to_ascii_lowercase();
+    lower.contains("changetoken")
+        || lower.contains("change token")
+        || lower.contains("out of the range of valid values")
+        || lower.contains("-2146232832")
+        || lower.contains("-2147024809")
 }
 
 fn parse_low_mask(v: &Value) -> Option<u32> {
@@ -581,6 +884,161 @@ mod tests {
         assert!(p2.next_link.is_none());
 
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn list_meta_with_cached_user_skips_currentuser_and_parses_change_token() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base = format!("http://{addr}/sites/Team");
+        let list_guid = "11111111-2222-3333-4444-555555555555";
+        let token = "1;3;11111111-2222-3333-4444-555555555555;638000000000000000;100";
+
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 4096];
+            let n = sock.read(&mut buf).await.unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]);
+            assert!(!req.contains("currentuser"), "must not call currentuser when cached");
+            assert!(req.contains("CurrentChangeToken"));
+            let body = serde_json::json!({
+                "ForceCheckout": true,
+                "EffectiveBasePermissions": {"High": "0", "Low": "15"},
+                "CurrentChangeToken": {"StringValue": token}
+            })
+            .to_string();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+        });
+
+        let client = SharePointClient::new(Arc::new(StaticToken("tok".into())), &base, list_guid).unwrap();
+        let meta = client.list_meta_with_cached_user(Some(42)).await.unwrap();
+        assert!(meta.force_checkout);
+        assert_eq!(meta.current_user_id, Some(42));
+        assert_eq!(meta.current_change_token.as_deref(), Some(token));
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn get_changes_and_targeted_item_fetch_work_and_detect_expired_token() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base = format!("http://{addr}/sites/Team");
+        let list_guid = "11111111-2222-3333-4444-555555555555";
+
+        let server = tokio::spawn(async move {
+            for _ in 0..4 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 8192];
+                let n = sock.read(&mut buf).await.unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or("");
+                let (status, body) = if first_line.contains("GetChanges") && req.contains("expired-tok") {
+                    (
+                        "400 Bad Request",
+                        r#"{"odata.error":{"message":{"value":"Specified argument was out of the range of valid values. Parameter name: ChangeToken"}}}"#.to_owned(),
+                    )
+                } else if first_line.contains("GetChanges") {
+                    (
+                        "200 OK",
+                        serde_json::json!({
+                            "value": [
+                                {
+                                    "odata.type": "SP.ChangeItem",
+                                    "ChangeToken": {"StringValue": "tok-2"},
+                                    "ChangeType": 11,
+                                    "ItemId": 10
+                                },
+                                {
+                                    "odata.type": "SP.ChangeItem",
+                                    "ChangeToken": {"StringValue": "tok-3"},
+                                    "ChangeType": 3,
+                                    "ItemId": 11
+                                },
+                                {
+                                    "odata.type": "SP.ChangeItem",
+                                    "ChangeToken": {"StringValue": "tok-4"},
+                                    "ChangeType": 2,
+                                    "ItemId": 12
+                                }
+                            ]
+                        })
+                        .to_string(),
+                    )
+                } else if first_line.contains("/items(10)") {
+                    (
+                        "200 OK",
+                        serde_json::json!({
+                            "Id": 10,
+                            "UniqueId": "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
+                            "FSObjType": 1,
+                            "EffectiveBasePermissions": {"High": "0", "Low": "1"},
+                            "CheckoutUserId": null
+                        })
+                        .to_string(),
+                    )
+                } else if first_line.contains("/items(12)") {
+                    ("404 Not Found", r#"{"error":"gone"}"#.to_owned())
+                } else {
+                    ("500 Internal Server Error", "{}".to_owned())
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                sock.write_all(resp.as_bytes()).await.unwrap();
+            }
+        });
+
+        let client = SharePointClient::new(Arc::new(StaticToken("tok".into())), &base, list_guid).unwrap();
+
+        let changes = client.get_changes("tok-1").await.unwrap();
+        assert_eq!(changes.latest_token.as_deref(), Some("tok-4"));
+        assert_eq!(changes.changed_item_ids, vec![10, 12]);
+        assert!(!changes.list_wide_security_change);
+
+        let perms = client.perms_for_item_ids(&[10, 12], false, Some(42)).await.unwrap();
+        assert_eq!(perms.len(), 1);
+        assert_eq!(
+            perms["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"],
+            ItemPermissions::READ_ONLY
+        );
+
+        let err = client.get_changes("expired-tok").await.unwrap_err();
+        assert!(matches!(err, GraphError::ChangeTokenExpired));
+
+        server.await.unwrap();
+    }
+
+    #[test]
+    fn parse_changes_flags_list_wide_role_and_security_events() {
+        let role_def = serde_json::json!({
+            "value": [
+                {
+                    "ChangeToken": {"StringValue": "tok-role"},
+                    "ChangeType": 10
+                }
+            ]
+        });
+        let parsed = parse_changes(&role_def);
+        assert!(parsed.list_wide_security_change);
+        assert_eq!(parsed.latest_token.as_deref(), Some("tok-role"));
+
+        let list_assign = serde_json::json!({
+            "value": [
+                {
+                    "odata.type": "SP.ChangeList",
+                    "ChangeToken": {"StringValue": "tok-list"},
+                    "ChangeType": 11
+                }
+            ]
+        });
+        assert!(parse_changes(&list_assign).list_wide_security_change);
     }
 
     #[tokio::test]
