@@ -136,29 +136,49 @@ impl Mount {
             let _ = set_dir_readonly_acl(&self.path, root_entry.read_only);
         }
         reconcile(&self.path, &filter.root_id, filter, &mut done)?;
-        if done != Refreshed::default() {
-            let mut parts = Vec::new();
-            if done.created > 0 {
-                parts.push(format!("+{} created", done.created));
-            }
-            if done.updated > 0 {
-                parts.push(format!("~{} updated", done.updated));
-            }
-            if done.renamed > 0 {
-                parts.push(format!("{} renamed", done.renamed));
-            }
-            if done.removed > 0 {
-                parts.push(format!("-{} removed", done.removed));
-            }
-            if done.skipped > 0 {
-                parts.push(format!("{} skipped", done.skipped));
-            }
-            bd_activity::log_info(
-                "folder",
-                &filter.folder_label(),
-                format!("Refreshed folder: {}", parts.join(", ")),
-            );
+        log_refreshed(&filter.folder_label(), done);
+        Ok(done)
+    }
+
+    /// Reconciles only the listed target folders `(local_path, folder_id)` without
+    /// recursing into unchanged subdirectories. Target folders whose ancestor is
+    /// not yet listed on disk are skipped so unexpanded folders never materialize early.
+    pub fn refresh_folders(&self, folders: &[(PathBuf, String)]) -> Result<Refreshed, Error> {
+        let filter = self.filter();
+        filter
+            .refused_dirs
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clear();
+        let mut done = Refreshed::default();
+        if folders.is_empty() {
+            return Ok(done);
         }
+        // Process shallowest folders first so a renamed parent is updated on disk
+        // before any of its changed child folders are reconciled.
+        let mut ordered: Vec<(&Path, &str)> = folders
+            .iter()
+            .map(|(dir, id)| (dir.as_path(), id.as_str()))
+            .collect();
+        ordered.sort_by_key(|(dir, _)| dir.components().count());
+        let mut seen: HashSet<(String, &str)> = HashSet::with_capacity(ordered.len());
+        let mut root_acl_updated = false;
+        for (dir, folder_id) in ordered {
+            if !seen.insert((path_key(dir), folder_id)) {
+                continue;
+            }
+            if !all_ancestors_listed(&self.path, dir) {
+                continue;
+            }
+            if !root_acl_updated && (folder_id == filter.root_id || same_path(dir, &self.path)) {
+                root_acl_updated = true;
+                if let Some(root_entry) = filter.source.root_entry() {
+                    let _ = set_dir_readonly_acl(&self.path, root_entry.read_only);
+                }
+            }
+            let _ = reconcile_dir(dir, folder_id, filter, &mut done)?;
+        }
+        log_refreshed(&filter.folder_label(), done);
         Ok(done)
     }
 
@@ -1062,290 +1082,354 @@ fn update_pinned(path: &Path, entry: &Entry, new_mark: &[u8], filter: &Filter) -
     replace_res
 }
 
+fn log_refreshed(label: &str, done: Refreshed) {
+    if done != Refreshed::default() {
+        let mut parts = Vec::new();
+        if done.created > 0 {
+            parts.push(format!("+{} created", done.created));
+        }
+        if done.updated > 0 {
+            parts.push(format!("~{} updated", done.updated));
+        }
+        if done.renamed > 0 {
+            parts.push(format!("{} renamed", done.renamed));
+        }
+        if done.removed > 0 {
+            parts.push(format!("-{} removed", done.removed));
+        }
+        if done.skipped > 0 {
+            parts.push(format!("{} skipped", done.skipped));
+        }
+        bd_activity::log_info("folder", label, format!("Refreshed folder: {}", parts.join(", ")));
+    }
+}
+
+/// True when `dir` is `root` or under `root` and every directory along the path
+/// from `root` down to `dir` is already `listed` on disk. Checking top-down avoids
+/// touching paths inside unpopulated (`CF_PLACEHOLDER_STATE_PARTIAL`) folders.
+fn all_ancestors_listed(root: &Path, dir: &Path) -> bool {
+    if same_path(root, dir) {
+        return listed(root);
+    }
+    let Ok(rel) = dir.strip_prefix(root) else {
+        return false;
+    };
+    if !listed(root) {
+        return false;
+    }
+    let mut cur = root.to_path_buf();
+    for comp in rel.components() {
+        match comp {
+            std::path::Component::Normal(part) => cur.push(part),
+            _ => return false,
+        }
+        if !listed(&cur) {
+            return false;
+        }
+    }
+    true
+}
+
 fn reconcile(dir: &Path, folder_id: &str, filter: &Filter, done: &mut Refreshed) -> Result<(), Error> {
+    let subdirs = reconcile_dir(dir, folder_id, filter, done)?;
+    // `reconcile_dir` already dropped `wanted`, `by_id` and `present` before returning
+    // so peak RAM stays O(single dir).
+    for (sub_path, sub_id) in subdirs {
+        reconcile(&sub_path, &sub_id, filter, done)?;
+    }
+    Ok(())
+}
+
+fn reconcile_dir(
+    dir: &Path,
+    folder_id: &str,
+    filter: &Filter,
+    done: &mut Refreshed,
+) -> Result<Vec<(PathBuf, String)>, Error> {
     if !listed(dir) {
-        return Ok(());
+        return Ok(Vec::new());
     }
     let mut subdirs: Vec<(PathBuf, String)> = Vec::new();
-    {
-        let mut dir_changed = false;
-        let mut updated_items: Vec<PathBuf> = Vec::new();
-        let source = filter.source.as_ref();
-        let wanted = source.children(folder_id).map_err(Error::Source)?;
-        let by_id: HashMap<&str, &Entry> = wanted.iter().map(|e| (e.id.as_str(), e)).collect();
-        let mut present = HashSet::new();
-        let _dir_guard = WritableDirGuard::acquire(dir);
-        for item in std::fs::read_dir(dir).map_err(system("reading the folder"))? {
-            let item = item.map_err(system("reading the folder"))?;
-            let mut path = item.path();
-            // Anything without a mark was put there by someone else: leave it.
-            let Some(found) = mark_at(&path) else { continue };
-            let Some((id, version)) = read_mark(&found) else {
-                continue;
-            };
-            let item_name = item.file_name().to_string_lossy().into_owned();
-            // Never touch a placeholder temporarily renamed to a backup name during an
-            // atomic safe-save (`ReplaceFileW` / Office): keep `id` in `present` so we
-            // neither rename the backup back over the replacement nor create a duplicate.
-            if filter.is_swap_backup(id) || filter.source.stays_local(&item_name) {
-                present.insert(id.to_owned());
-                continue;
-            }
-            let Some(entry) = by_id.get(id).copied() else {
-                // Gone from the source. What was changed here and not sent stays.
-                if filter.as_own(id, || remove_synced(&path)) {
-                    done.removed += 1;
-                    dir_changed = true;
-                } else {
-                    filter.note(format!("kept {}: changed here and gone from OneDrive", path.display()));
-                    done.skipped += 1;
-                }
-                continue;
-            };
+    let mut dir_changed = false;
+    let mut updated_items: Vec<PathBuf> = Vec::new();
+    let source = filter.source.as_ref();
+    let wanted = source.children(folder_id).map_err(Error::Source)?;
+    let by_id: HashMap<&str, &Entry> = wanted.iter().map(|e| (e.id.as_str(), e)).collect();
+    let mut present = HashSet::new();
+    let _dir_guard = WritableDirGuard::acquire(dir);
+    for item in std::fs::read_dir(dir).map_err(system("reading the folder"))? {
+        let item = item.map_err(system("reading the folder"))?;
+        let mut path = item.path();
+        // Anything without a mark was put there by someone else: leave it.
+        let Some(info) = placeholder_info(&path) else {
+            continue;
+        };
+        let found = info.blob();
+        if found.is_empty() {
+            continue;
+        }
+        let item_in_sync = info.is_in_sync();
+        let Some((id, version)) = read_mark(found) else {
+            continue;
+        };
+        let item_name = item.file_name().to_string_lossy().into_owned();
+        // Never touch a placeholder temporarily renamed to a backup name during an
+        // atomic safe-save (`ReplaceFileW` / Office): keep `id` in `present` so we
+        // neither rename the backup back over the replacement nor create a duplicate.
+        if filter.is_swap_backup(id) || filter.source.stays_local(&item_name) {
             present.insert(id.to_owned());
-            if item.file_name().to_string_lossy() != entry.name.as_str() {
-                let target = dir.join(&entry.name);
-                // `std::fs::rename` uses MOVEFILE_REPLACE_EXISTING on Windows: never clobber
-                // another existing file (which may hold unsent local edits). Case-only renames
-                // share the same path on Windows and are safe.
-                if !same_path(&path, &target) && target.symlink_metadata().is_ok() {
-                    filter.note(format!(
-                        "skipped renaming {} to {}: destination already exists locally",
-                        path.display(),
-                        entry.name
-                    ));
-                    done.skipped += 1;
-                    continue;
-                }
-                if let Err(e) = filter.as_own(id, || {
-                    let mut ro = WritableFileGuard::acquire(&path);
-                    let res = std::fs::rename(&path, &target);
-                    if res.is_ok() {
-                        ro.disarm();
-                    }
-                    res
-                }) {
-                    filter.note(format!("renaming {}: {e}", path.display()));
-                    done.skipped += 1;
-                    continue;
-                }
-                if !entry.is_folder {
-                    let _ = set_file_readonly(&target, entry.read_only || entry.locked);
-                }
-                done.renamed += 1;
+            continue;
+        }
+        let Some(entry) = by_id.get(id).copied() else {
+            // Gone from the source. What was changed here and not sent stays.
+            if filter.as_own(id, || remove_synced(&path)) {
+                done.removed += 1;
                 dir_changed = true;
-                path = target;
+            } else {
+                filter.note(format!("kept {}: changed here and gone from OneDrive", path.display()));
+                done.skipped += 1;
             }
-            let flags_changed = read_mark_shared(&found) != entry.shared
-                || read_mark_read_only(&found) != entry.read_only
-                || read_mark_locked(&found) != entry.locked;
-            if entry.is_folder {
-                if flags_changed {
-                    let new_mark = mark(entry);
-                    let _ = with_mark(&path, |p| {
-                        p.update(UpdateOptions::default().blob(&new_mark).mark_in_sync(), None)
-                            .map(|_| ())
-                    });
-                    let _ = set_dir_readonly_acl(&path, entry.read_only);
-                    queue_item_badges(
-                        path.clone(),
-                        entry.shared,
-                        entry.read_only || entry.locked,
-                        &filter.shared_icon,
-                        &filter.shared_label,
-                        &filter.readonly_icon,
-                        &filter.readonly_label,
-                    );
-                    updated_items.push(path.clone());
+            continue;
+        };
+        present.insert(id.to_owned());
+        if item.file_name().to_string_lossy() != entry.name.as_str() {
+            let target = dir.join(&entry.name);
+            // `std::fs::rename` uses MOVEFILE_REPLACE_EXISTING on Windows: never clobber
+            // another existing file (which may hold unsent local edits). Case-only renames
+            // share the same path on Windows and are safe.
+            if !same_path(&path, &target) && target.symlink_metadata().is_ok() {
+                filter.note(format!(
+                    "skipped renaming {} to {}: destination already exists locally",
+                    path.display(),
+                    entry.name
+                ));
+                done.skipped += 1;
+                continue;
+            }
+            if let Err(e) = filter.as_own(id, || {
+                let mut ro = WritableFileGuard::acquire(&path);
+                let res = std::fs::rename(&path, &target);
+                if res.is_ok() {
+                    ro.disarm();
                 }
-                subdirs.push((path, entry.id.clone()));
-            } else if version != entry.version
-                || (in_sync(&path)
-                    && std::fs::symlink_metadata(&path)
-                        .is_ok_and(|m| m.is_file() && m.len() != entry.size))
-            {
-                // Never dehydrate or take an exclusive placeholder lock on an Office
-                // document while Word/Excel/PowerPoint holds a `~$` companion lock file:
-                // doing so disrupts active AutoSave / Co-Authoring saves. The next sync
-                // after Office closes will cleanly adopt or update the file.
-                if has_office_lock_file(&path) {
-                    done.skipped += 1;
-                    continue;
-                }
+                res
+            }) {
+                filter.note(format!("renaming {}: {e}", path.display()));
+                done.skipped += 1;
+                continue;
+            }
+            if !entry.is_folder {
+                let _ = set_file_readonly(&target, entry.read_only || entry.locked);
+            }
+            done.renamed += 1;
+            dir_changed = true;
+            path = target;
+        }
+        let flags_changed = read_mark_shared(found) != entry.shared
+            || read_mark_read_only(found) != entry.read_only
+            || read_mark_locked(found) != entry.locked;
+        if entry.is_folder {
+            if flags_changed {
                 let new_mark = mark(entry);
-                let is_pinned = std::fs::symlink_metadata(&path)
-                    .is_ok_and(|m| m.file_attributes() & FILE_ATTRIBUTE_PINNED != 0);
-                // Cohabitation with Office direct uploads (AutoSave / Co-Authoring):
-                // if Office uploaded the new version to OneDrive AND wrote the identical
-                // bytes locally, adopt the new mark in-sync without dehydrating or conflicting.
-                let office_cohabit_match = (entry.size == 0
-                    && std::fs::metadata(&path).is_ok_and(|m| m.is_file() && m.len() == 0))
-                    || (!in_sync(&path)
-                        && !entry.version.is_empty()
-                        && std::fs::metadata(&path).is_ok_and(|m| m.is_file() && m.len() == entry.size)
-                        && bd_hash::hash_file(&path).ok().is_some_and(|h| h == entry.version));
-                let changed: Result<(), String> = if office_cohabit_match {
-                    let _ro = WritableFileGuard::acquire(&path);
-                    with_mark(&path, |placeholder| {
-                        let options = UpdateOptions::default()
-                            .metadata(metadata(entry))
-                            .blob(&new_mark)
-                            .mark_in_sync();
-                        placeholder.update(options, None).map(|_| ())
-                    })
-                } else if is_pinned {
-                    update_pinned(&path, entry, &new_mark, filter)
-                } else {
-                    let _ro = WritableFileGuard::acquire(&path);
-                    // Dropping the local copy needs the file for ourselves alone.
-                    Placeholder::options()
-                        .write_access()
-                        .exclusive()
-                        .open(&path)
-                        .and_then(|mut placeholder| {
-                            let options =
-                            // Never over a local change that was not sent.
-                            UpdateOptions::default()
-                                .metadata(metadata(entry))
-                                .blob(&new_mark)
-                                .dehydrate()
-                                .mark_in_sync()
-                                .update_if_in_sync();
-                            placeholder.update(options, None).map(|_| ())
-                        })
-                        .map_err(|e| e.to_string())
-                };
-                match changed {
-                    Ok(()) => {
-                        let ro_badge = entry.read_only || entry.locked;
-                        let _ = set_file_readonly(&path, ro_badge);
-                        if flags_changed {
-                            queue_item_badges(
-                                path.clone(),
-                                entry.shared,
-                                ro_badge,
-                                &filter.shared_icon,
-                                &filter.shared_label,
-                                &filter.readonly_icon,
-                                &filter.readonly_label,
-                            );
-                        }
-                        done.updated += 1;
-                        updated_items.push(path);
-                    }
-                    Err(e) => {
-                        filter.note(format!("updating {}: {e}", path.display()));
-                        done.skipped += 1
-                    }
-                }
-            } else if flags_changed {
-                let new_mark = mark(entry);
-                let ro_badge = entry.read_only || entry.locked;
-                let mut ro_guard = WritableFileGuard::acquire(&path);
                 let _ = with_mark(&path, |p| {
                     p.update(UpdateOptions::default().blob(&new_mark).mark_in_sync(), None)
                         .map(|_| ())
                 });
-                ro_guard.disarm();
-                let _ = set_file_readonly(&path, ro_badge);
+                let _ = set_dir_readonly_acl(&path, entry.read_only);
                 queue_item_badges(
                     path.clone(),
                     entry.shared,
-                    ro_badge,
+                    entry.read_only || entry.locked,
                     &filter.shared_icon,
                     &filter.shared_label,
                     &filter.readonly_icon,
                     &filter.readonly_label,
                 );
-                updated_items.push(path);
+                updated_items.push(path.clone());
             }
-        }
-        for entry in wanted.iter().filter(|e| !present.contains(&e.id)) {
-            // Never resurrect an item whose local deletion is still being sent to OneDrive.
-            if filter.is_deleting(&entry.id) {
+            subdirs.push((path, entry.id.clone()));
+        } else if version != entry.version
+            || (item_in_sync
+                && std::fs::symlink_metadata(&path)
+                    .is_ok_and(|m| m.is_file() && m.len() != entry.size))
+        {
+            // Never dehydrate or take an exclusive placeholder lock on an Office
+            // document while Word/Excel/PowerPoint holds a `~$` companion lock file:
+            // doing so disrupts active AutoSave / Co-Authoring saves. The next sync
+            // after Office closes will cleanly adopt or update the file.
+            if has_office_lock_file(&path) {
+                done.skipped += 1;
                 continue;
             }
-            let local = dir.join(&entry.name);
-            // Adopt an existing unmarked local directory that matches a remote folder
-            // instead of failing placeholder creation with ERROR_ALREADY_EXISTS.
-            if entry.is_folder && std::fs::symlink_metadata(&local).is_ok_and(|m| m.is_dir()) {
-                let converted = Placeholder::options().write_access().open(&local).and_then(|mut p| {
-                    p.convert_to_placeholder(ConvertOptions::default().blob(mark(entry)).mark_in_sync(), None)
-                        .map(|_| ())
-                });
-                match converted {
+            let new_mark = mark(entry);
+            let is_pinned = std::fs::symlink_metadata(&path)
+                .is_ok_and(|m| m.file_attributes() & FILE_ATTRIBUTE_PINNED != 0);
+            // Cohabitation with Office direct uploads (AutoSave / Co-Authoring):
+            // if Office uploaded the new version to OneDrive AND wrote the identical
+            // bytes locally, adopt the new mark in-sync without dehydrating or conflicting.
+            let office_cohabit_match = (entry.size == 0
+                && std::fs::metadata(&path).is_ok_and(|m| m.is_file() && m.len() == 0))
+                || (!item_in_sync
+                    && !entry.version.is_empty()
+                    && std::fs::metadata(&path).is_ok_and(|m| m.is_file() && m.len() == entry.size)
+                    && bd_hash::hash_file(&path).ok().is_some_and(|h| h == entry.version));
+            let changed: Result<(), String> = if office_cohabit_match {
+                let _ro = WritableFileGuard::acquire(&path);
+                with_mark(&path, |placeholder| {
+                    let options = UpdateOptions::default()
+                        .metadata(metadata(entry))
+                        .blob(&new_mark)
+                        .mark_in_sync();
+                    placeholder.update(options, None).map(|_| ())
+                })
+            } else if is_pinned {
+                update_pinned(&path, entry, &new_mark, filter)
+            } else {
+                let _ro = WritableFileGuard::acquire(&path);
+                // Dropping the local copy needs the file for ourselves alone.
+                Placeholder::options()
+                    .write_access()
+                    .exclusive()
+                    .open(&path)
+                    .and_then(|mut placeholder| {
+                        let options =
+                        // Never over a local change that was not sent.
+                        UpdateOptions::default()
+                            .metadata(metadata(entry))
+                            .blob(&new_mark)
+                            .dehydrate()
+                            .mark_in_sync()
+                            .update_if_in_sync();
+                        placeholder.update(options, None).map(|_| ())
+                    })
+                    .map_err(|e| e.to_string())
+            };
+            match changed {
+                Ok(()) => {
+                    let ro_badge = entry.read_only || entry.locked;
+                    let _ = set_file_readonly(&path, ro_badge);
+                    if flags_changed {
+                        queue_item_badges(
+                            path.clone(),
+                            entry.shared,
+                            ro_badge,
+                            &filter.shared_icon,
+                            &filter.shared_label,
+                            &filter.readonly_icon,
+                            &filter.readonly_label,
+                        );
+                    }
+                    done.updated += 1;
+                    updated_items.push(path);
+                }
+                Err(e) => {
+                    filter.note(format!("updating {}: {e}", path.display()));
+                    done.skipped += 1
+                }
+            }
+        } else if flags_changed {
+            let new_mark = mark(entry);
+            let ro_badge = entry.read_only || entry.locked;
+            let mut ro_guard = WritableFileGuard::acquire(&path);
+            let _ = with_mark(&path, |p| {
+                p.update(UpdateOptions::default().blob(&new_mark).mark_in_sync(), None)
+                    .map(|_| ())
+            });
+            ro_guard.disarm();
+            let _ = set_file_readonly(&path, ro_badge);
+            queue_item_badges(
+                path.clone(),
+                entry.shared,
+                ro_badge,
+                &filter.shared_icon,
+                &filter.shared_label,
+                &filter.readonly_icon,
+                &filter.readonly_label,
+            );
+            updated_items.push(path);
+        }
+    }
+    for entry in wanted.iter().filter(|e| !present.contains(&e.id)) {
+        // Never resurrect an item whose local deletion is still being sent to OneDrive.
+        if filter.is_deleting(&entry.id) {
+            continue;
+        }
+        let local = dir.join(&entry.name);
+        // Adopt an existing unmarked local directory that matches a remote folder
+        // instead of failing placeholder creation with ERROR_ALREADY_EXISTS.
+        if entry.is_folder && std::fs::symlink_metadata(&local).is_ok_and(|m| m.is_dir()) {
+            let converted = Placeholder::options().write_access().open(&local).and_then(|mut p| {
+                p.convert_to_placeholder(ConvertOptions::default().blob(mark(entry)).mark_in_sync(), None)
+                    .map(|_| ())
+            });
+            match converted {
+                Ok(()) => {
+                    apply_item_permissions(&local, entry, filter);
+                    updated_items.push(local.clone());
+                    subdirs.push((local, entry.id.clone()));
+                    continue;
+                }
+                Err(e) => {
+                    filter.note(format!("marking folder {}: {e}", local.display()));
+                    done.skipped += 1;
+                    continue;
+                }
+            }
+        }
+        // An existing unmarked local file (e.g. just written by Office's `ReplaceFileW`
+        // atomic safe-save, or a file whose mark could not be written): never call
+        // `placeholder.create` over it. Adopt as in-sync only if BOTH size and
+        // QuickXorHash match OneDrive; otherwise leave it for `send_one` to upload.
+        if !entry.is_folder && std::fs::symlink_metadata(&local).is_ok() {
+            let hash_matches = std::fs::metadata(&local)
+                .is_ok_and(|m| m.is_file() && m.len() == entry.size)
+                && !entry.version.is_empty()
+                && bd_hash::hash_file(&local)
+                    .ok()
+                    .is_some_and(|h| h == entry.version);
+            if hash_matches {
+                match mark_file(&local, mark(entry)) {
                     Ok(()) => {
                         apply_item_permissions(&local, entry, filter);
-                        updated_items.push(local.clone());
-                        subdirs.push((local, entry.id.clone()));
+                        updated_items.push(local);
                         continue;
                     }
                     Err(e) => {
-                        filter.note(format!("marking folder {}: {e}", local.display()));
+                        filter.note(format!("marking {}: {e}", local.display()));
                         done.skipped += 1;
                         continue;
                     }
                 }
             }
-            // An existing unmarked local file (e.g. just written by Office's `ReplaceFileW`
-            // atomic safe-save, or a file whose mark could not be written): never call
-            // `placeholder.create` over it. Adopt as in-sync only if BOTH size and
-            // QuickXorHash match OneDrive; otherwise leave it for `send_one` to upload.
-            if !entry.is_folder && std::fs::symlink_metadata(&local).is_ok() {
-                let hash_matches = std::fs::metadata(&local)
-                    .is_ok_and(|m| m.is_file() && m.len() == entry.size)
-                    && !entry.version.is_empty()
-                    && bd_hash::hash_file(&local)
-                        .ok()
-                        .is_some_and(|h| h == entry.version);
-                if hash_matches {
-                    match mark_file(&local, mark(entry)) {
-                        Ok(()) => {
-                            apply_item_permissions(&local, entry, filter);
-                            updated_items.push(local);
-                            continue;
-                        }
-                        Err(e) => {
-                            filter.note(format!("marking {}: {e}", local.display()));
-                            done.skipped += 1;
-                            continue;
-                        }
-                    }
-                }
-                if !has_office_lock_file(&local) {
-                    filter.note(format!(
-                        "kept {}: local file differs from OneDrive",
-                        local.display()
-                    ));
-                }
-                done.skipped += 1;
-                continue;
+            if !has_office_lock_file(&local) {
+                filter.note(format!(
+                    "kept {}: local file differs from OneDrive",
+                    local.display()
+                ));
             }
-            match placeholder(entry).create(dir) {
-                Ok(_) => {
-                    apply_item_permissions(&local, entry, filter);
-                    done.created += 1;
-                    dir_changed = true;
-                }
-                Err(e) => {
-                    filter.note(format!("creating {} in {}: {e}", entry.name, dir.display()));
-                    done.skipped += 1
-                }
-            }
+            done.skipped += 1;
+            continue;
         }
-        if dir_changed || updated_items.len() > 8 {
-            tell_shell(dir.to_owned());
-        } else {
-            for item_path in updated_items {
-                tell_shell_item(item_path);
+        match placeholder(entry).create(dir) {
+            Ok(_) => {
+                apply_item_permissions(&local, entry, filter);
+                done.created += 1;
+                dir_changed = true;
+            }
+            Err(e) => {
+                filter.note(format!("creating {} in {}: {e}", entry.name, dir.display()));
+                done.skipped += 1
             }
         }
     }
-    // Drop `wanted`, `by_id` and `present` before recursing so peak RAM stays O(single dir).
-    for (sub_path, sub_id) in subdirs {
-        reconcile(&sub_path, &sub_id, filter, done)?;
+    if dir_changed || updated_items.len() > 8 {
+        tell_shell(dir.to_owned());
+    } else {
+        for item_path in updated_items {
+            tell_shell_item(item_path);
+        }
     }
-    Ok(())
+    Ok(subdirs)
 }
 
 /// Windows does not tell paths apart by case.

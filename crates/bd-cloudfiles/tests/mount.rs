@@ -636,3 +636,233 @@ finally { $f.Dispose() }
 
     drop(mounted);
 }
+
+#[test]
+fn refresh_folders_reconciles_only_affected_folders() {
+    let base = std::env::var_os("BD_TEST_DIR")
+        .map_or_else(|| PathBuf::from(env!("CARGO_TARGET_TMPDIR")), PathBuf::from)
+        .join(format!("bd-cloudfiles-inc-{}", std::process::id()));
+    let root = base.join("root");
+    let out = base.join("out");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::create_dir_all(&out).unwrap();
+    let presentation = Presentation {
+        provider: "BetterDriveTestInc".into(),
+        account: format!("test-inc-{}", std::process::id()),
+        display_name: "BetterDrive inc test".into(),
+        icon: r"%SystemRoot%\system32\imageres.dll,-1043".into(),
+        shared_icon: String::new(),
+        shared_label: "Shared".into(),
+        readonly_icon: String::new(),
+        readonly_label: "Read-only".into(),
+        version: "0.0.1".into(),
+    };
+    let _cleanup = Cleanup(presentation.clone(), base.clone());
+
+    let source = Arc::new(Memory {
+        children: Mutex::new(HashMap::from([
+            (
+                "root",
+                vec![
+                    folder("d-a", "FolderA"),
+                    folder("d-b", "FolderB"),
+                    folder("d-sibling", "Sibling"),
+                    folder("d-unopened", "Unopened"),
+                ],
+            ),
+            (
+                "d-a",
+                vec![
+                    file("f-a1", "a1.txt", 2, "v1"),
+                    file("f-move", "move.txt", 4, "v1"),
+                    file("f-del", "del.txt", 3, "v1"),
+                ],
+            ),
+            ("d-b", vec![file("f-b1", "b1.txt", 2, "v1")]),
+            ("d-sibling", vec![file("f-sib", "sib.txt", 3, "v1")]),
+            ("d-unopened", vec![folder("d-nested", "Nested")]),
+            ("d-nested", vec![file("f-nested", "nested.txt", 6, "v1")]),
+        ])),
+        contents: Mutex::new(HashMap::from([
+            ("f-a1", b"a1".to_vec()),
+            ("f-move", b"move".to_vec()),
+            ("f-del", b"del".to_vec()),
+            ("f-b1", b"b1".to_vec()),
+            ("f-sib", b"sib".to_vec()),
+            ("f-nested", b"nested".to_vec()),
+        ])),
+        reads: AtomicUsize::new(0),
+        listed: Mutex::new(Vec::new()),
+        writable: Mutex::new(Vec::new()),
+        log: Mutex::new(Vec::new()),
+    });
+
+    let mounted = mount(&root, &presentation, "root", source.clone()).expect("mount");
+
+    // List root, FolderA, FolderB, and Sibling — deliberately leave Unopened unexpanded.
+    assert_eq!(names(&root, &out, ""), ["FolderA", "FolderB", "Sibling", "Unopened"]);
+    assert_eq!(names(&root, &out, "FolderA"), ["a1.txt", "del.txt", "move.txt"]);
+    assert_eq!(names(&root, &out, "FolderB"), ["b1.txt"]);
+    assert_eq!(names(&root, &out, "Sibling"), ["sib.txt"]);
+
+    // 1. File create, update, rename, delete in FolderA + cross-folder move from FolderA to FolderB.
+    {
+        let mut ch = source.children.lock().unwrap();
+        ch.insert(
+            "d-a",
+            vec![
+                file("f-a1", "a1-renamed.txt", 5, "v2"),
+                file("f-new", "created.txt", 3, "v1"),
+            ],
+        );
+        ch.insert(
+            "d-b",
+            vec![
+                file("f-b1", "b1.txt", 2, "v1"),
+                file("f-move", "move.txt", 4, "v1"),
+            ],
+        );
+    }
+    source
+        .contents
+        .lock()
+        .unwrap()
+        .extend([("f-a1", b"a1-v2".to_vec()), ("f-new", b"new".to_vec())]);
+    source.listed.lock().unwrap().clear();
+
+    // Include an unlisted descendant target (Unopened\Nested) to verify it is skipped
+    // without materializing Unopened.
+    let targets = vec![
+        (root.join("FolderA"), "d-a".to_owned()),
+        (root.join("FolderB"), "d-b".to_owned()),
+        (root.join("Unopened").join("Nested"), "d-nested".to_owned()),
+    ];
+    let done = mounted.refresh_folders(&targets).expect("refresh_folders");
+    assert_eq!(
+        done,
+        Refreshed {
+            created: 2, // created.txt in FolderA, move.txt in FolderB
+            updated: 1, // a1.txt -> v2
+            renamed: 1, // a1.txt -> a1-renamed.txt
+            removed: 2, // del.txt and move.txt removed from FolderA
+            skipped: 0,
+        }
+    );
+
+    // Regression assertion: Source::children must be called ONLY for FolderA and FolderB —
+    // never for root, untouched Sibling, or unexpanded Unopened/Nested.
+    let mut called = source.listed.lock().unwrap().clone();
+    called.sort();
+    assert_eq!(
+        called,
+        vec!["d-a".to_owned(), "d-b".to_owned()],
+        "refresh_folders must only query Source::children for affected listed folders"
+    );
+
+    // Verify disk state after incremental refresh.
+    assert_eq!(names(&root, &out, "FolderA"), ["a1-renamed.txt", "created.txt"]);
+    assert_eq!(names(&root, &out, "FolderB"), ["b1.txt", "move.txt"]);
+    assert_eq!(names(&root, &out, "Sibling"), ["sib.txt"]);
+    copy_out(&root, &out, &[("FolderA\\a1-renamed.txt", "a1-renamed.txt")]);
+    assert_eq!(std::fs::read(out.join("a1-renamed.txt")).unwrap(), b"a1-v2");
+
+    drop(mounted);
+}
+
+#[test]
+#[ignore = "benchmark: run manually on Windows with --ignored --nocapture"]
+fn bench_refresh_vs_refresh_folders_200_folders() {
+    use std::time::Instant;
+
+    let base = std::env::var_os("BD_TEST_DIR")
+        .map_or_else(|| PathBuf::from(env!("CARGO_TARGET_TMPDIR")), PathBuf::from)
+        .join(format!("bd-cloudfiles-bench-{}", std::process::id()));
+    let root = base.join("root");
+    let out = base.join("out");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::create_dir_all(&out).unwrap();
+    let presentation = Presentation {
+        provider: "BetterDriveBench".into(),
+        account: format!("bench-{}", std::process::id()),
+        display_name: "BetterDrive bench".into(),
+        icon: r"%SystemRoot%\system32\imageres.dll,-1043".into(),
+        shared_icon: String::new(),
+        shared_label: "Shared".into(),
+        readonly_icon: String::new(),
+        readonly_label: "Read-only".into(),
+        version: "0.0.1".into(),
+    };
+    let _cleanup = Cleanup(presentation.clone(), base.clone());
+
+    let mut children: HashMap<&'static str, Vec<Entry>> = HashMap::new();
+    let mut contents: HashMap<&'static str, Vec<u8>> = HashMap::new();
+    let mut root_entries = Vec::with_capacity(200);
+    for i in 0..200 {
+        let dir_id: &'static str = Box::leak(format!("d-{i:03}").into_boxed_str());
+        let dir_name = format!("Dir{i:03}");
+        root_entries.push(folder(dir_id, &dir_name));
+        let file_id: &'static str = Box::leak(format!("f-{i:03}").into_boxed_str());
+        children.insert(dir_id, vec![file(file_id, "file.txt", 4, "v1")]);
+        contents.insert(file_id, b"data".to_vec());
+    }
+    children.insert("root", root_entries);
+
+    let source = Arc::new(Memory {
+        children: Mutex::new(children),
+        contents: Mutex::new(contents),
+        reads: AtomicUsize::new(0),
+        listed: Mutex::new(Vec::new()),
+        writable: Mutex::new(Vec::new()),
+        log: Mutex::new(Vec::new()),
+    });
+
+    let mounted = mount(&root, &presentation, "root", source.clone()).expect("mount");
+
+    // Materialize all 200 folders via a single PowerShell loop.
+    let (ok, text) = powershell(
+        &root,
+        &out,
+        "Get-ChildItem -Directory -LiteralPath $env:BD_ROOT | ForEach-Object { Get-ChildItem -LiteralPath $_.FullName | Out-Null }",
+    );
+    assert!(ok, "listing 200 folders failed: {text}");
+
+    // Mutate 1 file in Dir000 and time full Mount::refresh.
+    source
+        .children
+        .lock()
+        .unwrap()
+        .insert("d-000", vec![file("f-000", "file.txt", 5, "v2")]);
+    source.contents.lock().unwrap().insert("f-000", b"data2".to_vec());
+    source.listed.lock().unwrap().clear();
+    let t_full = Instant::now();
+    let full_done = mounted.refresh().expect("full refresh");
+    let full_elapsed = t_full.elapsed();
+    let full_calls = source.listed.lock().unwrap().len();
+    assert_eq!(full_done.updated, 1);
+
+    // Mutate 1 file in Dir000 again and time incremental Mount::refresh_folders.
+    source
+        .children
+        .lock()
+        .unwrap()
+        .insert("d-000", vec![file("f-000", "file.txt", 5, "v3")]);
+    source.contents.lock().unwrap().insert("f-000", b"data3".to_vec());
+    source.listed.lock().unwrap().clear();
+    let t_inc = Instant::now();
+    let inc_done = mounted
+        .refresh_folders(&[(root.join("Dir000"), "d-000".to_owned())])
+        .expect("incremental refresh");
+    let inc_elapsed = t_inc.elapsed();
+    let inc_calls = source.listed.lock().unwrap().len();
+    assert_eq!(inc_done.updated, 1);
+    assert_eq!(inc_calls, 1);
+    assert!(full_calls >= 201);
+
+    eprintln!(
+        "200-folder benchmark: full refresh = {:?} ({full_calls} Source::children calls), \
+         incremental refresh_folders = {:?} ({inc_calls} Source::children calls)",
+        full_elapsed, inc_elapsed
+    );
+
+    drop(mounted);
+}

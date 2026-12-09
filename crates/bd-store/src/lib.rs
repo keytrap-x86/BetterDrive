@@ -341,6 +341,12 @@ impl Store {
                     remote_deleted   = 0,
                     remote_epoch     = excluded.remote_epoch",
             )?;
+            let mut prev_parent_stmt = tx.prepare_cached(
+                "SELECT remote_parent_id FROM items WHERE drive_id = ?1 AND remote_id = ?2 AND remote_deleted = 0",
+            )?;
+            let mut bump_parent = tx.prepare_cached(
+                "UPDATE items SET change_seq = ?3 WHERE drive_id = ?1 AND remote_id = ?2 AND remote_deleted = 0",
+            )?;
             let mut delete = tx.prepare_cached(
                 "UPDATE items SET remote_deleted = 1, dirty = 1, change_seq = ?3
                  WHERE drive_id = ?1 AND remote_id = ?2",
@@ -350,6 +356,16 @@ impl Store {
             for change in changes {
                 match change {
                     RemoteChange::Upsert(it) => {
+                        let prev_parent: Option<String> = prev_parent_stmt
+                            .query_row(params![drive_id, it.id], |r| r.get::<_, Option<String>>(0))
+                            .optional()?
+                            .flatten();
+                        if let Some(old_parent) = prev_parent {
+                            if it.parent_id.as_deref() != Some(old_parent.as_str()) {
+                                seq += 1;
+                                bump_parent.execute(params![drive_id, old_parent, seq])?;
+                            }
+                        }
                         seq += 1;
                         let unique_id = it.etag.as_deref().and_then(extract_etag_guid);
                         let checked_out_other = it.checked_out_by.as_deref().is_some_and(|who| {
@@ -1000,5 +1016,54 @@ mod tests {
         assert!(!doc_checked_in.perms.can_delete());
         assert!(doc_checked_in.perms.can_edit());
         assert!(doc_checked_in.checked_out_by.is_none());
+    }
+
+    #[test]
+    fn cross_folder_move_bumps_old_parent_change_seq() {
+        let mut s = Store::open_in_memory().unwrap();
+        let d = drive(&s);
+        s.apply_delta_page(
+            d,
+            &[
+                item("root", None, "root", true),
+                item("dir_a", Some("root"), "DirA", true),
+                item("dir_b", Some("root"), "DirB", true),
+                item("f1", Some("dir_a"), "doc.txt", false),
+                item("f2", Some("root"), "top.txt", false),
+            ],
+            None,
+            Some("d1"),
+        )
+        .unwrap();
+        let before_move = s.change_anchor(d).unwrap();
+
+        // Moving f1 from dir_a to dir_b must bump dir_a's change_seq so incremental
+        // refresh reconciles both source (dir_a) and destination (dir_b).
+        s.apply_delta_page(d, &[item("f1", Some("dir_b"), "doc.txt", false)], None, Some("d2"))
+            .unwrap();
+        let changes = s.remote_changes_since(d, before_move, 100).unwrap();
+        let ids: Vec<&str> = changes.iter().map(|(_, r)| r.id.as_str()).collect();
+        assert!(ids.contains(&"dir_a"), "old parent dir_a missing from changes: {ids:?}");
+        assert!(ids.contains(&"f1"), "moved item f1 missing from changes: {ids:?}");
+        assert!(!ids.contains(&"dir_b"), "dir_b itself did not need a synthetic bump");
+        let moved = changes.iter().find(|(_, r)| r.id == "f1").unwrap();
+        assert_eq!(moved.1.parent_id.as_deref(), Some("dir_b"));
+
+        // Moving f2 out of root into dir_b bumps root's change_seq too.
+        let before_root_move = s.change_anchor(d).unwrap();
+        s.apply_delta_page(d, &[item("f2", Some("dir_b"), "top.txt", false)], None, Some("d3"))
+            .unwrap();
+        let root_changes = s.remote_changes_since(d, before_root_move, 100).unwrap();
+        let root_ids: Vec<&str> = root_changes.iter().map(|(_, r)| r.id.as_str()).collect();
+        assert!(root_ids.contains(&"root"), "old parent root missing: {root_ids:?}");
+        assert!(root_ids.contains(&"f2"), "moved item f2 missing: {root_ids:?}");
+
+        // Renaming f1 inside the same folder (dir_b) must NOT bump dir_b's change_seq.
+        let before_rename = s.change_anchor(d).unwrap();
+        s.apply_delta_page(d, &[item("f1", Some("dir_b"), "renamed.txt", false)], None, Some("d4"))
+            .unwrap();
+        let rename_changes = s.remote_changes_since(d, before_rename, 100).unwrap();
+        let rename_ids: Vec<&str> = rename_changes.iter().map(|(_, r)| r.id.as_str()).collect();
+        assert_eq!(rename_ids, vec!["f1"]);
     }
 }

@@ -32,6 +32,9 @@ thread_local! {
 
 /// Children are read from the database this many at a time.
 const PAGE: u32 = 500;
+/// Maximum changed rows before incremental refresh falls back to a full walk.
+#[cfg(any(windows, test))]
+const INCREMENTAL_REFRESH_LIMIT: u32 = 500;
 /// Local changes are looked at this often.
 const TICK: Duration = Duration::from_secs(2);
 /// OneDrive is asked for changes once in this many ticks (every 10 s).
@@ -894,11 +897,29 @@ async fn serve(
                 refresh = false;
                 continue;
             }
+            let incremental_targets = if !force_refresh && !stale && !skipped_due {
+                match (last_reconciled_anchor, current_anchor) {
+                    (Some(since), Some(cur)) if cur >= since => match updates.as_ref() {
+                        Some(updates) => {
+                            incremental_refresh_targets(updates, drive_id, &drive.root_id, &config.folder, since)
+                        }
+                        None => drive.locked().ok().and_then(|p| {
+                            incremental_refresh_targets(p.store(), drive_id, &drive.root_id, &config.folder, since)
+                        }),
+                    },
+                    _ => None,
+                }
+            } else {
+                None
+            };
             refresh = false;
             force_refresh = false;
             retry_skipped_at = None;
             // The refresh walks the folder: keep it off the async threads.
-            let refresh_result = tokio::task::block_in_place(|| mounted.refresh());
+            let refresh_result = match incremental_targets {
+                Some(targets) => tokio::task::block_in_place(|| mounted.refresh_folders(&targets)),
+                None => tokio::task::block_in_place(|| mounted.refresh()),
+            };
             if let Ok(provider) = drive.locked() {
                 provider.store().shrink_memory();
             }
@@ -985,12 +1006,228 @@ pub fn unregister(data_dir: &Path) -> Result<(), String> {
     std::fs::remove_file(note).map_err(|e| e.to_string())
 }
 
+#[cfg(any(windows, test))]
+enum ResolvedFolder {
+    Path(PathBuf),
+    Skip,
+}
+
+/// Resolves a remote folder ID up to `root_id` into a local path under `root_path`.
+/// Returns `Ok(ResolvedFolder::Skip)` for deleted folders (removed by their live parent)
+/// or OneNote packages (never shown on disk). Returns `None` if the tree is incomplete
+/// or inconsistent so the caller falls back to a full `Mount::refresh()`.
+#[cfg(any(windows, test))]
+fn resolve_folder_path(
+    store: &Store,
+    drive_id: i64,
+    root_id: &str,
+    root_path: &Path,
+    folder_id: &str,
+) -> Option<ResolvedFolder> {
+    if folder_id == root_id {
+        return Some(ResolvedFolder::Path(root_path.to_path_buf()));
+    }
+    let first = store.remote_get(drive_id, folder_id).ok()??;
+    if first.deleted || first.package {
+        return Some(ResolvedFolder::Skip);
+    }
+    if !first.is_folder {
+        return None;
+    }
+    let mut segments = vec![first.name];
+    let mut cur_parent = first.parent_id;
+    for _ in 0..256 {
+        let pid = cur_parent?;
+        if pid == root_id {
+            let mut path = root_path.to_path_buf();
+            for seg in segments.into_iter().rev() {
+                path.push(seg);
+            }
+            return Some(ResolvedFolder::Path(path));
+        }
+        let parent = store.remote_get(drive_id, &pid).ok()??;
+        if parent.package {
+            return Some(ResolvedFolder::Skip);
+        }
+        if parent.deleted || !parent.is_folder {
+            return None;
+        }
+        segments.push(parent.name);
+        cur_parent = parent.parent_id;
+    }
+    None
+}
+
+/// Computes the `(local_path, folder_id)` targets affected by remote changes after
+/// `since_anchor`, sorted shallowest-first. Returns `None` when the change batch
+/// exceeds `INCREMENTAL_REFRESH_LIMIT` or any affected folder path cannot be resolved,
+/// signalling the caller to fall back to a full `Mount::refresh()`.
+#[cfg(any(windows, test))]
+fn incremental_refresh_targets(
+    store: &Store,
+    drive_id: i64,
+    root_id: &str,
+    root_path: &Path,
+    since_anchor: i64,
+) -> Option<Vec<(PathBuf, String)>> {
+    let rows = store
+        .remote_changes_since(drive_id, since_anchor, INCREMENTAL_REFRESH_LIMIT + 1)
+        .ok()?;
+    if rows.len() > INCREMENTAL_REFRESH_LIMIT as usize {
+        return None;
+    }
+    let mut affected_ids = std::collections::HashSet::new();
+    for (_seq, row) in rows {
+        if let Some(parent_id) = row.parent_id {
+            affected_ids.insert(parent_id);
+        }
+        if row.is_folder && !row.deleted {
+            affected_ids.insert(row.id);
+        }
+    }
+    let mut targets = Vec::with_capacity(affected_ids.len());
+    for folder_id in affected_ids {
+        match resolve_folder_path(store, drive_id, root_id, root_path, &folder_id)? {
+            ResolvedFolder::Path(path) => targets.push((path, folder_id)),
+            ResolvedFolder::Skip => {}
+        }
+    }
+    targets.sort_by(|(pa, ida), (pb, idb)| pa.components().count().cmp(&pb.components().count()).then_with(|| ida.cmp(idb)));
+    Some(targets)
+}
+
 #[cfg(test)]
 mod tests {
+    use std::path::{Path, PathBuf};
+
+    use bd_model::{AccountKind, RemoteChange, RemoteItem};
+    use bd_store::Store;
+
+    fn mk_item(id: &str, parent: Option<&str>, name: &str, is_folder: bool) -> RemoteChange {
+        RemoteChange::Upsert(RemoteItem {
+            id: id.into(),
+            parent_id: parent.map(str::to_owned),
+            name: name.into(),
+            is_folder,
+            size: if is_folder { 0 } else { 10 },
+            etag: Some("e1".into()),
+            ctag: Some("c1".into()),
+            quick_xor_hash: None,
+            modified: None,
+            package: false,
+            shared: false,
+            checked_out_by: None,
+        })
+    }
+
+    fn setup_store() -> (Store, i64) {
+        let mut store = Store::open_in_memory().unwrap();
+        let acc = store.upsert_account(AccountKind::Personal, None, "u@example.com").unwrap();
+        let drive = store.upsert_drive(acc, "drive-1").unwrap();
+        store
+            .apply_delta_page(
+                drive,
+                &[
+                    mk_item("root", None, "root", true),
+                    mk_item("d-a", Some("root"), "FolderA", true),
+                    mk_item("d-b", Some("root"), "FolderB", true),
+                    mk_item("d-sub", Some("d-a"), "Sub", true),
+                    mk_item("f1", Some("d-a"), "one.txt", false),
+                    mk_item("f2", Some("d-sub"), "two.txt", false),
+                ],
+                None,
+                Some("d1"),
+            )
+            .unwrap();
+        (store, drive)
+    }
+
     #[test]
     fn graph_dates_become_unix_seconds() {
         assert_eq!(super::unix_seconds("2023-11-14T22:13:20Z"), Some(1_700_000_000));
         assert_eq!(super::unix_seconds("2023-11-14T22:13:20.123Z"), Some(1_700_000_000));
         assert_eq!(super::unix_seconds("yesterday"), None);
+    }
+
+    #[test]
+    fn incremental_targets_include_only_affected_folders_and_old_parent_on_move() {
+        let (mut store, drive) = setup_store();
+        let root_path = Path::new("/sync-root");
+        let anchor = store.change_anchor(drive).unwrap();
+
+        // Cross-folder move: f1 moves from d-a to d-b.
+        store
+            .apply_delta_page(drive, &[mk_item("f1", Some("d-b"), "one.txt", false)], None, Some("d2"))
+            .unwrap();
+        let targets = super::incremental_refresh_targets(&store, drive, "root", root_path, anchor).unwrap();
+        assert!(targets.contains(&(root_path.join("FolderA"), "d-a".into())), "got {targets:?}");
+        assert!(targets.contains(&(root_path.join("FolderB"), "d-b".into())), "got {targets:?}");
+        assert!(!targets.iter().any(|(_, id)| id == "d-sub"), "untouched subfolder included: {targets:?}");
+    }
+
+    #[test]
+    fn incremental_targets_sort_parent_before_child_and_handle_cascade_delete() {
+        let (mut store, drive) = setup_store();
+        let root_path = Path::new("/sync-root");
+        let anchor = store.change_anchor(drive).unwrap();
+
+        // Rename FolderA -> FolderA2 and update f2 inside Sub.
+        store
+            .apply_delta_page(
+                drive,
+                &[
+                    mk_item("d-a", Some("root"), "FolderA2", true),
+                    mk_item("f2", Some("d-sub"), "two-v2.txt", false),
+                ],
+                None,
+                Some("d2"),
+            )
+            .unwrap();
+        let targets = super::incremental_refresh_targets(&store, drive, "root", root_path, anchor).unwrap();
+        let pos_root = targets.iter().position(|(_, id)| id == "root").unwrap();
+        let pos_a = targets.iter().position(|(_, id)| id == "d-a").unwrap();
+        let pos_sub = targets.iter().position(|(_, id)| id == "d-sub").unwrap();
+        assert!(pos_root < pos_a && pos_a < pos_sub, "expected shallowest-first: {targets:?}");
+        assert_eq!(targets[pos_sub].0, root_path.join("FolderA2").join("Sub"));
+
+        // Cascade-deleting FolderA2 must resolve cleanly to `root` without falling back to None.
+        let before_del = store.change_anchor(drive).unwrap();
+        store
+            .apply_delta_page(drive, &[RemoteChange::Deleted { id: "d-a".into() }], None, Some("d3"))
+            .unwrap();
+        let del_targets = super::incremental_refresh_targets(&store, drive, "root", root_path, before_del).unwrap();
+        assert_eq!(del_targets, vec![(PathBuf::from("/sync-root"), "root".into())]);
+    }
+
+    #[test]
+    fn incremental_targets_fall_back_on_batch_limit_or_missing_ancestor() {
+        let (mut store, drive) = setup_store();
+        let root_path = Path::new("/sync-root");
+        let anchor = store.change_anchor(drive).unwrap();
+
+        // Exceed batch limit -> None.
+        let many: Vec<RemoteChange> = (0..=super::INCREMENTAL_REFRESH_LIMIT)
+            .map(|i| mk_item(&format!("bulk-{i}"), Some("d-b"), &format!("f-{i}.txt"), false))
+            .collect();
+        store.apply_delta_page(drive, &many, None, Some("d2")).unwrap();
+        assert_eq!(
+            super::incremental_refresh_targets(&store, drive, "root", root_path, anchor),
+            None
+        );
+
+        // Orphaned parent ID -> None (path resolution failure).
+        let after_bulk = store.change_anchor(drive).unwrap();
+        store
+            .apply_delta_page(
+                drive,
+                &[mk_item("orphan", Some("missing-parent"), "orphan.txt", false)],
+                None,
+                Some("d3"),
+            )
+            .unwrap();
+        assert_eq!(
+            super::incremental_refresh_targets(&store, drive, "root", root_path, after_bulk),
+            None
+        );
     }
 }
