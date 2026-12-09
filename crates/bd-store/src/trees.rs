@@ -1051,13 +1051,24 @@ impl Store {
         )?)
     }
 
-    /// End of scan: everything not seen has disappeared from the disk.
+    /// End of scan: everything not seen has disappeared from the disk, and any
+    /// present, clean, non-root node missing a `synced` link (e.g. stranded by
+    /// an earlier crash) is marked dirty so reconciliation picks it up again.
     pub fn local_finish_scan(&self, drive: i64, scan: i64) -> Result<usize> {
-        Ok(self.conn.execute(
-            "UPDATE local_nodes SET present = 0, dirty = 1
-             WHERE drive_id = ?1 AND present = 1 AND seen_scan <> ?2 AND parent_node IS NOT NULL",
-            params![drive, scan],
-        )?)
+        self.immediate_tx(|conn| {
+            let absent = conn.execute(
+                "UPDATE local_nodes SET present = 0, dirty = 1
+                 WHERE drive_id = ?1 AND present = 1 AND seen_scan <> ?2 AND parent_node IS NOT NULL",
+                params![drive, scan],
+            )?;
+            conn.execute(
+                "UPDATE local_nodes SET dirty = 1
+                 WHERE drive_id = ?1 AND present = 1 AND dirty = 0 AND parent_node IS NOT NULL
+                   AND NOT EXISTS (SELECT 1 FROM synced WHERE synced.node_id = local_nodes.node_id)",
+                params![drive],
+            )?;
+            Ok(absent)
+        })
     }
 
     pub fn dirty_local(&self, drive: i64, after: i64, limit: u32) -> Result<Vec<LocalRow>> {

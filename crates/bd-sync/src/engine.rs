@@ -893,14 +893,17 @@ impl<R: RemoteDrive> Engine<R> {
                         os.node_id = l.node_id;
                         os.parent_remote_id = r.parent_id.clone();
                         os.name = r.name.clone();
-                        self.store.synced_put(self.drive, &os)?;
-                        if !self.store.local_has_children(old)? {
-                            self.store.local_forget(old)?;
-                        } else {
-                            self.store.local_set_dirty(old, true)?;
-                        }
-                        self.store.local_set_dirty(l.node_id, true)?;
-                        self.store.remote_set_dirty(self.drive, &r.id, true)?;
+                        self.store.in_transaction(|| -> Result<()> {
+                            self.store.synced_put(self.drive, &os)?;
+                            if !self.store.local_has_children(old)? {
+                                self.store.local_forget(old)?;
+                            } else {
+                                self.store.local_set_dirty(old, true)?;
+                            }
+                            self.store.local_set_dirty(l.node_id, true)?;
+                            self.store.remote_set_dirty(self.drive, &r.id, true)?;
+                            Ok(())
+                        })?;
                         return Ok(Outcome::Requeued);
                     }
                     if l.present && r.name != l.name {
@@ -966,8 +969,18 @@ impl<R: RemoteDrive> Engine<R> {
                         Ok(Outcome::Done)
                     } else {
                         // Two different items with the same name: keep both.
-                        self.set_aside(l)?;
-                        self.store.remote_set_dirty(self.drive, &r.id, true)?;
+                        let moved = self.rename_for_set_aside(l)?;
+                        self.store.in_transaction(|| -> Result<()> {
+                            if let Some((parent, new_name)) = &moved {
+                                self.store.local_move(l.node_id, *parent, new_name, false)?;
+                                self.store.local_set_dirty(l.node_id, true)?;
+                            }
+                            self.store.remote_set_dirty(self.drive, &r.id, true)?;
+                            Ok(())
+                        })?;
+                        if moved.is_some() {
+                            self.report.conflicts += 1;
+                        }
                         Ok(Outcome::Requeued)
                     }
                 }
@@ -996,9 +1009,12 @@ impl<R: RemoteDrive> Engine<R> {
             (None, Some(l)) => {
                 if l.is_folder != s.is_folder {
                     // Replaced locally by an item of another type: it is a new local item.
-                    self.store.synced_forget(self.drive, &s.remote_id)?;
-                    self.store.remote_forget(self.drive, &s.remote_id)?;
-                    self.store.local_set_dirty(l.node_id, true)?;
+                    self.store.in_transaction(|| -> Result<()> {
+                        self.store.synced_forget(self.drive, &s.remote_id)?;
+                        self.store.remote_forget(self.drive, &s.remote_id)?;
+                        self.store.local_set_dirty(l.node_id, true)?;
+                        Ok(())
+                    })?;
                     return Ok(Outcome::Requeued);
                 }
                 if l.is_folder {
@@ -1023,9 +1039,12 @@ impl<R: RemoteDrive> Engine<R> {
                     };
                     if changed {
                         // Modified here, deleted there: the local content survives, as a new file.
-                        self.store.synced_forget(self.drive, &s.remote_id)?;
-                        self.store.remote_forget(self.drive, &s.remote_id)?;
-                        self.store.local_set_dirty(l.node_id, true)?;
+                        self.store.in_transaction(|| -> Result<()> {
+                            self.store.synced_forget(self.drive, &s.remote_id)?;
+                            self.store.remote_forget(self.drive, &s.remote_id)?;
+                            self.store.local_set_dirty(l.node_id, true)?;
+                            Ok(())
+                        })?;
                         Ok(Outcome::Requeued)
                     } else {
                         if !self.unchanged_on_disk(l)? {
@@ -1058,11 +1077,14 @@ impl<R: RemoteDrive> Engine<R> {
                     Ok(Outcome::Done)
                 } else if self.remote_changed(r, &s) {
                     // Deleted here, modified there: the new remote version comes back.
-                    self.store.synced_forget(self.drive, &s.remote_id)?;
-                    if let Some(tomb) = l_row.as_ref() {
-                        self.store.local_forget(tomb.node_id)?;
-                    }
-                    self.store.remote_set_dirty(self.drive, &r.id, true)?;
+                    self.store.in_transaction(|| -> Result<()> {
+                        self.store.synced_forget(self.drive, &s.remote_id)?;
+                        if let Some(tomb) = l_row.as_ref() {
+                            self.store.local_forget(tomb.node_id)?;
+                        }
+                        self.store.remote_set_dirty(self.drive, &r.id, true)?;
+                        Ok(())
+                    })?;
                     Ok(Outcome::Requeued)
                 } else {
                     match self.remote.delete(&r.id, r.etag.as_deref()).await {
@@ -1147,10 +1169,13 @@ impl<R: RemoteDrive> Engine<R> {
                 }
             }
             std::fs::rename(&from, &to)?;
-            self.store.local_move(l.node_id, new_parent.node_id, &r.name, false)?;
             s.parent_remote_id = r.parent_id.clone();
             s.name = r.name.clone();
-            self.store.synced_put(self.drive, &s)?;
+            self.store.in_transaction(|| -> Result<()> {
+                self.store.local_move(l.node_id, new_parent.node_id, &r.name, false)?;
+                self.store.synced_put(self.drive, &s)?;
+                Ok(())
+            })?;
             l.parent_node = Some(new_parent.node_id);
             l.name = r.name.clone();
             self.report.moved_local += 1;
@@ -1158,9 +1183,19 @@ impl<R: RemoteDrive> Engine<R> {
 
         if r.is_folder != l.is_folder {
             // A file replaced by a folder (or the reverse) on one side: split the two.
-            self.store.synced_forget(self.drive, &s.remote_id)?;
-            self.set_aside(&l)?;
-            self.store.remote_set_dirty(self.drive, &r.id, true)?;
+            let moved = self.rename_for_set_aside(&l)?;
+            self.store.in_transaction(|| -> Result<()> {
+                self.store.synced_forget(self.drive, &s.remote_id)?;
+                if let Some((parent, new_name)) = &moved {
+                    self.store.local_move(l.node_id, *parent, new_name, false)?;
+                    self.store.local_set_dirty(l.node_id, true)?;
+                }
+                self.store.remote_set_dirty(self.drive, &r.id, true)?;
+                Ok(())
+            })?;
+            if moved.is_some() {
+                self.report.conflicts += 1;
+            }
             return Ok(Outcome::Requeued);
         }
         if r.is_folder {
@@ -1178,9 +1213,14 @@ impl<R: RemoteDrive> Engine<R> {
             (false, false) => {
                 if r.etag != s.etag {
                     s.etag = r.etag.clone();
-                    self.store.synced_put(self.drive, &s)?;
+                    self.store.in_transaction(|| -> Result<()> {
+                        self.store.synced_put(self.drive, &s)?;
+                        self.settle(r, &l)?;
+                        Ok(())
+                    })?;
+                } else {
+                    self.settle(r, &l)?;
                 }
-                self.settle(r, &l)?;
                 Ok(Outcome::Done)
             }
             (true, false) => {
@@ -1197,11 +1237,14 @@ impl<R: RemoteDrive> Engine<R> {
                 std::fs::rename(tmp.path(), &dest)?;
                 tmp.disarm();
                 let st = stat(&dest)?;
-                self.store
-                    .local_set_stat(l.node_id, st.size, st.mtime_ns, st.file_id, r.hash.as_deref())?;
                 l.size = st.size;
                 l.mtime_ns = st.mtime_ns;
-                self.link(r, &l)?;
+                self.store.in_transaction(|| -> Result<()> {
+                    self.store
+                        .local_set_stat(l.node_id, st.size, st.mtime_ns, st.file_id, r.hash.as_deref())?;
+                    self.link(r, &l)?;
+                    Ok(())
+                })?;
                 self.report.downloaded += 1;
                 Ok(Outcome::Done)
             }
@@ -1227,9 +1270,19 @@ impl<R: RemoteDrive> Engine<R> {
                 }
                 // Real conflict: the local version is set aside under another name
                 // (it will be sent as a new file), the remote version takes the place.
-                self.store.synced_forget(self.drive, &s.remote_id)?;
-                self.set_aside(&l)?;
-                self.store.remote_set_dirty(self.drive, &r.id, true)?;
+                let moved = self.rename_for_set_aside(&l)?;
+                self.store.in_transaction(|| -> Result<()> {
+                    self.store.synced_forget(self.drive, &s.remote_id)?;
+                    if let Some((parent, new_name)) = &moved {
+                        self.store.local_move(l.node_id, *parent, new_name, false)?;
+                        self.store.local_set_dirty(l.node_id, true)?;
+                    }
+                    self.store.remote_set_dirty(self.drive, &r.id, true)?;
+                    Ok(())
+                })?;
+                if moved.is_some() {
+                    self.report.conflicts += 1;
+                }
                 Ok(Outcome::Requeued)
             }
         }
@@ -1275,11 +1328,14 @@ impl<R: RemoteDrive> Engine<R> {
             let name = format!("{} (move in progress {n})", r.name);
             match self.remote.move_item(&r.id, &parent, &name).await {
                 Ok(item) => {
-                    self.store.remote_put(self.drive, &item)?;
                     s.name = item.name.clone();
                     s.etag = item.etag.clone();
-                    self.store.synced_put(self.drive, &s)?;
-                    self.store.local_set_dirty(s.node_id, true)?;
+                    self.store.in_transaction(|| -> Result<()> {
+                        self.store.remote_put(self.drive, &item)?;
+                        self.store.synced_put(self.drive, &s)?;
+                        self.store.local_set_dirty(s.node_id, true)?;
+                        Ok(())
+                    })?;
                     return Ok(Outcome::Requeued);
                 }
                 Err(GraphError::NameConflict) => continue,
@@ -1386,21 +1442,27 @@ impl<R: RemoteDrive> Engine<R> {
                 // Moved into a folder deleted on the server: as for a new item,
                 // the folder becomes purely local again and will be recreated
                 // there, then the move will follow.
-                self.store.synced_forget(self.drive, &ps.remote_id)?;
-                self.store.remote_forget(self.drive, &ps.remote_id)?;
-                self.store.local_set_dirty(parent, true)?;
+                self.store.in_transaction(|| -> Result<()> {
+                    self.store.synced_forget(self.drive, &ps.remote_id)?;
+                    self.store.remote_forget(self.drive, &ps.remote_id)?;
+                    self.store.local_set_dirty(parent, true)?;
+                    Ok(())
+                })?;
                 return Ok(Outcome::Requeued);
             }
         }
         match self.remote.move_item(&r.id, &ps.remote_id, &l.name).await {
             Ok(item) => {
-                self.store.remote_put(self.drive, &item)?;
                 s.parent_remote_id = item.parent_id.clone();
                 s.name = item.name.clone();
                 s.etag = item.etag.clone();
-                self.store.synced_put(self.drive, &s)?;
-                // The content may have changed on one side at the same time: re-evaluate.
-                self.store.local_set_dirty(l.node_id, true)?;
+                self.store.in_transaction(|| -> Result<()> {
+                    self.store.remote_put(self.drive, &item)?;
+                    self.store.synced_put(self.drive, &s)?;
+                    // The content may have changed on one side at the same time: re-evaluate.
+                    self.store.local_set_dirty(l.node_id, true)?;
+                    Ok(())
+                })?;
                 self.report.moved_remote += 1;
                 Ok(Outcome::Requeued)
             }
@@ -1458,7 +1520,6 @@ impl<R: RemoteDrive> Engine<R> {
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Ok(Outcome::Deferred),
                 Err(e) => return Err(e.into()),
             }
-            self.report.folders_created_local += 1;
         } else {
             if dest.exists() {
                 // Appeared on disk since the scan: the next pass will compare.
@@ -1493,23 +1554,33 @@ impl<R: RemoteDrive> Engine<R> {
                 std::fs::rename(tmp.path(), &dest)?;
                 tmp.disarm();
             }
-            self.report.downloaded += 1;
         }
         let st = stat(&dest)?;
-        let node = self.store.local_insert(
-            self.drive,
-            parent.node_id,
-            &r.name,
-            r.is_folder,
-            st.size,
-            st.mtime_ns,
-            st.file_id,
-            r.hash.as_deref(),
-        )?;
-        let Some(l) = self.store.local_get(node)? else {
+        let committed = self.store.in_transaction(|| -> Result<bool> {
+            let node = self.store.local_insert(
+                self.drive,
+                parent.node_id,
+                &r.name,
+                r.is_folder,
+                st.size,
+                st.mtime_ns,
+                st.file_id,
+                r.hash.as_deref(),
+            )?;
+            let Some(l) = self.store.local_get(node)? else {
+                return Ok(false);
+            };
+            self.link(r, &l)?;
+            Ok(true)
+        })?;
+        if !committed {
             return Ok(Outcome::Deferred);
-        };
-        self.link(r, &l)?;
+        }
+        if r.is_folder {
+            self.report.folders_created_local += 1;
+        } else {
+            self.report.downloaded += 1;
+        }
         Ok(Outcome::Done)
     }
 
@@ -1537,9 +1608,12 @@ impl<R: RemoteDrive> Engine<R> {
             _ => {
                 // New local content in a folder deleted on the server: the folder
                 // becomes a purely local folder again and will be recreated there.
-                self.store.synced_forget(self.drive, &ps.remote_id)?;
-                self.store.remote_forget(self.drive, &ps.remote_id)?;
-                self.store.local_set_dirty(parent, true)?;
+                self.store.in_transaction(|| -> Result<()> {
+                    self.store.synced_forget(self.drive, &ps.remote_id)?;
+                    self.store.remote_forget(self.drive, &ps.remote_id)?;
+                    self.store.local_set_dirty(parent, true)?;
+                    Ok(())
+                })?;
                 return Ok(Outcome::Requeued);
             }
         }
@@ -1552,8 +1626,11 @@ impl<R: RemoteDrive> Engine<R> {
         match result {
             Ok(item) => {
                 if l.is_folder {
-                    self.store.remote_put(self.drive, &item)?;
-                    self.link_item(&item, l)?;
+                    self.store.in_transaction(|| -> Result<()> {
+                        self.store.remote_put(self.drive, &item)?;
+                        self.link_item(&item, l)?;
+                        Ok(())
+                    })?;
                     self.report.folders_created_remote += 1;
                 } else {
                     self.after_upload(&item, l)?;
@@ -1628,41 +1705,45 @@ impl<R: RemoteDrive> Engine<R> {
         }
     }
 
-    fn link(&mut self, r: &RemoteRow, l: &LocalRow) -> Result<()> {
-        self.store.synced_put(
-            self.drive,
-            &SyncedRow {
-                remote_id: r.id.clone(),
-                node_id: l.node_id,
-                parent_remote_id: r.parent_id.clone(),
-                name: r.name.clone(),
-                is_folder: r.is_folder,
-                hash: r.hash.clone(),
-                etag: r.etag.clone(),
-                local_size: l.size,
-                local_mtime_ns: l.mtime_ns,
-            },
-        )?;
-        self.settle(r, l)
+    fn link(&self, r: &RemoteRow, l: &LocalRow) -> Result<()> {
+        self.store.in_transaction(|| -> Result<()> {
+            self.store.synced_put(
+                self.drive,
+                &SyncedRow {
+                    remote_id: r.id.clone(),
+                    node_id: l.node_id,
+                    parent_remote_id: r.parent_id.clone(),
+                    name: r.name.clone(),
+                    is_folder: r.is_folder,
+                    hash: r.hash.clone(),
+                    etag: r.etag.clone(),
+                    local_size: l.size,
+                    local_mtime_ns: l.mtime_ns,
+                },
+            )?;
+            self.settle(r, l)
+        })
     }
 
-    fn link_item(&mut self, item: &RemoteItem, l: &LocalRow) -> Result<()> {
-        self.store.synced_put(
-            self.drive,
-            &SyncedRow {
-                remote_id: item.id.clone(),
-                node_id: l.node_id,
-                parent_remote_id: item.parent_id.clone(),
-                name: item.name.clone(),
-                is_folder: item.is_folder,
-                hash: item.quick_xor_hash.clone(),
-                etag: item.etag.clone(),
-                local_size: l.size,
-                local_mtime_ns: l.mtime_ns,
-            },
-        )?;
-        self.store.local_set_dirty(l.node_id, false)?;
-        Ok(())
+    fn link_item(&self, item: &RemoteItem, l: &LocalRow) -> Result<()> {
+        self.store.in_transaction(|| -> Result<()> {
+            self.store.synced_put(
+                self.drive,
+                &SyncedRow {
+                    remote_id: item.id.clone(),
+                    node_id: l.node_id,
+                    parent_remote_id: item.parent_id.clone(),
+                    name: item.name.clone(),
+                    is_folder: item.is_folder,
+                    hash: item.quick_xor_hash.clone(),
+                    etag: item.etag.clone(),
+                    local_size: l.size,
+                    local_mtime_ns: l.mtime_ns,
+                },
+            )?;
+            self.store.local_set_dirty(l.node_id, false)?;
+            Ok(())
+        })
     }
 
     fn after_upload(&mut self, item: &RemoteItem, l: &LocalRow) -> Result<()> {
@@ -1672,40 +1753,47 @@ impl<R: RemoteDrive> Engine<R> {
         if item.quick_xor_hash.is_none() && !item.is_folder {
             item.quick_xor_hash = self.local_hash(l)?;
         }
-        self.store.remote_put(self.drive, &item)?;
-        if let Some(h) = &item.quick_xor_hash {
-            self.store.local_set_hash(l.node_id, h)?;
-        }
-        self.link_item(&item, l)?;
+        self.store.in_transaction(|| -> Result<()> {
+            self.store.remote_put(self.drive, &item)?;
+            if let Some(h) = &item.quick_xor_hash {
+                self.store.local_set_hash(l.node_id, h)?;
+            }
+            self.link_item(&item, l)?;
+            Ok(())
+        })?;
         self.report.uploaded += 1;
         Ok(())
     }
 
-    fn settle(&mut self, r: &RemoteRow, l: &LocalRow) -> Result<()> {
-        self.store.remote_set_dirty(self.drive, &r.id, false)?;
-        self.store.local_set_dirty(l.node_id, false)?;
-        Ok(())
+    fn settle(&self, r: &RemoteRow, l: &LocalRow) -> Result<()> {
+        self.store.in_transaction(|| -> Result<()> {
+            self.store.remote_set_dirty(self.drive, &r.id, false)?;
+            self.store.local_set_dirty(l.node_id, false)?;
+            Ok(())
+        })
     }
 
     /// Forgets the rows of a settled item. A local tombstone that still has
     /// descendants is kept (returns `false` then): they carry links (a child
     /// may have been moved elsewhere on the server) and erasing them with it
     /// would leave orphans. It will be forgotten after them.
-    fn forget(&mut self, r: Option<&RemoteRow>, s: Option<&SyncedRow>, l: Option<&LocalRow>) -> Result<bool> {
-        if let Some(s) = s {
-            self.store.synced_forget(self.drive, &s.remote_id)?;
-        }
-        if let Some(r) = r {
-            self.store.remote_forget(self.drive, &r.id)?;
-        }
-        if let Some(l) = l {
-            if self.store.local_has_children(l.node_id)? {
-                self.store.local_mark_absent(l.node_id)?;
-                return Ok(false);
+    fn forget(&self, r: Option<&RemoteRow>, s: Option<&SyncedRow>, l: Option<&LocalRow>) -> Result<bool> {
+        self.store.in_transaction(|| -> Result<bool> {
+            if let Some(s) = s {
+                self.store.synced_forget(self.drive, &s.remote_id)?;
             }
-            self.store.local_forget(l.node_id)?;
-        }
-        Ok(true)
+            if let Some(r) = r {
+                self.store.remote_forget(self.drive, &r.id)?;
+            }
+            if let Some(l) = l {
+                if self.store.local_has_children(l.node_id)? {
+                    self.store.local_mark_absent(l.node_id)?;
+                    return Ok(false);
+                }
+                self.store.local_forget(l.node_id)?;
+            }
+            Ok(true)
+        })
     }
 
     /// Recreates on disk a locally deleted folder that the server still
@@ -1754,9 +1842,12 @@ impl<R: RemoteDrive> Engine<R> {
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Ok(false),
                 Err(e) => return Err(e.into()),
             }
-            self.store.local_move(node.node_id, parent, &name, n > 0)?;
-            self.store.local_revive(node.node_id)?;
-            self.store.local_set_dirty(node.node_id, true)?;
+            self.store.in_transaction(|| -> Result<()> {
+                self.store.local_move(node.node_id, parent, &name, n > 0)?;
+                self.store.local_revive(node.node_id)?;
+                self.store.local_set_dirty(node.node_id, true)?;
+                Ok(())
+            })?;
             self.report.folders_created_local += 1;
         }
         Ok(true)
@@ -1800,11 +1891,12 @@ impl<R: RemoteDrive> Engine<R> {
         Ok(Outcome::Requeued)
     }
 
-    /// Sets a local item aside under a conflict name. It becomes a new local
-    /// item, sent to the server on the next pass.
-    fn set_aside(&mut self, l: &LocalRow) -> Result<()> {
+    /// Renames a local item on disk to a conflict name without mutating the database.
+    /// Returns `Some((parent_node, new_name))` if the rename succeeded, or `None` if
+    /// the item has no parent or disappeared from disk.
+    fn rename_for_set_aside(&self, l: &LocalRow) -> Result<Option<(i64, String)>> {
         let Some(parent) = l.parent_node else {
-            return Ok(());
+            return Ok(None);
         };
         let dir = self.path_of(parent)?;
         let (stem, ext) = match l.name.rfind('.') {
@@ -1833,12 +1925,23 @@ impl<R: RemoteDrive> Engine<R> {
             .into());
         };
         match std::fs::rename(dir.join(&l.name), dir.join(&new_name)) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-            Err(e) => return Err(e.into()),
+            Ok(()) => Ok(Some((parent, new_name))),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e.into()),
         }
-        self.store.local_move(l.node_id, parent, &new_name, false)?;
-        self.store.local_set_dirty(l.node_id, true)?;
+    }
+
+    /// Sets a local item aside under a conflict name. It becomes a new local
+    /// item, sent to the server on the next pass.
+    fn set_aside(&mut self, l: &LocalRow) -> Result<()> {
+        let Some((parent, new_name)) = self.rename_for_set_aside(l)? else {
+            return Ok(());
+        };
+        self.store.in_transaction(|| -> Result<()> {
+            self.store.local_move(l.node_id, parent, &new_name, false)?;
+            self.store.local_set_dirty(l.node_id, true)?;
+            Ok(())
+        })?;
         self.report.conflicts += 1;
         Ok(())
     }
