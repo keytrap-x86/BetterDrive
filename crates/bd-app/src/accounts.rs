@@ -12,7 +12,7 @@ use bd_ffi::prefs::Prefs;
 use gpui_kit::{AppContext, Context, Entity, EntityId, Subscription};
 
 use crate::host::{DetectedDrive, DetectedDriveKind, Host, OneDriveFound, TakeoverSummary};
-use crate::state::{activity_changed, task_belongs_to_account, AppState, SharedGlobalSnapshot, Status};
+use crate::state::{activity_changed, task_belongs_to_account, AppState, EngineClient, SharedGlobalSnapshot, Status};
 
 /// Normalizes a folder path into a comparable key for selection tracking.
 pub(crate) fn folder_key(path: &Path) -> String {
@@ -147,7 +147,7 @@ pub struct PendingLibraryLink {
     pub account_idx: usize,
     pub source: std::path::PathBuf,
     pub account_email: String,
-    pub bridge: Arc<bd_ffi::Bridge>,
+    pub bridge: Arc<dyn EngineClient>,
 }
 
 /// Returns true if `snapshot` has at least one running task belonging to `data_path`
@@ -400,8 +400,8 @@ impl Accounts {
         // accounts share the exact same canonical `Arc<Prefs>` immediately.
         {
             let first_state = first.read(cx);
-            global.prefs = Arc::clone(&first_state.prefs);
-            global.register_account(first.entity_id(), first_state.data_path.as_ref());
+            global.prefs = Arc::clone(&first_state.transfers.prefs);
+            global.register_account(first.entity_id(), first_state.auth.data_path.as_ref());
         }
         let mut watchers = vec![Self::watch_account(&first, cx)];
         let mut list = vec![first];
@@ -422,7 +422,7 @@ impl Accounts {
                     account.clone().ready();
                     let shared = global.shared_snapshot();
                     let entity = cx.new(|cx| AppState::new(account, shared, cx));
-                    global.register_account(entity.entity_id(), entity.read(cx).data_path.as_ref());
+                    global.register_account(entity.entity_id(), entity.read(cx).auth.data_path.as_ref());
                     watchers.push(Self::watch_account(&entity, cx));
                     list.push(entity);
                 }
@@ -519,13 +519,13 @@ impl Accounts {
                 if let Some((_, entity)) = accounts.iter().find(|(id, _)| *id == key) {
                     entity.update(cx, |state, cx| {
                         let needs_disk_refresh = apply(AccountPollState {
-                            data_path: state.data_path.as_ref(),
-                            folder_enabled: state.folder_enabled,
+                            data_path: state.auth.data_path.as_ref(),
+                            folder_enabled: state.sync.folder_enabled,
                             can_accept_polled_prefs: state.can_accept_polled_prefs(),
-                            activity: &mut state.activity,
-                            logs: &mut state.logs,
-                            log_seq: &mut state.log_seq,
-                            prefs: &mut state.prefs,
+                            activity: &mut state.sync.activity,
+                            logs: &mut state.sync.logs,
+                            log_seq: &mut state.sync.log_seq,
+                            prefs: &mut state.transfers.prefs,
                         });
                         if needs_disk_refresh {
                             state.refresh_disk_usage(cx);
@@ -552,7 +552,7 @@ impl Accounts {
         for acc in &self.list {
             let shared = Arc::clone(&self.global.activity);
             acc.update(cx, |state, _| {
-                state.activity = shared;
+                state.sync.activity = shared;
             });
         }
         cx.notify();
@@ -568,8 +568,8 @@ impl Accounts {
             let shared = Arc::clone(&self.global.logs);
             let seq = self.global.log_seq;
             acc.update(cx, |state, _| {
-                state.logs = shared;
-                state.log_seq = seq;
+                state.sync.logs = shared;
+                state.sync.log_seq = seq;
             });
         }
         cx.notify();
@@ -577,7 +577,7 @@ impl Accounts {
 
     /// Drops UI-only buffers (activity history, live logs, per-account caches)
     /// once across all accounts when the main window closes into the tray.
-    pub fn trim_for_background(&mut self, cx: &mut Context<Self>) -> Vec<Arc<bd_ffi::Bridge>> {
+    pub fn trim_for_background(&mut self, cx: &mut Context<Self>) -> Vec<Arc<dyn EngineClient>> {
         self.global.logs = Arc::new(Vec::new());
         self.global.log_seq = 0;
         let mut next = (*self.global.activity).clone();
@@ -588,9 +588,9 @@ impl Accounts {
             let activity = Arc::clone(&self.global.activity);
             let logs = Arc::clone(&self.global.logs);
             acc.update(cx, |state, _| {
-                state.activity = activity;
-                state.logs = logs;
-                state.log_seq = 0;
+                state.sync.activity = activity;
+                state.sync.logs = logs;
+                state.sync.log_seq = 0;
                 state.trim_per_account_caches();
                 if let Some(b) = state.bridge() {
                     bridges.push(b);
@@ -623,10 +623,10 @@ impl Accounts {
                         let logs = Arc::clone(&this.global.logs);
                         let seq = this.global.log_seq;
                         let data_path = acc.update(cx, |state, _| {
-                            state.activity = activity;
-                            state.logs = logs;
-                            state.log_seq = seq;
-                            state.data_path.clone()
+                            state.sync.activity = activity;
+                            state.sync.logs = logs;
+                            state.sync.log_seq = seq;
+                            state.auth.data_path.clone()
                         });
                         this.global.register_account(acc.entity_id(), data_path.as_ref());
                     }
@@ -638,11 +638,11 @@ impl Accounts {
     }
 
     fn watch_account(entity: &Entity<AppState>, cx: &mut Context<Self>) -> Subscription {
-        let mut seen_sign_in_seq = entity.read(cx).sign_in_seq;
+        let mut seen_sign_in_seq = entity.read(cx).auth.sign_in_seq;
         cx.observe(entity, move |this, state, cx| {
             let (gone, new_seq) = {
                 let s = state.read(cx);
-                (s.secondary && s.unlinked && !s.busy, s.sign_in_seq)
+                (s.auth.secondary && s.auth.unlinked && !s.busy, s.auth.sign_in_seq)
             };
             if new_seq != seen_sign_in_seq {
                 seen_sign_in_seq = new_seq;
@@ -695,7 +695,7 @@ impl Accounts {
         for acc in &self.list {
             let s = acc.read(cx);
             let (status, alert) = s.tray_status();
-            if alert || s.activity.waiting.is_some() {
+            if alert || s.sync.activity.waiting.is_some() {
                 let summary = match s.tray_label().filter(|_| multiple) {
                     Some(label) => format!("{label} — {status}"),
                     None => status,
@@ -716,10 +716,10 @@ impl Accounts {
         let global = {
             let s = first.read(cx);
             GlobalPollState::from_parts(
-                Arc::clone(&s.activity),
-                Arc::clone(&s.logs),
-                s.log_seq,
-                Arc::clone(&s.prefs),
+                Arc::clone(&s.sync.activity),
+                Arc::clone(&s.sync.logs),
+                s.sync.log_seq,
+                Arc::clone(&s.transfers.prefs),
             )
         };
         let mut list = vec![first];
@@ -766,7 +766,7 @@ impl Accounts {
         // One addition at a time: a non-library secondary account still in setup is shown again.
         if let Some(waiting) = self.list.iter().enumerate().skip(1).find_map(|(idx, state)| {
             let s = state.read(cx);
-            (!s.library && !s.settings.onboarded).then_some(idx)
+            (!s.auth.library && !s.settings.onboarded).then_some(idx)
         }) {
             self.current = waiting;
             self.first().update(cx, |s, cx| s.refresh_onedrive(cx));
@@ -790,12 +790,12 @@ impl Accounts {
         let entity = cx.new(|cx| {
             let mut state = AppState::new(account, shared, cx);
             if next_hint.is_some() {
-                state.login_hint = next_hint;
+                state.auth.login_hint = next_hint;
             }
             state
         });
         self.global
-            .register_account(entity.entity_id(), entity.read(cx).data_path.as_ref());
+            .register_account(entity.entity_id(), entity.read(cx).auth.data_path.as_ref());
         self._watchers.push(Self::watch_account(&entity, cx));
         self.list.push(entity);
         self.current = self.list.len() - 1;
@@ -807,11 +807,11 @@ impl Accounts {
 
     /// Returns the next detected OneDrive email that is not yet signed in on any account.
     fn next_unmigrated_account_email(&self, cx: &gpui_kit::App) -> Option<String> {
-        let found = self.list.first()?.read(cx).onedrive.as_ref()?;
+        let found = self.list.first()?.read(cx).migration.onedrive.as_ref()?;
         let signed_emails: HashSet<String> = self
             .list
             .iter()
-            .filter_map(|e| e.read(cx).account.as_ref().map(|a| a.email.to_lowercase()))
+            .filter_map(|e| e.read(cx).auth.account.as_ref().map(|a| a.email.to_lowercase()))
             .filter(|e| !e.is_empty())
             .collect();
         found
@@ -826,7 +826,7 @@ impl Accounts {
         let mounted: Vec<PathBuf> = self
             .list
             .iter()
-            .filter(|e| e.read(cx).folder_enabled == Some(true))
+            .filter(|e| e.read(cx).sync.folder_enabled == Some(true))
             .filter_map(|e| e.read(cx).host.folder_path())
             .collect();
         filter_unmigrated_drives(&found.drives, &mounted)
@@ -849,9 +849,10 @@ impl Accounts {
     pub fn is_email_signed_in(&self, email: &str, cx: &gpui_kit::App) -> bool {
         self.list.iter().any(|e| {
             let s = e.read(cx);
-            s.signed_in
-                && !s.library
-                && s.account
+            s.auth.signed_in
+                && !s.auth.library
+                && s.auth
+                    .account
                     .as_ref()
                     .is_some_and(|a| a.email.eq_ignore_ascii_case(email))
         })
@@ -884,7 +885,7 @@ impl Accounts {
         // Reuse an existing unsigned non-library account if available.
         let target_idx = self.list.iter().position(|e| {
             let s = e.read(cx);
-            !s.signed_in && !s.library
+            !s.auth.signed_in && !s.auth.library
         });
         let idx = if let Some(i) = target_idx {
             i
@@ -907,7 +908,7 @@ impl Accounts {
             let shared = self.global.shared_snapshot();
             let entity = cx.new(|cx| AppState::new(account, shared, cx));
             self.global
-                .register_account(entity.entity_id(), entity.read(cx).data_path.as_ref());
+                .register_account(entity.entity_id(), entity.read(cx).auth.data_path.as_ref());
             self._watchers.push(Self::watch_account(&entity, cx));
             self.list.push(entity);
             self.list.len() - 1
@@ -915,7 +916,7 @@ impl Accounts {
         let target = self.list[idx].clone();
         target.update(cx, |s, cx| {
             if email.is_some() {
-                s.login_hint = email.clone();
+                s.auth.login_hint = email.clone();
             }
             s.sign_in_with_hint(scopes, email.as_deref(), cx);
         });
@@ -925,7 +926,7 @@ impl Accounts {
     /// Returns true if any account in this workspace has an active in-place takeover
     /// or if the shared multi-root takeover journal records any taken-over roots.
     pub fn any_takeover_active(&self, cx: &gpui_kit::App) -> bool {
-        if self.list.iter().any(|e| e.read(cx).takeover_active) {
+        if self.list.iter().any(|e| e.read(cx).migration.takeover_active) {
             return true;
         }
         self.root()
@@ -949,10 +950,13 @@ impl Accounts {
         let (found_opt, choices, is_secondary, supports_takeover) = {
             let s = shown.read(cx);
             (
-                s.onedrive.clone().or_else(|| primary.read(cx).onedrive.clone()),
-                s.setup,
-                s.secondary,
-                s.supports_in_place_takeover,
+                s.migration
+                    .onedrive
+                    .clone()
+                    .or_else(|| primary.read(cx).migration.onedrive.clone()),
+                s.migration.setup,
+                s.auth.secondary,
+                s.migration.supports_in_place_takeover,
             )
         };
         let Some(found) = found_opt else {
@@ -978,8 +982,8 @@ impl Accounts {
                 s.settings.onboarded = true;
                 s.settings.save();
                 if choices.take_over_in_place && supports_takeover {
-                    s.takeover_active = true;
-                    s.onedrive_stopped = true;
+                    s.migration.takeover_active = true;
+                    s.migration.onedrive_stopped = true;
                 }
                 s.tell(Status::info(t!("wizard.batch_done", count = count).into_owned()), cx);
             });
@@ -1019,7 +1023,7 @@ impl Accounts {
             data_dir: PathBuf,
             email: String,
             personal: bool,
-            bridge: Arc<bd_ffi::Bridge>,
+            bridge: Arc<dyn EngineClient>,
             host: Arc<dyn Host>,
         }
         let signed_accounts: Vec<SignedAccount> = self
@@ -1027,17 +1031,18 @@ impl Accounts {
             .iter()
             .filter_map(|entity| {
                 let s = entity.read(cx);
-                if !s.signed_in || s.library {
+                if !s.auth.signed_in || s.auth.library {
                     return None;
                 }
                 let bridge = s.bridge()?;
                 let data_dir = s.host.data_dir().ok()?;
                 let email = s
+                    .auth
                     .account
                     .as_ref()
                     .map(|a| a.email.to_string())
                     .unwrap_or_default();
-                let personal = s.account.as_ref().is_some_and(|a| a.personal);
+                let personal = s.auth.account.as_ref().is_some_and(|a| a.personal);
                 Some(SignedAccount {
                     entity: entity.clone(),
                     data_dir,
@@ -1055,7 +1060,7 @@ impl Accounts {
             .iter()
             .filter_map(|entity| {
                 let s = entity.read(cx);
-                if !s.library {
+                if !s.auth.library {
                     return None;
                 }
                 let dir = s.host.data_dir().ok()?;
@@ -1065,7 +1070,7 @@ impl Accounts {
             .collect();
 
         let primary_host = self.host.clone();
-        let primary_prefs = (*primary.read(cx).prefs).clone();
+        let primary_prefs = (*primary.read(cx).transfers.prefs).clone();
         let import_found = (!is_secondary && choices.import_settings).then_some(found.clone());
         let set_launch = !is_secondary && choices.launch_at_login;
 
@@ -1091,7 +1096,7 @@ impl Accounts {
             .collect();
 
         // Build owner lookup data for background resolution.
-        let owners_for_bg: Vec<(PathBuf, String, bool, Arc<bd_ffi::Bridge>)> = signed_accounts
+        let owners_for_bg: Vec<(PathBuf, String, bool, Arc<dyn EngineClient>)> = signed_accounts
             .iter()
             .map(|a| (a.data_dir.clone(), a.email.clone(), a.personal, a.bridge.clone()))
             .collect();
@@ -1142,7 +1147,7 @@ impl Accounts {
                         if let Some(ref lt) = drive.library_title {
                             params["library_title"] = serde_json::json!(lt);
                         }
-                        match crate::state::call_detailed(bridge, "resolve_library", params) {
+                        match crate::state::call_detailed(bridge.as_ref(), "resolve_library", params) {
                             Ok(reply) => {
                                 let drive_id = reply["driveId"].as_str().unwrap_or_default().to_owned();
                                 if drive_id.is_empty() {
@@ -1201,7 +1206,7 @@ impl Accounts {
             struct MigrationTarget {
                 entity: Entity<AppState>,
                 data_dir: PathBuf,
-                bridge: Arc<bd_ffi::Bridge>,
+                bridge: Arc<dyn EngineClient>,
                 host: Arc<dyn Host>,
                 drive: DetectedDrive,
             }
@@ -1218,8 +1223,9 @@ impl Accounts {
                             });
                             if let Some(owner_entity) = this.list.iter().find(|e| {
                                 let s = e.read(cx);
-                                !s.library
-                                    && s.account
+                                !s.auth.library
+                                    && s.auth
+                                        .account
                                         .as_ref()
                                         .is_some_and(|a| a.email.eq_ignore_ascii_case(&owner_email))
                             }) {
@@ -1318,7 +1324,7 @@ impl Accounts {
                         let shared = this.global.shared_snapshot();
                         let entity = cx.new(|cx| AppState::new(lib_host.clone(), shared, cx));
                         this.global
-                            .register_account(entity.entity_id(), entity.read(cx).data_path.as_ref());
+                            .register_account(entity.entity_id(), entity.read(cx).auth.data_path.as_ref());
                         this._watchers.push(Self::watch_account(&entity, cx));
                         this.list.push(entity.clone());
                         if let Some(bridge) = entity.read(cx).bridge() {
@@ -1371,7 +1377,7 @@ impl Accounts {
                                 prefs.exclude.push(pattern);
                             }
                         }
-                        let _ = crate::state::call(bridge, "set_prefs", serde_json::json!({ "prefs": prefs }));
+                        let _ = crate::state::call(bridge.as_ref(), "set_prefs", serde_json::json!({ "prefs": prefs }));
                     }
                     let launch = if set_launch {
                         primary_host.set_launch_at_login(true).unwrap_or(false)
@@ -1381,7 +1387,7 @@ impl Accounts {
 
                     // Phase 2: Sequential delta enumeration across all selected drives while OneDrive stays active.
                     for (_, bridge, _, _) in &bg_targets {
-                        crate::state::call(bridge, "refresh", serde_json::json!({}))?;
+                        crate::state::call(bridge.as_ref(), "refresh", serde_json::json!({}))?;
                     }
 
                     // Phase 3: Stop OneDrive ONCE if permitted.
@@ -1441,29 +1447,29 @@ impl Accounts {
                                 s.busy = false;
                                 s.settings.onboarded = true;
                                 s.settings.save();
-                                s.folder_enabled = s.host.folder_enabled().or(s.folder_enabled);
-                                s.folder_name = s.host.folder_name().map(Into::into);
-                                s.takeover_active = s.host.takeover_active();
-                                s.onedrive_stopped = onedrive_stopped;
-                                s.onedrive = onedrive.clone();
+                                s.sync.folder_enabled = s.host.folder_enabled().or(s.sync.folder_enabled);
+                                s.sync.folder_name = s.host.folder_name().map(Into::into);
+                                s.migration.takeover_active = s.host.takeover_active();
+                                s.migration.onedrive_stopped = onedrive_stopped;
+                                s.migration.onedrive = onedrive.clone();
                                 s.status = Status::info(notice_msg.clone());
                                 cx.notify();
                             });
                         }
                         this.first().update(cx, |s, cx| {
                             s.busy = false;
-                            s.launch_at_login = launch;
-                            s.takeover_active = s.host.takeover_active();
-                            s.onedrive_stopped = onedrive_stopped;
-                            s.onedrive = onedrive.clone();
-                            s.notice = Some(Status::info(notice_msg.clone()));
+                            s.updates.launch_at_login = launch;
+                            s.migration.takeover_active = s.host.takeover_active();
+                            s.migration.onedrive_stopped = onedrive_stopped;
+                            s.migration.onedrive = onedrive.clone();
+                            s.sync.notice = Some(Status::info(notice_msg.clone()));
                             cx.notify();
                         });
                         this.shown().update(cx, |s, cx| {
                             s.busy = false;
                             s.settings.onboarded = true;
                             s.settings.save();
-                            s.notice = Some(Status::info(notice_msg.clone()));
+                            s.sync.notice = Some(Status::info(notice_msg.clone()));
                             cx.notify();
                         });
                     }
@@ -1502,7 +1508,7 @@ impl Accounts {
         let mut hosts_to_revert: Vec<(PathBuf, Arc<dyn Host>)> = Vec::new();
         for entity in &self.list {
             let s = entity.read(cx);
-            if s.takeover_active {
+            if s.migration.takeover_active {
                 if let Ok(dir) = s.host.data_dir() {
                     hosts_to_revert.push((dir, s.host.clone()));
                 }
@@ -1560,17 +1566,17 @@ impl Accounts {
                         for entity in &this.list {
                             entity.update(cx, |s, cx| {
                                 s.busy = false;
-                                s.onedrive = onedrive.clone();
-                                s.onedrive_stopped = stopped;
-                                s.takeover_active = s.host.takeover_active();
-                                s.folder_enabled = s.host.folder_enabled().or(s.folder_enabled);
-                                s.migrated_folders = migrated.clone();
+                                s.migration.onedrive = onedrive.clone();
+                                s.migration.onedrive_stopped = stopped;
+                                s.migration.takeover_active = s.host.takeover_active();
+                                s.sync.folder_enabled = s.host.folder_enabled().or(s.sync.folder_enabled);
+                                s.migration.migrated_folders = migrated.clone();
                                 s.status = Status::info(msg.clone());
                                 cx.notify();
                             });
                         }
                         this.first().update(cx, |s, cx| {
-                            s.notice = Some(Status::info(msg.clone()));
+                            s.sync.notice = Some(Status::info(msg.clone()));
                             cx.notify();
                         });
                     }
@@ -1637,16 +1643,17 @@ impl Accounts {
             .list
             .iter()
             .enumerate()
-            .filter(|(_, state)| state.read(cx).signed_in)
+            .filter(|(_, state)| state.read(cx).auth.signed_in)
             .filter_map(|(idx, state)| {
                 let dir = dir_of(state, cx)?;
                 let account = state.read(cx);
                 let email = account
+                    .auth
                     .account
                     .as_ref()
                     .map(|a| a.email.to_lowercase())
                     .unwrap_or_default();
-                let personal = account.account.as_ref().is_some_and(|a| a.personal);
+                let personal = account.auth.account.as_ref().is_some_and(|a| a.personal);
                 Some((idx, dir, email, personal, account.bridge()?))
             })
             .filter(|(_, dir, ..)| library::load(dir).is_none())
@@ -1730,7 +1737,7 @@ impl Accounts {
                 let found = cx
                     .background_spawn(async move {
                         crate::state::call_detailed(
-                            &bridge,
+                            bridge.as_ref(),
                             "library_drive",
                             serde_json::json!({ "link": address }),
                         )
@@ -1812,7 +1819,7 @@ impl Accounts {
                             let shared = this.global.shared_snapshot();
                             let entity = cx.new(|cx| AppState::new(host, shared, cx));
                             this.global
-                                .register_account(entity.entity_id(), entity.read(cx).data_path.as_ref());
+                                .register_account(entity.entity_id(), entity.read(cx).auth.data_path.as_ref());
                             this._watchers.push(Self::watch_account(&entity, cx));
                             this.list.push(entity.clone());
                             this.current = this.list.len() - 1;
@@ -1841,7 +1848,7 @@ impl Accounts {
     /// without requiring a separate Entra app registration. Falls back silently if dismissed.
     fn request_sharepoint_rest_consent(
         &self,
-        owner_bridge: Arc<bd_ffi::Bridge>,
+        owner_bridge: Arc<dyn EngineClient>,
         library_entity: Entity<AppState>,
         scope: String,
         login_hint: String,
@@ -1859,7 +1866,7 @@ impl Accounts {
             let begin = cx
                 .background_spawn(async move {
                     crate::state::call(
-                        &begin_bridge,
+                        begin_bridge.as_ref(),
                         "consent_scope_begin",
                         serde_json::json!({
                             "client_id": client_id,
@@ -1882,7 +1889,7 @@ impl Accounts {
             });
             let finish = cx
                 .background_spawn(async move {
-                    crate::state::call(&owner_bridge, "consent_scope_finish", serde_json::json!({}))
+                    crate::state::call(owner_bridge.as_ref(), "consent_scope_finish", serde_json::json!({}))
                 })
                 .await;
             if finish.is_ok() {
@@ -1909,7 +1916,7 @@ impl Accounts {
             drop(self._watchers.remove(index));
         }
         let dir = state.read(cx).host.data_dir().ok();
-        let was_enabled = state.read(cx).folder_enabled == Some(true);
+        let was_enabled = state.read(cx).sync.folder_enabled == Some(true);
         let host = state.read(cx).host.clone();
         state.update(cx, |s, cx| s.cancel_sign_in(cx));
         if was_enabled {
@@ -2605,14 +2612,18 @@ mod tests {
 
     #[test]
     fn regression_app_state_new_does_not_reintroduce_per_account_global_polling() {
-        let state_src = include_str!("state.rs");
+        let state_src = include_str!("state/mod.rs");
         let new_start = state_src
             .find("pub(crate) fn new(")
             .expect("AppState::new must exist");
         let new_end = state_src[new_start..]
-            .find("pub fn demo(")
-            .expect("AppState::demo must follow AppState::new");
-        let new_body = &state_src[new_start..new_start + new_end];
+            .find("pub fn file_manager(")
+            .expect("AppState::file_manager must follow AppState::new");
+        let new_body = format!(
+            "{}\n{}",
+            &state_src[new_start..new_start + new_end],
+            include_str!("state/polling.rs")
+        );
 
         assert!(
             !new_body.contains("bd_activity::snapshot("),
