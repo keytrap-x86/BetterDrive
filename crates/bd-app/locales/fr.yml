@@ -57,6 +57,11 @@ error:
   login_item: "le système a refusé le réglage d'ouverture de session"
   no_data_dir: "dossier de données introuvable"
   folder_unavailable: "le dossier n'existe que dans l'app installée"
+  migration_copy_failed_one: "1 fichier n’a pas pu être copié"
+  migration_copy_failed_many: "%{count} fichiers n’ont pas pu être copiés"
+  migration_files_failed_one: "1 fichier n’a pas pu être copié pendant la migration (%{files}). Fermez les applications ouvertes puis réessayez."
+  migration_files_failed_many: "%{count} fichiers n’ont pas pu être copiés pendant la migration (%{files}). Fermez les applications ouvertes puis réessayez."
+  migration_files_more: "%{files}, +%{more} autres"
 header:
   connected: "Connecté"
 account:

@@ -308,6 +308,55 @@ pub fn format_profile_folders(ids: &[String]) -> String {
     ids.iter().map(|id| profile_folder_label(id)).collect::<Vec<_>>().join(", ")
 }
 
+/// Formats a concise user-facing error notice when a Windows profile folder
+/// migration report contains failed file copies or skipped folders.
+fn migration_report_error(report: &crate::host::MigrationReport) -> Option<String> {
+    const MAX_FILES_SHOWN: usize = 3;
+
+    if !report.failed_files.is_empty() {
+        let total = report.failed_files.len();
+        let shown: Vec<String> = report
+            .failed_files
+            .iter()
+            .take(MAX_FILES_SHOWN)
+            .map(|(path, _)| {
+                path.file_name()
+                    .unwrap_or_else(|| path.as_os_str())
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        let files_joined = shown.join(", ");
+        let files = if total > MAX_FILES_SHOWN {
+            t!(
+                "error.migration_files_more",
+                files = files_joined,
+                more = total - MAX_FILES_SHOWN
+            )
+            .into_owned()
+        } else {
+            files_joined
+        };
+        let msg = if total == 1 {
+            t!("error.migration_files_failed_one", files = files).into_owned()
+        } else {
+            t!("error.migration_files_failed_many", count = total, files = files).into_owned()
+        };
+        return Some(msg);
+    }
+
+    if !report.skipped.is_empty() {
+        let details: Vec<String> = report
+            .skipped
+            .iter()
+            .map(|(folder, reason)| format!("{}: {reason}", profile_folder_label(folder)))
+            .collect();
+        return Some(details.join("; "));
+    }
+
+    None
+}
+
 /// A size for people, in the units of the current language: 1.5 GB, 320 MB.
 pub fn human_size(bytes: u64) -> String {
     let units = [t!("unit.b"), t!("unit.kb"), t!("unit.mb"), t!("unit.gb"), t!("unit.tb")];
@@ -2642,9 +2691,14 @@ impl AppState {
                 // and BEFORE stopping OneDrive so Explorer stops touching OneDrive's root.
                 let migrate_err = if migrate_folders {
                     match (host.data_dir(), host.folder_path()) {
-                        (Ok(account_data_dir), Some(folder)) => host
-                            .migrate_profile_folders(&account_data_dir, &folder, account_email.as_deref())
-                            .err(),
+                        (Ok(account_data_dir), Some(folder)) => match host.migrate_profile_folders(
+                            &account_data_dir,
+                            &folder,
+                            account_email.as_deref(),
+                        ) {
+                            Ok(report) => migration_report_error(&report),
+                            Err(err) => Some(err),
+                        },
                         _ => Some(t!("error.folder_unavailable").into_owned()),
                     }
                 } else {
@@ -3024,8 +3078,8 @@ impl AppState {
                 this.onedrive = onedrive;
                 this.onedrive_stopped = stopped;
                 this.migrated_folders = migrated;
-                if let Some((folder, reason)) = report.skipped.first() {
-                    this.notice = Some(Status::error(format!("{}: {reason}", profile_folder_label(folder))));
+                if let Some(err) = migration_report_error(&report) {
+                    this.notice = Some(Status::error(err));
                 }
                 if report.migrated.is_empty() {
                     return this.idle_status().text.to_string();
@@ -3413,5 +3467,44 @@ mod tests {
 
         let unknown = crate::host::TaskProgress::default();
         assert_eq!(unknown.snapshot().percent(), None);
+    }
+
+    #[test]
+    fn migration_report_error_summarizes_failed_files_and_skipped_folders() {
+        use std::path::PathBuf;
+
+        let empty = crate::host::MigrationReport::default();
+        assert_eq!(super::migration_report_error(&empty), None);
+
+        let skipped_only = crate::host::MigrationReport {
+            skipped: vec![("Desktop".into(), "access denied".into())],
+            ..Default::default()
+        };
+        let skipped_msg = super::migration_report_error(&skipped_only).expect("skipped notice");
+        assert!(skipped_msg.contains("access denied"));
+
+        let one_failed = crate::host::MigrationReport {
+            failed_files: vec![(PathBuf::from("C:/Users/me/OneDrive/Documents/report.docx"), "locked".into())],
+            ..Default::default()
+        };
+        let one_msg = super::migration_report_error(&one_failed).expect("single failure notice");
+        assert!(one_msg.contains("report.docx"));
+
+        let many_failed = crate::host::MigrationReport {
+            failed_files: vec![
+                (PathBuf::from("a.docx"), "locked".into()),
+                (PathBuf::from("b.xlsx"), "locked".into()),
+                (PathBuf::from("c.pptx"), "locked".into()),
+                (PathBuf::from("d.pdf"), "locked".into()),
+                (PathBuf::from("e.txt"), "locked".into()),
+            ],
+            ..Default::default()
+        };
+        let many_msg = super::migration_report_error(&many_failed).expect("capped failure notice");
+        assert!(many_msg.contains("a.docx"));
+        assert!(many_msg.contains("b.xlsx"));
+        assert!(many_msg.contains("c.pptx"));
+        assert!(!many_msg.contains("d.pdf"));
+        assert!(many_msg.contains("+2"));
     }
 }

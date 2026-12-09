@@ -57,6 +57,11 @@ error:
   login_item: "the system refused the login setting"
   no_data_dir: "data folder not found"
   folder_unavailable: "the folder only exists in the installed app"
+  migration_copy_failed_one: "1 file could not be copied"
+  migration_copy_failed_many: "%{count} files could not be copied"
+  migration_files_failed_one: "1 file could not be copied during migration (%{files}). Close open apps and try again."
+  migration_files_failed_many: "%{count} files could not be copied during migration (%{files}). Close open apps and try again."
+  migration_files_more: "%{files}, +%{more} more"
 header:
   connected: "Connected"
 account:
