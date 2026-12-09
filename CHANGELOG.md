@@ -3,6 +3,14 @@
 What changed in each version of BetterDrive. The release notes on GitHub are
 taken from this file.
 
+## [0.3.31]
+
+### Added
+- **Real determinate progress bar during initial & full SharePoint/OneDrive syncs**:
+  - Fetches the library’s exact `ItemCount` (matching SharePoint Online’s Site Contents count) in a single O(1) metadata request at the start of initial and full enumerations (for SharePoint document libraries and OneDrive for Business).
+  - Displays live `done / total · %` and a real filled progress bar across the Overview Hero card, Sidebar space card, and Activity tab (preserving cumulative progress when resuming an interrupted initial scan, and using the previous item count during `410 Gone` full re-syncs).
+  - Shows SharePoint-specific reading labels (`Reading SharePoint` / `Lecture de SharePoint`) for SharePoint libraries.
+
 ## [0.3.30]
 
 ### Added
