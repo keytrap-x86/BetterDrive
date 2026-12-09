@@ -3111,7 +3111,13 @@ impl AppState {
 
     /// Opens the item on the OneDrive website.
     pub fn view_online(&mut self, what: &str, cx: &mut Context<Self>) {
-        self.item_address("web_url", what, cx, |_, url, _, cx| cx.open_url(&url));
+        self.item_address("web_url", what, cx, |this, url, _, cx| {
+            if is_safe_https_url(&url) {
+                cx.open_url(&url);
+            } else {
+                this.tell(Status::error(t!("error.engine_unavailable")), cx);
+            }
+        });
     }
 
     /// Puts a view-only sharing link of the item in the clipboard.
@@ -3379,7 +3385,9 @@ impl AppState {
     }
 
     pub fn open_url(&self, url: &str, cx: &mut Context<Self>) {
-        cx.open_url(url);
+        if is_safe_https_url(url) {
+            cx.open_url(url);
+        }
     }
 
     /// Shows the BetterDrive folder in the file manager.
@@ -3492,7 +3500,7 @@ impl AppState {
                                 Some(file) => this.install_update(version, file, asked, cx),
                                 None => {
                                     if asked {
-                                        if let Some(page) = release["page"].as_str() {
+                                        if let Some(page) = release["page"].as_str().filter(|u| is_safe_https_url(u)) {
                                             cx.open_url(page);
                                         }
                                     } else {
@@ -3923,4 +3931,28 @@ mod tests {
         assert!(!many_msg.contains("d.pdf"));
         assert!(many_msg.contains("+2"));
     }
+
+
+    #[test]
+    fn open_url_guard_allows_only_https_with_host() {
+        assert!(super::is_safe_https_url("https://onedrive.live.com/"));
+        assert!(super::is_safe_https_url("https://github.com/keytrap-x86/BetterDrive/releases"));
+        for bad in [
+            "",
+            "file:///tmp/canary.txt",
+            "FILE:///tmp/canary.txt",
+            "javascript:alert(1)",
+            "JavaScript:alert(1)",
+            "http://onedrive.live.com/",
+            "HTTP://onedrive.live.com/",
+            "https://",
+            "https:///path",
+        ] {
+            assert!(!super::is_safe_https_url(bad), "expected {bad:?} to be rejected");
+        }
+    }
+}
+
+fn is_safe_https_url(url: &str) -> bool {
+    bd_ffi::is_valid_https_url(url)
 }

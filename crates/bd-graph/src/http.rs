@@ -763,11 +763,11 @@ impl GraphClient {
         let v: serde_json::Value = serde_json::from_slice(&resp.bytes().await?)?;
         v["link"]["webUrl"]
             .as_str()
-            .filter(|u| !u.is_empty())
+            .and_then(validated_https_url)
             .map(str::to_owned)
             .ok_or_else(|| GraphError::Status {
                 status: 502,
-                body: "missing link.webUrl in Graph response".into(),
+                body: "missing or invalid link.webUrl in Graph response".into(),
             })
     }
 
@@ -1170,8 +1170,34 @@ fn parse_retry_after(raw: &str) -> Option<Duration> {
     None
 }
 
+const QUERY_VALUE_ENCODE: &percent_encoding::AsciiSet = &percent_encoding::NON_ALPHANUMERIC
+    .remove(b'-')
+    .remove(b'_')
+    .remove(b'.')
+    .remove(b'~');
+
 fn encode(segment: &str) -> String {
     percent_encoding::utf8_percent_encode(segment, percent_encoding::NON_ALPHANUMERIC).to_string()
+}
+
+fn encode_query_value(value: &str) -> String {
+    percent_encoding::utf8_percent_encode(value, QUERY_VALUE_ENCODE).to_string()
+}
+
+fn validated_https_url(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+        return None;
+    }
+    let rest = trimmed
+        .get(..8)
+        .filter(|prefix| prefix.eq_ignore_ascii_case("https://"))
+        .map(|_| &trimmed[8..])?;
+    if rest.is_empty() || rest.starts_with(['/', '\\', '?', '#']) {
+        return None;
+    }
+    let parsed = reqwest::Url::parse(trimmed).ok()?;
+    (parsed.scheme() == "https" && parsed.host_str().is_some_and(|h| !h.is_empty())).then_some(trimmed)
 }
 
 /// Adds ±20% jitter derived from subsec nanos so concurrent retries don't synchronize.
@@ -1539,29 +1565,33 @@ impl DeltaSource for GraphClient {
 fn parse_item_web_actions(v: &serde_json::Value) -> Result<ItemWebActions> {
     let view_online = v["webUrl"]
         .as_str()
-        .filter(|u| !u.is_empty())
+        .and_then(validated_https_url)
         .map(str::to_owned)
         .ok_or_else(|| GraphError::Status {
             status: 502,
-            body: "missing webUrl in Graph response".into(),
+            body: "missing or invalid webUrl in Graph response".into(),
         })?;
     let sp = &v["sharepointIds"];
-    let site = sp["siteUrl"].as_str().unwrap_or_default().trim_end_matches('/');
+    let site = sp["siteUrl"]
+        .as_str()
+        .and_then(validated_https_url)
+        .map(|u| u.trim_end_matches('/'));
     let list = sp["listId"]
         .as_str()
         .unwrap_or_default()
         .trim_matches(|c| c == '{' || c == '}');
     let item_id = sp["listItemId"].as_str().unwrap_or_default().trim();
-    let (share, manage_access, version_history) =
-        if site.starts_with("https://") && !list.is_empty() && !item_id.is_empty() {
-            (
-                format!("{site}/_layouts/15/sharedialog.aspx?listId={list}&listItemId={item_id}&clientId=sharePoint&ma=0"),
-                format!("{site}/_layouts/15/sharedialog.aspx?listId={list}&listItemId={item_id}&clientId=sharePoint&ma=1"),
-                format!("{site}/_layouts/15/Versions.aspx?list=%7B{list}%7D&ID={item_id}"),
-            )
-        } else {
-            (view_online.clone(), view_online.clone(), view_online.clone())
-        };
+    let (share, manage_access, version_history) = if let Some(site) = site.filter(|_| !list.is_empty() && !item_id.is_empty()) {
+        let encoded_list = encode_query_value(list);
+        let encoded_item_id = encode_query_value(item_id);
+        (
+            format!("{site}/_layouts/15/sharedialog.aspx?listId={encoded_list}&listItemId={encoded_item_id}&clientId=sharePoint&ma=0"),
+            format!("{site}/_layouts/15/sharedialog.aspx?listId={encoded_list}&listItemId={encoded_item_id}&clientId=sharePoint&ma=1"),
+            format!("{site}/_layouts/15/Versions.aspx?list=%7B{encoded_list}%7D&ID={encoded_item_id}"),
+        )
+    } else {
+        (view_online.clone(), view_online.clone(), view_online.clone())
+    };
     Ok(ItemWebActions {
         view_online,
         share,
@@ -1726,6 +1756,77 @@ mod tests {
         assert!(
             server.received_requests().await.unwrap().is_empty(),
             "no HTTP request (and no 413) should be sent when file grows past simple_upload_max"
+        );
+    }
+
+
+    #[test]
+    fn item_web_actions_rejects_non_https_and_hostless_web_urls() {
+        for bad in [
+            "file:///tmp/canary.txt",
+            "FILE:///tmp/canary.txt",
+            "javascript:alert(1)",
+            "JavaScript:alert(1)",
+            "http://contoso.sharepoint.com/sites/Team/Doc.docx",
+            "HTTP://contoso.sharepoint.com/sites/Team/Doc.docx",
+            "https://",
+            "https:///no-host",
+        ] {
+            let v = serde_json::json!({ "id": "1", "webUrl": bad });
+            assert!(
+                parse_item_web_actions(&v).is_err(),
+                "expected webUrl {bad:?} to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn item_web_actions_falls_back_when_site_url_is_invalid() {
+        for bad_site in [
+            "http://contoso.sharepoint.com/sites/Team",
+            "file:///tmp/site",
+            "javascript:alert(1)",
+            "https://",
+        ] {
+            let v = serde_json::json!({
+                "id": "1",
+                "webUrl": "https://contoso.sharepoint.com/sites/Team/Documents/Plan.xlsx",
+                "sharepointIds": {
+                    "siteUrl": bad_site,
+                    "listId": "11111111-2222-3333-4444-555555555555",
+                    "listItemId": "42"
+                }
+            });
+            let a = parse_item_web_actions(&v).unwrap();
+            assert_eq!(a.share, a.view_online, "siteUrl {bad_site:?} should fall back");
+            assert_eq!(a.manage_access, a.view_online);
+            assert_eq!(a.version_history, a.view_online);
+        }
+    }
+
+    #[test]
+    fn item_web_actions_percent_encodes_sharepoint_ids() {
+        let v = serde_json::json!({
+            "id": "1",
+            "webUrl": "https://contoso.sharepoint.com/sites/Team/Documents/Plan.xlsx",
+            "sharepointIds": {
+                "siteUrl": "https://contoso.sharepoint.com/sites/Team/",
+                "listId": "{1111&injected=1}",
+                "listItemId": "42#frag&x=1"
+            }
+        });
+        let a = parse_item_web_actions(&v).unwrap();
+        assert_eq!(
+            a.share,
+            "https://contoso.sharepoint.com/sites/Team/_layouts/15/sharedialog.aspx?listId=1111%26injected%3D1&listItemId=42%23frag%26x%3D1&clientId=sharePoint&ma=0"
+        );
+        assert_eq!(
+            a.manage_access,
+            "https://contoso.sharepoint.com/sites/Team/_layouts/15/sharedialog.aspx?listId=1111%26injected%3D1&listItemId=42%23frag%26x%3D1&clientId=sharePoint&ma=1"
+        );
+        assert_eq!(
+            a.version_history,
+            "https://contoso.sharepoint.com/sites/Team/_layouts/15/Versions.aspx?list=%7B1111%26injected%3D1%7D&ID=42%23frag%26x%3D1"
         );
     }
 }
