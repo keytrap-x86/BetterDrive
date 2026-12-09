@@ -4541,7 +4541,7 @@ impl MainView {
                                 .child(text(t!("onedrive.attention_title"))),
                         )
                         .child(
-                            btn_icon("dismiss-onedrive-migration", IconName::Close)
+                            btn_icon("dismiss-onedrive-migration", IconName::Close, text(t!("action.dismiss")))
                                 .size(px(24.))
                                 .rounded(px(6.))
                                 .tooltip(text(t!("onedrive.dismiss")))

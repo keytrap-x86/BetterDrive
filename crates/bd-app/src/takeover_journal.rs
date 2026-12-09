@@ -48,6 +48,7 @@ pub fn load_journal(data_dir: &Path) -> MultiRootTakeoverJournal {
         })
 }
 
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 pub fn save_journal(data_dir: &Path, journal: &MultiRootTakeoverJournal) -> Result<(), String> {
     let path = journal_path(data_dir);
     if journal.roots.is_empty() {
@@ -64,6 +65,7 @@ pub fn save_journal(data_dir: &Path, journal: &MultiRootTakeoverJournal) -> Resu
 }
 
 /// Inserts or updates a taken-over root entry keyed by `account_data_dir`.
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 pub fn upsert_root(data_dir: &Path, entry: TakenOverRoot) -> Result<(), String> {
     let mut journal = load_journal(data_dir);
     journal.version = 1;
@@ -80,6 +82,7 @@ pub fn upsert_root(data_dir: &Path, entry: TakenOverRoot) -> Result<(), String> 
 }
 
 /// Removes one account's entry from the shared multi-root journal.
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 pub fn remove_root(data_dir: &Path, account_data_dir: &Path) -> Result<(), String> {
     let mut journal = load_journal(data_dir);
     let before = journal.roots.len();

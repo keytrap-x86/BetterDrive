@@ -3928,6 +3928,7 @@ impl HostTakeoverSnapshot {
     }
 }
 
+#[allow(clippy::large_enum_variant)]
 enum SetupOutcome {
     Completed {
         launch: bool,
@@ -4163,6 +4164,7 @@ fn drive_matches_account(drive: &crate::host::DetectedDrive, account: &Account) 
 /// Selects the unique detected OneDrive root that passes strict Graph-to-local identity
 /// verification against `account`. Fails closed (`None`) when `account` is absent or when
 /// local identity metadata is missing, unreadable, or conflicting.
+#[cfg(test)]
 pub(crate) fn select_matching_takeover_drive(
     account: Option<&Account>,
     found: Option<&OneDriveFound>,
@@ -4525,7 +4527,8 @@ mod tests {
             freeing_space: false,
             op_progress: TaskProgressSnapshot::default(),
             reading_items: 0,
-            known_item_count: 0,
+            reading_total: 0,
+            login_hint: None,
             disk_usage: DiskUsage::Idle,
             disk_usage_gen: 0,
             onedrive: None,
