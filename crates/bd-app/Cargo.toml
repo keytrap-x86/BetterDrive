@@ -20,12 +20,15 @@ mac-host = []
 [dependencies]
 bd-activity.workspace = true
 bd-ffi = { path = "../bd-ffi" }
+bd-model.workspace = true
 gpui-kit = "0.12"
 serde_json.workspace = true
 futures = "0.3"
 rust-i18n = "4"
 sys-locale = "0.3"
 serde.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 
 [target.'cfg(unix)'.dependencies]
@@ -34,7 +37,6 @@ libc = "0.2"
 [target.'cfg(windows)'.dependencies]
 bd-cloudfiles = { path = "../bd-cloudfiles" }
 bd-hash.workspace = true
-bd-model.workspace = true
 bd-mount = { path = "../bd-mount" }
 dirs = "5"
 tray-icon = "0.28"
