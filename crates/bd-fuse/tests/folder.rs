@@ -7,11 +7,11 @@
 use std::collections::HashMap;
 use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 
-use bd_cloudfiles::{Entry, Sent, Source, CHUNK};
+use bd_cloudfiles::{Entry, Sent, Source, SourceError, Wakeup, CHUNK, SETTLE};
 use bd_fuse::{mount, Mount, Options};
 
 const TEST_SETTLE: Duration = Duration::from_millis(50);
@@ -22,6 +22,7 @@ struct Item {
     data: Vec<u8>,
 }
 
+type UploadHook = Arc<dyn Fn(&str) + Send + Sync>;
 type CreateHook = Box<dyn FnOnce(&str, &str) + Send>;
 
 /// A drive where only the folder `d-test` and what it holds may change.
@@ -32,6 +33,8 @@ struct Drive {
     refused: Mutex<Vec<String>>,
     offline: AtomicBool,
     counter: Mutex<u32>,
+    /// Optional hook invoked during `create_file` / `replace` with the item name.
+    on_upload: Mutex<Option<UploadHook>>,
     on_create_file: Mutex<Option<CreateHook>>,
 }
 
@@ -81,11 +84,11 @@ impl Drive {
         }
     }
 
-    fn allowed(&self, ok: bool) -> Result<(), String> {
+    fn allowed(&self, ok: bool) -> Result<(), SourceError> {
         if self.offline.load(Ordering::SeqCst) {
-            return Err("no network".into());
+            return Err(SourceError::passing("no network"));
         }
-        ok.then_some(()).ok_or_else(|| "outside the test folder".into())
+        ok.then_some(()).ok_or_else(|| SourceError::refused("outside the test folder"))
     }
 
     fn taken(&self, parent: &str, name: &str, except: Option<&str>) -> bool {
@@ -145,23 +148,25 @@ impl Source for Drive {
         Ok(data[offset as usize..end as usize].to_vec())
     }
 
-    fn check_delete(&self, id: &str) -> Result<(), String> {
+    fn check_delete(&self, id: &str) -> Result<(), SourceError> {
         self.allowed(id != "d-test" && self.inside(id))
     }
 
-    fn delete(&self, id: &str) -> Result<(), String> {
+    fn delete(&self, id: &str) -> Result<(), SourceError> {
         self.check_delete(id)?;
         self.items.lock().unwrap().remove(id);
         self.note(format!("delete {id}"));
         Ok(())
     }
 
-    fn check_move(&self, id: &str, parent_id: &str, name: &str) -> Result<(), String> {
+    fn check_move(&self, id: &str, parent_id: &str, name: &str) -> Result<(), SourceError> {
         self.allowed(id != "d-test" && self.inside(id) && self.inside(parent_id))?;
-        (!self.taken(parent_id, name, Some(id))).then_some(()).ok_or("name taken".into())
+        (!self.taken(parent_id, name, Some(id)))
+            .then_some(())
+            .ok_or_else(|| SourceError::refused("name taken"))
     }
 
-    fn move_item(&self, id: &str, parent_id: &str, name: &str) -> Result<(), String> {
+    fn move_item(&self, id: &str, parent_id: &str, name: &str) -> Result<(), SourceError> {
         self.check_move(id, parent_id, name)?;
         let mut items = self.items.lock().unwrap();
         let item = items.get_mut(id).unwrap();
@@ -172,12 +177,14 @@ impl Source for Drive {
         Ok(())
     }
 
-    fn check_create(&self, parent_id: &str, name: &str) -> Result<(), String> {
+    fn check_create(&self, parent_id: &str, name: &str) -> Result<(), SourceError> {
         self.allowed(self.inside(parent_id))?;
-        (!self.taken(parent_id, name, None)).then_some(()).ok_or("name taken".into())
+        (!self.taken(parent_id, name, None))
+            .then_some(())
+            .ok_or_else(|| SourceError::refused("name taken"))
     }
 
-    fn create_folder(&self, parent_id: &str, name: &str) -> Result<Entry, String> {
+    fn create_folder(&self, parent_id: &str, name: &str) -> Result<Entry, SourceError> {
         self.check_create(parent_id, name)?;
         let id = self.next("d-new");
         self.add(&id, parent_id, name, None);
@@ -185,31 +192,46 @@ impl Source for Drive {
         Ok(self.items.lock().unwrap()[&id].entry.clone())
     }
 
-    fn create_file(&self, parent_id: &str, name: &str, content: &Path) -> Result<Entry, String> {
+    fn create_file(&self, parent_id: &str, name: &str, content: &Path) -> Result<Entry, SourceError> {
         self.check_create(parent_id, name)?;
-        let hook = self.on_create_file.lock().unwrap().take();
+        let hook = self.on_upload.lock().unwrap().clone();
         if let Some(hook) = hook {
-            hook(parent_id, name);
+            hook(name);
         }
-        let data = std::fs::read(content).map_err(|e| e.to_string())?;
+        let create_hook = self.on_create_file.lock().unwrap().take();
+        if let Some(create_hook) = create_hook {
+            create_hook(parent_id, name);
+        }
+        let data = std::fs::read(content).map_err(|e| SourceError::refused(e.to_string()))?;
         let id = self.next("f-new");
         self.add(&id, parent_id, name, Some(&data));
         self.note(format!("create_file {parent_id}/{name}"));
         Ok(self.items.lock().unwrap()[&id].entry.clone())
     }
 
-    fn check_replace(&self, id: &str) -> Result<(), String> {
+    fn check_replace(&self, id: &str) -> Result<(), SourceError> {
         self.allowed(self.inside(id))
     }
 
-    fn replace(&self, id: &str, version: &str, content: &Path) -> Result<Entry, String> {
+    fn replace(&self, id: &str, version: &str, content: &Path) -> Result<Entry, SourceError> {
         self.check_replace(id)?;
-        let data = std::fs::read(content).map_err(|e| e.to_string())?;
+        let name = self
+            .items
+            .lock()
+            .unwrap()
+            .get(id)
+            .map(|i| i.entry.name.clone())
+            .unwrap_or_else(|| id.to_owned());
+        let hook = self.on_upload.lock().unwrap().clone();
+        if let Some(hook) = hook {
+            hook(&name);
+        }
+        let data = std::fs::read(content).map_err(|e| SourceError::refused(e.to_string()))?;
         let next = self.next("v");
         let mut items = self.items.lock().unwrap();
-        let item = items.get_mut(id).ok_or("gone")?;
+        let item = items.get_mut(id).ok_or_else(|| SourceError::refused("gone"))?;
         if item.entry.version != version {
-            return Err("changed".into());
+            return Err(SourceError::new("changed", "changed", false));
         }
         item.entry.size = data.len() as u64;
         item.entry.version = next;
@@ -242,11 +264,7 @@ impl Source for Drive {
         rel == "Test/IgnoredDir" || rel.starts_with("Test/IgnoredDir/")
     }
 
-    fn passing(&self) -> bool {
-        self.offline.load(Ordering::SeqCst)
-    }
-
-    fn refused(&self, action: &str, what: &str, _reason: &str) {
+    fn refused(&self, action: &str, what: &str, _err: &SourceError) {
         self.refused.lock().unwrap().push(format!("{action} {what}"));
     }
 }
@@ -283,13 +301,17 @@ fn available() -> bool {
 }
 
 fn start(base: &Path, drive: &Arc<Drive>) -> Result<Mount, String> {
+    start_with_wakeup(base, drive, None)
+}
+
+fn start_with_wakeup(base: &Path, drive: &Arc<Drive>, wakeup: Option<Wakeup>) -> Result<Mount, String> {
     let options = Options {
         folder: base.join("root"),
         data: base.join("data"),
         root_id: "root".into(),
         settle: Some(TEST_SETTLE),
     };
-    mount(&options, drive.clone())
+    mount(&options, drive.clone(), wakeup)
 }
 
 #[test]
@@ -502,6 +524,215 @@ fn a_folder_is_listed_read_on_demand_and_follows_the_source() {
     assert_eq!((sent.created, sent.replaced), (1, 1));
     assert_eq!(drive.data_of(&new_id), b"edited before stopping");
 
+    drop(mounted);
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn wakeups_settle_deadlines_bounded_concurrency_and_nonblocking_refresh() {
+    if !available() {
+        return;
+    }
+    let base = std::env::temp_dir().join(format!("bd-fuse-concurrency-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+
+    let drive = Arc::new(Drive::default());
+    drive.add("d-test", "root", "Test", None);
+    drive.add("f-base", "d-test", "base.txt", Some(b"initial"));
+
+    let wakeups = Arc::new(AtomicUsize::new(0));
+    let wakeups_cb = wakeups.clone();
+    let mounted = start_with_wakeup(
+        &base,
+        &drive,
+        Some(Arc::new(move || {
+            wakeups_cb.fetch_add(1, Ordering::SeqCst);
+        })),
+    )
+    .expect("mount");
+    let root = base.join("root");
+
+    let wait_wakeup = |before: usize, msg: &str| {
+        let deadline = Instant::now() + Duration::from_millis(500);
+        while wakeups.load(Ordering::SeqCst) <= before {
+            assert!(Instant::now() < deadline, "{msg}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+
+    // 1. Writing and closing a file immediately fires the local wakeup callback
+    //    and reports an exact settle deadline (<= SETTLE).
+    let before = wakeups.load(Ordering::SeqCst);
+    std::fs::write(root.join("Test/quick.txt"), "hello").unwrap();
+    wait_wakeup(before, "writing a file should fire local wakeup on close");
+    let dispatched = mounted.dispatch_local_changes();
+    assert_eq!(dispatched.waiting, 1);
+    let wait_for = dispatched
+        .next_ready_in
+        .expect("waiting local file must report next_ready_in");
+    assert!(wait_for <= SETTLE, "next_ready_in {wait_for:?} exceeded SETTLE {SETTLE:?}");
+
+    std::thread::sleep(wait_for + Duration::from_millis(50));
+    let sent = mounted.send_local_changes();
+    assert_eq!(sent.created, 1);
+    let quick_id = drive.id_of("d-test", "quick.txt").unwrap();
+    assert_eq!(drive.data_of(&quick_id), b"hello");
+
+    // 2. Atomic temp-write + rename replacement also fires the local wakeup callback.
+    let before = wakeups.load(Ordering::SeqCst);
+    std::fs::write(root.join("Test/base.tmp"), "replaced atomically").unwrap();
+    std::fs::rename(root.join("Test/base.tmp"), root.join("Test/base.txt")).unwrap();
+    wait_wakeup(before, "atomic rename replacement should fire local wakeup");
+    let sent = settle_and_send(&mounted);
+    assert_eq!(sent.replaced, 1);
+    assert_eq!(drive.data_of("f-base"), b"replaced atomically");
+
+    // 3. Slow upload does NOT block concurrent small uploads or refresh(),
+    //    and concurrent upload workers stay within the bounded pool limit (<= 3).
+    let active = Arc::new(AtomicUsize::new(0));
+    let peak = Arc::new(AtomicUsize::new(0));
+    let slow_started = Arc::new((Mutex::new(false), Condvar::new()));
+    let slow_gate = Arc::new((Mutex::new(false), Condvar::new()));
+
+    {
+        let active = active.clone();
+        let peak = peak.clone();
+        let slow_started = slow_started.clone();
+        let slow_gate = slow_gate.clone();
+        *drive.on_upload.lock().unwrap() = Some(Arc::new(move |name: &str| {
+            let cur = active.fetch_add(1, Ordering::SeqCst) + 1;
+            peak.fetch_max(cur, Ordering::SeqCst);
+            if name == "slow.bin" {
+                {
+                    let mut started = slow_started.0.lock().unwrap();
+                    *started = true;
+                    slow_started.1.notify_all();
+                }
+                let mut open = slow_gate.0.lock().unwrap();
+                while !*open {
+                    open = slow_gate.1.wait(open).unwrap();
+                }
+            } else {
+                std::thread::sleep(Duration::from_millis(40));
+            }
+            active.fetch_sub(1, Ordering::SeqCst);
+        }));
+    }
+
+    std::fs::write(root.join("Test/slow.bin"), "slow payload").unwrap();
+    std::fs::write(root.join("Test/fast1.txt"), "fast 1").unwrap();
+    std::fs::write(root.join("Test/fast2.txt"), "fast 2").unwrap();
+    std::fs::write(root.join("Test/fast3.txt"), "fast 3").unwrap();
+    std::fs::write(root.join("Test/fast4.txt"), "fast 4").unwrap();
+    std::thread::sleep(SETTLE + Duration::from_millis(80));
+
+    // Non-blocking dispatch starts the upload pool without blocking the caller.
+    let _ = mounted.dispatch_local_changes();
+
+    // Wait until slow.bin is actively held inside the upload worker.
+    {
+        let mut started = slow_started.0.lock().unwrap();
+        while !*started {
+            let (guard, timeout) = slow_started
+                .1
+                .wait_timeout(started, Duration::from_secs(5))
+                .unwrap();
+            assert!(!timeout.timed_out(), "slow.bin never started uploading");
+            started = guard;
+        }
+    }
+
+    // While slow.bin is blocked, all four fast files must still upload concurrently!
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let fast_done = ["fast1.txt", "fast2.txt", "fast3.txt", "fast4.txt"]
+            .iter()
+            .all(|name| drive.id_of("d-test", name).is_some());
+        if fast_done {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "fast files stalled behind slow.bin"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    // While slow.bin is still blocked, refresh() must also proceed without blocking.
+    drive.add("f-remote", "root", "remote-during-upload.txt", Some(b"from cloud"));
+    mounted.refresh();
+    assert_eq!(
+        std::fs::read(root.join("remote-during-upload.txt")).unwrap(),
+        b"from cloud"
+    );
+
+    // Release slow.bin and drain remaining uploads.
+    {
+        let mut open = slow_gate.0.lock().unwrap();
+        *open = true;
+        slow_gate.1.notify_all();
+    }
+    let _ = mounted.send_local_changes();
+    let slow_id = drive.id_of("d-test", "slow.bin").unwrap();
+    assert_eq!(drive.data_of(&slow_id), b"slow payload");
+    let max_seen = peak.load(Ordering::SeqCst);
+    assert!(
+        (2..=3).contains(&max_seen),
+        "expected bounded upload concurrency in 2..=3, saw {max_seen}"
+    );
+
+    // 4. Editing a file while its previous upload is in flight re-uploads the latest version.
+    let edit_started = Arc::new((Mutex::new(false), Condvar::new()));
+    let edit_gate = Arc::new((Mutex::new(false), Condvar::new()));
+    let edit_runs = Arc::new(AtomicUsize::new(0));
+    {
+        let edit_started = edit_started.clone();
+        let edit_gate = edit_gate.clone();
+        let edit_runs = edit_runs.clone();
+        *drive.on_upload.lock().unwrap() = Some(Arc::new(move |name: &str| {
+            if name == "live.txt" && edit_runs.fetch_add(1, Ordering::SeqCst) == 0 {
+                {
+                    let mut started = edit_started.0.lock().unwrap();
+                    *started = true;
+                    edit_started.1.notify_all();
+                }
+                let mut open = edit_gate.0.lock().unwrap();
+                while !*open {
+                    open = edit_gate.1.wait(open).unwrap();
+                }
+            }
+        }));
+    }
+
+    std::fs::write(root.join("Test/live.txt"), "v1").unwrap();
+    std::thread::sleep(SETTLE + Duration::from_millis(80));
+    let _ = mounted.dispatch_local_changes();
+    {
+        let mut started = edit_started.0.lock().unwrap();
+        while !*started {
+            let (guard, timeout) = edit_started
+                .1
+                .wait_timeout(started, Duration::from_secs(5))
+                .unwrap();
+            assert!(!timeout.timed_out(), "live.txt v1 never started uploading");
+            started = guard;
+        }
+    }
+    // Overwrite live.txt while v1 is still uploading.
+    std::fs::write(root.join("Test/live.txt"), "v2 final").unwrap();
+    {
+        let mut open = edit_gate.0.lock().unwrap();
+        *open = true;
+        edit_gate.1.notify_all();
+    }
+    // Drain v1, let v2 settle, and send v2.
+    let _ = mounted.send_local_changes();
+    let _ = settle_and_send(&mounted);
+    let live_id = drive.id_of("d-test", "live.txt").unwrap();
+    assert_eq!(drive.data_of(&live_id), b"v2 final");
+
+    *drive.on_upload.lock().unwrap() = None;
     drop(mounted);
     let _ = std::fs::remove_dir_all(&base);
 }

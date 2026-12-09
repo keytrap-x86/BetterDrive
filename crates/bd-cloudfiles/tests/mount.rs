@@ -10,7 +10,11 @@ use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use bd_cloudfiles::{mount, unregister, Entry, Presentation, Refreshed, Source, CHUNK};
+use bd_cloudfiles::{mount, unregister, Entry, Presentation, Refreshed, Source, SourceError, CHUNK};
+
+/// Serializes `StorageProviderSyncRootManager` registration/unregistration across
+/// parallel Windows tests to avoid `0x80070490` races.
+static REGISTER_LOCK: Mutex<()> = Mutex::new(());
 
 struct Memory {
     children: Mutex<HashMap<&'static str, Vec<Entry>>>,
@@ -98,11 +102,11 @@ impl Memory {
         self.contents.lock().unwrap()[id].clone()
     }
 
-    fn allowed(&self, id: &str) -> Result<(), String> {
+    fn allowed(&self, id: &str) -> Result<(), SourceError> {
         if self.writable.lock().unwrap().contains(&id) {
             Ok(())
         } else {
-            Err("outside the write folder".into())
+            Err(SourceError::new("outside_write_folder", "outside the write folder", false))
         }
     }
 
@@ -145,30 +149,30 @@ impl Source for Memory {
         Ok(content[offset as usize..end].to_vec())
     }
 
-    fn check_delete(&self, id: &str) -> Result<(), String> {
+    fn check_delete(&self, id: &str) -> Result<(), SourceError> {
         self.allowed(id)
     }
 
-    fn delete(&self, id: &str) -> Result<(), String> {
+    fn delete(&self, id: &str) -> Result<(), SourceError> {
         self.allowed(id)?;
         self.take(id);
         self.log.lock().unwrap().push(format!("delete {id}"));
         Ok(())
     }
 
-    fn check_move(&self, id: &str, _parent_id: &str, _name: &str) -> Result<(), String> {
+    fn check_move(&self, id: &str, _parent_id: &str, _name: &str) -> Result<(), SourceError> {
         self.allowed(id)
     }
 
-    fn move_item(&self, id: &str, parent_id: &str, name: &str) -> Result<(), String> {
+    fn move_item(&self, id: &str, parent_id: &str, name: &str) -> Result<(), SourceError> {
         self.allowed(id)?;
-        let mut entry = self.take(id).ok_or("unknown item")?;
+        let mut entry = self.take(id).ok_or_else(|| SourceError::new("not_found", "unknown item", false))?;
         entry.name = name.to_owned();
         let mut children = self.children.lock().unwrap();
         let parent = children
             .iter_mut()
             .find(|(folder, _)| **folder == parent_id)
-            .ok_or("unknown folder")?;
+            .ok_or_else(|| SourceError::new("not_found", "unknown folder", false))?;
         parent.1.push(entry);
         self.log
             .lock()
@@ -177,7 +181,7 @@ impl Source for Memory {
         Ok(())
     }
 
-    fn create_folder(&self, parent_id: &str, name: &str) -> Result<Entry, String> {
+    fn create_folder(&self, parent_id: &str, name: &str) -> Result<Entry, SourceError> {
         self.allowed(parent_id)?;
         let id: &'static str = Box::leak(format!("d-{name}").into_boxed_str());
         let entry = folder(id, name);
@@ -185,7 +189,7 @@ impl Source for Memory {
         children
             .iter_mut()
             .find(|(f, _)| **f == parent_id)
-            .ok_or("unknown folder")?
+            .ok_or_else(|| SourceError::new("not_found", "unknown folder", false))?
             .1
             .push(entry.clone());
         children.insert(id, Vec::new());
@@ -198,16 +202,16 @@ impl Source for Memory {
         Ok(entry)
     }
 
-    fn create_file(&self, parent_id: &str, name: &str, content: &Path) -> Result<Entry, String> {
+    fn create_file(&self, parent_id: &str, name: &str, content: &Path) -> Result<Entry, SourceError> {
         self.allowed(parent_id)?;
-        let bytes = std::fs::read(content).map_err(|e| e.to_string())?;
+        let bytes = std::fs::read(content).map_err(|e| SourceError::new("internal", e.to_string(), true))?;
         let id: &'static str = Box::leak(format!("f-{name}").into_boxed_str());
         let entry = file(id, name, bytes.len(), "v1");
         let mut children = self.children.lock().unwrap();
         children
             .iter_mut()
             .find(|(f, _)| **f == parent_id)
-            .ok_or("unknown folder")?
+            .ok_or_else(|| SourceError::new("not_found", "unknown folder", false))?
             .1
             .push(entry.clone());
         self.contents.lock().unwrap().insert(id, bytes);
@@ -216,26 +220,29 @@ impl Source for Memory {
         Ok(entry)
     }
 
-    fn replace(&self, id: &str, version: &str, content: &Path) -> Result<Entry, String> {
+    fn replace(&self, id: &str, version: &str, content: &Path) -> Result<Entry, SourceError> {
         self.allowed(id)?;
-        let bytes = std::fs::read(content).map_err(|e| e.to_string())?;
+        let bytes = std::fs::read(content).map_err(|e| SourceError::new("internal", e.to_string(), true))?;
         let mut children = self.children.lock().unwrap();
         let entry = children
             .values_mut()
             .flatten()
             .find(|e| e.id == id)
-            .ok_or("unknown item")?;
+            .ok_or_else(|| SourceError::new("not_found", "unknown item", false))?;
         entry.size = bytes.len() as u64;
         entry.version = format!("{version}+");
         let entry = entry.clone();
         let mut contents = self.contents.lock().unwrap();
-        let key = *contents.keys().find(|k| **k == id).ok_or("unknown content")?;
+        let key = *contents
+            .keys()
+            .find(|k| **k == id)
+            .ok_or_else(|| SourceError::new("not_found", "unknown content", false))?;
         contents.insert(key, bytes);
         self.log.lock().unwrap().push(format!("replace {id}"));
         Ok(entry)
     }
 
-    fn refused(&self, action: &str, what: &str, _reason: &str) {
+    fn refused(&self, action: &str, what: &str, _err: &SourceError) {
         self.log.lock().unwrap().push(format!("refused {action} {what}"));
     }
 }
@@ -286,6 +293,7 @@ struct Cleanup(Presentation, PathBuf);
 
 impl Drop for Cleanup {
     fn drop(&mut self) {
+        let _guard = REGISTER_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         let _ = unregister(&self.0);
         let _ = std::fs::remove_dir_all(&self.1);
     }
@@ -315,7 +323,21 @@ fn a_folder_is_listed_downloaded_on_read_and_follows_the_source() {
     };
     let _cleanup = Cleanup(presentation.clone(), base.clone());
     let source = Arc::new(Memory::new());
-    let mounted = mount(&root, &presentation, "root", source.clone()).expect("mount");
+    let wakeups = Arc::new(AtomicUsize::new(0));
+    let wakeups_cb = wakeups.clone();
+    let mounted = {
+        let _guard = REGISTER_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        mount(
+            &root,
+            &presentation,
+            "root",
+            source.clone(),
+            Some(Arc::new(move || {
+                wakeups_cb.fetch_add(1, Ordering::SeqCst);
+            })),
+        )
+        .expect("mount")
+    };
     assert_eq!(mounted.path(), root);
 
     // Listing creates the placeholders, without reading any content.
@@ -471,6 +493,7 @@ fn a_folder_is_listed_downloaded_on_read_and_follows_the_source() {
         panic!("never saw {line:?}; log: {:?}", source.log.lock().unwrap());
     };
     let write = |sub: &str, text: &str| format!("[IO.File]::WriteAllText({}, '{text}')", at(sub));
+    let wakeups_before = wakeups.load(Ordering::SeqCst);
     let (ok, text) = act(&format!(
         "{}; New-Item -ItemType Directory -Path {} | Out-Null; {}; {}",
         write("Papers\\local.txt", "made here"),
@@ -480,6 +503,10 @@ fn a_folder_is_listed_downloaded_on_read_and_follows_the_source() {
     ));
     assert!(ok, "creating local items failed: {text}");
     wait_for("create_file d-docs/local.txt");
+    assert!(
+        wakeups.load(Ordering::SeqCst) > wakeups_before,
+        "watcher should trigger local wakeup on local edits"
+    );
     wait_for("create_folder d-docs/Sub");
     wait_for("create_file d-Sub/inner.txt");
     wait_for("refused create_file outside.txt");
