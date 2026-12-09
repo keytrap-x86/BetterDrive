@@ -90,17 +90,23 @@ pub(crate) fn focus_existing_window() -> bool {
         found: HWND,
     }
     unsafe extern "system" fn check(hwnd: HWND, lparam: LPARAM) -> BOOL {
-        let search = &mut *(lparam as *mut Search);
-        let mut window_pid = 0u32;
-        GetWindowThreadProcessId(hwnd, &mut window_pid);
-        if window_pid == search.pid
-            && GetWindow(hwnd, GW_OWNER).is_null()
-            && (IsWindowVisible(hwnd) != 0 || IsIconic(hwnd) != 0)
-        {
-            search.found = hwnd;
-            return 0;
-        }
-        1
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if lparam == 0 {
+                return 0;
+            }
+            let search = &mut *(lparam as *mut Search);
+            let mut window_pid = 0u32;
+            GetWindowThreadProcessId(hwnd, &mut window_pid);
+            if window_pid == search.pid
+                && GetWindow(hwnd, GW_OWNER).is_null()
+                && (IsWindowVisible(hwnd) != 0 || IsIconic(hwnd) != 0)
+            {
+                search.found = hwnd;
+                return 0;
+            }
+            1
+        }))
+        .unwrap_or(0)
     }
     let mut search = Search {
         pid: std::process::id(),

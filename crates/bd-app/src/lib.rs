@@ -12,6 +12,7 @@ mod links_win;
 mod linux;
 #[cfg(all(target_os = "macos", feature = "mac-host"))]
 mod mac;
+pub mod mac_ffi;
 pub(crate) mod motion;
 #[cfg(target_os = "linux")]
 mod onedrive_linux;

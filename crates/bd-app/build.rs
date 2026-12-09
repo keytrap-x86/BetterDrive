@@ -1,7 +1,21 @@
-//! Windows: gives the executable its icon and version details. The resource
-//! compiler ships with the MSVC tools; other toolchains build without them.
+//! Generates `include/bd_app.h` with `cbindgen` on all platforms, and on Windows
+//! gives the executable its icon and version details (MSVC resource compiler).
+
+use std::path::PathBuf;
 
 fn main() {
+    let crate_dir = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
+    println!("cargo:rerun-if-changed=cbindgen.toml");
+    println!("cargo:rerun-if-changed=src/mac_ffi.rs");
+    println!("cargo:rerun-if-changed=src/mac.rs");
+
+    let config = cbindgen::Config::from_file(crate_dir.join("cbindgen.toml"))
+        .expect("failed to load crates/bd-app/cbindgen.toml");
+    let out_path = crate_dir.join("include/bd_app.h");
+    if let Ok(bindings) = cbindgen::generate_with_config(&crate_dir, config) {
+        bindings.write_to_file(&out_path);
+    }
+
     #[cfg(windows)]
     {
         for icon in [

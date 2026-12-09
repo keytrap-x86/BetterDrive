@@ -82,6 +82,15 @@ jobs:
       - name: Lint
         if: runner.os == 'Linux'
         run: cargo clippy --workspace --exclude bd-app --all-targets -- -D warnings
+      - name: Check C headers (cbindgen)
+        if: runner.os == 'Linux'
+        run: |
+          if ! command -v cbindgen >/dev/null 2>&1; then
+            cargo install cbindgen --version 0.29.4 --locked
+          fi
+          cbindgen --config crates/bd-ffi/cbindgen.toml --crate bd-ffi --output crates/bd-ffi/include/betterdrive.h
+          cbindgen --config crates/bd-app/cbindgen.toml --crate bd-app --output crates/bd-app/include/bd_app.h
+          git diff --exit-code crates/bd-ffi/include/betterdrive.h crates/bd-app/include/bd_app.h
       # The window (bd-app, GPUI) needs graphics libraries: it is built with
       # the app, not here.
       - run: cargo test --workspace --exclude bd-app
