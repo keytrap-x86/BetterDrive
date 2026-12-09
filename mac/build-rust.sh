@@ -38,15 +38,18 @@ LOG="$OUT/$CRATE.log"
 # Builds for one target. rustc also reports the system libraries to link
 # with the static library: keep them for Xcode.
 build() {
+    # Disable ANSI color codes (e.g. CARGO_TERM_COLOR=always in GitHub Actions)
+    # and strip any remaining CSI sequences before parsing native-static-libs.
     # shellcheck disable=SC2086
-    if ! "$CARGO" rustc --release -p "$CRATE" --lib --crate-type staticlib $FEATURES --target "$1" \
+    if ! CARGO_TERM_COLOR=never "$CARGO" rustc --color=never --release -p "$CRATE" --lib --crate-type staticlib $FEATURES --target "$1" \
         -- --print native-static-libs 2>"$LOG"; then
         cat "$LOG" >&2
         echo "error: cannot build $CRATE for $1. If the target is missing: rustup target add $1" >&2
         exit 1
     fi
     cat "$LOG" >&2
-    libs="$(sed -n 's/^note: native-static-libs: //p' "$LOG" | tail -1)"
+    esc="$(printf '\033')"
+    libs="$(sed -n -e "s/${esc}\\[[0-9;]*[A-Za-z]//g" -e 's/^note: native-static-libs: //p' "$LOG" | tail -1)"
     if [ -n "$libs" ]; then
         printf '%s\n' "$libs" > "$OUT/${LIB%.a}.ldflags"
     fi
