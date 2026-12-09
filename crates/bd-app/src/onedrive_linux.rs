@@ -8,9 +8,10 @@ use std::collections::{BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 
-use crate::host::{DetectedDrive, DetectedDriveKind, OneDriveFound};
+use crate::host::{DetectedDrive, DetectedDriveKind, OneDriveDiscovery, OneDriveFound};
 
 /// What was changed, kept to put it back.
 const UNDO_FILE: &str = "onedrive-stopped.json";
@@ -88,7 +89,7 @@ pub fn parse_config(text: &str) -> ClientConfig {
         let Some((key, value)) = line.split_once('=') else {
             continue;
         };
-        let value = value.trim().trim_matches(['"', '\'']);
+        let value = value.trim().trim_matches(['"', '\'']).trim();
         match key.trim() {
             "sync_dir" if !value.is_empty() => config.sync_dir = Some(value.to_owned()),
             "drive_id" if !value.is_empty() => config.drive_id = Some(value.to_owned()),
@@ -111,6 +112,122 @@ pub fn parse_config(text: &str) -> ClientConfig {
         }
     }
     config
+}
+
+/// Encodes a local filesystem path as a read-only, immutable SQLite URI so opening
+/// the Linux `onedrive` client's `items.sqlite3` never modifies, locks, or creates
+/// `-wal`/`-shm` sidecar files.
+fn sqlite_readonly_uri(path: &Path) -> Option<String> {
+    let raw = path.to_str()?;
+    let mut encoded = String::with_capacity(raw.len() + 32);
+    encoded.push_str("file:");
+    for b in raw.bytes() {
+        match b {
+            b'%' => encoded.push_str("%25"),
+            b'?' => encoded.push_str("%3F"),
+            b'#' => encoded.push_str("%23"),
+            _ => encoded.push(b as char),
+        }
+    }
+    encoded.push_str("?mode=ro&immutable=1");
+    Some(encoded)
+}
+
+/// Reads the local `driveId` from the Linux `onedrive` client's `items.sqlite3`
+/// strictly read-only without locking or modifying the database.
+/// Returns `None` if the database is absent, unreadable, empty, or ambiguous.
+fn read_drive_id_from_sqlite(db_path: &Path) -> Option<String> {
+    if !db_path.is_file() {
+        return None;
+    }
+    let uri = sqlite_readonly_uri(db_path)?;
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX | OpenFlags::SQLITE_OPEN_URI;
+    let conn = Connection::open_with_flags(uri, flags).ok()?;
+
+    let query_single = |sql: &str| -> Option<String> {
+        let mut stmt = conn.prepare(sql).ok()?;
+        let rows = stmt
+            .query_map([], |row| row.get::<_, String>(0))
+            .ok()?;
+        let mut ids: Vec<String> = Vec::new();
+        for row in rows {
+            let Ok(raw) = row else { continue };
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() && !ids.iter().any(|existing| existing == trimmed) {
+                ids.push(trimmed.to_owned());
+                if ids.len() > 1 {
+                    return None;
+                }
+            }
+        }
+        (ids.len() == 1).then(|| ids.pop()).flatten()
+    };
+
+    // Prefer the root item row so shared/remote items from other drives do not cause ambiguity.
+    if let Some(root_id) = query_single(
+        "SELECT DISTINCT driveId FROM item WHERE type = 'root' AND driveId IS NOT NULL AND TRIM(driveId) != '' LIMIT 2",
+    ) {
+        return Some(root_id);
+    }
+
+    query_single("SELECT DISTINCT driveId FROM item WHERE driveId IS NOT NULL AND TRIM(driveId) != '' LIMIT 2")
+}
+
+fn build_detected_drive(
+    folder: &Path,
+    confdir: &Path,
+    config: &ClientConfig,
+    sys_unit: Option<&str>,
+) -> DetectedDrive {
+    let (files, bytes) = crate::host::dir_disk_usage(folder);
+    let label = folder
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "OneDrive".to_owned());
+    let mut warnings = Vec::new();
+    if let Some(unit) = sys_unit {
+        warnings.push(rust_i18n::t!("wizard.warn_linux_system_service", unit = unit).into_owned());
+    }
+    let sync_list_path = confdir.join("sync_list");
+    let sync_list = sync_list_path.is_file().then_some(sync_list_path);
+    if let Some(ref sl_path) = sync_list {
+        if let Ok(sl_text) = std::fs::read_to_string(sl_path) {
+            let parsed = parse_sync_list(&sl_text);
+            if !parsed.unmapped_file_wildcards.is_empty() {
+                warnings.push(
+                    rust_i18n::t!(
+                        "wizard.warn_linux_sync_list_file_wildcards",
+                        patterns = parsed.unmapped_file_wildcards.join(", ")
+                    )
+                    .into_owned(),
+                );
+            }
+        }
+    }
+    let kind = config
+        .drive_id
+        .as_ref()
+        .map(|_| DetectedDriveKind::SharePointLibrary);
+    let drive_id = config
+        .drive_id
+        .clone()
+        .or_else(|| read_drive_id_from_sqlite(&confdir.join("items.sqlite3")));
+    DetectedDrive {
+        kind,
+        label,
+        drive_id,
+        folder: folder.to_path_buf(),
+        hydrated_files: files,
+        hydrated_bytes: bytes,
+        can_take_over_in_place: sys_unit.is_none(),
+        warnings,
+        confdir: Some(confdir.to_path_buf()),
+        sync_list,
+        skip_dir: config.skip_dir.clone(),
+        skip_file: config.skip_file.clone(),
+        rate_limit: config.rate_limit,
+        ..DetectedDrive::default()
+    }
 }
 
 /// Parses an open-source `onedrive` `sync_list` file, ignoring blank lines and
@@ -549,8 +666,35 @@ fn is_active(unit: &str) -> bool {
     systemctl(&["is-active", unit]).is_some_and(|(_, state)| state == "active")
 }
 
-fn is_enabled(unit: &str) -> bool {
-    systemctl(&["is-enabled", unit]).is_some_and(|(_, state)| state == "enabled")
+/// Parses batched `systemctl --user show --property=Id,UnitFileState,ActiveState` output
+/// into `(unit_name, enabled, active)` tuples for units that are enabled or active.
+fn parse_systemctl_show(output: &str) -> Vec<(String, bool, bool)> {
+    let mut found = Vec::new();
+    for block in output.split("\n\n") {
+        let mut id = "";
+        let mut unit_file_state = "";
+        let mut active_state = "";
+        for line in block.lines() {
+            let Some((key, value)) = line.split_once('=') else {
+                continue;
+            };
+            match key.trim() {
+                "Id" => id = value.trim(),
+                "UnitFileState" => unit_file_state = value.trim(),
+                "ActiveState" => active_state = value.trim(),
+                _ => {}
+            }
+        }
+        if id.is_empty() {
+            continue;
+        }
+        let enabled = unit_file_state == "enabled";
+        let active = active_state == "active";
+        if enabled || active {
+            found.push((id.to_owned(), enabled, active));
+        }
+    }
+    found
 }
 
 fn is_known_unit(name: &str) -> bool {
@@ -608,23 +752,31 @@ fn collect_unit_names_in_dir(dir: &Path, names: &mut BTreeSet<String>) {
 }
 
 /// All matching user systemd units for the Linux `onedrive` client that are enabled or active.
+/// Queries all discovered candidate units in a single `systemctl --user show` invocation.
 fn units() -> Vec<StoppedUnit> {
     let systemd_dir = dirs::config_dir().map(|d| d.join("systemd/user"));
-    let mut found = Vec::new();
-    for candidate in discover_unit_names(systemd_dir.as_deref()) {
-        let (enabled, active) = (is_enabled(&candidate), is_active(&candidate));
-        if enabled || active {
-            found.push(StoppedUnit {
-                unit: candidate,
-                enabled,
-                active,
-            });
-        }
+    let candidates = discover_unit_names(systemd_dir.as_deref());
+    if candidates.is_empty() {
+        return Vec::new();
     }
-    found
+    let mut args = vec!["show", "--property=Id,UnitFileState,ActiveState"];
+    for candidate in &candidates {
+        args.push(candidate.as_str());
+    }
+    let Some((ok, stdout)) = systemctl(&args) else {
+        return Vec::new();
+    };
+    if !ok || stdout.is_empty() {
+        return Vec::new();
+    }
+    parse_systemctl_show(&stdout)
+        .into_iter()
+        .map(|(unit, enabled, active)| StoppedUnit { unit, enabled, active })
+        .collect()
 }
 
 fn onedrive_process_running() -> bool {
+    // SAFETY: `libc::getuid()` is always safe to call and has no preconditions.
     let uid = unsafe { libc::getuid() }.to_string();
     Command::new("pgrep")
         .args(["-u", &uid, "-x", "onedrive"])
@@ -638,6 +790,7 @@ fn stop_onedrive_processes() -> bool {
     if !onedrive_process_running() {
         return true;
     }
+    // SAFETY: `libc::getuid()` is always safe to call and has no preconditions.
     let uid = unsafe { libc::getuid() }.to_string();
     let _ = Command::new("pkill")
         .args(["-TERM", "-u", &uid, "-x", "onedrive"])
@@ -807,6 +960,7 @@ fn find_in(
     services: &[StoppedUnit],
     sys_unit: Option<&str>,
     proc_running: bool,
+    scope: OneDriveDiscovery,
 ) -> Option<OneDriveFound> {
     let autostart_files = find_autostart_files_in(autostart_dir);
     let mut confdirs = discover_confdirs_in(home, config_dir, autostart_dir, systemd_user_dir, extra_unit_texts);
@@ -828,6 +982,8 @@ fn find_in(
     let mut drives = Vec::new();
     let mut folders = Vec::new();
     let mut seen_folders = HashSet::new();
+    let mut single_config_settings: Option<(u64, u64, Vec<String>)> = None;
+    let mut matched_profiles = 0usize;
 
     for confdir in confdirs {
         let config_file = confdir.join("config");
@@ -841,65 +997,25 @@ fn find_in(
         if !seen_folders.insert(folder_key) {
             continue;
         }
-        let (files, bytes) = crate::host::dir_disk_usage(&folder);
-        let label = folder
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "OneDrive".to_owned());
-        let mut warnings = Vec::new();
-        if let Some(unit) = sys_unit {
-            warnings.push(rust_i18n::t!("wizard.warn_linux_system_service", unit = unit).into_owned());
+        matched_profiles += 1;
+        if matched_profiles == 1 {
+            let kbps = config.rate_limit.saturating_add(1023) / 1024;
+            let mut excl = config.skip_file.clone();
+            excl.extend(config.skip_dir.iter().cloned());
+            single_config_settings = Some((kbps, kbps, excl));
+        } else {
+            single_config_settings = None;
         }
-        let sync_list_path = confdir.join("sync_list");
-        let sync_list = sync_list_path.is_file().then_some(sync_list_path);
-        if let Some(ref sl_path) = sync_list {
-            if let Ok(sl_text) = std::fs::read_to_string(sl_path) {
-                let parsed = parse_sync_list(&sl_text);
-                if !parsed.unmapped_file_wildcards.is_empty() {
-                    warnings.push(
-                        rust_i18n::t!(
-                            "wizard.warn_linux_sync_list_file_wildcards",
-                            patterns = parsed.unmapped_file_wildcards.join(", ")
-                        )
-                        .into_owned(),
-                    );
-                }
-            }
+        if scope == OneDriveDiscovery::WithDriveAudit {
+            drives.push(build_detected_drive(&folder, &confdir, &config, sys_unit));
         }
-        let kind = config
-            .drive_id
-            .as_ref()
-            .map(|_| DetectedDriveKind::SharePointLibrary);
-        drives.push(DetectedDrive {
-            kind,
-            label,
-            folder: folder.clone(),
-            hydrated_files: files,
-            hydrated_bytes: bytes,
-            can_take_over_in_place: sys_unit.is_none(),
-            warnings,
-            confdir: Some(confdir),
-            drive_id: config.drive_id,
-            sync_list,
-            skip_dir: config.skip_dir,
-            skip_file: config.skip_file,
-            rate_limit: config.rate_limit,
-            ..DetectedDrive::default()
-        });
         folders.push(folder);
     }
 
     // Populate top-level settings only when a single profile is unambiguously detected;
     // multi-profile setups read settings directly from the selected `DetectedDrive`.
-    let (download_limit_kbps, upload_limit_kbps, exclude) = if drives.len() == 1 {
-        let d = &drives[0];
-        let kbps = d.rate_limit.saturating_add(1023) / 1024;
-        let mut excl = d.skip_file.clone();
-        excl.extend(d.skip_dir.iter().cloned());
-        (kbps, kbps, excl)
-    } else {
-        (0, 0, Vec::new())
-    };
+    let (download_limit_kbps, upload_limit_kbps, exclude) =
+        single_config_settings.unwrap_or_else(|| (0, 0, Vec::new()));
 
     Some(OneDriveFound {
         running: services.iter().any(|u| u.active) || sys_unit.is_some() || proc_running,
@@ -914,10 +1030,19 @@ fn find_in(
         download_limit_kbps,
         upload_limit_kbps,
         exclude,
+        ..OneDriveFound::default()
     })
 }
 
 pub fn find() -> Option<OneDriveFound> {
+    find_with_scope(OneDriveDiscovery::WithDriveAudit)
+}
+
+pub fn find_status() -> Option<OneDriveFound> {
+    find_with_scope(OneDriveDiscovery::StatusOnly)
+}
+
+fn find_with_scope(scope: OneDriveDiscovery) -> Option<OneDriveFound> {
     let home = dirs::home_dir()?;
     let config_dir = dirs::config_dir()?;
     let autostart_dir = config_dir.join("autostart");
@@ -943,6 +1068,7 @@ pub fn find() -> Option<OneDriveFound> {
         &services,
         sys_unit.as_deref(),
         proc_running,
+        scope,
     )
 }
 
@@ -1086,6 +1212,7 @@ mod tests {
         assert_eq!(config.skip_dir, ["node_modules", "/Projects/Build"]);
         assert_eq!(config.rate_limit, 131072);
         assert_eq!(parse_config(""), ClientConfig::default());
+        assert_eq!(parse_config("drive_id = \"\"").drive_id, None);
     }
 
     #[test]
@@ -1093,6 +1220,200 @@ mod tests {
         let home = Path::new("/home/sam");
         assert_eq!(expand("~/Cloud", home), Path::new("/home/sam/Cloud"));
         assert_eq!(expand("/srv/drive", home), Path::new("/srv/drive"));
+    }
+
+    #[test]
+    fn reads_drive_id_from_sqlite_strictly_read_only() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db_path = tmp.path().join("items.sqlite3");
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE item (driveId TEXT, id TEXT, type TEXT);
+                 INSERT INTO item (driveId, id, type) VALUES ('b!business-drive-1', 'root-1', 'root');
+                 INSERT INTO item (driveId, id, type) VALUES ('b!shared-drive-2', 'remote-1', 'remote');",
+            )
+            .unwrap();
+        }
+        let mtime_before = std::fs::metadata(&db_path).unwrap().modified().unwrap();
+
+        assert_eq!(
+            read_drive_id_from_sqlite(&db_path).as_deref(),
+            Some("b!business-drive-1")
+        );
+        assert!(!tmp.path().join("items.sqlite3-wal").exists());
+        assert!(!tmp.path().join("items.sqlite3-shm").exists());
+        assert_eq!(
+            std::fs::metadata(&db_path).unwrap().modified().unwrap(),
+            mtime_before
+        );
+
+        // Missing or ambiguous (multiple drives without a root row) must fail closed.
+        assert_eq!(read_drive_id_from_sqlite(&tmp.path().join("missing.sqlite3")), None);
+        let ambig_path = tmp.path().join("ambig.sqlite3");
+        {
+            let conn = Connection::open(&ambig_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE item (driveId TEXT, id TEXT, type TEXT);
+                 INSERT INTO item (driveId, id, type) VALUES ('drive-a', '1', 'file');
+                 INSERT INTO item (driveId, id, type) VALUES ('drive-b', '2', 'file');",
+            )
+            .unwrap();
+        }
+        assert_eq!(read_drive_id_from_sqlite(&ambig_path), None);
+    }
+
+    #[test]
+    fn linux_drive_without_local_drive_id_fails_closed_and_matching_drive_id_qualifies() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sync_dir = tmp.path().join("OneDrive");
+        let cfg_dir = tmp.path().join("config");
+        std::fs::create_dir_all(&sync_dir).unwrap();
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+
+        let account = crate::state::Account {
+            name: "Sam".into(),
+            email: "sam@contoso.com".into(),
+            personal: false,
+            drive_id: Some("b!linux-drive-42".into()),
+            web_url: Some("https://contoso-my.sharepoint.com/personal/sam_contoso_com/Documents".into()),
+            tenant_id: Some("72f988bf-86f1-41af-91ab-2d7cd011db47".into()),
+            ..crate::state::Account::default()
+        };
+
+        // No config drive_id and no items.sqlite3 -> kind is None, drive_id is None -> fails closed.
+        let unknown_drive = build_detected_drive(&sync_dir, &cfg_dir, &ClientConfig::default(), None);
+        assert_eq!(unknown_drive.kind, None);
+        assert_eq!(unknown_drive.drive_id, None);
+        let found_unknown = OneDriveFound {
+            drives: vec![unknown_drive],
+            ..OneDriveFound::default()
+        };
+        assert!(crate::state::select_matching_takeover_drive(
+            Some(&account),
+            Some(&found_unknown),
+            false,
+            false,
+            true,
+        )
+        .is_none());
+
+        // Matching drive_id from items.sqlite3 -> kind remains None and drive qualifies for takeover.
+        {
+            let conn = Connection::open(cfg_dir.join("items.sqlite3")).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE item (driveId TEXT, id TEXT, type TEXT);
+                 INSERT INTO item (driveId, id, type) VALUES ('b!linux-drive-42', 'root-id', 'root');",
+            )
+            .unwrap();
+        }
+        let verified_drive = build_detected_drive(&sync_dir, &cfg_dir, &ClientConfig::default(), None);
+        assert_eq!(verified_drive.kind, None);
+        assert_eq!(verified_drive.drive_id.as_deref(), Some("b!linux-drive-42"));
+        let found_verified = OneDriveFound {
+            drives: vec![verified_drive.clone()],
+            ..OneDriveFound::default()
+        };
+        assert_eq!(
+            crate::state::select_matching_takeover_drive(
+                Some(&account),
+                Some(&found_verified),
+                false,
+                false,
+                true,
+            ),
+            Some(verified_drive)
+        );
+
+        // Mismatched drive_id from config -> fails closed.
+        let wrong_cfg = parse_config("drive_id = \"b!other-drive-99\"\n");
+        let wrong_drive = build_detected_drive(&sync_dir, &cfg_dir, &wrong_cfg, None);
+        assert_eq!(wrong_drive.drive_id.as_deref(), Some("b!other-drive-99"));
+        let found_wrong = OneDriveFound {
+            drives: vec![wrong_drive],
+            ..OneDriveFound::default()
+        };
+        assert!(crate::state::select_matching_takeover_drive(
+            Some(&account),
+            Some(&found_wrong),
+            false,
+            false,
+            true,
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn batched_systemctl_show_output_is_parsed() {
+        let output = "\
+Id=onedrive.service
+ActiveState=inactive
+UnitFileState=disabled
+
+Id=onedrive@sam.service
+ActiveState=active
+UnitFileState=enabled
+";
+        assert_eq!(
+            parse_systemctl_show(output),
+            vec![("onedrive@sam.service".to_owned(), true, true)]
+        );
+        assert!(parse_systemctl_show("").is_empty());
+    }
+
+    #[test]
+    fn status_only_skips_drive_audit_while_full_audit_counts_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let config_dir = home.join(".config");
+        let autostart_dir = config_dir.join("autostart");
+        let systemd_dir = config_dir.join("systemd/user");
+        let od_dir = home.join("OneDrive");
+        let sub = od_dir.join("Docs");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::create_dir_all(&autostart_dir).unwrap();
+        std::fs::create_dir_all(&systemd_dir).unwrap();
+        std::fs::write(sub.join("notes.txt"), b"hello world").unwrap();
+        let svc = [StoppedUnit {
+            unit: "onedrive.service".to_owned(),
+            enabled: true,
+            active: true,
+        }];
+
+        let status = find_in(
+            home,
+            &config_dir,
+            &autostart_dir,
+            &systemd_dir,
+            &[],
+            false,
+            &svc,
+            None,
+            false,
+            OneDriveDiscovery::StatusOnly,
+        )
+        .unwrap();
+        assert!(status.running);
+        assert!(status.autostart);
+        assert_eq!(status.folders, vec![od_dir.clone()]);
+        assert!(status.drives.is_empty());
+
+        let full = find_in(
+            home,
+            &config_dir,
+            &autostart_dir,
+            &systemd_dir,
+            &[],
+            false,
+            &svc,
+            None,
+            false,
+            OneDriveDiscovery::WithDriveAudit,
+        )
+        .unwrap();
+        assert_eq!(full.drives.len(), 1);
+        assert_eq!(full.drives[0].hydrated_files, 1);
+        assert_eq!(full.drives[0].hydrated_bytes, 11);
     }
 
     #[test]
@@ -1165,6 +1486,7 @@ mod tests {
             &[],
             None,
             false,
+            OneDriveDiscovery::WithDriveAudit,
         )
         .expect("should discover Linux profiles");
 
@@ -1303,6 +1625,8 @@ mod tests {
                     package: false,
                     shared: false,
                     checked_out_by: None,
+                    remote_drive_id: None,
+                    remote_item_id: None,
                 })
             };
             let changes = vec![

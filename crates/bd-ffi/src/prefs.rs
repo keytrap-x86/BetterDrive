@@ -4,8 +4,10 @@
 //! file manager extension, the command-line tool).
 
 use std::path::{Path, PathBuf};
+#[cfg(test)]
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
 
 use serde::{Deserialize, Serialize};
 
@@ -185,8 +187,19 @@ pub fn matches(pattern: &str, name: &str) -> bool {
 
 type StampKey = (PathBuf, Option<(SystemTime, u64)>);
 
+struct SyncState {
+    key: StampKey,
+    checked_at: Instant,
+}
+
+/// Minimum monotonic interval between filesystem `stat()` checks in [`sync`].
+/// Explicit mutations (`store`, `invalidate`) bypass this window immediately.
+const SYNC_THROTTLE_INTERVAL: Duration = Duration::from_millis(500);
+
 static CURRENT: RwLock<Option<Arc<Prefs>>> = RwLock::new(None);
-static STAMP: Mutex<Option<StampKey>> = Mutex::new(None);
+static STAMP: Mutex<Option<SyncState>> = Mutex::new(None);
+#[cfg(test)]
+static STAT_CALLS: AtomicU64 = AtomicU64::new(0);
 
 /// The preferences this process last read.
 pub fn current() -> Arc<Prefs> {
@@ -196,6 +209,8 @@ pub fn current() -> Arc<Prefs> {
 /// What tells one saved file from the next: its time and its size. The time
 /// alone is not enough, two saves can land on the same clock tick.
 fn stamp_of(path: &Path) -> Option<(SystemTime, u64)> {
+    #[cfg(test)]
+    STAT_CALLS.fetch_add(1, Ordering::Relaxed);
     let meta = std::fs::metadata(path).ok()?;
     Some((meta.modified().ok()?, meta.len()))
 }
@@ -211,39 +226,68 @@ fn adopt(prefs: Prefs) {
     }
 }
 
+/// Forces the next [`sync`] call to re-stat `prefs.json` immediately.
+pub fn invalidate() {
+    let mut stamp = STAMP.lock().unwrap_or_else(|p| p.into_inner());
+    *stamp = None;
+}
+
 /// Saves the preferences and applies them to this process at once.
 pub fn store(data_dir: &Path, prefs: Prefs) -> std::io::Result<Arc<Prefs>> {
     let path = file(data_dir);
     let mut stamp = STAMP.lock().unwrap_or_else(|p| p.into_inner());
     prefs.save(data_dir)?;
-    *stamp = Some((path.clone(), stamp_of(&path)));
+    *stamp = Some(SyncState {
+        key: (path.clone(), stamp_of(&path)),
+        checked_at: Instant::now(),
+    });
     adopt(prefs);
     Ok(current())
 }
 
 /// Reads the preferences again if the file changed, and applies the transfer
-/// limits. Cheap: call it before work that depends on them.
+/// limits. Throttled by a short monotonic interval so hot metadata lookups do
+/// not repeat `std::fs::metadata` on every call.
 pub fn sync(data_dir: &Path) -> Arc<Prefs> {
     let path = file(data_dir);
-    let seen = (path.clone(), stamp_of(&path));
     let mut stamp = STAMP.lock().unwrap_or_else(|p| p.into_inner());
-    let unchanged = stamp.as_ref() == Some(&seen) && CURRENT.read().is_ok_and(|slot| slot.is_some());
-    if !unchanged {
-        // Hold STAMP across load + adopt so concurrent callers never observe stale
-        // preferences, and preserve existing prefs on transient read failures.
-        match std::fs::read(&path) {
-            Ok(bytes) => {
-                if let Ok(parsed) = serde_json::from_slice::<Prefs>(&bytes) {
-                    adopt(parsed);
-                    *stamp = Some(seen);
-                }
+    let has_current = CURRENT.read().is_ok_and(|slot| slot.is_some());
+    if has_current {
+        if let Some(state) = stamp.as_ref() {
+            if state.key.0 == path && state.checked_at.elapsed() < SYNC_THROTTLE_INTERVAL {
+                return current();
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                adopt(Prefs::default());
-                *stamp = Some(seen);
-            }
-            Err(_) => {}
         }
+    }
+    let seen = (path.clone(), stamp_of(&path));
+    let now = Instant::now();
+    let unchanged = stamp.as_ref().is_some_and(|state| state.key == seen) && has_current;
+    if unchanged {
+        if let Some(state) = stamp.as_mut() {
+            state.checked_at = now;
+        }
+        return current();
+    }
+    // Hold STAMP across load + adopt so concurrent callers never observe stale
+    // preferences, and preserve existing prefs on transient read failures.
+    match std::fs::read(&path) {
+        Ok(bytes) => {
+            if let Ok(parsed) = serde_json::from_slice::<Prefs>(&bytes) {
+                adopt(parsed);
+                *stamp = Some(SyncState {
+                    key: seen,
+                    checked_at: now,
+                });
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            adopt(Prefs::default());
+            *stamp = Some(SyncState {
+                key: seen,
+                checked_at: now,
+            });
+        }
+        Err(_) => {}
     }
     current()
 }
@@ -299,6 +343,50 @@ mod tests {
         prefs.save(dir.path()).unwrap();
         assert_eq!(Prefs::load(dir.path()), prefs);
         assert!(prefs.excludes("a.TMP") && !prefs.excludes("a.txt"));
+    }
+
+    #[test]
+    fn sync_throttles_metadata_stats_and_respects_invalidate() {
+        let dir = tempfile::tempdir().unwrap();
+        invalidate();
+        let before = STAT_CALLS.load(Ordering::Relaxed);
+        let _ = sync(dir.path());
+        let after_first = STAT_CALLS.load(Ordering::Relaxed);
+        assert!(after_first > before, "first sync must stat prefs.json");
+
+        // Rapid repeated syncs within the monotonic window must not re-stat.
+        for _ in 0..20 {
+            let _ = sync(dir.path());
+        }
+        assert_eq!(
+            STAT_CALLS.load(Ordering::Relaxed),
+            after_first,
+            "throttled sync must skip std::fs::metadata"
+        );
+
+        // Explicit invalidation forces a fresh stat on the next sync.
+        invalidate();
+        let _ = sync(dir.path());
+        assert!(
+            STAT_CALLS.load(Ordering::Relaxed) > after_first,
+            "invalidate must bypass the throttle window"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn saved_prefs_file_and_dir_are_private() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let parent = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(parent.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        let data_dir = parent.path().join("BetterDrive");
+
+        Prefs::default().save(&data_dir).unwrap();
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(parent.path()), 0o755, "parent dir above data_dir must not be modified");
+        assert_eq!(mode(&data_dir) & 0o077, 0);
+        assert_eq!(mode(&data_dir.join(PREFS_FILE)) & 0o077, 0);
     }
 
     #[test]
@@ -358,21 +446,5 @@ mod tests {
         assert_eq!(parsed.exclude, vec!["*.tmp"]);
         assert!(parsed.exclude_paths.is_empty());
         assert_eq!(parsed.hidden_folders, vec!["F1"]);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn saved_prefs_file_and_dir_are_private() {
-        use std::os::unix::fs::PermissionsExt as _;
-
-        let parent = tempfile::tempdir().unwrap();
-        std::fs::set_permissions(parent.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
-        let data_dir = parent.path().join("BetterDrive");
-
-        Prefs::default().save(&data_dir).unwrap();
-        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode(parent.path()), 0o755, "parent dir above data_dir must not be modified");
-        assert_eq!(mode(&data_dir) & 0o077, 0);
-        assert_eq!(mode(&data_dir.join(PREFS_FILE)) & 0o077, 0);
     }
 }

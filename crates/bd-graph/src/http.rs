@@ -14,8 +14,29 @@ use bd_model::RemoteItem;
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt, BufWriter};
 
 use crate::limits::{self, Direction};
-use crate::wire::{parse_delta_page, parse_item};
-use crate::{DeltaSource, DownloadExpectation, DownloadReceipt, GraphError, RemoteDrive, Result};
+use crate::wire::{parse_delta_page, parse_item, parse_items_page};
+use crate::{
+    CancelToken, DeltaSource, DownloadExpectation, DownloadReceipt, GraphError, PushSubscriptionSource, RemoteDrive,
+    Result, SocketIoSubscription,
+};
+
+/// Races `fut` against an optional [`CancelToken`] so active HTTP streams and waits abort immediately.
+async fn run_cancellable<F, T>(cancel: Option<&CancelToken>, fut: F) -> Result<T>
+where
+    F: std::future::Future<Output = T>,
+{
+    let Some(token) = cancel else {
+        return Ok(fut.await);
+    };
+    if token.is_cancelled() {
+        return Err(GraphError::Cancelled);
+    }
+    tokio::select! {
+        biased;
+        () = token.cancelled() => Err(GraphError::Cancelled),
+        res = fut => Ok(res),
+    }
+}
 
 /// Above this, an upload session is used (Microsoft recommends 10 MiB per chunk).
 const SIMPLE_UPLOAD_MAX: u64 = 4 * 1024 * 1024;
@@ -34,6 +55,8 @@ const MAX_CONCURRENT_REQUESTS: usize = 6;
 const DOWNLOAD_URL_TTL: Duration = Duration::from_secs(15 * 60);
 /// Upper bound on cached pre-authenticated download URLs per client.
 const DOWNLOAD_URL_CACHE_CAPACITY: usize = 256;
+/// Default bounded concurrency for pipelined multi-chunk range downloads.
+pub const DOWNLOAD_PIPELINE_CONCURRENCY: usize = 4;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct DownloadUrlKey {
@@ -105,10 +128,14 @@ impl DownloadUrlCache {
             self.entries.remove(key);
         }
     }
+
+    fn remove_item(&mut self, item_id: &str) {
+        self.entries.retain(|k, _| k.item_id != item_id);
+    }
 }
 
 const DELTA_SELECT: &str =
-    "id,name,size,eTag,cTag,lastModifiedDateTime,parentReference,folder,file,package,deleted,root,shared,publication";
+    "id,name,size,eTag,cTag,lastModifiedDateTime,parentReference,folder,file,package,deleted,root,shared,publication,remoteItem";
 
 /// Native OneDrive / SharePoint browser action URLs for an item.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -167,6 +194,16 @@ pub struct GraphClient {
 impl GraphClient {
     pub fn new(tokens: Arc<dyn TokenSource>) -> Result<Self> {
         Self::with_base(tokens, GRAPH_BASE)
+    }
+
+    /// Creates a [`GraphClient`] targeting the Microsoft Graph base URL from `policy`.
+    pub fn from_policy(tokens: Arc<dyn TokenSource>, policy: &bd_auth::policy::EnterprisePolicy) -> Result<Self> {
+        Self::with_base(tokens, &policy.graph_base_url)
+    }
+
+    /// Configured Microsoft Graph API base URL.
+    pub fn base(&self) -> &str {
+        &self.base
     }
 
     pub fn with_base(tokens: Arc<dyn TokenSource>, base: &str) -> Result<Self> {
@@ -233,6 +270,42 @@ impl GraphClient {
             Some(id) => format!("{}/drives/{}", self.base, encode(id)),
             None => format!("{}/me/drive", self.base),
         }
+    }
+
+    /// Requests a direct Microsoft Graph Socket.IO push-notification endpoint
+    /// (`/me/drive/root/subscriptions/socketIo` or `/drives/{drive_id}/root/subscriptions/socketIo`).
+    pub async fn socket_io_subscription(&self) -> Result<SocketIoSubscription> {
+        #[derive(Deserialize)]
+        struct Wire {
+            #[serde(default)]
+            id: Option<String>,
+            #[serde(rename = "notificationUrl", default)]
+            notification_url: String,
+            #[serde(rename = "expirationDateTime", default)]
+            expiration_date_time: Option<String>,
+        }
+        let url = format!("{}/root/subscriptions/socketIo", self.drive_path());
+        let body = self.get(&url).await?;
+        let w: Wire = serde_json::from_slice(&body)?;
+        if w.notification_url.trim().is_empty() {
+            return Err(GraphError::Status {
+                status: 502,
+                body: "missing notificationUrl in Graph socketIo subscription response".into(),
+            });
+        }
+        Ok(SocketIoSubscription {
+            id: w.id.filter(|s| !s.is_empty()),
+            notification_url: w.notification_url,
+            expiration_date_time: w.expiration_date_time.filter(|s| !s.is_empty()),
+        })
+    }
+
+    /// Returns the remaining shared `Retry-After` throttle duration, if any.
+    pub fn throttle_remaining(&self) -> Option<Duration> {
+        self.throttle_until
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .and_then(|until| until.checked_duration_since(tokio::time::Instant::now()))
     }
 
     pub async fn drive_info(&self) -> Result<DriveInfo> {
@@ -314,9 +387,21 @@ impl GraphClient {
     /// `build` is called again for each attempt; `auth` is `false` for
     /// pre-authenticated URLs (upload sessions), which must not get the token.
     async fn send(&self, auth: bool, build: impl Fn() -> reqwest::RequestBuilder) -> Result<reqwest::Response> {
+        self.send_cancellable(auth, None, build).await
+    }
+
+    async fn send_cancellable(
+        &self,
+        auth: bool,
+        cancel: Option<&CancelToken>,
+        build: impl Fn() -> reqwest::RequestBuilder,
+    ) -> Result<reqwest::Response> {
         let mut refreshed = false;
         let mut backoff = Duration::from_secs(2);
         for attempt in 1..=MAX_ATTEMPTS {
+            if cancel.is_some_and(CancelToken::is_cancelled) {
+                return Err(GraphError::Cancelled);
+            }
             // Respect any active Retry-After window reported by another concurrent request.
             let shared_wait = self
                 .throttle_until
@@ -324,14 +409,22 @@ impl GraphClient {
                 .unwrap_or_else(|p| p.into_inner())
                 .and_then(|until| until.checked_duration_since(tokio::time::Instant::now()));
             if let Some(d) = shared_wait {
-                tokio::time::sleep(d).await;
+                run_cancellable(cancel, tokio::time::sleep(d)).await?;
             }
-            let permit = self.limiter.acquire().await.ok();
+            // Only cap authenticated Microsoft Graph API calls; pre-authenticated
+            // CDN/storage URLs (range downloads, upload session chunks) do not count
+            // against Graph API concurrency limits.
+            let permit = if auth {
+                run_cancellable(cancel, self.limiter.acquire()).await?.ok()
+            } else {
+                None
+            };
             let mut req = build();
             if auth {
-                req = req.bearer_auth(self.tokens.access_token().await?);
+                let token = run_cancellable(cancel, self.tokens.access_token()).await??;
+                req = req.bearer_auth(token);
             }
-            let sent = req.send().await;
+            let sent = run_cancellable(cancel, req.send()).await?;
             drop(permit);
             let resp = match sent {
                 Ok(r) => r,
@@ -341,7 +434,7 @@ impl GraphClient {
                 {
                     tracing::warn!(attempt, error = %e, "network error, retrying");
                     bd_activity::waiting(bd_activity::Wait::Network, backoff);
-                    tokio::time::sleep(backoff).await;
+                    run_cancellable(cancel, tokio::time::sleep(backoff)).await?;
                     backoff = (backoff * 2).min(MAX_BACKOFF);
                     continue;
                 }
@@ -358,13 +451,13 @@ impl GraphClient {
                 StatusCode::PRECONDITION_FAILED => return Err(GraphError::PreconditionFailed),
                 StatusCode::UNAUTHORIZED if auth && !refreshed => {
                     refreshed = true;
-                    self.tokens.invalidate().await;
+                    run_cancellable(cancel, self.tokens.invalidate()).await?;
                     if attempt < MAX_ATTEMPTS {
                         continue;
                     }
                 }
                 StatusCode::UNAUTHORIZED if auth => {
-                    let body = resp.text().await.unwrap_or_default();
+                    let body = run_cancellable(cancel, resp.text()).await?.unwrap_or_default();
                     return Err(GraphError::Auth(bd_auth::AuthError::Rejected {
                         code: "unauthorized".into(),
                         description: body.chars().take(300).collect(),
@@ -406,14 +499,14 @@ impl GraphClient {
                 }
                 // The person sees why nothing moves, and for how long.
                 bd_activity::waiting(bd_activity::Wait::Throttled, wait);
-                tokio::time::sleep(wait).await;
+                run_cancellable(cancel, tokio::time::sleep(wait)).await?;
                 backoff = (backoff * 2).min(MAX_BACKOFF);
                 continue;
             }
             if retryable {
                 return Err(GraphError::Throttled { attempts: MAX_ATTEMPTS });
             }
-            let body = resp.text().await.unwrap_or_default();
+            let body = run_cancellable(cancel, resp.text()).await?.unwrap_or_default();
             let (code, message) = parse_graph_error(&body);
             match status {
                 StatusCode::FORBIDDEN => {
@@ -439,6 +532,99 @@ impl GraphClient {
             });
         }
         Err(GraphError::Throttled { attempts: MAX_ATTEMPTS })
+    }
+
+    /// Fetches one page of `/me/drive/sharedWithMe` items.
+    pub async fn shared_with_me_page(&self, next_link: Option<&str>) -> Result<(Vec<RemoteItem>, Option<String>)> {
+        let mut first;
+        let url = match next_link {
+            Some(l) => {
+                if !same_origin(&self.base, l) {
+                    return Err(GraphError::Status {
+                        status: 400,
+                        body: "refusing to send credentials to sharedWithMe link with unexpected origin".into(),
+                    });
+                }
+                l
+            }
+            None => {
+                first = format!("{}/me/drive/sharedWithMe?$select={DELTA_SELECT}", self.base);
+                if let Some(top) = self.delta_top {
+                    first.push_str(&format!("&$top={top}"));
+                }
+                &first
+            }
+        };
+        let body = self.get(url).await?;
+        Ok(parse_items_page(&body)?)
+    }
+
+    /// Fetches all items shared directly with the signed-in user (`/me/drive/sharedWithMe`).
+    pub async fn shared_with_me(&self) -> Result<Vec<RemoteItem>> {
+        let mut out = Vec::new();
+        let mut next: Option<String> = None;
+        loop {
+            let (items, link) = self.shared_with_me_page(next.as_deref()).await?;
+            out.extend(items);
+            match link {
+                Some(l) => next = Some(l),
+                None => return Ok(out),
+            }
+        }
+    }
+
+    /// Fetches one page of an item-scoped delta feed (`{drive_path}/items/{item_id}/delta`).
+    pub async fn item_delta_page(&self, item_id: &str, link: Option<&str>) -> Result<DeltaPage> {
+        let mut first;
+        let url = match link {
+            Some(l) => {
+                if !same_origin(&self.base, l) {
+                    return Err(GraphError::Status {
+                        status: 400,
+                        body: "refusing to send credentials to delta link with unexpected origin".into(),
+                    });
+                }
+                l
+            }
+            None => {
+                first = format!("{}/delta?$select={}", self.item_url(item_id), DELTA_SELECT);
+                if let Some(top) = self.delta_top {
+                    first.push_str(&format!("&$top={top}"));
+                }
+                &first
+            }
+        };
+        let body = self.get(url).await?;
+        Ok(parse_delta_page(&body)?)
+    }
+
+    /// Fetches one page of a folder's children (`{drive_path}/items/{item_id}/children`).
+    pub async fn list_children_page(
+        &self,
+        item_id: &str,
+        next_link: Option<&str>,
+    ) -> Result<(Vec<RemoteItem>, Option<String>)> {
+        let mut first;
+        let url = match next_link {
+            Some(l) => {
+                if !same_origin(&self.base, l) {
+                    return Err(GraphError::Status {
+                        status: 400,
+                        body: "refusing to send credentials to children link with unexpected origin".into(),
+                    });
+                }
+                l
+            }
+            None => {
+                first = format!("{}/children?$select={}", self.item_url(item_id), DELTA_SELECT);
+                if let Some(top) = self.delta_top {
+                    first.push_str(&format!("&$top={top}"));
+                }
+                &first
+            }
+        };
+        let body = self.get(url).await?;
+        Ok(parse_items_page(&body)?)
     }
 
     /// Fetches the current metadata for one item by ID (used to verify whether a
@@ -496,6 +682,13 @@ impl GraphClient {
             .remove_if_url(key, url);
     }
 
+    fn evict_download_urls_for_item(&self, item_id: &str) {
+        self.download_urls
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove_item(item_id);
+    }
+
     async fn fetch_range_response(
         &self,
         cache_key: &DownloadUrlKey,
@@ -529,6 +722,10 @@ impl GraphClient {
 
     /// Like [`download_range`], additionally checking `If-Match` when an eTag is known
     /// so cross-version range splicing returns `PreconditionFailed`.
+    ///
+    /// Uses a cached pre-authenticated `@microsoft.graph.downloadUrl` when available
+    /// so consecutive range reads avoid Graph redirect round-trips, Bearer auth, and
+    /// `self.limiter` permits.
     pub async fn download_range_matching(
         &self,
         id: &str,
@@ -684,6 +881,61 @@ impl GraphClient {
         Err(GraphError::Throttled { attempts: MAX_ATTEMPTS })
     }
 
+    /// Downloads multiple `(offset, len)` ranges concurrently (up to `concurrency`
+    /// in flight), returning their byte buffers in the same order as `ranges`.
+    /// Primes the cached download URL with the first range so subsequent concurrent
+    /// fetches reuse the pre-authenticated CDN URL without extra Graph redirects.
+    pub async fn download_ranges_matching(
+        &self,
+        id: &str,
+        ranges: &[(u64, u64)],
+        if_match: Option<&str>,
+        concurrency: usize,
+    ) -> Result<Vec<Vec<u8>>> {
+        if ranges.is_empty() {
+            return Ok(Vec::new());
+        }
+        let (o0, l0) = ranges[0];
+        let first = self.download_range_matching(id, o0, l0, if_match).await?;
+        if ranges.len() == 1 {
+            return Ok(vec![first]);
+        }
+
+        let remaining = &ranges[1..];
+        let max_in_flight = concurrency.max(1).min(remaining.len());
+        let sem = Arc::new(tokio::sync::Semaphore::new(max_in_flight));
+        let mut set = tokio::task::JoinSet::new();
+        for (idx, &(offset, len)) in remaining.iter().enumerate() {
+            let client = self.clone();
+            let id = id.to_owned();
+            let if_match = if_match.map(str::to_owned);
+            let sem = sem.clone();
+            set.spawn(async move {
+                let _permit = sem.acquire_owned().await;
+                let res = client
+                    .download_range_matching(&id, offset, len, if_match.as_deref())
+                    .await;
+                (idx + 1, res)
+            });
+        }
+        let mut out = vec![Vec::new(); ranges.len()];
+        out[0] = first;
+        while let Some(joined) = set.join_next().await {
+            let (idx, res) = joined.map_err(|e| GraphError::Status {
+                status: 500,
+                body: format!("range fetch task failed: {e}"),
+            })?;
+            match res {
+                Ok(bytes) => out[idx] = bytes,
+                Err(e) => {
+                    set.abort_all();
+                    return Err(e);
+                }
+            }
+        }
+        Ok(out)
+    }
+
     /// Read-only diagnostic: the raw description of an item given by its
     /// path, and of its first children, limited to the fields that say
     /// what it is (folder, file, OneNote package, shortcut…).
@@ -735,6 +987,113 @@ impl GraphClient {
             (_, Err(e)) => Err(e),
             _ => Err(GraphError::NotFound),
         }
+    }
+
+    /// Fallback lookup when local registry / `.ini` files lack SharePoint GUIDs:
+    /// resolves the site from its SharePoint URL via `/sites/{host}:/{path}` and
+    /// selects the matching document library drive.
+    pub async fn library_drive_by_url(
+        &self,
+        web_url: &str,
+        library_hint: Option<&str>,
+    ) -> Result<ResolvedLibraryDrive> {
+        let candidates = sharepoint_site_candidates(web_url).ok_or(GraphError::NotFound)?;
+        let mut last_err: Option<GraphError> = None;
+        for (host, site_path, url_library_hint) in candidates {
+            let site_url = if site_path.is_empty() {
+                format!("{}/sites/{}?$select=id,displayName,webUrl", self.base, encode(&host))
+            } else {
+                let encoded_path: String = site_path
+                    .split('/')
+                    .filter(|s| !s.is_empty())
+                    .map(encode)
+                    .collect::<Vec<_>>()
+                    .join("/");
+                format!(
+                    "{}/sites/{}:/{}:?$select=id,displayName,webUrl",
+                    self.base,
+                    encode(&host),
+                    encoded_path
+                )
+            };
+            let site_body = match self.get(&site_url).await {
+                Ok(b) => b,
+                Err(e) => {
+                    last_err = Some(e);
+                    continue;
+                }
+            };
+            let site: serde_json::Value = serde_json::from_slice(&site_body)?;
+            let Some(site_id) = site["id"].as_str().filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            let site_title = site["displayName"].as_str().unwrap_or_default().trim();
+            let drives_body = self
+                .get(&format!(
+                    "{}/sites/{}/drives?$select=id,name,webUrl,driveType,sharePointIds",
+                    self.base,
+                    encode(site_id)
+                ))
+                .await?;
+            let drives: serde_json::Value = serde_json::from_slice(&drives_body)?;
+            let hint = library_hint
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or(url_library_hint.as_deref());
+            if let Some(resolved) = select_library_drive(&drives, Some(web_url), site_title, hint) {
+                return Ok(resolved);
+            }
+        }
+        Err(last_err.unwrap_or(GraphError::NotFound))
+    }
+
+    /// Fallback lookup when neither GUIDs nor a SharePoint URL are available locally
+    /// (for example macOS `~/Library/CloudStorage/OneDrive-SharedLibraries-*` folders):
+    /// searches Microsoft Graph sites by title and selects the matching library drive.
+    pub async fn find_sharepoint_drive_by_name(
+        &self,
+        site_hint: &str,
+        library_hint: Option<&str>,
+    ) -> Result<ResolvedLibraryDrive> {
+        let query = site_hint.trim();
+        if query.is_empty() {
+            return Err(GraphError::NotFound);
+        }
+        let body = self
+            .get(&format!(
+                "{}/sites?search={}&$select=id,displayName,name,webUrl",
+                self.base,
+                encode(query)
+            ))
+            .await?;
+        let v: serde_json::Value = serde_json::from_slice(&body)?;
+        let sites = v["value"].as_array().into_iter().flatten();
+        for site in sites {
+            let Some(site_id) = site["id"].as_str().filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            let site_title = site["displayName"]
+                .as_str()
+                .or_else(|| site["name"].as_str())
+                .unwrap_or_default()
+                .trim();
+            let drives_body = match self
+                .get(&format!(
+                    "{}/sites/{}/drives?$select=id,name,webUrl,driveType,sharePointIds",
+                    self.base,
+                    encode(site_id)
+                ))
+                .await
+            {
+                Ok(b) => b,
+                Err(_) => continue,
+            };
+            let drives: serde_json::Value = serde_json::from_slice(&drives_body)?;
+            if let Some(resolved) = select_library_drive(&drives, None, site_title, library_hint) {
+                return Ok(resolved);
+            }
+        }
+        Err(GraphError::NotFound)
     }
 
     /// The address of an item on the OneDrive website.
@@ -805,6 +1164,7 @@ impl GraphClient {
 
     /// Upload by simple PUT (bounded to `simple_upload_max`), reading from the
     /// already-open handle, verifying file stability, and computing QuickXorHash.
+    #[allow(clippy::too_many_arguments)]
     async fn upload_simple(
         &self,
         url: &str,
@@ -812,11 +1172,16 @@ impl GraphClient {
         src: &Path,
         mut file: tokio::fs::File,
         initial: FileStamp,
+        cancel: Option<&CancelToken>,
+        on_progress: Option<&(dyn Fn(u64, u64) + Send + Sync)>,
     ) -> Result<RemoteItem> {
+        if cancel.is_some_and(CancelToken::is_cancelled) {
+            return Err(GraphError::Cancelled);
+        }
         let limit = self.simple_upload_max.saturating_add(1);
         let cap = usize::try_from(initial.size).unwrap_or(0).min(1024 * 1024);
         let mut buf = Vec::with_capacity(cap);
-        (&mut file).take(limit).read_to_end(&mut buf).await?;
+        run_cancellable(cancel, (&mut file).take(limit).read_to_end(&mut buf)).await??;
         if (buf.len() as u64) > self.simple_upload_max || (buf.len() as u64) != initial.size {
             return Err(GraphError::LocalFileChanged);
         }
@@ -827,9 +1192,9 @@ impl GraphClient {
         let uploaded_hash = hasher.finalize_base64();
 
         let content = bytes::Bytes::from(buf);
-        limits::pace(Direction::Upload, content.len() as u64).await;
+        run_cancellable(cancel, limits::pace(Direction::Upload, content.len() as u64)).await?;
         let resp = self
-            .send(true, || {
+            .send_cancellable(true, cancel, || {
                 let req = self
                     .http
                     .put(url)
@@ -842,13 +1207,17 @@ impl GraphClient {
                 }
             })
             .await?;
-        let mut item = Self::item_from(resp).await?;
+        let mut item = run_cancellable(cancel, Self::item_from(resp)).await??;
         fill_missing_hash(&mut item, uploaded_hash);
+        if let Some(cb) = on_progress {
+            cb(initial.size, initial.size);
+        }
         Ok(item)
     }
 
-    /// Upload by session, in chunks: resumable, memory bounded to one chunk,
+    /// Upload by session, in chunks: resumable, cancellable, memory bounded to one chunk,
     /// with per-chunk stability checks and streaming QuickXorHash.
+    #[allow(clippy::too_many_arguments)]
     async fn upload_session(
         &self,
         create_url: String,
@@ -857,6 +1226,8 @@ impl GraphClient {
         src: &Path,
         mut file: tokio::fs::File,
         initial: FileStamp,
+        cancel: Option<&CancelToken>,
+        on_progress: Option<&(dyn Fn(u64, u64) + Send + Sync)>,
     ) -> Result<RemoteItem> {
         #[derive(Deserialize)]
         struct Session {
@@ -867,7 +1238,7 @@ impl GraphClient {
         verify_unchanged(&file, src, initial).await?;
         let body = serde_json::json!({ "item": { "@microsoft.graph.conflictBehavior": conflict } });
         let resp = self
-            .send(true, || {
+            .send_cancellable(true, cancel, || {
                 let req = self.http.post(&create_url).json(&body);
                 match if_match {
                     Some(etag) => req.header(header::IF_MATCH, etag),
@@ -875,13 +1246,22 @@ impl GraphClient {
                 }
             })
             .await?;
-        let session: Session = serde_json::from_slice(&resp.bytes().await?)?;
+        let session_bytes = run_cancellable(cancel, resp.bytes()).await??;
+        let session: Session = serde_json::from_slice(&session_bytes)?;
 
         let mut offset = 0u64;
         let mut resyncs = 0u32;
         let mut hasher = bd_hash::QuickXor::new();
         let mut hashed_offset = 0u64;
         loop {
+            if cancel.is_some_and(CancelToken::is_cancelled) {
+                let http = self.http.clone();
+                let url = session.upload_url.clone();
+                tokio::spawn(async move {
+                    let _ = http.delete(&url).send().await;
+                });
+                return Err(GraphError::Cancelled);
+            }
             if let Err(e) = verify_unchanged(&file, src, initial).await {
                 let _ = self.http.delete(&session.upload_url).send().await;
                 return Err(e);
@@ -907,9 +1287,16 @@ impl GraphClient {
             let range = format!("bytes {}-{}/{}", offset, offset + want as u64 - 1, size);
             // Zero-copy conversion from Vec into Bytes (halves peak upload RAM).
             let chunk = bytes::Bytes::from(buf);
-            limits::pace(Direction::Upload, want as u64).await;
+            if let Err(e) = run_cancellable(cancel, limits::pace(Direction::Upload, want as u64)).await {
+                let http = self.http.clone();
+                let url = session.upload_url.clone();
+                tokio::spawn(async move {
+                    let _ = http.delete(&url).send().await;
+                });
+                return Err(e);
+            }
             let resp = self
-                .send(false, || {
+                .send_cancellable(false, cancel, || {
                     let req = self
                         .http
                         .put(&session.upload_url)
@@ -927,6 +1314,14 @@ impl GraphClient {
                     resyncs = 0;
                     r
                 }
+                Err(GraphError::Cancelled) => {
+                    let http = self.http.clone();
+                    let url = session.upload_url.clone();
+                    tokio::spawn(async move {
+                        let _ = http.delete(&url).send().await;
+                    });
+                    return Err(GraphError::Cancelled);
+                }
                 Err(e) => {
                     let recoverable = matches!(
                         e,
@@ -935,7 +1330,12 @@ impl GraphClient {
                             | GraphError::Status { status: 416, .. }
                     );
                     if recoverable && resyncs < 4 {
-                        if let Some(next_start) = self.session_next_offset(&session.upload_url).await {
+                        if let Some(next_start) =
+                            run_cancellable(cancel, self.session_next_offset(&session.upload_url))
+                                .await
+                                .ok()
+                                .flatten()
+                        {
                             if next_start < size && (next_start != offset || matches!(e, GraphError::Http(_))) {
                                 resyncs += 1;
                                 if let Err(sync_err) = sync_hasher_to(
@@ -953,6 +1353,9 @@ impl GraphClient {
                                 }
                                 offset = next_start;
                                 bd_activity::progress(&src.to_string_lossy(), offset);
+                                if let Some(cb) = on_progress {
+                                    cb(offset, size);
+                                }
                                 continue;
                             }
                         }
@@ -966,12 +1369,233 @@ impl GraphClient {
             hashed_offset += want as u64;
             offset += want as u64;
             bd_activity::progress(&src.to_string_lossy(), offset);
+            if let Some(cb) = on_progress {
+                cb(offset, size);
+            }
             if offset >= size {
-                let mut item = Self::item_from(resp).await?;
+                let mut item = run_cancellable(cancel, Self::item_from(resp)).await??;
                 fill_missing_hash(&mut item, hasher.finalize_base64());
                 return Ok(item);
             }
         }
+    }
+
+    /// Downloads an item to `dest` with integrity verification, optional cooperative cancellation,
+    /// and byte progress callbacks. Partial files are always deleted on cancellation or error.
+    pub async fn download_cancellable(
+        &self,
+        id: &str,
+        dest: &Path,
+        expected: &DownloadExpectation,
+        cancel: Option<&CancelToken>,
+        on_progress: Option<&(dyn Fn(u64, u64) + Send + Sync)>,
+    ) -> Result<DownloadReceipt> {
+        // Graph answers with a redirect to a pre-authenticated URL; reqwest
+        // follows it without sending the token there. Content goes to disk block by block
+        // while streaming QuickXor in constant memory.
+        let url = format!("{}/content", self.item_url(id));
+        let mut backoff = self.initial_backoff;
+        for attempt in 1..=MAX_ATTEMPTS {
+            if cancel.is_some_and(CancelToken::is_cancelled) {
+                return Err(GraphError::Cancelled);
+            }
+            let mut resp = self
+                .send_cancellable(true, cancel, || {
+                    let req = self.http.get(&url);
+                    match expected.if_match.as_deref() {
+                        Some(etag) if !etag.is_empty() => req.header(header::IF_MATCH, etag),
+                        _ => req,
+                    }
+                })
+                .await?;
+            let content_length = match parse_content_length(resp.headers()) {
+                Ok(cl) => cl,
+                Err(e) => {
+                    if attempt < MAX_ATTEMPTS {
+                        tracing::warn!(attempt, error = %e, "download header invalid, retrying");
+                        bd_activity::waiting(bd_activity::Wait::Network, backoff);
+                        run_cancellable(cancel, tokio::time::sleep(backoff)).await?;
+                        backoff = (backoff * 2).min(MAX_BACKOFF);
+                        continue;
+                    }
+                    return Err(e);
+                }
+            };
+            if let (Some(cl), Some(exp_size)) = (content_length, expected.size) {
+                if cl != exp_size {
+                    let e = GraphError::IntegrityMismatch(format!(
+                        "Content-Length ({cl}) does not match expected file size ({exp_size})"
+                    ));
+                    if attempt < MAX_ATTEMPTS {
+                        tracing::warn!(attempt, error = %e, "download size mismatch, retrying");
+                        bd_activity::waiting(bd_activity::Wait::Network, backoff);
+                        run_cancellable(cancel, tokio::time::sleep(backoff)).await?;
+                        backoff = (backoff * 2).min(MAX_BACKOFF);
+                        continue;
+                    }
+                    return Err(e);
+                }
+            }
+            let total = content_length.or(expected.size).unwrap_or(0);
+            let file = tokio::fs::File::create(dest).await?;
+            let mut writer = BufWriter::with_capacity(DOWNLOAD_WRITE_BUFFER_BYTES, file);
+            let write_res: Result<DownloadReceipt> = async {
+                let mut hasher = bd_hash::QuickXor::new();
+                let mut written = 0u64;
+                loop {
+                    let Some(chunk) = run_cancellable(cancel, resp.chunk()).await?? else {
+                        break;
+                    };
+                    run_cancellable(cancel, writer.write_all(&chunk)).await??;
+                    hasher.update(&chunk);
+                    written = written.saturating_add(chunk.len() as u64);
+                    if let Some(cb) = on_progress {
+                        cb(written, total);
+                    }
+                    run_cancellable(cancel, limits::pace(Direction::Download, chunk.len() as u64)).await?;
+                }
+                if let Some(token) = cancel {
+                    if token.is_cancelled() {
+                        return Err(GraphError::Cancelled);
+                    }
+                    tokio::select! {
+                        biased;
+                        () = token.cancelled() => return Err(GraphError::Cancelled),
+                        res = writer.flush() => res?,
+                    }
+                } else {
+                    writer.flush().await?;
+                }
+                if let Some(cl) = content_length {
+                    if written != cl {
+                        return Err(GraphError::IntegrityMismatch(format!(
+                            "Content-Length mismatch: expected {cl} bytes, received {written}"
+                        )));
+                    }
+                }
+                if let Some(exp_size) = expected.size {
+                    if written != exp_size {
+                        return Err(GraphError::IntegrityMismatch(format!(
+                            "file size mismatch: expected {exp_size} bytes, received {written}"
+                        )));
+                    }
+                }
+                let quick_xor_hash = hasher.finalize_base64();
+                if let Some(exp_hash) = expected.quick_xor_hash.as_deref().filter(|h| !h.is_empty()) {
+                    if quick_xor_hash != exp_hash {
+                        return Err(GraphError::IntegrityMismatch(format!(
+                            "quickXorHash mismatch: expected {exp_hash}, got {quick_xor_hash}"
+                        )));
+                    }
+                }
+                Ok(DownloadReceipt {
+                    bytes: written,
+                    quick_xor_hash,
+                })
+            }
+            .await;
+            match write_res {
+                Ok(receipt) => return Ok(receipt),
+                Err(GraphError::Cancelled) => {
+                    drop(writer);
+                    let _ = tokio::fs::remove_file(dest).await;
+                    return Err(GraphError::Cancelled);
+                }
+                Err(e) => {
+                    drop(writer);
+                    let _ = tokio::fs::remove_file(dest).await;
+                    let retryable = matches!(&e, GraphError::IntegrityMismatch(_))
+                        || matches!(&e, GraphError::Http(err) if {
+                            let is_transient = |r: &reqwest::Error| r.is_body() || r.is_decode() || r.is_timeout();
+                            is_transient(err)
+                                || std::error::Error::source(err)
+                                    .and_then(|s| s.downcast_ref::<reqwest::Error>())
+                                    .is_some_and(is_transient)
+                        });
+                    if retryable && attempt < MAX_ATTEMPTS {
+                        tracing::warn!(attempt, error = %e, "download interrupted or failed integrity check, retrying");
+                        bd_activity::waiting(bd_activity::Wait::Network, backoff);
+                        run_cancellable(cancel, tokio::time::sleep(backoff)).await?;
+                        backoff = (backoff * 2).min(MAX_BACKOFF);
+                        continue;
+                    }
+                    return Err(e);
+                }
+            }
+        }
+        Err(GraphError::Throttled { attempts: MAX_ATTEMPTS })
+    }
+
+    /// Uploads a new file with optional cooperative cancellation and byte progress callbacks.
+    pub async fn upload_new_cancellable(
+        &self,
+        parent_id: &str,
+        name: &str,
+        src: &Path,
+        cancel: Option<&CancelToken>,
+        on_progress: Option<&(dyn Fn(u64, u64) + Send + Sync)>,
+    ) -> Result<RemoteItem> {
+        if cancel.is_some_and(CancelToken::is_cancelled) {
+            return Err(GraphError::Cancelled);
+        }
+        let file = run_cancellable(cancel, tokio::fs::File::open(src)).await??;
+        let initial = stamp_from_file(&file).await?;
+        let base = self.child_url(parent_id, name);
+        if initial.size > 0 && initial.size > self.simple_upload_max {
+            return self
+                .upload_session(
+                    format!("{base}/createUploadSession"),
+                    None,
+                    "fail",
+                    src,
+                    file,
+                    initial,
+                    cancel,
+                    on_progress,
+                )
+                .await;
+        }
+        let url = format!("{base}/content?@microsoft.graph.conflictBehavior=fail");
+        self.upload_simple(&url, None, src, file, initial, cancel, on_progress)
+            .await
+    }
+
+    /// Replaces an existing file's content with optional cooperative cancellation and byte progress callbacks.
+    pub async fn upload_replace_cancellable(
+        &self,
+        id: &str,
+        if_match: &str,
+        src: &Path,
+        cancel: Option<&CancelToken>,
+        on_progress: Option<&(dyn Fn(u64, u64) + Send + Sync)>,
+    ) -> Result<RemoteItem> {
+        self.evict_download_urls_for_item(id);
+        if cancel.is_some_and(CancelToken::is_cancelled) {
+            return Err(GraphError::Cancelled);
+        }
+        if if_match.is_empty() {
+            return Err(GraphError::PreconditionFailed);
+        }
+        let file = run_cancellable(cancel, tokio::fs::File::open(src)).await??;
+        let initial = stamp_from_file(&file).await?;
+        let base = self.item_url(id);
+        if initial.size > 0 && initial.size > self.simple_upload_max {
+            return self
+                .upload_session(
+                    format!("{base}/createUploadSession"),
+                    Some(if_match),
+                    "replace",
+                    src,
+                    file,
+                    initial,
+                    cancel,
+                    on_progress,
+                )
+                .await;
+        }
+        let url = format!("{base}/content");
+        self.upload_simple(&url, Some(if_match), src, file, initial, cancel, on_progress)
+            .await
     }
 }
 
@@ -1327,150 +1951,15 @@ impl RemoteDrive for GraphClient {
         dest: &Path,
         expected: &DownloadExpectation,
     ) -> Result<DownloadReceipt> {
-        // Graph answers with a redirect to a pre-authenticated URL; reqwest
-        // follows it without sending the token there. Content goes to disk block by block
-        // while streaming QuickXor in constant memory.
-        let url = format!("{}/content", self.item_url(id));
-        let mut backoff = self.initial_backoff;
-        for attempt in 1..=MAX_ATTEMPTS {
-            let mut resp = self
-                .send(true, || {
-                    let req = self.http.get(&url);
-                    match expected.if_match.as_deref() {
-                        Some(etag) if !etag.is_empty() => req.header(header::IF_MATCH, etag),
-                        _ => req,
-                    }
-                })
-                .await?;
-            let content_length = match parse_content_length(resp.headers()) {
-                Ok(cl) => cl,
-                Err(e) => {
-                    if attempt < MAX_ATTEMPTS {
-                        tracing::warn!(attempt, error = %e, "download header invalid, retrying");
-                        bd_activity::waiting(bd_activity::Wait::Network, backoff);
-                        tokio::time::sleep(backoff).await;
-                        backoff = (backoff * 2).min(MAX_BACKOFF);
-                        continue;
-                    }
-                    return Err(e);
-                }
-            };
-            if let (Some(cl), Some(exp_size)) = (content_length, expected.size) {
-                if cl != exp_size {
-                    let e = GraphError::IntegrityMismatch(format!(
-                        "Content-Length ({cl}) does not match expected file size ({exp_size})"
-                    ));
-                    if attempt < MAX_ATTEMPTS {
-                        tracing::warn!(attempt, error = %e, "download size mismatch, retrying");
-                        bd_activity::waiting(bd_activity::Wait::Network, backoff);
-                        tokio::time::sleep(backoff).await;
-                        backoff = (backoff * 2).min(MAX_BACKOFF);
-                        continue;
-                    }
-                    return Err(e);
-                }
-            }
-            let file = tokio::fs::File::create(dest).await?;
-            let mut writer = BufWriter::with_capacity(DOWNLOAD_WRITE_BUFFER_BYTES, file);
-            let write_res: Result<DownloadReceipt> = async {
-                let mut hasher = bd_hash::QuickXor::new();
-                let mut written = 0u64;
-                while let Some(chunk) = resp.chunk().await? {
-                    writer.write_all(&chunk).await?;
-                    hasher.update(&chunk);
-                    written = written.saturating_add(chunk.len() as u64);
-                    limits::pace(Direction::Download, chunk.len() as u64).await;
-                }
-                writer.flush().await?;
-                if let Some(cl) = content_length {
-                    if written != cl {
-                        return Err(GraphError::IntegrityMismatch(format!(
-                            "Content-Length mismatch: expected {cl} bytes, received {written}"
-                        )));
-                    }
-                }
-                if let Some(exp_size) = expected.size {
-                    if written != exp_size {
-                        return Err(GraphError::IntegrityMismatch(format!(
-                            "file size mismatch: expected {exp_size} bytes, received {written}"
-                        )));
-                    }
-                }
-                let quick_xor_hash = hasher.finalize_base64();
-                if let Some(exp_hash) = expected.quick_xor_hash.as_deref().filter(|h| !h.is_empty()) {
-                    if quick_xor_hash != exp_hash {
-                        return Err(GraphError::IntegrityMismatch(format!(
-                            "quickXorHash mismatch: expected {exp_hash}, got {quick_xor_hash}"
-                        )));
-                    }
-                }
-                Ok(DownloadReceipt {
-                    bytes: written,
-                    quick_xor_hash,
-                })
-            }
-            .await;
-            match write_res {
-                Ok(receipt) => return Ok(receipt),
-                Err(e) => {
-                    drop(writer);
-                    let _ = tokio::fs::remove_file(dest).await;
-                    let retryable = matches!(&e, GraphError::IntegrityMismatch(_))
-                        || matches!(&e, GraphError::Http(err) if {
-                            let is_transient = |r: &reqwest::Error| r.is_body() || r.is_decode() || r.is_timeout();
-                            is_transient(err)
-                                || std::error::Error::source(err)
-                                    .and_then(|s| s.downcast_ref::<reqwest::Error>())
-                                    .is_some_and(is_transient)
-                        });
-                    if retryable && attempt < MAX_ATTEMPTS {
-                        tracing::warn!(attempt, error = %e, "download interrupted or failed integrity check, retrying");
-                        bd_activity::waiting(bd_activity::Wait::Network, backoff);
-                        tokio::time::sleep(backoff).await;
-                        backoff = (backoff * 2).min(MAX_BACKOFF);
-                        continue;
-                    }
-                    return Err(e);
-                }
-            }
-        }
-        Err(GraphError::Throttled { attempts: MAX_ATTEMPTS })
+        self.download_cancellable(id, dest, expected, None, None).await
     }
 
     async fn upload_new(&mut self, parent_id: &str, name: &str, src: &Path) -> Result<RemoteItem> {
-        let file = tokio::fs::File::open(src).await?;
-        let initial = stamp_from_file(&file).await?;
-        let base = self.child_url(parent_id, name);
-        if initial.size > 0 && initial.size > self.simple_upload_max {
-            return self
-                .upload_session(format!("{base}/createUploadSession"), None, "fail", src, file, initial)
-                .await;
-        }
-        let url = format!("{base}/content?@microsoft.graph.conflictBehavior=fail");
-        self.upload_simple(&url, None, src, file, initial).await
+        self.upload_new_cancellable(parent_id, name, src, None, None).await
     }
 
     async fn upload_replace(&mut self, id: &str, if_match: &str, src: &Path) -> Result<RemoteItem> {
-        if if_match.is_empty() {
-            return Err(GraphError::PreconditionFailed);
-        }
-        let file = tokio::fs::File::open(src).await?;
-        let initial = stamp_from_file(&file).await?;
-        let base = self.item_url(id);
-        if initial.size > 0 && initial.size > self.simple_upload_max {
-            return self
-                .upload_session(
-                    format!("{base}/createUploadSession"),
-                    Some(if_match),
-                    "replace",
-                    src,
-                    file,
-                    initial,
-                )
-                .await;
-        }
-        let url = format!("{base}/content");
-        self.upload_simple(&url, Some(if_match), src, file, initial).await
+        self.upload_replace_cancellable(id, if_match, src, None, None).await
     }
 
     async fn create_folder(&mut self, parent_id: &str, name: &str) -> Result<RemoteItem> {
@@ -1491,6 +1980,7 @@ impl RemoteDrive for GraphClient {
         new_name: &str,
         if_match: Option<&str>,
     ) -> Result<RemoteItem> {
+        self.evict_download_urls_for_item(id);
         let url = self.item_url(id);
         let body = serde_json::json!({
             "name": new_name,
@@ -1511,6 +2001,7 @@ impl RemoteDrive for GraphClient {
     }
 
     async fn delete(&mut self, id: &str, if_match: Option<&str>) -> Result<()> {
+        self.evict_download_urls_for_item(id);
         let url = self.item_url(id);
         self.send(true, || {
             let req = self.http.delete(&url);
@@ -1532,6 +2023,83 @@ impl RemoteDrive for GraphClient {
         let body = self.get(&url).await?;
         let v: serde_json::Value = serde_json::from_slice(&body)?;
         Ok(v["value"].as_array().is_some_and(|arr| !arr.is_empty()))
+    }
+
+    async fn download_from_drive(
+        &mut self,
+        remote_drive_id: &str,
+        remote_item_id: &str,
+        dest: &Path,
+        expected: &DownloadExpectation,
+    ) -> Result<DownloadReceipt> {
+        let mut target = self.clone().for_drive(remote_drive_id);
+        target.download(remote_item_id, dest, expected).await
+    }
+
+    async fn upload_new_in_drive(
+        &mut self,
+        remote_drive_id: &str,
+        parent_item_id: &str,
+        name: &str,
+        src: &Path,
+    ) -> Result<RemoteItem> {
+        let mut target = self.clone().for_drive(remote_drive_id);
+        target.upload_new(parent_item_id, name, src).await
+    }
+
+    async fn upload_replace_in_drive(
+        &mut self,
+        remote_drive_id: &str,
+        remote_item_id: &str,
+        if_match: &str,
+        src: &Path,
+    ) -> Result<RemoteItem> {
+        let mut target = self.clone().for_drive(remote_drive_id);
+        target.upload_replace(remote_item_id, if_match, src).await
+    }
+
+    async fn create_folder_in_drive(
+        &mut self,
+        remote_drive_id: &str,
+        parent_item_id: &str,
+        name: &str,
+    ) -> Result<RemoteItem> {
+        let mut target = self.clone().for_drive(remote_drive_id);
+        target.create_folder(parent_item_id, name).await
+    }
+
+    async fn move_item_in_drive(
+        &mut self,
+        remote_drive_id: &str,
+        remote_item_id: &str,
+        new_parent_item_id: &str,
+        new_name: &str,
+        if_match: Option<&str>,
+    ) -> Result<RemoteItem> {
+        let mut target = self.clone().for_drive(remote_drive_id);
+        target
+            .move_item(remote_item_id, new_parent_item_id, new_name, if_match)
+            .await
+    }
+
+    async fn delete_in_drive(
+        &mut self,
+        remote_drive_id: &str,
+        remote_item_id: &str,
+        if_match: Option<&str>,
+    ) -> Result<()> {
+        let mut target = self.clone().for_drive(remote_drive_id);
+        target.delete(remote_item_id, if_match).await
+    }
+
+    async fn get_item_in_drive(&mut self, remote_drive_id: &str, remote_item_id: &str) -> Result<RemoteItem> {
+        let target = self.clone().for_drive(remote_drive_id);
+        GraphClient::get_item(&target, remote_item_id).await
+    }
+
+    async fn has_children_in_drive(&mut self, remote_drive_id: &str, remote_item_id: &str) -> Result<bool> {
+        let mut target = self.clone().for_drive(remote_drive_id);
+        target.has_children(remote_item_id).await
     }
 }
 
@@ -1559,6 +2127,190 @@ impl DeltaSource for GraphClient {
         };
         let body = self.get(url).await?;
         Ok(parse_delta_page(&body)?)
+    }
+
+    async fn item_delta_page(
+        &mut self,
+        remote_drive_id: &str,
+        remote_item_id: &str,
+        link: Option<&str>,
+    ) -> Result<DeltaPage> {
+        let target = self.clone().for_drive(remote_drive_id);
+        GraphClient::item_delta_page(&target, remote_item_id, link).await
+    }
+
+    async fn list_children_page(
+        &mut self,
+        remote_drive_id: &str,
+        remote_item_id: &str,
+        next_link: Option<&str>,
+    ) -> Result<(Vec<RemoteItem>, Option<String>)> {
+        let target = self.clone().for_drive(remote_drive_id);
+        GraphClient::list_children_page(&target, remote_item_id, next_link).await
+    }
+
+    async fn shared_with_me(&mut self) -> Result<Vec<RemoteItem>> {
+        GraphClient::shared_with_me(self).await
+    }
+}
+
+/// Metadata returned when resolving a SharePoint document library drive by URL or name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedLibraryDrive {
+    pub drive_id: String,
+    pub list_id: Option<String>,
+    pub title: String,
+    pub web_url: String,
+}
+
+/// Breaks a SharePoint URL (e.g. `https://contoso.sharepoint.com/sites/Eng/Shared%20Documents`)
+/// into candidate `(host, site_relative_path, trailing_library_hint)` tuples, most-specific first.
+fn sharepoint_site_candidates(raw_url: &str) -> Option<Vec<(String, String, Option<String>)>> {
+    let url = reqwest::Url::parse(raw_url.trim()).ok()?;
+    if url.scheme() != "https" {
+        return None;
+    }
+    let host = url.host_str()?.to_lowercase();
+    let segments: Vec<String> = url
+        .path_segments()
+        .into_iter()
+        .flatten()
+        .filter(|s| !s.is_empty())
+        .map(|s| percent_encoding::percent_decode_str(s).decode_utf8_lossy().into_owned())
+        .collect();
+    let mut out = Vec::new();
+    if segments.is_empty() {
+        out.push((host, String::new(), None));
+        return Some(out);
+    }
+    // If URL looks like /sites/<Site>/<Library...>, try /sites/<Site> first with <Library> as hint,
+    // then the full path in case of a subsite, and finally root site.
+    if segments.len() >= 3
+        && (segments[0].eq_ignore_ascii_case("sites") || segments[0].eq_ignore_ascii_case("teams"))
+    {
+        let site_path = format!("{}/{}", segments[0], segments[1]);
+        let lib_hint = segments[2].clone();
+        out.push((host.clone(), site_path, Some(lib_hint)));
+    }
+    if segments.len() >= 2 {
+        let parent_path = segments[..segments.len() - 1].join("/");
+        let tail = segments.last().cloned();
+        if !out.iter().any(|(_, p, _)| p == &parent_path) {
+            out.push((host.clone(), parent_path, tail));
+        }
+    }
+    let full_path = segments.join("/");
+    if !out.iter().any(|(_, p, _)| p == &full_path) {
+        out.push((host.clone(), full_path, None));
+    }
+    if !out.iter().any(|(_, p, _)| p.is_empty()) {
+        out.push((host, String::new(), segments.first().cloned()));
+    }
+    Some(out)
+}
+
+fn format_library_title(site_title: &str, drive_name: &str) -> String {
+    match (site_title.trim().is_empty(), drive_name.trim().is_empty()) {
+        (false, false) => format!("{} - {}", site_title.trim(), drive_name.trim()),
+        (false, true) => site_title.trim().to_owned(),
+        (true, false) => drive_name.trim().to_owned(),
+        (true, true) => "SharePoint".to_owned(),
+    }
+}
+
+fn select_library_drive(
+    drives_json: &serde_json::Value,
+    target_url: Option<&str>,
+    site_title: &str,
+    library_hint: Option<&str>,
+) -> Option<ResolvedLibraryDrive> {
+    let drives: Vec<&serde_json::Value> = drives_json["value"]
+        .as_array()?
+        .iter()
+        .filter(|d| d["id"].as_str().is_some_and(|id| !id.is_empty()))
+        .collect();
+    if drives.is_empty() {
+        return None;
+    }
+    let normalize_url = |u: &str| {
+        percent_encoding::percent_decode_str(u.trim().trim_end_matches('/'))
+            .decode_utf8_lossy()
+            .to_lowercase()
+    };
+    let to_resolved = |d: &serde_json::Value| -> Option<ResolvedLibraryDrive> {
+        let drive_id = d["id"].as_str()?.to_owned();
+        let name = d["name"].as_str().unwrap_or_default();
+        let web_url = d["webUrl"].as_str().unwrap_or_default().trim_end_matches('/').to_owned();
+        let list_id = d["sharePointIds"]["listId"]
+            .as_str()
+            .map(|s| s.trim_matches(|c| c == '{' || c == '}').to_lowercase())
+            .filter(|s| !s.is_empty());
+        Some(ResolvedLibraryDrive {
+            drive_id,
+            list_id,
+            title: format_library_title(site_title, name),
+            web_url,
+        })
+    };
+
+    // 1. Exact or prefix URL match.
+    if let Some(target) = target_url.map(normalize_url).filter(|u| !u.is_empty()) {
+        if let Some(matched) = drives.iter().find(|d| {
+            d["webUrl"].as_str().map(normalize_url).is_some_and(|u| {
+                !u.is_empty() && (u == target || target.starts_with(&format!("{u}/")) || u.starts_with(&format!("{target}/")))
+            })
+        }) {
+            return to_resolved(matched);
+        }
+    }
+
+    // 2. Library title / URL segment hint match.
+    if let Some(hint) = library_hint.map(str::trim).filter(|h| !h.is_empty()) {
+        let hint_lower = hint.to_lowercase();
+        let is_default_docs = matches!(
+            hint_lower.as_str(),
+            "shared documents" | "documents" | "documents partages" | "documents partagés"
+        );
+        if let Some(matched) = drives.iter().find(|d| {
+            let name = d["name"].as_str().unwrap_or_default().trim();
+            let last_seg = d["webUrl"]
+                .as_str()
+                .and_then(|u| u.trim_end_matches('/').rsplit('/').next())
+                .map(|s| percent_encoding::percent_decode_str(s).decode_utf8_lossy().into_owned())
+                .unwrap_or_default();
+            name.eq_ignore_ascii_case(hint)
+                || last_seg.eq_ignore_ascii_case(hint)
+                || (is_default_docs
+                    && (last_seg.eq_ignore_ascii_case("Shared Documents")
+                        || name.eq_ignore_ascii_case("Documents")))
+        }) {
+            return to_resolved(matched);
+        }
+    }
+
+    // 3. Unambiguous single document library fallback.
+    let doc_libs: Vec<_> = drives
+        .iter()
+        .copied()
+        .filter(|d| d["driveType"].as_str().is_none_or(|t| t == "documentLibrary"))
+        .collect();
+    if doc_libs.len() == 1 {
+        return to_resolved(doc_libs[0]);
+    }
+    if drives.len() == 1 {
+        return to_resolved(drives[0]);
+    }
+    None
+}
+
+#[async_trait]
+impl PushSubscriptionSource for GraphClient {
+    async fn socket_io_subscription(&self) -> Result<Option<SocketIoSubscription>> {
+        GraphClient::socket_io_subscription(self).await.map(Some)
+    }
+
+    fn throttle_remaining(&self) -> Option<Duration> {
+        GraphClient::throttle_remaining(self)
     }
 }
 
@@ -1648,6 +2400,175 @@ mod tests {
     fn item_web_actions_errors_without_web_url() {
         let v = serde_json::json!({ "id": "ABC123" });
         assert!(parse_item_web_actions(&v).is_err());
+    }
+
+    #[tokio::test]
+    async fn cached_range_read_bypasses_graph_limiter() {
+        use bd_auth::StaticToken;
+        use wiremock::matchers::{header, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let graph = MockServer::start().await;
+        let cdn = MockServer::start().await;
+        let storage_url = format!("{}/storage/blob-1", cdn.uri());
+
+        Mock::given(method("GET"))
+            .and(path("/me/drive/items/ITEM1/content"))
+            .and(header("authorization", "Bearer secret-token"))
+            .respond_with(ResponseTemplate::new(302).insert_header("Location", storage_url))
+            .expect(1)
+            .mount(&graph)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/storage/blob-1"))
+            .and(header("range", "bytes=0-3"))
+            .and(header("if-match", "etag-v1"))
+            .respond_with(
+                ResponseTemplate::new(206)
+                    .insert_header("Content-Range", "bytes 0-3/8")
+                    .set_body_bytes(b"abcd".to_vec()),
+            )
+            .expect(1)
+            .mount(&cdn)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/storage/blob-1"))
+            .and(header("range", "bytes=4-7"))
+            .and(header("if-match", "etag-v1"))
+            .respond_with(
+                ResponseTemplate::new(206)
+                    .insert_header("Content-Range", "bytes 4-7/8")
+                    .set_body_bytes(b"efgh".to_vec()),
+            )
+            .expect(1)
+            .mount(&cdn)
+            .await;
+
+        let client = GraphClient::with_base(Arc::new(StaticToken("secret-token".into())), &graph.uri()).unwrap();
+
+        let first = client
+            .download_range_matching("ITEM1", 0, 4, Some("etag-v1"))
+            .await
+            .unwrap();
+        assert_eq!(first, b"abcd");
+
+        // Exhaust all Graph API concurrency permits: cached storage range reads must still proceed.
+        let _held = client
+            .limiter
+            .acquire_many(MAX_CONCURRENT_REQUESTS as u32)
+            .await
+            .unwrap();
+        let second = tokio::time::timeout(
+            Duration::from_secs(2),
+            client.download_range_matching("ITEM1", 4, 4, Some("etag-v1")),
+        )
+        .await
+        .expect("cached range read must not block on Graph API limiter")
+        .unwrap();
+        assert_eq!(second, b"efgh");
+
+        // Verify Bearer auth was never sent to the pre-authenticated storage URL.
+        let leaked = cdn
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .any(|r| r.headers.contains_key("authorization"));
+        assert!(!leaked, "Bearer token must never be sent to pre-authenticated storage URL");
+    }
+
+    #[tokio::test]
+    async fn download_ranges_matching_pipelines_chunks_in_order() {
+        use bd_auth::StaticToken;
+        use wiremock::matchers::{header, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let graph = MockServer::start().await;
+        let cdn = MockServer::start().await;
+        let storage_url = format!("{}/storage/big", cdn.uri());
+        Mock::given(method("GET"))
+            .and(path("/me/drive/items/BIG/content"))
+            .respond_with(ResponseTemplate::new(302).insert_header("Location", storage_url))
+            .expect(1)
+            .mount(&graph)
+            .await;
+
+        for (i, (start, end, body)) in [
+            (0u64, 3u64, b"0000"),
+            (4, 7, b"1111"),
+            (8, 11, b"2222"),
+            (12, 15, b"3333"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            Mock::given(method("GET"))
+                .and(path("/storage/big"))
+                .and(header("range", format!("bytes={start}-{end}").as_str()))
+                .respond_with(
+                    ResponseTemplate::new(206)
+                        .insert_header("Content-Range", format!("bytes {start}-{end}/16").as_str())
+                        .set_body_bytes(body.to_vec())
+                        .set_delay(Duration::from_millis((4 - i as u64) * 15)),
+                )
+                .expect(1)
+                .mount(&cdn)
+                .await;
+        }
+
+        let client = GraphClient::with_base(Arc::new(StaticToken("tok".into())), &graph.uri()).unwrap();
+        let chunks = client
+            .download_ranges_matching("BIG", &[(0, 4), (4, 4), (8, 4), (12, 4)], Some("ebig"), 4)
+            .await
+            .unwrap();
+        assert_eq!(
+            chunks,
+            vec![b"0000".to_vec(), b"1111".to_vec(), b"2222".to_vec(), b"3333".to_vec()]
+        );
+    }
+
+    #[test]
+    fn sharepoint_site_candidates_splits_site_and_library() {
+        let cands = sharepoint_site_candidates("https://contoso.sharepoint.com/sites/Engineering/Shared%20Documents").unwrap();
+        assert_eq!(cands[0], ("contoso.sharepoint.com".into(), "sites/Engineering".into(), Some("Shared Documents".into())));
+    }
+
+    #[test]
+    fn select_library_drive_matches_by_url_and_hint() {
+        let drives = serde_json::json!({
+            "value": [
+                {
+                    "id": "b!drive-docs",
+                    "name": "Documents",
+                    "driveType": "documentLibrary",
+                    "webUrl": "https://contoso.sharepoint.com/sites/Eng/Shared%20Documents",
+                    "sharePointIds": { "listId": "{11111111-2222-3333-4444-555555555555}" }
+                },
+                {
+                    "id": "b!drive-specs",
+                    "name": "Specs",
+                    "driveType": "documentLibrary",
+                    "webUrl": "https://contoso.sharepoint.com/sites/Eng/Specs",
+                    "sharePointIds": { "listId": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee" }
+                }
+            ]
+        });
+        let by_url = select_library_drive(
+            &drives,
+            Some("https://contoso.sharepoint.com/sites/Eng/Specs"),
+            "Engineering",
+            None,
+        )
+        .unwrap();
+        assert_eq!(by_url.drive_id, "b!drive-specs");
+        assert_eq!(by_url.list_id.as_deref(), Some("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"));
+        assert_eq!(by_url.title, "Engineering - Specs");
+
+        let by_hint = select_library_drive(&drives, None, "Engineering", Some("Shared Documents")).unwrap();
+        assert_eq!(by_hint.drive_id, "b!drive-docs");
+        assert_eq!(by_hint.list_id.as_deref(), Some("11111111-2222-3333-4444-555555555555"));
     }
 
     #[test]
@@ -1751,14 +2672,16 @@ mod tests {
             .unwrap()
             .with_upload_limits(64, 32);
         let url = format!("{}/me/drive/items/P:/growing.bin:/content", server.uri());
-        let err = client.upload_simple(&url, None, &src, file, initial).await.unwrap_err();
+        let err = client
+            .upload_simple(&url, None, &src, file, initial, None, None)
+            .await
+            .unwrap_err();
         assert!(matches!(err, GraphError::LocalFileChanged), "got {err:?}");
         assert!(
             server.received_requests().await.unwrap().is_empty(),
             "no HTTP request (and no 413) should be sent when file grows past simple_upload_max"
         );
     }
-
 
     #[test]
     fn item_web_actions_rejects_non_https_and_hostless_web_urls() {
