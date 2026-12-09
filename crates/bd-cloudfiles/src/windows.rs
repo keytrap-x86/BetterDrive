@@ -2599,6 +2599,7 @@ impl Filter {
         if let Some(parent) = path.parent() {
             let conflict_path = parent.join(&conflict.name);
             if std::fs::symlink_metadata(&conflict_path).is_err() {
+                let _dir_guard = WritableDirGuard::acquire(parent);
                 match placeholder(conflict).create(parent) {
                     Ok(_) => apply_item_permissions(&conflict_path, conflict, self),
                     Err(e) => {

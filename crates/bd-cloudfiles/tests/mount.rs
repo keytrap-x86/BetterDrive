@@ -651,10 +651,22 @@ finally { $f.Dispose() }
         // Concurrent remote + local edit resolves via conflict copy:
         // original placeholder aligns back to server (in-sync), conflict copy
         // appears alongside it, and `refresh()` reports `skipped == 0`.
-        let (ok, text) = act(&format!(
-            "[IO.File]::WriteAllText({}, 'local conflict edit')",
-            at("Papers\\local.txt")
-        ));
+        // Edit in-place with FileMode::Open (not CREATE_ALWAYS / WriteAllText)
+        // so Windows preserves the Cloud Files placeholder mark holding "v1".
+        let (ok, text) = act(
+            r#"
+$p = Join-Path $env:BD_ROOT 'Papers\local.txt'
+$bytes = [Text.Encoding]::UTF8.GetBytes('local conflict edit')
+$f = [IO.File]::Open($p, [IO.FileMode]::Open, [IO.FileAccess]::Write)
+try {
+    $f.Write($bytes, 0, $bytes.Length)
+    $f.SetLength($bytes.Length)
+    $f.Flush()
+} finally {
+    $f.Dispose()
+}
+"#,
+        );
         assert!(ok, "writing conflicting local edit failed: {text}");
         {
             let mut children = source.children.lock().unwrap();
@@ -673,21 +685,55 @@ finally { $f.Dispose() }
         }
         std::thread::sleep(bd_cloudfiles::SETTLE + std::time::Duration::from_millis(400));
         let sent = mounted.send_local_changes();
-        assert_eq!(sent.replaced, 1, "expected resolved conflict to count as replaced: {sent:?}");
+        assert_eq!(
+            sent.replaced, 1,
+            "expected resolved conflict to count as replaced: {sent:?}; notes: {:?}",
+            mounted.take_notes()
+        );
         assert_eq!(sent.refused, 0, "resolved conflict must not be refused: {sent:?}");
+        assert!(
+            source
+                .log
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|l| l == "conflict f-local.txt -> local (conflict PC).txt"),
+            "expected ReplaceOutcome::Conflicted path to run; log: {:?}",
+            source.log.lock().unwrap()
+        );
         assert!(
             bd_cloudfiles::is_placeholder_in_sync(&local_path),
             "conflicted placeholder must be marked in-sync after conflict copy upload"
         );
+        let attrs = std::fs::symlink_metadata(&local_path).unwrap().file_attributes();
+        assert_ne!(
+            attrs & FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS,
+            0,
+            "conflicted unpinned placeholder should be dehydrated back to server version"
+        );
         let conflict_path = root.join("Papers").join("local (conflict PC).txt");
         assert!(
             conflict_path.exists(),
-            "conflict copy placeholder should appear alongside original"
+            "conflict copy placeholder should appear alongside original; notes: {:?}",
+            mounted.take_notes()
         );
         let refreshed = mounted.refresh().expect("refresh after conflict");
         assert_eq!(
             refreshed.skipped, 0,
             "reconcile must not skip resolved conflict placeholder: {refreshed:?}"
+        );
+        let (ok, text) = act(&format!("[IO.File]::ReadAllText({})", at("Papers\\local.txt")));
+        assert!(
+            ok && text.trim() == "server winning bytes",
+            "original file should hydrate to server winning bytes: {text:?}"
+        );
+        let (ok, text) = act(&format!(
+            "[IO.File]::ReadAllText({})",
+            at("Papers\\local (conflict PC).txt")
+        ));
+        assert!(
+            ok && text.trim() == "local conflict edit",
+            "conflict copy should hydrate to local conflict edit: {text:?}"
         );
     }
 
