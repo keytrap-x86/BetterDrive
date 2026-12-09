@@ -861,6 +861,7 @@ impl AppState {
                     .background_spawn(async move {
                         let ap = if poll_activity {
                             let snap = if window_open {
+                                bd_activity::reload();
                                 bd_activity::snapshot()
                             } else {
                                 bd_activity::live_snapshot()
@@ -1235,6 +1236,7 @@ impl AppState {
         cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
             let (activity, log_seq, logs) = cx
                 .background_spawn(async move {
+                    bd_activity::reload();
                     (bd_activity::snapshot(), bd_activity::log_seq(), bd_activity::logs())
                 })
                 .await;
