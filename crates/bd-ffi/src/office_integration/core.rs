@@ -289,7 +289,7 @@ fn drive_remote_id_from_store(store: &Store, drive_id: i64) -> Option<String> {
 
 /// Normalizes a Personal OneDrive CID to lowercase hex, zero-padding short hex CIDs
 /// (1–15 hex chars when Graph omits leading zeros) to the 16-char form expected by `d.docs.live.net`.
-fn normalize_personal_cid(raw: &str) -> String {
+pub fn normalize_personal_cid(raw: &str) -> String {
     let trimmed = raw.trim().to_ascii_lowercase();
     if !trimmed.is_empty() && trimmed.len() < 16 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
         format!("{trimmed:0>16}")
@@ -435,8 +435,22 @@ pub fn file_guid_bytes(id: &str) -> [u8; 16] {
 /// Extracts the signed-in Microsoft Entra ID `oid` (user GUID) from the cached
 /// OAuth JWT `access_token` in `token.json` (zero network I/O, no OneDrive dependency).
 pub fn extract_jwt_oid_for_data_dir(data_dir: &Path, lib: Option<&crate::library::Library>) -> Option<String> {
-    if let Some(oid) = extract_jwt_oid_from_dir(data_dir) {
-        return Some(oid);
+    extract_jwt_claim_for_data_dir(data_dir, lib, "oid")
+}
+
+/// Extracts the signed-in Microsoft Entra ID `tid` (tenant GUID) from the cached
+/// OAuth JWT `access_token` in `token.json` (zero network I/O, no OneDrive dependency).
+pub fn extract_jwt_tid_for_data_dir(data_dir: &Path, lib: Option<&crate::library::Library>) -> Option<String> {
+    extract_jwt_claim_for_data_dir(data_dir, lib, "tid")
+}
+
+fn extract_jwt_claim_for_data_dir(
+    data_dir: &Path,
+    lib: Option<&crate::library::Library>,
+    claim: &str,
+) -> Option<String> {
+    if let Some(value) = extract_jwt_claim_from_dir(data_dir, claim) {
+        return Some(value);
     }
     // SharePoint libraries live under `<root>/accounts/<N>` and share the token of their
     // parent account profile (`account_profile = Some(1)` → `<root>`, `Some(k)` → `<root>/accounts/<k>`).
@@ -451,34 +465,43 @@ pub fn extract_jwt_oid_for_data_dir(data_dir: &Path, lib: Option<&crate::library
                 } else {
                     parent.join(profile.to_string())
                 };
-                if let Some(oid) = extract_jwt_oid_from_dir(&owner_dir) {
-                    return Some(oid);
+                if let Some(value) = extract_jwt_claim_from_dir(&owner_dir, claim) {
+                    return Some(value);
                 }
             }
-            if let Some(oid) = extract_jwt_oid_from_dir(root) {
-                return Some(oid);
+            if let Some(value) = extract_jwt_claim_from_dir(root, claim) {
+                return Some(value);
             }
         }
     }
     None
 }
 
-fn extract_jwt_oid_from_dir(dir: &Path) -> Option<String> {
+fn extract_jwt_claim_from_dir(dir: &Path, claim: &str) -> Option<String> {
     let bytes = std::fs::read(dir.join("token.json")).ok()?;
     let val: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
     let token = val["access_token"].as_str()?;
-    extract_jwt_oid(token)
+    extract_jwt_claim(token, claim)
 }
 
 /// Decodes the unverified payload of a JWT and returns its lowercase `"oid"` claim if present.
 pub fn extract_jwt_oid(jwt: &str) -> Option<String> {
+    extract_jwt_claim(jwt, "oid")
+}
+
+/// Decodes the unverified payload of a JWT and returns its lowercase `"tid"` claim if present.
+pub fn extract_jwt_tid(jwt: &str) -> Option<String> {
+    extract_jwt_claim(jwt, "tid")
+}
+
+fn extract_jwt_claim(jwt: &str, claim: &str) -> Option<String> {
     let payload_b64 = jwt.split('.').nth(1)?;
     let decoded = base64::engine::general_purpose::URL_SAFE_NO_PAD
         .decode(payload_b64)
         .or_else(|_| base64::engine::general_purpose::URL_SAFE.decode(payload_b64))
         .ok()?;
     let claims: serde_json::Value = serde_json::from_slice(&decoded).ok()?;
-    claims["oid"]
+    claims[claim]
         .as_str()
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -1266,6 +1289,8 @@ mod tests {
                         package: false,
                         shared: false,
                         checked_out_by: None,
+                        remote_drive_id: None,
+                        remote_item_id: None,
                     }),
                     RemoteChange::Upsert(RemoteItem {
                         id: "BUREAU".into(),
@@ -1280,6 +1305,8 @@ mod tests {
                         package: false,
                         shared: false,
                         checked_out_by: None,
+                        remote_drive_id: None,
+                        remote_item_id: None,
                     }),
                     RemoteChange::Upsert(RemoteItem {
                         id: "CONGES".into(),
@@ -1294,6 +1321,8 @@ mod tests {
                         package: false,
                         shared: false,
                         checked_out_by: None,
+                        remote_drive_id: None,
+                        remote_item_id: None,
                     }),
                     RemoteChange::Upsert(RemoteItem {
                         id: "FILE1".into(),
@@ -1308,6 +1337,8 @@ mod tests {
                         package: false,
                         shared: false,
                         checked_out_by: None,
+                        remote_drive_id: None,
+                        remote_item_id: None,
                     }),
                 ],
                 None,
@@ -1546,13 +1577,18 @@ mod tests {
         );
         assert_eq!(extract_etag_version(None), 1);
 
-        // JWT `oid` extraction for Business CID (zero network / zero OneDrive dependency).
-        let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD
-            .encode(r#"{"oid":"88203CE3-4A08-4099-8D14-79D9FF58D50C","upn":"alice@contoso.com"}"#);
+        // JWT `oid` and `tid` extraction (zero network / zero OneDrive dependency).
+        let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(
+            r#"{"oid":"88203CE3-4A08-4099-8D14-79D9FF58D50C","tid":"72F988BF-86F1-41AF-91AB-2D7CD011DB47","upn":"alice@contoso.com"}"#,
+        );
         let fake_jwt = format!("eyJhbGciOiJSUzI1NiJ9.{payload}.sig");
         assert_eq!(
             extract_jwt_oid(&fake_jwt).as_deref(),
             Some("88203ce3-4a08-4099-8d14-79d9ff58d50c")
+        );
+        assert_eq!(
+            extract_jwt_tid(&fake_jwt).as_deref(),
+            Some("72f988bf-86f1-41af-91ab-2d7cd011db47")
         );
     }
 }

@@ -111,3 +111,6 @@ Filename: "{app}\BetterDrive.exe"; Parameters: "--release-links"; Flags: runhidd
 ; Removes the folders' registrations with Windows (primary and any extra accounts).
 ; Files already downloaded stay as ordinary files; nothing changes on OneDrive.
 Filename: "{app}\betterdrive-cli.exe"; Parameters: "unmount --all"; Flags: runhidden; RunOnceId: "Unmount"
+; Reverts any active in-place OneDrive takeovers, restores migrated Known Folders,
+; and restores OneDrive if BetterDrive stopped it.
+Filename: "{app}\BetterDrive.exe"; Parameters: "--restore-on-uninstall"; Flags: runhidden; RunOnceId: "RestoreOnUninstall"

@@ -101,7 +101,60 @@ pub fn read_mark_locked(mark: &[u8]) -> bool {
     mark_flags(mark).contains('l')
 }
 
-/// What `Mount::send_local_changes` sent to the source.
+/// Callback invoked when local changes are detected so the mount engine
+/// can wake up immediately without polling or triggering remote folder walks.
+pub type Wakeup = std::sync::Arc<dyn Fn() + Send + Sync>;
+
+/// Explicit error classification returned by [`Source`] write and check operations
+/// so concurrent upload workers never mix thread-local error codes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SourceError {
+    /// Machine-readable classification code (e.g. `"network"`, `"read_only"`, `"access_denied"`).
+    pub code: &'static str,
+    /// Human-readable reason for logs and refusal notices.
+    pub message: String,
+    /// True when the error is transient (no network, expired sign-in, busy store)
+    /// and worth retrying later rather than refusing permanently.
+    pub passing: bool,
+}
+
+impl SourceError {
+    pub fn new(code: &'static str, message: impl Into<String>, passing: bool) -> Self {
+        Self {
+            code,
+            message: message.into(),
+            passing,
+        }
+    }
+
+    pub fn refused(message: impl Into<String>) -> Self {
+        Self::new("rejected", message, false)
+    }
+
+    pub fn passing(message: impl Into<String>) -> Self {
+        Self::new("network", message, true)
+    }
+}
+
+impl std::fmt::Display for SourceError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for SourceError {}
+
+/// Result of replacing a file's content in the source.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReplaceOutcome {
+    /// The local bytes replaced the remote file cleanly.
+    Replaced(Entry),
+    /// A version conflict was resolved by keeping the server's version under
+    /// the original name and uploading the local bytes as `conflict`.
+    Conflicted { server: Entry, conflict: Entry },
+}
+
+/// What `Mount::send_local_changes` / `Mount::dispatch_local_changes` sent to the source.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct Sent {
     pub created: usize,
@@ -110,6 +163,36 @@ pub struct Sent {
     pub refused: usize,
     /// Still being written or in use: tried again at the next call.
     pub waiting: usize,
+    /// Earliest remaining settle or retry delay among waiting items, so the
+    /// mount engine can schedule an exact wake-up timer instead of waiting for
+    /// the next periodic tick.
+    pub next_ready_in: Option<std::time::Duration>,
+}
+
+impl Sent {
+    /// Records a waiting item whose settle/retry window expires in `remaining`,
+    /// tightening [`Sent::next_ready_in`] to the earliest pending deadline.
+    pub fn wait_until(&mut self, remaining: std::time::Duration) {
+        self.waiting += 1;
+        self.next_ready_in = Some(match self.next_ready_in {
+            Some(prev) => prev.min(remaining),
+            None => remaining,
+        });
+    }
+
+    /// Merges counts and earliest wake-up deadline from `other` into `self`.
+    pub fn merge(&mut self, other: Sent) {
+        self.created += other.created;
+        self.replaced += other.replaced;
+        self.refused += other.refused;
+        self.waiting += other.waiting;
+        if let Some(delay) = other.next_ready_in {
+            self.next_ready_in = Some(match self.next_ready_in {
+                Some(prev) => prev.min(delay),
+                None => delay,
+            });
+        }
+    }
 }
 
 /// What `Mount::refresh` changed in the folder.
@@ -143,58 +226,77 @@ pub trait Source: Send + Sync + 'static {
     /// `len` bytes of a file starting at `offset` (fewer only at its end).
     fn read(&self, file_id: &str, offset: u64, len: u64) -> Result<Vec<u8>, String>;
 
+    /// Reads `[start, end)` in `CHUNK`-sized slices, invoking `on_chunk(offset, bytes)`
+    /// strictly in ascending offset order. Network-backed implementations can override
+    /// this to pipeline chunk fetches concurrently while still delivering chunks in order.
+    fn read_chunks(
+        &self,
+        file_id: &str,
+        start: u64,
+        end: u64,
+        on_chunk: &mut dyn FnMut(u64, Vec<u8>) -> Result<(), String>,
+    ) -> Result<(), String> {
+        for (offset, len) in chunks(start, end) {
+            let bytes = self.read(file_id, offset, len)?;
+            on_chunk(offset, bytes)?;
+        }
+        Ok(())
+    }
+
     /// May this item be deleted? Asked before Windows deletes it locally;
     /// an error is a refusal and nothing happens.
-    fn check_delete(&self, _id: &str) -> Result<(), String> {
-        Err("read-only".into())
+    fn check_delete(&self, _id: &str) -> Result<(), SourceError> {
+        Err(SourceError::new("read_only", "read-only", false))
     }
     /// The item was deleted locally: delete it in the source.
-    fn delete(&self, _id: &str) -> Result<(), String> {
-        Err("read-only".into())
+    fn delete(&self, _id: &str) -> Result<(), SourceError> {
+        Err(SourceError::new("read_only", "read-only", false))
     }
     /// May this item take this name in this folder? Asked before Windows
     /// renames or moves it locally.
-    fn check_move(&self, _id: &str, _parent_id: &str, _name: &str) -> Result<(), String> {
-        Err("read-only".into())
+    fn check_move(&self, _id: &str, _parent_id: &str, _name: &str) -> Result<(), SourceError> {
+        Err(SourceError::new("read_only", "read-only", false))
     }
     /// The item was renamed or moved locally: do the same in the source.
-    fn move_item(&self, _id: &str, _parent_id: &str, _name: &str) -> Result<(), String> {
-        Err("read-only".into())
+    fn move_item(&self, _id: &str, _parent_id: &str, _name: &str) -> Result<(), SourceError> {
+        Err(SourceError::new("read_only", "read-only", false))
     }
     /// A folder was created locally: create it in the source.
-    fn create_folder(&self, _parent_id: &str, _name: &str) -> Result<Entry, String> {
-        Err("read-only".into())
+    fn create_folder(&self, _parent_id: &str, _name: &str) -> Result<Entry, SourceError> {
+        Err(SourceError::new("read_only", "read-only", false))
     }
     /// A file was created locally: send it to the source. Never overwrites.
-    fn create_file(&self, _parent_id: &str, _name: &str, _content: &std::path::Path) -> Result<Entry, String> {
-        Err("read-only".into())
+    fn create_file(&self, _parent_id: &str, _name: &str, _content: &std::path::Path) -> Result<Entry, SourceError> {
+        Err(SourceError::new("read_only", "read-only", false))
     }
     /// A file was modified locally: send its new content, if the source
-    /// still holds the version the change started from.
-    fn replace(&self, _id: &str, _version: &str, _content: &std::path::Path) -> Result<Entry, String> {
-        Err("read-only".into())
+    /// still holds the version the change started from. On a version conflict,
+    /// the source resolves it by preserving the server item and uploading a
+    /// conflict copy, returning [`ReplaceOutcome::Conflicted`].
+    fn replace(&self, _id: &str, _version: &str, _content: &std::path::Path) -> Result<ReplaceOutcome, SourceError> {
+        Err(SourceError::new("read_only", "read-only", false))
     }
     /// May a file or folder with this name be created in this folder? For
     /// adapters that can refuse a creation before it happens.
-    fn check_create(&self, _parent_id: &str, _name: &str) -> Result<(), String> {
-        Err("read-only".into())
+    fn check_create(&self, _parent_id: &str, _name: &str) -> Result<(), SourceError> {
+        Err(SourceError::new("read_only", "read-only", false))
     }
     /// May this file receive new content?
-    fn check_replace(&self, _id: &str) -> Result<(), String> {
-        Err("read-only".into())
+    fn check_replace(&self, _id: &str) -> Result<(), SourceError> {
+        Err(SourceError::new("read_only", "read-only", false))
     }
     /// Is this the name of a file that stays on this computer and is never
     /// sent (system and temporary files, the person's exclusions)?
     fn stays_local(&self, _name: &str) -> bool {
         false
     }
-    /// Was the last error of this thread's last call a passing trouble (no
-    /// network…), worth trying again later, rather than a refusal?
-    fn passing(&self) -> bool {
-        false
+    /// Is this item (identified by its parent folder ID and name) excluded from
+    /// syncing by basename or relative-path exclusion rules?
+    fn stays_local_in(&self, _parent_id: &str, name: &str) -> bool {
+        self.stays_local(name)
     }
     /// Told when a change is refused, or fails after Windows applied it.
-    fn refused(&self, _action: &str, _what: &str, _reason: &str) {}
+    fn refused(&self, _action: &str, _what: &str, _err: &SourceError) {}
 }
 
 /// How the folder is presented by Windows.
@@ -234,6 +336,9 @@ pub fn chunks(start: u64, end: u64) -> impl Iterator<Item = (u64, u64)> {
     })
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) mod move_queue;
+pub mod pool;
 pub mod takeover;
 
 #[cfg(windows)]
@@ -249,7 +354,7 @@ pub use crate::windows::{
 };
 
 /// A file is left alone until it has not been written for this long.
-pub const SETTLE: std::time::Duration = std::time::Duration::from_secs(2);
+pub const SETTLE: std::time::Duration = std::time::Duration::from_millis(400);
 
 /// Reads every file under `root` to its end, which downloads the ones kept
 /// online only. Must run in another process than the one serving the folder:
@@ -397,6 +502,121 @@ mod tests {
         assert_eq!(read_everything_cancellable(&dir, &active), (1, 64));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn drop_guard_runs_on_normal_exit_and_panic_in_reverse_order() {
+        use std::sync::{Arc, Mutex};
+
+        struct OrderGuard {
+            label: &'static str,
+            log: Arc<Mutex<Vec<&'static str>>>,
+        }
+        impl Drop for OrderGuard {
+            fn drop(&mut self) {
+                self.log.lock().unwrap().push(self.label);
+            }
+        }
+
+        let log = Arc::new(Mutex::new(Vec::new()));
+        {
+            let _buffer = OrderGuard {
+                label: "buffer",
+                log: Arc::clone(&log),
+            };
+            let _overlapped = OrderGuard {
+                label: "overlapped",
+                log: Arc::clone(&log),
+            };
+            let _cancel = OrderGuard {
+                label: "cancel",
+                log: Arc::clone(&log),
+            };
+        }
+        assert_eq!(*log.lock().unwrap(), vec!["cancel", "overlapped", "buffer"]);
+
+        log.lock().unwrap().clear();
+        let panic_log = Arc::clone(&log);
+        let res = std::panic::catch_unwind(move || {
+            let _buffer = OrderGuard {
+                label: "buffer",
+                log: Arc::clone(&panic_log),
+            };
+            let _overlapped = OrderGuard {
+                label: "overlapped",
+                log: Arc::clone(&panic_log),
+            };
+            let _cancel = OrderGuard {
+                label: "cancel",
+                log: Arc::clone(&panic_log),
+            };
+            panic!("simulated panic");
+        });
+        assert!(res.is_err());
+        assert_eq!(*log.lock().unwrap(), vec!["cancel", "overlapped", "buffer"]);
+    }
+
+    #[test]
+    fn settle_window_is_within_sub_second_target_and_sent_tracks_earliest_deadline() {
+        use std::time::Duration;
+        assert!(SETTLE >= Duration::from_millis(300) && SETTLE <= Duration::from_millis(500));
+        let mut sent = Sent::default();
+        assert_eq!(sent.next_ready_in, None);
+        sent.wait_until(Duration::from_millis(350));
+        sent.wait_until(Duration::from_millis(120));
+        sent.wait_until(Duration::from_millis(280));
+        assert_eq!(sent.waiting, 3);
+        assert_eq!(sent.next_ready_in, Some(Duration::from_millis(120)));
+
+        let mut other = Sent {
+            created: 2,
+            replaced: 1,
+            refused: 1,
+            waiting: 0,
+            next_ready_in: None,
+        };
+        other.wait_until(Duration::from_millis(80));
+        sent.merge(other);
+        assert_eq!(sent.created, 2);
+        assert_eq!(sent.replaced, 1);
+        assert_eq!(sent.refused, 1);
+        assert_eq!(sent.waiting, 4);
+        assert_eq!(sent.next_ready_in, Some(Duration::from_millis(80)));
+    }
+
+    #[test]
+    fn replace_outcome_distinguishes_clean_and_conflicted() {
+        let server = Entry {
+            id: "srv".into(),
+            name: "report.docx".into(),
+            is_folder: false,
+            size: 10,
+            modified: None,
+            version: "v2".into(),
+            hash: None,
+            shared: false,
+            read_only: false,
+            locked: false,
+            writable: Some(true),
+            can_add: false,
+            can_edit: true,
+            can_delete: true,
+        };
+        let conflict = Entry {
+            id: "cnf".into(),
+            name: "report (conflict PC).docx".into(),
+            ..server.clone()
+        };
+        let clean = ReplaceOutcome::Replaced(server.clone());
+        let conflicted = ReplaceOutcome::Conflicted {
+            server: server.clone(),
+            conflict: conflict.clone(),
+        };
+        assert_ne!(clean, conflicted);
+        assert!(matches!(
+            conflicted,
+            ReplaceOutcome::Conflicted { server: s, conflict: c } if s.id == "srv" && c.name == "report (conflict PC).docx"
+        ));
     }
 
     fn test_entry(id: &str, name: &str, is_folder: bool) -> Entry {

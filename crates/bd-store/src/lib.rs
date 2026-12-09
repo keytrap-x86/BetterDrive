@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use bd_model::{extract_etag_guid, AccountKind, ItemPermissions, RemoteChange};
-use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension, TransactionBehavior};
 
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
@@ -19,18 +19,25 @@ pub enum StoreError {
 
 pub type Result<T> = std::result::Result<T, StoreError>;
 
-const SCHEMA_VERSION: i64 = 11;
+const SCHEMA_VERSION: i64 = 15;
 
+mod mounts;
+pub mod outbox;
 mod trees;
-pub use trees::{clean_name, LocalRow, RemoteRow, SyncedRow};
+pub use mounts::{mount_item_id, MountSourceKind, MountSyncMode, SharedMountRow, SHARED_WITH_ME_ROOT_ID};
+pub use outbox::{
+    is_provisional_id, provisional_seq, IdRemap, PendingOp, PendingOpKind, PendingOverlay, PROVISIONAL_PREFIX,
+};
+pub use trees::{clean_name, DrivePermsState, LocalRow, RemoteRow, SyncedRow};
 
 const APPLY_DELTA_UPSERT_SQL: &str = "INSERT INTO items (drive_id, remote_id, remote_parent_id, name, is_folder,
                         remote_size, remote_etag, remote_ctag, remote_hash,
                         remote_modified, package, shared, checked_out_by, unique_id,
-                        perms, read_only, remote_deleted, dirty, change_seq, remote_epoch)
+                        perms, read_only, remote_drive_id, remote_item_id,
+                        remote_deleted, dirty, change_seq, remote_epoch)
      VALUES (
         ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14,
-        ?15, ?16, 0, 1, ?18, ?19
+        ?15, ?16, ?20, ?21, 0, 1, ?18, ?19
      )
      ON CONFLICT (drive_id, remote_id) DO UPDATE SET
         dirty = CASE WHEN remote_deleted = 0
@@ -45,6 +52,8 @@ const APPLY_DELTA_UPSERT_SQL: &str = "INSERT INTO items (drive_id, remote_id, re
                           AND package = excluded.package
                           AND shared = excluded.shared
                           AND checked_out_by IS excluded.checked_out_by
+                          AND remote_drive_id IS excluded.remote_drive_id
+                          AND remote_item_id IS excluded.remote_item_id
                           AND perms = (CASE
                               WHEN ?17 != 0 THEN (perms | 8)
                               WHEN checked_out_by IS NOT NULL THEN (perms & ~8)
@@ -63,12 +72,24 @@ const APPLY_DELTA_UPSERT_SQL: &str = "INSERT INTO items (drive_id, remote_id, re
                                AND package = excluded.package
                                AND shared = excluded.shared
                                AND checked_out_by IS excluded.checked_out_by
+                               AND remote_drive_id IS excluded.remote_drive_id
+                               AND remote_item_id IS excluded.remote_item_id
                                AND perms = (CASE
                                    WHEN ?17 != 0 THEN (perms | 8)
                                    WHEN checked_out_by IS NOT NULL THEN (perms & ~8)
                                    ELSE perms
                                END)
                           THEN change_seq ELSE excluded.change_seq END,
+        prev_parent_id = CASE
+            WHEN remote_deleted = 0 AND remote_parent_id IS NOT excluded.remote_parent_id
+            THEN remote_parent_id
+            ELSE prev_parent_id
+        END,
+        moved_seq = CASE
+            WHEN remote_deleted = 0 AND remote_parent_id IS NOT excluded.remote_parent_id
+            THEN excluded.change_seq
+            ELSE moved_seq
+        END,
         remote_parent_id = excluded.remote_parent_id,
         name             = excluded.name,
         is_folder        = excluded.is_folder,
@@ -81,6 +102,8 @@ const APPLY_DELTA_UPSERT_SQL: &str = "INSERT INTO items (drive_id, remote_id, re
         shared           = excluded.shared,
         checked_out_by   = excluded.checked_out_by,
         unique_id        = COALESCE(excluded.unique_id, unique_id),
+        remote_drive_id  = excluded.remote_drive_id,
+        remote_item_id   = excluded.remote_item_id,
         perms            = CASE
             WHEN ?17 != 0 THEN (perms | 8)
             WHEN checked_out_by IS NOT NULL THEN (perms & ~8)
@@ -186,6 +209,17 @@ impl Store {
         Ok(store)
     }
 
+    /// Opens a read-only SQLite WAL connection for concurrent metadata queries.
+    /// The database must already exist and have been initialized in WAL mode by [`Store::open`].
+    pub fn open_read_only(path: &Path) -> Result<Self> {
+        let conn =
+            Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX)?;
+        conn.busy_timeout(std::time::Duration::from_secs(15))?;
+        conn.pragma_update(None, "query_only", true)?;
+        conn.pragma_update(None, "cache_size", -1024)?;
+        Ok(Self { conn })
+    }
+
     pub fn open_in_memory() -> Result<Self> {
         Self::init(Connection::open_in_memory()?)
     }
@@ -205,7 +239,7 @@ impl Store {
         conn.pragma_update(None, "cache_size", -1024)?;
         let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         // Migrations in order: a database at version N gets steps N.. .
-        let steps: [&str; 11] = [
+        let steps: [&str; 15] = [
             SCHEMA_V1,
             trees::SCHEMA_V2,
             trees::SCHEMA_V3,
@@ -217,6 +251,10 @@ impl Store {
             trees::SCHEMA_V9,
             trees::SCHEMA_V10,
             trees::SCHEMA_V11,
+            trees::SCHEMA_V12,
+            trees::SCHEMA_V13,
+            mounts::SCHEMA_V14,
+            outbox::SCHEMA_V15,
         ];
         if !(0..=SCHEMA_VERSION).contains(&version) {
             return Err(StoreError::SchemaTooNew(version));
@@ -241,7 +279,16 @@ impl Store {
     pub fn forget_everything(&self) -> Result<()> {
         self.immediate_tx(|conn| {
             // Delete in child-to-parent order so foreign_keys remains ON and rollback is safe.
-            for table in ["synced", "local_nodes", "items", "drives", "accounts"] {
+            for table in [
+                "pending_ops",
+                "pending_id_remaps",
+                "shared_mounts",
+                "synced",
+                "local_nodes",
+                "items",
+                "drives",
+                "accounts",
+            ] {
                 conn.execute(&format!("DELETE FROM \"{table}\""), [])?;
             }
             Ok(())
@@ -355,6 +402,11 @@ impl Store {
         } else {
             ItemPermissions::FULL
         };
+        let pending_targets: std::collections::HashSet<String> = {
+            let mut sel = tx.prepare_cached("SELECT DISTINCT target_id FROM pending_ops WHERE drive_id = ?1")?;
+            let rows = sel.query_map([drive_id], |r| r.get::<_, String>(0))?;
+            rows.collect::<rusqlite::Result<_>>()?
+        };
         {
             // On INSERT of a brand-new item, inherit the parent folder's permissions (or drive default)
             // so new items inside read-only SharePoint folders are immediately protected before the next
@@ -375,15 +427,29 @@ impl Store {
                 "UPDATE items SET change_seq = ?3
                  WHERE drive_id = ?1 AND remote_id = ?2 AND remote_deleted = 0",
             )?;
+            let mut upsert_mount = tx.prepare_cached(
+                "INSERT INTO shared_mounts (drive_id, anchor_item_id, target_drive_id, target_item_id, name, source_kind)
+                 VALUES (?1, ?2, ?3, ?4, ?5, 'shortcut')
+                 ON CONFLICT (drive_id, anchor_item_id) DO UPDATE SET
+                    target_drive_id = excluded.target_drive_id,
+                    target_item_id = excluded.target_item_id,
+                    name = excluded.name",
+            )?;
+            let mut delete_mount =
+                tx.prepare_cached("DELETE FROM shared_mounts WHERE drive_id = ?1 AND anchor_item_id = ?2")?;
             let mut delete = tx.prepare_cached(
                 "UPDATE items SET remote_deleted = 1, dirty = 1, change_seq = ?3
                  WHERE drive_id = ?1 AND remote_id = ?2 AND remote_deleted = 0",
             )?;
             // An item can appear several times in the feed: applying in order
-            // guarantees that the last occurrence wins.
+            // guarantees that the last occurrence wins. Hold delta reconciliation for
+            // items with active `pending_ops` entries until replay completes or resolves.
             for change in changes {
                 match change {
                     RemoteChange::Upsert(it) => {
+                        if pending_targets.contains(&it.id) {
+                            continue;
+                        }
                         let old_parent: Option<String> = prev_parent
                             .query_row(params![drive_id, it.id], |r| r.get(0))
                             .optional()?
@@ -434,9 +500,22 @@ impl Store {
                                 checked_out_other,
                                 candidate_seq,
                                 stamp_epoch,
+                                it.remote_drive_id,
+                                it.remote_item_id,
                             ],
                             |r| r.get(0),
                         )?;
+                        if it.is_folder && !it.package {
+                            if let (Some(rd), Some(ri)) = (it.remote_drive_id.as_deref(), it.remote_item_id.as_deref())
+                            {
+                                if !rd.is_empty()
+                                    && !ri.is_empty()
+                                    && !mounts::has_shortcut_cycle_conn(&tx, drive_id, &it.id, rd, ri)?
+                                {
+                                    upsert_mount.execute(params![drive_id, it.id, rd, ri, it.name])?;
+                                }
+                            }
+                        }
                         if it.is_folder {
                             parent_perms_cache.remove(it.id.as_str());
                         }
@@ -454,6 +533,10 @@ impl Store {
                         }
                     }
                     RemoteChange::Deleted { id } => {
+                        if pending_targets.contains(id) {
+                            continue;
+                        }
+                        delete_mount.execute(params![drive_id, id])?;
                         let is_folder: Option<bool> = tx
                             .prepare_cached(
                                 "SELECT is_folder FROM items WHERE drive_id = ?1 AND remote_id = ?2 AND remote_deleted = 0",
@@ -463,7 +546,7 @@ impl Store {
                         if is_folder == Some(true) {
                             // Business / SharePoint delta feeds often report only the deleted folder,
                             // omitting descendants. Cascade-mark live descendants so they don't become zombies.
-                            let desc_ids: Vec<i64> = {
+                            let desc_rows: Vec<(String, i64)> = {
                                 // `CROSS JOIN` forces SQLite to drive from `sub` into
                                 // `items_parent_live (drive_id, remote_parent_id)` (O(N)
                                 // instead of an O(N^2) full-drive scan per level).
@@ -476,16 +559,17 @@ impl Store {
                                          FROM sub CROSS JOIN items i
                                          WHERE i.drive_id = ?1 AND i.remote_parent_id = sub.rid AND i.remote_deleted = 0
                                      )
-                                     SELECT lid FROM sub ORDER BY lid",
+                                     SELECT rid, lid FROM sub ORDER BY lid",
                                 )?;
-                                let rows = sel.query_map(params![drive_id, id], |r| r.get(0))?;
+                                let rows = sel.query_map(params![drive_id, id], |r| Ok((r.get(0)?, r.get(1)?)))?;
                                 rows.collect::<rusqlite::Result<_>>()?
                             };
                             let mut mark = tx.prepare_cached(
                                 "UPDATE items SET remote_deleted = 1, dirty = 1, change_seq = ?2
                                  WHERE local_id = ?1 AND remote_deleted = 0",
                             )?;
-                            for lid in desc_ids {
+                            for (rid, lid) in desc_rows {
+                                delete_mount.execute(params![drive_id, rid])?;
                                 let candidate_seq = seq + 1;
                                 let changed = mark.execute(params![lid, candidate_seq])? as u64;
                                 if changed > 0 {
@@ -549,6 +633,8 @@ impl Store {
                         "SELECT local_id FROM items
                          WHERE drive_id = ?1 AND remote_deleted = 0
                            AND remote_epoch < ?2 AND remote_parent_id IS NOT NULL
+                           AND mount_id IS NULL AND remote_id NOT LIKE 'bd:%'
+                           AND remote_id NOT IN (SELECT target_id FROM pending_ops WHERE drive_id = ?1)
                          ORDER BY remote_epoch, local_id LIMIT ?3",
                     )?;
                     let rows = sel.query_map(params![drive_id, epoch, CHUNK], |r| r.get(0))?;
@@ -746,6 +832,8 @@ mod tests {
             package: false,
             shared: false,
             checked_out_by: None,
+            remote_drive_id: None,
+            remote_item_id: None,
         })
     }
 
@@ -935,6 +1023,8 @@ mod tests {
                 package: false,
                 shared: false,
                 checked_out_by: None,
+                remote_drive_id: None,
+                remote_item_id: None,
             })
         };
         s.apply_delta_page(
@@ -1005,6 +1095,8 @@ mod tests {
                 package: false,
                 shared: false,
                 checked_out_by: None,
+                remote_drive_id: None,
+                remote_item_id: None,
             })
         };
         s.apply_delta_page(
@@ -1098,6 +1190,8 @@ mod tests {
                 package: false,
                 shared: false,
                 checked_out_by: None,
+                remote_drive_id: None,
+                remote_item_id: None,
             })
         };
 
@@ -1163,6 +1257,8 @@ mod tests {
                 package: false,
                 shared,
                 checked_out_by: None,
+                remote_drive_id: None,
+                remote_item_id: None,
             })
         };
         s.apply_delta_page(d, &[item("root", None, "root", true), mk(false)], None, Some("d1"))
@@ -1206,6 +1302,8 @@ mod tests {
                     package: false,
                     shared: false,
                     checked_out_by: co.map(str::to_owned),
+                    remote_drive_id: None,
+                    remote_item_id: None,
                 })
             };
 
@@ -1334,6 +1432,59 @@ mod tests {
     }
 
     #[test]
+    fn fresh_migration_creates_full_schema_and_indexes() {
+        let store = Store::open_in_memory().unwrap();
+        let version: i64 = store.conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
+
+        let tables: Vec<String> = store
+            .conn
+            .prepare("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        for required in ["accounts", "drives", "items", "local_nodes", "synced"] {
+            assert!(
+                tables.iter().any(|t| t == required),
+                "missing table {required}: {tables:?}"
+            );
+        }
+
+        let indexes: Vec<String> = store
+            .conn
+            .prepare("SELECT name FROM sqlite_master WHERE type = 'index' ORDER BY name")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        for required in [
+            "items_child",
+            "items_dirty",
+            "items_parent_live",
+            "items_seq",
+            "items_stale_epoch",
+            "items_unique_id",
+            "local_nodes_dirty",
+            "local_nodes_file",
+            "local_nodes_parent",
+            "local_nodes_path",
+            "local_nodes_root",
+        ] {
+            assert!(
+                indexes.iter().any(|i| i == required),
+                "missing index {required}: {indexes:?}"
+            );
+        }
+        assert!(
+            !indexes.iter().any(|i| i == "items_parent" || i == "synced_parent"),
+            "dropped legacy indexes still present: {indexes:?}"
+        );
+    }
+
+    #[test]
     fn sweep_stale_epoch_uses_partial_index_without_temp_btree() {
         let mut s = Store::open_in_memory().unwrap();
         let d = drive(&s);
@@ -1373,6 +1524,103 @@ mod tests {
             !plans.iter().any(|p| p.to_ascii_uppercase().contains("TEMP B-TREE")),
             "expected no temporary B-tree sort in query plan, got:\n{joined}"
         );
+    }
+
+    #[test]
+    fn incremental_migrations_from_v1_through_v14_preserve_data_and_apply_side_effects() {
+        let steps: [&str; 14] = [
+            SCHEMA_V1,
+            trees::SCHEMA_V2,
+            trees::SCHEMA_V3,
+            trees::SCHEMA_V4,
+            trees::SCHEMA_V5,
+            trees::SCHEMA_V6,
+            trees::SCHEMA_V7,
+            trees::SCHEMA_V8,
+            trees::SCHEMA_V9,
+            trees::SCHEMA_V10,
+            trees::SCHEMA_V11,
+            trees::SCHEMA_V12,
+            trees::SCHEMA_V13,
+            mounts::SCHEMA_V14,
+        ];
+
+        for start_ver in 1..SCHEMA_VERSION {
+            let conn = Connection::open_in_memory().unwrap();
+            let prefix = steps[..start_ver as usize].join("\n");
+            conn.execute_batch(&format!("{prefix}\nPRAGMA user_version = {start_ver};"))
+                .unwrap();
+
+            // Seed baseline account, drive (with a delta_link), and items at `start_ver`.
+            conn.execute(
+                "INSERT INTO accounts (account_id, kind, username) VALUES (1, 'business', 'alice@example.com')",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO drives (drive_id, account_id, remote_id, delta_link, resume_link)
+                 VALUES (1, 1, 'drv-1', 'delta-old', 'resume-old')",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO items (drive_id, remote_id, remote_parent_id, name, is_folder, remote_size, remote_etag)
+                 VALUES (1, 'root', NULL, 'root', 1, 0, NULL)",
+                [],
+            )
+            .unwrap();
+            if start_ver >= 10 {
+                conn.execute(
+                    "INSERT INTO items (drive_id, remote_id, remote_parent_id, name, is_folder, remote_size, read_only, perms)
+                     VALUES (1, 'ro-item', 'root', 'locked.txt', 0, 12, 1, 0)",
+                    [],
+                )
+                .unwrap();
+            } else if start_ver >= 8 {
+                conn.execute(
+                    "INSERT INTO items (drive_id, remote_id, remote_parent_id, name, is_folder, remote_size, read_only)
+                     VALUES (1, 'ro-item', 'root', 'locked.txt', 0, 12, 1)",
+                    [],
+                )
+                .unwrap();
+            } else {
+                conn.execute(
+                    "INSERT INTO items (drive_id, remote_id, remote_parent_id, name, is_folder, remote_size)
+                     VALUES (1, 'doc-1', 'root', 'hello.txt', 0, 5)",
+                    [],
+                )
+                .unwrap();
+            }
+
+            let store = Store::init(conn).unwrap();
+            let final_ver: i64 = store.conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+            assert_eq!(final_ver, SCHEMA_VERSION, "upgrade from v{start_ver}");
+
+            // V5, V9, and V14 reset delta_link and resume_link so existing shortcuts receive remoteItem metadata.
+            let next_delta = store.next_delta_request(1).unwrap();
+            if start_ver < 14 {
+                assert!(
+                    next_delta.is_none(),
+                    "v{start_ver} -> v{SCHEMA_VERSION} should reset delta/resume cursors"
+                );
+            } else {
+                assert_eq!(next_delta.as_deref(), Some("resume-old"));
+            }
+
+            // V10 maps legacy `read_only = 1` rows to `perms = 0`.
+            if start_ver >= 8 {
+                let row = store.remote_get(1, "ro-item").unwrap().unwrap();
+                assert_eq!(row.perms, bd_model::ItemPermissions::READ_ONLY);
+                assert!(row.read_only);
+            } else {
+                let row = store.remote_get(1, "doc-1").unwrap().unwrap();
+                assert_eq!(row.name, "hello.txt");
+                assert_eq!(row.perms, bd_model::ItemPermissions::FULL);
+                assert!(!row.read_only);
+                assert!(!row.shared);
+                assert!(!row.package);
+            }
+        }
     }
 
     #[test]
@@ -1559,6 +1807,19 @@ mod tests {
             .unwrap();
         assert!(!has_index_before);
 
+        // V11 alone adds `items_stale_epoch` without clearing cursors.
+        conn.execute_batch(&format!("{}\nPRAGMA user_version = 11;", trees::SCHEMA_V11))
+            .unwrap();
+        let (delta_v11, resume_v11): (Option<String>, Option<String>) = conn
+            .query_row(
+                "SELECT delta_link, resume_link FROM drives WHERE drive_id = 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(delta_v11.as_deref(), Some("keep-delta"));
+        assert_eq!(resume_v11.as_deref(), Some("keep-resume"));
+
         let store = Store::init(conn).unwrap();
         let version: i64 = store.conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
         assert_eq!(version, SCHEMA_VERSION);
@@ -1573,6 +1834,7 @@ mod tests {
             .unwrap();
         assert!(has_index_after);
 
+        // V12 resets delta_link/resume_link once so existing shortcuts fetch remoteItem metadata.
         let (delta_link, resume_link): (Option<String>, Option<String>) = store
             .conn
             .query_row(
@@ -1581,8 +1843,8 @@ mod tests {
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .unwrap();
-        assert_eq!(delta_link.as_deref(), Some("keep-delta"));
-        assert_eq!(resume_link.as_deref(), Some("keep-resume"));
+        assert_eq!(delta_link, None);
+        assert_eq!(resume_link, None);
 
         // Databases newer than SCHEMA_VERSION must still fail with StoreError::SchemaTooNew.
         let future_conn = Connection::open_in_memory().unwrap();
@@ -1841,6 +2103,8 @@ mod tests {
                 package: false,
                 shared: false,
                 checked_out_by: co.map(Into::into),
+                remote_drive_id: None,
+                remote_item_id: None,
             })
         };
 
@@ -1938,6 +2202,8 @@ mod tests {
             package: false,
             shared: false,
             checked_out_by: None,
+            remote_drive_id: None,
+            remote_item_id: None,
         };
 
         // remote_put inherits parent perms (minus CHECKED_OUT_OTHER) and falls back to FULL for orphans.
@@ -2017,6 +2283,22 @@ mod tests {
                     "remote_put query plan has a SCALAR SUBQUERY on items: {put_plan:?}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn schema_too_new_and_negative_version_are_rejected() {
+        for bad in [SCHEMA_VERSION + 1, -1] {
+            let conn = Connection::open_in_memory().unwrap();
+            conn.execute_batch(&format!("PRAGMA user_version = {bad};")).unwrap();
+            let err = match Store::init(conn) {
+                Err(e) => e,
+                Ok(_) => panic!("expected SchemaTooNew for version {bad}"),
+            };
+            assert!(
+                matches!(err, StoreError::SchemaTooNew(v) if v == bad),
+                "unexpected error for version {bad}: {err:?}"
+            );
         }
     }
 
@@ -2256,5 +2538,295 @@ mod tests {
         assert_eq!(parent_mode, 0o755, "parent dir above data_dir must not be modified");
 
         let _ = std::fs::remove_dir_all(&parent);
+    }
+
+    #[test]
+    fn schema_v12_persists_perms_change_token_and_current_user_id() {
+        let s = Store::open_in_memory().unwrap();
+        let d = drive(&s);
+        let initial = s.drive_perms_state(d).unwrap();
+        assert_eq!(initial, DrivePermsState::default());
+
+        let token = "1;3;11111111-2222-3333-4444-555555555555;638000000000000000;42";
+        s.drive_set_perms_state(
+            d,
+            1_700_000_000,
+            true,
+            Some(token),
+            Some(99),
+            Some(ItemPermissions::READ_ONLY),
+        )
+        .unwrap();
+
+        let loaded = s.drive_perms_state(d).unwrap();
+        assert_eq!(loaded.synced_at, 1_700_000_000);
+        assert!(loaded.force_checkout);
+        assert_eq!(loaded.change_token.as_deref(), Some(token));
+        assert_eq!(loaded.current_user_id, Some(99));
+        assert_eq!(loaded.root_perms, Some(ItemPermissions::READ_ONLY));
+    }
+
+    #[test]
+    fn batched_perms_page_2000_items_runs_one_select_and_zero_write_tx_when_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("state.db");
+        let mut s = Store::open(&db_path).unwrap();
+        let d = drive(&s);
+
+        let mut changes = Vec::with_capacity(2001);
+        changes.push(item("root", None, "root", true));
+        let mut page = std::collections::HashMap::with_capacity(2000);
+        for i in 0..2000u32 {
+            let guid_raw = format!("00000000-0000-0000-0000-{i:012x}");
+            let norm = bd_model::normalize_guid(&guid_raw).unwrap();
+            changes.push(RemoteChange::Upsert(RemoteItem {
+                id: format!("id_{i}"),
+                parent_id: Some("root".into()),
+                name: format!("file_{i}.txt"),
+                is_folder: false,
+                size: 10,
+                etag: Some(format!("\"{{{guid_raw}}},1\"")),
+                ctag: Some("c1".into()),
+                quick_xor_hash: None,
+                modified: None,
+                package: false,
+                shared: false,
+                checked_out_by: None,
+                remote_drive_id: None,
+                remote_item_id: None,
+            }));
+            page.insert(norm, ItemPermissions::FULL);
+        }
+        s.apply_delta_page(d, &changes, None, Some("d1")).unwrap();
+        let seq_before = s.change_anchor(d).unwrap();
+
+        // Hold an IMMEDIATE write transaction on a second connection to the same WAL DB.
+        // If `remote_apply_sharepoint_perms_page` opened a write transaction on a no-op page,
+        // it would fail with SQLITE_BUSY.
+        let writer = Connection::open(&db_path).unwrap();
+        writer.execute_batch("BEGIN IMMEDIATE;").unwrap();
+        s.conn.busy_timeout(std::time::Duration::from_millis(20)).unwrap();
+
+        let (changed, select_queries) = s.remote_apply_sharepoint_perms_page_inner(d, None, &page).unwrap();
+        assert_eq!(changed, 0);
+        assert_eq!(
+            select_queries, 1,
+            "2,000-item page must execute 1 batched SELECT, not 2,000"
+        );
+        assert_eq!(s.change_anchor(d).unwrap(), seq_before);
+
+        writer.execute_batch("ROLLBACK;").unwrap();
+        drop(writer);
+        s.conn.busy_timeout(std::time::Duration::from_secs(15)).unwrap();
+
+        // Mutating 1 item out of 2,000 updates only that item and bumps change_seq by 1.
+        let target_guid = bd_model::normalize_guid("00000000-0000-0000-0000-00000000002a").unwrap();
+        page.insert(target_guid, ItemPermissions::READ_ONLY);
+        let (changed, select_queries) = s.remote_apply_sharepoint_perms_page_inner(d, None, &page).unwrap();
+        assert_eq!(changed, 1);
+        assert_eq!(select_queries, 1);
+        assert_eq!(s.change_anchor(d).unwrap(), seq_before + 1);
+        let updated = s.remote_get(d, "id_42").unwrap().unwrap();
+        assert_eq!(updated.perms, ItemPermissions::READ_ONLY);
+        assert!(updated.read_only);
+    }
+
+    #[test]
+    fn schema_v13_migrates_cleanly_to_v14() {
+        let conn = Connection::open_in_memory().unwrap();
+        let v13_steps = [
+            SCHEMA_V1,
+            trees::SCHEMA_V2,
+            trees::SCHEMA_V3,
+            trees::SCHEMA_V4,
+            trees::SCHEMA_V5,
+            trees::SCHEMA_V6,
+            trees::SCHEMA_V7,
+            trees::SCHEMA_V8,
+            trees::SCHEMA_V9,
+            trees::SCHEMA_V10,
+            trees::SCHEMA_V11,
+            trees::SCHEMA_V12,
+            trees::SCHEMA_V13,
+        ]
+        .join("\n");
+        conn.execute_batch(&format!("{v13_steps}\nPRAGMA user_version = 13;"))
+            .unwrap();
+        conn.execute(
+            "INSERT INTO accounts (account_id, kind, username) VALUES (1, 'business', 'u@contoso.com')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO drives (drive_id, account_id, remote_id, delta_link) VALUES (1, 1, 'drv1', 'old-delta')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO items (drive_id, remote_id, remote_parent_id, name, is_folder) VALUES (1, 'root', NULL, 'root', 1)",
+            [],
+        )
+        .unwrap();
+
+        let store = Store::init(conn).unwrap();
+        let ver: i64 = store.conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+        assert_eq!(ver, SCHEMA_VERSION);
+        assert_eq!(
+            store.next_delta_request(1).unwrap(),
+            None,
+            "V14 resets delta_link once so shortcuts fetch remoteItem metadata"
+        );
+        let root = store.remote_get(1, "root").unwrap().unwrap();
+        assert_eq!(root.remote_drive_id, None);
+        assert_eq!(root.remote_item_id, None);
+        assert_eq!(root.mount_id, None);
+        assert!(store.list_mounts(1).unwrap().is_empty());
+    }
+
+    #[test]
+    fn folder_shortcut_auto_registers_mount_and_primary_resync_preserves_mounted_children() {
+        let mut s = Store::open_in_memory().unwrap();
+        let d = drive(&s);
+        let shortcut = RemoteChange::Upsert(RemoteItem {
+            id: "SC1".into(),
+            parent_id: Some("root".into()),
+            name: "TeamDocs".into(),
+            is_folder: true,
+            size: 0,
+            etag: Some("e-sc".into()),
+            ctag: None,
+            quick_xor_hash: None,
+            modified: None,
+            package: false,
+            shared: true,
+            checked_out_by: None,
+            remote_drive_id: Some("OWNER_DRV".into()),
+            remote_item_id: Some("OWNER_FOLDER".into()),
+        });
+        s.apply_delta_page(d, &[item("root", None, "root", true), shortcut], None, Some("d1"))
+            .unwrap();
+
+        let mounts = s.list_active_mounts(d).unwrap();
+        assert_eq!(mounts.len(), 1);
+        let mid = mounts[0].mount_id;
+        assert_eq!(mounts[0].anchor_item_id, "SC1");
+        assert_eq!(mounts[0].target_drive_id, "OWNER_DRV");
+        assert_eq!(mounts[0].target_item_id, "OWNER_FOLDER");
+
+        // Apply a delta page for the mounted share.
+        let child_id = mount_item_id(mid, "CHILD1");
+        let child = RemoteChange::Upsert(RemoteItem {
+            id: child_id.clone(),
+            parent_id: Some("SC1".into()),
+            name: "plan.txt".into(),
+            is_folder: false,
+            size: 12,
+            etag: Some("e-c1".into()),
+            ctag: None,
+            quick_xor_hash: None,
+            modified: None,
+            package: false,
+            shared: true,
+            checked_out_by: None,
+            remote_drive_id: Some("OWNER_DRV".into()),
+            remote_item_id: Some("CHILD1".into()),
+        });
+        s.apply_mount_delta_page(d, mid, &[child], None, Some("m-d1")).unwrap();
+        assert_eq!(s.path_of(d, &child_id).unwrap().as_deref(), Some("TeamDocs/plan.txt"));
+
+        // Primary drive 410 Gone resync must NOT sweep mounted children.
+        s.reset_delta(d).unwrap();
+        let shortcut_again = RemoteChange::Upsert(RemoteItem {
+            id: "SC1".into(),
+            parent_id: Some("root".into()),
+            name: "TeamDocs".into(),
+            is_folder: true,
+            size: 0,
+            etag: Some("e-sc".into()),
+            ctag: None,
+            quick_xor_hash: None,
+            modified: None,
+            package: false,
+            shared: true,
+            checked_out_by: None,
+            remote_drive_id: Some("OWNER_DRV".into()),
+            remote_item_id: Some("OWNER_FOLDER".into()),
+        });
+        s.apply_delta_page(d, &[item("root", None, "root", true), shortcut_again], None, Some("d2"))
+            .unwrap();
+        let kept = s.remote_get(d, &child_id).unwrap().unwrap();
+        assert!(!kept.deleted, "mounted child must survive primary drive resync");
+
+        // Deleting the shortcut removes the mount and cascades to mounted children.
+        s.apply_delta_page(d, &[RemoteChange::Deleted { id: "SC1".into() }], None, Some("d3"))
+            .unwrap();
+        assert!(s.list_mounts(d).unwrap().is_empty());
+        assert!(s.remote_get(d, &child_id).unwrap().unwrap().deleted);
+    }
+
+    #[test]
+    fn cycle_detection_breaks_self_and_ancestor_shortcuts() {
+        let mut s = Store::open_in_memory().unwrap();
+        let d = drive(&s); // primary drive remote_id = "drive1"
+        s.apply_delta_page(
+            d,
+            &[
+                item("root", None, "root", true),
+                item("f1", Some("root"), "Projects", true),
+                item("f2", Some("f1"), "Sub", true),
+            ],
+            None,
+            Some("d1"),
+        )
+        .unwrap();
+
+        // Self-referential shortcut on primary drive.
+        assert!(s.has_shortcut_cycle(d, "f2", "drive1", "f2").unwrap());
+        // Shortcut pointing to an ancestor folder on primary drive.
+        assert!(s.has_shortcut_cycle(d, "f2", "drive1", "f1").unwrap());
+        assert!(s.has_shortcut_cycle(d, "f2", "drive1", "root").unwrap());
+        // Non-cyclic shortcut to another drive.
+        assert!(!s.has_shortcut_cycle(d, "f2", "other-drive", "X").unwrap());
+
+        // Cross-drive ancestor cycle: SC1 -> (other-drive, X), nested child under SC1 -> (other-drive, X).
+        let sc1 = RemoteChange::Upsert(RemoteItem {
+            id: "SC1".into(),
+            parent_id: Some("f1".into()),
+            name: "Shared".into(),
+            is_folder: true,
+            size: 0,
+            etag: None,
+            ctag: None,
+            quick_xor_hash: None,
+            modified: None,
+            package: false,
+            shared: true,
+            checked_out_by: None,
+            remote_drive_id: Some("other-drive".into()),
+            remote_item_id: Some("X".into()),
+        });
+        s.apply_delta_page(d, &[sc1], None, Some("d2")).unwrap();
+        let mid = s.list_active_mounts(d).unwrap()[0].mount_id;
+        let nested_sc = RemoteChange::Upsert(RemoteItem {
+            id: mount_item_id(mid, "NESTED"),
+            parent_id: Some("SC1".into()),
+            name: "Loop".into(),
+            is_folder: true,
+            size: 0,
+            etag: None,
+            ctag: None,
+            quick_xor_hash: None,
+            modified: None,
+            package: false,
+            shared: true,
+            checked_out_by: None,
+            remote_drive_id: Some("other-drive".into()),
+            remote_item_id: Some("X".into()),
+        });
+        s.apply_mount_delta_page(d, mid, &[nested_sc], None, Some("md1"))
+            .unwrap();
+        assert!(s
+            .has_shortcut_cycle(d, &mount_item_id(mid, "NESTED"), "other-drive", "X")
+            .unwrap());
     }
 }

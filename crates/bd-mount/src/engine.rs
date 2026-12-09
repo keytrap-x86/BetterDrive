@@ -5,17 +5,18 @@ use std::time::Duration;
 use bd_auth::Authenticator;
 #[cfg(windows)]
 use bd_cloudfiles::Presentation;
-use bd_cloudfiles::{Entry, Source};
+use bd_cloudfiles::{Entry, ReplaceOutcome, Source, SourceError};
 use bd_ffi::write::{self, Guard, Op, Plan, WriteError};
 use bd_graph::GraphClient;
 use bd_provider::Provider;
 use bd_store::Store;
 use bd_sync::observe_remote;
-use tokio::sync::Notify;
+use bd_sync::push::{PushConfig, PushHandle, PushWatcher};
+use tokio::sync::{watch, Notify};
 
 /// The adapter of this system, serving the folder.
 #[cfg(windows)]
-type Mounted = bd_cloudfiles::Mount;
+type Mounted = Arc<bd_cloudfiles::Mount>;
 #[cfg(target_os = "linux")]
 type Mounted = Arc<bd_fuse::Mount>;
 
@@ -25,17 +26,24 @@ type Started = ();
 #[cfg(target_os = "linux")]
 type Started = Arc<bd_fuse::Mount>;
 
-thread_local! {
-    /// Code of the last refusal met on this thread.
-    static LAST: std::cell::Cell<&'static str> = const { std::cell::Cell::new("") };
+fn is_passing_code(code: &str) -> bool {
+    matches!(code, "network" | "not_signed_in" | "internal" | "local_file_changed")
+}
+
+fn classify_write_error(e: WriteError) -> SourceError {
+    let code = bd_ffi::write_code(&e);
+    let message = e.to_string();
+    SourceError::new(code, message, is_passing_code(code))
 }
 
 /// Children are read from the database this many at a time.
 const PAGE: u32 = 500;
 /// Local changes are looked at this often.
 const TICK: Duration = Duration::from_secs(2);
-/// OneDrive is asked for changes once in this many ticks (every 10 s).
-const POLL_EVERY: u32 = 5;
+/// Fallback polling cadence when Socket.IO push notifications are disconnected (every 10 s).
+const POLL_EVERY_FALLBACK: u32 = 5;
+/// Safety polling cadence while the Socket.IO push stream is connected and healthy (every 60 s).
+const POLL_EVERY_PUSH: u32 = 30;
 /// Maximum incremental changes handled by targeted folder refresh before falling back to full walk.
 #[cfg(any(windows, test))]
 const MAX_INCREMENTAL_CHANGES: u32 = 256;
@@ -61,7 +69,7 @@ fn rel_path_to_buf(rel: &str) -> PathBuf {
 
 #[cfg(any(windows, test))]
 fn plan_incremental_refresh(provider: &Provider, drive_id: i64, root_id: &str, from_anchor: i64) -> RefreshPlan {
-    let Ok(changes) = provider.changes_since(from_anchor, MAX_INCREMENTAL_CHANGES) else {
+    let Ok(changes) = provider.changes_since(from_anchor, MAX_INCREMENTAL_CHANGES, None) else {
         return RefreshPlan::Full;
     };
     if changes.more {
@@ -142,8 +150,10 @@ pub struct Config {
     /// it is a mount point and stays empty on disk).
     pub folder: PathBuf,
     pub write_folder: WriteFolder,
-    /// Read OneDrive's changes every 10 s. `false` when someone else keeps
-    /// the database up to date and calls [`Engine::signal`] after each read.
+    /// Poll OneDrive for remote changes via Microsoft Graph push notifications
+    /// (60 s safety poll when connected, 10 s fallback when disconnected).
+    /// `false` when someone else keeps the database up to date and calls
+    /// [`Engine::signal`] after each read.
     pub poll: bool,
     /// Windows: the icon of the folder, for example `C:\\path\\app.exe,0`.
     pub icon: String,
@@ -153,7 +163,7 @@ pub struct Config {
 /// The folder being served. Dropping it (or [`Engine::stop`]) stops serving;
 /// the folder and its registration stay.
 pub struct Engine {
-    stop: Arc<Notify>,
+    stop: watch::Sender<bool>,
     nudge: Arc<Notify>,
     thread: Option<std::thread::JoinHandle<()>>,
     folder: PathBuf,
@@ -166,10 +176,10 @@ impl Engine {
     /// File Explorer can use it.
     pub fn start(config: Config) -> Result<Self, String> {
         let (ready, started) = std::sync::mpsc::channel();
-        let stop = Arc::new(Notify::new());
+        let (stop, stop_rx) = watch::channel(false);
         let nudge = Arc::new(Notify::new());
         let folder = config.folder.clone();
-        let (stop_in, nudge_in) = (stop.clone(), nudge.clone());
+        let nudge_in = nudge.clone();
         let thread = std::thread::Builder::new()
             .name("betterdrive-mount".into())
             .spawn(move || {
@@ -180,7 +190,7 @@ impl Engine {
                         return;
                     }
                 };
-                runtime.block_on(serve(config, ready, stop_in, nudge_in));
+                runtime.block_on(serve(config, ready, stop_rx, nudge_in));
             })
             .map_err(|e| e.to_string())?;
         match started.recv() {
@@ -212,12 +222,26 @@ impl Engine {
         self.started.free_space()
     }
 
+    /// Linux: frees the disk space of one idle, clean file at `relative` path
+    /// inside the mount. Returns bytes freed.
+    #[cfg(target_os = "linux")]
+    pub fn free_file(&self, relative: &Path) -> u64 {
+        self.started.free_file(relative)
+    }
+
+    /// Linux: returns the local sync/cache state of an item at `relative` path
+    /// inside the mount without triggering any download.
+    #[cfg(target_os = "linux")]
+    pub fn item_status(&self, relative: &Path) -> bd_fuse::ItemStatus {
+        self.started.item_status(relative)
+    }
+
     pub fn stop(mut self) {
         self.halt();
     }
 
     fn halt(&mut self) {
-        self.stop.notify_one();
+        let _ = self.stop.send(true);
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
@@ -230,12 +254,27 @@ impl Drop for Engine {
     }
 }
 
-/// Caches `(id, path, size, etag)` for the file currently being downloaded so
+enum SendOutcome {
+    Wrote(Entry),
+    Conflicted { server: Entry, conflict: Entry },
+    Deleted,
+}
+
+#[derive(Default)]
+struct DownloadCacheEntry {
+    id: String,
+    path: String,
+    size: u64,
+    etag: Option<String>,
+    remote_target: Option<(String, String)>,
+}
+
+/// Caches `(id, path, size, etag, remote_target)` for the file currently being downloaded so
 /// consecutive chunks reuse metadata without re-querying `state.db`, while
 /// supporting offset-zero reload, invalidation on writes/syncs, and 412 recovery.
 #[derive(Default)]
 struct DownloadCache {
-    current: Mutex<(String, String, u64, Option<String>)>,
+    current: Mutex<DownloadCacheEntry>,
 }
 
 impl DownloadCache {
@@ -244,16 +283,44 @@ impl DownloadCache {
         *last = Default::default();
     }
 
+    #[cfg(test)]
     fn get_or_load<F>(&self, id: &str, force_reload: bool, load: F) -> (String, u64, Option<String>)
     where
         F: FnOnce() -> (String, u64, Option<String>),
     {
-        let mut last = self.current.lock().unwrap_or_else(|p| p.into_inner());
-        if last.0 != id || force_reload {
+        let (path, size, etag, _) = self.get_or_load_with_target(id, force_reload, || {
             let (path, size, etag) = load();
-            *last = (id.to_owned(), path, size, etag);
+            (path, size, etag, None)
+        });
+        (path, size, etag)
+    }
+
+    fn get_or_load_with_target<F>(
+        &self,
+        id: &str,
+        force_reload: bool,
+        load: F,
+    ) -> (String, u64, Option<String>, Option<(String, String)>)
+    where
+        F: FnOnce() -> (String, u64, Option<String>, Option<(String, String)>),
+    {
+        let mut last = self.current.lock().unwrap_or_else(|p| p.into_inner());
+        if last.id != id || force_reload {
+            let (path, size, etag, remote_target) = load();
+            *last = DownloadCacheEntry {
+                id: id.to_owned(),
+                path,
+                size,
+                etag,
+                remote_target,
+            };
         }
-        (last.1.clone(), last.2, last.3.clone())
+        (
+            last.path.clone(),
+            last.size,
+            last.etag.clone(),
+            last.remote_target.clone(),
+        )
     }
 
     fn recover_precondition_failed<FetchItem, Retry>(
@@ -279,18 +346,35 @@ impl DownloadCache {
         if let Some((fresh_size, fresh_etag)) = refreshed {
             {
                 let mut last = self.current.lock().unwrap_or_else(|p| p.into_inner());
-                *last = (
-                    file_id.to_owned(),
-                    path.to_owned(),
-                    fresh_size,
-                    Some(fresh_etag.clone()),
-                );
+                let remote_target = if last.id == file_id {
+                    last.remote_target.clone()
+                } else {
+                    None
+                };
+                *last = DownloadCacheEntry {
+                    id: file_id.to_owned(),
+                    path: path.to_owned(),
+                    size: fresh_size,
+                    etag: Some(fresh_etag.clone()),
+                    remote_target,
+                };
             }
             (fresh_size, retry(Some(fresh_etag.as_str())))
         } else {
             {
                 let mut last = self.current.lock().unwrap_or_else(|p| p.into_inner());
-                *last = (file_id.to_owned(), path.to_owned(), size, None);
+                let remote_target = if last.id == file_id {
+                    last.remote_target.clone()
+                } else {
+                    None
+                };
+                *last = DownloadCacheEntry {
+                    id: file_id.to_owned(),
+                    path: path.to_owned(),
+                    size,
+                    etag: None,
+                    remote_target,
+                };
             }
             (size, retry(None))
         }
@@ -308,7 +392,7 @@ struct Drive {
     fixed: Option<String>,
     data_dir: PathBuf,
     on_event: Arc<dyn Fn(Event) + Send + Sync>,
-    /// The file whose content was last asked for: identifier, path, size, etag.
+    /// The file whose content was last asked for: identifier, path, size, etag, target.
     downloading: DownloadCache,
     /// The account's data folder, as the activity list names accounts.
     account: String,
@@ -330,15 +414,13 @@ impl Drive {
         }
     }
 
-    fn fail(&self, e: WriteError) -> String {
-        let code = bd_ffi::write_code(&e);
-        LAST.set(code);
-        e.to_string()
+    fn fail(&self, e: WriteError) -> SourceError {
+        classify_write_error(e)
     }
 
     /// Checks a change against permissions and any configured write scope, without any network call.
-    fn check(&self, op: Op) -> Result<Plan, String> {
-        let provider = self.locked()?;
+    fn check(&self, op: Op) -> Result<Plan, SourceError> {
+        let provider = self.locked().map_err(|m| SourceError::new("internal", m, true))?;
         let guard = Guard {
             store: provider.store(),
             drive: self.drive_id,
@@ -351,17 +433,24 @@ impl Drive {
         self.downloading.clear();
     }
 
-    /// Path, size, and eTag of a file being downloaded. Its pieces are asked one
-    /// by one: the answer is kept for the next piece, and reloaded on offset zero
-    /// or after cache invalidation.
-    fn file(&self, id: &str, force_reload: bool) -> (String, u64, Option<String>) {
-        self.downloading.get_or_load(id, force_reload, || {
-            let (size, etag) = self
+    /// Path, size, eTag, and optional cross-drive target of a file being downloaded.
+    /// Its pieces are asked one by one: the answer is kept for the next piece, and
+    /// reloaded on offset zero or after cache invalidation.
+    fn file(&self, id: &str, force_reload: bool) -> (String, u64, Option<String>, Option<(String, String)>) {
+        self.downloading.get_or_load_with_target(id, force_reload, || {
+            let (size, etag, remote_target) = self
                 .locked()
                 .ok()
                 .and_then(|p| p.store().remote_get(self.drive_id, id).ok().flatten())
-                .map_or((0, None), |row| (row.size, row.etag));
-            (self.path_of(id), size, etag)
+                .map_or((0, None, None), |row| {
+                    let is_file_shortcut = row.mount_id.is_none() && row.remote_drive_id.is_some();
+                    (
+                        row.size,
+                        if is_file_shortcut { None } else { row.etag },
+                        row.remote_drive_id.zip(row.remote_item_id),
+                    )
+                });
+            (self.path_of(id), size, etag, remote_target)
         })
     }
 
@@ -370,7 +459,7 @@ impl Drive {
         let path = self
             .locked()
             .ok()
-            .and_then(|p| p.store().path_of(self.drive_id, id).ok().flatten());
+            .and_then(|p| p.store().effective_path_of(self.drive_id, id).ok().flatten());
         path.unwrap_or_else(|| id.to_owned())
     }
 
@@ -397,10 +486,28 @@ impl Drive {
     }
 
     /// Checks, sends to OneDrive, records what OneDrive did.
-    fn send(&self, op: Op) -> Result<Option<Entry>, String> {
-        if bd_ffi::prefs::sync(&self.data_dir).paused {
-            LAST.set("network");
-            return Err("sync is paused".into());
+    /// Structural mutations (`CreateFolder`, `Move`, `Delete`) are durably queued
+    /// in `pending_ops` when sync is paused, when referencing a provisional ID or
+    /// pending item, or when a transient Graph/network error occurs.
+    fn send(&self, mut op: Op) -> Result<SendOutcome, SourceError> {
+        let paused = bd_ffi::prefs::sync(&self.data_dir).paused;
+        let structural = op.is_structural();
+        if paused && !structural {
+            return Err(SourceError::new("network", "sync is paused", true));
+        }
+        // Resolve any already-remapped provisional IDs before guard checks or Graph calls.
+        if let Ok(provider) = self.locked() {
+            let _ = op.resolve_ids(provider.store(), self.drive_id);
+        }
+        if !structural {
+            let waits_for_provisional = match &op {
+                Op::CreateFile { parent, .. } => bd_store::is_provisional_id(parent),
+                Op::Replace { id, .. } => bd_store::is_provisional_id(id),
+                _ => false,
+            };
+            if waits_for_provisional {
+                return Err(SourceError::new("network", "parent folder pending sync", true));
+            }
         }
         let (kind, what, total, key) = self.describe(&op);
         let reactive_perm_target = match &op {
@@ -413,7 +520,7 @@ impl Drive {
                 let same_parent = self
                     .locked()
                     .ok()
-                    .and_then(|p| p.store().remote_get(self.drive_id, id).ok().flatten())
+                    .and_then(|p| p.store().effective_get(self.drive_id, id).ok().flatten())
                     .is_some_and(|r| r.parent_id.as_deref() == Some(parent.as_str()));
                 same_parent.then(|| (id.clone(), bd_model::ItemPermissions::EDIT))
             }
@@ -422,50 +529,187 @@ impl Drive {
             Op::Replace { id, .. } | Op::Delete { id, .. } | Op::Move { id, .. } => Some(id.clone()),
             _ => None,
         };
-        let plan = self.check(op)?;
-        let doing = bd_activity::begin(&self.account, kind, &what, total).keyed(&key);
-        // The lock is not held during the network call.
-        let done = match self.runtime.block_on(plan.run(&mut self.graph.clone())) {
-            Ok(done) => done,
-            Err(e) => {
-                if matches!(e, WriteError::AccessDenied(_)) {
-                    if let (Some((target, bit)), Ok(provider)) = (reactive_perm_target, self.locked()) {
-                        let _ = provider.store().remote_clear_perm_bit(self.drive_id, &target, bit);
-                    }
-                } else if matches!(e, WriteError::Locked(_)) {
-                    if let (Some(target), Ok(provider)) = (lock_target, self.locked()) {
-                        let _ = provider.store().remote_set_perm_bit(
-                            self.drive_id,
-                            &target,
-                            bd_model::ItemPermissions::CHECKED_OUT_OTHER,
-                        );
+        let apply_reactive_error = |e: &WriteError| {
+            if matches!(e, WriteError::AccessDenied(_)) {
+                if let (Some((target, bit)), Ok(provider)) = (&reactive_perm_target, self.locked()) {
+                    let _ = provider.store().remote_clear_perm_bit(self.drive_id, target, *bit);
+                    if let Ok(Some(row)) = provider.store().remote_get(self.drive_id, target) {
+                        if let Some(mid) = row.mount_id {
+                            let _ = provider.store().mark_mount_read_only(self.drive_id, mid);
+                        } else if let Ok(Some(m)) = provider.store().get_mount_by_anchor(self.drive_id, target) {
+                            let _ = provider.store().mark_mount_read_only(self.drive_id, m.mount_id);
+                        }
                     }
                 }
-                let reason = self.fail(e);
-                doing.failed(&reason);
-                return Err(reason);
+            } else if matches!(e, WriteError::Locked(_)) {
+                if let (Some(target), Ok(provider)) = (&lock_target, self.locked()) {
+                    let _ = provider.store().remote_set_perm_bit(
+                        self.drive_id,
+                        target,
+                        bd_model::ItemPermissions::CHECKED_OUT_OTHER,
+                    );
+                }
             }
         };
-        doing.done();
-        let recorded = {
-            let provider = self.locked()?;
+        let recorded = if structural {
+            let plan = self.check(op)?;
+            let must_queue = if paused {
+                true
+            } else {
+                let provider = self.locked().map_err(|m| SourceError::new("internal", m, true))?;
+                bd_ffi::outbox::must_queue_structural(provider.store(), self.drive_id, plan.op())
+                    .map_err(|e| SourceError::new("internal", e.to_string(), true))?
+            };
+            if must_queue {
+                let provider = self.locked().map_err(|m| SourceError::new("internal", m, true))?;
+                let queued = bd_ffi::outbox::enqueue_structural(provider.store(), self.drive_id, &plan)
+                    .map_err(|e| self.fail(e))?;
+                return match queued {
+                    Some(item) => {
+                        let entry = provider
+                            .item(&item.id)
+                            .map_err(|e| SourceError::new("internal", e.to_string(), true))?
+                            .map(|item| {
+                                let writable = Some(self.item_writable(provider.store(), &item));
+                                entry_of(item, writable)
+                            })
+                            .ok_or_else(|| SourceError::new("internal", "the item is not visible", true))?;
+                        Ok(SendOutcome::Wrote(entry))
+                    }
+                    None => Ok(SendOutcome::Deleted),
+                };
+            }
+            let fallback_op = plan.op().clone();
+            let doing = bd_activity::begin(&self.account, kind, &what, total).keyed(&key);
+            let done = match self.runtime.block_on(plan.run(&mut self.graph.clone())) {
+                Ok(done) => {
+                    doing.done();
+                    done
+                }
+                Err(e) => {
+                    if write::is_transient_write_error(&e) {
+                        let provider = self.locked().map_err(|m| SourceError::new("internal", m, true))?;
+                        let guard = Guard {
+                            store: provider.store(),
+                            drive: self.drive_id,
+                            scope: self.scope(),
+                        };
+                        let fb_plan = guard.check(fallback_op).map_err(|e| self.fail(e))?;
+                        let queued = bd_ffi::outbox::enqueue_structural(provider.store(), self.drive_id, &fb_plan)
+                            .map_err(|e| self.fail(e))?;
+                        doing.done();
+                        return match queued {
+                            Some(item) => {
+                                let entry = provider
+                                    .item(&item.id)
+                                    .map_err(|e| SourceError::new("internal", e.to_string(), true))?
+                                    .map(|item| {
+                                        let writable = Some(self.item_writable(provider.store(), &item));
+                                        entry_of(item, writable)
+                                    })
+                                    .ok_or_else(|| SourceError::new("internal", "the item is not visible", true))?;
+                                Ok(SendOutcome::Wrote(entry))
+                            }
+                            None => Ok(SendOutcome::Deleted),
+                        };
+                    }
+                    apply_reactive_error(&e);
+                    let err = self.fail(e);
+                    doing.failed(&err.message);
+                    return Err(err);
+                }
+            };
+            let provider = self.locked().map_err(|m| SourceError::new("internal", m, true))?;
             let guard = Guard {
                 store: provider.store(),
                 drive: self.drive_id,
                 scope: self.scope(),
             };
             guard.record(done).map_err(|e| self.fail(e))?
+        } else {
+            struct DriveGuard<'a>(&'a Drive);
+            impl bd_ffi::write::GuardAccess for DriveGuard<'_> {
+                fn with_guard<T>(
+                    &mut self,
+                    f: impl FnOnce(&Guard<'_>) -> Result<T, WriteError>,
+                ) -> Result<T, WriteError> {
+                    let provider = self.0.locked().map_err(WriteError::NotSignedIn)?;
+                    let guard = Guard {
+                        store: provider.store(),
+                        drive: self.0.drive_id,
+                        scope: self.0.scope(),
+                    };
+                    f(&guard)
+                }
+            }
+            let mut graph = self.graph.clone();
+            let conflict_label = bd_model::names::computer_name();
+            let mut access = DriveGuard(self);
+            let mut doing = None;
+            let result = self.runtime.block_on(bd_ffi::write::execute(
+                &mut access,
+                &mut graph,
+                op,
+                &conflict_label,
+                || {
+                    doing = Some(bd_activity::begin(&self.account, kind, &what, total).keyed(&key));
+                },
+            ));
+            match result {
+                Ok(recorded) => {
+                    if let Some(t) = doing {
+                        t.done();
+                    }
+                    recorded
+                }
+                Err(e) => {
+                    apply_reactive_error(&e);
+                    let err = self.fail(e);
+                    if let Some(t) = doing {
+                        t.failed(&err.message);
+                    }
+                    return Err(err);
+                }
+            }
         };
         self.clear_downloading();
-        let Some(item) = recorded else {
-            return Ok(None);
-        };
-        let provider = self.locked()?;
-        let item = provider.item(&item.id).map_err(|e| e.to_string())?;
-        Ok(item.map(|item| {
+        let provider = self.locked().map_err(|m| SourceError::new("internal", m, true))?;
+        let make_entry = |item: bd_provider::Item| {
             let writable = Some(self.item_writable(provider.store(), &item));
             entry_of(item, writable)
-        }))
+        };
+        match recorded {
+            bd_ffi::write::Recorded::Wrote(item) => {
+                let entry = provider
+                    .item(&item.id)
+                    .map_err(|e| SourceError::new("internal", e.to_string(), true))?
+                    .map(make_entry)
+                    .ok_or_else(|| SourceError::new("internal", "the item is not visible", true))?;
+                Ok(SendOutcome::Wrote(entry))
+            }
+            bd_ffi::write::Recorded::Conflicted { server, conflict } => {
+                bd_activity::log_info(
+                    "sync",
+                    &self.account,
+                    format!("Saved conflict copy “{}” alongside “{}”", conflict.name, server.name),
+                );
+                let server_entry = provider
+                    .item(&server.id)
+                    .map_err(|e| SourceError::new("internal", e.to_string(), true))?
+                    .map(make_entry)
+                    .ok_or_else(|| SourceError::new("internal", "the server item is not visible", true))?;
+                let conflict_entry = provider
+                    .item(&conflict.id)
+                    .map_err(|e| SourceError::new("internal", e.to_string(), true))?
+                    .map(make_entry)
+                    .ok_or_else(|| SourceError::new("internal", "the conflict copy is not visible", true))?;
+                Ok(SendOutcome::Conflicted {
+                    server: server_entry,
+                    conflict: conflict_entry,
+                })
+            }
+            bd_ffi::write::Recorded::Deleted => Ok(SendOutcome::Deleted),
+        }
     }
 
     fn item_writable(&self, store: &Store, item: &bd_provider::Item) -> bool {
@@ -492,8 +736,10 @@ impl Drive {
         }
     }
 
-    fn write(&self, action: &'static str, op: Op) -> Result<Entry, String> {
-        let entry = self.send(op)?.ok_or("the item is not visible")?;
+    fn write(&self, action: &'static str, op: Op) -> Result<Entry, SourceError> {
+        let SendOutcome::Wrote(entry) = self.send(op)? else {
+            return Err(SourceError::new("internal", "the item is not visible", true));
+        };
         (self.on_event)(Event::Sent {
             action,
             what: entry.name.clone(),
@@ -531,17 +777,17 @@ impl Source for Drive {
             write::WriteScope::ReadOnly => false,
             write::WriteScope::Folder(scope_id) => is_in_scope(provider.store(), self.drive_id, folder_id, scope_id),
         };
-        let is_root = folder_id == self.root_id;
-        let prefs = is_root.then(bd_ffi::prefs::current);
+        let prefs = bd_ffi::prefs::current();
+        if !prefs.hidden_folders.is_empty() && is_hidden_or_descendant(&provider, self.drive_id, folder_id, &prefs) {
+            return Ok(Vec::new());
+        }
         let mut entries = Vec::new();
         let mut cursor = None;
         loop {
             let page = provider.children(folder_id, cursor, PAGE).map_err(|e| e.to_string())?;
             entries.extend(page.items.into_iter().filter_map(|item| {
-                if let Some(p) = &prefs {
-                    if item.is_folder && p.hides(&item.id) {
-                        return None;
-                    }
+                if item.is_folder && prefs.hides(&item.id) {
+                    return None;
                 }
                 let writable = match scope {
                     write::WriteScope::All => {
@@ -607,36 +853,86 @@ impl Source for Drive {
     }
 
     fn read(&self, file_id: &str, offset: u64, len: u64) -> Result<Vec<u8>, String> {
-        // Called from one of Windows' threads, never from the runtime's.
-        let (what, size, etag) = self.file(file_id, offset == 0);
-        let first = self.runtime.block_on(
-            self.graph
-                .download_range_matching(file_id, offset, len, etag.as_deref()),
-        );
-        // If SharePoint bumped the eTag right after creation or an Office AutoSave
-        // before our next delta poll, a fresh read starting at offset 0 refreshes
-        // the live eTag (or falls back to an unconditional read if unavailable);
-        // cross-version splicing protection remains active at offset > 0.
-        let (size, result) = match first {
-            Err(bd_graph::GraphError::PreconditionFailed) => self.downloading.recover_precondition_failed(
-                file_id,
-                offset,
-                &what,
-                size,
-                || {
-                    self.runtime
-                        .block_on(self.graph.get_item(file_id))
-                        .map(|item| (item.size, item.etag))
-                },
-                |fresh_etag| match fresh_etag {
-                    Some(etag) => {
+        // Called from one of Windows'/FUSE's threads, never from the runtime's.
+        if len == 0 {
+            return Ok(Vec::new());
+        }
+        let (what, size, etag, remote_target) = self.file(file_id, offset == 0);
+        let (graph, target_id) = match &remote_target {
+            Some((rd, ri)) => (self.graph.clone().for_drive(rd.clone()), ri.as_str()),
+            None => (self.graph.clone(), file_id),
+        };
+        let (size, result) = if len > bd_cloudfiles::CHUNK {
+            let slices: Vec<(u64, u64)> = bd_cloudfiles::chunks(offset, offset.saturating_add(len)).collect();
+            let join_parts = |parts: Vec<Vec<u8>>| {
+                let mut out = Vec::with_capacity(parts.iter().map(Vec::len).sum());
+                for part in parts {
+                    out.extend_from_slice(&part);
+                }
+                out
+            };
+            let first = self
+                .runtime
+                .block_on(graph.download_ranges_matching(
+                    target_id,
+                    &slices,
+                    etag.as_deref(),
+                    bd_graph::DOWNLOAD_PIPELINE_CONCURRENCY,
+                ))
+                .map(join_parts);
+            match first {
+                Err(bd_graph::GraphError::PreconditionFailed) => self.downloading.recover_precondition_failed(
+                    file_id,
+                    offset,
+                    &what,
+                    size,
+                    || {
                         self.runtime
-                            .block_on(self.graph.download_range_matching(file_id, offset, len, Some(etag)))
-                    }
-                    None => self.runtime.block_on(self.graph.download_range(file_id, offset, len)),
-                },
-            ),
-            other => (size, other),
+                            .block_on(graph.get_item(target_id))
+                            .map(|item| (item.size, item.etag))
+                    },
+                    |fresh_etag| {
+                        self.runtime
+                            .block_on(graph.download_ranges_matching(
+                                target_id,
+                                &slices,
+                                fresh_etag,
+                                bd_graph::DOWNLOAD_PIPELINE_CONCURRENCY,
+                            ))
+                            .map(join_parts)
+                    },
+                ),
+                other => (size, other),
+            }
+        } else {
+            let first = self
+                .runtime
+                .block_on(graph.download_range_matching(target_id, offset, len, etag.as_deref()));
+            // If SharePoint bumped the eTag right after creation or an Office AutoSave
+            // before our next delta poll, a fresh read starting at offset 0 refreshes
+            // the live eTag (or falls back to an unconditional read if unavailable);
+            // cross-version splicing protection remains active at offset > 0.
+            match first {
+                Err(bd_graph::GraphError::PreconditionFailed) => self.downloading.recover_precondition_failed(
+                    file_id,
+                    offset,
+                    &what,
+                    size,
+                    || {
+                        self.runtime
+                            .block_on(graph.get_item(target_id))
+                            .map(|item| (item.size, item.etag))
+                    },
+                    |fresh_etag| match fresh_etag {
+                        Some(etag) => {
+                            self.runtime
+                                .block_on(graph.download_range_matching(target_id, offset, len, Some(etag)))
+                        }
+                        None => self.runtime.block_on(graph.download_range(target_id, offset, len)),
+                    },
+                ),
+                other => (size, other),
+            }
         };
         match result {
             Ok(bytes) => {
@@ -658,7 +954,146 @@ impl Source for Drive {
         }
     }
 
-    fn check_delete(&self, id: &str) -> Result<(), String> {
+    fn read_chunks(
+        &self,
+        file_id: &str,
+        start: u64,
+        end: u64,
+        on_chunk: &mut dyn FnMut(u64, Vec<u8>) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let mut iter = bd_cloudfiles::chunks(start, end);
+        let Some((first_offset, first_len)) = iter.next() else {
+            return Ok(());
+        };
+        // Fast-path single-chunk reads without spawning pipeline tasks.
+        let Some(second) = iter.next() else {
+            let bytes = self.read(file_id, first_offset, first_len)?;
+            return on_chunk(first_offset, bytes);
+        };
+
+        let (what, size, etag, remote_target) = self.file(file_id, first_offset == 0);
+        let (graph, target_id) = match &remote_target {
+            Some((rd, ri)) => (self.graph.clone().for_drive(rd.clone()), ri.as_str()),
+            None => (self.graph.clone(), file_id),
+        };
+        let mut remaining = std::collections::VecDeque::new();
+        remaining.push_back((first_offset, first_len));
+        remaining.push_back(second);
+        remaining.extend(iter);
+
+        // Prime the cached download URL with the first chunk before pipelining
+        // the rest, so all concurrent chunk fetches share the cached URL and
+        // preserve offset-0 PreconditionFailed retry semantics.
+        let (o0, l0) = remaining.pop_front().unwrap();
+        let (size, first_bytes, active_etag) = {
+            let first = self
+                .runtime
+                .block_on(graph.download_range_matching(target_id, o0, l0, etag.as_deref()));
+            let mut refreshed_etag = etag.clone();
+            let (size, res) = match first {
+                Err(bd_graph::GraphError::PreconditionFailed) => self.downloading.recover_precondition_failed(
+                    file_id,
+                    o0,
+                    &what,
+                    size,
+                    || {
+                        self.runtime
+                            .block_on(graph.get_item(target_id))
+                            .map(|item| (item.size, item.etag))
+                    },
+                    |fresh_etag| {
+                        refreshed_etag = fresh_etag.map(str::to_owned);
+                        match fresh_etag {
+                            Some(e) => self
+                                .runtime
+                                .block_on(graph.download_range_matching(target_id, o0, l0, Some(e))),
+                            None => self.runtime.block_on(graph.download_range(target_id, o0, l0)),
+                        }
+                    },
+                ),
+                other => (size, other),
+            };
+            match res {
+                Ok(bytes) => (size, bytes, refreshed_etag),
+                Err(e) => {
+                    let reason = e.to_string();
+                    bd_activity::note(
+                        &self.account,
+                        bd_activity::Kind::Download,
+                        &what,
+                        bd_activity::Outcome::Failed,
+                        0,
+                        &reason,
+                    );
+                    return Err(reason);
+                }
+            }
+        };
+        bd_activity::downloaded(&self.account, file_id, &what, first_bytes.len() as u64, size);
+        on_chunk(o0, first_bytes)?;
+
+        let window = bd_graph::DOWNLOAD_PIPELINE_CONCURRENCY.max(1);
+        let mut in_flight: std::collections::VecDeque<(u64, tokio::task::JoinHandle<bd_graph::Result<Vec<u8>>>)> =
+            std::collections::VecDeque::with_capacity(window);
+
+        let spawn_one = |offset: u64, len: u64| {
+            let graph = graph.clone();
+            let id = target_id.to_owned();
+            let etag = active_etag.clone();
+            let handle = self
+                .runtime
+                .spawn(async move { graph.download_range_matching(&id, offset, len, etag.as_deref()).await });
+            (offset, handle)
+        };
+
+        while in_flight.len() < window {
+            let Some((offset, len)) = remaining.pop_front() else {
+                break;
+            };
+            in_flight.push_back(spawn_one(offset, len));
+        }
+
+        while let Some((offset, handle)) = in_flight.pop_front() {
+            if let Some((next_offset, next_len)) = remaining.pop_front() {
+                in_flight.push_back(spawn_one(next_offset, next_len));
+            }
+            let fetched = self.runtime.block_on(handle);
+            let bytes = match fetched {
+                Ok(Ok(bytes)) => bytes,
+                Ok(Err(e)) => {
+                    for (_, h) in in_flight {
+                        h.abort();
+                    }
+                    let reason = e.to_string();
+                    bd_activity::note(
+                        &self.account,
+                        bd_activity::Kind::Download,
+                        &what,
+                        bd_activity::Outcome::Failed,
+                        0,
+                        &reason,
+                    );
+                    return Err(reason);
+                }
+                Err(e) => {
+                    for (_, h) in in_flight {
+                        h.abort();
+                    }
+                    return Err(format!("download task failed: {e}"));
+                }
+            };
+            bd_activity::downloaded(&self.account, file_id, &what, bytes.len() as u64, size);
+            if let Err(e) = on_chunk(offset, bytes) {
+                for (_, h) in in_flight {
+                    h.abort();
+                }
+                return Err(e);
+            }
+        }
+        Ok(())
+    }
+
+    fn check_delete(&self, id: &str) -> Result<(), SourceError> {
         self.check(Op::Delete {
             id: id.to_owned(),
             base: None,
@@ -667,7 +1102,7 @@ impl Source for Drive {
         .map(|_| ())
     }
 
-    fn delete(&self, id: &str) -> Result<(), String> {
+    fn delete(&self, id: &str) -> Result<(), SourceError> {
         let what = self.name_of(id);
         match self.send(Op::Delete {
             id: id.to_owned(),
@@ -679,15 +1114,12 @@ impl Source for Drive {
                 Ok(())
             }
             // Already deleted on OneDrive (e.g. its parent folder was just deleted recursively).
-            Err(_) if LAST.get() == "not_found" => {
-                LAST.set("");
-                Ok(())
-            }
+            Err(e) if e.code == "not_found" => Ok(()),
             Err(e) => Err(e),
         }
     }
 
-    fn check_move(&self, id: &str, parent_id: &str, name: &str) -> Result<(), String> {
+    fn check_move(&self, id: &str, parent_id: &str, name: &str) -> Result<(), SourceError> {
         self.check(Op::Move {
             id: id.to_owned(),
             parent: parent_id.to_owned(),
@@ -697,7 +1129,7 @@ impl Source for Drive {
         .map(|_| ())
     }
 
-    fn move_item(&self, id: &str, parent_id: &str, name: &str) -> Result<(), String> {
+    fn move_item(&self, id: &str, parent_id: &str, name: &str) -> Result<(), SourceError> {
         self.send(Op::Move {
             id: id.to_owned(),
             parent: parent_id.to_owned(),
@@ -711,7 +1143,7 @@ impl Source for Drive {
         Ok(())
     }
 
-    fn create_folder(&self, parent_id: &str, name: &str) -> Result<Entry, String> {
+    fn create_folder(&self, parent_id: &str, name: &str) -> Result<Entry, SourceError> {
         self.write(
             "create_folder",
             Op::CreateFolder {
@@ -721,7 +1153,7 @@ impl Source for Drive {
         )
     }
 
-    fn create_file(&self, parent_id: &str, name: &str, content: &Path) -> Result<Entry, String> {
+    fn create_file(&self, parent_id: &str, name: &str, content: &Path) -> Result<Entry, SourceError> {
         let op = Op::CreateFile {
             parent: parent_id.to_owned(),
             name: name.to_owned(),
@@ -730,20 +1162,35 @@ impl Source for Drive {
         self.write("create_file", op)
     }
 
-    fn replace(&self, id: &str, version: &str, content: &Path) -> Result<Entry, String> {
+    fn replace(&self, id: &str, version: &str, content: &Path) -> Result<ReplaceOutcome, SourceError> {
         // Require the version the local folder was based on to still match OneDrive
-        // so concurrent remote edits are never silently overwritten.
-        self.write(
-            "replace",
-            Op::Replace {
-                id: id.to_owned(),
-                src: content.to_owned(),
-                base: (!version.is_empty()).then(|| version.to_owned()),
-            },
-        )
+        // so concurrent remote edits are never silently overwritten; conflicts are
+        // resolved in the shared engine by uploading a conflict copy.
+        let op = Op::Replace {
+            id: id.to_owned(),
+            src: content.to_owned(),
+            base: (!version.is_empty()).then(|| version.to_owned()),
+        };
+        match self.send(op)? {
+            SendOutcome::Wrote(entry) => {
+                (self.on_event)(Event::Sent {
+                    action: "replace",
+                    what: entry.name.clone(),
+                });
+                Ok(ReplaceOutcome::Replaced(entry))
+            }
+            SendOutcome::Conflicted { server, conflict } => {
+                (self.on_event)(Event::Sent {
+                    action: "conflict",
+                    what: conflict.name.clone(),
+                });
+                Ok(ReplaceOutcome::Conflicted { server, conflict })
+            }
+            SendOutcome::Deleted => Err(SourceError::new("internal", "the item is not visible", true)),
+        }
     }
 
-    fn check_create(&self, parent_id: &str, name: &str) -> Result<(), String> {
+    fn check_create(&self, parent_id: &str, name: &str) -> Result<(), SourceError> {
         self.check(Op::CreateFolder {
             parent: parent_id.to_owned(),
             name: name.to_owned(),
@@ -751,7 +1198,7 @@ impl Source for Drive {
         .map(|_| ())
     }
 
-    fn check_replace(&self, id: &str) -> Result<(), String> {
+    fn check_replace(&self, id: &str) -> Result<(), SourceError> {
         let op = Op::Replace {
             id: id.to_owned(),
             src: PathBuf::new(),
@@ -764,20 +1211,33 @@ impl Source for Drive {
         bd_ffi::write::stays_local(name)
     }
 
-    fn passing(&self) -> bool {
-        // No network, expired sign-in, busy database, or local file changed
-        // mid-upload: the change waits and is retried on the next tick.
-        matches!(
-            LAST.get(),
-            "network" | "not_signed_in" | "internal" | "local_file_changed"
-        )
+    fn stays_local_in(&self, parent_id: &str, name: &str) -> bool {
+        if bd_ffi::write::stays_local(name) {
+            return true;
+        }
+        if bd_ffi::prefs::current().exclude_paths.is_empty() {
+            return false;
+        }
+        let Ok(provider) = self.locked() else {
+            return false;
+        };
+        let parent_path = provider
+            .store()
+            .path_of(self.drive_id, parent_id)
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        let rel_path = if parent_path.is_empty() {
+            name.to_owned()
+        } else {
+            format!("{parent_path}/{name}")
+        };
+        bd_ffi::write::stays_local_path(&rel_path)
     }
 
-    fn refused(&self, action: &str, what: &str, reason: &str) {
-        let code = match LAST.replace("") {
-            "" => "internal",
-            c => c,
-        };
+    fn refused(&self, action: &str, what: &str, err: &SourceError) {
+        let code = if err.code.is_empty() { "internal" } else { err.code };
+        let reason = err.message.as_str();
         // System and temporary files do not deserve an alert.
         if code != "ignored" {
             let kind = match action {
@@ -787,7 +1247,7 @@ impl Source for Drive {
                 _ => bd_activity::Kind::Upload,
             };
             // Changes that only wait (no network, local file changed…) were already told as failed.
-            if !matches!(code, "network" | "not_signed_in" | "internal" | "local_file_changed") {
+            if !is_passing_code(code) {
                 bd_activity::note(&self.account, kind, what, bd_activity::Outcome::Refused, 0, reason);
             }
             bd_ffi::append_refusal(&self.data_dir.join(bd_ffi::REFUSALS_FILE), action, what, code, reason);
@@ -795,7 +1255,7 @@ impl Source for Drive {
         (self.on_event)(Event::Refused {
             action: action.to_owned(),
             what: what.to_owned(),
-            reason: reason.to_owned(),
+            reason: err.message.clone(),
         });
     }
 }
@@ -805,7 +1265,7 @@ impl Source for Drive {
 fn is_in_scope(store: &Store, drive_id: i64, id: &str, scope_id: &str) -> bool {
     let mut cur = id.to_owned();
     for _ in 0..4096 {
-        let Ok(Some(row)) = store.remote_get(drive_id, &cur) else {
+        let Ok(Some(row)) = store.effective_get(drive_id, &cur) else {
             return false;
         };
         if row.deleted || row.package {
@@ -817,6 +1277,23 @@ fn is_in_scope(store: &Store, drive_id: i64, id: &str, scope_id: &str) -> bool {
         match row.parent_id {
             Some(parent) => cur = parent,
             None => return false,
+        }
+    }
+    false
+}
+
+fn is_hidden_or_descendant(provider: &Provider, drive: i64, id: &str, prefs: &bd_ffi::prefs::Prefs) -> bool {
+    let mut cur = id.to_owned();
+    for _ in 0..4096 {
+        if prefs.hides(&cur) {
+            return true;
+        }
+        match provider.store().remote_get(drive, &cur) {
+            Ok(Some(row)) => match row.parent_id {
+                Some(parent) => cur = parent,
+                None => break,
+            },
+            _ => break,
         }
     }
     false
@@ -911,14 +1388,14 @@ fn signed_in(store: &Store) -> Result<(i64, String), String> {
 struct Prepared {
     drive: Arc<Drive>,
     mounted: Mounted,
-    updates: Option<Store>,
+    updates: Store,
     delta: GraphClient,
     auth: Arc<Authenticator>,
     drive_id: i64,
 }
 
 /// Everything that can fail before the folder is served.
-fn prepare(config: &Config) -> Result<Prepared, String> {
+fn prepare(config: &Config, local_nudge: Arc<Notify>) -> Result<Prepared, String> {
     let db = config.data_dir.join("state.db");
     let store = Store::open(&db).map_err(|e| e.to_string())?;
     let (drive_id, account) = signed_in(&store)?;
@@ -932,12 +1409,13 @@ fn prepare(config: &Config) -> Result<Prepared, String> {
         WriteFolder::Path(path) => Some(folder_at(&provider, drive_id, &root.id, path)?),
         _ => None,
     };
-    let mut auth = Authenticator::new(bd_ffi::library::token_path(&config.data_dir));
+    let policy = bd_auth::policy::EnterprisePolicy::load().map_err(|e| e.to_string())?;
+    let mut auth = Authenticator::from_policy(bd_ffi::library::token_path(&config.data_dir), &policy);
     if bd_ffi::library::needs_sharepoint_scopes(&config.data_dir) {
         auth = auth.with_required_scopes(bd_ffi::SHAREPOINT_SCOPES);
     }
     let auth = Arc::new(auth);
-    let graph = GraphClient::new(auth.clone()).map_err(|e| e.to_string())?;
+    let graph = GraphClient::from_policy(auth.clone(), &policy).map_err(|e| e.to_string())?;
     // A SharePoint library is another drive than the account's own.
     let graph = match bd_ffi::library::load(&config.data_dir) {
         Some(library) => graph.for_drive(library.drive_id),
@@ -960,22 +1438,26 @@ fn prepare(config: &Config) -> Result<Prepared, String> {
         downloading: DownloadCache::default(),
         account: config.data_dir.to_string_lossy().into_owned(),
     });
+    let wakeup: bd_cloudfiles::Wakeup = Arc::new(move || local_nudge.notify_one());
     #[cfg(windows)]
     let mounted = {
-        let mounted = bd_cloudfiles::mount(
-            &config.folder,
-            &presentation(
-                &registration_account(&config.data_dir, &account),
-                &config.icon,
-                &config
-                    .folder
-                    .file_name()
-                    .map_or(crate::DEFAULT_FOLDER_NAME.into(), |name| name.to_string_lossy()),
-            ),
-            &root.id,
-            drive.clone(),
-        )
-        .map_err(|e| e.to_string())?;
+        let mounted = Arc::new(
+            bd_cloudfiles::mount(
+                &config.folder,
+                &presentation(
+                    &registration_account(&config.data_dir, &account),
+                    &config.icon,
+                    &config
+                        .folder
+                        .file_name()
+                        .map_or(crate::DEFAULT_FOLDER_NAME.into(), |name| name.to_string_lossy()),
+                ),
+                &root.id,
+                drive.clone(),
+                Some(wakeup),
+            )
+            .map_err(|e| e.to_string())?,
+        );
         // Register native Microsoft Office co-authoring & AutoSave hook.
         // If an existing profile pre-dates `webUrl` caching in `account.json`,
         // fetch `drive_info()` once in the background and register right after.
@@ -1009,8 +1491,9 @@ fn prepare(config: &Config) -> Result<Prepared, String> {
             folder: config.folder.clone(),
             data: config.data_dir.join("folder"),
             root_id: root.id.clone(),
+            settle: None,
         };
-        let mounted = Arc::new(bd_fuse::mount(&options, drive.clone())?);
+        let mounted = Arc::new(bd_fuse::mount(&options, drive.clone(), Some(wakeup))?);
         // Remembered only AFTER mounting succeeds so `is_registered` never lies.
         let _ = bd_model::private_fs::write_private_atomic(
             &config.data_dir.join(FOLDER_FILE),
@@ -1018,13 +1501,9 @@ fn prepare(config: &Config) -> Result<Prepared, String> {
         );
         mounted
     };
-    // Only open a second SQLite connection when this engine polls OneDrive itself;
-    // when the host app owns delta polling (`poll: false`), `drive.provider` suffices.
-    let updates = if config.poll {
-        Some(Store::open(&db).map_err(|e| e.to_string())?)
-    } else {
-        None
-    };
+    // Dedicated SQLite WAL connection for background outbox replay and (when `config.poll`
+    // is true) delta polling, so `drive.provider` is never locked across network I/O.
+    let updates = Store::open(&db).map_err(|e| e.to_string())?;
     Ok(Prepared {
         drive,
         mounted,
@@ -1035,10 +1514,60 @@ fn prepare(config: &Config) -> Result<Prepared, String> {
     })
 }
 
+/// Drives local-change dispatch on immediate wakeups, exact settle deadlines,
+/// and a fallback periodic tick, completely decoupled from remote polling/refresh.
+async fn run_local_loop<P, F, Fut>(
+    mut stop_rx: watch::Receiver<bool>,
+    local_nudge: Arc<Notify>,
+    fallback_tick: Duration,
+    mut is_paused: P,
+    mut dispatch: F,
+) where
+    P: FnMut() -> bool,
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = bd_cloudfiles::Sent>,
+{
+    let mut ticks = tokio::time::interval(fallback_tick);
+    ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut settle_deadline: Option<tokio::time::Instant> = None;
+
+    loop {
+        if *stop_rx.borrow() {
+            break;
+        }
+        tokio::select! {
+            biased;
+            res = stop_rx.changed() => {
+                if res.is_err() || *stop_rx.borrow() {
+                    break;
+                }
+            }
+            _ = local_nudge.notified() => {}
+            _ = async {
+                if let Some(deadline) = settle_deadline {
+                    tokio::time::sleep_until(deadline).await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {}
+            _ = ticks.tick() => {}
+        }
+        if *stop_rx.borrow() {
+            break;
+        }
+        if is_paused() {
+            settle_deadline = None;
+            continue;
+        }
+        let sent = dispatch().await;
+        settle_deadline = sent.next_ready_in.map(|d| tokio::time::Instant::now() + d);
+    }
+}
+
 async fn serve(
     config: Config,
     ready: std::sync::mpsc::Sender<Result<Started, String>>,
-    stop: Arc<Notify>,
+    stop_rx: watch::Receiver<bool>,
     nudge: Arc<Notify>,
 ) {
     let folder_label = config
@@ -1046,6 +1575,7 @@ async fn serve(
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| config.folder.display().to_string());
+    let local_nudge = Arc::new(Notify::new());
     let Prepared {
         drive,
         mounted,
@@ -1053,7 +1583,7 @@ async fn serve(
         mut delta,
         auth,
         drive_id,
-    } = match prepare(&config) {
+    } = match prepare(&config, local_nudge.clone()) {
         Ok(parts) => parts,
         Err(e) => {
             bd_activity::log_error("folder", &folder_label, format!("Could not start folder engine: {e}"));
@@ -1070,8 +1600,37 @@ async fn serve(
     let _ = ready.send(Ok(()));
     #[cfg(target_os = "linux")]
     let _ = ready.send(Ok(mounted.clone()));
-    let report = config.on_event.clone();
 
+    let local_data_dir = config.data_dir.clone();
+    let local_mounted = mounted.clone();
+    let local_stop = stop_rx.clone();
+    let local_nudge_for_task = local_nudge.clone();
+    let local_task = tokio::spawn(async move {
+        run_local_loop(
+            local_stop,
+            local_nudge_for_task,
+            TICK,
+            || bd_ffi::prefs::sync(&local_data_dir).paused,
+            || {
+                let m = local_mounted.clone();
+                async move {
+                    tokio::task::spawn_blocking(move || m.dispatch_local_changes())
+                        .await
+                        .unwrap_or_default()
+                }
+            },
+        )
+        .await;
+    });
+
+    let remote_mounted = mounted.clone();
+    let remote_data_dir = config.data_dir.clone();
+    #[cfg(windows)]
+    let remote_folder = config.folder.clone();
+    let remote_label = folder_label.clone();
+    let remote_poll = config.poll;
+    let report = config.on_event.clone();
+    let mut remote_stop = stop_rx;
     // The folder may be behind if OneDrive changed while nothing was serving it.
     let mut refresh = true;
     #[cfg(windows)]
@@ -1083,17 +1642,53 @@ async fn serve(
     let mut ticks = tokio::time::interval(TICK);
     ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut tick = 0u32;
-    let mut prefs = bd_ffi::prefs::sync(&config.data_dir);
+    let mut ticks_since_poll = POLL_EVERY_FALLBACK;
+    let mut push_due = false;
+    let mut prefs = bd_ffi::prefs::sync(&remote_data_dir);
+    let push_handle: Option<PushHandle> = if remote_poll {
+        let data_dir = remote_data_dir.clone();
+        Some(PushWatcher::spawn(
+            Arc::new(delta.clone()),
+            Arc::new(move || bd_ffi::prefs::sync(&data_dir).paused),
+            PushConfig::default(),
+        ))
+    } else {
+        None
+    };
     loop {
+        if *remote_stop.borrow() {
+            break;
+        }
+        let push_wait = async {
+            match push_handle.as_ref() {
+                Some(h) => h.notified().await,
+                None => std::future::pending::<()>().await,
+            }
+        };
         tokio::select! {
-            _ = stop.notified() => break,
+            biased;
+            res = remote_stop.changed() => {
+                if res.is_err() || *remote_stop.borrow() {
+                    break;
+                }
+            }
             _ = nudge.notified() => {
                 drive.clear_downloading();
                 refresh = true;
             }
-            _ = ticks.tick() => {}
+            _ = push_wait => {
+                push_due = true;
+            }
+            _ = ticks.tick() => {
+                tick = tick.wrapping_add(1);
+                ticks_since_poll = ticks_since_poll.saturating_add(1);
+            }
         }
-        let now = bd_ffi::prefs::sync(&config.data_dir);
+        if *remote_stop.borrow() {
+            break;
+        }
+        let now = bd_ffi::prefs::sync(&remote_data_dir);
+        let unpaused = prefs.paused && !now.paused;
         if now.hidden_folders != prefs.hidden_folders || now.paused != prefs.paused {
             refresh = true;
             #[cfg(windows)]
@@ -1102,47 +1697,86 @@ async fn serve(
             }
         }
         prefs = now;
+        if unpaused {
+            local_nudge.notify_one();
+        }
         if prefs.paused {
+            push_due = false;
             continue;
         }
-        // What was created or modified in the folder goes first.
-        tokio::task::block_in_place(|| mounted.send_local_changes());
-        tick += 1;
-        if config.poll && tick % POLL_EVERY == 1 {
-            if let Some(updates) = updates.as_mut() {
-                match observe_remote(&mut delta, updates, drive_id, |_| {}).await {
-                    Ok(scan) => {
-                        if scan.upserted + scan.deleted > 0 {
+        // Drain queued offline structural mutations in causal order before polling delta,
+        // so newly-created offline folders get real OneDrive IDs before child uploads run.
+        if updates.has_pending_ops(drive_id).unwrap_or(false) {
+            let account = remote_data_dir.to_string_lossy().into_owned();
+            let replay = bd_ffi::outbox::replay_due(
+                &updates,
+                drive_id,
+                &mut delta,
+                bd_ffi::outbox::ReplayContext {
+                    data_dir: Some(&remote_data_dir),
+                    account: Some(&account),
+                },
+            )
+            .await;
+            if replay.changed() {
+                local_nudge.notify_one();
+                refresh = true;
+                #[cfg(windows)]
+                {
+                    force_refresh = true;
+                }
+            }
+        }
+        let poll_every = if push_handle.as_ref().is_some_and(|h| h.is_connected()) {
+            POLL_EVERY_PUSH
+        } else {
+            POLL_EVERY_FALLBACK
+        };
+        let should_poll = remote_poll && (std::mem::take(&mut push_due) || ticks_since_poll >= poll_every);
+        if should_poll {
+            ticks_since_poll = 0;
+            match observe_remote(&mut delta, &mut updates, drive_id, |_| {}).await {
+                Ok(scan) => {
+                    if scan.upserted + scan.deleted > 0 {
+                        drive.clear_downloading();
+                        refresh = true;
+                    }
+                    if let Ok(mount_scan) = bd_sync::observe_mounts(&mut delta, &mut updates, drive_id, |_| {}).await {
+                        if mount_scan.upserted + mount_scan.deleted > 0 {
                             drive.clear_downloading();
                             refresh = true;
                         }
-                        if bd_ffi::library::load(&config.data_dir).is_some() {
-                            if let Ok(changed) =
-                                bd_ffi::library::sync_permissions(&config.data_dir, &auth, updates, drive_id, false)
-                                    .await
-                            {
-                                refresh |= changed > 0;
-                            }
+                    }
+                    if bd_ffi::library::load(&remote_data_dir).is_some() {
+                        if let Ok(bd_ffi::library::PermsSyncOutcome::Completed { changed }) =
+                            bd_ffi::library::sync_permissions_or_schedule(
+                                &remote_data_dir,
+                                &auth,
+                                &updates,
+                                drive_id,
+                                false,
+                                Some(nudge.clone()),
+                            )
+                            .await
+                        {
+                            refresh |= changed > 0;
                         }
                     }
-                    Err(e) => {
-                        bd_activity::log_error("sync", &folder_label, format!("OneDrive could not be read: {e}"));
-                        report(Event::Trouble(format!("OneDrive could not be read: {e}")));
-                    }
+                }
+                Err(e) => {
+                    bd_activity::log_error("sync", &remote_label, format!("OneDrive could not be read: {e}"));
+                    report(Event::Trouble(format!("OneDrive could not be read: {e}")));
                 }
             }
         }
         #[cfg(windows)]
         {
             let skipped_due = retry_skipped_at.is_some_and(|at| tick >= at);
-            let stale = mounted.is_stale();
+            let stale = remote_mounted.is_stale();
             if !refresh && !stale && !skipped_due && !force_refresh {
                 continue;
             }
-            let current_anchor = match updates.as_ref() {
-                Some(updates) => updates.change_anchor(drive_id).ok(),
-                None => drive.locked().ok().and_then(|p| p.store().change_anchor(drive_id).ok()),
-            };
+            let current_anchor = updates.change_anchor(drive_id).ok();
             // Skip redundant full folder walks when a nudge fired with no new remote changes.
             if !force_refresh
                 && !stale
@@ -1168,26 +1802,39 @@ async fn serve(
             force_refresh = false;
             retry_skipped_at = None;
             // The refresh walks the folder: keep it off the async threads.
+            let m = remote_mounted.clone();
             let (refresh_result, reconciled_anchor) = match plan {
                 RefreshPlan::Incremental { targets, anchor } => (
-                    tokio::task::block_in_place(|| mounted.refresh_folders(&targets)),
+                    match tokio::task::spawn_blocking(move || m.refresh_folders(&targets)).await {
+                        Ok(res) => res,
+                        Err(e) => Err(bd_cloudfiles::Error::System(format!("refresh task failed: {e}"))),
+                    },
                     Some(anchor),
                 ),
-                RefreshPlan::Full => (tokio::task::block_in_place(|| mounted.refresh()), current_anchor),
+                RefreshPlan::Full => (
+                    match tokio::task::spawn_blocking(move || m.refresh()).await {
+                        Ok(res) => res,
+                        Err(e) => Err(bd_cloudfiles::Error::System(format!("refresh task failed: {e}"))),
+                    },
+                    current_anchor,
+                ),
             };
             if let Ok(provider) = drive.locked() {
                 provider.store().shrink_memory();
             }
             match refresh_result {
                 Ok(done) => {
-                    let pending_pins = crate::take_pending_pins(&config.data_dir);
+                    let pending_pins = crate::take_pending_pins(&remote_data_dir);
                     if !pending_pins.is_empty() {
-                        let (restored, skipped) = tokio::task::block_in_place(|| {
-                            bd_cloudfiles::takeover::restore_pin_states(&config.folder, &pending_pins)
-                        });
+                        let pin_folder = remote_folder.clone();
+                        let (restored, skipped) = tokio::task::spawn_blocking(move || {
+                            bd_cloudfiles::takeover::restore_pin_states(&pin_folder, &pending_pins)
+                        })
+                        .await
+                        .unwrap_or((0, 0));
                         bd_activity::log_info(
                             "folder",
-                            &folder_label,
+                            &remote_label,
                             format!(
                                 "Restored offline pin state on {restored} item(s) after takeover ({skipped} skipped)"
                             ),
@@ -1204,7 +1851,7 @@ async fn serve(
                     }
                 }
                 Err(e) => {
-                    bd_activity::log_error("folder", &folder_label, format!("Folder refresh failed: {e}"));
+                    bd_activity::log_error("folder", &remote_label, format!("Folder refresh failed: {e}"));
                     report(Event::Trouble(format!("the folder could not be refreshed: {e}")));
                 }
             }
@@ -1212,10 +1859,18 @@ async fn serve(
         #[cfg(target_os = "linux")]
         if std::mem::take(&mut refresh) {
             // Folders are listed from the database: forgetting what was listed is enough.
-            mounted.refresh();
+            remote_mounted.refresh();
+            if let Ok(provider) = drive.locked() {
+                provider.store().shrink_memory();
+            }
         }
     }
+    if let Some(handle) = push_handle {
+        handle.stop();
+    }
+    let _ = local_task.await;
     bd_activity::log_info("folder", &folder_label, "Folder engine stopped");
+    drop(remote_mounted);
     drop(mounted);
 }
 
@@ -1267,13 +1922,19 @@ pub fn unregister(data_dir: &Path) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use std::cell::Cell;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
 
+    use bd_cloudfiles::Sent;
+    use bd_ffi::write::WriteError;
     use bd_graph::GraphError;
     use bd_model::{AccountKind, ItemPermissions, RemoteChange, RemoteItem};
+    use tokio::sync::{watch, Notify};
 
     use super::*;
 
-    fn remote_item(id: &str, parent: Option<&str>, name: &str, folder: bool, package: bool) -> RemoteChange {
+    fn remote_item_pkg(id: &str, parent: Option<&str>, name: &str, folder: bool, package: bool) -> RemoteChange {
         RemoteChange::Upsert(RemoteItem {
             id: id.into(),
             parent_id: parent.map(Into::into),
@@ -1287,7 +1948,17 @@ mod tests {
             package,
             shared: false,
             checked_out_by: None,
+            remote_drive_id: None,
+            remote_item_id: None,
         })
+    }
+
+    fn folder_item(id: &str, parent_id: Option<&str>, name: &str) -> RemoteChange {
+        remote_item_pkg(id, parent_id, name, true, false)
+    }
+
+    fn item(id: &str, parent_id: Option<&str>, name: &str, is_folder: bool) -> RemoteChange {
+        remote_item_pkg(id, parent_id, name, is_folder, false)
     }
 
     fn test_drive(changes: &[RemoteChange]) -> (tempfile::TempDir, tokio::runtime::Runtime, Drive) {
@@ -1319,11 +1990,255 @@ mod tests {
         (dir, rt, drive)
     }
 
+    fn make_test_drive(dir: &Path) -> (Drive, i64) {
+        let mut store = Store::open(&dir.join("state.db")).unwrap();
+        let account_id = store
+            .upsert_account(bd_model::AccountKind::Personal, None, "user@example.com")
+            .unwrap();
+        let drive_id = store.upsert_drive(account_id, "drive-1").unwrap();
+        let changes = vec![
+            folder_item("root", None, "root"),
+            folder_item("d_work", Some("root"), "Work"),
+            folder_item("d_proj", Some("d_work"), "Projects"),
+            folder_item("d_arch", Some("d_work"), "Archive"),
+            folder_item("d_deep", Some("d_arch"), "Deep"),
+            RemoteChange::Upsert(RemoteItem {
+                id: "f_deep".into(),
+                parent_id: Some("d_deep".into()),
+                name: "secret.txt".into(),
+                is_folder: false,
+                size: 5,
+                etag: Some("e1".into()),
+                ctag: None,
+                quick_xor_hash: None,
+                modified: None,
+                package: false,
+                shared: false,
+                checked_out_by: None,
+                remote_drive_id: None,
+                remote_item_id: None,
+            }),
+            folder_item("d_build", Some("d_proj"), "Build"),
+        ];
+        store.apply_delta_page(drive_id, &changes, None, None).unwrap();
+        let provider = Provider::new(store, drive_id);
+        let auth = Arc::new(Authenticator::new(dir.join("token.json")));
+        let graph = GraphClient::new(auth).unwrap();
+        let drive = Drive {
+            provider: Mutex::new(provider),
+            graph,
+            runtime: tokio::runtime::Handle::try_current()
+                .unwrap_or_else(|_| bd_ffi::shared_runtime().unwrap().handle().clone()),
+            drive_id,
+            root_id: "root".into(),
+            write_folder: WriteFolder::All,
+            fixed: None,
+            data_dir: dir.to_owned(),
+            on_event: Arc::new(|_| {}),
+            downloading: DownloadCache::default(),
+            account: "user@example.com".into(),
+        };
+        (drive, drive_id)
+    }
+
     #[test]
     fn graph_dates_become_unix_seconds() {
         assert_eq!(super::unix_seconds("2023-11-14T22:13:20Z"), Some(1_700_000_000));
         assert_eq!(super::unix_seconds("2023-11-14T22:13:20.123Z"), Some(1_700_000_000));
         assert_eq!(super::unix_seconds("yesterday"), None);
+    }
+
+    #[test]
+    fn classify_write_error_separates_passing_and_refused_concurrently() {
+        let handles: Vec<_> = (0..8)
+            .map(|i| {
+                std::thread::spawn(move || {
+                    for _ in 0..50 {
+                        if i % 2 == 0 {
+                            let err = super::classify_write_error(WriteError::NotSignedIn("expired".into()));
+                            assert_eq!(err.code, "not_signed_in");
+                            assert!(err.passing);
+                        } else {
+                            let err = super::classify_write_error(WriteError::AccessDenied("forbidden".into()));
+                            assert_eq!(err.code, "access_denied");
+                            assert!(!err.passing);
+                        }
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+        let not_found = super::classify_write_error(WriteError::NotFound("item-1".into()));
+        assert_eq!(not_found.code, "not_found");
+        assert!(!not_found.passing);
+        let changed = super::classify_write_error(WriteError::Changed);
+        assert_eq!(changed.code, "changed");
+        assert!(!changed.passing);
+    }
+
+    #[test]
+    fn local_loop_wakes_on_nudge_and_exact_settle_deadline() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let (stop_tx, stop_rx) = watch::channel(false);
+            let local_nudge = Arc::new(Notify::new());
+            let calls = Arc::new(AtomicUsize::new(0));
+            let done = Arc::new(Notify::new());
+
+            let calls_in = calls.clone();
+            let done_in = done.clone();
+            let nudge_in = local_nudge.clone();
+
+            let task = tokio::spawn(async move {
+                super::run_local_loop(
+                    stop_rx,
+                    nudge_in,
+                    // Long fallback tick ensures wakeups come from nudge + exact settle deadline.
+                    Duration::from_secs(60),
+                    || false,
+                    move || {
+                        let calls = calls_in.clone();
+                        let done = done_in.clone();
+                        async move {
+                            let n = calls.fetch_add(1, Ordering::SeqCst);
+                            match n {
+                                // Initial immediate tick from interval(60s): nothing pending yet.
+                                0 => Sent::default(),
+                                // Woken by local_nudge: file still settling for 80 ms.
+                                1 => Sent {
+                                    waiting: 1,
+                                    next_ready_in: Some(Duration::from_millis(80)),
+                                    ..Sent::default()
+                                },
+                                // Woken by exact settle deadline: upload dispatched & completed.
+                                _ => {
+                                    done.notify_one();
+                                    Sent {
+                                        created: 1,
+                                        ..Sent::default()
+                                    }
+                                }
+                            }
+                        }
+                    },
+                )
+                .await;
+            });
+
+            // Wait briefly for the initial tick (call 0) to complete.
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+            let started = Instant::now();
+            local_nudge.notify_one();
+            tokio::time::timeout(Duration::from_secs(2), done.notified())
+                .await
+                .expect("settle deadline should wake local loop without waiting for 60s tick");
+            let elapsed = started.elapsed();
+            assert!(
+                elapsed >= Duration::from_millis(60) && elapsed < Duration::from_millis(1500),
+                "expected wakeup near 80ms settle deadline, got {elapsed:?}"
+            );
+            assert!(calls.load(Ordering::SeqCst) >= 3);
+
+            let _ = stop_tx.send(true);
+            tokio::time::timeout(Duration::from_secs(2), task)
+                .await
+                .expect("local loop should exit cleanly on stop")
+                .unwrap();
+        });
+    }
+
+    #[test]
+    fn slow_local_dispatch_does_not_block_independent_remote_wakeup() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let (stop_tx, stop_rx) = watch::channel(false);
+            let local_nudge = Arc::new(Notify::new());
+            let remote_nudge = Arc::new(Notify::new());
+            let release_local = Arc::new(Notify::new());
+            let local_entered = Arc::new(Notify::new());
+            let remote_ran = Arc::new(AtomicUsize::new(0));
+
+            let release_in = release_local.clone();
+            let entered_in = local_entered.clone();
+            let local_nudge_in = local_nudge.clone();
+            let local_stop = stop_rx.clone();
+            let local_task = tokio::spawn(async move {
+                let first = Arc::new(std::sync::atomic::AtomicBool::new(true));
+                super::run_local_loop(
+                    local_stop,
+                    local_nudge_in,
+                    Duration::from_secs(60),
+                    || false,
+                    move || {
+                        let first = first.clone();
+                        let release = release_in.clone();
+                        let entered = entered_in.clone();
+                        async move {
+                            if first.swap(false, Ordering::SeqCst) {
+                                entered.notify_one();
+                                release.notified().await;
+                            }
+                            Sent::default()
+                        }
+                    },
+                )
+                .await;
+            });
+
+            // Wait until local loop is blocked inside its dispatch.
+            tokio::time::timeout(Duration::from_secs(2), local_entered.notified())
+                .await
+                .unwrap();
+
+            // Independent remote wakeup must proceed immediately without waiting on local_task.
+            let mut remote_stop = stop_rx;
+            let remote_ran_in = remote_ran.clone();
+            let remote_done = Arc::new(Notify::new());
+            let remote_done_in = remote_done.clone();
+            let remote_nudge_in = remote_nudge.clone();
+            let remote_task = tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        biased;
+                        res = remote_stop.changed() => {
+                            if res.is_err() || *remote_stop.borrow() {
+                                break;
+                            }
+                        }
+                        _ = remote_nudge_in.notified() => {
+                            remote_ran_in.fetch_add(1, Ordering::SeqCst);
+                            remote_done_in.notify_one();
+                        }
+                    }
+                }
+            });
+
+            remote_nudge.notify_one();
+            tokio::time::timeout(Duration::from_millis(500), remote_done.notified())
+                .await
+                .expect("remote loop should not be blocked by local dispatch");
+            assert_eq!(remote_ran.load(Ordering::SeqCst), 1);
+
+            let _ = stop_tx.send(true);
+            release_local.notify_one();
+            tokio::time::timeout(Duration::from_secs(2), async {
+                let _ = tokio::join!(local_task, remote_task);
+            })
+            .await
+            .expect("both loops should stop cleanly");
+        });
     }
 
     #[test]
@@ -1520,14 +2435,14 @@ mod tests {
     #[test]
     fn drive_child_handles_indexed_lookup_hidden_root_folders_and_non_ascii_fallback() {
         let (dir, _rt, drive) = test_drive(&[
-            remote_item("R", None, "root", true, false),
-            remote_item("D", Some("R"), "Documents", true, false),
-            remote_item("H", Some("R"), "HiddenRoot", true, false),
-            remote_item("HC", Some("R"), "Café", true, false),
-            remote_item("A", Some("D"), "Report.docx", false, false),
-            remote_item("U", Some("D"), "résumé.txt", false, false),
-            remote_item("N", Some("D"), "Notebook", true, true),
-            remote_item("S", Some("N"), "Section.one", false, false),
+            remote_item_pkg("R", None, "root", true, false),
+            remote_item_pkg("D", Some("R"), "Documents", true, false),
+            remote_item_pkg("H", Some("R"), "HiddenRoot", true, false),
+            remote_item_pkg("HC", Some("R"), "Café", true, false),
+            remote_item_pkg("A", Some("D"), "Report.docx", false, false),
+            remote_item_pkg("U", Some("D"), "résumé.txt", false, false),
+            remote_item_pkg("N", Some("D"), "Notebook", true, true),
+            remote_item_pkg("S", Some("N"), "Section.one", false, false),
         ]);
 
         // Configure hidden root folders and ensure we restore default prefs at the end.
@@ -1562,10 +2477,6 @@ mod tests {
 
         // Restore default prefs so global process state is clean for other tests.
         bd_ffi::prefs::store(dir.path(), bd_ffi::prefs::Prefs::default()).unwrap();
-    }
-
-    fn item(id: &str, parent_id: Option<&str>, name: &str, is_folder: bool) -> RemoteChange {
-        remote_item(id, parent_id, name, is_folder, false)
     }
 
     fn build_drive(
@@ -1896,5 +2807,34 @@ mod tests {
             plan_incremental_refresh(&provider, drive, "root", anchor1),
             RefreshPlan::Full
         );
+    }
+
+    #[test]
+    fn nested_hidden_folders_and_relative_path_exclusions_are_enforced() {
+        let dir = tempfile::tempdir().unwrap();
+        let (drive, _) = make_test_drive(dir.path());
+        let prefs = bd_ffi::prefs::Prefs {
+            hidden_folders: vec!["d_arch".into()],
+            exclude_paths: vec!["Work/Projects/Build".into(), "node_modules".into()],
+            ..Default::default()
+        };
+        bd_ffi::prefs::store(dir.path(), prefs).unwrap();
+
+        // Nested hidden folder `d_arch` under `d_work` is filtered out at non-root depth.
+        let work_children: Vec<String> = drive.children("d_work").unwrap().into_iter().map(|e| e.name).collect();
+        assert_eq!(work_children, vec!["Projects"]);
+
+        // Hidden folder itself and its descendants return empty listings.
+        assert!(drive.children("d_arch").unwrap().is_empty());
+        assert!(drive.children("d_deep").unwrap().is_empty());
+
+        // Relative-path exclusions match via `stays_local_in`.
+        assert!(drive.stays_local_in("d_proj", "Build"));
+        assert!(drive.stays_local_in("d_build", "output.o"));
+        assert!(drive.stays_local_in("d_work", "node_modules"));
+        assert!(!drive.stays_local_in("d_proj", "src.rs"));
+
+        // Reset global prefs so other tests in the same process are unaffected.
+        bd_ffi::prefs::store(dir.path(), bd_ffi::prefs::Prefs::default()).unwrap();
     }
 }

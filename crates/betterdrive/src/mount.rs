@@ -96,3 +96,41 @@ pub fn unmount_all(root: &Path) -> Result<()> {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unmount_and_unmount_all_report_error_on_unregistered_data_dirs() {
+        let base = std::env::temp_dir().join(format!("bd-cli-mount-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("accounts/2")).unwrap();
+        std::fs::create_dir_all(base.join("accounts/3")).unwrap();
+
+        let err = unmount(&base).unwrap_err();
+        assert!(!err.to_string().is_empty());
+
+        let err_all = unmount_all(&base).unwrap_err();
+        assert!(
+            err_all.to_string().contains(&base.display().to_string()),
+            "unexpected error: {err_all}"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn print_handles_all_event_variants_without_panicking() {
+        print(Event::Sent {
+            action: "upload",
+            what: "report.txt".into(),
+        });
+        print(Event::Refused {
+            action: "delete".into(),
+            what: "locked.txt".into(),
+            reason: "read-only".into(),
+        });
+        print(Event::Trouble("temporary issue".into()));
+    }
+}

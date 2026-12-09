@@ -352,6 +352,8 @@ mod tests {
                 package: false,
                 shared: false,
                 checked_out_by: None,
+                remote_drive_id: None,
+                remote_item_id: None,
             }),
             RemoteChange::Upsert(RemoteItem {
                 id: "DIR1".into(),
@@ -366,6 +368,8 @@ mod tests {
                 package: false,
                 shared: false,
                 checked_out_by: None,
+                remote_drive_id: None,
+                remote_item_id: None,
             }),
             RemoteChange::Upsert(RemoteItem {
                 id: "DIR2".into(),
@@ -380,6 +384,8 @@ mod tests {
                 package: false,
                 shared: false,
                 checked_out_by: None,
+                remote_drive_id: None,
+                remote_item_id: None,
             }),
         ];
         if let Some(remote) = remote_bytes {
@@ -396,6 +402,8 @@ mod tests {
                 package: false,
                 shared: false,
                 checked_out_by: None,
+                remote_drive_id: None,
+                remote_item_id: None,
             }));
         }
         store.apply_delta_page(drive, &changes, None, Some("delta-1")).unwrap();
@@ -507,6 +515,8 @@ mod tests {
                         package: false,
                         shared: false,
                         checked_out_by: None,
+                        remote_drive_id: None,
+                        remote_item_id: None,
                     }),
                     RemoteChange::Upsert(RemoteItem {
                         id: "0123456789ABCDEF!200".into(),
@@ -521,6 +531,8 @@ mod tests {
                         package: false,
                         shared: false,
                         checked_out_by: None,
+                        remote_drive_id: None,
+                        remote_item_id: None,
                     }),
                     RemoteChange::Upsert(RemoteItem {
                         id: "0123456789ABCDEF!300".into(),
@@ -536,6 +548,8 @@ mod tests {
                         package: false,
                         shared: false,
                         checked_out_by: None,
+                        remote_drive_id: None,
+                        remote_item_id: None,
                     }),
                 ],
                 None,

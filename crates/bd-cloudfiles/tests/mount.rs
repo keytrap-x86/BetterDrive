@@ -10,7 +10,11 @@ use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use bd_cloudfiles::{mount, unregister, Entry, Presentation, Refreshed, Source, CHUNK};
+use bd_cloudfiles::{mount, unregister, Entry, Presentation, Refreshed, ReplaceOutcome, Source, SourceError, CHUNK};
+
+/// Serializes `StorageProviderSyncRootManager` registration/unregistration across
+/// parallel Windows tests to avoid `0x80070490` races.
+static REGISTER_LOCK: Mutex<()> = Mutex::new(());
 
 struct Memory {
     children: Mutex<HashMap<&'static str, Vec<Entry>>>,
@@ -98,11 +102,15 @@ impl Memory {
         self.contents.lock().unwrap()[id].clone()
     }
 
-    fn allowed(&self, id: &str) -> Result<(), String> {
+    fn allowed(&self, id: &str) -> Result<(), SourceError> {
         if self.writable.lock().unwrap().contains(&id) {
             Ok(())
         } else {
-            Err("outside the write folder".into())
+            Err(SourceError::new(
+                "outside_write_folder",
+                "outside the write folder",
+                false,
+            ))
         }
     }
 
@@ -145,30 +153,32 @@ impl Source for Memory {
         Ok(content[offset as usize..end].to_vec())
     }
 
-    fn check_delete(&self, id: &str) -> Result<(), String> {
+    fn check_delete(&self, id: &str) -> Result<(), SourceError> {
         self.allowed(id)
     }
 
-    fn delete(&self, id: &str) -> Result<(), String> {
+    fn delete(&self, id: &str) -> Result<(), SourceError> {
         self.allowed(id)?;
         self.take(id);
         self.log.lock().unwrap().push(format!("delete {id}"));
         Ok(())
     }
 
-    fn check_move(&self, id: &str, _parent_id: &str, _name: &str) -> Result<(), String> {
+    fn check_move(&self, id: &str, _parent_id: &str, _name: &str) -> Result<(), SourceError> {
         self.allowed(id)
     }
 
-    fn move_item(&self, id: &str, parent_id: &str, name: &str) -> Result<(), String> {
+    fn move_item(&self, id: &str, parent_id: &str, name: &str) -> Result<(), SourceError> {
         self.allowed(id)?;
-        let mut entry = self.take(id).ok_or("unknown item")?;
+        let mut entry = self
+            .take(id)
+            .ok_or_else(|| SourceError::new("not_found", "unknown item", false))?;
         entry.name = name.to_owned();
         let mut children = self.children.lock().unwrap();
         let parent = children
             .iter_mut()
             .find(|(folder, _)| **folder == parent_id)
-            .ok_or("unknown folder")?;
+            .ok_or_else(|| SourceError::new("not_found", "unknown folder", false))?;
         parent.1.push(entry);
         self.log
             .lock()
@@ -177,7 +187,7 @@ impl Source for Memory {
         Ok(())
     }
 
-    fn create_folder(&self, parent_id: &str, name: &str) -> Result<Entry, String> {
+    fn create_folder(&self, parent_id: &str, name: &str) -> Result<Entry, SourceError> {
         self.allowed(parent_id)?;
         let id: &'static str = Box::leak(format!("d-{name}").into_boxed_str());
         let entry = folder(id, name);
@@ -185,7 +195,7 @@ impl Source for Memory {
         children
             .iter_mut()
             .find(|(f, _)| **f == parent_id)
-            .ok_or("unknown folder")?
+            .ok_or_else(|| SourceError::new("not_found", "unknown folder", false))?
             .1
             .push(entry.clone());
         children.insert(id, Vec::new());
@@ -198,16 +208,16 @@ impl Source for Memory {
         Ok(entry)
     }
 
-    fn create_file(&self, parent_id: &str, name: &str, content: &Path) -> Result<Entry, String> {
+    fn create_file(&self, parent_id: &str, name: &str, content: &Path) -> Result<Entry, SourceError> {
         self.allowed(parent_id)?;
-        let bytes = std::fs::read(content).map_err(|e| e.to_string())?;
+        let bytes = std::fs::read(content).map_err(|e| SourceError::new("internal", e.to_string(), true))?;
         let id: &'static str = Box::leak(format!("f-{name}").into_boxed_str());
         let entry = file(id, name, bytes.len(), "v1");
         let mut children = self.children.lock().unwrap();
         children
             .iter_mut()
             .find(|(f, _)| **f == parent_id)
-            .ok_or("unknown folder")?
+            .ok_or_else(|| SourceError::new("not_found", "unknown folder", false))?
             .1
             .push(entry.clone());
         self.contents.lock().unwrap().insert(id, bytes);
@@ -216,26 +226,43 @@ impl Source for Memory {
         Ok(entry)
     }
 
-    fn replace(&self, id: &str, version: &str, content: &Path) -> Result<Entry, String> {
+    fn replace(&self, id: &str, version: &str, content: &Path) -> Result<ReplaceOutcome, SourceError> {
         self.allowed(id)?;
-        let bytes = std::fs::read(content).map_err(|e| e.to_string())?;
+        let bytes = std::fs::read(content).map_err(|e| SourceError::new("internal", e.to_string(), true))?;
         let mut children = self.children.lock().unwrap();
-        let entry = children
-            .values_mut()
-            .flatten()
-            .find(|e| e.id == id)
-            .ok_or("unknown item")?;
+        let (parent_id, idx) = children
+            .iter()
+            .find_map(|(&folder, list)| list.iter().position(|e| e.id == id).map(|idx| (folder, idx)))
+            .ok_or_else(|| SourceError::new("not_found", "unknown item", false))?;
+        if !version.is_empty() && children[parent_id][idx].version != version {
+            let server = children[parent_id][idx].clone();
+            let conflict_name = bd_model::names::conflict_name(&server.name, "PC", 1);
+            let conflict_id: &'static str = Box::leak(format!("conflict-{conflict_name}").into_boxed_str());
+            let conflict = file(conflict_id, &conflict_name, bytes.len(), "c1");
+            children.get_mut(parent_id).unwrap().push(conflict.clone());
+            self.contents.lock().unwrap().insert(conflict_id, bytes);
+            self.writable.lock().unwrap().push(conflict_id);
+            self.log
+                .lock()
+                .unwrap()
+                .push(format!("conflict {id} -> {conflict_name}"));
+            return Ok(ReplaceOutcome::Conflicted { server, conflict });
+        }
+        let entry = &mut children.get_mut(parent_id).unwrap()[idx];
         entry.size = bytes.len() as u64;
         entry.version = format!("{version}+");
         let entry = entry.clone();
         let mut contents = self.contents.lock().unwrap();
-        let key = *contents.keys().find(|k| **k == id).ok_or("unknown content")?;
+        let key = *contents
+            .keys()
+            .find(|k| **k == id)
+            .ok_or_else(|| SourceError::new("not_found", "unknown content", false))?;
         contents.insert(key, bytes);
         self.log.lock().unwrap().push(format!("replace {id}"));
-        Ok(entry)
+        Ok(ReplaceOutcome::Replaced(entry))
     }
 
-    fn refused(&self, action: &str, what: &str, _reason: &str) {
+    fn refused(&self, action: &str, what: &str, _err: &SourceError) {
         self.log.lock().unwrap().push(format!("refused {action} {what}"));
     }
 }
@@ -286,6 +313,7 @@ struct Cleanup(Presentation, PathBuf);
 
 impl Drop for Cleanup {
     fn drop(&mut self) {
+        let _guard = REGISTER_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         let _ = unregister(&self.0);
         let _ = std::fs::remove_dir_all(&self.1);
     }
@@ -315,7 +343,21 @@ fn a_folder_is_listed_downloaded_on_read_and_follows_the_source() {
     };
     let _cleanup = Cleanup(presentation.clone(), base.clone());
     let source = Arc::new(Memory::new());
-    let mounted = mount(&root, &presentation, "root", source.clone()).expect("mount");
+    let wakeups = Arc::new(AtomicUsize::new(0));
+    let wakeups_cb = wakeups.clone();
+    let mounted = {
+        let _guard = REGISTER_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        mount(
+            &root,
+            &presentation,
+            "root",
+            source.clone(),
+            Some(Arc::new(move || {
+                wakeups_cb.fetch_add(1, Ordering::SeqCst);
+            })),
+        )
+        .expect("mount")
+    };
     assert_eq!(mounted.path(), root);
 
     // Listing creates the placeholders, without reading any content.
@@ -471,6 +513,7 @@ fn a_folder_is_listed_downloaded_on_read_and_follows_the_source() {
         panic!("never saw {line:?}; log: {:?}", source.log.lock().unwrap());
     };
     let write = |sub: &str, text: &str| format!("[IO.File]::WriteAllText({}, '{text}')", at(sub));
+    let wakeups_before = wakeups.load(Ordering::SeqCst);
     let (ok, text) = act(&format!(
         "{}; New-Item -ItemType Directory -Path {} | Out-Null; {}; {}",
         write("Papers\\local.txt", "made here"),
@@ -480,6 +523,10 @@ fn a_folder_is_listed_downloaded_on_read_and_follows_the_source() {
     ));
     assert!(ok, "creating local items failed: {text}");
     wait_for("create_file d-docs/local.txt");
+    assert!(
+        wakeups.load(Ordering::SeqCst) > wakeups_before,
+        "watcher should trigger local wakeup on local edits"
+    );
     wait_for("create_folder d-docs/Sub");
     wait_for("create_file d-Sub/inner.txt");
     wait_for("refused create_file outside.txt");
@@ -634,6 +681,93 @@ finally { $f.Dispose() }
             attrs & FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS,
             0,
             "file was not dehydrated after external CfDehydratePlaceholder"
+        );
+
+        // Concurrent remote + local edit resolves via conflict copy:
+        // original placeholder aligns back to server (in-sync), conflict copy
+        // appears alongside it, and `refresh()` reports `skipped == 0`.
+        // Edit in-place with FileMode::Open (not CREATE_ALWAYS / WriteAllText)
+        // so Windows preserves the Cloud Files placeholder mark holding "v1".
+        let (ok, text) = act(r#"
+$p = Join-Path $env:BD_ROOT 'Papers\local.txt'
+$bytes = [Text.Encoding]::UTF8.GetBytes('local conflict edit')
+$f = [IO.File]::Open($p, [IO.FileMode]::Open, [IO.FileAccess]::Write)
+try {
+    $f.Write($bytes, 0, $bytes.Length)
+    $f.SetLength($bytes.Length)
+    $f.Flush()
+} finally {
+    $f.Dispose()
+}
+"#);
+        assert!(ok, "writing conflicting local edit failed: {text}");
+        {
+            let mut children = source.children.lock().unwrap();
+            let entry = children
+                .get_mut("d-docs")
+                .unwrap()
+                .iter_mut()
+                .find(|e| e.name == "local.txt")
+                .unwrap();
+            entry.version = "remote-v99".into();
+            entry.size = b"server winning bytes".len() as u64;
+            let id = entry.id.clone();
+            let mut contents = source.contents.lock().unwrap();
+            let key = *contents.keys().find(|k| **k == id).unwrap();
+            contents.insert(key, b"server winning bytes".to_vec());
+        }
+        std::thread::sleep(bd_cloudfiles::SETTLE + std::time::Duration::from_millis(400));
+        let sent = mounted.send_local_changes();
+        assert_eq!(
+            sent.replaced,
+            1,
+            "expected resolved conflict to count as replaced: {sent:?}; notes: {:?}",
+            mounted.take_notes()
+        );
+        assert_eq!(sent.refused, 0, "resolved conflict must not be refused: {sent:?}");
+        assert!(
+            source
+                .log
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|l| l == "conflict f-local.txt -> local (conflict PC).txt"),
+            "expected ReplaceOutcome::Conflicted path to run; log: {:?}",
+            source.log.lock().unwrap()
+        );
+        assert!(
+            bd_cloudfiles::is_placeholder_in_sync(&local_path),
+            "conflicted placeholder must be marked in-sync after conflict copy upload"
+        );
+        let attrs = std::fs::symlink_metadata(&local_path).unwrap().file_attributes();
+        assert_ne!(
+            attrs & FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS,
+            0,
+            "conflicted unpinned placeholder should be dehydrated back to server version"
+        );
+        let conflict_path = root.join("Papers").join("local (conflict PC).txt");
+        assert!(
+            conflict_path.exists(),
+            "conflict copy placeholder should appear alongside original; notes: {:?}",
+            mounted.take_notes()
+        );
+        let refreshed = mounted.refresh().expect("refresh after conflict");
+        assert_eq!(
+            refreshed.skipped, 0,
+            "reconcile must not skip resolved conflict placeholder: {refreshed:?}"
+        );
+        let (ok, text) = act(&format!("[IO.File]::ReadAllText({})", at("Papers\\local.txt")));
+        assert!(
+            ok && text.trim() == "server winning bytes",
+            "original file should hydrate to server winning bytes: {text:?}"
+        );
+        let (ok, text) = act(&format!(
+            "[IO.File]::ReadAllText({})",
+            at("Papers\\local (conflict PC).txt")
+        ));
+        assert!(
+            ok && text.trim() == "local conflict edit",
+            "conflict copy should hydrate to local conflict edit: {text:?}"
         );
     }
 

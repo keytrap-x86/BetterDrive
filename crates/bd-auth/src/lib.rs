@@ -22,6 +22,8 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Mutex;
 use url::Url;
 
+pub mod policy;
+
 pub const DEFAULT_AUTHORITY: &str = "https://login.microsoftonline.com/common/oauth2/v2.0";
 
 /// `Files.ReadWrite` covers the signed-in user's own OneDrive (`/me/drive`)
@@ -54,11 +56,80 @@ pub enum AuthError {
     NotLoggedIn,
 }
 
+/// Structured classification of Microsoft Entra ID OAuth rejection errors so
+/// UI layers can render actionable, localized guidance.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuthRejectionKind {
+    /// Tenant requires an IT administrator to grant consent (`consent_required`,
+    /// `AADSTS65001`, `AADSTS90094`, `AADSTS900941`).
+    AdminConsentRequired,
+    /// Blocked by Conditional Access, device compliance, or MFA policy
+    /// (`AADSTS53000`, `AADSTS53001`, `AADSTS53002`, `AADSTS53003`, `AADSTS50076`, `AADSTS50079`).
+    ConditionalAccess,
+    /// Application is not allowed in the user's tenant or misconfigured
+    /// (`unauthorized_client`, `invalid_client`, `AADSTS50020`, `AADSTS700016`, `AADSTS7000112`, `AADSTS650057`).
+    UnauthorizedClient,
+    /// User declined consent or access was denied (`access_denied`, `authorization_declined`, `AADSTS65004`).
+    AccessDenied,
+    /// Sign-in or device code timed out / expired.
+    Expired,
+    /// Unclassified rejection.
+    Other,
+}
+
+/// Classifies an Entra ID OAuth `error` code and `error_description` into a
+/// structured [`AuthRejectionKind`].
+pub fn classify_rejection(code: &str, description: &str) -> AuthRejectionKind {
+    let code_lc = code.trim().to_ascii_lowercase();
+    let desc_uc = description.to_ascii_uppercase();
+
+    // Check specific Entra ID AADSTS codes in the description first because
+    // Entra often pairs them with a generic OAuth code like `invalid_grant` or `access_denied`.
+    if desc_uc.contains("AADSTS90094") || desc_uc.contains("AADSTS65001") || code_lc == "consent_required" {
+        return AuthRejectionKind::AdminConsentRequired;
+    }
+    if desc_uc.contains("AADSTS53000")
+        || desc_uc.contains("AADSTS53001")
+        || desc_uc.contains("AADSTS53002")
+        || desc_uc.contains("AADSTS53003")
+        || desc_uc.contains("AADSTS50076")
+        || desc_uc.contains("AADSTS50079")
+        || desc_uc.contains("CONDITIONAL ACCESS")
+    {
+        return AuthRejectionKind::ConditionalAccess;
+    }
+    if desc_uc.contains("AADSTS50020")
+        || desc_uc.contains("AADSTS700016")
+        || desc_uc.contains("AADSTS7000112")
+        || desc_uc.contains("AADSTS650057")
+        || code_lc == "unauthorized_client"
+        || code_lc == "invalid_client"
+    {
+        return AuthRejectionKind::UnauthorizedClient;
+    }
+    if desc_uc.contains("AADSTS65004") || code_lc == "access_denied" || code_lc == "authorization_declined" {
+        return AuthRejectionKind::AccessDenied;
+    }
+    if code_lc == "expired_token" {
+        return AuthRejectionKind::Expired;
+    }
+    AuthRejectionKind::Other
+}
+
 impl AuthError {
     /// True when the stored credentials are definitively invalid and the user
     /// must sign in again (as opposed to a transient network/5xx/429 glitch).
     pub fn is_permanent_rejection(&self) -> bool {
         matches!(self, AuthError::NotLoggedIn | AuthError::Rejected { .. })
+    }
+
+    /// Classifies rejection/expiry errors into a structured [`AuthRejectionKind`].
+    pub fn rejection_kind(&self) -> Option<AuthRejectionKind> {
+        match self {
+            AuthError::Rejected { code, description } => Some(classify_rejection(code, description)),
+            AuthError::DeviceCodeExpired | AuthError::LoginExpired => Some(AuthRejectionKind::Expired),
+            _ => None,
+        }
     }
 }
 
@@ -149,7 +220,7 @@ const BROWSER_LOGIN_TIMEOUT_SECS: u64 = 600;
 
 fn random_b64url(len: usize) -> Result<String> {
     let mut buf = vec![0u8; len];
-    getrandom::getrandom(&mut buf).map_err(|e| std::io::Error::other(format!("OS randomness unavailable: {e}")))?;
+    getrandom::fill(&mut buf).map_err(|e| std::io::Error::other(format!("OS randomness unavailable: {e}")))?;
     Ok(URL_SAFE_NO_PAD.encode(&buf))
 }
 
@@ -228,10 +299,22 @@ fn lock_token_file(cache_path: &Path) -> std::io::Result<std::fs::File> {
     Ok(file)
 }
 
+const GRAPH_SCOPE_HOSTS: [&str; 4] = [
+    "graph.microsoft.com/",
+    "graph.microsoft.us/",
+    "dod-graph.microsoft.us/",
+    "microsoftgraph.chinacloudapi.cn/",
+];
+
 fn normalize_graph_scope(scope: &str) -> &str {
-    for prefix in ["https://graph.microsoft.com/", "http://graph.microsoft.com/"] {
-        if scope.len() > prefix.len() && scope[..prefix.len()].eq_ignore_ascii_case(prefix) {
-            return &scope[prefix.len()..];
+    for scheme in ["https://", "http://"] {
+        if scope.len() > scheme.len() && scope[..scheme.len()].eq_ignore_ascii_case(scheme) {
+            let rest = &scope[scheme.len()..];
+            for host in GRAPH_SCOPE_HOSTS {
+                if rest.len() > host.len() && rest[..host.len()].eq_ignore_ascii_case(host) {
+                    return &rest[host.len()..];
+                }
+            }
         }
     }
     scope
@@ -239,7 +322,8 @@ fn normalize_graph_scope(scope: &str) -> &str {
 
 fn is_graph_scope(scope: &str) -> bool {
     if let Some(rest) = scope.strip_prefix("https://").or_else(|| scope.strip_prefix("http://")) {
-        rest.to_ascii_lowercase().starts_with("graph.microsoft.com/")
+        let lower = rest.to_ascii_lowercase();
+        GRAPH_SCOPE_HOSTS.iter().any(|host| lower.starts_with(host))
     } else {
         !scope.contains("://")
     }
@@ -328,6 +412,16 @@ impl Authenticator {
             scoped_blocked_until: std::sync::Mutex::new(HashMap::new()),
             refresh_lock: Mutex::new(()),
         }
+    }
+
+    /// Creates an [`Authenticator`] configured with the OAuth authority from `policy`.
+    pub fn from_policy(cache_path: impl Into<PathBuf>, policy: &policy::EnterprisePolicy) -> Self {
+        Self::with_authority(cache_path, &policy.authority_url)
+    }
+
+    /// Configured OAuth 2.0 v2.0 authority URL.
+    pub fn authority(&self) -> &str {
+        &self.authority
     }
 
     /// Requires at least `scopes` (e.g. `SHAREPOINT_SCOPES`) whenever refreshing
@@ -503,8 +597,15 @@ impl Authenticator {
 
     /// Step 1 of the PKCE + loopback flow: binds a local callback port and builds
     /// the Microsoft authorization URL to open in the user's system browser.
-    pub async fn begin_browser_login(&self, client_id: &str, scopes: &str) -> Result<BrowserLogin> {
-        Self::bind_loopback_login(&self.authority, client_id, scopes, None, true).await
+    /// When `login_hint` is non-empty, Microsoft pre-fills that account; otherwise
+    /// `prompt=select_account` is sent so the user can choose freely.
+    pub async fn begin_browser_login(
+        &self,
+        client_id: &str,
+        scopes: &str,
+        login_hint: Option<&str>,
+    ) -> Result<BrowserLogin> {
+        Self::bind_loopback_login(&self.authority, client_id, scopes, login_hint, true).await
     }
 
     /// Step 2 of the PKCE + loopback flow: waits for the browser redirect and
@@ -1435,7 +1536,10 @@ mod tests {
         let cache = std::env::temp_dir().join(format!("bd-auth-pkce-test-{}.json", std::process::id()));
         let _ = std::fs::remove_file(&cache);
         let auth = Authenticator::with_authority(&cache, &format!("http://127.0.0.1:{token_port}"));
-        let login = auth.begin_browser_login("cid-test", DEFAULT_SCOPES).await.unwrap();
+        let login = auth
+            .begin_browser_login("cid-test", DEFAULT_SCOPES, None)
+            .await
+            .unwrap();
 
         let parsed = Url::parse(&login.authorize_url).unwrap();
         let params: std::collections::HashMap<String, String> = parsed
@@ -1502,7 +1606,10 @@ mod tests {
     async fn browser_login_surfaces_oauth_error_from_callback() {
         let cache = std::env::temp_dir().join(format!("bd-auth-pkce-err-{}.json", std::process::id()));
         let auth = Authenticator::with_authority(&cache, "http://127.0.0.1:1");
-        let login = auth.begin_browser_login("cid-test", DEFAULT_SCOPES).await.unwrap();
+        let login = auth
+            .begin_browser_login("cid-test", DEFAULT_SCOPES, None)
+            .await
+            .unwrap();
         let state = Url::parse(&login.authorize_url)
             .unwrap()
             .query_pairs()
@@ -1813,6 +1920,454 @@ mod tests {
 
         let _ = std::fs::remove_file(&cache);
         let _ = std::fs::remove_file(lock_file_path(&cache));
+    }
+
+    fn unique_cache_path(label: &str) -> PathBuf {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        std::env::temp_dir().join(format!("bd-auth-{label}-{}-{n}.json", std::process::id()))
+    }
+
+    fn cleanup_cache(path: &Path) {
+        let _ = std::fs::remove_file(path);
+        let _ = std::fs::remove_file(lock_file_path(path));
+    }
+
+    async fn spawn_mock_http(
+        responses: Vec<(&'static str, &'static str)>,
+    ) -> (
+        u16,
+        std::sync::Arc<tokio::sync::Mutex<Vec<String>>>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let captured = std::sync::Arc::new(tokio::sync::Mutex::new(Vec::new()));
+        let captured_srv = captured.clone();
+        let handle = tokio::spawn(async move {
+            for (status, body) in responses {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut req = vec![0u8; 8192];
+                let n = sock.read(&mut req).await.unwrap();
+                captured_srv
+                    .lock()
+                    .await
+                    .push(String::from_utf8_lossy(&req[..n]).into_owned());
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                sock.write_all(resp.as_bytes()).await.unwrap();
+            }
+        });
+        (port, captured, handle)
+    }
+
+    #[tokio::test]
+    async fn refresh_reuses_fresh_on_disk_token_and_rotates_when_expired() {
+        let (port, captured, server) = spawn_mock_http(vec![(
+            "200 OK",
+            r#"{"access_token":"acc-refreshed","refresh_token":"ref-rotated","expires_in":3600,"scope":"Files.ReadWrite User.Read offline_access"}"#,
+        )])
+        .await;
+
+        let cache = unique_cache_path("refresh");
+        cleanup_cache(&cache);
+        let auth = Authenticator::with_authority(&cache, &format!("http://127.0.0.1:{port}"));
+
+        // 1. Fresh on-disk token written by another process is reused without hitting /token.
+        auth.save(&StoredToken {
+            client_id: "cid".into(),
+            refresh_token: "ref-1".into(),
+            scopes: DEFAULT_SCOPES.into(),
+            access_token: Some("acc-from-disk".into()),
+            access_expires_at: Some(now_unix() + 3600),
+        })
+        .unwrap();
+        let reused = auth.refresh().await.unwrap();
+        assert_eq!(reused.access_token, "acc-from-disk");
+        assert!(captured.lock().await.is_empty());
+
+        // 2. Expired on-disk token triggers refresh_locked and persists rotated refresh_token.
+        auth.save(&StoredToken {
+            client_id: "cid".into(),
+            refresh_token: "ref-1".into(),
+            scopes: DEFAULT_SCOPES.into(),
+            access_token: Some("acc-old".into()),
+            access_expires_at: Some(1),
+        })
+        .unwrap();
+        let fresh = auth.refresh().await.unwrap();
+        assert_eq!(fresh.access_token, "acc-refreshed");
+        server.await.unwrap();
+
+        let saved = auth.load().unwrap();
+        assert_eq!(saved.refresh_token, "ref-rotated");
+        assert_eq!(saved.access_token.as_deref(), Some("acc-refreshed"));
+        let reqs = captured.lock().await;
+        assert_eq!(reqs.len(), 1);
+        assert!(reqs[0].contains("grant_type=refresh_token"));
+        assert!(reqs[0].contains("refresh_token=ref-1"));
+
+        cleanup_cache(&cache);
+    }
+
+    #[tokio::test]
+    async fn refresh_locked_does_not_resurrect_deleted_token_file() {
+        let (port, _captured, server) = spawn_mock_http(vec![(
+            "200 OK",
+            r#"{"access_token":"acc-2","refresh_token":"ref-2","expires_in":3600,"scope":"Files.ReadWrite User.Read"}"#,
+        )])
+        .await;
+
+        let cache = unique_cache_path("refresh-no-resurrect");
+        cleanup_cache(&cache);
+        let auth = Authenticator::with_authority(&cache, &format!("http://127.0.0.1:{port}"));
+        let stored = StoredToken {
+            client_id: "cid".into(),
+            refresh_token: "ref-1".into(),
+            scopes: DEFAULT_SCOPES.into(),
+            access_token: None,
+            access_expires_at: None,
+        };
+        // File does not exist (simulating logout before save): refresh_locked must not recreate it.
+        let fresh = auth.refresh_locked(&stored, None).await.unwrap();
+        assert_eq!(fresh.access_token, "acc-2");
+        assert!(!cache.exists());
+        server.await.unwrap();
+        cleanup_cache(&cache);
+    }
+
+    #[tokio::test]
+    async fn ensure_scopes_skips_when_satisfied_and_upgrades_when_missing() {
+        let (port, captured, server) = spawn_mock_http(vec![(
+            "200 OK",
+            r#"{"access_token":"acc-sp","refresh_token":"ref-sp","expires_in":3600,"scope":"Files.ReadWrite.All Sites.ReadWrite.All User.Read offline_access"}"#,
+        )])
+        .await;
+
+        let cache = unique_cache_path("ensure-scopes");
+        cleanup_cache(&cache);
+        let auth = Authenticator::with_authority(&cache, &format!("http://127.0.0.1:{port}"));
+        auth.save(&StoredToken {
+            client_id: "cid".into(),
+            refresh_token: "ref-1".into(),
+            scopes: DEFAULT_SCOPES.into(),
+            access_token: Some("acc-1".into()),
+            access_expires_at: Some(now_unix() + 3600),
+        })
+        .unwrap();
+
+        // Already has DEFAULT_SCOPES: zero HTTP calls.
+        auth.ensure_scopes(DEFAULT_SCOPES).await.unwrap();
+        assert!(captured.lock().await.is_empty());
+
+        // Missing SHAREPOINT_SCOPES: upgrades silently via /token.
+        auth.ensure_scopes(SHAREPOINT_SCOPES).await.unwrap();
+        server.await.unwrap();
+        assert_eq!(auth.access_token().await.unwrap(), "acc-sp");
+        let saved = auth.load().unwrap();
+        assert!(has_all_scopes(&saved.scopes, SHAREPOINT_SCOPES));
+        assert_eq!(saved.refresh_token, "ref-sp");
+
+        cleanup_cache(&cache);
+    }
+
+    #[tokio::test]
+    async fn invalidate_clears_matching_disk_token_and_preserves_newer_disk_token() {
+        let (port, _captured, server) = spawn_mock_http(vec![(
+            "200 OK",
+            r#"{"access_token":"acc-new","refresh_token":"ref-new","expires_in":3600,"scope":"Files.ReadWrite User.Read"}"#,
+        )])
+        .await;
+
+        let cache = unique_cache_path("invalidate");
+        cleanup_cache(&cache);
+        let auth = Authenticator::with_authority(&cache, &format!("http://127.0.0.1:{port}"));
+        auth.save(&StoredToken {
+            client_id: "cid".into(),
+            refresh_token: "ref-1".into(),
+            scopes: DEFAULT_SCOPES.into(),
+            access_token: Some("acc-bad".into()),
+            access_expires_at: Some(now_unix() + 3600),
+        })
+        .unwrap();
+
+        assert_eq!(auth.access_token().await.unwrap(), "acc-bad");
+        auth.invalidate().await;
+        // On-disk token matching the invalidated one was cleared.
+        assert!(auth.load().unwrap().access_token.is_none());
+        // Next call refreshes from /token.
+        assert_eq!(auth.access_token().await.unwrap(), "acc-new");
+        server.await.unwrap();
+
+        // If another process updated the on-disk token before invalidate(), don't wipe the newer one.
+        auth.save(&StoredToken {
+            client_id: "cid".into(),
+            refresh_token: "ref-new".into(),
+            scopes: DEFAULT_SCOPES.into(),
+            access_token: Some("acc-other-process".into()),
+            access_expires_at: Some(now_unix() + 3600),
+        })
+        .unwrap();
+        auth.invalidate().await;
+        assert_eq!(auth.load().unwrap().access_token.as_deref(), Some("acc-other-process"));
+
+        cleanup_cache(&cache);
+    }
+
+    #[tokio::test]
+    async fn parse_classifies_transient_and_rejected_errors() {
+        let (port, _captured, server) = spawn_mock_http(vec![
+            (
+                "503 Service Unavailable",
+                r#"{"error":"service_down","error_description":"try later"}"#,
+            ),
+            ("429 Too Many Requests", "rate limited"),
+            ("408 Request Timeout", "timed out"),
+            (
+                "400 Bad Request",
+                r#"{"error":"temporarily_unavailable","error_description":"busy"}"#,
+            ),
+            ("400 Bad Request", r#"{"error":"server_error","error_description":""}"#),
+            (
+                "400 Bad Request",
+                r#"{"error":"invalid_grant","error_description":"revoked"}"#,
+            ),
+            ("401 Unauthorized", "unauthorized plain text"),
+        ])
+        .await;
+
+        let http = build_http();
+        let url = format!("http://127.0.0.1:{port}/token");
+
+        for expected_status in [503u16, 429, 408, 400, 400] {
+            let resp = http.post(&url).send().await.unwrap();
+            let err = Authenticator::parse::<serde_json::Value>(resp).await.unwrap_err();
+            assert!(
+                !err.is_permanent_rejection(),
+                "expected transient for {expected_status}, got {err:?}"
+            );
+            match err {
+                AuthError::Transient { status, description } => {
+                    assert_eq!(status, expected_status);
+                    assert!(!description.is_empty());
+                }
+                other => panic!("expected Transient({expected_status}), got {other:?}"),
+            }
+        }
+
+        let resp_grant = http.post(&url).send().await.unwrap();
+        let err_grant = Authenticator::parse::<serde_json::Value>(resp_grant).await.unwrap_err();
+        assert!(err_grant.is_permanent_rejection());
+        assert!(matches!(err_grant, AuthError::Rejected { ref code, .. } if code == "invalid_grant"));
+
+        let resp_401 = http.post(&url).send().await.unwrap();
+        let err_401 = Authenticator::parse::<serde_json::Value>(resp_401).await.unwrap_err();
+        assert!(err_401.is_permanent_rejection());
+        assert!(matches!(err_401, AuthError::Rejected { ref code, .. } if code == "http_401"));
+
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn logout_removes_token_clears_caches_and_is_idempotent() {
+        let cache = unique_cache_path("logout");
+        cleanup_cache(&cache);
+        let auth = Authenticator::with_authority(&cache, "http://127.0.0.1:1");
+        assert!(!auth.is_logged_in());
+
+        auth.save(&StoredToken {
+            client_id: "cid".into(),
+            refresh_token: "ref-1".into(),
+            scopes: DEFAULT_SCOPES.into(),
+            access_token: Some("acc-1".into()),
+            access_expires_at: Some(now_unix() + 3600),
+        })
+        .unwrap();
+        assert!(auth.is_logged_in());
+        assert_eq!(auth.access_token().await.unwrap(), "acc-1");
+
+        auth.logout().unwrap();
+        assert!(!auth.is_logged_in());
+        assert!(!cache.exists());
+        assert!(matches!(auth.access_token().await, Err(AuthError::NotLoggedIn)));
+
+        // Second logout when already logged out succeeds cleanly.
+        auth.logout().unwrap();
+        cleanup_cache(&cache);
+    }
+
+    #[test]
+    fn write_private_creates_parents_writes_bytes_and_restricts_unix_permissions() {
+        let dir = std::env::temp_dir().join(format!("bd-auth-priv-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let target = dir.join("nested").join("secret.json");
+
+        write_private(&target, b"{\"secret\":true}").unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"{\"secret\":true}");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "expected 0600 permissions, got {mode:o}");
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn device_code_flow_polls_until_confirmed_and_handles_cancel_and_expiration() {
+        let (port, _captured, server) = spawn_mock_http(vec![
+            (
+                "200 OK",
+                r#"{"device_code":"dev-1","user_code":"ABCD-1234","verification_uri":"https://example.invalid/device","expires_in":60,"interval":1}"#,
+            ),
+            ("400 Bad Request", r#"{"error":"authorization_pending","error_description":"waiting"}"#),
+            (
+                "200 OK",
+                r#"{"access_token":"acc-dev","refresh_token":"ref-dev","expires_in":3600,"scope":"Files.ReadWrite User.Read offline_access"}"#,
+            ),
+            ("400 Bad Request", r#"{"error":"expired_token","error_description":"expired"}"#),
+        ])
+        .await;
+
+        let cache = unique_cache_path("device-code");
+        cleanup_cache(&cache);
+        let auth = Authenticator::with_authority(&cache, &format!("http://127.0.0.1:{port}"));
+
+        // 1. Happy path: begin_device_login -> authorization_pending -> 200 OK.
+        let code = auth.begin_device_login("cid-dev", DEFAULT_SCOPES).await.unwrap();
+        assert_eq!(code.user_code, "ABCD-1234");
+        assert_eq!(code.interval, 1);
+
+        let never = AtomicBool::new(false);
+        auth.finish_device_login_cancellable("cid-dev", &code, &never)
+            .await
+            .unwrap();
+        assert_eq!(auth.access_token().await.unwrap(), "acc-dev");
+
+        // 2. Immediate cancellation returns AuthError::Cancelled without waiting for the poll interval.
+        let cancelled = AtomicBool::new(true);
+        let err_cancel = auth
+            .finish_device_login_cancellable("cid-dev", &code, &cancelled)
+            .await
+            .unwrap_err();
+        assert!(matches!(err_cancel, AuthError::Cancelled));
+
+        // 3. Server returning `expired_token` surfaces AuthError::DeviceCodeExpired.
+        let err_expired_srv = auth
+            .finish_device_login_cancellable("cid-dev", &code, &never)
+            .await
+            .unwrap_err();
+        assert!(matches!(err_expired_srv, AuthError::DeviceCodeExpired));
+
+        // 4. Past-deadline device code (expires_in: 0) returns AuthError::DeviceCodeExpired without HTTP call.
+        let expired_code = DeviceCode {
+            device_code: "dev-old".into(),
+            user_code: "OLD".into(),
+            verification_uri: "https://example.invalid".into(),
+            expires_in: 0,
+            interval: 1,
+            message: String::new(),
+        };
+        let err_deadline = auth
+            .finish_device_login_cancellable("cid-dev", &expired_code, &never)
+            .await
+            .unwrap_err();
+        assert!(matches!(err_deadline, AuthError::DeviceCodeExpired));
+
+        server.await.unwrap();
+        cleanup_cache(&cache);
+    }
+
+    #[tokio::test]
+    async fn browser_login_sets_login_hint_or_select_account() {
+        let cache = std::env::temp_dir().join(format!("bd-auth-hint-test-{}.json", std::process::id()));
+        let auth = Authenticator::with_authority(&cache, "http://127.0.0.1:1");
+
+        let with_hint = auth
+            .begin_browser_login("cid-test", DEFAULT_SCOPES, Some("alice@contoso.com"))
+            .await
+            .unwrap();
+        let params: std::collections::HashMap<String, String> = Url::parse(&with_hint.authorize_url)
+            .unwrap()
+            .query_pairs()
+            .map(|(k, v)| (k.into_owned(), v.into_owned()))
+            .collect();
+        assert_eq!(params.get("login_hint").map(String::as_str), Some("alice@contoso.com"));
+        assert!(!params.contains_key("prompt"));
+
+        let without_hint = auth
+            .begin_browser_login("cid-test", DEFAULT_SCOPES, None)
+            .await
+            .unwrap();
+        let params: std::collections::HashMap<String, String> = Url::parse(&without_hint.authorize_url)
+            .unwrap()
+            .query_pairs()
+            .map(|(k, v)| (k.into_owned(), v.into_owned()))
+            .collect();
+        assert!(!params.contains_key("login_hint"));
+        assert_eq!(params.get("prompt").map(String::as_str), Some("select_account"));
+    }
+
+    #[test]
+    fn classifies_entra_id_rejection_codes() {
+        assert_eq!(
+            classify_rejection(
+                "consent_required",
+                "AADSTS65001: The user or administrator has not consented"
+            ),
+            AuthRejectionKind::AdminConsentRequired
+        );
+        assert_eq!(
+            classify_rejection("access_denied", "AADSTS90094: Admin approval required"),
+            AuthRejectionKind::AdminConsentRequired
+        );
+        assert_eq!(
+            classify_rejection(
+                "invalid_grant",
+                "AADSTS53003: Access has been blocked by Conditional Access policies"
+            ),
+            AuthRejectionKind::ConditionalAccess
+        );
+        assert_eq!(
+            classify_rejection(
+                "unauthorized_client",
+                "AADSTS700016: Application not found in directory"
+            ),
+            AuthRejectionKind::UnauthorizedClient
+        );
+        assert_eq!(
+            classify_rejection("access_denied", "User cancelled"),
+            AuthRejectionKind::AccessDenied
+        );
+        assert_eq!(
+            classify_rejection("expired_token", "code expired"),
+            AuthRejectionKind::Expired
+        );
+        assert_eq!(
+            classify_rejection("server_error", "unexpected"),
+            AuthRejectionKind::Other
+        );
+    }
+
+    #[test]
+    fn recognizes_sovereign_graph_scope_hosts() {
+        assert!(is_graph_scope("https://graph.microsoft.us/Files.ReadWrite"));
+        assert!(is_graph_scope("https://dod-graph.microsoft.us/User.Read"));
+        assert!(is_graph_scope(
+            "https://microsoftgraph.chinacloudapi.cn/Files.ReadWrite.All"
+        ));
+        assert_eq!(
+            normalize_graph_scope("https://graph.microsoft.us/Files.ReadWrite"),
+            "Files.ReadWrite"
+        );
+        assert_eq!(
+            normalize_graph_scope("https://microsoftgraph.chinacloudapi.cn/User.Read"),
+            "User.Read"
+        );
     }
 
     #[tokio::test]

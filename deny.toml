@@ -1,17 +1,31 @@
-# cargo-deny configuration aligned with BetterDrive's MIT OR Apache-2.0 license policy.
+# cargo-deny policy for BetterDrive
+# https://embarkstudios.github.io/cargo-deny/
+
+[graph]
+targets = [
+    "x86_64-unknown-linux-gnu",
+    "x86_64-pc-windows-msvc",
+    "aarch64-pc-windows-msvc",
+    "aarch64-apple-darwin",
+    "x86_64-apple-darwin",
+]
+all-features = false
+no-default-features = false
 
 [advisories]
+version = 2
 ignore = [
-    # chrono is pulled in transitively by gpui-pre with no drop-in upgrade.
-    { id = "RUSTSEC-2026-0543", reason = "chrono is a transitive dependency of gpui-pre with no drop-in replacement" },
     # rusqlite 0.32 bundles SQLite < 3.54.0; BetterDrive only opens its own local state database,
     # never untrusted external SQLite + WAL file pairs.
     { id = "RUSTSEC-2026-0459", reason = "BetterDrive only opens its own local state database, not untrusted SQLite+WAL files" },
+    # chrono is pulled in transitively by gpui-pre with no drop-in upgrade.
+    { id = "RUSTSEC-2026-0543", reason = "chrono is a transitive dependency of gpui-pre with no drop-in replacement" },
 ]
 
 [licenses]
-# Workspace license is `MIT OR Apache-2.0`; allow benign transitive open-source
-# licenses already present in Cargo.lock while rejecting copyleft-only crates.
+version = 2
+confidence-threshold = 0.8
+# Permissive licenses compatible with BetterDrive's `MIT OR Apache-2.0` license.
 allow = [
     "MIT",
     "Apache-2.0",
@@ -29,12 +43,86 @@ allow = [
     "Unlicense",
     "Zlib",
 ]
-confidence-threshold = 0.8
 
 [licenses.private]
 # Allow internal publish = false helper tools under tools/.
 ignore = true
 
 [bans]
-multiple-versions = "warn"
+multiple-versions = "deny"
+# Workspace crates use path-only internal dependencies without `publish = false`.
 wildcards = "allow"
+highlight = "all"
+workspace-default-features = "allow"
+external-default-features = "allow"
+
+# Explicit allowlist for unavoidable transitive duplicate crate versions.
+# Entries are pinned to the older transitive semver so newly introduced
+# duplicate major/minor versions still fail CI.
+skip = [
+    # Crypto / hashing transitive splits (reqwest/bd-auth vs zbus/oo7/gpui)
+    { crate = "base64@0.22" },
+    { crate = "block-buffer@0.10" },
+    { crate = "cpufeatures@0.2" },
+    { crate = "crypto-common@0.1" },
+    { crate = "digest@0.10" },
+    { crate = "sha2@0.10" },
+
+    # Randomness transitive splits (ahash/ring/rand 0.8 vs rand 0.9 vs getrandom 0.4)
+    { crate = "getrandom@0.2" },
+    { crate = "getrandom@0.3" },
+    { crate = "rand@0.8" },
+    { crate = "rand_core@0.6" },
+
+    # gpui-kit / desktop graphics / text / accessibility transitive splits
+    { crate = "bitflags@1" },
+    { crate = "dirs@5" },
+    { crate = "dirs-sys@0.4" },
+    { crate = "font-types@0.11" },
+    { crate = "fontdb@0.23" },
+    { crate = "harfrust@0.5" },
+    { crate = "hashbrown@0.14" },
+    { crate = "hashbrown@0.16" },
+    { crate = "heck@0.4" },
+    { crate = "itertools@0.11" },
+    { crate = "libloading@0.8" },
+    { crate = "miniz_oxide@0.8" },
+    { crate = "objc2@0.5" },
+    { crate = "objc2-app-kit@0.2" },
+    { crate = "objc2-foundation@0.2" },
+    { crate = "phf@0.11" },
+    { crate = "phf_generator@0.11" },
+    { crate = "phf_shared@0.11" },
+    { crate = "read-fonts@0.37" },
+    { crate = "rustc-hash@1" },
+    { crate = "skrifa@0.40" },
+    { crate = "spin@0.9" },
+    { crate = "zbus@5" },
+    { crate = "zbus_macros@5" },
+
+    # Proc-macro / TOML / error ecosystem transitive splits
+    { crate = "serde_spanned@0.6" },
+    { crate = "syn@2" },
+    { crate = "thiserror@1" },
+    { crate = "thiserror-impl@1" },
+    { crate = "toml@0.8" },
+    { crate = "toml_datetime@0.6" },
+    { crate = "toml_edit@0.22" },
+    { crate = "winnow@0.7" },
+
+    # Windows binding transitive splits across older crates and windows-sys 0.61/0.101
+    { crate = "windows-link@0.2" },
+    { crate = "windows-sys@0.48" },
+    { crate = "windows-sys@0.52" },
+    { crate = "windows-sys@0.61" },
+    { crate = "windows-targets@0.48" },
+    { crate = "windows_aarch64_msvc@0.48" },
+    { crate = "windows_x86_64_gnu@0.48" },
+    { crate = "windows_x86_64_msvc@0.48" },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

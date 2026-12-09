@@ -4,21 +4,77 @@
 
 use std::io::{Read as _, Write as _};
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
-use bd_mount::{Config, Engine, Event, WriteFolder};
+use bd_mount::{Config, Engine, Event, ItemStatus, WriteFolder};
 use ksni::blocking::TrayMethods as _;
 use rust_i18n::t;
+use serde_json::json;
 
 use crate::host::{Host, MenuLabels, OneDriveFound};
 use crate::Command;
 
 /// Passed by the desktop at sign-in: start without a window.
 pub const BACKGROUND_FLAG: &str = "--background";
+/// Open the OneDrive / SharePoint share dialog for an item.
+pub const SHARE_FLAG: &str = "--share";
+/// Copy a view-only sharing link for an item to the clipboard.
+pub const COPY_LINK_FLAG: &str = "--copy-link";
+/// Open the OneDrive / SharePoint manage-access dialog for an item.
+pub const MANAGE_ACCESS_FLAG: &str = "--manage-access";
+/// Open an item on the OneDrive / SharePoint website.
+pub const VIEW_ONLINE_FLAG: &str = "--view-online";
+/// Open an item's version history on OneDrive / SharePoint.
+pub const VERSION_HISTORY_FLAG: &str = "--version-history";
+/// Evict a single idle cached file from the local FUSE cache.
+pub const FREE_FILE_FLAG: &str = "--free-file";
+/// Print the non-hydrating local sync/cache status of an item.
+pub const STATUS_FLAG: &str = "--status";
 /// Name of the launcher installed with the app, and of its icon.
 const DESKTOP_ID: &str = "betterdrive";
+
+/// Live `LinuxHost` instances (primary + secondary accounts) reachable by the
+/// single-instance Unix socket server.
+static HOSTS: OnceLock<Mutex<Vec<Weak<LinuxHost>>>> = OnceLock::new();
+
+fn register_host(host: &Arc<LinuxHost>) {
+    let hosts = HOSTS.get_or_init(|| Mutex::new(Vec::new()));
+    if let Ok(mut list) = hosts.lock() {
+        list.retain(|w| w.strong_count() > 0);
+        list.push(Arc::downgrade(host));
+    }
+}
+
+fn strip_folder_prefix(item: &Path, folder: &Path) -> Option<PathBuf> {
+    if let Ok(rel) = item.strip_prefix(folder) {
+        return Some(rel.to_path_buf());
+    }
+    let canon_folder = std::fs::canonicalize(folder).ok()?;
+    let canon_item = std::fs::canonicalize(item).ok()?;
+    canon_item.strip_prefix(&canon_folder).ok().map(Path::to_path_buf)
+}
+
+fn host_for_path(path: &Path) -> Option<(Arc<LinuxHost>, PathBuf)> {
+    let hosts = HOSTS.get()?;
+    let live: Vec<Arc<LinuxHost>> = {
+        let Ok(mut list) = hosts.lock() else { return None };
+        list.retain(|w| w.strong_count() > 0);
+        list.iter().filter_map(Weak::upgrade).collect()
+    };
+    let mut best: Option<(usize, Arc<LinuxHost>, PathBuf)> = None;
+    for host in live {
+        let folder = host.folder();
+        if let Some(rel) = strip_folder_prefix(path, &folder) {
+            let depth = folder.components().count();
+            if best.as_ref().is_none_or(|(d, _, _)| depth > *d) {
+                best = Some((depth, host, rel));
+            }
+        }
+    }
+    best.map(|(_, host, rel)| (host, rel))
+}
 
 fn socket_path() -> PathBuf {
     let dir = dirs::runtime_dir()
@@ -40,6 +96,119 @@ fn socket_path() -> PathBuf {
     dir.join("betterdrive.sock")
 }
 
+fn handle_ipc_stream(
+    mut stream: UnixStream,
+    on_show: &impl Fn(),
+    on_json: &impl Fn(&serde_json::Value) -> serde_json::Value,
+) {
+    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+    let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(2)));
+    let mut first = [0u8; 1];
+    if stream.read_exact(&mut first).is_err() {
+        return;
+    }
+    // Backward compatibility with legacy raw `show` command (4 bytes, no newline).
+    if first[0] == b's' {
+        let mut rest = [0u8; 3];
+        if stream.read_exact(&mut rest).is_ok() && &rest == b"how" {
+            on_show();
+        }
+        return;
+    }
+    if first[0] != b'{' {
+        return;
+    }
+    let mut buf = Vec::with_capacity(256);
+    buf.push(first[0]);
+    let mut chunk = [0u8; 512];
+    while buf.len() < 65_536 {
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                if let Some(nl) = chunk[..n].iter().position(|&b| b == b'\n') {
+                    buf.extend_from_slice(&chunk[..nl]);
+                    break;
+                }
+                buf.extend_from_slice(&chunk[..n]);
+            }
+            Err(_) => break,
+        }
+    }
+    let reply = match serde_json::from_slice::<serde_json::Value>(&buf) {
+        Ok(req) => on_json(&req),
+        Err(e) => json!({ "error": format!("invalid request: {e}") }),
+    };
+    if let Ok(mut line) = serde_json::to_vec(&reply) {
+        line.push(b'\n');
+        let _ = stream.write_all(&line);
+        let _ = stream.flush();
+    }
+}
+
+fn dispatch_ipc_json(req: &serde_json::Value) -> serde_json::Value {
+    let op = req.get("op").and_then(serde_json::Value::as_str).unwrap_or("");
+    match op {
+        "show" => {
+            crate::send(Command::ShowWindow);
+            json!({ "ok": true })
+        }
+        "free_file" => {
+            let Some(path_str) = req.get("path").and_then(serde_json::Value::as_str) else {
+                return json!({ "error": "missing path" });
+            };
+            let path = Path::new(path_str);
+            let Some((host, _rel)) = host_for_path(path) else {
+                return json!({ "error": t!("error.folder_unavailable").into_owned() });
+            };
+            match host.free_file(path) {
+                Ok(bytes) => json!({ "ok": { "bytes": bytes } }),
+                Err(e) => json!({ "error": e }),
+            }
+        }
+        "status" => {
+            let Some(path_str) = req.get("path").and_then(serde_json::Value::as_str) else {
+                return json!({ "error": "missing path" });
+            };
+            let path = Path::new(path_str);
+            match host_for_path(path) {
+                Some((host, rel)) => {
+                    let status = host.item_status(&rel);
+                    json!({ "ok": { "status": status.as_str() } })
+                }
+                None => json!({ "ok": { "status": "none" } }),
+            }
+        }
+        _ => json!({ "error": "unknown operation" }),
+    }
+}
+
+/// Sends a single JSON request over a Unix socket and parses the JSON reply.
+fn ipc_call(sock: &Path, req: &serde_json::Value, timeout: std::time::Duration) -> Result<serde_json::Value, String> {
+    let mut stream = UnixStream::connect(sock).map_err(|e| e.to_string())?;
+    let _ = stream.set_read_timeout(Some(timeout));
+    let _ = stream.set_write_timeout(Some(timeout));
+    let mut payload = serde_json::to_vec(req).map_err(|e| e.to_string())?;
+    payload.push(b'\n');
+    stream.write_all(&payload).map_err(|e| e.to_string())?;
+    stream.flush().map_err(|e| e.to_string())?;
+    let mut resp = Vec::new();
+    let mut chunk = [0u8; 512];
+    while resp.len() < 65_536 {
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                if let Some(nl) = chunk[..n].iter().position(|&b| b == b'\n') {
+                    resp.extend_from_slice(&chunk[..nl]);
+                    break;
+                }
+                resp.extend_from_slice(&chunk[..n]);
+            }
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+    serde_json::from_slice(&resp).map_err(|e| e.to_string())
+}
+
 /// Returns `false` when BetterDrive already runs: that copy is asked to show
 /// its window and this one must exit.
 pub fn claim_single_instance() -> bool {
@@ -56,12 +225,8 @@ pub fn claim_single_instance() -> bool {
     };
     std::thread::spawn(move || {
         for stream in listener.incoming() {
-            let Ok(mut stream) = stream else { break };
-            let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
-            let mut word = [0u8; 4];
-            if stream.read_exact(&mut word).is_ok() && &word == b"show" {
-                crate::send(Command::ShowWindow);
-            }
+            let Ok(stream) = stream else { break };
+            handle_ipc_stream(stream, &|| crate::send(Command::ShowWindow), &dispatch_ipc_json);
         }
     });
     true
@@ -157,7 +322,19 @@ impl LinuxHost {
         std::fs::create_dir_all(&base).map_err(|e| e.to_string())?;
         let data_dir = base.join("BetterDrive");
         bd_model::private_fs::create_private_dir_all(&data_dir).map_err(|e| e.to_string())?;
-        Self::serving(data_dir, true).map(Arc::new)
+        let host = Arc::new(Self::serving(data_dir, true)?);
+        register_host(&host);
+        Ok(host)
+    }
+
+    fn item_status(&self, relative: &Path) -> ItemStatus {
+        let Ok(engine) = self.engine.lock() else {
+            return ItemStatus::Unknown;
+        };
+        match engine.as_ref() {
+            Some(engine) => engine.item_status(relative),
+            None => ItemStatus::Unknown,
+        }
     }
 
     fn serving(data_dir: PathBuf, primary: bool) -> Result<Self, String> {
@@ -232,8 +409,9 @@ impl Host for LinuxHost {
         true
     }
     fn for_account(&self, data_dir: &std::path::Path) -> Option<Arc<dyn Host>> {
-        let host = Self::serving(data_dir.to_owned(), false).ok()?;
-        Some(Arc::new(host))
+        let host = Arc::new(Self::serving(data_dir.to_owned(), false).ok()?);
+        register_host(&host);
+        Some(host)
     }
     fn is_primary(&self) -> bool {
         self.primary
@@ -242,7 +420,16 @@ impl Host for LinuxHost {
         Ok(self.data_dir.clone())
     }
     fn client_id(&self) -> String {
-        std::env::var("BD_CLIENT_ID").unwrap_or_else(|_| crate::CLIENT_ID.to_owned())
+        self.policy().client_id
+    }
+    fn policy(&self) -> bd_auth::policy::EnterprisePolicy {
+        let os = bd_auth::policy::load_linux_policy_from(std::path::Path::new(bd_auth::policy::LINUX_POLICY_PATH))
+            .unwrap_or_default();
+        let env = bd_auth::policy::load_env_policy();
+        bd_auth::policy::resolve_from_layers(os, env, crate::CLIENT_ID).unwrap_or_else(|e| {
+            eprintln!("BetterDrive: invalid enterprise policy: {e}");
+            bd_auth::policy::EnterprisePolicy::default()
+        })
     }
     fn version(&self) -> String {
         env!("CARGO_PKG_VERSION").to_owned()
@@ -322,6 +509,21 @@ impl Host for LinuxHost {
     fn on_demand_actions(&self) -> bool {
         true
     }
+    fn frees_files(&self) -> bool {
+        true
+    }
+    fn free_file(&self, path: &std::path::Path) -> Result<u64, String> {
+        let folder = self.folder();
+        let rel = strip_folder_prefix(path, &folder).ok_or_else(|| t!("error.folder_unavailable").into_owned())?;
+        let engine = self
+            .engine
+            .lock()
+            .map_err(|_| t!("error.engine_unavailable").into_owned())?;
+        let engine = engine
+            .as_ref()
+            .ok_or_else(|| t!("error.folder_unavailable").into_owned())?;
+        Ok(engine.free_file(&rel))
+    }
     fn free_space(&self, progress: &crate::host::TaskProgress) -> Result<u64, String> {
         let engine = self
             .engine
@@ -371,6 +573,9 @@ impl Host for LinuxHost {
     fn find_onedrive(&self) -> Option<OneDriveFound> {
         crate::onedrive_linux::find()
     }
+    fn find_onedrive_status(&self) -> Option<OneDriveFound> {
+        crate::onedrive_linux::find_status()
+    }
     fn take_sync_links(&self) {
         // Best effort: the desktop file says BetterDrive opens these links;
         // this makes it the one chosen when another app says so too.
@@ -394,8 +599,21 @@ impl Host for LinuxHost {
     }
     fn takeover_active(&self) -> bool {
         crate::onedrive_linux::takeover_active(&self.data_dir)
+            || (self.primary && crate::takeover_journal::has_active_takeover(&self.data_dir))
     }
     fn take_over_onedrive_folder(
+        &self,
+        onedrive_folder: &std::path::Path,
+        account_data_dir: &std::path::Path,
+    ) -> Result<crate::host::TakeoverSummary, String> {
+        crate::onedrive_linux::stop(&self.data_dir)?;
+        let res = self.take_over_onedrive_folder_without_stopping(onedrive_folder, account_data_dir);
+        if res.is_err() {
+            let _ = crate::onedrive_linux::restore(&self.data_dir);
+        }
+        res
+    }
+    fn take_over_onedrive_folder_without_stopping(
         &self,
         onedrive_folder: &std::path::Path,
         account_data_dir: &std::path::Path,
@@ -443,13 +661,12 @@ impl Host for LinuxHost {
             }
         };
 
-        // 1. Stop any active FUSE mount on this account and stop the old Linux `onedrive` service/process.
+        // 1. Stop any active FUSE mount on this account (OneDrive was already stopped in Phase 3).
         if let Ok(mut guard) = self.engine.lock() {
             if let Some(engine) = guard.take() {
                 engine.stop();
             }
         }
-        crate::onedrive_linux::stop(&self.data_dir)?;
 
         // 2. Measure the existing directory, then move it safely aside to `<name>.onedrive-backup`
         //    so FUSE mounts over a clean empty directory at the exact original path without hiding files.
@@ -468,12 +685,10 @@ impl Host for LinuxHost {
             suffix += 1;
         }
         if let Err(e) = std::fs::rename(onedrive_folder, &backup) {
-            let _ = crate::onedrive_linux::restore(&self.data_dir);
             return Err(e.to_string());
         }
         if let Err(e) = std::fs::create_dir_all(onedrive_folder) {
             let _ = std::fs::rename(&backup, onedrive_folder);
-            let _ = crate::onedrive_linux::restore(&self.data_dir);
             return Err(e.to_string());
         }
 
@@ -481,8 +696,8 @@ impl Host for LinuxHost {
             let _ = std::fs::remove_dir(od);
             let _ = std::fs::rename(bk, od);
             crate::onedrive_linux::clear_takeover_record(data_dir);
+            let _ = crate::takeover_journal::remove_root(data_dir, data_dir);
             restore_folder_config();
-            let _ = crate::onedrive_linux::restore(data_dir);
         };
 
         let record = crate::onedrive_linux::LinuxTakeoverRecord {
@@ -493,6 +708,21 @@ impl Host for LinuxHost {
             rollback(&self.data_dir, onedrive_folder, &backup);
             return Err(e);
         }
+        let kind_label = if bd_ffi::library::load(&self.data_dir).is_some() {
+            Some("sharepoint".to_owned())
+        } else {
+            None
+        };
+        let _ = crate::takeover_journal::upsert_root(
+            &self.data_dir,
+            crate::takeover_journal::TakenOverRoot {
+                account_data_dir: self.data_dir.clone(),
+                folder: onedrive_folder.to_path_buf(),
+                backup: Some(backup.clone()),
+                kind: kind_label.clone(),
+                phase: "preparing".into(),
+            },
+        );
 
         let adopted = match bd_mount::adopt_existing_folder(&self.data_dir, &home, onedrive_folder) {
             Ok(p) => p,
@@ -512,7 +742,19 @@ impl Host for LinuxHost {
         // 3. Copy any truly unsynced / modified local-only files from the backup into the
         //    mounted BetterDrive folder, verified via QuickXorHash against state.db.
         let unsynced_copied = copy_unsynced_from_backup(&backup, &adopted, account_data_dir);
-        self.take_sync_links();
+        let _ = crate::takeover_journal::upsert_root(
+            &self.data_dir,
+            crate::takeover_journal::TakenOverRoot {
+                account_data_dir: self.data_dir.clone(),
+                folder: adopted.clone(),
+                backup: Some(backup.clone()),
+                kind: kind_label,
+                phase: "mounted".into(),
+            },
+        );
+        if self.primary {
+            self.take_sync_links();
+        }
 
         Ok(crate::host::TakeoverSummary {
             folder: adopted,
@@ -524,7 +766,7 @@ impl Host for LinuxHost {
             unsynced_copied,
         })
     }
-    fn revert_onedrive_takeover(&self) -> Result<(), String> {
+    fn revert_takeover_root_only(&self) -> Result<(), String> {
         let rec = crate::onedrive_linux::load_takeover_record(&self.data_dir);
         self.set_folder(false)?;
         if let Some(rec) = rec {
@@ -570,6 +812,11 @@ impl Host for LinuxHost {
             }
         }
         crate::onedrive_linux::clear_takeover_record(&self.data_dir);
+        let _ = crate::takeover_journal::remove_root(&self.data_dir, &self.data_dir);
+        Ok(())
+    }
+    fn revert_onedrive_takeover(&self) -> Result<(), String> {
+        self.revert_takeover_root_only()?;
         if crate::onedrive_linux::stopped(&self.data_dir) {
             crate::onedrive_linux::restore(&self.data_dir)?;
         }
@@ -619,14 +866,18 @@ impl Host for LinuxHost {
             Ok(status) => Err(format!("{command:?}: {status}")),
             Err(e) => Err(e.to_string()),
         };
-        run(std::process::Command::new("tar")
+        let install_res = run(std::process::Command::new("tar")
             .arg("-xzf")
             .arg(file)
             .arg("-C")
-            .arg(&dir))?;
-        run(std::process::Command::new("sh")
-            .arg(dir.join("BetterDrive").join("install.sh"))
-            .stdout(std::process::Stdio::null()))?;
+            .arg(&dir))
+        .and_then(|()| {
+            run(std::process::Command::new("sh")
+                .arg(dir.join("BetterDrive").join("install.sh"))
+                .stdout(std::process::Stdio::null()))
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+        install_res?;
         // Wait for this process to exit cleanly (releasing FUSE & socket) before relaunching.
         // Uses strictly POSIX `sleep 1` (dash/ash compatible) and detaches via `setsid` if present.
         let pid = std::process::id().to_string();
@@ -775,7 +1026,7 @@ fn copy_unsynced_from_backup(
         return 0;
     };
     let prefs = bd_ffi::prefs::sync(data_dir);
-    copy_unsynced_dir(backup_root, dst_root, &bridge, &prefs, Some(&root_id), 0)
+    copy_unsynced_dir(backup_root, dst_root, &bridge, &prefs, Some(&root_id), "", 0)
 }
 
 fn copy_unsynced_dir(
@@ -784,6 +1035,7 @@ fn copy_unsynced_dir(
     bridge: &bd_ffi::Bridge,
     prefs: &bd_ffi::prefs::Prefs,
     remote_dir_id: Option<&str>,
+    rel_prefix: &str,
     depth: usize,
 ) -> u64 {
     if depth > 64 {
@@ -800,7 +1052,16 @@ fn copy_unsynced_dir(
         }
         let name = entry.file_name();
         let name_str = name.to_string_lossy();
-        if bd_ffi::write::stays_local(&name_str) || bd_fuse::is_scratch(&name_str) || prefs.excludes(&name_str) {
+        let rel_path = if rel_prefix.is_empty() {
+            name_str.to_string()
+        } else {
+            format!("{rel_prefix}/{name_str}")
+        };
+        if bd_ffi::write::stays_local(&name_str)
+            || bd_fuse::is_scratch(&name_str)
+            || prefs.excludes(&name_str)
+            || prefs.excludes_path(&rel_path)
+        {
             continue;
         }
         let src_path = entry.path();
@@ -817,7 +1078,15 @@ fn copy_unsynced_dir(
                 .filter(|v| v.get("folder").and_then(serde_json::Value::as_bool) == Some(true))
                 .and_then(|v| v.get("id").and_then(serde_json::Value::as_str))
                 .map(str::to_owned);
-            copied += copy_unsynced_dir(&src_path, &dst_path, bridge, prefs, child_id.as_deref(), depth + 1);
+            copied += copy_unsynced_dir(
+                &src_path,
+                &dst_path,
+                bridge,
+                prefs,
+                child_id.as_deref(),
+                &rel_path,
+                depth + 1,
+            );
             continue;
         }
         if !ft.is_file() {
@@ -862,6 +1131,204 @@ fn copy_unsynced_dir(
     copied
 }
 
+/// Data folder and BetterDrive mount folder for every configured account
+/// (primary + secondary accounts/libraries).
+fn configured_accounts(root: &Path, home: &Path) -> Vec<(PathBuf, PathBuf)> {
+    bd_ffi::profiles::all(root)
+        .into_iter()
+        .map(|data_dir| {
+            let folder = bd_mount::folder_path(&data_dir, home);
+            (data_dir, folder)
+        })
+        .collect()
+}
+
+/// Resolves an absolute item path to `(account_data_dir, relative_path)` across
+/// primary and secondary accounts, preferring the deepest matching folder.
+fn account_for_item(root: &Path, home: &Path, item: &Path) -> Option<(PathBuf, PathBuf)> {
+    let mut best: Option<(usize, PathBuf, PathBuf)> = None;
+    for (data_dir, folder) in configured_accounts(root, home) {
+        if let Some(rel) = strip_folder_prefix(item, &folder) {
+            let depth = folder.components().count();
+            if best.as_ref().is_none_or(|(d, _, _)| depth > *d) {
+                best = Some((depth, data_dir, rel));
+            }
+        }
+    }
+    best.map(|(_, data_dir, rel)| (data_dir, rel))
+}
+
+fn notify_user(title: &str, body: &str) {
+    let _ = notify_rust::Notification::new()
+        .appname("BetterDrive")
+        .icon(DESKTOP_ID)
+        .summary(title)
+        .body(body)
+        .show();
+}
+
+fn open_url_linux(url: &str) -> Result<(), String> {
+    std::process::Command::new("xdg-open")
+        .arg(url)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| format!("could not open browser: {e}"))
+}
+
+fn copy_text_linux(text: &str) -> Result<(), String> {
+    use std::process::{Command, Stdio};
+
+    let mut candidates: Vec<(&str, &[&str])> = Vec::new();
+    if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+        candidates.push(("wl-copy", &[]));
+    }
+    candidates.push(("xclip", &["-selection", "clipboard"]));
+    candidates.push(("xsel", &["--clipboard", "--input"]));
+    if std::env::var_os("WAYLAND_DISPLAY").is_none() {
+        candidates.push(("wl-copy", &[]));
+    }
+
+    for (cmd, args) in candidates {
+        let Ok(mut child) = Command::new(cmd)
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        else {
+            continue;
+        };
+        let wrote = child
+            .stdin
+            .take()
+            .is_some_and(|mut stdin| stdin.write_all(text.as_bytes()).is_ok());
+        if wrote && child.wait().is_ok_and(|s| s.success()) {
+            return Ok(());
+        }
+    }
+    Err("the clipboard is not available (install wl-clipboard, xclip, or xsel)".into())
+}
+
+fn absolutize(item: &Path) -> PathBuf {
+    if item.is_absolute() {
+        item.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(item))
+            .unwrap_or_else(|_| item.to_path_buf())
+    }
+}
+
+/// Runs a Linux CLI helper flag (`--share`, `--copy-link`, `--manage-access`,
+/// `--view-online`, `--version-history`, `--free-file`, or `--status`).
+pub fn run_helper_action(flag: &str, item: &Path) {
+    let abs = absolutize(item);
+    if flag == STATUS_FLAG {
+        let status = query_status_via_socket(&socket_path(), &abs);
+        println!("{status}");
+        return;
+    }
+
+    let root = dirs::data_local_dir().map(|d| d.join("BetterDrive"));
+    if let Some(root) = &root {
+        crate::i18n::apply(crate::settings::Settings::load(root).language);
+    }
+    let name = abs
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "BetterDrive".into());
+
+    let result = if flag == FREE_FILE_FLAG {
+        free_file_via_socket(&socket_path(), &abs)
+    } else {
+        run_bridge_item_action(flag, &abs, root.as_deref())
+    };
+
+    let told = match result {
+        Ok(Some(text)) => text,
+        Ok(None) => return,
+        Err(e) => t!("error.prefix", message = e).into_owned(),
+    };
+    notify_user(&name, &told);
+}
+
+fn query_status_via_socket(sock: &Path, abs_path: &Path) -> String {
+    let req = json!({ "op": "status", "path": abs_path.to_string_lossy() });
+    match ipc_call(sock, &req, std::time::Duration::from_millis(500)) {
+        Ok(reply) => reply
+            .get("ok")
+            .and_then(|ok| ok.get("status"))
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("none")
+            .to_owned(),
+        Err(_) => "none".to_owned(),
+    }
+}
+
+fn free_file_via_socket(sock: &Path, abs_path: &Path) -> Result<Option<String>, String> {
+    let req = json!({ "op": "free_file", "path": abs_path.to_string_lossy() });
+    let reply = ipc_call(sock, &req, std::time::Duration::from_secs(10))
+        .map_err(|_| t!("error.folder_unavailable").into_owned())?;
+    if let Some(err) = reply.get("error").and_then(serde_json::Value::as_str) {
+        return Err(err.to_owned());
+    }
+    let bytes = reply
+        .get("ok")
+        .and_then(|ok| ok.get("bytes"))
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0);
+    if bytes == 0 {
+        Ok(Some(t!("item.nothing_to_free").into_owned()))
+    } else {
+        Ok(Some(
+            t!("item.freed", size = crate::state::human_size(bytes)).into_owned(),
+        ))
+    }
+}
+
+fn run_bridge_item_action(flag: &str, abs_path: &Path, root: Option<&Path>) -> Result<Option<String>, String> {
+    let root = root.ok_or_else(|| t!("error.no_data_dir").into_owned())?;
+    let home = dirs::home_dir().ok_or_else(|| t!("error.no_data_dir").into_owned())?;
+    let (data_dir, inside) =
+        account_for_item(root, &home, abs_path).ok_or_else(|| t!("error.folder_unavailable").into_owned())?;
+    let rel = inside.to_string_lossy().replace('\\', "/");
+    let bridge = bd_ffi::Bridge::open(&data_dir).map_err(|e| e.to_string())?;
+    if flag == COPY_LINK_FLAG {
+        let reply: serde_json::Value =
+            serde_json::from_str(&bridge.call(&json!({ "op": "share_link", "path": rel }).to_string()))
+                .map_err(|e| e.to_string())?;
+        let url = match reply["ok"]["url"].as_str() {
+            Some(url) if url.starts_with("https://") => url.to_owned(),
+            _ => return Err(reply["error"].as_str().unwrap_or("no answer from OneDrive").to_owned()),
+        };
+        copy_text_linux(&url)?;
+        let msg = if reply["ok"]["scope"].as_str() == Some("organization") {
+            t!("item.link_copied_org")
+        } else {
+            t!("item.link_copied")
+        };
+        return Ok(Some(msg.into_owned()));
+    }
+    let field = match flag {
+        SHARE_FLAG => "share",
+        MANAGE_ACCESS_FLAG => "manageAccess",
+        VERSION_HISTORY_FLAG => "versionHistory",
+        _ => "viewOnline",
+    };
+    let reply: serde_json::Value =
+        serde_json::from_str(&bridge.call(&json!({ "op": "item_actions", "path": rel }).to_string()))
+            .map_err(|e| e.to_string())?;
+    let url = match reply["ok"][field].as_str() {
+        Some(url) if url.starts_with("https://") => url.to_owned(),
+        _ => return Err(reply["error"].as_str().unwrap_or("no answer from OneDrive").to_owned()),
+    };
+    open_url_linux(&url)?;
+    Ok(None)
+}
+
 /// Counts files and allocated disk bytes in the FUSE `folder/contents` cache directory.
 /// Matches `bd_fuse::Cache::free`: skips extension sidecars (`.meta`, `.dirty`, etc.)
 /// and counts allocated blocks (`meta.blocks() * 512`) so sparse placeholders with
@@ -901,6 +1368,118 @@ fn contents_disk_usage(dir: &std::path::Path) -> (u64, u64) {
 mod tests {
     use super::*;
     use std::os::unix::fs::MetadataExt as _;
+    use std::sync::atomic::AtomicUsize;
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "bd-app-linux-test-{name}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn ipc_socket_supports_legacy_show_and_json_requests() {
+        let dir = temp_dir("ipc");
+        let sock = dir.join("betterdrive.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        let show_hits = Arc::new(AtomicUsize::new(0));
+        let show_hits_srv = show_hits.clone();
+
+        let server = std::thread::spawn(move || {
+            for stream in listener.incoming().take(5) {
+                let stream = stream.unwrap();
+                let show_ref = show_hits_srv.clone();
+                handle_ipc_stream(
+                    stream,
+                    &move || {
+                        show_ref.fetch_add(1, Ordering::SeqCst);
+                    },
+                    &|req| match req["op"].as_str() {
+                        Some("status") => match req["path"].as_str() {
+                            Some("/home/u/BetterDrive/a.txt") => json!({ "ok": { "status": "cached" } }),
+                            Some("/home/u/BetterDrive/b.txt") => json!({ "ok": { "status": "cloud" } }),
+                            _ => json!({ "ok": { "status": "none" } }),
+                        },
+                        Some("free_file") => match req["path"].as_str() {
+                            Some("/home/u/BetterDrive/a.txt") => json!({ "ok": { "bytes": 4096 } }),
+                            Some("/home/u/BetterDrive/open.txt") => json!({ "ok": { "bytes": 0 } }),
+                            _ => json!({ "error": "outside folder" }),
+                        },
+                        _ => json!({ "error": "unknown" }),
+                    },
+                );
+            }
+        });
+
+        // 1. Legacy 4-byte `show` command (backward compatibility).
+        {
+            let mut s = UnixStream::connect(&sock).unwrap();
+            s.write_all(b"show").unwrap();
+        }
+        // 2. Non-hydrating status queries.
+        assert_eq!(
+            query_status_via_socket(&sock, Path::new("/home/u/BetterDrive/a.txt")),
+            "cached"
+        );
+        assert_eq!(
+            query_status_via_socket(&sock, Path::new("/home/u/BetterDrive/b.txt")),
+            "cloud"
+        );
+        // 3. Single-file eviction (freed bytes vs nothing to free).
+        let freed_msg = free_file_via_socket(&sock, Path::new("/home/u/BetterDrive/a.txt"))
+            .unwrap()
+            .unwrap();
+        assert!(!freed_msg.is_empty());
+        let zero_msg = free_file_via_socket(&sock, Path::new("/home/u/BetterDrive/open.txt"))
+            .unwrap()
+            .unwrap();
+        assert_ne!(freed_msg, zero_msg);
+
+        server.join().unwrap();
+        assert_eq!(show_hits.load(Ordering::SeqCst), 1);
+
+        // Missing socket fails softly for status ("none") and returns Err for free_file.
+        let missing = dir.join("missing.sock");
+        assert_eq!(
+            query_status_via_socket(&missing, Path::new("/home/u/BetterDrive/a.txt")),
+            "none"
+        );
+        assert!(free_file_via_socket(&missing, Path::new("/home/u/BetterDrive/a.txt")).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn account_for_item_matches_primary_and_secondary_accounts() {
+        let dir = temp_dir("accounts");
+        let root = dir.join("data");
+        let home = dir.join("home");
+        let secondary = root.join("accounts").join("2");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&secondary).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+
+        let primary_item = home.join("BetterDrive").join("Docs").join("plan.docx");
+        let (data_dir, rel) = account_for_item(&root, &home, &primary_item).unwrap();
+        assert_eq!(data_dir, root);
+        assert_eq!(rel, PathBuf::from("Docs/plan.docx"));
+
+        let secondary_item = home.join("BetterDrive 2").join("Team").join("sheet.xlsx");
+        let (data_dir2, rel2) = account_for_item(&root, &home, &secondary_item).unwrap();
+        assert_eq!(data_dir2, secondary);
+        assert_eq!(rel2, PathBuf::from("Team/sheet.xlsx"));
+
+        let outside = home.join("Documents").join("other.txt");
+        assert!(account_for_item(&root, &home, &outside).is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     struct TempDir(PathBuf);
 
@@ -969,5 +1548,71 @@ mod tests {
         let host = LinuxHost::serving(tmp.0.clone(), false).expect("create LinuxHost");
         let expected_bytes = allocated_blocks * 512 + aside_data.len() as u64;
         assert_eq!(host.local_disk_usage(), Some((2, expected_bytes)));
+    }
+
+    #[test]
+    fn copy_unsynced_from_backup_skips_path_excluded_directories() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path().join("data");
+        let backup = tmp.path().join("backup");
+        let dst = tmp.path().join("dst");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::create_dir_all(&dst).unwrap();
+
+        // Populate a minimal state.db with a drive root so copy_unsynced_from_backup runs.
+        {
+            let mut store = bd_store::Store::open(&data_dir.join("state.db")).unwrap();
+            let account_id = store
+                .upsert_account(bd_model::AccountKind::Personal, None, "linux@example.com")
+                .unwrap();
+            let drive_id = store.upsert_drive(account_id, "drive-1").unwrap();
+            store
+                .apply_delta_page(
+                    drive_id,
+                    &[bd_model::RemoteChange::Upsert(bd_model::RemoteItem {
+                        id: "root".into(),
+                        parent_id: None,
+                        name: "root".into(),
+                        is_folder: true,
+                        size: 0,
+                        etag: None,
+                        ctag: None,
+                        quick_xor_hash: None,
+                        modified: None,
+                        package: false,
+                        shared: false,
+                        checked_out_by: None,
+                        remote_drive_id: None,
+                        remote_item_id: None,
+                    })],
+                    None,
+                    None,
+                )
+                .unwrap();
+        }
+
+        // Save relative-path exclusions into prefs.json.
+        let prefs = bd_ffi::prefs::Prefs {
+            exclude_paths: vec!["node_modules".into(), "Projects/Build".into()],
+            ..Default::default()
+        };
+        bd_ffi::prefs::store(&data_dir, prefs).unwrap();
+
+        // Create local-only files in both excluded and non-excluded folders.
+        std::fs::create_dir_all(backup.join("app/node_modules/pkg")).unwrap();
+        std::fs::write(backup.join("app/node_modules/pkg/index.js"), "ignored").unwrap();
+        std::fs::create_dir_all(backup.join("Projects/Build/obj")).unwrap();
+        std::fs::write(backup.join("Projects/Build/obj/main.o"), "ignored").unwrap();
+        std::fs::create_dir_all(backup.join("Projects/src")).unwrap();
+        std::fs::write(backup.join("Projects/src/main.rs"), "fn main() {}").unwrap();
+
+        let copied = copy_unsynced_from_backup(&backup, &dst, &data_dir);
+        assert_eq!(copied, 1);
+        assert!(dst.join("Projects/src/main.rs").is_file());
+        assert!(!dst.join("app/node_modules/pkg/index.js").exists());
+        assert!(!dst.join("Projects/Build/obj/main.o").exists());
+
+        // Reset global prefs so other tests are unaffected.
+        bd_ffi::prefs::store(&data_dir, bd_ffi::prefs::Prefs::default()).unwrap();
     }
 }

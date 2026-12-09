@@ -132,7 +132,18 @@ pub struct DetectedDrive {
     pub email: Option<String>,
     pub tenant_id: Option<String>,
     pub cid: Option<String>,
+    pub drive_id: Option<String>,
     pub web_url: Option<String>,
+    /// SharePoint SiteId GUID (when discovered from registry or OneDrive `libraryScope` `.ini`).
+    pub site_id: Option<String>,
+    /// SharePoint WebId GUID (when discovered from registry or OneDrive `libraryScope` `.ini`).
+    pub web_id: Option<String>,
+    /// SharePoint ListId GUID (when discovered from registry or OneDrive `libraryScope` `.ini`).
+    pub list_id: Option<String>,
+    /// SharePoint site display title (used for Graph URL/name fallback and UI grouping).
+    pub site_title: Option<String>,
+    /// SharePoint document library display title (used for Graph URL/name fallback).
+    pub library_title: Option<String>,
     pub folder: PathBuf,
     pub sync_root_id: Option<String>,
     /// Files already completely resident on disk (adopted with zero re-download).
@@ -149,6 +160,13 @@ pub struct DetectedDrive {
     /// True when this drive can be taken over in-place at its exact existing path.
     pub can_take_over_in_place: bool,
     pub warnings: Vec<String>,
+    /// Per-profile migration settings (Linux `onedrive` client profiles).
+    pub confdir: Option<PathBuf>,
+    pub sync_list: Option<PathBuf>,
+    pub skip_dir: Vec<String>,
+    pub skip_file: Vec<String>,
+    /// Bytes per second, for downloads and uploads alike. 0: no limit.
+    pub rate_limit: u64,
 }
 
 /// Summary returned after an in-place takeover of an existing OneDrive folder.
@@ -160,6 +178,30 @@ pub struct TakeoverSummary {
     pub pins_restored: usize,
     pub stubs_replaced: u64,
     pub unsynced_copied: u64,
+}
+
+/// Scope of an OneDrive discovery probe.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OneDriveDiscovery {
+    /// Lightweight status probe: checks running processes/services, autostart,
+    /// accounts/folders, and redirected profile folders without walking folder trees.
+    StatusOnly,
+    /// Full pre-flight discovery including per-drive folder audits, Office/GPO
+    /// checks, and hydrated/dehydrated metrics for first-run onboarding.
+    WithDriveAudit,
+}
+
+/// One folder excluded via OneDrive's Selective Sync settings (e.g. from local `.ini` files).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SelectiveSyncExclusion {
+    /// OneDrive account email owning this exclusion, if known.
+    pub account_email: Option<String>,
+    /// Account kind (Personal vs Business), if known.
+    pub account_kind: Option<DetectedDriveKind>,
+    /// OneDrive item identifier if present in OneDrive's local settings.
+    pub item_id: Option<String>,
+    /// Folder name or relative path from the OneDrive root (using `/` separators).
+    pub relative_path: Option<String>,
 }
 
 /// The official OneDrive app as found on this computer.
@@ -187,6 +229,96 @@ pub struct OneDriveFound {
     pub download_limit_kbps: u64,
     pub upload_limit_kbps: u64,
     pub exclude: Vec<String>,
+    /// Folders left unselected in OneDrive's Selective Sync settings.
+    pub selective_sync_exclusions: Vec<SelectiveSyncExclusion>,
+    /// True when the OS sandbox requires a one-click folder grant before OneDrive folders can be inspected.
+    pub needs_folder_access: bool,
+    /// True when private OneDrive settings (limits, exclusions) cannot be read under App Sandbox.
+    pub settings_import_unavailable: bool,
+}
+
+impl OneDriveFound {
+    /// Returns the selective sync folder exclusions that belong to the signed-in account.
+    ///
+    /// Matches by email (case-insensitive) and account kind so multi-account setups never
+    /// apply one account's exclusions to another. Unattributed exclusions (no email recorded)
+    /// are only included when they unambiguously match the signed-in account's kind.
+    pub fn selective_sync_exclusions_for(
+        &self,
+        account_email: Option<&str>,
+        is_personal: Option<bool>,
+    ) -> Vec<&SelectiveSyncExclusion> {
+        if self.selective_sync_exclusions.is_empty() {
+            return Vec::new();
+        }
+        let wanted_kind = is_personal.map(|p| {
+            if p {
+                DetectedDriveKind::Personal
+            } else {
+                DetectedDriveKind::Business
+            }
+        });
+        let kind_matches = |ex: &SelectiveSyncExclusion| match (ex.account_kind, wanted_kind) {
+            (Some(k), Some(w)) => k == w,
+            _ => true,
+        };
+        let email = account_email.map(str::trim).filter(|e| !e.is_empty());
+
+        if let Some(email) = email {
+            let exact: Vec<&SelectiveSyncExclusion> = self
+                .selective_sync_exclusions
+                .iter()
+                .filter(|ex| {
+                    kind_matches(ex)
+                        && ex
+                            .account_email
+                            .as_deref()
+                            .is_some_and(|owner| owner.eq_ignore_ascii_case(email))
+                })
+                .collect();
+            if !exact.is_empty() {
+                return exact;
+            }
+            // Fall back to unattributed (email-less) exclusions only if they match the
+            // wanted kind and no other account of that kind has a different email.
+            let has_other_owner = self.selective_sync_exclusions.iter().any(|ex| {
+                kind_matches(ex)
+                    && ex
+                        .account_email
+                        .as_deref()
+                        .is_some_and(|owner| !owner.eq_ignore_ascii_case(email))
+            }) || self.drives.iter().any(|d| {
+                wanted_kind.is_none_or(|w| d.kind == Some(w))
+                    && d.email
+                        .as_deref()
+                        .is_some_and(|owner| !owner.eq_ignore_ascii_case(email))
+            });
+            if has_other_owner {
+                return Vec::new();
+            }
+            return self
+                .selective_sync_exclusions
+                .iter()
+                .filter(|ex| ex.account_email.is_none() && kind_matches(ex))
+                .collect();
+        }
+
+        // No signed-in email yet: only return exclusions when they unambiguously belong
+        // to at most one account (filtered by kind if known).
+        let candidates: Vec<&SelectiveSyncExclusion> = self
+            .selective_sync_exclusions
+            .iter()
+            .filter(|ex| kind_matches(ex))
+            .collect();
+        let mut owners: Vec<&str> = candidates.iter().filter_map(|ex| ex.account_email.as_deref()).collect();
+        owners.sort_by_key(|o| o.to_ascii_lowercase());
+        owners.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
+        if owners.len() <= 1 {
+            candidates
+        } else {
+            Vec::new()
+        }
+    }
 }
 
 pub trait Host: Send + Sync + 'static {
@@ -194,6 +326,10 @@ pub trait Host: Send + Sync + 'static {
     fn data_dir(&self) -> Result<PathBuf, String>;
     /// Application ID at Microsoft (public).
     fn client_id(&self) -> String;
+    /// Effective enterprise policy (OS managed policy -> env -> built-in defaults).
+    fn policy(&self) -> bd_auth::policy::EnterprisePolicy {
+        bd_auth::policy::EnterprisePolicy::load_or_default()
+    }
     fn version(&self) -> String;
     /// Name of the system's file manager, as shown to the person.
     fn file_manager(&self) -> &'static str;
@@ -245,6 +381,12 @@ pub trait Host: Send + Sync + 'static {
     fn open_item(&self, _what: &str) -> bool {
         false
     }
+    /// Opens an Office document with native AutoSave via an `ms-word:` / `ms-excel:` /
+    /// `ms-powerpoint:` URI, falling back to `web_url` or the local file if needed.
+    /// False: the window falls back to opening `office_uri` directly.
+    fn open_office_item(&self, _what: &str, _office_uri: &str, _web_url: &str) -> bool {
+        false
+    }
     /// Reveals an item inside the synced folder in the file manager.
     /// False: the window falls back to revealing `local_path(what)`.
     fn reveal_item(&self, _what: &str) -> bool {
@@ -292,9 +434,33 @@ pub trait Host: Send + Sync + 'static {
         self.folder_path().filter(|p| p.is_dir()).map(|p| dir_disk_usage(&p))
     }
 
-    /// Looks for the official OneDrive app. `None`: not installed, or unknown here.
+    /// Looks for the official OneDrive app (full pre-flight discovery including
+    /// per-drive folder audits). `None`: not installed, or unknown here.
     fn find_onedrive(&self) -> Option<OneDriveFound> {
         None
+    }
+    /// Lightweight probe of live OneDrive status (running, autostart, accounts/folders,
+    /// and redirected profile folders) without walking OneDrive folder trees.
+    fn find_onedrive_status(&self) -> Option<OneDriveFound> {
+        self.find_onedrive()
+    }
+    /// Prompts the user for read-only access to the OneDrive CloudStorage folder (macOS App Sandbox)
+    /// and re-scans the OneDrive inventory.
+    fn request_onedrive_folder_access(&self) -> Result<Option<OneDriveFound>, String> {
+        Ok(self.find_onedrive())
+    }
+    /// Audits 100% locally materialized files inside granted OneDrive folders against `state.db`
+    /// using `QuickXorHash`, returning `(drive_folder, unsynced_relative_paths)` pairs.
+    fn audit_onedrive_unsynced(
+        &self,
+        _account_data_dir: &std::path::Path,
+    ) -> Result<Vec<(PathBuf, Vec<String>)>, String> {
+        Ok(Vec::new())
+    }
+    /// Copies confirmed unsynced files from `source_root` into this account's BetterDrive folder
+    /// without altering or deleting source files.
+    fn copy_onedrive_unsynced(&self, _source_root: &std::path::Path, _rel_paths: &[String]) -> Result<u64, String> {
+        Ok(0)
     }
     /// Makes BetterDrive the app that the "Sync" button of a SharePoint
     /// library opens, where the system lets an app say so itself.
@@ -357,10 +523,25 @@ pub trait Host: Send + Sync + 'static {
     ) -> Result<TakeoverSummary, String> {
         Err(rust_i18n::t!("error.not_on_this_system").into_owned())
     }
+    /// Takes over `onedrive_folder` in-place as part of a coordinated multi-drive batch
+    /// where the official OneDrive client has already been stopped once in Phase 3.
+    fn take_over_onedrive_folder_without_stopping(
+        &self,
+        onedrive_folder: &std::path::Path,
+        account_data_dir: &std::path::Path,
+    ) -> Result<TakeoverSummary, String> {
+        self.take_over_onedrive_folder(onedrive_folder, account_data_dir)
+    }
     /// Cleanly reverts an in-place takeover so the official OneDrive client can
     /// resume managing the folder without placeholder conflicts.
     fn revert_onedrive_takeover(&self) -> Result<(), String> {
         Err(rust_i18n::t!("error.not_on_this_system").into_owned())
+    }
+    /// Reverts only this account's taken-over BetterDrive root (unregistering its sync root,
+    /// scrubbing placeholders / restoring Linux backup, and clearing its per-account record)
+    /// without relaunching OneDrive yet — used by atomic multi-root rollback.
+    fn revert_takeover_root_only(&self) -> Result<(), String> {
+        self.revert_onedrive_takeover()
     }
     /// Opens the OS Login Items settings screen when the user explicitly asks
     /// (macOS does not let an app disable another app's login item programmatically).
@@ -496,6 +677,7 @@ pub(crate) fn available_disk_space_at(path: &std::path::Path) -> Option<u64> {
     while let Some(p) = current {
         if p.exists() {
             let c_path = CString::new(p.as_os_str().as_bytes()).ok()?;
+            // SAFETY: `libc::statvfs` is a plain C struct where all-zero is a valid initial state.
             let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
             // SAFETY: `c_path` is a valid NUL-terminated path and `stat` is a writable out-param.
             if unsafe { libc::statvfs(c_path.as_ptr(), &mut stat) } == 0 {
@@ -570,4 +752,46 @@ pub(crate) fn dir_disk_usage(root: &std::path::Path) -> (u64, u64) {
         }
     }
     (files, bytes)
+}
+
+/// Snapshot of an account's `folder-place`, `folder-name`, and in-memory folder path
+/// captured before an in-place takeover so mid-way failures restore the prior config.
+#[cfg(any(windows, test))]
+pub(crate) struct FolderConfigSnapshot {
+    place: Option<Vec<u8>>,
+    name: Option<Vec<u8>>,
+    folder: PathBuf,
+}
+
+#[cfg(any(windows, test))]
+impl FolderConfigSnapshot {
+    pub(crate) fn capture(data_dir: &std::path::Path, folder: PathBuf) -> Self {
+        Self {
+            place: std::fs::read(data_dir.join("folder-place")).ok(),
+            name: std::fs::read(data_dir.join("folder-name")).ok(),
+            folder,
+        }
+    }
+
+    pub(crate) fn restore(&self, data_dir: &std::path::Path, slot: &Mutex<PathBuf>) {
+        match &self.place {
+            Some(bytes) => {
+                let _ = std::fs::write(data_dir.join("folder-place"), bytes);
+            }
+            None => {
+                let _ = std::fs::remove_file(data_dir.join("folder-place"));
+            }
+        }
+        match &self.name {
+            Some(bytes) => {
+                let _ = std::fs::write(data_dir.join("folder-name"), bytes);
+            }
+            None => {
+                let _ = std::fs::remove_file(data_dir.join("folder-name"));
+            }
+        }
+        if let Ok(mut current) = slot.lock() {
+            *current = self.folder.clone();
+        }
+    }
 }

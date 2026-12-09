@@ -9,6 +9,8 @@
 
 #[cfg(any(windows, target_os = "linux"))]
 mod engine;
+#[cfg(target_os = "linux")]
+pub use bd_fuse::ItemStatus;
 #[cfg(any(windows, target_os = "linux"))]
 pub use engine::{is_registered, unregister, Config, Engine, Event, WriteFolder};
 
