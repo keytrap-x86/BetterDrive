@@ -579,14 +579,23 @@ fn a_folder_is_listed_read_on_demand_and_follows_the_source() {
     assert_eq!(mounted.free_file(Path::new("Docs")), 0);
     assert_eq!(mounted.free_file(Path::new("../escape")), 0);
 
-    // Re-read Docs/big.bin and wait briefly for the kernel's async FUSE release
-    // so bulk free_space below sees it idle and cached.
+    // Re-read Docs/big.bin, verify it is cached, then free space once the
+    // kernel's asynchronous FUSE release marks it idle.
     assert_eq!(std::fs::read(root.join("Docs/big.bin")).unwrap(), big);
-    std::thread::sleep(Duration::from_millis(50));
     assert_eq!(mounted.item_status(Path::new("Docs/big.bin")), bd_fuse::ItemStatus::Cached);
 
     // Freeing space keeps every file readable.
-    let (files, bytes) = mounted.free_space();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let (mut files, mut bytes) = (0u64, 0u64);
+    loop {
+        let (f, b) = mounted.free_space();
+        files += f;
+        bytes += b;
+        if (files >= 2 && bytes >= big.len() as u64) || Instant::now() >= deadline {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
     assert!(files >= 2 && bytes >= big.len() as u64, "{files} files, {bytes} bytes");
     assert_eq!(std::fs::read(root.join("Docs/big.bin")).unwrap(), big);
 
@@ -805,8 +814,23 @@ fn wakeups_settle_deadlines_bounded_concurrency_and_nonblocking_refresh() {
         edit_gate.1.notify_all();
     }
     // Drain v1, let v2 settle, and send v2.
-    let _ = mounted.send_local_changes();
-    let _ = settle_and_send(&mounted);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let sent = mounted.send_local_changes();
+        if let Some(live_id) = drive.id_of("d-test", "live.txt") {
+            if drive.data_of(&live_id) == b"v2 final" {
+                break;
+            }
+        }
+        if Instant::now() >= deadline {
+            break;
+        }
+        let wait = sent
+            .next_ready_in
+            .unwrap_or(Duration::from_millis(20))
+            .min(Duration::from_millis(50));
+        std::thread::sleep(wait.max(Duration::from_millis(10)));
+    }
     let live_id = drive.id_of("d-test", "live.txt").unwrap();
     assert_eq!(drive.data_of(&live_id), b"v2 final");
 
