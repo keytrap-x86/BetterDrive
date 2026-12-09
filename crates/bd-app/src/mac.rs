@@ -68,6 +68,7 @@ extern "C" {
 }
 
 pub(crate) fn launched_at_login() -> bool {
+    // SAFETY: `bd_host_launched_at_login` is a stateless C host query with no pointer arguments.
     unsafe { bd_host_launched_at_login() != 0 }
 }
 
@@ -84,6 +85,7 @@ fn take(raw: *mut c_char) -> Option<String> {
     }
     // SAFETY: Swift returns a valid C string allocated by malloc and hands it over.
     let text = unsafe { CStr::from_ptr(raw) }.to_string_lossy().into_owned();
+    // SAFETY: `raw` was allocated by Swift via `strdup`/`malloc` and is owned exclusively by `take`.
     unsafe { free(raw.cast()) };
     Some(text)
 }
@@ -98,9 +100,14 @@ fn c_string(text: &str) -> CString {
 
 fn info(key: &str) -> String {
     let key = c_string(key);
-    take(unsafe { bd_host_info(key.as_ptr()) }).unwrap_or_default()
+    // SAFETY: `key` is a valid NUL-terminated C string; the returned pointer is freed by `take`.
+    let raw = unsafe { bd_host_info(key.as_ptr()) };
+    take(raw).unwrap_or_default()
 }
 
+/// # Safety
+/// - `ctx`, if non-null, must be a valid, aligned pointer to a live `TaskProgress` that outlives this callback.
+/// - `name`, if non-null, must point to a valid NUL-terminated C string for the duration of this callback.
 unsafe extern "C" fn on_progress(
     ctx: *mut c_void,
     files: u64,
@@ -124,6 +131,8 @@ unsafe extern "C" fn on_progress(
     progress.update(files, bytes, &name_str);
 }
 
+/// # Safety
+/// `ctx`, if non-null, must be a valid, aligned pointer to a live `AtomicBool` that outlives this callback.
 unsafe extern "C" fn is_cancelled(ctx: *mut c_void) -> i32 {
     if ctx.is_null() {
         return 0;
@@ -166,8 +175,10 @@ struct MacHost {
 
 impl MacHost {
     fn primary() -> Self {
+        // SAFETY: `bd_host_data_dir` takes no arguments and returns an owned C string freed by `take`.
+        let raw = unsafe { bd_host_data_dir() };
         Self {
-            data_dir: take(unsafe { bd_host_data_dir() }).map(PathBuf::from),
+            data_dir: take(raw).map(PathBuf::from),
             domain_id: PRIMARY_DOMAIN_ID.to_owned(),
             primary: true,
         }
@@ -217,7 +228,9 @@ impl Host for MacHost {
         if let Some(dir) = &self.data_dir {
             return Ok(dir.clone());
         }
-        take(unsafe { bd_host_data_dir() })
+        // SAFETY: `bd_host_data_dir` takes no arguments and returns an owned C string freed by `take`.
+        let raw = unsafe { bd_host_data_dir() };
+        take(raw)
             .map(PathBuf::from)
             .ok_or_else(|| t!("error.no_data_dir").into_owned())
     }
@@ -245,6 +258,7 @@ impl Host for MacHost {
     }
     fn folder_enabled(&self) -> Option<bool> {
         let domain = self.domain_c();
+        // SAFETY: `domain` is a valid NUL-terminated C string living through the call.
         match unsafe { bd_host_folder_state(domain.as_ptr()) } {
             0 => Some(false),
             1 => Some(true),
@@ -254,21 +268,27 @@ impl Host for MacHost {
     fn set_folder(&self, enabled: bool) -> Result<(), String> {
         let domain = self.domain_c();
         let display = c_string(&self.domain_display_name());
-        match take(unsafe { bd_host_set_folder(domain.as_ptr(), display.as_ptr(), enabled as i32) }) {
+        // SAFETY: `domain` and `display` are valid NUL-terminated C strings; any returned error string is freed by `take`.
+        let err = unsafe { bd_host_set_folder(domain.as_ptr(), display.as_ptr(), enabled as i32) };
+        match take(err) {
             Some(error) => Err(error),
             None => Ok(()),
         }
     }
     fn signal(&self) {
         let domain = self.domain_c();
+        // SAFETY: `domain` is a valid NUL-terminated C string living through the call.
         unsafe { bd_host_signal(domain.as_ptr()) }
     }
     fn folder_path(&self) -> Option<PathBuf> {
         let domain = self.domain_c();
-        take(unsafe { bd_host_folder_path(domain.as_ptr()) }).map(PathBuf::from)
+        // SAFETY: `domain` is a valid NUL-terminated C string; the returned pointer is freed by `take`.
+        let raw = unsafe { bd_host_folder_path(domain.as_ptr()) };
+        take(raw).map(PathBuf::from)
     }
     fn open_folder(&self) -> bool {
         let domain = self.domain_c();
+        // SAFETY: `domain` is a valid NUL-terminated C string living through the call.
         unsafe { bd_host_open_folder(domain.as_ptr()) };
         true
     }
@@ -278,6 +298,7 @@ impl Host for MacHost {
         }
         let domain = self.domain_c();
         let rel = c_string(what);
+        // SAFETY: `domain` and `rel` are valid NUL-terminated C strings living through the call.
         unsafe { bd_host_open_item(domain.as_ptr(), rel.as_ptr()) != 0 }
     }
     fn reveal_item(&self, what: &str) -> bool {
@@ -286,9 +307,11 @@ impl Host for MacHost {
         }
         let domain = self.domain_c();
         let rel = c_string(what);
+        // SAFETY: `domain` and `rel` are valid NUL-terminated C strings living through the call.
         unsafe { bd_host_reveal_item(domain.as_ptr(), rel.as_ptr()) != 0 }
     }
     fn set_window_visible(&self, visible: bool) {
+        // SAFETY: `bd_host_window_visible` takes a plain integer flag with no pointer arguments.
         unsafe { bd_host_window_visible(visible as i32) }
     }
     fn on_demand_actions(&self) -> bool {
@@ -352,6 +375,7 @@ impl Host for MacHost {
         }
     }
     fn available_disk_space(&self) -> Option<u64> {
+        // SAFETY: `bd_host_available_disk_space` is a host query with no pointer arguments.
         let bytes = unsafe { bd_host_available_disk_space() };
         if bytes > 0 {
             Some(bytes)
@@ -373,6 +397,7 @@ impl Host for MacHost {
     // presence and CloudStorage domains are inspectable, and Apple's fileproviderd
     // forbids third-party in-place takeover of `~/Library/CloudStorage/OneDrive-*`.
     fn find_onedrive(&self) -> Option<OneDriveFound> {
+        // SAFETY: `bd_host_onedrive` takes an action code integer with no pointer arguments.
         let state = unsafe { bd_host_onedrive(0) };
         if state & 1 == 0 {
             return None;
@@ -418,6 +443,7 @@ impl Host for MacHost {
     }
     fn stop_onedrive(&self) -> Result<(), String> {
         let marker = self.data_dir()?.join(STOPPED_FILE);
+        // SAFETY: `bd_host_onedrive` takes an action code integer with no pointer arguments.
         if unsafe { bd_host_onedrive(1) } != 1 {
             return Err(t!("error.onedrive_running").into_owned());
         }
@@ -425,10 +451,12 @@ impl Host for MacHost {
         Ok(())
     }
     fn open_login_items(&self) -> bool {
+        // SAFETY: `bd_host_onedrive` takes an action code integer with no pointer arguments.
         unsafe { bd_host_onedrive(3) == 1 }
     }
     fn restore_onedrive(&self) -> Result<(), String> {
         let marker = self.data_dir()?.join(STOPPED_FILE);
+        // SAFETY: `bd_host_onedrive` takes an action code integer with no pointer arguments.
         let launched = unsafe { bd_host_onedrive(2) } == 1;
         match std::fs::remove_file(marker) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.to_string()),
@@ -447,6 +475,7 @@ impl Host for MacHost {
         }
         // If OneDrive was started again (e.g. after reboot), clear the stale marker so
         // About accurately shows it as active instead of stuck on "Stopped".
+        // SAFETY: `bd_host_onedrive` takes an action code integer with no pointer arguments.
         if unsafe { bd_host_onedrive(0) } & 2 != 0 {
             let _ = std::fs::remove_file(&marker);
             return false;
@@ -456,6 +485,7 @@ impl Host for MacHost {
 
     fn notify(&self, title: &str, body: &str) {
         let (title, body) = (c_string(title), c_string(body));
+        // SAFETY: `title` and `body` are valid NUL-terminated C strings living through the call.
         unsafe { bd_host_notify(title.as_ptr(), body.as_ptr()) }
     }
 
@@ -463,12 +493,15 @@ impl Host for MacHost {
         info("updates") == "1"
     }
     fn check_updates(&self) {
+        // SAFETY: `bd_host_check_updates` takes no arguments and delegates to the Swift host.
         unsafe { bd_host_check_updates() }
     }
     fn launch_at_login(&self) -> bool {
+        // SAFETY: `bd_host_login_item` takes an integer action code with no pointer arguments.
         unsafe { bd_host_login_item(-1) == 1 }
     }
     fn set_launch_at_login(&self, wanted: bool) -> Result<bool, String> {
+        // SAFETY: `bd_host_login_item` takes an integer action code with no pointer arguments.
         match unsafe { bd_host_login_item(wanted as i32) } {
             0 => Ok(false),
             1 => Ok(true),
@@ -480,6 +513,7 @@ impl Host for MacHost {
             return;
         }
         let summary = c_string(summary);
+        // SAFETY: `summary` is a valid NUL-terminated C string living through the call.
         unsafe { bd_host_menu(summary.as_ptr(), alert as i32) }
     }
     fn set_menu_labels(&self, labels: &MenuLabels) {
@@ -493,6 +527,7 @@ impl Host for MacHost {
             c_string(&labels.updates),
             c_string(&labels.quit),
         );
+        // SAFETY: All five label `CString`s are valid NUL-terminated C strings living through the call.
         unsafe {
             bd_host_menu_labels(
                 show.as_ptr(),
@@ -505,6 +540,7 @@ impl Host for MacHost {
     }
     fn ready(self: Arc<Self>) {
         if self.primary {
+            // SAFETY: `bd_host_ready` takes no arguments and notifies the Swift host that UI is ready.
             unsafe { bd_host_ready() }
         }
     }
@@ -513,6 +549,7 @@ impl Host for MacHost {
     }
     fn request_quit_all(&self) {
         if is_ui_child() {
+            // SAFETY: `bd_host_request_quit_all` takes no arguments and signals the Swift host to exit.
             unsafe { bd_host_request_quit_all() }
         }
     }
@@ -557,6 +594,7 @@ fn push_daemon_menu_labels() {
     let refresh = c_string(&t!("menu.refresh"));
     let updates = c_string(&t!("menu.updates"));
     let quit = c_string(&t!("menu.quit"));
+    // SAFETY: All five label `CString`s are valid NUL-terminated C strings living through the call.
     unsafe {
         bd_host_menu_labels(
             show.as_ptr(),
@@ -570,11 +608,14 @@ fn push_daemon_menu_labels() {
 
 fn push_daemon_menu(summary: &str, alert: bool) {
     let summary = c_string(summary);
+    // SAFETY: `summary` is a valid NUL-terminated C string living through the call.
     unsafe { bd_host_menu(summary.as_ptr(), alert as i32) };
 }
 
 fn daemon_loop(control: Arc<(Mutex<DaemonState>, Condvar)>) {
-    let Some(root) = take(unsafe { bd_host_data_dir() }).map(PathBuf::from) else {
+    // SAFETY: `bd_host_data_dir` takes no arguments and returns an owned C string freed by `take`.
+    let raw_root = unsafe { bd_host_data_dir() };
+    let Some(root) = take(raw_root).map(PathBuf::from) else {
         return;
     };
     bd_activity::open(&root);
@@ -671,6 +712,7 @@ fn daemon_loop(control: Arc<(Mutex<DaemonState>, Condvar)>) {
                             let deleted = ok["deleted"].as_u64().unwrap_or(0);
                             if upserted > 0 || deleted > 0 {
                                 let dom_c = c_string(domain);
+                                // SAFETY: `dom_c` is a valid NUL-terminated C string living through the call.
                                 unsafe { bd_host_signal(dom_c.as_ptr()) };
                             }
                             last_sync = Some(chrono::Local::now().format("%H:%M").to_string());
@@ -693,6 +735,7 @@ fn daemon_loop(control: Arc<(Mutex<DaemonState>, Condvar)>) {
                         if count > *known_refusals && settings.notify_refused {
                             let title = c_string(&t!("notify.refused_title"));
                             let body = c_string(&t!("refusals.title", count = count));
+                            // SAFETY: `title` and `body` are valid NUL-terminated C strings living through the call.
                             unsafe { bd_host_notify(title.as_ptr(), body.as_ptr()) };
                         }
                         *known_refusals = count;
@@ -802,7 +845,9 @@ pub extern "C" fn bd_app_daemon_leave_link(link: *const c_char) {
         return;
     };
     if bd_ffi::library::is_link(raw) {
-        if let Some(root) = take(unsafe { bd_host_data_dir() }).map(PathBuf::from) {
+        // SAFETY: `bd_host_data_dir` takes no arguments and returns an owned C string freed by `take`.
+        let raw_root = unsafe { bd_host_data_dir() };
+        if let Some(root) = take(raw_root).map(PathBuf::from) {
             bd_ffi::library::leave(&root, raw);
         }
     }

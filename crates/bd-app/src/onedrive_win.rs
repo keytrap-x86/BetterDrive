@@ -426,13 +426,29 @@ fn relative_inside(path: &Path, folder: &Path) -> Option<PathBuf> {
     (!rel.as_os_str().is_empty()).then_some(rel)
 }
 
+/// RAII guard for a `PWSTR` buffer allocated by COM (`CoTaskMemAlloc`) and freed via `CoTaskMemFree`.
+struct CoTaskMemGuard(*mut u16);
+
+impl Drop for CoTaskMemGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: `self.0` is a non-null COM-allocated buffer owned exclusively by this guard.
+            unsafe { CoTaskMemFree(self.0.cast()) };
+        }
+    }
+}
+
 fn known_folder_path_api(guid: &GUID) -> Option<PathBuf> {
     let mut raw: *mut u16 = std::ptr::null_mut();
-    // SAFETY: `raw` is allocated by Shell on success and freed via `CoTaskMemFree`.
+    // SAFETY: `guid` is a valid reference and `raw` is a writable out-pointer; any non-null
+    // buffer written by `SHGetKnownFolderPath` is immediately wrapped in `CoTaskMemGuard`.
     let hr = unsafe { SHGetKnownFolderPath(guid, KF_FLAG_DONT_VERIFY as u32, std::ptr::null_mut(), &mut raw) };
+    let _guard = CoTaskMemGuard(raw);
     if hr < 0 || raw.is_null() {
         return None;
     }
+    // SAFETY: `SHGetKnownFolderPath` succeeded and returned a valid NUL-terminated UTF-16
+    // string that stays live until `_guard` drops at the end of this function.
     let path = unsafe {
         let mut len = 0usize;
         while *raw.add(len) != 0 {
@@ -440,7 +456,6 @@ fn known_folder_path_api(guid: &GUID) -> Option<PathBuf> {
         }
         let slice = std::slice::from_raw_parts(raw, len);
         let os = OsString::from_wide(slice);
-        CoTaskMemFree(raw.cast());
         PathBuf::from(os)
     };
     Some(path)
@@ -1816,6 +1831,34 @@ mod tests {
         assert_eq!(select_folders_to_migrate(&folders, Some("EBALL@acme.com")).len(), 2);
         // Alias mismatch with single owner still succeeds:
         assert_eq!(select_folders_to_migrate(&folders, Some("eric.ball@acme.com")).len(), 2);
+    }
+
+    #[test]
+    fn co_task_mem_guard_handles_null_normal_exit_and_panic_unwind() {
+        use windows_sys::Win32::System::Com::CoTaskMemAlloc;
+
+        // Null pointer is a safe no-op on drop.
+        {
+            let _null_guard = CoTaskMemGuard(std::ptr::null_mut());
+        }
+
+        // Normal exit frees a non-null COM allocation.
+        {
+            // SAFETY: Allocating 32 bytes via `CoTaskMemAlloc` for `CoTaskMemGuard` to own and free.
+            let ptr = unsafe { CoTaskMemAlloc(32) }.cast::<u16>();
+            assert!(!ptr.is_null());
+            let _guard = CoTaskMemGuard(ptr);
+        }
+
+        // Panic unwind still runs `Drop` and frees the COM allocation.
+        let res = std::panic::catch_unwind(|| {
+            // SAFETY: Allocating 32 bytes via `CoTaskMemAlloc` for `CoTaskMemGuard` to own and free on unwind.
+            let ptr = unsafe { CoTaskMemAlloc(32) }.cast::<u16>();
+            assert!(!ptr.is_null());
+            let _guard = CoTaskMemGuard(ptr);
+            panic!("simulated panic while holding COM memory");
+        });
+        assert!(res.is_err());
     }
 
     fn unique_temp_dir(label: &str) -> PathBuf {
