@@ -15,7 +15,7 @@ adaptive
 
 BetterDrive is an independent, open-source OneDrive and SharePoint client written in Rust that replaces the resource-heavy official Microsoft client (~2–4 GB RAM on large drives) with native on-demand files at ~25–37 MB of memory.
 
-Success means IT teams can deploy and manage BetterDrive reliably across fleets without memory or CPU drag, users get transparent native file-manager access with clear diagnostics, and the engine safely graduates from read-first / single-folder write trials to full-drive read/write parity without data loss.
+Success means IT teams can deploy and manage BetterDrive reliably across fleets without memory or CPU drag, and users get transparent native file-manager access with full-drive two-way sync, pre-network permission guards, and clear diagnostics without data loss.
 
 ## Positioning
 
@@ -27,24 +27,28 @@ BetterDrive keeps the entire remote file tree in an on-disk SQLite database rath
 - **Native file-manager integrations:** File Provider extension in Finder (macOS), Cloud Files API in File Explorer (Windows), and FUSE 3 mount (Linux).
 - **Core workflows:**
   - Fleet deployment (Inno Setup per-user silent installer `/VERYSILENT` on Windows; signed/notarized DMG with Sparkle on macOS; `.deb` or user archive on Linux) and optional custom Entra ID app registration (`BD_CLIENT_ID`).
-  - First-run onboarding: Microsoft device-code sign-in, folder name/location setup, launch-at-login, and optional reversible takeover of the official OneDrive client (importing rate limits and exclusions).
+  - First-run onboarding: Microsoft browser OAuth 2.0 with PKCE sign-in (with device-code fallback), folder name/location setup, launch-at-login, and optional reversible takeover of the official OneDrive client (importing rate limits, exclusions, and Windows Known Folders).
   - Day-to-day background operation via menu bar / system tray, with on-demand hydration, freeing space, and downloading all files.
-  - Multi-account and SharePoint library management (`odopen://` sync links on Windows, macOS, and Linux).
+  - Multi-account and SharePoint library management across Windows, macOS, and Linux (including SharePoint browser *"Sync"* / `odopen://` links).
   - Diagnostics and control: live Activity feed (per-file progress, throttling waits, recent history with item actions), Write access scope and refusal journal, exclusions, download/upload rate limits, selective top-folder visibility, and self-updates.
 
 ## Capabilities and Constraints
 
 - **Confirmed capabilities:**
   - Full Microsoft Graph delta-feed reading with 10 s background polling and on-demand file downloads.
-  - Guarded writes (create, modify, rename, move, delete) currently scoped to one user-chosen folder; changes outside the write folder are blocked before any network call and logged with translatable reasons.
-  - Multi-account and SharePoint document library support on Windows, macOS, and Linux (including `odopen://` sync links), plus Microsoft Office AutoSave handoff via Office URIs (`ms-word:`, `ms-excel:`, `ms-powerpoint:`) on Windows and macOS (Finder *Open with AutoSave* and in-app menus).
+  - Full-drive two-way writes by default (`WriteScope::All`), enforcing OneDrive/SharePoint permissions (`items.read_only`, granular permissions, checkout locks) and safety guards before any network call, with optional CLI scopes (`WriteScope::Folder`, `WriteScope::ReadOnly`) and translatable refusal reporting.
+  - Cross-platform multi-account and SharePoint document library support on Windows, macOS, and Linux (including `odopen://` sync links).
+  - Browser OAuth 2.0 with PKCE sign-in (with device-code fallback).
+  - Native sharing and context actions in File Explorer (`BetterDrive ▸` submenu on Windows) and Finder (macOS) — *Share*, *Copy link*, *Manage access*, *View online*, *Version history* — plus in-app Activity menu actions on Linux.
+  - Microsoft Office AutoSave and co-authoring via Office URI handoff (`ms-word:`/`ms-excel:`/`ms-powerpoint:`) on Windows (with atomic safe-save handling) and macOS (Finder *Open with AutoSave* and in-app menus).
   - Pause/resume, filename/extension exclusions, download/upload bandwidth limits, top-level folder selection, storage quota view, unlink computer, and desktop notifications.
   - Bilingual interface (English and French) following the system locale, with light and dark modes following the system appearance.
-- **Strategic trajectory:** Graduating from single-folder write trial to full-drive read/write parity while preserving safety-first guarantees (nothing silently renamed, local deletions moved to BetterDrive trash and remote deletions to the OneDrive recycle bin, conflicts keep both copies).
+- **Strategic trajectory:** Completing remaining platform parity (macOS double-click Office XPC co-authoring, signed Windows installers) while preserving safety-first guarantees (nothing silently renamed, local deletions moved to BetterDrive trash and remote deletions to the OneDrive recycle bin, conflicts keep both copies).
 - **Hard constraints:** Zero telemetry, no intermediary servers, open-source MIT or Apache-2.0 licence, and strict honesty about current platform maturity.
 - **Not yet shipped / unverified (must not be claimed as complete):**
-  - Unrestricted full-drive writes without selecting a write folder, shared folders, native sharing dialog, and macOS double-click Office XPC co-authoring (`NSFileProviderServicing`).
-  - Windows installer code signing (currently unsigned; SmartScreen warns).
+  - macOS double-click Office XPC co-authoring (`NSFileProviderServicing`).
+  - Shared folders, Personal Vault, and camera roll auto-backup.
+  - Windows installer Authenticode code signing (currently unsigned; SmartScreen warns).
   - Real-hardware end-to-end verification on Windows desktop/installer, Linux desktop/tray, and work/school Entra ID tenants (currently verified via CI automated tests and real personal accounts on macOS/Windows).
 
 ## Brand Commitments
