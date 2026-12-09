@@ -129,12 +129,14 @@ pub fn btn_danger(id: impl Into<ElementId>) -> Button {
 }
 
 /// Comfortable square icon-only trigger (30px default; override with `.size(...)` for compact slots).
-pub fn btn_icon(id: impl Into<ElementId>, icon: IconName) -> Button {
+/// Requires a localized `label` attached as a tooltip so every icon-only control has a visible label.
+pub fn btn_icon(id: impl Into<ElementId>, icon: IconName, label: impl Into<SharedString>) -> Button {
     Button::new(id)
         .ghost()
         .size(px(30.))
         .rounded(px(8.))
         .icon(Icon::new(icon))
+        .tooltip(label)
         .cursor_pointer()
 }
 

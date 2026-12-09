@@ -538,12 +538,15 @@ impl ItemMenu {
     /// The "…" button of a row.
     fn button(&self, id: SharedString) -> impl IntoElement {
         let menu = self.clone();
-        btn_icon(id, IconName::Ellipsis)
-            .tooltip(text(t!(
+        btn_icon(
+            id,
+            IconName::Ellipsis,
+            text(t!(
                 "item.more",
                 name = self.what.rsplit('/').next().unwrap_or_default()
-            )))
-            .dropdown_menu(move |popup, _, _| menu.fill(popup))
+            )),
+        )
+        .dropdown_menu(move |popup, _, _| menu.fill(popup))
     }
 }
 
@@ -1291,7 +1294,7 @@ impl MainView {
                                 .child(notice.text),
                         )
                         .child(
-                            btn_icon("dismiss-notice", IconName::Close)
+                            btn_icon("dismiss-notice", IconName::Close, text(t!("action.dismiss")))
                                 .size(px(24.))
                                 .rounded(px(6.))
                                 .on_click(cx.listener(|this, _, _, cx| this.clear_notices(cx))),
@@ -3544,10 +3547,9 @@ impl MainView {
             )
             .when(can_add, |bar| {
                 bar.child(
-                    btn_icon("switcher-add-account", IconName::Plus)
+                    btn_icon("switcher-add-account", IconName::Plus, text(t!("accounts.add")))
                         .size(px(24.))
                         .rounded(px(6.))
-                        .tooltip(text(t!("accounts.add")))
                         .on_click(cx.listener(|this, _, _, cx| {
                             let added = this.accounts.update(cx, |accounts, cx| accounts.add(cx));
                             if let Err(e) = added {
@@ -3881,16 +3883,14 @@ impl MainView {
                         })),
                 )
                 .child(
-                    btn_icon("refresh", IconName::RefreshCw)
-                        .tooltip(text(t!("folder.refresh")))
+                    btn_icon("refresh", IconName::RefreshCw, text(t!("folder.refresh")))
                         .disabled_cursor(busy || paused)
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.state.update(cx, |s, cx| s.refresh(cx))
                         })),
                 )
                 .child(
-                    btn_icon("hero-open-online", IconName::ExternalLink)
-                        .tooltip(text(t!("item.view_online")))
+                    btn_icon("hero-open-online", IconName::ExternalLink, text(t!("item.view_online")))
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.state.update(cx, |s, cx| s.view_online("", cx));
                         })),
@@ -4190,10 +4190,9 @@ impl MainView {
                                         )
                                         .when(account_info.personal, |row| {
                                             row.child(
-                                                btn_icon("manage-storage", IconName::ExternalLink)
+                                                btn_icon("manage-storage", IconName::ExternalLink, text(t!("storage.manage")))
                                                     .size(px(22.))
                                                     .rounded(px(6.))
-                                                    .tooltip(text(t!("storage.manage")))
                                                     .on_click(cx.listener(|this, _, _, cx| {
                                                         this.state.update(cx, |s, cx| s.manage_storage(cx))
                                                     })),
@@ -4309,13 +4308,16 @@ impl MainView {
                                                         .child(value_label),
                                                 )
                                                 .child(
-                                                    btn_icon("refresh-disk-usage", IconName::RefreshCw)
-                                                        .size(px(22.))
-                                                        .rounded(px(6.))
-                                                        .tooltip(text(t!("storage.disk_refresh")))
-                                                        .on_click(cx.listener(|this, _, _, cx| {
-                                                            this.state.update(cx, |s, cx| s.refresh_disk_usage(cx));
-                                                        })),
+                                                    btn_icon(
+                                                        "refresh-disk-usage",
+                                                        IconName::RefreshCw,
+                                                        text(t!("storage.disk_refresh")),
+                                                    )
+                                                    .size(px(22.))
+                                                    .rounded(px(6.))
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.state.update(cx, |s, cx| s.refresh_disk_usage(cx));
+                                                    })),
                                                 ),
                                         ),
                                 )
@@ -4394,13 +4396,16 @@ impl MainView {
                                                     .child(text(t!("ondemand.download_size_unknown"))),
                                             )
                                             .child(
-                                                btn_icon("refresh-disk-usage", IconName::RefreshCw)
-                                                    .size(px(22.))
-                                                    .rounded(px(6.))
-                                                    .tooltip(text(t!("storage.disk_refresh")))
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.state.update(cx, |s, cx| s.refresh_disk_usage(cx));
-                                                    })),
+                                                btn_icon(
+                                                    "refresh-disk-usage",
+                                                    IconName::RefreshCw,
+                                                    text(t!("storage.disk_refresh")),
+                                                )
+                                                .size(px(22.))
+                                                .rounded(px(6.))
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.state.update(cx, |s, cx| s.refresh_disk_usage(cx));
+                                                })),
                                             ),
                                     ),
                             ),
@@ -5301,10 +5306,14 @@ impl MainView {
                         .font_family(mono_font.clone())
                         .child(SharedString::from(pattern.clone()))
                         .child(
-                            btn_icon(("remove-exclusion", index), IconName::Close)
-                                .size(px(20.))
-                                .rounded_full()
-                                .on_click(cx.listener(move |this, _, _, cx| {
+                            btn_icon(
+                                ("remove-exclusion", index),
+                                IconName::Close,
+                                text(t!("exclude.remove", pattern = pattern.as_str())),
+                            )
+                            .size(px(20.))
+                            .rounded_full()
+                            .on_click(cx.listener(move |this, _, _, cx| {
                                     this.state.update(cx, |s, cx| s.remove_exclusion(&removed, cx))
                                 })),
                         )
