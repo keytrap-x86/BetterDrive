@@ -278,6 +278,11 @@ fn copy_out(root: &Path, out: &Path, pairs: &[(&str, &str)]) {
     assert!(ok, "reading failed: {text}");
 }
 
+/// Serializes Windows Cloud Files sync root registration/unregistration across
+/// tests in this binary: `StorageProviderSyncRootManager::Register` can fail
+/// with `0x80070490` when two tests register concurrently in the same process.
+static MOUNT_TEST_LOCK: Mutex<()> = Mutex::new(());
+
 struct Cleanup(Presentation, PathBuf);
 
 impl Drop for Cleanup {
@@ -289,6 +294,7 @@ impl Drop for Cleanup {
 
 #[test]
 fn a_folder_is_listed_downloaded_on_read_and_follows_the_source() {
+    let _guard = MOUNT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     // Under target/: Windows refuses on-demand folders in the temporary folder.
     // `BD_TEST_DIR` moves it, to run the built test on another computer.
     let base = std::env::var_os("BD_TEST_DIR")
@@ -639,6 +645,7 @@ finally { $f.Dispose() }
 
 #[test]
 fn refresh_folders_reconciles_only_affected_folders() {
+    let _guard = MOUNT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let base = std::env::var_os("BD_TEST_DIR")
         .map_or_else(|| PathBuf::from(env!("CARGO_TARGET_TMPDIR")), PathBuf::from)
         .join(format!("bd-cloudfiles-inc-{}", std::process::id()));
@@ -774,6 +781,7 @@ fn refresh_folders_reconciles_only_affected_folders() {
 fn bench_refresh_vs_refresh_folders_200_folders() {
     use std::time::Instant;
 
+    let _guard = MOUNT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let base = std::env::var_os("BD_TEST_DIR")
         .map_or_else(|| PathBuf::from(env!("CARGO_TARGET_TMPDIR")), PathBuf::from)
         .join(format!("bd-cloudfiles-bench-{}", std::process::id()));

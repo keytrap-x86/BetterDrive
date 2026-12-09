@@ -1218,6 +1218,12 @@ fn reconcile_dir(
                 done.skipped += 1;
                 continue;
             }
+            if item_in_sync {
+                // `std::fs::rename` clears the Cloud Files IN_SYNC state in the
+                // filter driver; restore it so rename-only items stay in sync and
+                // a simultaneous version update (or pinned update) can proceed.
+                let _ = with_mark(&target, |p| p.mark_in_sync(true, None).map(|_| ()));
+            }
             if !entry.is_folder {
                 let _ = set_file_readonly(&target, entry.read_only || entry.locked);
             }
