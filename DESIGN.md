@@ -3,7 +3,7 @@
 BetterDrive is an everyday desktop sync utility for OneDrive and SharePoint built with Rust and GPUI. Its interface follows a calm **Operate-mode** aesthetic: high clarity, restrained chrome, tactile interactive feedback, and crisp legibility across long file paths, live transfer feeds, and settings screens.
 
 All visual tokens and primitives live in two modules:
-- [`crates/bd-app/src/theme.rs`](crates/bd-app/src/theme.rs) — Bundled typography registration, `Tokens` Light/Dark palette, and synchronized `gpui-component` `Theme` overrides.
+- [`crates/bd-app/src/theme.rs`](crates/bd-app/src/theme.rs) — Bundled typography registration, `Tokens` Light/Dark palette, and synchronized `gpui-kit` `Theme` overrides.
 - [`crates/bd-app/src/ui.rs`](crates/bd-app/src/ui.rs) — Shared buttons, segmented controls, filter toggles, cards, rows, status pills, and empty states.
 
 ---
@@ -27,40 +27,43 @@ BetterDrive bundles **IBM Plex Sans** and **IBM Plex Mono** (SIL Open Font Licen
 
 ---
 
-## 2. Color System (Glacial Slate)
+## 2. Color System (Horizon Dusk)
 
-BetterDrive uses a cool glacial-slate neutral ramp paired with cobalt-sky brand accents. Both modes guarantee at least **5:1** contrast for muted text on canvas and cards, and ensure hover fills never blend into the background.
+BetterDrive uses the **Horizon Dusk** palette: calm twilight neutrals paired with Horizon Indigo (`primary`), Orchid Rose (`orchid`), and Warm Apricot (`apricot`) accents. Both modes guarantee at least **5:1** contrast for muted text on canvas and cards, and ensure hover fills never blend into the background.
 
 ### Surface & Border Hierarchy
 | Token | Light | Dark | Role |
 | :--- | :--- | :--- | :--- |
-| `canvas` | `#F4F6F9` | `#0E1117` | Window & page canvas |
-| `sidebar` | `#ECEFF4` | `#12161F` | Left navigation rail |
-| `surface` | `#FFFFFF` | `#171C26` | Cards, popovers, active segmented pills |
-| `surface_subtle` | `#EEF2F7` | `#1F2633` | Neutral icon tiles, code boxes, subtle chips |
-| `segment_track` | `#E4E9F1` | `#141923` | Recessed track behind segmented controls |
-| `row_hover` | `#EAF0F7` | `#212938` | Hover fill for list rows, sidebar items, log lines |
-| `hover_subtle` | `#E2E8F0` | `#263042` | Hover fill for ghost buttons and inactive segments |
-| `active_subtle` | `#D5DFEC` | `#2F3B52` | Pressed fill for subtle interactive surfaces |
-| `border` | `#DCE3EC` | `#262F40` | Card outlines and rail separator (`1px`) |
-| `border_strong` | `#CBD5E1` | `#344157` | Control outlines (secondary buttons, inputs, toggles) |
-| `border_subtle` | `#E6ECF3` | `#202836` | Inner card dividers and segmented track outlines |
+| `canvas` | `#F7F6FB` | `#0E0D16` | Window & page canvas |
+| `sidebar` | `#F0EFF7` | `#13121E` | Left navigation rail |
+| `surface` | `#FFFFFF` | `#191826` | Cards, popovers, active segmented pills |
+| `surface_subtle` | `#F4F2FA` | `#222033` | Neutral icon tiles, code boxes, subtle chips |
+| `segment_track` | `#EAE8F4` | `#141320` | Recessed track behind segmented controls |
+| `row_hover` | `#EFEDF8` | `#232136` | Hover fill for list rows, sidebar items, log lines |
+| `hover_subtle` | `#E6E3F3` | `#2B2840` | Hover fill for ghost buttons and inactive segments |
+| `active_subtle` | `#DBD7EE` | `#35314E` | Pressed fill for subtle interactive surfaces |
+| `border` | `#E3E0EE` | `#29263D` | Card outlines and rail separator (`1px`) |
+| `border_strong` | `#CEC9DF` | `#3B3757` | Control outlines (secondary buttons, inputs, toggles) |
+| `border_subtle` | `#ECE9F5` | `#211F33` | Inner card dividers and segmented track outlines |
 
 ### Ink & Semantic Tokens
 | Token | Light | Dark | Role |
 | :--- | :--- | :--- | :--- |
-| `fg` | `#0F172A` | `#F1F5F9` | Primary text |
-| `muted` | `#526075` | `#94A3B8` | Secondary copy, headings, metadata |
-| `icon` | `#475569` | `#A6B5C9` | Neutral icons |
-| `primary` | `#0277B5` | `#38BDF8` | Brand accent, active progress, focus |
-| `primary_soft` | `primary @ 11%` | `primary @ 16%` | Active sidebar item, active filter pill |
-| `primary_border` | `primary @ 35%` | `primary @ 40%` | Active filter pill hairline |
-| `active_text` | `#035E91` | `#7DD3FC` | High-contrast brand ink on tinted surfaces |
+| `fg` | `#141223` | `#F3F2FA` | Primary text |
+| `muted` | `#5E5A75` | `#9E99B8` | Secondary copy, headings, metadata |
+| `icon` | `#696482` | `#9892B3` | Neutral icons |
+| `primary` | `#564CE6` | `#817AFF` | Brand Indigo accent, active progress, focus |
+| `primary_soft` | `primary @ 10%` | `primary @ 16%` | Active sidebar item, active filter pill |
+| `primary_border` | `primary @ 34%` | `primary @ 42%` | Active filter pill hairline |
+| `active_text` | `#4338CA` | `#B8B4FF` | High-contrast brand ink on tinted surfaces |
+| `ring` | `#6366F1` | `#817AFF` | Keyboard focus ring color |
+| `orchid` | `#D946B2` | `#F06BD2` | Secondary Orchid Rose accent (local storage bar, CPU sparkline) |
+| `apricot` | `#EA7A2E` | `#FB9A55` | Tertiary Warm Apricot accent (network sparkline) |
 | `success` | `#15803D` | `#4ADE80` | Connected / Live / synced status |
-| `warning` | `#B45309` | `#FBBF24` | Paused / throttled / warning state |
+| `warning` | `#C2610C` | `#FBBF24` | Paused / throttled / warning state |
 | `danger` | `#DC2626` | `#F87171` | Errors, refusals, destructive actions |
 
-> **Theme Synchronization**: `theme::apply_theme(cx)` writes every surface, button, accent, popover, list, switch, and scrollbar token directly into `gpui-component`'s global `Theme`. In particular, `theme.accent` (which drives `ButtonVariant::Ghost` hover backgrounds) is calibrated separately for Light (`#E2E8F0`) and Dark (`#465672`, rendered at 50% opacity by `gpui-component`) so ghost buttons always reveal a crisp hover plate on both canvas and elevated cards.
+> **Theme Synchronization**: `theme::apply_theme(cx)` writes every surface, button, accent, popover, list, switch, and scrollbar token directly into `gpui-kit`'s global `Theme`. In particular, `theme.accent` (which drives `ButtonVariant::Ghost` hover backgrounds) is calibrated separately for Light (`#E6E3F3`) and Dark (`#454068`, rendered at 50% opacity by `gpui-kit`) so ghost buttons always reveal a crisp hover plate on both canvas and elevated cards.
 
 ---
 
@@ -69,8 +72,8 @@ BetterDrive uses a cool glacial-slate neutral ramp paired with cobalt-sky brand 
 ### 3.1 Five-Role Button Taxonomy
 Never construct raw `Button::new(...)` directly in views. Always choose one of the five semantic constructors:
 
-1. **`btn_primary(id)` / `btn_primary_lg(id)`** — Solid cobalt-sky CTA. Reserved strictly for one primary action per flow (e.g. *Sign in*, *Choose folder*, *Enable*). Never used for tabs or list filters.
-2. **`btn_secondary(id)`** — Bordered neutral surface button (`#FFFFFF` light / `#1E2533` dark) with distinct hover (`#EDF2F7` / `#283245`) and active fills. Default for settings row actions (*Open folder*, *Pause*, *Change*, *Check for updates*, *Cancel*).
+1. **`btn_primary(id)` / `btn_primary_lg(id)`** — Solid Horizon Indigo CTA (`#564CE6` light / `#635BFF` dark; hover `#473DD4` / `#756EFF`; active `#3B31BD` / `#5249EA`). Reserved strictly for one primary action per flow (e.g. *Sign in*, *Choose folder*, *Enable*). Never used for tabs or list filters.
+2. **`btn_secondary(id)`** — Bordered neutral surface button (`#FFFFFF` light / `#211F33` dark) with distinct hover (`#F2F0FA` / `#2B2840`) and active (`#E8E5F5` / `#35314E`) fills. Default for settings row actions (*Open folder*, *Pause*, *Change*, *Check for updates*, *Cancel*).
 3. **`btn_ghost(id)`** — Quiet inline / toolbar action (*Refresh*, *Clear list*, *Copy*, *Pause logs*, *Open data folder*) with `px_2p5` padding and a clearly visible hover pill on both canvas and cards.
 4. **`btn_danger(id)`** — Solid crimson destructive confirmation (*Unlink*, *Remove folder*). Always gated behind a two-step inline confirmation paired with `btn_secondary` (*Cancel*).
 5. **`btn_icon(id, icon)`** — Compact square ghost icon button (`xsmall`) for row overflow menus (`...`), sidebar add-account (`+`), and dismiss triggers (`×`).

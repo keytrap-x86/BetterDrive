@@ -90,18 +90,9 @@ impl Settings {
 
     /// Saving is best effort, written atomically via a temporary file.
     pub fn save(&self) {
-        static SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let Some(path) = &self.path else { return };
         let Ok(text) = serde_json::to_vec_pretty(self) else { return };
-        let serial = SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let tmp = path.with_extension(format!("json.tmp-{}-{serial}", std::process::id()));
-        if std::fs::write(&tmp, text).is_ok() {
-            if std::fs::rename(&tmp, path).is_err() {
-                let _ = std::fs::remove_file(&tmp);
-            }
-        } else {
-            let _ = std::fs::remove_file(&tmp);
-        }
+        let _ = bd_model::private_fs::write_private_atomic(path, &text);
     }
 }
 

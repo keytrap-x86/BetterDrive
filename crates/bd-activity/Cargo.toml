@@ -6,6 +6,7 @@ license.workspace = true
 description = "What BetterDrive is doing and has done, for the person to see"
 
 [dependencies]
+bd-model.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 

@@ -47,6 +47,12 @@ pub enum GraphError {
     /// 507: OneDrive storage quota exceeded.
     #[error("storage quota exceeded (507): {0}")]
     QuotaExceeded(String),
+    /// The local source file changed (size, mtime, or identity) while uploading.
+    #[error("the local file changed during upload")]
+    LocalFileChanged,
+    /// Downloaded bytes failed size, range, or quickXorHash verification.
+    #[error("download integrity mismatch: {0}")]
+    IntegrityMismatch(String),
     #[error("io : {0}")]
     Io(#[from] std::io::Error),
     #[error("Graph response {status}: {body}")]
@@ -56,6 +62,21 @@ pub enum GraphError {
 }
 
 pub type Result<T> = std::result::Result<T, GraphError>;
+
+/// Expected metadata for a verified full-file download.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DownloadExpectation {
+    pub size: Option<u64>,
+    pub quick_xor_hash: Option<String>,
+    pub if_match: Option<String>,
+}
+
+/// Verified byte count and computed `quickXorHash` returned by a completed download.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DownloadReceipt {
+    pub bytes: u64,
+    pub quick_xor_hash: String,
+}
 
 /// Source of delta pages. `link` is `None` for a first enumeration,
 /// otherwise the stored `nextLink` or `deltaLink`.
@@ -99,7 +120,12 @@ pub trait DeltaSource: Send {
 /// Content always goes through a file, never through an in-memory buffer.
 #[async_trait]
 pub trait RemoteDrive: DeltaSource {
-    async fn download(&mut self, id: &str, dest: &std::path::Path) -> Result<()>;
+    async fn download(
+        &mut self,
+        id: &str,
+        dest: &std::path::Path,
+        expected: &DownloadExpectation,
+    ) -> Result<DownloadReceipt>;
 
     /// Creates a file. Fails with `NameConflict` if the name is already taken.
     async fn upload_new(&mut self, parent_id: &str, name: &str, src: &std::path::Path) -> Result<bd_model::RemoteItem>;
@@ -112,12 +138,22 @@ pub trait RemoteDrive: DeltaSource {
     async fn create_folder(&mut self, parent_id: &str, name: &str) -> Result<bd_model::RemoteItem>;
 
     /// Renames or moves an item, keeping its identity (history, shares).
+    /// With `if_match`, only if it still carries that eTag (otherwise `PreconditionFailed`).
     /// Fails with `NameConflict` if the name is taken at the destination.
-    async fn move_item(&mut self, id: &str, new_parent_id: &str, new_name: &str) -> Result<bd_model::RemoteItem>;
+    async fn move_item(
+        &mut self,
+        id: &str,
+        new_parent_id: &str,
+        new_name: &str,
+        if_match: Option<&str>,
+    ) -> Result<bd_model::RemoteItem>;
 
     /// Deletes an item. With `if_match`, only if it still carries that eTag.
     /// Folders are deleted without an eTag: theirs changes whenever a child changes.
     async fn delete(&mut self, id: &str, if_match: Option<&str>) -> Result<()>;
+
+    /// Fetches the current metadata for one item by ID.
+    async fn get_item(&mut self, id: &str) -> Result<bd_model::RemoteItem>;
 
     /// Returns `true` if a remote folder currently has at least one live child.
     /// Used before non-recursive folder deletes so unseen remote children are never destroyed.
@@ -129,8 +165,9 @@ pub trait RemoteDrive: DeltaSource {
         remote_drive_id: &str,
         remote_item_id: &str,
         dest: &std::path::Path,
-    ) -> Result<()> {
-        let _ = (remote_drive_id, remote_item_id, dest);
+        expected: &DownloadExpectation,
+    ) -> Result<DownloadReceipt> {
+        let _ = (remote_drive_id, remote_item_id, dest, expected);
         Err(GraphError::NotFound)
     }
 
@@ -176,8 +213,9 @@ pub trait RemoteDrive: DeltaSource {
         remote_item_id: &str,
         new_parent_item_id: &str,
         new_name: &str,
+        if_match: Option<&str>,
     ) -> Result<bd_model::RemoteItem> {
-        let _ = (remote_drive_id, remote_item_id, new_parent_item_id, new_name);
+        let _ = (remote_drive_id, remote_item_id, new_parent_item_id, new_name, if_match);
         Err(GraphError::NotFound)
     }
 
@@ -189,6 +227,16 @@ pub trait RemoteDrive: DeltaSource {
         if_match: Option<&str>,
     ) -> Result<()> {
         let _ = (remote_drive_id, remote_item_id, if_match);
+        Err(GraphError::NotFound)
+    }
+
+    /// Fetches the current metadata for one item on another drive.
+    async fn get_item_in_drive(
+        &mut self,
+        remote_drive_id: &str,
+        remote_item_id: &str,
+    ) -> Result<bd_model::RemoteItem> {
+        let _ = (remote_drive_id, remote_item_id);
         Err(GraphError::NotFound)
     }
 

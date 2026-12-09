@@ -2,6 +2,7 @@
 
 pub mod names;
 pub mod ooxml;
+pub mod private_fs;
 
 use serde::{Deserialize, Serialize};
 

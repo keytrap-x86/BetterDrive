@@ -13,7 +13,7 @@ pub fn mount_item_id(mount_id: i64, target_item_id: &str) -> String {
     format!("mount:{mount_id}:{target_item_id}")
 }
 
-pub(crate) const SCHEMA_V11: &str = r#"
+pub(crate) const SCHEMA_V12: &str = r#"
 -- Cross-drive shared folders and shortcuts: target drive/item coordinates on `items`,
 -- plus a `shared_mounts` table storing per-share delta cursors and epochs.
 ALTER TABLE items ADD COLUMN remote_drive_id TEXT;
