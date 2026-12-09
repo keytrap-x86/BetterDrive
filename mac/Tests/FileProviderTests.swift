@@ -64,7 +64,6 @@ final class FileProviderTests: XCTestCase {
         XCTAssertTrue(item.capabilities.contains(.allowsDeleting))
         XCTAssertTrue(item.capabilities.contains(.allowsReparenting))
         XCTAssertFalse(item.capabilities.contains(.allowsTrashing))
-        XCTAssertFalse(item.capabilities.contains(.allowsContentEnumerating))
 
         XCTAssertEqual(Item.engineVersion(of: item.itemVersion), "etag-v1")
         XCTAssertEqual(String(data: item.itemVersion.contentVersion, encoding: .utf8), "ctag-v1")

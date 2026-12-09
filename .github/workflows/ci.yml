@@ -43,7 +43,7 @@ jobs:
       - name: Run macOS unit tests
         working-directory: mac
         run: |
-          xcodebuild -quiet -project BetterDrive.xcodeproj -scheme BetterDriveTests \
+          xcodebuild -project BetterDrive.xcodeproj -scheme BetterDriveTests \
             -configuration Debug -derivedDataPath dist/ci-build \
             CODE_SIGN_STYLE=Manual CODE_SIGN_IDENTITY="-" \
             PROVISIONING_PROFILE_SPECIFIER="" CODE_SIGNING_REQUIRED=NO \
