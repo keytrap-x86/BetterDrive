@@ -1,21 +1,23 @@
-# BetterDrive for macOS (prototype)
+# BetterDrive for macOS
 
 An app and a File Provider extension: BetterDrive appears in Finder under
 “Locations”, lists the OneDrive without downloading anything, and fetches a
 file when it is opened.
 
-**Read-only by default.** Writes (create, modify, rename, move, delete from
-Finder) are only possible in a single folder, the “write folder”, allowed in
-the app by its path in OneDrive. The engine (`crates/bd-ffi/src/write.rs`)
-refuses everything else before any network call, and the write folder itself
-can be neither renamed, nor moved, nor deleted. Guard rails: an unseen version
-is never overwritten (eTag), names refused by OneDrive are reported,
-`.DS_Store` and `._*` files are never sent. A deletion goes to the OneDrive
-recycle bin.
+**Full-drive writes by default (`WriteScope::All`).** Writes (create, modify,
+rename, move, delete from Finder) are allowed across the entire drive and
+respect OneDrive and SharePoint permissions (`items.read_only`, granular
+permissions, checkout locks, and Graph 403/423 responses). The engine
+(`crates/bd-ffi/src/write.rs`) enforces permissions and safety checks before
+any network call; optional CLI scopes (`WriteScope::Folder` and
+`WriteScope::ReadOnly`) can still restrict writes to a single folder or disable
+them completely (when restricted to a folder, the write folder itself cannot be
+renamed, moved, or deleted). Guard rails: an unseen version is never
+overwritten (eTag), names refused by OneDrive are reported, `.DS_Store` and
+`._*` files are never sent, and deletions go to the OneDrive recycle bin.
 
-Known limit: the scope is judged from the tree known in the database. A folder
-moved out of the write folder from another device, and not read again yet, can
-still be deleted or moved from Finder.
+Known limit: permission and optional folder-scope checks are judged from the
+tree known in the database until the next delta refresh.
 
 ## Build
 
@@ -34,8 +36,8 @@ extension that created it, and deleting that copy makes the folder unusable.
 
 ## First launch
 
-Sign in from the app (device code: the Microsoft page opens and the code is
-already copied), then enable the folder. If the folder stays empty, allow
+Sign in from the app (browser OAuth 2.0 with PKCE, with a device-code fallback
+where the Microsoft page opens and the code is copied), then enable the folder. If the folder stays empty, allow
 BetterDrive in System Settings > General > Login Items & Extensions > File
 Providers. The app and the extension share a data folder in the app group
 container (`state.db`, `token.json`, `settings.json`).
@@ -69,14 +71,16 @@ Rust's Intel target must be installed: `rustup target add x86_64-apple-darwin`.
 
 `VERSION=<version> NOTARY_PROFILE=<profile> ./dmg.sh` then wraps that app in
 `dist/BetterDrive-<version>.dmg`, a disk image with a shortcut to
-Applications, signed and notarised in turn. The image is for a first install;
-updates keep using the `.zip`.
+Applications, signed and notarised in turn. `./release.sh` publishes this
+notarised universal disk image (`BetterDrive-<version>-macos-universal.dmg`)
+and runs `generate_appcast` against it, so the same `.dmg` serves both first
+installs and Sparkle updates.
 
 ## Updates
 
 The app updates itself with [Sparkle](https://sparkle-project.org): it reads
 `appcast.xml` in the latest release of the `BD_UPDATE_REPO` repository, checks
-the EdDSA signature of the archive, then replaces itself (the Finder extension
+the EdDSA signature of the `.dmg`, then replaces itself (the Finder extension
 is inside the app and follows). That repository must be public.
 
 Once: `./package.sh` (to get the tools in `dist/tools`), then

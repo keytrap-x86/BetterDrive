@@ -272,7 +272,7 @@ pub fn load_takeover_record(account_data_dir: &Path) -> Option<LinuxTakeoverReco
 
 pub fn save_takeover_record(account_data_dir: &Path, rec: &LinuxTakeoverRecord) -> Result<(), String> {
     let text = serde_json::to_vec_pretty(rec).map_err(|e| e.to_string())?;
-    std::fs::write(account_data_dir.join(TAKEOVER_FILE), text).map_err(|e| e.to_string())
+    bd_model::private_fs::write_private_atomic(&account_data_dir.join(TAKEOVER_FILE), &text).map_err(|e| e.to_string())
 }
 
 pub fn clear_takeover_record(account_data_dir: &Path) {

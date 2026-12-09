@@ -159,8 +159,49 @@ enum Handle {
     Local {
         file: File,
         path: PathBuf,
+        write: bool,
     },
     Dir(Vec<(u64, FileType, OsString)>),
+}
+
+struct CreatedLocal {
+    entry: Entry,
+    len: u64,
+    modified: SystemTime,
+}
+
+#[derive(Default)]
+struct LocalState {
+    opens: u32,
+    writes: u32,
+    created: Option<CreatedLocal>,
+}
+
+impl LocalState {
+    fn is_empty(&self) -> bool {
+        self.opens == 0 && self.created.is_none()
+    }
+}
+
+fn clear_created(open: &mut HashMap<PathBuf, LocalState>, path: &Path) {
+    if let Some(state) = open.get_mut(path) {
+        state.created = None;
+        if state.is_empty() {
+            open.remove(path);
+        }
+    }
+}
+
+fn release_local(open: &mut HashMap<PathBuf, LocalState>, path: &Path, write: bool) {
+    if let Some(state) = open.get_mut(path) {
+        state.opens = state.opens.saturating_sub(1);
+        if write {
+            state.writes = state.writes.saturating_sub(1);
+        }
+        if state.is_empty() {
+            open.remove(path);
+        }
+    }
 }
 
 enum Found {
@@ -177,9 +218,9 @@ pub struct Shared {
     dirs: Mutex<HashMap<String, Arc<Listing>>>,
     handles: Mutex<HashMap<u64, Arc<Handle>>>,
     next_fh: AtomicU64,
-    /// Files aside that are open, and how many times. Also held while one
-    /// of them is being sent, so that nobody opens it meanwhile.
-    local: Mutex<HashMap<PathBuf, u32>>,
+    /// Files aside that are open (total and write counts) or have a deferred
+    /// remote entry waiting for writers to close before promotion.
+    local: Mutex<HashMap<PathBuf, LocalState>>,
     writable: Mutex<HashMap<String, (Instant, bool)>>,
     refusals: Mutex<HashMap<String, Instant>>,
     /// Files aside that the source refused, with the date they had then.
@@ -239,12 +280,14 @@ impl Shared {
             size: 0,
             modified: None,
             version: String::new(),
+            hash: None,
             shared: false,
             read_only: false,
             locked: false,
             can_add: true,
             can_edit: true,
             can_delete: false,
+            writable: None,
         });
         let root_id = root_entry.id.clone();
         let root = Node {
@@ -300,7 +343,8 @@ impl Shared {
         let mut current_id = self.root_id.clone();
         let last_idx = names.len() - 1;
         for (i, name) in names.iter().enumerate() {
-            if self.local_path(&current_id, name).exists() {
+            let Ok(local) = self.local_path(&current_id, name) else { return 0 };
+            if local.exists() {
                 return 0;
             }
             let Ok(listing) = self.listing(&current_id) else { return 0 };
@@ -340,7 +384,10 @@ impl Shared {
         let mut current_is_folder = true;
         let last_idx = names.len().saturating_sub(1);
         for (i, name) in names.iter().enumerate() {
-            if std::fs::metadata(self.local_path(&current_id, name)).is_ok_and(|m| m.is_file()) {
+            let Ok(local) = self.local_path(&current_id, name) else {
+                return ItemStatus::Unknown;
+            };
+            if std::fs::metadata(&local).is_ok_and(|m| m.is_file()) {
                 if i == last_idx {
                     if is_scratch(name) || self.source.stays_local(name) {
                         return ItemStatus::Unknown;
@@ -414,7 +461,13 @@ impl Shared {
                 return Ok(found.clone());
             }
         }
-        let entries = self.source.children(folder_id).map_err(|_| Errno::EIO)?;
+        let entries: Vec<Entry> = self
+            .source
+            .children(folder_id)
+            .map_err(|_| Errno::EIO)?
+            .into_iter()
+            .filter(|e| bd_model::names::is_safe_filename(&e.name))
+            .collect();
         let listing = Arc::new(Listing {
             at: Instant::now(),
             by_name: entries.iter().enumerate().map(|(i, e)| (e.name.clone(), i)).collect(),
@@ -429,8 +482,11 @@ impl Shared {
         self.aside.join(encode(parent_id))
     }
 
-    fn local_path(&self, parent_id: &str, name: &str) -> PathBuf {
-        self.aside_dir(parent_id).join(name)
+    fn local_path(&self, parent_id: &str, name: &str) -> Result<PathBuf, Errno> {
+        if !bd_model::names::is_safe_filename(name) {
+            return Err(Errno::EINVAL);
+        }
+        Ok(self.aside_dir(parent_id).join(name))
     }
 
     fn locals(&self, parent_id: &str) -> Vec<(OsString, std::fs::Metadata)> {
@@ -447,7 +503,8 @@ impl Shared {
     /// What this name is in this folder. A file aside hides an item of the
     /// source with the same name: it is about to replace it.
     fn find(&self, parent_id: &str, name: &str) -> Result<Option<Found>, Errno> {
-        if let Ok(meta) = std::fs::metadata(self.local_path(parent_id, name)) {
+        let local = self.local_path(parent_id, name)?;
+        if let Ok(meta) = std::fs::metadata(local) {
             if meta.is_file() {
                 return Ok(Some(Found::Local(meta)));
             }
@@ -521,11 +578,10 @@ impl Shared {
     fn remote_attr(&self, ino: u64, entry: &Entry, _parent_id: &str) -> FileAttr {
         let mut modified = UNIX_EPOCH + Duration::from_secs(entry.modified.unwrap_or(0).max(0) as u64);
         if entry.is_folder {
-            let perm = if entry.can_add && self.is_writable(&entry.id) {
-                0o755
-            } else {
-                0o555
-            };
+            let writable = entry
+                .writable
+                .unwrap_or_else(|| entry.can_add && self.is_writable(&entry.id));
+            let perm = if writable { 0o755 } else { 0o555 };
             return self.attr(ino, FileType::Directory, 4096, modified, perm);
         }
         let mut size = entry.size;
@@ -533,11 +589,10 @@ impl Shared {
             size = local_size;
             modified = local_date.unwrap_or(modified);
         }
-        let perm = if entry.can_edit && self.is_file_writable(&entry.id) {
-            0o644
-        } else {
-            0o444
-        };
+        let writable = entry
+            .writable
+            .unwrap_or_else(|| entry.can_edit && self.is_file_writable(&entry.id));
+        let perm = if writable { 0o644 } else { 0o444 };
         self.attr(ino, FileType::RegularFile, size, modified, perm)
     }
 
@@ -565,7 +620,7 @@ impl Shared {
         let node = self.node(ino)?;
         match &node.kind {
             Kind::Local { name } => {
-                let meta = std::fs::metadata(self.local_path(&node.parent_id, name)).map_err(Errno::from)?;
+                let meta = std::fs::metadata(self.local_path(&node.parent_id, name)?).map_err(Errno::from)?;
                 Ok(self.local_attr(ino.0, &meta))
             }
             Kind::Remote(entry) => {
@@ -639,14 +694,9 @@ impl Shared {
                 return Err(self.failed("create_file", name, &reason));
             }
         }
-        let path = self.local_path(&parent_id, name);
-        std::fs::create_dir_all(self.aside_dir(&parent_id)).map_err(Errno::from)?;
-        let file = File::options()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .open(&path)
-            .map_err(Errno::from)?;
+        let path = self.local_path(&parent_id, name)?;
+        bd_model::private_fs::create_private_dir_all(&self.aside_dir(&parent_id)).map_err(Errno::from)?;
+        let file = bd_model::private_fs::open_private_new(&path).map_err(Errno::from)?;
         let meta = file.metadata().map_err(Errno::from)?;
         let attr = self.entry_of(&parent_id, name, Found::Local(meta))?;
         Ok((parent_id, path, file, attr))
@@ -657,12 +707,26 @@ impl Shared {
         let write = flags.acc_mode() != OpenAccMode::O_RDONLY;
         match node.kind {
             Kind::Local { name } => {
-                let path = self.local_path(&node.parent_id, &name);
+                let path = self.local_path(&node.parent_id, &name)?;
                 let mut open = lock(&self.local)?;
                 let file = File::options().read(true).write(write).open(&path).map_err(Errno::from)?;
-                *open.entry(path.clone()).or_insert(0) += 1;
+                let state = open.entry(path.clone()).or_default();
+                state.opens += 1;
+                if write {
+                    state.writes += 1;
+                }
                 drop(open);
-                self.register(Handle::Local { file, path })
+                let res = self.register(Handle::Local {
+                    file,
+                    path: path.clone(),
+                    write,
+                });
+                if res.is_err() {
+                    if let Ok(mut open) = self.local.lock() {
+                        release_local(&mut open, &path, write);
+                    }
+                }
+                res
             }
             Kind::Remote(entry) if entry.is_folder => Err(Errno::EISDIR),
             Kind::Remote(entry) => {
@@ -713,14 +777,9 @@ impl Shared {
         };
         match &*handle {
             Handle::Remote { id, .. } => self.cache.closed(id),
-            Handle::Local { path, .. } => {
+            Handle::Local { path, write, .. } => {
                 if let Ok(mut open) = self.local.lock() {
-                    if let Some(count) = open.get_mut(path) {
-                        *count -= 1;
-                        if *count == 0 {
-                            open.remove(path);
-                        }
-                    }
+                    release_local(&mut open, path, *write);
                 }
             }
             Handle::Dir(_) => {}
@@ -734,8 +793,10 @@ impl Shared {
         match self.find(&parent_id, name)?.ok_or(Errno::ENOENT)? {
             Found::Local(_) if folder => Err(Errno::ENOTDIR),
             Found::Local(_) => {
-                let _open = lock(&self.local)?;
-                std::fs::remove_file(self.local_path(&parent_id, name)).map_err(Errno::from)?;
+                let mut open = lock(&self.local)?;
+                let path = self.local_path(&parent_id, name)?;
+                std::fs::remove_file(&path).map_err(Errno::from)?;
+                clear_created(&mut open, &path);
                 lock(&self.nodes)?.drop_key(&local_key(&parent_id, name));
                 Ok(())
             }
@@ -773,8 +834,8 @@ impl Shared {
         }
         match source {
             Found::Local(_) => {
-                let _open = lock(&self.local)?;
-                let path = self.local_path(&from, name);
+                let mut open = lock(&self.local)?;
+                let path = self.local_path(&from, name)?;
                 let ino = lock(&self.nodes)?.known(&local_key(&from, name));
                 match target {
                     // A program saved through a temporary file: the file of
@@ -797,6 +858,7 @@ impl Shared {
                             self.cache.evict_if_idle(&old.id);
                             return Err(e);
                         }
+                        clear_created(&mut open, &path);
                         if let Some(ino) = ino {
                             lock(&self.nodes)?.rebind(ino, Kind::Remote(old), &to);
                         }
@@ -807,8 +869,13 @@ impl Shared {
                                 return Err(self.failed("create_file", new_name, &reason));
                             }
                         }
-                        std::fs::create_dir_all(self.aside_dir(&to)).map_err(Errno::from)?;
-                        std::fs::rename(&path, self.local_path(&to, new_name)).map_err(Errno::from)?;
+                        let target_path = self.local_path(&to, new_name)?;
+                        bd_model::private_fs::create_private_dir_all(&self.aside_dir(&to)).map_err(Errno::from)?;
+                        std::fs::rename(&path, &target_path).map_err(Errno::from)?;
+                        if path != target_path {
+                            clear_created(&mut open, &path);
+                            clear_created(&mut open, &target_path);
+                        }
                         let mut nodes = lock(&self.nodes)?;
                         nodes.drop_key(&local_key(&to, new_name));
                         if let Some(ino) = ino {
@@ -839,8 +906,8 @@ impl Shared {
                             return Err(self.failed("delete", name, &reason));
                         }
                         // The content of the moved file becomes a modification of the other one.
-                        let copy = self.local_path(&to, &format!(".{new_name}.betterdrive-move"));
-                        std::fs::create_dir_all(self.aside_dir(&to)).map_err(Errno::from)?;
+                        let copy = self.local_path(&to, &format!(".{new_name}.betterdrive-move"))?;
+                        bd_model::private_fs::create_private_dir_all(&self.aside_dir(&to)).map_err(Errno::from)?;
                         let copied = (|| -> Result<(), Errno> {
                             let content = self.cache.get(&moved).map_err(errno)?;
                             let mut content = lock(&content)?;
@@ -848,7 +915,7 @@ impl Shared {
                                 return Err(Errno::EBUSY);
                             }
                             content.hydrate(&*self.source).map_err(errno)?;
-                            std::fs::copy(content.path(), &copy).map_err(Errno::from)?;
+                            bd_model::private_fs::copy_private(content.path(), &copy).map_err(Errno::from)?;
                             Ok(())
                         })();
                         if let Err(e) = copied {
@@ -884,8 +951,11 @@ impl Shared {
                             return Err(self.failed("move", name, &reason));
                         }
                         if matches!(other, Some(Found::Local(_))) {
-                            let _open = lock(&self.local)?;
-                            let _ = std::fs::remove_file(self.local_path(&to, new_name));
+                            let mut open = lock(&self.local)?;
+                            if let Ok(target_path) = self.local_path(&to, new_name) {
+                                let _ = std::fs::remove_file(&target_path);
+                                clear_created(&mut open, &target_path);
+                            }
                             lock(&self.nodes)?.drop_key(&local_key(&to, new_name));
                         }
                         if let Err(reason) = self.source.move_item(&moved.id, &to, new_name) {
@@ -894,6 +964,7 @@ impl Shared {
                         if let Some(ino) = ino {
                             let entry = Entry {
                                 name: new_name.to_owned(),
+                                writable: None,
                                 ..moved
                             };
                             lock(&self.nodes)?.rebind(ino, Kind::Remote(entry), &to);
@@ -914,7 +985,7 @@ impl Shared {
                 let _open = lock(&self.local)?;
                 let file = File::options()
                     .write(true)
-                    .open(self.local_path(&node.parent_id, &name))
+                    .open(self.local_path(&node.parent_id, &name)?)
                     .map_err(Errno::from)?;
                 file.set_len(size).map_err(Errno::from)
             }
@@ -983,7 +1054,7 @@ impl Shared {
             let stage = guard
                 .path()
                 .with_extension(format!("upload-{}-{seq}", std::process::id()));
-            if std::fs::copy(guard.path(), &stage).is_err() {
+            if bd_model::private_fs::copy_private(guard.path(), &stage).is_err() {
                 let _ = std::fs::remove_file(&stage);
                 sent.waiting += 1;
                 return;
@@ -1030,6 +1101,11 @@ impl Shared {
             }
             Err((true, _)) => sent.waiting += 1,
             Err((false, reason)) => {
+                if !bd_model::names::is_safe_filename(&how.name) {
+                    self.source.refused("replace", &how.name, "unsafe filename");
+                    sent.refused += 1;
+                    return;
+                }
                 // Choose a free conflict name without holding the per-file mutex.
                 let mut name = conflict_name(&how.name, 1);
                 let mut n = 1u32;
@@ -1055,6 +1131,11 @@ impl Shared {
                     sent.waiting += 1;
                     return;
                 }
+                let Ok(aside_path) = self.local_path(&how.parent_id, &name) else {
+                    self.source.refused("replace", &how.name, "unsafe filename");
+                    sent.refused += 1;
+                    return;
+                };
                 let aside_ok = {
                     let Ok(mut guard) = content.lock() else { return };
                     if guard.dirty.as_ref() != Some(&how) {
@@ -1064,7 +1145,7 @@ impl Shared {
                         sent.waiting += 1;
                         return;
                     }
-                    guard.set_aside(&self.local_path(&how.parent_id, &name)).is_ok()
+                    guard.set_aside(&aside_path).is_ok()
                 };
                 if aside_ok {
                     self.cache.forget(&id);
@@ -1076,66 +1157,115 @@ impl Shared {
         self.invalidate(&how.parent_id);
     }
 
+    fn promote_created(
+        &self,
+        parent_id: &str,
+        name: &str,
+        path: &Path,
+        created: CreatedLocal,
+        mut open: MutexGuard<'_, HashMap<PathBuf, LocalState>>,
+        sent: &mut Sent,
+    ) {
+        let Ok(meta) = std::fs::metadata(path) else {
+            clear_created(&mut open, path);
+            drop(open);
+            self.invalidate(parent_id);
+            return;
+        };
+        let unchanged = meta.len() == created.len && meta.modified().unwrap_or(UNIX_EPOCH) == created.modified;
+        // The file sent is the content of the new item: keep it.
+        let kept = self.cache.get(&created.entry).and_then(|content| {
+            let mut content = content.lock().map_err(|_| libc::EIO)?;
+            let how = Dirty {
+                base: created.entry.version.clone(),
+                parent_id: parent_id.to_owned(),
+                name: name.to_owned(),
+            };
+            content.take(path, &how)?;
+            if unchanged {
+                content.sent(&created.entry);
+            }
+            Ok(())
+        });
+        if kept.is_err() && !unchanged {
+            let entry_id = created.entry.id.clone();
+            open.entry(path.to_owned()).or_default().created = Some(created);
+            drop(open);
+            self.cache.evict_if_idle(&entry_id);
+            self.invalidate(parent_id);
+            sent.waiting += 1;
+            return;
+        }
+        clear_created(&mut open, path);
+        if kept.is_err() && unchanged {
+            let _ = std::fs::remove_file(path);
+        }
+        if let Ok(mut nodes) = self.nodes.lock() {
+            if let Some(ino) = nodes.known(&local_key(parent_id, name)) {
+                nodes.rebind(ino, Kind::Remote(created.entry.clone()), parent_id);
+            }
+        }
+        drop(open);
+        if unchanged {
+            self.cache.evict_if_idle(&created.entry.id);
+        } else {
+            sent.waiting += 1;
+        }
+        self.invalidate(parent_id);
+    }
+
     fn send_created(&self, parent_id: &str, name: &str, path: &Path, sent: &mut Sent) {
-        let (len, modified) = {
-            let Ok(open) = self.local.lock() else { return };
+        let (len, modified, stage) = {
+            let Ok(mut open) = self.local.lock() else { return };
+            if open.get(path).is_some_and(|state| state.created.is_some()) {
+                if open.get(path).is_some_and(|state| state.writes > 0) {
+                    sent.waiting += 1;
+                    return;
+                }
+                if let Some(created) = open.get_mut(path).and_then(|state| state.created.take()) {
+                    self.promote_created(parent_id, name, path, created, open, sent);
+                }
+                return;
+            }
             let Ok(meta) = std::fs::metadata(path) else { return };
             if !meta.is_file() {
                 return;
             }
             let modified = meta.modified().unwrap_or(UNIX_EPOCH);
-            if open.contains_key(path) || modified.elapsed().is_ok_and(|age| age < SETTLE) {
+            let writes = open.get(path).map_or(0, |state| state.writes);
+            if writes > 0 || modified.elapsed().is_ok_and(|age| age < SETTLE) {
                 sent.waiting += 1;
                 return;
             }
-            (meta.len(), modified)
+            if self.refused_local.lock().is_ok_and(|r| r.get(path) == Some(&modified)) {
+                return;
+            }
+            let seq = self.next_fh.fetch_add(1, Ordering::Relaxed);
+            let stage = self.aside.join(format!("upload-{}-{seq}", std::process::id()));
+            if std::fs::copy(path, &stage).is_err() {
+                let _ = std::fs::remove_file(&stage);
+                sent.waiting += 1;
+                return;
+            }
+            (meta.len(), modified, stage)
         };
-        if self.refused_local.lock().is_ok_and(|r| r.get(path) == Some(&modified)) {
-            return;
-        }
         // Release `self.local` before network upload so other local files stay responsive.
-        match self.source.create_file(parent_id, name, path) {
+        let result = self.source.create_file(parent_id, name, &stage);
+        let _ = std::fs::remove_file(&stage);
+        match result {
             Ok(entry) => {
-                let Ok(open) = self.local.lock() else { return };
-                if open.contains_key(path) {
-                    // Re-opened while uploading: keep local file intact so open writes are not lost.
+                let Ok(mut open) = self.local.lock() else { return };
+                let created = CreatedLocal { entry, len, modified };
+                if open.get(path).is_some_and(|state| state.writes > 0) {
+                    // Re-opened for writing while uploading: defer promotion until writers close.
+                    open.entry(path.to_owned()).or_default().created = Some(created);
                     drop(open);
                     self.invalidate(parent_id);
                     sent.created += 1;
                     sent.waiting += 1;
                     return;
                 }
-                let unchanged = std::fs::metadata(path)
-                    .is_ok_and(|m| m.len() == len && m.modified().unwrap_or(UNIX_EPOCH) == modified);
-                // The file sent is the content of the new item: keep it.
-                let kept = self.cache.get(&entry).and_then(|content| {
-                    let mut content = content.lock().map_err(|_| libc::EIO)?;
-                    let how = Dirty {
-                        base: entry.version.clone(),
-                        parent_id: parent_id.to_owned(),
-                        name: name.to_owned(),
-                    };
-                    content.take(path, &how)?;
-                    if unchanged {
-                        content.sent(&entry);
-                    }
-                    Ok(())
-                });
-                drop(open);
-                if kept.is_err() && unchanged {
-                    let _ = std::fs::remove_file(path);
-                }
-                if unchanged {
-                    self.cache.evict_if_idle(&entry.id);
-                } else {
-                    sent.waiting += 1;
-                }
-                if let Ok(mut nodes) = self.nodes.lock() {
-                    if let Some(ino) = nodes.known(&local_key(parent_id, name)) {
-                        nodes.rebind(ino, Kind::Remote(entry), parent_id);
-                    }
-                }
-                self.invalidate(parent_id);
+                self.promote_created(parent_id, name, path, created, open, sent);
                 sent.created += 1;
             }
             Err(_) if self.source.passing() => sent.waiting += 1,
@@ -1206,8 +1336,10 @@ impl Filesystem for Fs {
                     TimeOrNow::SpecificTime(when) => when,
                     TimeOrNow::Now => SystemTime::now(),
                 };
-                if let Ok(file) = File::options().write(true).open(s.local_path(&parent_id, &name)) {
-                    let _ = file.set_modified(when);
+                if let Ok(path) = s.local_path(&parent_id, &name) {
+                    if let Ok(file) = File::options().write(true).open(path) {
+                        let _ = file.set_modified(when);
+                    }
                 }
             }
             s.current_attr(ino)
@@ -1362,6 +1494,7 @@ impl Filesystem for Fs {
             Handle::Remote { content, how, .. } => {
                 lock(content)?.write(&*s.source, offset, data, how).map_err(errno)
             }
+            Handle::Local { write: false, .. } => Err(Errno::EBADF),
             Handle::Local { file, .. } => file.write_all_at(data, offset).map_err(Errno::from),
             Handle::Dir(_) => Err(Errno::EISDIR),
         });
@@ -1479,19 +1612,330 @@ impl Filesystem for Fs {
         name: &OsStr,
         _mode: u32,
         _umask: u32,
-        _flags: i32,
+        flags: i32,
         _kill_suid_gid: bool,
         _owner: fuser::Owner,
         reply: ReplyCreate,
     ) {
         let s = &self.0;
+        let write = (flags & libc::O_ACCMODE) != libc::O_RDONLY;
         let made = s.make_local(parent, name).and_then(|(_, path, file, attr)| {
-            *lock(&s.local)?.entry(path.clone()).or_insert(0) += 1;
-            Ok((attr, s.register(Handle::Local { file, path })?))
+            let mut open = lock(&s.local)?;
+            let state = open.entry(path.clone()).or_default();
+            state.opens += 1;
+            if write {
+                state.writes += 1;
+            }
+            drop(open);
+            let res = s.register(Handle::Local {
+                file,
+                path: path.clone(),
+                write,
+            });
+            if res.is_err() {
+                if let Ok(mut open) = s.local.lock() {
+                    release_local(&mut open, &path, write);
+                }
+            }
+            Ok((attr, res?))
         });
         match made {
             Ok((attr, fh)) => reply.created(&TTL, &attr, Generation(0), fh, FopenFlags::empty()),
             Err(e) => reply.error(e),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    struct CountingSource {
+        root: Entry,
+        entries: Vec<Entry>,
+        check_create_calls: AtomicUsize,
+        check_replace_calls: AtomicUsize,
+        check_move_calls: AtomicUsize,
+    }
+
+    impl Source for CountingSource {
+        fn root_entry(&self) -> Option<Entry> {
+            Some(self.root.clone())
+        }
+
+        fn children(&self, folder_id: &str) -> Result<Vec<Entry>, String> {
+            if folder_id == self.root.id {
+                Ok(self.entries.clone())
+            } else {
+                Ok(Vec::new())
+            }
+        }
+
+        fn read(&self, _file_id: &str, _offset: u64, _len: u64) -> Result<Vec<u8>, String> {
+            Ok(Vec::new())
+        }
+
+        fn check_create(&self, _parent_id: &str, _name: &str) -> Result<(), String> {
+            self.check_create_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+
+        fn check_replace(&self, _id: &str) -> Result<(), String> {
+            self.check_replace_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+
+        fn check_move(&self, _id: &str, _parent_id: &str, _name: &str) -> Result<(), String> {
+            self.check_move_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+
+        fn move_item(&self, _id: &str, _parent_id: &str, _name: &str) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    fn make_entry(id: &str, name: &str, is_folder: bool, writable: Option<bool>) -> Entry {
+        Entry {
+            id: id.into(),
+            name: name.into(),
+            is_folder,
+            size: if is_folder { 0 } else { 128 },
+            modified: Some(1_700_000_000),
+            version: "v1".into(),
+            hash: None,
+            shared: false,
+            read_only: writable == Some(false),
+            locked: false,
+            can_add: true,
+            can_edit: true,
+            can_delete: true,
+            writable,
+        }
+    }
+
+    fn temp_shared(source: Arc<CountingSource>, tag: &str) -> (Shared, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("bd-fuse-test-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cache = Cache::open(&dir.join("cache")).unwrap();
+        let aside = dir.join("aside");
+        std::fs::create_dir_all(&aside).unwrap();
+        let shared = Shared::new(source, "root", cache, aside);
+        (shared, dir)
+    }
+
+    #[test]
+    fn lookup_and_getattr_skip_write_probes_when_writable_is_precomputed() {
+        let mut entries = Vec::with_capacity(1000);
+        for i in 0..500 {
+            entries.push(make_entry(&format!("d-{i}"), &format!("dir-{i}"), true, Some(i % 2 == 0)));
+        }
+        for i in 0..500 {
+            entries.push(make_entry(
+                &format!("f-{i}"),
+                &format!("file-{i}.txt"),
+                false,
+                Some(i % 2 == 0),
+            ));
+        }
+        let source = Arc::new(CountingSource {
+            root: make_entry("root", "", true, Some(true)),
+            entries,
+            check_create_calls: AtomicUsize::new(0),
+            check_replace_calls: AtomicUsize::new(0),
+            check_move_calls: AtomicUsize::new(0),
+        });
+        let (shared, dir) = temp_shared(source.clone(), "precomputed");
+
+        // Root getattr
+        let root_attr = shared.current_attr(INodeNo(1)).unwrap();
+        assert_eq!(root_attr.perm, 0o755);
+
+        // Lookup + getattr across all 500 folders and 500 files
+        for i in 0..500 {
+            let name = format!("dir-{i}");
+            let found = shared.find("root", &name).unwrap().unwrap();
+            let attr = shared.entry_of("root", &name, found).unwrap();
+            let expected_perm = if i % 2 == 0 { 0o755 } else { 0o555 };
+            assert_eq!(attr.perm, expected_perm);
+            let ga = shared.current_attr(attr.ino).unwrap();
+            assert_eq!(ga.perm, expected_perm);
+        }
+        for i in 0..500 {
+            let name = format!("file-{i}.txt");
+            let found = shared.find("root", &name).unwrap().unwrap();
+            let attr = shared.entry_of("root", &name, found).unwrap();
+            let expected_perm = if i % 2 == 0 { 0o644 } else { 0o444 };
+            assert_eq!(attr.perm, expected_perm);
+            let ga = shared.current_attr(attr.ino).unwrap();
+            assert_eq!(ga.perm, expected_perm);
+        }
+
+        assert_eq!(source.check_create_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(source.check_replace_calls.load(Ordering::SeqCst), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn remote_attr_falls_back_to_probes_when_writable_is_none() {
+        let source = Arc::new(CountingSource {
+            root: make_entry("root", "", true, None),
+            entries: vec![
+                make_entry("d-1", "Docs", true, None),
+                make_entry("f-1", "a.txt", false, None),
+            ],
+            check_create_calls: AtomicUsize::new(0),
+            check_replace_calls: AtomicUsize::new(0),
+            check_move_calls: AtomicUsize::new(0),
+        });
+        let (shared, dir) = temp_shared(source.clone(), "fallback");
+
+        let d_found = shared.find("root", "Docs").unwrap().unwrap();
+        let d_attr = shared.entry_of("root", "Docs", d_found).unwrap();
+        assert_eq!(d_attr.perm, 0o755);
+
+        let f_found = shared.find("root", "a.txt").unwrap().unwrap();
+        let f_attr = shared.entry_of("root", "a.txt", f_found).unwrap();
+        assert_eq!(f_attr.perm, 0o644);
+
+        assert_eq!(source.check_create_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(source.check_replace_calls.load(Ordering::SeqCst), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rename_clears_precomputed_writable_on_rebound_entry() {
+        let source = Arc::new(CountingSource {
+            root: make_entry("root", "", true, Some(true)),
+            entries: vec![make_entry("f-1", "old.txt", false, Some(true))],
+            check_create_calls: AtomicUsize::new(0),
+            check_replace_calls: AtomicUsize::new(0),
+            check_move_calls: AtomicUsize::new(0),
+        });
+        let (shared, dir) = temp_shared(source.clone(), "rename");
+
+        let found = shared.find("root", "old.txt").unwrap().unwrap();
+        let attr = shared.entry_of("root", "old.txt", found).unwrap();
+        shared
+            .rename(
+                INodeNo(1),
+                OsStr::new("old.txt"),
+                INodeNo(1),
+                OsStr::new("new.txt"),
+                RenameFlags::empty(),
+            )
+            .unwrap();
+
+        let node = shared.node(attr.ino).unwrap();
+        match node.kind {
+            Kind::Remote(entry) => {
+                assert_eq!(entry.name, "new.txt");
+                assert_eq!(entry.writable, None);
+            }
+            Kind::Local { .. } => panic!("expected remote node after rename"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+
+    struct DummySource {
+        entries: Vec<Entry>,
+    }
+
+    impl Source for DummySource {
+        fn children(&self, _folder_id: &str) -> Result<Vec<Entry>, String> {
+            Ok(self.entries.clone())
+        }
+        fn read(&self, _file_id: &str, _offset: u64, _len: u64) -> Result<Vec<u8>, String> {
+            Ok(Vec::new())
+        }
+        fn check_create(&self, _parent_id: &str, _name: &str) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    fn make_traversal_entry(id: &str, name: &str) -> Entry {
+        Entry {
+            id: id.into(),
+            name: name.into(),
+            is_folder: false,
+            size: 10,
+            modified: None,
+            version: "v1".into(),
+            hash: None,
+            shared: false,
+            read_only: false,
+            locked: false,
+            can_add: true,
+            can_edit: true,
+            can_delete: true,
+            writable: Some(true),
+        }
+    }
+
+    #[test]
+    fn local_path_and_listing_reject_unsafe_names() {
+        let base = std::env::temp_dir().join(format!("bd-fuse-fs-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let source = Arc::new(DummySource {
+            entries: vec![
+                make_traversal_entry("ok", "safe.txt"),
+                make_traversal_entry("bad1", "../../canary.txt"),
+                make_traversal_entry("bad2", "..\\canary.txt"),
+                make_traversal_entry("bad3", "C:canary.txt"),
+                make_traversal_entry("bad4", ".."),
+            ],
+        });
+        let cache = Cache::open(&base.join("cache")).unwrap();
+        let shared = Shared::new(source, "root-id", cache, base.join("aside"));
+
+        for bad in ["", ".", "..", "../../canary.txt", "..\\canary.txt", "C:canary.txt", "a/b"] {
+            assert_eq!(shared.local_path("root-id", bad), Err(Errno::EINVAL), "bad: {bad:?}");
+            assert!(matches!(shared.find("root-id", bad), Err(Errno::EINVAL)), "find bad: {bad:?}");
+        }
+        let ok_path = shared.local_path("root-id", "safe.txt").unwrap();
+        assert!(ok_path.starts_with(shared.aside_dir("root-id")));
+
+        let listing = shared.listing("root-id").unwrap();
+        let names: Vec<&str> = listing.entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, vec!["safe.txt"]);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn make_local_creates_private_aside_dir_and_staged_file() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let parent = std::env::temp_dir().join(format!("bd-fuse-fs-perms-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&parent);
+        std::fs::create_dir_all(&parent).unwrap();
+        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let data = parent.join("folder");
+        bd_model::private_fs::create_private_dir_all(&data).unwrap();
+        let cache = Cache::open(&data.join("contents")).unwrap();
+        let aside = data.join("aside");
+        bd_model::private_fs::create_private_dir_all(&aside).unwrap();
+
+        let shared = Shared::new(
+            Arc::new(DummySource { entries: Vec::new() }),
+            "root",
+            cache,
+            aside.clone(),
+        );
+        let (_parent_id, staged_path, _file, _attr) = shared
+            .make_local(INodeNo::ROOT, OsStr::new("draft.txt"))
+            .unwrap();
+
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&parent), 0o755, "parent dir above data must not be modified");
+        assert_eq!(mode(&data) & 0o077, 0);
+        assert_eq!(mode(&aside) & 0o077, 0);
+        assert_eq!(mode(staged_path.parent().unwrap()) & 0o077, 0);
+        assert_eq!(mode(&staged_path) & 0o077, 0);
+
+        let _ = std::fs::remove_dir_all(&parent);
     }
 }

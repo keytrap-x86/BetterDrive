@@ -35,18 +35,71 @@ pub fn take() {
     match current(&hkcu) {
         Some(command) if command == ours => return,
         Some(command) if !is_ours(&command) => {
-            if let Ok((own, _)) = hkcu.create_subkey(OWN_KEY) {
-                let _ = own.set_value(PREVIOUS_VALUE, &command);
+            let backed_up = match hkcu.create_subkey(OWN_KEY) {
+                Ok((own, _)) => match own.set_value(PREVIOUS_VALUE, &command) {
+                    Ok(()) => true,
+                    Err(err) => {
+                        tracing::warn!(
+                            path = OWN_KEY,
+                            name = PREVIOUS_VALUE,
+                            error = %err,
+                            "failed to back up previous odopen command; skipping registration"
+                        );
+                        false
+                    }
+                },
+                Err(err) => {
+                    tracing::warn!(
+                        path = OWN_KEY,
+                        error = %err,
+                        "failed to open BetterDrive registry key to back up odopen command; skipping registration"
+                    );
+                    false
+                }
+            };
+            if !backed_up {
+                return;
             }
         }
         _ => {}
     }
-    if let Ok((scheme, _)) = hkcu.create_subkey(SCHEME_KEY) {
-        let _ = scheme.set_value("", &"URL:OneDrive sync link");
-        let _ = scheme.set_value("URL Protocol", &"");
+    match hkcu.create_subkey(SCHEME_KEY) {
+        Ok((scheme, _)) => {
+            if let Err(err) = scheme.set_value("", &"URL:OneDrive sync link") {
+                tracing::warn!(
+                    path = SCHEME_KEY,
+                    name = "",
+                    error = %err,
+                    "failed to set odopen scheme description"
+                );
+            }
+            if let Err(err) = scheme.set_value("URL Protocol", &"") {
+                tracing::warn!(
+                    path = SCHEME_KEY,
+                    name = "URL Protocol",
+                    error = %err,
+                    "failed to set odopen URL Protocol"
+                );
+            }
+        }
+        Err(err) => {
+            tracing::warn!(path = SCHEME_KEY, error = %err, "failed to create odopen scheme key");
+        }
     }
-    if let Ok((command, _)) = hkcu.create_subkey(COMMAND_KEY) {
-        let _ = command.set_value("", &ours);
+    match hkcu.create_subkey(COMMAND_KEY) {
+        Ok((command, _)) => {
+            if let Err(err) = command.set_value("", &ours) {
+                tracing::warn!(
+                    path = COMMAND_KEY,
+                    name = "",
+                    error = %err,
+                    "failed to set odopen command"
+                );
+            }
+        }
+        Err(err) => {
+            tracing::warn!(path = COMMAND_KEY, error = %err, "failed to create odopen command key");
+        }
     }
 }
 
@@ -63,18 +116,65 @@ pub fn release_odopen_only() {
         .ok()
         .and_then(|own| own.get_value::<String, _>(PREVIOUS_VALUE).ok())
         .filter(|command| !command.is_empty());
-    match previous {
-        Some(command) => {
-            if let Ok((key, _)) = hkcu.create_subkey(COMMAND_KEY) {
-                let _ = key.set_value("", &command);
+    let restored = match previous {
+        Some(command) => match hkcu.create_subkey(COMMAND_KEY) {
+            Ok((key, _)) => match key.set_value("", &command) {
+                Ok(()) => true,
+                Err(err) => {
+                    tracing::warn!(
+                        path = COMMAND_KEY,
+                        name = "",
+                        error = %err,
+                        "failed to restore previous odopen command"
+                    );
+                    false
+                }
+            },
+            Err(err) => {
+                tracing::warn!(
+                    path = COMMAND_KEY,
+                    error = %err,
+                    "failed to open odopen command key for restore"
+                );
+                false
+            }
+        },
+        None => match hkcu.delete_subkey_all(SCHEME_KEY) {
+            Ok(()) => true,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => true,
+            Err(err) => {
+                tracing::warn!(
+                    path = SCHEME_KEY,
+                    error = %err,
+                    "failed to delete odopen scheme key"
+                );
+                false
+            }
+        },
+    };
+    if restored {
+        match hkcu.open_subkey_with_flags(OWN_KEY, winreg::enums::KEY_SET_VALUE) {
+            Ok(own) => match own.delete_value(PREVIOUS_VALUE) {
+                Ok(()) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => {
+                    tracing::warn!(
+                        path = OWN_KEY,
+                        name = PREVIOUS_VALUE,
+                        error = %err,
+                        "failed to delete saved odopen command"
+                    );
+                }
+            },
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                tracing::warn!(
+                    path = OWN_KEY,
+                    error = %err,
+                    "failed to open BetterDrive registry key to delete saved odopen command"
+                );
             }
         }
-        None => {
-            let _ = hkcu.delete_subkey_all(SCHEME_KEY);
-        }
-    }
-    if let Ok(own) = hkcu.open_subkey_with_flags(OWN_KEY, winreg::enums::KEY_SET_VALUE) {
-        let _ = own.delete_value(PREVIOUS_VALUE);
     }
 }
 
