@@ -111,6 +111,16 @@ ALTER TABLE drives ADD COLUMN perms_synced_at INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE drives ADD COLUMN force_checkout INTEGER NOT NULL DEFAULT 0;
 "#;
 
+pub(crate) const SCHEMA_V11: &str = r#"
+-- Track the previous parent and sequence number when an item moves between folders
+-- so per-folder change enumerations emit deletions only for items deleted or moved out
+-- of the target folder.
+ALTER TABLE items ADD COLUMN prev_parent_id TEXT;
+ALTER TABLE items ADD COLUMN moved_seq INTEGER NOT NULL DEFAULT 0;
+CREATE INDEX IF NOT EXISTS items_parent_seq ON items (drive_id, remote_parent_id, change_seq);
+CREATE INDEX IF NOT EXISTS items_prev_parent_seq ON items (drive_id, prev_parent_id, moved_seq) WHERE prev_parent_id IS NOT NULL;
+"#;
+
 pub(crate) const SCHEMA_V3: &str = r#"
 -- Node parked by the engine under a temporary name: not a rename by the user.
 ALTER TABLE local_nodes ADD COLUMN parked INTEGER NOT NULL DEFAULT 0;
@@ -404,6 +414,57 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
+    /// Items changed after `anchor` that affect `parent_id` (updated/deleted children of
+    /// `parent_id`, or items moved out of `parent_id`), oldest first.
+    pub fn remote_changes_since_in_parent(
+        &self,
+        drive: i64,
+        parent_id: &str,
+        anchor: i64,
+        limit: u32,
+    ) -> Result<Vec<(i64, RemoteRow)>> {
+        let mut st = self.conn.prepare_cached(&format!(
+            "SELECT CASE
+                        WHEN remote_parent_id = ?2 AND change_seq > ?3 THEN change_seq
+                        ELSE moved_seq
+                    END AS eff_seq,
+                    {REMOTE_COLS}
+             FROM items
+             WHERE drive_id = ?1
+               AND (
+                   (remote_parent_id = ?2 AND change_seq > ?3)
+                   OR (prev_parent_id = ?2 AND moved_seq > ?3 AND (remote_parent_id IS NOT ?2 OR remote_deleted = 1))
+               )
+             ORDER BY eff_seq ASC
+             LIMIT ?4"
+        ))?;
+        let rows = st.query_map(params![drive, parent_id, anchor, limit], |r| {
+            let is_folder: bool = r.get(5)?;
+            let perms = ItemPermissions::from_bits(r.get::<_, i64>(14)? as u8);
+            Ok((
+                r.get(0)?,
+                RemoteRow {
+                    local_id: r.get(1)?,
+                    id: r.get(2)?,
+                    parent_id: r.get(3)?,
+                    name: r.get(4)?,
+                    is_folder,
+                    size: r.get::<_, i64>(6)? as u64,
+                    hash: r.get(7)?,
+                    etag: r.get(8)?,
+                    deleted: r.get(9)?,
+                    package: r.get(10)?,
+                    modified: r.get(11)?,
+                    read_only: perms.is_read_only(is_folder) || r.get::<_, bool>(12)?,
+                    shared: r.get(13)?,
+                    perms,
+                    checked_out_by: r.get(15)?,
+                },
+            ))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     pub fn remote_is_dirty(&self, drive: i64, id: &str) -> Result<bool> {
         let mut st = self.conn.prepare_cached(
             "SELECT EXISTS (SELECT 1 FROM items WHERE drive_id = ?1 AND remote_id = ?2 AND dirty = 1)",
@@ -549,6 +610,16 @@ impl Store {
                          0, 0, ?15,
                          (SELECT remote_epoch FROM drives WHERE drive_id = ?1))
                  ON CONFLICT (drive_id, remote_id) DO UPDATE SET
+                    prev_parent_id = CASE
+                        WHEN remote_deleted = 0 AND remote_parent_id IS NOT excluded.remote_parent_id
+                        THEN remote_parent_id
+                        ELSE prev_parent_id
+                    END,
+                    moved_seq = CASE
+                        WHEN remote_deleted = 0 AND remote_parent_id IS NOT excluded.remote_parent_id
+                        THEN excluded.change_seq
+                        ELSE moved_seq
+                    END,
                     remote_parent_id = excluded.remote_parent_id, name = excluded.name,
                     is_folder = excluded.is_folder, remote_size = excluded.remote_size,
                     remote_etag = excluded.remote_etag, remote_ctag = excluded.remote_ctag,

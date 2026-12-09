@@ -342,3 +342,157 @@ async fn empty_file_uploads_send_explicit_content_length() {
     let replaced = c.upload_replace("E1", "e1", &empty).await.unwrap();
     assert_eq!(replaced.etag.as_deref(), Some("e2"));
 }
+
+#[tokio::test]
+async fn download_reports_progress_and_aborts_immediately_on_cancel_cleaning_temp_file() {
+    use bd_graph::CancelToken;
+    use std::sync::Mutex;
+    use tokio::io::AsyncWriteExt;
+
+    // 1. Progress callbacks fire during a multi-chunk download.
+    let server = MockServer::start().await;
+    let payload = vec![42u8; 256 * 1024];
+    Mock::given(method("GET"))
+        .and(path("/me/drive/items/DL1/content"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(payload.clone()))
+        .mount(&server)
+        .await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let dest = dir.path().join("dl.bin");
+    let seen = Arc::new(Mutex::new(Vec::<(u64, u64)>::new()));
+    let seen_cb = seen.clone();
+    let token = CancelToken::new();
+    let cb = move |done: u64, total: u64| {
+        seen_cb.lock().unwrap().push((done, total));
+    };
+    client(&server)
+        .download_cancellable("DL1", &dest, Some(&token), Some(&cb))
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read(&dest).unwrap(), payload);
+    {
+        let events = seen.lock().unwrap();
+        assert!(!events.is_empty(), "expected at least one progress callback");
+        assert_eq!(events.last().copied(), Some((payload.len() as u64, payload.len() as u64)));
+        for w in events.windows(2) {
+            assert!(w[1].0 >= w[0].0, "progress must be monotonic: {w:?}");
+        }
+    }
+
+    // 2. Cancelling a stalled streaming download aborts promptly and removes the partial file.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let first_chunk_sent = Arc::new(tokio::sync::Notify::new());
+    let notify_server = first_chunk_sent.clone();
+    let server_task = tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        let mut req_buf = [0u8; 1024];
+        let _ = tokio::io::AsyncReadExt::read(&mut sock, &mut req_buf).await;
+        let headers = "HTTP/1.1 200 OK\r\nContent-Length: 1000000\r\n\r\n";
+        let _ = sock.write_all(headers.as_bytes()).await;
+        let _ = sock.write_all(&[9u8; 16384]).await;
+        let _ = sock.flush().await;
+        notify_server.notify_one();
+        // Stall indefinitely so only cancellation can terminate the download.
+        tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+    });
+
+    let slow_client = GraphClient::with_base(
+        Arc::new(StaticToken("jeton".into())),
+        &format!("http://{addr}"),
+    )
+    .unwrap();
+    let partial = dir.path().join("partial.bin");
+    let cancel = CancelToken::new();
+    let cancel_trigger = cancel.clone();
+    let saw_progress = Arc::new(tokio::sync::Notify::new());
+    let saw_progress_cb = saw_progress.clone();
+    let cancel_on_progress = move |done: u64, _total: u64| {
+        if done > 0 {
+            saw_progress_cb.notify_one();
+            cancel_trigger.cancel();
+        }
+    };
+
+    let started = std::time::Instant::now();
+    let err = slow_client
+        .download_cancellable("SLOW", &partial, Some(&cancel), Some(&cancel_on_progress))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, GraphError::Cancelled), "expected Cancelled, got {err:?}");
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(5),
+        "cancellation should abort promptly, took {:?}",
+        started.elapsed()
+    );
+    assert!(!partial.exists(), "partial temp file must be deleted on cancellation");
+    server_task.abort();
+}
+
+#[tokio::test]
+async fn upload_session_reports_chunk_progress_and_supports_cancellation() {
+    use bd_graph::CancelToken;
+    use std::sync::Mutex;
+
+    let server = MockServer::start().await;
+    let upload_url = format!("{}/session/progress", server.uri());
+    Mock::given(method("POST"))
+        .and(path("/me/drive/items/PARENT:/big%2Ebin:/createUploadSession"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({ "uploadUrl": upload_url })))
+        .mount(&server)
+        .await;
+    let data: Vec<u8> = (0..2500u32).map(|i| (i % 251) as u8).collect();
+    for (range, last) in [
+        ("bytes 0-999/2500", false),
+        ("bytes 1000-1999/2500", false),
+        ("bytes 2000-2499/2500", true),
+    ] {
+        let resp = if last {
+            ResponseTemplate::new(201).set_body_json(item_json("BIGP", "big.bin", "e1"))
+        } else {
+            ResponseTemplate::new(202).set_body_json(serde_json::json!({"nextExpectedRanges": ["x-"]}))
+        };
+        Mock::given(method("PUT"))
+            .and(path("/session/progress"))
+            .and(header("content-range", range))
+            .respond_with(resp)
+            .mount(&server)
+            .await;
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("big.bin");
+    std::fs::write(&src, &data).unwrap();
+    let c = client(&server).with_upload_limits(2000, 1000);
+
+    // 1. Multi-chunk progress advances per chunk.
+    let progress = Arc::new(Mutex::new(Vec::<(u64, u64)>::new()));
+    let progress_cb = progress.clone();
+    let cb = move |done: u64, total: u64| {
+        progress_cb.lock().unwrap().push((done, total));
+    };
+    let item = c
+        .upload_new_cancellable("PARENT", "big.bin", &src, None, Some(&cb))
+        .await
+        .unwrap();
+    assert_eq!(item.id, "BIGP");
+    assert_eq!(
+        *progress.lock().unwrap(),
+        vec![(1000, 2500), (2000, 2500), (2500, 2500)]
+    );
+
+    // 2. Cancelling after the first chunk aborts the remaining chunks immediately.
+    let cancel = CancelToken::new();
+    let cancel_trigger = cancel.clone();
+    let cancelled_cb = move |done: u64, _total: u64| {
+        if done >= 1000 {
+            cancel_trigger.cancel();
+        }
+    };
+    let err = c
+        .upload_new_cancellable("PARENT", "big.bin", &src, Some(&cancel), Some(&cancelled_cb))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, GraphError::Cancelled), "expected Cancelled, got {err:?}");
+}

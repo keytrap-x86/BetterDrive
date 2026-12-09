@@ -179,8 +179,11 @@ impl Provider {
         Ok(self.store.change_anchor(self.drive)?)
     }
 
-    /// Remote changes recorded after `anchor`.
-    pub fn changes_since(&self, anchor: i64, limit: u32) -> Result<Changes> {
+    /// Remote changes recorded after `anchor`, optionally scoped to a single `parent` folder.
+    /// When `parent` is `Some`, only items updated/deleted in `parent` or moved out of `parent`
+    /// are returned (moved-out items appear in `deleted`), and `anchor` advances to the current
+    /// drive anchor when no further pages remain.
+    pub fn changes_since(&self, anchor: i64, limit: u32, parent: Option<&str>) -> Result<Changes> {
         if limit == 0 {
             return Ok(Changes {
                 updated: Vec::new(),
@@ -192,7 +195,12 @@ impl Provider {
         // A folder may have become visible or hidden in the meantime.
         self.packages.borrow_mut().clear();
         let fetch_limit = limit.saturating_add(1);
-        let mut rows = self.store.remote_changes_since(self.drive, anchor, fetch_limit)?;
+        let mut rows = match parent {
+            Some(parent_id) => self
+                .store
+                .remote_changes_since_in_parent(self.drive, parent_id, anchor, fetch_limit)?,
+            None => self.store.remote_changes_since(self.drive, anchor, fetch_limit)?,
+        };
         let more = rows.len() > limit as usize;
         if more {
             rows.truncate(limit as usize);
@@ -205,11 +213,16 @@ impl Provider {
         };
         for (seq, r) in rows {
             out.anchor = seq;
-            if r.deleted {
+            let moved_out = parent.is_some_and(|p| r.parent_id.as_deref() != Some(p));
+            if r.deleted || moved_out {
                 out.deleted.push(r.id);
             } else if r.parent_id.is_some() && !self.hidden(&r)? {
                 out.updated.push(to_item(r));
             }
+        }
+        if parent.is_some() && !more {
+            let current = self.store.change_anchor(self.drive)?;
+            out.anchor = out.anchor.max(current);
         }
         Ok(out)
     }
@@ -351,7 +364,7 @@ mod tests {
             item("B", Some("R"), "b.txt", false, false),
         ]);
         let start = p.anchor().unwrap();
-        assert!(p.changes_since(start, 100).unwrap().updated.is_empty());
+        assert!(p.changes_since(start, 100, None).unwrap().updated.is_empty());
 
         let drive = p.drive;
         p.store
@@ -367,14 +380,74 @@ mod tests {
             )
             .unwrap();
 
-        let first = p.changes_since(start, 2).unwrap();
+        let first = p.changes_since(start, 2, None).unwrap();
         assert_eq!(names(&first.updated), vec!["renomme.txt"]);
         assert_eq!(first.deleted, vec!["B"]);
         assert!(first.more);
-        let rest = p.changes_since(first.anchor, 2).unwrap();
+        let rest = p.changes_since(first.anchor, 2, None).unwrap();
         assert_eq!(names(&rest.updated), vec!["c.txt"]);
         assert!(!rest.more);
         assert_eq!(rest.anchor, p.anchor().unwrap());
-        assert!(p.changes_since(rest.anchor, 2).unwrap().updated.is_empty());
+        assert!(p.changes_since(rest.anchor, 2, None).unwrap().updated.is_empty());
+    }
+
+    #[test]
+    fn scoped_changes_ignore_unrelated_folders_and_track_moves() {
+        let (_dir, mut p) = provider(&[
+            item("R", None, "root", true, false),
+            item("F1", Some("R"), "Folder1", true, false),
+            item("F2", Some("R"), "Folder2", true, false),
+            item("A", Some("F1"), "a.txt", false, false),
+            item("M", Some("F1"), "move_me.txt", false, false),
+            item("U", Some("F2"), "unrelated.txt", false, false),
+        ]);
+        let start = p.anchor().unwrap();
+        let drive = p.drive;
+
+        // Modify and delete in F2 (unrelated to F1), edit A in F1, move M from F1 to F2.
+        p.store
+            .apply_delta_page(
+                drive,
+                &[
+                    item("U", Some("F2"), "unrelated-edited.txt", false, false),
+                    item("U2", Some("F2"), "other.txt", false, false),
+                    item("A", Some("F1"), "a-edited.txt", false, false),
+                    item("M", Some("F2"), "move_me.txt", false, false),
+                ],
+                None,
+                Some("fin2"),
+            )
+            .unwrap();
+
+        let f1_changes = p.changes_since(start, 100, Some("F1")).unwrap();
+        assert_eq!(names(&f1_changes.updated), vec!["a-edited.txt"]);
+        assert_eq!(f1_changes.deleted, vec!["M"]);
+        assert!(!f1_changes.more);
+        assert_eq!(f1_changes.anchor, p.anchor().unwrap());
+
+        let f2_changes = p.changes_since(start, 100, Some("F2")).unwrap();
+        assert_eq!(
+            names(&f2_changes.updated),
+            vec!["unrelated-edited.txt", "other.txt", "move_me.txt"]
+        );
+        assert!(f2_changes.deleted.is_empty());
+
+        // Subsequent unrelated edit in F2 must not re-emit M as deleted in F1.
+        let after_move = f1_changes.anchor;
+        p.store
+            .apply_delta_page(
+                drive,
+                &[
+                    item("M", Some("F2"), "move_me_renamed.txt", false, false),
+                    RemoteChange::Deleted { id: "U2".into() },
+                ],
+                None,
+                Some("fin3"),
+            )
+            .unwrap();
+        let f1_next = p.changes_since(after_move, 100, Some("F1")).unwrap();
+        assert!(f1_next.updated.is_empty());
+        assert!(f1_next.deleted.is_empty());
+        assert_eq!(f1_next.anchor, p.anchor().unwrap());
     }
 }
