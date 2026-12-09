@@ -15,7 +15,7 @@ use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt, BufWriter};
 
 use crate::limits::{self, Direction};
 use crate::wire::{parse_delta_page, parse_item};
-use crate::{DeltaSource, GraphError, RemoteDrive, Result};
+use crate::{DeltaSource, DownloadExpectation, DownloadReceipt, GraphError, RemoteDrive, Result};
 
 /// Above this, an upload session is used (Microsoft recommends 10 MiB per chunk).
 const SIMPLE_UPLOAD_MAX: u64 = 4 * 1024 * 1024;
@@ -153,6 +153,7 @@ pub struct GraphClient {
     simple_upload_max: u64,
     chunk_size: usize,
     delta_top: Option<u32>,
+    initial_backoff: Duration,
     /// Shared across clones so concurrent callers respect the concurrency cap.
     limiter: Arc<tokio::sync::Semaphore>,
     /// Shared Retry-After deadline so one 429/503 pauses all queued requests together.
@@ -184,6 +185,7 @@ impl GraphClient {
             // halves the first read (177 s -> 80 s); above that, Graph caps
             // at 1,000 without an error.
             delta_top: Some(1000),
+            initial_backoff: Duration::from_secs(2),
             limiter: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_REQUESTS)),
             throttle_until: Arc::new(std::sync::Mutex::new(None)),
             download_urls: Arc::new(std::sync::Mutex::new(DownloadUrlCache::default())),
@@ -217,6 +219,12 @@ impl GraphClient {
     /// Overrides the TTL of cached pre-authenticated download URLs (for tests).
     pub fn with_download_url_ttl(mut self, ttl: Duration) -> Self {
         self.download_url_ttl = ttl;
+        self
+    }
+
+    /// Overrides the initial retry backoff (default: 2 s), for fast deterministic tests.
+    pub fn with_retry_backoff(mut self, initial: Duration) -> Self {
+        self.initial_backoff = initial;
         self
     }
 
@@ -289,7 +297,7 @@ impl GraphClient {
             let resp = self.send(true, || self.http.get(url)).await?;
             match resp.bytes().await {
                 Ok(bytes) => return Ok(bytes.to_vec()),
-                Err(e) if attempt < MAX_ATTEMPTS && (e.is_body() || e.is_timeout()) => {
+                Err(e) if attempt < MAX_ATTEMPTS && (e.is_body() || e.is_decode() || e.is_timeout()) => {
                     tracing::warn!(attempt, error = %e, "body read interrupted, retrying");
                     bd_activity::waiting(bd_activity::Wait::Network, backoff);
                     tokio::time::sleep(backoff).await;
@@ -539,11 +547,24 @@ impl GraphClient {
         let content_url = format!("{}/content", self.item_url(id));
         let end = offset.saturating_add(len - 1);
         let range = format!("bytes={offset}-{end}");
-        let mut backoff = Duration::from_secs(2);
+        let mut backoff = self.initial_backoff;
         for attempt in 1..=MAX_ATTEMPTS {
             let mut resp = self
                 .fetch_range_response(&cache_key, &content_url, &range, if_match)
                 .await?;
+            let content_length = match parse_content_length(resp.headers()) {
+                Ok(cl) => cl,
+                Err(e) => {
+                    if attempt < MAX_ATTEMPTS {
+                        tracing::warn!(attempt, error = %e, "range download header invalid, retrying");
+                        bd_activity::waiting(bd_activity::Wait::Network, backoff);
+                        tokio::time::sleep(backoff).await;
+                        backoff = (backoff * 2).min(MAX_BACKOFF);
+                        continue;
+                    }
+                    return Err(e);
+                }
+            };
             if resp.status() == StatusCode::OK {
                 // Prevent O(N^2) re-downloads when a server ignores Range on large offsets.
                 if offset > 4 * 1024 * 1024 {
@@ -554,24 +575,28 @@ impl GraphClient {
                 }
                 let want = usize::try_from(len).unwrap_or(usize::MAX);
                 let mut out = Vec::with_capacity(want.min(1024 * 1024));
-                let mut skipped = 0u64;
+                let mut received = 0u64;
+                let mut reached_eof = false;
                 let mut stream_err = None;
                 while out.len() < want {
                     match resp.chunk().await {
                         Ok(Some(chunk)) => {
                             limits::pace(Direction::Download, chunk.len() as u64).await;
                             let chunk_len = chunk.len() as u64;
-                            if skipped.saturating_add(chunk_len) <= offset {
-                                skipped += chunk_len;
+                            if received.saturating_add(chunk_len) <= offset {
+                                received = received.saturating_add(chunk_len);
                                 continue;
                             }
-                            let start_in_chunk = offset.saturating_sub(skipped) as usize;
-                            skipped = skipped.saturating_add(chunk_len);
+                            let start_in_chunk = offset.saturating_sub(received) as usize;
+                            received = received.saturating_add(chunk_len);
                             let avail = &chunk[start_in_chunk..];
                             let take = avail.len().min(want - out.len());
                             out.extend_from_slice(&avail[..take]);
                         }
-                        Ok(None) => break,
+                        Ok(None) => {
+                            reached_eof = true;
+                            break;
+                        }
                         Err(e) => {
                             stream_err = Some(e);
                             break;
@@ -579,7 +604,8 @@ impl GraphClient {
                     }
                 }
                 if let Some(e) = stream_err {
-                    if attempt < MAX_ATTEMPTS && (e.is_body() || e.is_timeout()) {
+                    if attempt < MAX_ATTEMPTS && (e.is_body() || e.is_decode() || e.is_timeout()) {
+                        tracing::warn!(attempt, error = %e, "range download stream interrupted, retrying");
                         bd_activity::waiting(bd_activity::Wait::Network, backoff);
                         tokio::time::sleep(backoff).await;
                         backoff = (backoff * 2).min(MAX_BACKOFF);
@@ -587,14 +613,67 @@ impl GraphClient {
                     }
                     return Err(e.into());
                 }
+                let integrity_err = match content_length {
+                    Some(cl) if reached_eof && received != cl => Some(GraphError::IntegrityMismatch(format!(
+                        "200 range fallback Content-Length mismatch: expected {cl} bytes, received {received}"
+                    ))),
+                    Some(cl) if received > cl => Some(GraphError::IntegrityMismatch(format!(
+                        "200 range fallback exceeded Content-Length: expected at most {cl} bytes, received {received}"
+                    ))),
+                    _ => None,
+                };
+                if let Some(e) = integrity_err {
+                    if attempt < MAX_ATTEMPTS {
+                        tracing::warn!(attempt, error = %e, "range download integrity mismatch, retrying");
+                        bd_activity::waiting(bd_activity::Wait::Network, backoff);
+                        tokio::time::sleep(backoff).await;
+                        backoff = (backoff * 2).min(MAX_BACKOFF);
+                        continue;
+                    }
+                    return Err(e);
+                }
                 return Ok(out);
             }
+            if resp.status() != StatusCode::PARTIAL_CONTENT {
+                return Err(GraphError::Status {
+                    status: resp.status().as_u16(),
+                    body: format!("unexpected status {} for range download", resp.status().as_u16()),
+                });
+            }
+            let range_len = match validate_content_range(resp.headers(), offset, len, content_length) {
+                Ok(n) => n,
+                Err(e) => {
+                    if attempt < MAX_ATTEMPTS {
+                        tracing::warn!(attempt, error = %e, "206 Content-Range mismatch, retrying");
+                        bd_activity::waiting(bd_activity::Wait::Network, backoff);
+                        tokio::time::sleep(backoff).await;
+                        backoff = (backoff * 2).min(MAX_BACKOFF);
+                        continue;
+                    }
+                    return Err(e);
+                }
+            };
             match resp.bytes().await {
                 Ok(bytes) => {
-                    limits::pace(Direction::Download, bytes.len() as u64).await;
+                    let got = bytes.len() as u64;
+                    if got != range_len || content_length.is_some_and(|cl| cl != got) {
+                        let e = GraphError::IntegrityMismatch(format!(
+                            "206 body length mismatch: expected {range_len} bytes from Content-Range, received {got}"
+                        ));
+                        if attempt < MAX_ATTEMPTS {
+                            tracing::warn!(attempt, error = %e, "206 body truncated, retrying");
+                            bd_activity::waiting(bd_activity::Wait::Network, backoff);
+                            tokio::time::sleep(backoff).await;
+                            backoff = (backoff * 2).min(MAX_BACKOFF);
+                            continue;
+                        }
+                        return Err(e);
+                    }
+                    limits::pace(Direction::Download, got).await;
                     return Ok(bytes.to_vec());
                 }
-                Err(e) if attempt < MAX_ATTEMPTS && (e.is_body() || e.is_timeout()) => {
+                Err(e) if attempt < MAX_ATTEMPTS && (e.is_body() || e.is_decode() || e.is_timeout()) => {
+                    tracing::warn!(attempt, error = %e, "206 body read interrupted, retrying");
                     bd_activity::waiting(bd_activity::Wait::Network, backoff);
                     tokio::time::sleep(backoff).await;
                     backoff = (backoff * 2).min(MAX_BACKOFF);
@@ -1131,40 +1210,195 @@ fn same_origin(base: &str, candidate: &str) -> bool {
     }
 }
 
+/// Parses `Content-Length` if present, rejecting malformed values.
+fn parse_content_length(headers: &header::HeaderMap) -> Result<Option<u64>> {
+    let Some(val) = headers.get(header::CONTENT_LENGTH) else {
+        return Ok(None);
+    };
+    let text = val
+        .to_str()
+        .map_err(|_| GraphError::IntegrityMismatch("non-UTF-8 Content-Length header".into()))?;
+    let n = text
+        .trim()
+        .parse::<u64>()
+        .map_err(|_| GraphError::IntegrityMismatch(format!("invalid Content-Length header: {text:?}")))?;
+    Ok(Some(n))
+}
+
+/// Parses an RFC 9110 `Content-Range: bytes <start>-<end>/<total|*>` header.
+fn parse_content_range(raw: &str) -> Option<(u64, u64, Option<u64>)> {
+    let trimmed = raw.trim();
+    let (unit, rest) = trimmed.split_once(' ')?;
+    if !unit.eq_ignore_ascii_case("bytes") {
+        return None;
+    }
+    let (range_part, total_part) = rest.trim().split_once('/')?;
+    let (start_str, end_str) = range_part.split_once('-')?;
+    let start: u64 = start_str.parse().ok()?;
+    let end: u64 = end_str.parse().ok()?;
+    if start > end {
+        return None;
+    }
+    let total = if total_part == "*" {
+        None
+    } else {
+        let t: u64 = total_part.parse().ok()?;
+        if end >= t {
+            return None;
+        }
+        Some(t)
+    };
+    Some((start, end, total))
+}
+
+/// Validates `Content-Range` (and optional `Content-Length`) on a `206 Partial Content`
+/// response against the requested `(offset, len)`, returning the expected byte count.
+fn validate_content_range(
+    headers: &header::HeaderMap,
+    offset: u64,
+    len: u64,
+    content_length: Option<u64>,
+) -> Result<u64> {
+    let raw = headers
+        .get(header::CONTENT_RANGE)
+        .and_then(|v| v.to_str().ok())
+        .ok_or_else(|| GraphError::IntegrityMismatch("missing Content-Range header on 206 response".into()))?;
+    let (cr_start, cr_end, cr_total) = parse_content_range(raw)
+        .ok_or_else(|| GraphError::IntegrityMismatch(format!("invalid Content-Range header: {raw:?}")))?;
+    if cr_start != offset {
+        return Err(GraphError::IntegrityMismatch(format!(
+            "misaligned Content-Range start: requested {offset}, got {cr_start} ({raw})"
+        )));
+    }
+    let range_len = cr_end - cr_start + 1;
+    if range_len > len {
+        return Err(GraphError::IntegrityMismatch(format!(
+            "oversized Content-Range: requested at most {len} bytes, got {range_len} ({raw})"
+        )));
+    }
+    if let Some(total) = cr_total {
+        if range_len < len && cr_end + 1 != total {
+            return Err(GraphError::IntegrityMismatch(format!(
+                "short Content-Range before EOF: requested {len} bytes from {offset}, got {raw}"
+            )));
+        }
+    }
+    if let Some(cl) = content_length {
+        if cl != range_len {
+            return Err(GraphError::IntegrityMismatch(format!(
+                "206 Content-Length ({cl}) disagrees with Content-Range length ({range_len})"
+            )));
+        }
+    }
+    Ok(range_len)
+}
+
 #[async_trait]
 impl RemoteDrive for GraphClient {
-    async fn download(&mut self, id: &str, dest: &Path) -> Result<()> {
+    async fn download(
+        &mut self,
+        id: &str,
+        dest: &Path,
+        expected: &DownloadExpectation,
+    ) -> Result<DownloadReceipt> {
         // Graph answers with a redirect to a pre-authenticated URL; reqwest
-        // follows it without sending the token there. Content goes to disk block by block.
+        // follows it without sending the token there. Content goes to disk block by block
+        // while streaming QuickXor in constant memory.
         let url = format!("{}/content", self.item_url(id));
-        let mut backoff = Duration::from_secs(2);
+        let mut backoff = self.initial_backoff;
         for attempt in 1..=MAX_ATTEMPTS {
-            let mut resp = self.send(true, || self.http.get(&url)).await?;
+            let mut resp = self
+                .send(true, || {
+                    let req = self.http.get(&url);
+                    match expected.if_match.as_deref() {
+                        Some(etag) if !etag.is_empty() => req.header(header::IF_MATCH, etag),
+                        _ => req,
+                    }
+                })
+                .await?;
+            let content_length = match parse_content_length(resp.headers()) {
+                Ok(cl) => cl,
+                Err(e) => {
+                    if attempt < MAX_ATTEMPTS {
+                        tracing::warn!(attempt, error = %e, "download header invalid, retrying");
+                        bd_activity::waiting(bd_activity::Wait::Network, backoff);
+                        tokio::time::sleep(backoff).await;
+                        backoff = (backoff * 2).min(MAX_BACKOFF);
+                        continue;
+                    }
+                    return Err(e);
+                }
+            };
+            if let (Some(cl), Some(exp_size)) = (content_length, expected.size) {
+                if cl != exp_size {
+                    let e = GraphError::IntegrityMismatch(format!(
+                        "Content-Length ({cl}) does not match expected file size ({exp_size})"
+                    ));
+                    if attempt < MAX_ATTEMPTS {
+                        tracing::warn!(attempt, error = %e, "download size mismatch, retrying");
+                        bd_activity::waiting(bd_activity::Wait::Network, backoff);
+                        tokio::time::sleep(backoff).await;
+                        backoff = (backoff * 2).min(MAX_BACKOFF);
+                        continue;
+                    }
+                    return Err(e);
+                }
+            }
             let file = tokio::fs::File::create(dest).await?;
             let mut writer = BufWriter::with_capacity(DOWNLOAD_WRITE_BUFFER_BYTES, file);
-            let write_res: Result<()> = async {
+            let write_res: Result<DownloadReceipt> = async {
+                let mut hasher = bd_hash::QuickXor::new();
+                let mut written = 0u64;
                 while let Some(chunk) = resp.chunk().await? {
                     writer.write_all(&chunk).await?;
+                    hasher.update(&chunk);
+                    written = written.saturating_add(chunk.len() as u64);
                     limits::pace(Direction::Download, chunk.len() as u64).await;
                 }
                 writer.flush().await?;
-                Ok(())
+                if let Some(cl) = content_length {
+                    if written != cl {
+                        return Err(GraphError::IntegrityMismatch(format!(
+                            "Content-Length mismatch: expected {cl} bytes, received {written}"
+                        )));
+                    }
+                }
+                if let Some(exp_size) = expected.size {
+                    if written != exp_size {
+                        return Err(GraphError::IntegrityMismatch(format!(
+                            "file size mismatch: expected {exp_size} bytes, received {written}"
+                        )));
+                    }
+                }
+                let quick_xor_hash = hasher.finalize_base64();
+                if let Some(exp_hash) = expected.quick_xor_hash.as_deref().filter(|h| !h.is_empty()) {
+                    if quick_xor_hash != exp_hash {
+                        return Err(GraphError::IntegrityMismatch(format!(
+                            "quickXorHash mismatch: expected {exp_hash}, got {quick_xor_hash}"
+                        )));
+                    }
+                }
+                Ok(DownloadReceipt {
+                    bytes: written,
+                    quick_xor_hash,
+                })
             }
             .await;
             match write_res {
-                Ok(()) => return Ok(()),
+                Ok(receipt) => return Ok(receipt),
                 Err(e) => {
                     drop(writer);
                     let _ = tokio::fs::remove_file(dest).await;
-                    let retryable = matches!(&e, GraphError::Http(err) if {
-                        let is_body_or_timeout = |r: &reqwest::Error| r.is_body() || r.is_timeout();
-                        is_body_or_timeout(err)
-                            || std::error::Error::source(err)
-                                .and_then(|s| s.downcast_ref::<reqwest::Error>())
-                                .is_some_and(is_body_or_timeout)
-                    });
+                    let retryable = matches!(&e, GraphError::IntegrityMismatch(_))
+                        || matches!(&e, GraphError::Http(err) if {
+                            let is_transient = |r: &reqwest::Error| r.is_body() || r.is_decode() || r.is_timeout();
+                            is_transient(err)
+                                || std::error::Error::source(err)
+                                    .and_then(|s| s.downcast_ref::<reqwest::Error>())
+                                    .is_some_and(is_transient)
+                        });
                     if retryable && attempt < MAX_ATTEMPTS {
-                        tracing::warn!(attempt, error = %e, "download interrupted, retrying");
+                        tracing::warn!(attempt, error = %e, "download interrupted or failed integrity check, retrying");
                         bd_activity::waiting(bd_activity::Wait::Network, backoff);
                         tokio::time::sleep(backoff).await;
                         backoff = (backoff * 2).min(MAX_BACKOFF);

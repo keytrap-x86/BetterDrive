@@ -28,9 +28,12 @@ pub struct Content {
     path: PathBuf,
     file: File,
     pub version: String,
+    pub hash: Option<String>,
     pub size: u64,
     /// Which pieces of `CHUNK` bytes are on disk.
     have: Vec<bool>,
+    /// True once all pieces have been verified against `hash` (or no hash is expected).
+    verified: bool,
     pub dirty: Option<Dirty>,
     /// How many times the file is open in the folder.
     pub opens: u32,
@@ -102,8 +105,10 @@ impl Content {
         self.file.set_len(0)?;
         self.file.set_len(entry.size)?;
         self.version = entry.version.clone();
+        self.hash = entry.hash.clone();
         self.size = entry.size;
         self.have = vec![false; pieces(entry.size)];
+        self.verified = false;
         self.stale = false;
         let _ = std::fs::remove_file(self.meta());
         Ok(())
@@ -117,6 +122,32 @@ impl Content {
         let map: String = self.have.iter().map(|&h| if h { '1' } else { '0' }).collect();
         let data = format!("{}\n{}\n{map}\n", self.version, self.size);
         let _ = write_atomic(&self.meta(), data.as_bytes());
+    }
+
+    /// Verifies the full cached file against `self.hash` using constant-memory streaming.
+    fn verify_hash(&mut self) -> Result<(), i32> {
+        let Some(expected) = self.hash.as_deref().filter(|h| !h.is_empty()) else {
+            self.verified = true;
+            return Ok(());
+        };
+        let mut hasher = bd_hash::QuickXor::new();
+        let mut buf = [0u8; 32 * 1024];
+        let mut offset = 0u64;
+        while offset < self.size {
+            let take = (self.size - offset).min(buf.len() as u64) as usize;
+            self.file.read_exact_at(&mut buf[..take], offset).map_err(io)?;
+            hasher.update(&buf[..take]);
+            offset += take as u64;
+        }
+        let actual = hasher.finalize_base64();
+        if actual != expected {
+            self.have.fill(false);
+            self.verified = false;
+            let _ = std::fs::remove_file(self.meta());
+            return Err(libc::EIO);
+        }
+        self.verified = true;
+        Ok(())
     }
 
     fn fetch(&mut self, source: &dyn Source, piece: usize) -> Result<(), i32> {
@@ -134,6 +165,9 @@ impl Content {
         }
         self.file.write_all_at(&data, start).map_err(io)?;
         self.have[piece] = true;
+        if self.have.iter().all(|&have| have) && !self.verified {
+            self.verify_hash()?;
+        }
         Ok(())
     }
 
@@ -149,6 +183,9 @@ impl Content {
         }
         for piece in 0..self.have.len() {
             self.fetch(source, piece)?;
+        }
+        if !self.verified {
+            self.verify_hash()?;
         }
         Ok(())
     }
@@ -221,8 +258,10 @@ impl Content {
     /// The modification reached OneDrive as this version.
     pub fn sent(&mut self, entry: &Entry) {
         self.version = entry.version.clone();
+        self.hash = entry.hash.clone();
         self.size = self.file.metadata().map(|m| m.len()).unwrap_or(self.size);
         self.have = vec![true; pieces(self.size)];
+        self.verified = true;
         self.dirty = None;
         self.stale = false;
         let _ = std::fs::remove_file(self.note());
@@ -253,7 +292,9 @@ impl Content {
         self.dirty = None;
         self.size = 0;
         self.version = String::new();
+        self.hash = None;
         self.have = Vec::new();
+        self.verified = false;
         let _ = std::fs::remove_file(self.note());
         Ok(())
     }
@@ -293,8 +334,10 @@ impl Cache {
                 path,
                 file,
                 version: base.to_owned(),
+                hash: None,
                 size,
                 have: vec![true; pieces(size)],
+                verified: false,
                 dirty: Some(Dirty {
                     base: base.to_owned(),
                     parent_id: parent_id.to_owned(),
@@ -331,8 +374,10 @@ impl Cache {
                     path,
                     file,
                     version: String::new(),
+                    hash: None,
                     size: 0,
                     have: Vec::new(),
+                    verified: false,
                     dirty: None,
                     opens: 0,
                     wrote: Instant::now(),
@@ -355,8 +400,10 @@ impl Cache {
             match known {
                 Some(have) if content.file.metadata().map_err(io)?.len() == entry.size => {
                     content.version = entry.version.clone();
+                    content.hash = entry.hash.clone();
                     content.size = entry.size;
                     content.have = have;
+                    content.verified = false;
                 }
                 _ => content.reset(entry).map_err(io)?,
             }
@@ -475,5 +522,70 @@ impl Cache {
             }
         }
         freed
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct StaticSource(Vec<u8>);
+
+    impl Source for StaticSource {
+        fn children(&self, _folder_id: &str) -> Result<Vec<Entry>, String> {
+            Ok(Vec::new())
+        }
+        fn read(&self, _file_id: &str, offset: u64, len: u64) -> Result<Vec<u8>, String> {
+            let start = offset as usize;
+            let end = (offset + len).min(self.0.len() as u64) as usize;
+            Ok(self.0[start..end].to_vec())
+        }
+    }
+
+    fn make_entry(id: &str, data: &[u8], hash: Option<String>) -> Entry {
+        Entry {
+            id: id.into(),
+            name: "f.bin".into(),
+            is_folder: false,
+            size: data.len() as u64,
+            modified: None,
+            version: "v1".into(),
+            hash,
+            shared: false,
+            read_only: false,
+            locked: false,
+            can_add: true,
+            can_edit: true,
+            can_delete: true,
+        }
+    }
+
+    #[test]
+    fn hydrate_verifies_quick_xor_hash_and_rejects_corrupted_bytes() {
+        let dir = std::env::temp_dir().join(format!("bd-fuse-hash-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cache = Cache::open(&dir).unwrap();
+
+        let good_data = b"authentic linux fuse content".to_vec();
+        let bad_data = b"corrupted linux fuse content".to_vec();
+        let expected_hash = bd_hash::hash_bytes(&good_data);
+
+        // Corrupted source bytes must fail hydration with EIO and clear cached pieces.
+        let entry_bad = make_entry("BAD", &good_data, Some(expected_hash.clone()));
+        let content_bad = cache.get(&entry_bad).unwrap();
+        let mut guard = content_bad.lock().unwrap();
+        assert_eq!(guard.hydrate(&StaticSource(bad_data)), Err(libc::EIO));
+        assert!(!guard.is_complete(), "corrupted file must not stay marked complete");
+        drop(guard);
+
+        // Authentic source bytes must pass hydration.
+        let entry_good = make_entry("GOOD", &good_data, Some(expected_hash));
+        let content_good = cache.get(&entry_good).unwrap();
+        let mut guard = content_good.lock().unwrap();
+        assert_eq!(guard.hydrate(&StaticSource(good_data.clone())), Ok(()));
+        assert!(guard.is_complete());
+        drop(guard);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

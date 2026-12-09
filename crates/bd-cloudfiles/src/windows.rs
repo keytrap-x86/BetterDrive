@@ -1117,15 +1117,23 @@ fn update_pinned(path: &Path, entry: &Entry, new_mark: &[u8], filter: &Filter) -
     let tmp = std::env::temp_dir().join(format!("betterdrive-pin-{}-{serial}.tmp", std::process::id()));
     let fetch_res: Result<(), String> = (|| {
         let mut out = std::fs::File::create(&tmp).map_err(|e| e.to_string())?;
+        let mut hasher = bd_hash::QuickXor::new();
         let mut written = 0u64;
         for (offset, len) in chunks(0, entry.size) {
             let bytes = filter.source.read(&entry.id, offset, len)?;
             out.write_all(&bytes).map_err(|e| e.to_string())?;
+            hasher.update(&bytes);
             written += bytes.len() as u64;
         }
         out.sync_all().map_err(|e| e.to_string())?;
         if written != entry.size {
             return Err("remote file size changed during download".into());
+        }
+        if let Some(expected) = entry.hash.as_deref().filter(|h| !h.is_empty()) {
+            let actual = hasher.finalize_base64();
+            if actual != expected {
+                return Err(format!("quickXorHash mismatch: expected {expected}, got {actual}"));
+            }
         }
         Ok(())
     })();

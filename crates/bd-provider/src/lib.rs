@@ -40,6 +40,8 @@ pub struct Item {
     pub version: String,
     /// Changes only when the content changes: tells whether to download again.
     pub content_version: String,
+    /// `quickXorHash` reported by OneDrive, when present.
+    pub hash: Option<String>,
     /// True when OneDrive/SharePoint denied write permission on this item or folder.
     pub read_only: bool,
     /// Granular effective SharePoint/OneDrive permissions (`Add`, `Edit`, `Delete`, checkout lock).
@@ -267,6 +269,7 @@ fn to_item(r: RemoteRow) -> Item {
         modified: r.modified,
         version,
         content_version,
+        hash: r.hash,
         read_only: r.read_only || r.perms.is_read_only(r.is_folder),
         perms: r.perms,
         shared: r.shared,

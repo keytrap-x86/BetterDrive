@@ -675,6 +675,7 @@ fn entry_of(item: bd_provider::Item) -> Entry {
         is_folder: item.is_folder,
         size: item.size,
         version: item.content_version,
+        hash: item.hash,
         shared: item.shared,
         read_only: item.read_only || item.perms.is_read_only(item.is_folder),
         locked: item.perms.is_locked(),

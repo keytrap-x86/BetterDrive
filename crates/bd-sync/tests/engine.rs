@@ -1748,3 +1748,255 @@ async fn local_file_changed_during_upload_defers_and_uploads_next_pass() {
         Some(&b"settled content"[..])
     );
 }
+
+#[allow(dead_code)]
+fn describe(t: &Tree) -> Vec<String> {
+    t.iter()
+        .map(|(k, v)| match v {
+            None => format!("{k}/"),
+            Some(c) => format!(
+                "{k}={}",
+                String::from_utf8_lossy(c).chars().take(22).collect::<String>()
+            ),
+        })
+        .collect()
+}
+
+/// A measurement, not a regression test: `cargo test --release -p bd-sync --test engine big_flat -- --ignored --nocapture`.
+#[ignore]
+#[tokio::test]
+async fn big_flat_folder_preview_timing() {
+    let n: usize = std::env::var("BD_FLAT")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(20_000);
+    let mut h = Harness::new();
+    let photos = h.remote().put_folder(ROOT, "Pellicule").unwrap();
+    std::fs::create_dir(h.root.join("Pellicule")).unwrap();
+    for i in 0..n {
+        let name = format!("IMG_{i:06}.jpg");
+        h.remote().put_file(&photos, &name, b"x").unwrap();
+        std::fs::write(h.root.join("Pellicule").join(&name), b"x").unwrap();
+    }
+    let t = std::time::Instant::now();
+    let plan = h.engine.preview().await.unwrap();
+    eprintln!(
+        "preview of {n} files in a single folder: {:.2} s",
+        t.elapsed().as_secs_f64()
+    );
+    assert_eq!(plan.count(bd_sync::Kind::Compare), n as u64);
+    let t = std::time::Instant::now();
+    h.sync().await;
+    eprintln!("synchro (adoption) : {:.2} s", t.elapsed().as_secs_f64());
+}
+
+enum DownloadFault {
+    None,
+    IntegrityMismatch,
+    PreconditionFailed,
+}
+
+struct FaultyDrive {
+    inner: MemoryDrive,
+    fault: DownloadFault,
+    strip_delta_hashes: bool,
+    last_expectation: Option<bd_graph::DownloadExpectation>,
+}
+
+impl FaultyDrive {
+    fn new() -> Self {
+        Self {
+            inner: MemoryDrive::new().page_size(7),
+            fault: DownloadFault::None,
+            strip_delta_hashes: false,
+            last_expectation: None,
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl bd_graph::DeltaSource for FaultyDrive {
+    async fn delta_page(&mut self, link: Option<&str>) -> bd_graph::Result<bd_model::DeltaPage> {
+        let mut page = self.inner.delta_page(link).await?;
+        if self.strip_delta_hashes {
+            for change in &mut page.changes {
+                if let bd_model::RemoteChange::Upsert(item) = change {
+                    item.quick_xor_hash = None;
+                }
+            }
+        }
+        Ok(page)
+    }
+}
+
+#[async_trait::async_trait]
+impl bd_graph::RemoteDrive for FaultyDrive {
+    async fn download(
+        &mut self,
+        id: &str,
+        dest: &Path,
+        expected: &bd_graph::DownloadExpectation,
+    ) -> bd_graph::Result<bd_graph::DownloadReceipt> {
+        self.last_expectation = Some(expected.clone());
+        match self.fault {
+            DownloadFault::None => self.inner.download(id, dest, expected).await,
+            DownloadFault::IntegrityMismatch => Err(bd_graph::GraphError::IntegrityMismatch(
+                "simulated corrupted stream".into(),
+            )),
+            DownloadFault::PreconditionFailed => Err(bd_graph::GraphError::PreconditionFailed),
+        }
+    }
+
+    async fn upload_new(&mut self, parent_id: &str, name: &str, src: &Path) -> bd_graph::Result<bd_model::RemoteItem> {
+        self.inner.upload_new(parent_id, name, src).await
+    }
+
+    async fn upload_replace(
+        &mut self,
+        id: &str,
+        if_match: &str,
+        src: &Path,
+    ) -> bd_graph::Result<bd_model::RemoteItem> {
+        self.inner.upload_replace(id, if_match, src).await
+    }
+
+    async fn create_folder(&mut self, parent_id: &str, name: &str) -> bd_graph::Result<bd_model::RemoteItem> {
+        self.inner.create_folder(parent_id, name).await
+    }
+
+    async fn move_item(
+        &mut self,
+        id: &str,
+        new_parent_id: &str,
+        new_name: &str,
+    ) -> bd_graph::Result<bd_model::RemoteItem> {
+        self.inner.move_item(id, new_parent_id, new_name).await
+    }
+
+    async fn delete(&mut self, id: &str, if_match: Option<&str>) -> bd_graph::Result<()> {
+        self.inner.delete(id, if_match).await
+    }
+
+    async fn has_children(&mut self, id: &str) -> bd_graph::Result<bool> {
+        self.inner.has_children(id).await
+    }
+}
+
+fn faulty_engine() -> (tempfile::TempDir, PathBuf, i64, Engine<FaultyDrive>) {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("OneDrive");
+    let trash = tmp.path().join("trash");
+    std::fs::create_dir_all(&root).unwrap();
+    let store = Store::open_in_memory().unwrap();
+    let acc = store
+        .upsert_account(AccountKind::Personal, None, "test@example.invalid")
+        .unwrap();
+    let drive = store.upsert_drive(acc, "drive").unwrap();
+    let engine = Engine::new(store, FaultyDrive::new(), drive, &root, &trash, "PC");
+    (tmp, root, drive, engine)
+}
+
+#[tokio::test]
+async fn corrupted_download_never_commits_file_or_stamps_remote_hash() {
+    let (_tmp, root, drive, mut engine) = faulty_engine();
+    let id = engine.remote.inner.put_file(ROOT, "report.txt", b"v1 authentic").unwrap();
+
+    // 1. Materialize path: corrupted download fails without creating dest or synced row.
+    engine.remote.fault = DownloadFault::IntegrityMismatch;
+    let err = engine.sync_once().await.unwrap_err();
+    assert!(
+        matches!(err, bd_sync::SyncError::Graph(bd_graph::GraphError::IntegrityMismatch(_))),
+        "unexpected error: {err}"
+    );
+    assert!(!root.join("report.txt").exists(), "corrupted file must not be placed on disk");
+    assert!(
+        engine.store.synced_by_remote(drive, &id).unwrap().is_none(),
+        "corrupted download must not create a synced record"
+    );
+    let exp = engine.remote.last_expectation.clone().unwrap();
+    assert_eq!(exp.size, Some(b"v1 authentic".len() as u64));
+    assert_eq!(exp.quick_xor_hash.as_deref(), Some(bd_hash::hash_bytes(b"v1 authentic").as_str()));
+    assert!(exp.if_match.is_some());
+
+    // Recover and sync v1 cleanly.
+    engine.remote.fault = DownloadFault::None;
+    let rep = engine.sync_once().await.unwrap();
+    assert_eq!(rep.downloaded, 1);
+    assert_eq!(std::fs::read(root.join("report.txt")).unwrap(), b"v1 authentic");
+
+    // 2. resolve_both_present path: remote updates to v2, download fails with IntegrityMismatch.
+    engine.remote.inner.write(&id, b"v2 updated content").unwrap();
+    engine.remote.fault = DownloadFault::IntegrityMismatch;
+    let err = engine.sync_once().await.unwrap_err();
+    assert!(
+        matches!(err, bd_sync::SyncError::Graph(bd_graph::GraphError::IntegrityMismatch(_))),
+        "unexpected error: {err}"
+    );
+    assert_eq!(
+        std::fs::read(root.join("report.txt")).unwrap(),
+        b"v1 authentic",
+        "existing local file must remain intact on integrity failure"
+    );
+    let synced = engine.store.synced_by_remote(drive, &id).unwrap().unwrap();
+    assert_eq!(
+        synced.hash.as_deref(),
+        Some(bd_hash::hash_bytes(b"v1 authentic").as_str()),
+        "synced hash must not advance to v2 on failed download"
+    );
+}
+
+#[tokio::test]
+async fn precondition_failed_during_download_defers_cleanly() {
+    let (_tmp, root, _drive, mut engine) = faulty_engine();
+    let id = engine.remote.inner.put_file(ROOT, "doc.txt", b"v1").unwrap();
+
+    // 1. Materialize path: 412 Precondition Failed defers cleanly instead of erroring.
+    engine.remote.fault = DownloadFault::PreconditionFailed;
+    let rep = engine.sync_once().await.unwrap();
+    assert_eq!(rep.downloaded, 0);
+    assert!(rep.deferred > 0);
+    assert!(!root.join("doc.txt").exists());
+
+    // Once the server version stabilizes, sync downloads it cleanly.
+    engine.remote.fault = DownloadFault::None;
+    let rep = engine.sync_once().await.unwrap();
+    assert_eq!(rep.downloaded, 1);
+    assert_eq!(std::fs::read(root.join("doc.txt")).unwrap(), b"v1");
+
+    // 2. resolve_both_present path: remote updates to v2, 412 defers cleanly and preserves v1.
+    engine.remote.inner.write(&id, b"v2").unwrap();
+    engine.remote.fault = DownloadFault::PreconditionFailed;
+    let rep = engine.sync_once().await.unwrap();
+    assert_eq!(rep.downloaded, 0);
+    assert!(rep.deferred > 0);
+    assert_eq!(std::fs::read(root.join("doc.txt")).unwrap(), b"v1");
+
+    engine.remote.fault = DownloadFault::None;
+    let rep = engine.sync_once().await.unwrap();
+    assert_eq!(rep.downloaded, 1);
+    assert_eq!(std::fs::read(root.join("doc.txt")).unwrap(), b"v2");
+}
+
+#[tokio::test]
+async fn download_without_remote_hash_persists_computed_receipt_hash() {
+    let (_tmp, root, drive, mut engine) = faulty_engine();
+    engine.remote.strip_delta_hashes = true;
+    let payload = b"omitted remote hash payload";
+    let id = engine.remote.inner.put_file(ROOT, "nohash.bin", payload).unwrap();
+
+    let rep = engine.sync_once().await.unwrap();
+    assert_eq!(rep.downloaded, 1);
+    assert_eq!(std::fs::read(root.join("nohash.bin")).unwrap(), payload);
+
+    let synced = engine.store.synced_by_remote(drive, &id).unwrap().unwrap();
+    let expected_hash = bd_hash::hash_bytes(payload);
+    assert_eq!(synced.hash.as_deref(), Some(expected_hash.as_str()));
+
+    let local = engine.store.local_get(synced.node_id).unwrap().unwrap();
+    assert_eq!(local.hash.as_deref(), Some(expected_hash.as_str()));
+
+    // Subsequent sync should be a no-op.
+    let rep2 = engine.sync_once().await.unwrap();
+    assert_eq!(rep2.downloaded, 0);
+    assert_eq!(rep2.uploaded, 0);
+}

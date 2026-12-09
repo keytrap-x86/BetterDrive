@@ -9,7 +9,7 @@ use std::path::Path;
 use async_trait::async_trait;
 use bd_model::{DeltaPage, RemoteChange, RemoteItem};
 
-use crate::{DeltaSource, GraphError, RemoteDrive, Result};
+use crate::{DeltaSource, DownloadExpectation, DownloadReceipt, GraphError, RemoteDrive, Result};
 
 #[derive(Clone)]
 struct Node {
@@ -345,10 +345,39 @@ impl DeltaSource for MemoryDrive {
 
 #[async_trait]
 impl RemoteDrive for MemoryDrive {
-    async fn download(&mut self, id: &str, dest: &Path) -> Result<()> {
-        let content = self.live(id)?.content.clone().ok_or(GraphError::NotFound)?;
+    async fn download(
+        &mut self,
+        id: &str,
+        dest: &Path,
+        expected: &DownloadExpectation,
+    ) -> Result<DownloadReceipt> {
+        let n = self.live(id)?;
+        if expected
+            .if_match
+            .as_deref()
+            .is_some_and(|m| !m.is_empty() && Self::etag(id, n.version) != m)
+        {
+            return Err(GraphError::PreconditionFailed);
+        }
+        let content = n.content.clone().ok_or(GraphError::NotFound)?;
+        let bytes = content.len() as u64;
+        if let Some(exp_size) = expected.size {
+            if bytes != exp_size {
+                return Err(GraphError::IntegrityMismatch(format!(
+                    "file size mismatch: expected {exp_size} bytes, received {bytes}"
+                )));
+            }
+        }
+        let quick_xor_hash = bd_hash::hash_bytes(&content);
+        if let Some(exp_hash) = expected.quick_xor_hash.as_deref().filter(|h| !h.is_empty()) {
+            if quick_xor_hash != exp_hash {
+                return Err(GraphError::IntegrityMismatch(format!(
+                    "quickXorHash mismatch: expected {exp_hash}, got {quick_xor_hash}"
+                )));
+            }
+        }
         std::fs::write(dest, content)?;
-        Ok(())
+        Ok(DownloadReceipt { bytes, quick_xor_hash })
     }
 
     async fn upload_new(&mut self, parent_id: &str, name: &str, src: &Path) -> Result<RemoteItem> {

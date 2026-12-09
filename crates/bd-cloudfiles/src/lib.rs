@@ -25,6 +25,8 @@ pub struct Entry {
     /// Changes when the content changes: a file whose version differs from
     /// the one seen before is downloaded again the next time it is read.
     pub version: String,
+    /// Expected `quickXorHash` from OneDrive for full-file download verification.
+    pub hash: Option<String>,
     /// True when the item is shared on OneDrive/SharePoint (renders the
     /// native Shared icon badge in Explorer / Finder).
     pub shared: bool,
@@ -329,6 +331,7 @@ mod tests {
             size: 1,
             modified: None,
             version: "v2".into(),
+            hash: None,
             shared: false,
             read_only: false,
             locked: false,
