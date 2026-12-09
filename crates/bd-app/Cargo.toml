@@ -20,6 +20,7 @@ mac-host = []
 [dependencies]
 bd-activity.workspace = true
 bd-ffi = { path = "../bd-ffi" }
+bd-model.workspace = true
 gpui-kit = "0.12"
 serde_json.workspace = true
 futures = "0.3"
@@ -36,7 +37,6 @@ libc = "0.2"
 [target.'cfg(windows)'.dependencies]
 bd-cloudfiles = { path = "../bd-cloudfiles" }
 bd-hash.workspace = true
-bd-model.workspace = true
 bd-mount = { path = "../bd-mount" }
 dirs = "5"
 tray-icon = "0.28"

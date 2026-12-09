@@ -3012,9 +3012,7 @@ impl AppState {
 
     /// Where an item of OneDrive is on this computer.
     pub fn local_path(&self, what: &str) -> Option<std::path::PathBuf> {
-        let mut path = self.host.folder_path()?;
-        path.extend(what.split('/').filter(|part| !part.is_empty()));
-        Some(path)
+        resolve_local_path(self.host.folder_path(), what)
     }
 
     /// Says what a file's menu did, for a few seconds.
@@ -3054,6 +3052,9 @@ impl AppState {
 
     /// Opens a file or a folder of the BetterDrive folder.
     pub fn open_item(&mut self, what: &str, cx: &mut Context<Self>) {
+        if !bd_model::names::is_safe_relative_path(what) {
+            return;
+        }
         if self.host.open_item(what) {
             return;
         }
@@ -3064,6 +3065,9 @@ impl AppState {
 
     /// Shows an item in the file manager.
     pub fn reveal_item(&mut self, what: &str, cx: &mut Context<Self>) {
+        if !bd_model::names::is_safe_relative_path(what) {
+            return;
+        }
         if self.host.reveal_item(what) {
             return;
         }
@@ -3638,14 +3642,50 @@ impl AppState {
     }
 }
 
+fn resolve_local_path(base: Option<std::path::PathBuf>, what: &str) -> Option<std::path::PathBuf> {
+    let base = base?;
+    bd_model::names::safe_join(&base, what)
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
         clean_reason_detail, format_migration_outcome, format_profile_folders, profile_folder_label,
-        should_stop_onedrive, DownloadEstimate, MigrationOutcome,
+        resolve_local_path, should_stop_onedrive, DownloadEstimate, MigrationOutcome,
     };
     use crate::host::MigrationReport;
     use rust_i18n::t;
+
+    #[test]
+    fn resolve_local_path_rejects_traversal_and_unsafe_segments() {
+        let root = std::path::PathBuf::from("/sync/root");
+        for bad in [
+            "..",
+            ".",
+            "../../canary.txt",
+            "..\\canary.txt",
+            "Documents/../secret.txt",
+            "Documents\\..\\secret.txt",
+            "C:canary.txt",
+            "Documents/C:canary.txt",
+            "Documents/file\0.txt",
+        ] {
+            assert_eq!(
+                resolve_local_path(Some(root.clone()), bad),
+                None,
+                "expected None for {bad:?}"
+            );
+        }
+        assert_eq!(resolve_local_path(None, "Documents/report.docx"), None);
+        assert_eq!(
+            resolve_local_path(Some(root.clone()), "Documents/report.docx"),
+            Some(root.join("Documents").join("report.docx"))
+        );
+        assert_eq!(
+            resolve_local_path(Some(root.clone()), ""),
+            Some(root)
+        );
+    }
 
     #[test]
     fn cleans_graph_html_and_json_error_details() {

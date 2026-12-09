@@ -357,7 +357,13 @@ impl Shared {
                 return Ok(found.clone());
             }
         }
-        let entries = self.source.children(folder_id).map_err(|_| Errno::EIO)?;
+        let entries: Vec<Entry> = self
+            .source
+            .children(folder_id)
+            .map_err(|_| Errno::EIO)?
+            .into_iter()
+            .filter(|e| bd_model::names::is_safe_filename(&e.name))
+            .collect();
         let listing = Arc::new(Listing {
             at: Instant::now(),
             by_name: entries.iter().enumerate().map(|(i, e)| (e.name.clone(), i)).collect(),
@@ -372,8 +378,11 @@ impl Shared {
         self.aside.join(encode(parent_id))
     }
 
-    fn local_path(&self, parent_id: &str, name: &str) -> PathBuf {
-        self.aside_dir(parent_id).join(name)
+    fn local_path(&self, parent_id: &str, name: &str) -> Result<PathBuf, Errno> {
+        if !bd_model::names::is_safe_filename(name) {
+            return Err(Errno::EINVAL);
+        }
+        Ok(self.aside_dir(parent_id).join(name))
     }
 
     fn locals(&self, parent_id: &str) -> Vec<(OsString, std::fs::Metadata)> {
@@ -390,7 +399,8 @@ impl Shared {
     /// What this name is in this folder. A file aside hides an item of the
     /// source with the same name: it is about to replace it.
     fn find(&self, parent_id: &str, name: &str) -> Result<Option<Found>, Errno> {
-        if let Ok(meta) = std::fs::metadata(self.local_path(parent_id, name)) {
+        let local = self.local_path(parent_id, name)?;
+        if let Ok(meta) = std::fs::metadata(local) {
             if meta.is_file() {
                 return Ok(Some(Found::Local(meta)));
             }
@@ -506,7 +516,7 @@ impl Shared {
         let node = self.node(ino)?;
         match &node.kind {
             Kind::Local { name } => {
-                let meta = std::fs::metadata(self.local_path(&node.parent_id, name)).map_err(Errno::from)?;
+                let meta = std::fs::metadata(self.local_path(&node.parent_id, name)?).map_err(Errno::from)?;
                 Ok(self.local_attr(ino.0, &meta))
             }
             Kind::Remote(entry) => {
@@ -580,7 +590,7 @@ impl Shared {
                 return Err(self.failed("create_file", name, &reason));
             }
         }
-        let path = self.local_path(&parent_id, name);
+        let path = self.local_path(&parent_id, name)?;
         std::fs::create_dir_all(self.aside_dir(&parent_id)).map_err(Errno::from)?;
         let file = File::options()
             .read(true)
@@ -598,7 +608,7 @@ impl Shared {
         let write = flags.acc_mode() != OpenAccMode::O_RDONLY;
         match node.kind {
             Kind::Local { name } => {
-                let path = self.local_path(&node.parent_id, &name);
+                let path = self.local_path(&node.parent_id, &name)?;
                 let mut open = lock(&self.local)?;
                 let file = File::options().read(true).write(write).open(&path).map_err(Errno::from)?;
                 let state = open.entry(path.clone()).or_default();
@@ -685,7 +695,7 @@ impl Shared {
             Found::Local(_) if folder => Err(Errno::ENOTDIR),
             Found::Local(_) => {
                 let mut open = lock(&self.local)?;
-                let path = self.local_path(&parent_id, name);
+                let path = self.local_path(&parent_id, name)?;
                 std::fs::remove_file(&path).map_err(Errno::from)?;
                 clear_created(&mut open, &path);
                 lock(&self.nodes)?.drop_key(&local_key(&parent_id, name));
@@ -726,7 +736,7 @@ impl Shared {
         match source {
             Found::Local(_) => {
                 let mut open = lock(&self.local)?;
-                let path = self.local_path(&from, name);
+                let path = self.local_path(&from, name)?;
                 let ino = lock(&self.nodes)?.known(&local_key(&from, name));
                 match target {
                     // A program saved through a temporary file: the file of
@@ -760,7 +770,7 @@ impl Shared {
                                 return Err(self.failed("create_file", new_name, &reason));
                             }
                         }
-                        let target_path = self.local_path(&to, new_name);
+                        let target_path = self.local_path(&to, new_name)?;
                         std::fs::create_dir_all(self.aside_dir(&to)).map_err(Errno::from)?;
                         std::fs::rename(&path, &target_path).map_err(Errno::from)?;
                         if path != target_path {
@@ -797,7 +807,7 @@ impl Shared {
                             return Err(self.failed("delete", name, &reason));
                         }
                         // The content of the moved file becomes a modification of the other one.
-                        let copy = self.local_path(&to, &format!(".{new_name}.betterdrive-move"));
+                        let copy = self.local_path(&to, &format!(".{new_name}.betterdrive-move"))?;
                         std::fs::create_dir_all(self.aside_dir(&to)).map_err(Errno::from)?;
                         let copied = (|| -> Result<(), Errno> {
                             let content = self.cache.get(&moved).map_err(errno)?;
@@ -843,9 +853,10 @@ impl Shared {
                         }
                         if matches!(other, Some(Found::Local(_))) {
                             let mut open = lock(&self.local)?;
-                            let target_path = self.local_path(&to, new_name);
-                            let _ = std::fs::remove_file(&target_path);
-                            clear_created(&mut open, &target_path);
+                            if let Ok(target_path) = self.local_path(&to, new_name) {
+                                let _ = std::fs::remove_file(&target_path);
+                                clear_created(&mut open, &target_path);
+                            }
                             lock(&self.nodes)?.drop_key(&local_key(&to, new_name));
                         }
                         if let Err(reason) = self.source.move_item(&moved.id, &to, new_name) {
@@ -875,7 +886,7 @@ impl Shared {
                 let _open = lock(&self.local)?;
                 let file = File::options()
                     .write(true)
-                    .open(self.local_path(&node.parent_id, &name))
+                    .open(self.local_path(&node.parent_id, &name)?)
                     .map_err(Errno::from)?;
                 file.set_len(size).map_err(Errno::from)
             }
@@ -991,6 +1002,11 @@ impl Shared {
             }
             Err((true, _)) => sent.waiting += 1,
             Err((false, reason)) => {
+                if !bd_model::names::is_safe_filename(&how.name) {
+                    self.source.refused("replace", &how.name, "unsafe filename");
+                    sent.refused += 1;
+                    return;
+                }
                 // Choose a free conflict name without holding the per-file mutex.
                 let mut name = conflict_name(&how.name, 1);
                 let mut n = 1u32;
@@ -1016,6 +1032,11 @@ impl Shared {
                     sent.waiting += 1;
                     return;
                 }
+                let Ok(aside_path) = self.local_path(&how.parent_id, &name) else {
+                    self.source.refused("replace", &how.name, "unsafe filename");
+                    sent.refused += 1;
+                    return;
+                };
                 let aside_ok = {
                     let Ok(mut guard) = content.lock() else { return };
                     if guard.dirty.as_ref() != Some(&how) {
@@ -1025,7 +1046,7 @@ impl Shared {
                         sent.waiting += 1;
                         return;
                     }
-                    guard.set_aside(&self.local_path(&how.parent_id, &name)).is_ok()
+                    guard.set_aside(&aside_path).is_ok()
                 };
                 if aside_ok {
                     self.cache.forget(&id);
@@ -1216,8 +1237,10 @@ impl Filesystem for Fs {
                     TimeOrNow::SpecificTime(when) => when,
                     TimeOrNow::Now => SystemTime::now(),
                 };
-                if let Ok(file) = File::options().write(true).open(s.local_path(&parent_id, &name)) {
-                    let _ = file.set_modified(when);
+                if let Ok(path) = s.local_path(&parent_id, &name) {
+                    if let Ok(file) = File::options().write(true).open(path) {
+                        let _ = file.set_modified(when);
+                    }
                 }
             }
             s.current_attr(ino)
@@ -1582,6 +1605,7 @@ mod tests {
             size: if is_folder { 0 } else { 128 },
             modified: Some(1_700_000_000),
             version: "v1".into(),
+            hash: None,
             shared: false,
             read_only: writable == Some(false),
             locked: false,
@@ -1713,5 +1737,68 @@ mod tests {
             Kind::Local { .. } => panic!("expected remote node after rename"),
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+
+    struct DummySource {
+        entries: Vec<Entry>,
+    }
+
+    impl Source for DummySource {
+        fn children(&self, _folder_id: &str) -> Result<Vec<Entry>, String> {
+            Ok(self.entries.clone())
+        }
+        fn read(&self, _file_id: &str, _offset: u64, _len: u64) -> Result<Vec<u8>, String> {
+            Ok(Vec::new())
+        }
+    }
+
+    fn make_traversal_entry(id: &str, name: &str) -> Entry {
+        Entry {
+            id: id.into(),
+            name: name.into(),
+            is_folder: false,
+            size: 10,
+            modified: None,
+            version: "v1".into(),
+            hash: None,
+            shared: false,
+            read_only: false,
+            locked: false,
+            can_add: true,
+            can_edit: true,
+            can_delete: true,
+            writable: Some(true),
+        }
+    }
+
+    #[test]
+    fn local_path_and_listing_reject_unsafe_names() {
+        let base = std::env::temp_dir().join(format!("bd-fuse-fs-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let source = Arc::new(DummySource {
+            entries: vec![
+                make_traversal_entry("ok", "safe.txt"),
+                make_traversal_entry("bad1", "../../canary.txt"),
+                make_traversal_entry("bad2", "..\\canary.txt"),
+                make_traversal_entry("bad3", "C:canary.txt"),
+                make_traversal_entry("bad4", ".."),
+            ],
+        });
+        let cache = Cache::open(&base.join("cache")).unwrap();
+        let shared = Shared::new(source, "root-id", cache, base.join("aside"));
+
+        for bad in ["", ".", "..", "../../canary.txt", "..\\canary.txt", "C:canary.txt", "a/b"] {
+            assert_eq!(shared.local_path("root-id", bad), Err(Errno::EINVAL), "bad: {bad:?}");
+            assert!(matches!(shared.find("root-id", bad), Err(Errno::EINVAL)), "find bad: {bad:?}");
+        }
+        let ok_path = shared.local_path("root-id", "safe.txt").unwrap();
+        assert!(ok_path.starts_with(shared.aside_dir("root-id")));
+
+        let listing = shared.listing("root-id").unwrap();
+        let names: Vec<&str> = listing.entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, vec!["safe.txt"]);
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
