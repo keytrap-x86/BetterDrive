@@ -109,6 +109,127 @@ async fn download_follows_the_redirect_and_writes_the_file() {
 }
 
 #[tokio::test]
+async fn download_handles_empty_file_and_multi_mib_payload() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/me/drive/items/EMPTY/content"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(Vec::<u8>::new()))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    // 3 MiB + 12,345 bytes: exceeds the 256 KiB BufWriter capacity and leaves
+    // an unaligned tail that must be flushed before returning.
+    let large_len = 3 * 1024 * 1024 + 12_345;
+    let large_payload: Vec<u8> = (0..large_len).map(|i| ((i * 31 + 17) % 251) as u8).collect();
+    Mock::given(method("GET"))
+        .and(path("/me/drive/items/LARGE/content"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(large_payload.clone()))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = client(&server);
+
+    let empty_dest = dir.path().join("empty.bin");
+    c.download("EMPTY", &empty_dest).await.unwrap();
+    assert_eq!(std::fs::read(&empty_dest).unwrap(), Vec::<u8>::new());
+
+    let large_dest = dir.path().join("large.bin");
+    c.download("LARGE", &large_dest).await.unwrap();
+    assert_eq!(std::fs::read(&large_dest).unwrap(), large_payload);
+}
+
+#[tokio::test]
+async fn download_removes_partial_file_before_retrying_interrupted_stream() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let dir = tempfile::tempdir().unwrap();
+    let dest = dir.path().join("retried.bin");
+    let dest_for_server = dest.clone();
+
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let attempts_for_server = Arc::clone(&attempts);
+    let partial_removed_before_retry = Arc::new(AtomicBool::new(false));
+    let removed_for_server = Arc::clone(&partial_removed_before_retry);
+
+    let final_body = b"recovered-complete-payload".to_vec();
+    let final_body_for_server = final_body.clone();
+
+    let server_task = tokio::spawn(async move {
+        for _ in 0..2 {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut req_buf = [0u8; 4096];
+            let _ = stream.read(&mut req_buf).await.unwrap();
+
+            let attempt = attempts_for_server.fetch_add(1, Ordering::SeqCst) + 1;
+            if attempt == 1 {
+                // Advertise 400 KiB, send 300 KiB (> 256 KiB buffer so partial bytes
+                // hit disk), then close the connection mid-stream.
+                let headers = "HTTP/1.1 200 OK\r\nContent-Length: 400000\r\nConnection: close\r\n\r\n";
+                stream.write_all(headers.as_bytes()).await.unwrap();
+                stream.write_all(&vec![0xCCu8; 300_000]).await.unwrap();
+                stream.flush().await.unwrap();
+                drop(stream);
+            } else {
+                // Before sending the retry response, the partial file from attempt 1
+                // must already have been removed.
+                removed_for_server.store(!dest_for_server.exists(), Ordering::SeqCst);
+                let headers = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    final_body_for_server.len()
+                );
+                stream.write_all(headers.as_bytes()).await.unwrap();
+                stream.write_all(&final_body_for_server).await.unwrap();
+                stream.flush().await.unwrap();
+            }
+        }
+    });
+
+    let mut c = GraphClient::with_base(Arc::new(StaticToken("jeton".into())), &format!("http://{addr}")).unwrap();
+    c.download("RETRY1", &dest).await.unwrap();
+    server_task.await.unwrap();
+
+    assert_eq!(attempts.load(Ordering::SeqCst), 2);
+    assert!(
+        partial_removed_before_retry.load(Ordering::SeqCst),
+        "partial file must be removed before the retry request is issued"
+    );
+    assert_eq!(std::fs::read(&dest).unwrap(), final_body);
+}
+
+#[test]
+fn download_uses_bufwriter_and_avoids_per_file_sync_all() {
+    let src = include_str!("../src/http.rs");
+    let start = src
+        .find("async fn download(")
+        .expect("GraphClient::download not found in http.rs");
+    let end = src[start..]
+        .find("async fn upload_new(")
+        .expect("upload_new not found after download in http.rs");
+    let download_fn = &src[start..start + end];
+
+    assert!(
+        download_fn.contains("BufWriter::with_capacity(DOWNLOAD_WRITE_BUFFER_BYTES"),
+        "GraphClient::download must buffer writes using BufWriter::with_capacity(DOWNLOAD_WRITE_BUFFER_BYTES, ...)"
+    );
+    assert!(
+        download_fn.contains("writer.flush().await"),
+        "GraphClient::download must flush the BufWriter before returning"
+    );
+    assert!(
+        !download_fn.contains("sync_all") && !download_fn.contains("sync_data"),
+        "GraphClient::download must not call per-file sync_all or sync_data"
+    );
+}
+
+#[tokio::test]
 async fn small_upload_refuses_to_overwrite_and_reports_name_conflicts() {
     let server = MockServer::start().await;
     Mock::given(method("PUT"))

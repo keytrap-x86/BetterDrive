@@ -10,7 +10,7 @@ use serde::Deserialize;
 use std::path::Path;
 
 use bd_model::RemoteItem;
-use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt, BufWriter};
 
 use crate::limits::{self, Direction};
 use crate::wire::{parse_delta_page, parse_item};
@@ -20,6 +20,8 @@ use crate::{DeltaSource, GraphError, RemoteDrive, Result};
 const SIMPLE_UPLOAD_MAX: u64 = 4 * 1024 * 1024;
 /// Chunk size: 10 MiB, a multiple of 320 KiB as Graph requires.
 const CHUNK_SIZE: usize = 10 * 1024 * 1024;
+/// Write buffer size for streaming downloaded HTTP chunks to disk.
+const DOWNLOAD_WRITE_BUFFER_BYTES: usize = 256 * 1024;
 
 pub const GRAPH_BASE: &str = "https://graph.microsoft.com/v1.0";
 
@@ -765,22 +767,29 @@ impl RemoteDrive for GraphClient {
         let mut backoff = Duration::from_secs(2);
         for attempt in 1..=MAX_ATTEMPTS {
             let mut resp = self.send(true, || self.http.get(&url)).await?;
-            let mut file = tokio::fs::File::create(dest).await?;
+            let file = tokio::fs::File::create(dest).await?;
+            let mut writer = BufWriter::with_capacity(DOWNLOAD_WRITE_BUFFER_BYTES, file);
             let write_res: Result<()> = async {
                 while let Some(chunk) = resp.chunk().await? {
-                    file.write_all(&chunk).await?;
+                    writer.write_all(&chunk).await?;
                     limits::pace(Direction::Download, chunk.len() as u64).await;
                 }
-                file.sync_all().await?;
+                writer.flush().await?;
                 Ok(())
             }
             .await;
             match write_res {
                 Ok(()) => return Ok(()),
                 Err(e) => {
-                    drop(file);
+                    drop(writer);
                     let _ = tokio::fs::remove_file(dest).await;
-                    let retryable = matches!(&e, GraphError::Http(err) if err.is_body() || err.is_timeout());
+                    let retryable = matches!(&e, GraphError::Http(err) if {
+                        let is_body_or_timeout = |r: &reqwest::Error| r.is_body() || r.is_timeout();
+                        is_body_or_timeout(err)
+                            || std::error::Error::source(err)
+                                .and_then(|s| s.downcast_ref::<reqwest::Error>())
+                                .is_some_and(is_body_or_timeout)
+                    });
                     if retryable && attempt < MAX_ATTEMPTS {
                         tracing::warn!(attempt, error = %e, "download interrupted, retrying");
                         bd_activity::waiting(bd_activity::Wait::Network, backoff);
