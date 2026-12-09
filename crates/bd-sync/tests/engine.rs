@@ -17,12 +17,21 @@ struct Harness {
     _tmp: tempfile::TempDir,
     root: PathBuf,
     trash: PathBuf,
+    drive: i64,
     engine: Engine<MemoryDrive>,
     clock: u64,
 }
 
 impl Harness {
     fn new() -> Self {
+        Self::with_remote(MemoryDrive::new().page_size(7))
+    }
+
+    fn without_hashes() -> Self {
+        Self::with_remote(MemoryDrive::new().page_size(7).without_hashes())
+    }
+
+    fn with_remote(remote: MemoryDrive) -> Self {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().join("OneDrive");
         let trash = tmp.path().join("trash");
@@ -32,11 +41,12 @@ impl Harness {
             .upsert_account(AccountKind::Personal, None, "test@example.invalid")
             .unwrap();
         let drive = store.upsert_drive(acc, "drive").unwrap();
-        let engine = Engine::new(store, MemoryDrive::new().page_size(7), drive, &root, &trash, "PC");
+        let engine = Engine::new(store, remote, drive, &root, &trash, "PC");
         Self {
             _tmp: tmp,
             root,
             trash,
+            drive,
             engine,
             clock: 0,
         }
@@ -1033,4 +1043,165 @@ async fn big_flat_folder_preview_timing() {
     let t = std::time::Instant::now();
     h.sync().await;
     eprintln!("synchro (adoption) : {:.2} s", t.elapsed().as_secs_f64());
+}
+
+// ----- Accounts where Microsoft Graph omits quickXorHash (SharePoint / OneDrive for Business) -----
+
+#[tokio::test]
+async fn hashless_download_populates_local_and_synced_hashes_but_not_folders() {
+    let mut h = Harness::without_hashes();
+    let docs = h.remote().put_folder(ROOT, "Docs").unwrap();
+    let note = h.remote().put_file(&docs, "note.txt", b"hello sharepoint").unwrap();
+
+    let r = h.sync().await;
+    assert_eq!((r.downloaded, r.folders_created_local), (1, 1));
+    h.assert_same();
+
+    let expected = Some(bd_hash::hash_bytes(b"hello sharepoint"));
+    assert_eq!(h.engine.store.remote_get(h.drive, &note).unwrap().unwrap().hash, None);
+
+    let file_synced = h.engine.store.synced_by_remote(h.drive, &note).unwrap().unwrap();
+    let file_local = h.engine.store.local_get(file_synced.node_id).unwrap().unwrap();
+    assert_eq!(file_synced.hash, expected);
+    assert_eq!(file_local.hash, expected);
+
+    let folder_synced = h.engine.store.synced_by_remote(h.drive, &docs).unwrap().unwrap();
+    let folder_local = h.engine.store.local_get(folder_synced.node_id).unwrap().unwrap();
+    assert_eq!(folder_synced.hash, None);
+    assert_eq!(folder_local.hash, None);
+}
+
+#[tokio::test]
+async fn hashless_remote_deletion_trashes_local_file_without_resurrection() {
+    let mut h = Harness::without_hashes();
+    let a = h.remote().put_file(ROOT, "a.txt", b"v1").unwrap();
+    h.sync().await;
+
+    h.remote().remove(&a).unwrap();
+    h.remote().log.clear();
+    let r = h.sync().await;
+
+    assert_eq!(r.deleted_local, 1);
+    assert_eq!(r.uploaded, 0);
+    assert!(h.remote().log.is_empty(), "unexpected remote writes: {:?}", h.remote().log);
+    h.assert_same();
+    assert!(
+        h.trash_contents().contains(b"v1".as_slice()),
+        "deleted file must be moved to local trash"
+    );
+}
+
+#[tokio::test]
+async fn hashless_remote_edit_updates_in_place_without_conflict_copies() {
+    let mut h = Harness::without_hashes();
+    let report = h.remote().put_file(ROOT, "report.txt", b"v1").unwrap();
+    h.sync().await;
+
+    h.remote().write(&report, b"v2 updated").unwrap();
+    h.remote().log.clear();
+    let r = h.sync().await;
+
+    assert_eq!((r.downloaded, r.uploaded, r.conflicts), (1, 0, 0));
+    assert!(h.remote().log.is_empty(), "unexpected remote writes: {:?}", h.remote().log);
+    h.assert_same();
+    let tree = h.local_tree();
+    assert_eq!(tree.len(), 1, "no conflict copy should be created: {:?}", keys(&tree));
+    assert_eq!(tree["report.txt"].as_deref(), Some(&b"v2 updated"[..]));
+
+    let expected = Some(bd_hash::hash_bytes(b"v2 updated"));
+    let synced = h.engine.store.synced_by_remote(h.drive, &report).unwrap().unwrap();
+    let local = h.engine.store.local_get(synced.node_id).unwrap().unwrap();
+    assert_eq!(synced.hash, expected);
+    assert_eq!(local.hash, expected);
+}
+
+#[tokio::test]
+async fn hashless_metadata_etag_update_does_not_upload_replace() {
+    let mut h = Harness::without_hashes();
+    let meta = h.remote().put_file(ROOT, "meta.txt", b"unchanged content").unwrap();
+    h.sync().await;
+
+    h.remote().bump_etag(&meta).unwrap();
+    h.remote().log.clear();
+    let r = h.sync().await;
+
+    assert_eq!((r.uploaded, r.conflicts), (0, 0));
+    assert!(
+        h.remote().log.is_empty(),
+        "metadata eTag update must not trigger upload_replace: {:?}",
+        h.remote().log
+    );
+    h.assert_same();
+    let synced = h.engine.store.synced_by_remote(h.drive, &meta).unwrap().unwrap();
+    assert_eq!(synced.hash, Some(bd_hash::hash_bytes(b"unchanged content")));
+}
+
+#[tokio::test]
+async fn hashless_local_move_does_not_upload_replace() {
+    let mut h = Harness::without_hashes();
+    let docs = h.remote().put_folder(ROOT, "Docs").unwrap();
+    h.remote().put_file(&docs, "a.txt", b"payload").unwrap();
+    h.sync().await;
+
+    std::fs::rename(h.root.join("Docs/a.txt"), h.root.join("Docs/b.txt")).unwrap();
+    h.remote().log.clear();
+    let r = h.sync().await;
+
+    assert_eq!((r.moved_remote, r.uploaded, r.conflicts), (1, 0, 0));
+    assert_eq!(
+        h.remote().log,
+        vec!["move b.txt"],
+        "local move must not trigger upload_replace"
+    );
+    h.assert_same();
+}
+
+#[tokio::test]
+async fn hashless_legacy_null_baseline_recovers_and_backfills_without_false_edits() {
+    let mut h = Harness::without_hashes();
+    let keep = h.remote().put_file(ROOT, "keep.txt", b"keep").unwrap();
+    let del = h.remote().put_file(ROOT, "del.txt", b"del").unwrap();
+    let edit = h.remote().put_file(ROOT, "edit.txt", b"old").unwrap();
+    let local_mod = h.remote().put_file(ROOT, "local_mod.txt", b"orig").unwrap();
+    h.sync().await;
+
+    // Simulate legacy rows from before local hash baselines were persisted on download.
+    for id in [&keep, &del, &edit, &local_mod] {
+        let mut s = h.engine.store.synced_by_remote(h.drive, id).unwrap().unwrap();
+        let l = h.engine.store.local_get(s.node_id).unwrap().unwrap();
+        s.hash = None;
+        h.engine.store.synced_put(h.drive, &s).unwrap();
+        h.engine
+            .store
+            .local_set_stat(l.node_id, l.size, l.mtime_ns, l.file_id, None)
+            .unwrap();
+    }
+
+    // 1. Untouched file forced through reconciliation backfills synced.hash and local_nodes.hash.
+    let keep_node = h.engine.store.synced_by_remote(h.drive, &keep).unwrap().unwrap().node_id;
+    h.engine.store.local_set_dirty(keep_node, true).unwrap();
+    // 2. Remote delete of untouched legacy file trashes locally instead of resurrecting.
+    h.remote().remove(&del).unwrap();
+    // 3. Remote edit of untouched legacy file downloads cleanly without conflict copy.
+    h.remote().write(&edit, b"new").unwrap();
+    // 4. Real local edit on a legacy row is still detected via (size, mtime_ns) and uploaded.
+    h.write_local("local_mod.txt", b"modified locally");
+
+    h.remote().log.clear();
+    let r = h.sync().await;
+
+    assert_eq!((r.deleted_local, r.downloaded, r.uploaded, r.conflicts), (1, 1, 1, 0));
+    assert_eq!(h.remote().log, vec!["replace local_mod.txt"]);
+    h.assert_same();
+    assert!(h.trash_contents().contains(b"del".as_slice()));
+
+    let keep_synced = h.engine.store.synced_by_remote(h.drive, &keep).unwrap().unwrap();
+    let keep_local = h.engine.store.local_get(keep_synced.node_id).unwrap().unwrap();
+    let expected_keep = Some(bd_hash::hash_bytes(b"keep"));
+    assert_eq!(keep_synced.hash, expected_keep);
+    assert_eq!(keep_local.hash, expected_keep);
+
+    let tree = h.local_tree();
+    assert_eq!(tree["edit.txt"].as_deref(), Some(&b"new"[..]));
+    assert_eq!(tree["local_mod.txt"].as_deref(), Some(&b"modified locally"[..]));
 }
