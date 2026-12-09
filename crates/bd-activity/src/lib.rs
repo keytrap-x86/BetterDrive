@@ -11,7 +11,7 @@ use std::collections::VecDeque;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{LazyLock, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -27,6 +27,8 @@ const LOG_MAX: usize = 500;
 /// A download with no read for this long is over: the program that opened
 /// the file has what it wanted.
 const DOWNLOAD_IDLE: Duration = Duration::from_secs(3);
+/// Maximum queued append events retained when disk I/O is stalled.
+const MAX_QUEUED_APPENDS: usize = 4096;
 
 /// Severity of a live log line shown in the Logs panel.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -293,18 +295,319 @@ struct State {
     tasks: Vec<Task>,
     waiting: Option<(Wait, Instant)>,
     recent: VecDeque<Past>,
-    journal: Option<PathBuf>,
-    /// Size of the journal when it was last read: another process may add to it.
-    seen: u64,
-    /// Lines appended since the last compaction or reload, so single-process
-    /// runs also compact the journal instead of growing unboundedly.
-    appended_since_compact: usize,
+    /// Monotonic counter incremented on every in-memory `record` or `clear`.
+    /// Prevents background `reload`/`compact_locked` from clobbering newer
+    /// in-memory `recent` updates that have not yet been persisted to disk.
+    recent_seq: u64,
 }
 
 static STATE: LazyLock<Mutex<State>> = LazyLock::new(|| Mutex::new(State::default()));
 
 fn state() -> MutexGuard<'static, State> {
     STATE.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+enum JournalCmd {
+    Open(PathBuf),
+    Append { seq: u64, past: Past },
+    Clear { seq: u64 },
+}
+
+#[derive(Default)]
+struct WorkerQueue {
+    cmds: VecDeque<JournalCmd>,
+    queued_appends: usize,
+    reload_requested: u64,
+    reload_completed: u64,
+    flush_requested: u64,
+    flush_completed: u64,
+}
+
+struct WorkerShared {
+    queue: Mutex<WorkerQueue>,
+    cvar: Condvar,
+}
+
+struct JournalWorker {
+    shared: Arc<WorkerShared>,
+}
+
+static WORKER: LazyLock<JournalWorker> = LazyLock::new(JournalWorker::spawn);
+
+fn worker() -> &'static JournalWorker {
+    &WORKER
+}
+
+impl JournalWorker {
+    fn spawn() -> Self {
+        let shared = Arc::new(WorkerShared {
+            queue: Mutex::new(WorkerQueue::default()),
+            cvar: Condvar::new(),
+        });
+        let bg = Arc::clone(&shared);
+        std::thread::Builder::new()
+            .name("bd-activity-journal".into())
+            .spawn(move || run_journal_worker(bg))
+            .expect("spawn bd-activity journal worker");
+        Self { shared }
+    }
+
+    fn enqueue_append(&self, seq: u64, past: Past) {
+        let mut q = self.shared.queue.lock().unwrap_or_else(|p| p.into_inner());
+        if q.queued_appends >= MAX_QUEUED_APPENDS {
+            if let Some(pos) = q.cmds.iter().position(|c| matches!(c, JournalCmd::Append { .. })) {
+                q.cmds.remove(pos);
+                q.queued_appends -= 1;
+            }
+        }
+        q.cmds.push_back(JournalCmd::Append { seq, past });
+        q.queued_appends += 1;
+        self.shared.cvar.notify_one();
+    }
+
+    fn enqueue_clear(&self, seq: u64) {
+        let mut q = self.shared.queue.lock().unwrap_or_else(|p| p.into_inner());
+        while matches!(q.cmds.back(), Some(JournalCmd::Append { .. })) {
+            q.cmds.pop_back();
+            q.queued_appends = q.queued_appends.saturating_sub(1);
+        }
+        q.cmds.push_back(JournalCmd::Clear { seq });
+        self.shared.cvar.notify_one();
+    }
+
+    fn open(&self, path: PathBuf) {
+        let mut q = self.shared.queue.lock().unwrap_or_else(|p| p.into_inner());
+        q.cmds.push_back(JournalCmd::Open(path));
+        q.flush_requested += 1;
+        let target = q.flush_requested;
+        self.shared.cvar.notify_one();
+        while q.flush_completed < target {
+            q = self.shared.cvar.wait(q).unwrap_or_else(|p| p.into_inner());
+        }
+    }
+
+    fn reload(&self) {
+        let mut q = self.shared.queue.lock().unwrap_or_else(|p| p.into_inner());
+        q.reload_requested += 1;
+        let target = q.reload_requested;
+        self.shared.cvar.notify_one();
+        while q.reload_completed < target {
+            q = self.shared.cvar.wait(q).unwrap_or_else(|p| p.into_inner());
+        }
+    }
+
+    fn flush(&self) {
+        let mut q = self.shared.queue.lock().unwrap_or_else(|p| p.into_inner());
+        q.flush_requested += 1;
+        let target = q.flush_requested;
+        self.shared.cvar.notify_one();
+        while q.flush_completed < target {
+            q = self.shared.cvar.wait(q).unwrap_or_else(|p| p.into_inner());
+        }
+    }
+}
+
+#[derive(Default)]
+struct WorkerState {
+    journal: Option<PathBuf>,
+    /// Size of the journal when it was last read: another process may add to it.
+    seen: u64,
+    /// Lines appended since the last compaction or reload, so single-process
+    /// runs also compact the journal instead of growing unboundedly.
+    appended_since_compact: usize,
+    /// Highest `State::recent_seq` persisted to disk by this worker.
+    last_persisted_seq: u64,
+}
+
+fn run_journal_worker(shared: Arc<WorkerShared>) {
+    let mut worker = WorkerState::default();
+    let mut last_reload_seen = 0u64;
+    loop {
+        let (mut batch, reload_target, flush_target) = {
+            let mut q = shared.queue.lock().unwrap_or_else(|p| p.into_inner());
+            while q.cmds.is_empty()
+                && q.reload_requested <= last_reload_seen
+                && q.flush_requested <= q.flush_completed
+            {
+                q = shared.cvar.wait(q).unwrap_or_else(|p| p.into_inner());
+            }
+            let batch = std::mem::take(&mut q.cmds);
+            q.queued_appends = 0;
+            (batch, q.reload_requested, q.flush_requested)
+        };
+
+        let mut pending_appends: Vec<(u64, Past)> = Vec::new();
+        while let Some(cmd) = batch.pop_front() {
+            match cmd {
+                JournalCmd::Append { seq, past } => {
+                    pending_appends.push((seq, past));
+                }
+                JournalCmd::Open(path) => {
+                    if !pending_appends.is_empty() {
+                        worker.append_batch(&mut pending_appends);
+                    }
+                    worker.handle_open(path);
+                }
+                JournalCmd::Clear { seq } => {
+                    if !pending_appends.is_empty() {
+                        worker.append_batch(&mut pending_appends);
+                    }
+                    worker.handle_clear(seq);
+                }
+            }
+        }
+        if !pending_appends.is_empty() {
+            worker.append_batch(&mut pending_appends);
+        }
+
+        if reload_target > last_reload_seen {
+            worker.reload();
+            last_reload_seen = reload_target;
+        }
+
+        if reload_target > 0 || flush_target > 0 {
+            let mut q = shared.queue.lock().unwrap_or_else(|p| p.into_inner());
+            if reload_target > q.reload_completed {
+                q.reload_completed = reload_target;
+            }
+            if flush_target > q.flush_completed {
+                q.flush_completed = flush_target;
+            }
+            shared.cvar.notify_all();
+        }
+    }
+}
+
+impl WorkerState {
+    fn apply_recent_if_current(&self, recent: VecDeque<Past>) {
+        let mut st = state();
+        if st.recent_seq == self.last_persisted_seq {
+            st.recent = recent;
+        }
+    }
+
+    fn handle_open(&mut self, path: PathBuf) {
+        if self.journal.as_ref() != Some(&path) {
+            self.journal = Some(path);
+            self.seen = u64::MAX;
+            self.appended_since_compact = 0;
+            self.reload();
+        }
+    }
+
+    fn handle_clear(&mut self, seq: u64) {
+        if let Some(path) = self.journal.clone() {
+            let _lock = lock_journal(&path);
+            let _ = write_atomic(&path, b"");
+            self.seen = 0;
+            self.appended_since_compact = 0;
+        }
+        self.last_persisted_seq = seq;
+    }
+
+    fn append_batch(&mut self, batch: &mut Vec<(u64, Past)>) {
+        let Some(&(last_seq, _)) = batch.last() else {
+            return;
+        };
+        if let Some(path) = self.journal.clone() {
+            if let Some(parent) = path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let mut buf = String::new();
+            let mut written = 0usize;
+            for (_, past) in batch.drain(..) {
+                if let Ok(line) = serde_json::to_string(&past) {
+                    buf.push_str(&line);
+                    buf.push('\n');
+                    written += 1;
+                }
+            }
+            if written > 0 {
+                let _lock = lock_journal(&path);
+                if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+                    let _ = file.write_all(buf.as_bytes());
+                    // Our own lines are not read back.
+                    self.seen = file.metadata().map_or(self.seen, |m| m.len());
+                    self.appended_since_compact += written;
+                }
+                self.last_persisted_seq = last_seq;
+                if self.appended_since_compact >= JOURNAL_MAX {
+                    let compacted = self.compact_locked(&path);
+                    drop(_lock);
+                    if let Some(recent) = compacted {
+                        self.apply_recent_if_current(recent);
+                    }
+                }
+                return;
+            }
+        } else {
+            batch.clear();
+        }
+        self.last_persisted_seq = last_seq;
+    }
+
+    /// Re-reads the on-disk journal under `_lock` before compacting so events
+    /// written by other processes are never lost during compaction.
+    fn compact_locked(&mut self, path: &Path) -> Option<VecDeque<Past>> {
+        let text = std::fs::read_to_string(path).ok()?;
+        let lines: Vec<&str> = text.lines().collect();
+        let kept = &lines[lines.len().saturating_sub(RECENT)..];
+        let mut cut = kept.join("\n");
+        if !cut.is_empty() {
+            cut.push('\n');
+        }
+        if write_atomic(path, cut.as_bytes()).is_ok() {
+            let recent = kept
+                .iter()
+                .rev()
+                .filter_map(|line| serde_json::from_str(line).ok())
+                .collect();
+            self.seen = std::fs::metadata(path).map_or(0, |m| m.len());
+            self.appended_since_compact = 0;
+            return Some(recent);
+        }
+        None
+    }
+
+    /// Reads the journal again when another process added to it.
+    fn reload(&mut self) {
+        let Some(path) = self.journal.clone() else { return };
+        let meta = match std::fs::metadata(&path) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if self.seen != 0 {
+                    self.seen = 0;
+                    self.appended_since_compact = 0;
+                    self.apply_recent_if_current(VecDeque::new());
+                }
+                return;
+            }
+            Err(_) => return,
+        };
+        let len = meta.len();
+        if len == self.seen {
+            return;
+        }
+        let _lock = lock_journal(&path);
+        // Keep existing `recent` intact on transient read error (e.g. concurrent atomic rename).
+        let Ok(text) = std::fs::read_to_string(&path) else { return };
+        self.seen = std::fs::metadata(&path).map_or(len, |m| m.len());
+        let lines: Vec<&str> = text.lines().collect();
+        let kept = &lines[lines.len().saturating_sub(RECENT)..];
+        let mut recent: VecDeque<Past> = kept
+            .iter()
+            .rev()
+            .filter_map(|line| serde_json::from_str(line).ok())
+            .collect();
+        self.appended_since_compact = lines.len().saturating_sub(RECENT);
+        if lines.len() > JOURNAL_MAX {
+            if let Some(compacted) = self.compact_locked(&path) {
+                recent = compacted;
+            }
+        }
+        drop(_lock);
+        self.apply_recent_if_current(recent);
+    }
 }
 
 fn write_atomic(path: &Path, content: &[u8]) -> std::io::Result<()> {
@@ -323,7 +626,12 @@ fn write_atomic(path: &Path, content: &[u8]) -> std::io::Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
+static JOURNAL_LOCKS: AtomicU64 = AtomicU64::new(0);
+
 fn lock_journal(path: &Path) -> Option<std::fs::File> {
+    #[cfg(test)]
+    JOURNAL_LOCKS.fetch_add(1, Ordering::Relaxed);
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
@@ -361,87 +669,11 @@ impl State {
             return;
         }
         mirror_past_to_log(&past);
-        if let Some(path) = self.journal.clone() {
-            if let Some(parent) = path.parent() {
-                let _ = std::fs::create_dir_all(parent);
-            }
-            let _lock = lock_journal(&path);
-            if let Ok(line) = serde_json::to_string(&past) {
-                if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
-                    let _ = writeln!(file, "{line}");
-                    // Our own line is not read back.
-                    self.seen = file.metadata().map_or(self.seen, |m| m.len());
-                    self.appended_since_compact += 1;
-                }
-            }
-            self.recent.push_front(past);
-            self.recent.truncate(RECENT);
-            if self.appended_since_compact >= JOURNAL_MAX {
-                self.compact_locked(&path);
-            }
-            return;
-        }
-        self.recent.push_front(past);
+        self.recent_seq += 1;
+        let seq = self.recent_seq;
+        self.recent.push_front(past.clone());
         self.recent.truncate(RECENT);
-    }
-
-    /// Re-reads the on-disk journal under `_lock` before compacting so events
-    /// written by other processes are never lost during compaction.
-    fn compact_locked(&mut self, path: &Path) {
-        let Ok(text) = std::fs::read_to_string(path) else {
-            return;
-        };
-        let lines: Vec<&str> = text.lines().collect();
-        let kept = &lines[lines.len().saturating_sub(RECENT)..];
-        let mut cut = kept.join("\n");
-        if !cut.is_empty() {
-            cut.push('\n');
-        }
-        if write_atomic(path, cut.as_bytes()).is_ok() {
-            self.recent = kept
-                .iter()
-                .rev()
-                .filter_map(|line| serde_json::from_str(line).ok())
-                .collect();
-            self.seen = std::fs::metadata(path).map_or(0, |m| m.len());
-            self.appended_since_compact = 0;
-        }
-    }
-
-    /// Reads the journal again when another process added to it.
-    fn reload(&mut self) {
-        let Some(path) = self.journal.clone() else { return };
-        let meta = match std::fs::metadata(&path) {
-            Ok(m) => m,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                if self.seen != 0 {
-                    self.recent.clear();
-                    self.seen = 0;
-                    self.appended_since_compact = 0;
-                }
-                return;
-            }
-            Err(_) => return,
-        };
-        let len = meta.len();
-        if len == self.seen {
-            return;
-        }
-        let _lock = lock_journal(&path);
-        // Keep existing `recent` intact on transient read error (e.g. concurrent atomic rename).
-        let Ok(text) = std::fs::read_to_string(&path) else { return };
-        self.seen = std::fs::metadata(&path).map_or(len, |m| m.len());
-        let lines: Vec<&str> = text.lines().collect();
-        let kept = &lines[lines.len().saturating_sub(RECENT)..];
-        self.recent = kept
-            .iter()
-            .rev()
-            .filter_map(|line| serde_json::from_str(line).ok())
-            .collect();
-        self.appended_since_compact = lines.len().saturating_sub(RECENT);
-        if lines.len() > JOURNAL_MAX {
-            self.compact_locked(&path);
-        }
+        worker().enqueue_append(seq, past);
     }
 
     /// Downloads nobody reads any more are over.
@@ -473,13 +705,13 @@ impl State {
 
 /// Keeps the journal in `data_dir` from now on, and reads what it holds.
 pub fn open(data_dir: &Path) {
-    let mut state = state();
     let path = data_dir.join(JOURNAL_FILE);
-    if state.journal.as_ref() != Some(&path) {
-        state.journal = Some(path);
-        state.seen = u64::MAX;
-        state.reload();
-    }
+    worker().open(path);
+}
+
+/// Waits for the background journal writer to finish all pending writes, clears, and opens.
+pub fn flush() {
+    worker().flush();
 }
 
 /// Something in progress, until [`Doing::done`], [`Doing::failed`] or drop
@@ -727,9 +959,12 @@ pub fn waiting(why: Wait, wait: Duration) {
 
 /// What is going on now and what happened lately.
 pub fn snapshot() -> Snapshot {
-    let mut state = state();
-    state.settle();
-    state.reload();
+    {
+        let mut state = state();
+        state.settle();
+    }
+    worker().reload();
+    let state = state();
     let now_inst = Instant::now();
     Snapshot {
         running: state
@@ -784,21 +1019,29 @@ pub fn live_snapshot() -> Snapshot {
 pub fn clear() {
     let mut state = state();
     state.recent.clear();
-    state.appended_since_compact = 0;
-    if let Some(path) = &state.journal {
-        let _lock = lock_journal(path);
-        let _ = write_atomic(path, b"");
-        state.seen = 0;
-    }
+    state.recent_seq += 1;
+    let seq = state.recent_seq;
+    worker().enqueue_clear(seq);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    // One test: the state is shared by the whole process.
+    static TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    fn reset_in_memory_state() {
+        let mut st = state();
+        st.tasks.clear();
+        st.waiting = None;
+        st.recent.clear();
+    }
+
     #[test]
     fn what_runs_is_shown_and_what_is_over_is_kept() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        reset_in_memory_state();
+
         let dir = tempfile::tempdir().unwrap();
         open(dir.path());
         assert!(snapshot().recent.is_empty());
@@ -852,6 +1095,9 @@ mod tests {
             ("b", "a")
         );
 
+        // Wait for background writer before directly reading/modifying the journal file on disk.
+        flush();
+
         // Another process adds a line: it is seen. A restart reads the journal.
         let line = serde_json::to_string(&Past {
             time: 1,
@@ -874,6 +1120,7 @@ mod tests {
 
         clear();
         assert!(snapshot().recent.is_empty());
+        flush();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "");
 
         clear_logs();
@@ -889,5 +1136,211 @@ mod tests {
         assert_eq!(entries[1].message, "Freed space: image.png");
         clear_logs();
         assert!(logs().is_empty());
+    }
+
+    #[test]
+    fn live_calls_do_not_block_when_journal_lock_is_held() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        reset_in_memory_state();
+
+        let dir = tempfile::tempdir().unwrap();
+        open(dir.path());
+        flush();
+
+        // Hold `activity.jsonl.lock` from another handle so any synchronous disk locking blocks.
+        let lock_path = dir.path().join(JOURNAL_FILE).with_extension("jsonl.lock");
+        let external_lock = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)
+            .unwrap();
+        external_lock.lock().unwrap();
+
+        // Kick the background worker so it is actively blocked waiting on `external_lock`.
+        note("acct", Kind::Delete, "blocked_worker.txt", Outcome::Done, 0, "");
+        std::thread::sleep(Duration::from_millis(10));
+
+        let limit = Duration::from_millis(5);
+
+        let t0 = Instant::now();
+        let doing = begin("acct", Kind::Upload, "Docs/live.bin", 10_000).keyed("live-key");
+        let begin_elapsed = t0.elapsed();
+        assert!(
+            begin_elapsed < limit,
+            "begin() took {begin_elapsed:?} while journal lock was held"
+        );
+
+        let t1 = Instant::now();
+        progress("live-key", 4096);
+        let progress_elapsed = t1.elapsed();
+        assert!(
+            progress_elapsed < limit,
+            "progress() took {progress_elapsed:?} while journal lock was held"
+        );
+
+        let t2 = Instant::now();
+        waiting(Wait::Throttled, Duration::from_secs(15));
+        let waiting_elapsed = t2.elapsed();
+        assert!(
+            waiting_elapsed < limit,
+            "waiting(Wait::Throttled, ...) took {waiting_elapsed:?} while journal lock was held"
+        );
+
+        let t3 = Instant::now();
+        remote("acct", "Docs/remote_change.txt", false);
+        let remote_elapsed = t3.elapsed();
+        assert!(
+            remote_elapsed < limit,
+            "remote() took {remote_elapsed:?} while journal lock was held"
+        );
+
+        let t4 = Instant::now();
+        clear();
+        let clear_elapsed = t4.elapsed();
+        assert!(
+            clear_elapsed < limit,
+            "clear() took {clear_elapsed:?} while journal lock was held"
+        );
+
+        drop(doing);
+
+        // Release the external lock and verify the worker finishes draining cleanly.
+        drop(external_lock);
+        flush();
+        let path = dir.path().join(JOURNAL_FILE);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "");
+    }
+
+    fn percentile_us(samples: &mut [u128], pct: usize) -> u128 {
+        samples.sort_unstable();
+        if samples.is_empty() {
+            return 0;
+        }
+        let idx = ((samples.len() - 1) * pct) / 100;
+        samples[idx]
+    }
+
+    #[test]
+    fn benchmark_contention_and_remote_burst() {
+        use std::sync::atomic::AtomicBool;
+
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        reset_in_memory_state();
+
+        // 1. Concurrent snapshot() reloads + JOURNAL_MAX compaction vs progress() / waiting()
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(JOURNAL_FILE);
+        let sample_line = serde_json::to_string(&Past {
+            time: 1_700_000_000,
+            account: "acct".into(),
+            kind: Kind::Remote,
+            what: "Docs/file.docx".into(),
+            outcome: Outcome::Done,
+            amount: 0,
+            reason: String::new(),
+        })
+        .unwrap();
+        let mut big_journal = String::with_capacity((JOURNAL_MAX + 50) * (sample_line.len() + 1));
+        for _ in 0..(JOURNAL_MAX + 50) {
+            big_journal.push_str(&sample_line);
+            big_journal.push('\n');
+        }
+        std::fs::write(&path, &big_journal).unwrap();
+        open(dir.path());
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let path_bg = path.clone();
+        let big_bg = big_journal.clone();
+        let reloader = std::thread::spawn(move || {
+            let mut iter = 0u64;
+            while !stop_bg.load(Ordering::Relaxed) {
+                if iter.is_multiple_of(5) {
+                    let _ = std::fs::write(&path_bg, &big_bg);
+                } else if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path_bg) {
+                    let _ = writeln!(f, "{sample_line}");
+                }
+                let _ = snapshot();
+                iter += 1;
+            }
+        });
+
+        let _upload = begin("acct", Kind::Upload, "Videos/demo.mp4", 100_000_000).keyed("bench-key");
+        let mut progress_us = Vec::with_capacity(200);
+        let mut waiting_us = Vec::with_capacity(200);
+
+        // Give reloader a moment to start hammering
+        std::thread::sleep(Duration::from_millis(5));
+        for i in 1..=200u64 {
+            let t0 = Instant::now();
+            progress("bench-key", i * 4096);
+            progress_us.push(t0.elapsed().as_micros());
+
+            let t1 = Instant::now();
+            waiting(Wait::Throttled, Duration::from_secs(10));
+            waiting_us.push(t1.elapsed().as_micros());
+
+            std::thread::sleep(Duration::from_micros(200));
+        }
+
+        stop.store(true, Ordering::Relaxed);
+        reloader.join().unwrap();
+
+        let p50_prog = percentile_us(&mut progress_us, 50);
+        let p99_prog = percentile_us(&mut progress_us, 99);
+        let max_prog = *progress_us.last().unwrap_or(&0);
+        let p50_wait = percentile_us(&mut waiting_us, 50);
+        let p99_wait = percentile_us(&mut waiting_us, 99);
+        let max_wait = *waiting_us.last().unwrap_or(&0);
+
+        // 2. 40-item remote burst matching crates/bd-ffi/src/lib.rs:tell_remote_changes
+        let burst_dir = tempfile::tempdir().unwrap();
+        open(burst_dir.path());
+        flush();
+        JOURNAL_LOCKS.store(0, Ordering::Relaxed);
+        let t_burst = Instant::now();
+        for i in 0..40 {
+            remote("acct", &format!("Shared/item_{i}.txt"), false);
+        }
+        let burst_caller_us = t_burst.elapsed().as_micros();
+        flush();
+        let burst_total_us = t_burst.elapsed().as_micros();
+        let burst_locks = JOURNAL_LOCKS.load(Ordering::Relaxed);
+
+        let burst_path = burst_dir.path().join(JOURNAL_FILE);
+        let written_lines = std::fs::read_to_string(&burst_path).unwrap().lines().count();
+        assert_eq!(written_lines, 40);
+        assert!(
+            burst_locks < 20,
+            "expected 40-item remote burst to coalesce journal locks (baseline is 40), got {burst_locks}"
+        );
+
+        eprintln!(
+            "[BENCH] progress: p50={p50_prog}us p99={p99_prog}us max={max_prog}us | \
+             waiting(Throttled): p50={p50_wait}us p99={p99_wait}us max={max_wait}us | \
+             40-item remote burst: caller={burst_caller_us}us total_with_flush={burst_total_us}us locks={burst_locks}"
+        );
+    }
+
+    #[test]
+    fn compaction_after_journal_max_appends() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        reset_in_memory_state();
+
+        let dir = tempfile::tempdir().unwrap();
+        open(dir.path());
+        flush();
+
+        for i in 0..JOURNAL_MAX {
+            note("acct", Kind::Remote, &format!("file_{i}.txt"), Outcome::Done, 0, "");
+        }
+        flush();
+
+        let path = dir.path().join(JOURNAL_FILE);
+        let line_count = std::fs::read_to_string(&path).unwrap().lines().count();
+        assert_eq!(line_count, RECENT);
+        assert_eq!(snapshot().recent.len(), RECENT);
     }
 }
