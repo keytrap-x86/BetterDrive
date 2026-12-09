@@ -400,8 +400,9 @@ pub struct AppState {
     pub op_progress: TaskProgressSnapshot,
     /// Items received during the current file-list read (`watch_read`).
     pub reading_items: u64,
-    /// Previously known total item count in this drive (used to estimate refresh progress).
-    pub known_item_count: u64,
+    /// Expected total items for the current file-list read (from SharePoint `ItemCount`
+    /// or prior count during a full resync); 0 when unknown.
+    pub reading_total: u64,
     /// Actual local disk space used by downloaded files on this computer.
     pub disk_usage: DiskUsage,
     disk_usage_gen: u64,
@@ -737,7 +738,7 @@ impl AppState {
             freeing_space: false,
             op_progress: TaskProgressSnapshot::default(),
             reading_items: 0,
-            known_item_count: 0,
+            reading_total: 0,
             disk_usage: DiskUsage::Idle,
             disk_usage_gen: 0,
             onedrive: None,
@@ -1168,7 +1169,7 @@ impl AppState {
             freeing_space: false,
             op_progress: TaskProgressSnapshot::default(),
             reading_items: 0,
-            known_item_count: 0,
+            reading_total: 0,
             disk_usage: DiskUsage::Ready {
                 files: 1_420,
                 bytes: 18_400_000_000,
@@ -1548,6 +1549,7 @@ impl AppState {
         };
         cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
             let mut last_items = 0u64;
+            let mut last_total = 0u64;
             loop {
                 cx.background_executor().timer(Duration::from_millis(400)).await;
                 let still_busy = this.update(cx, |this, _| this.busy).unwrap_or(false);
@@ -1555,27 +1557,36 @@ impl AppState {
                     break;
                 }
                 let engine = bridge.clone();
-                let items = cx
+                let (items, total) = cx
                     .background_spawn(async move {
                         call(&engine, "progress", json!({}))
                             .ok()
-                            .and_then(|reply| reply["reading"].as_u64())
-                            .unwrap_or(0)
+                            .map(|reply| {
+                                (
+                                    reply["reading"].as_u64().unwrap_or(0),
+                                    reply["total"].as_u64().unwrap_or(0),
+                                )
+                            })
+                            .unwrap_or((0, 0))
                     })
                     .await;
                 let going = this.update(cx, |this, cx| {
                     if !this.busy {
                         return false;
                     }
-                    if items > 0 && items != last_items {
+                    if (items > 0 && items != last_items) || (total > 0 && total != last_total) {
                         last_items = items;
+                        last_total = total;
                         this.reading_items = items;
-                        let formatted = group_thousands(items);
-                        this.status = Status::info(if first {
-                            t!("status.first_read_progress", items = formatted)
-                        } else {
-                            t!("status.reading_progress", items = formatted)
-                        });
+                        this.reading_total = total;
+                        if items > 0 {
+                            let formatted = group_thousands(items);
+                            this.status = Status::info(if first {
+                                t!("status.first_read_progress", items = formatted)
+                            } else {
+                                t!("status.reading_progress", items = formatted)
+                            });
+                        }
                         this.update_menu();
                         cx.notify();
                     }
@@ -1586,9 +1597,9 @@ impl AppState {
                 }
             }
             let _ = this.update(cx, |this, cx| {
-                if this.reading_items > 0 {
-                    this.known_item_count = this.known_item_count.max(this.reading_items);
+                if this.reading_items > 0 || this.reading_total > 0 {
                     this.reading_items = 0;
+                    this.reading_total = 0;
                     cx.notify();
                 }
             });
@@ -2293,22 +2304,35 @@ impl AppState {
         }
 
         let read_items = read_task.map(|r| r.done).unwrap_or(self.reading_items);
+        let read_total = read_task
+            .map(|r| r.total)
+            .filter(|&t| t > 0)
+            .or_else(|| (self.reading_total > 0).then_some(self.reading_total))
+            .unwrap_or(0);
         if read_task.is_some() || self.reading_items > 0 {
-            let pct = (self.known_item_count > 0 && read_items > 0).then(|| {
-                ((read_items as f64 / self.known_item_count as f64) * 100.0).clamp(2.0, 98.0) as f32
+            let shown_total = read_total.max(read_items);
+            let pct = (read_total > 0 && read_items > 0).then(|| {
+                ((read_items as f64 / shown_total as f64) * 100.0).clamp(1.0, 99.0) as f32
             });
-            let title: SharedString = if read_items > 0 {
-                t!("sync.progress_reading", items = group_thousands(read_items))
+            let title: SharedString = match (self.library, read_items > 0) {
+                (true, true) => t!(
+                    "sync.progress_reading_sharepoint",
+                    items = group_thousands(read_items)
+                )
+                .into_owned()
+                .into(),
+                (true, false) => t!("sync.progress_reading_sharepoint_start").into_owned().into(),
+                (false, true) => t!("sync.progress_reading", items = group_thousands(read_items))
                     .into_owned()
-                    .into()
-            } else {
-                t!("sync.progress_reading_start").into_owned().into()
+                    .into(),
+                (false, false) => t!("sync.progress_reading_start").into_owned().into(),
             };
-            let detail = (self.known_item_count > 0 && read_items > 0).then(|| {
+            let detail = pct.map(|p| {
                 SharedString::from(format!(
-                    "{} / {}",
+                    "{} / {} · {:.0}%",
                     group_thousands(read_items),
-                    group_thousands(self.known_item_count)
+                    group_thousands(shown_total),
+                    p
                 ))
             });
             let sidebar_label: SharedString = match pct {
