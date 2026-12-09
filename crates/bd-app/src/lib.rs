@@ -153,6 +153,11 @@ pub fn run_helper() -> bool {
             }
         }
         links_win::RELEASE_FLAG => links_win::release(),
+        onedrive_win::RESTORE_ON_UNINSTALL_FLAG => {
+            if let Some(root) = dirs::data_local_dir() {
+                onedrive_win::restore_on_uninstall(&root.join("BetterDrive"));
+            }
+        }
         bd_ffi::office_integration::windows::OFFICE_COM_SERVER_FLAG => {
             bd_ffi::office_integration::windows::run_com_server();
         }
