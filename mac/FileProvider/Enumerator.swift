@@ -129,7 +129,7 @@ final class Enumerator: NSObject, NSFileProviderEnumerator, @unchecked Sendable 
         case "cancelled": return CocoaError(.userCancelled)
         case "not_found": return NSFileProviderError(.noSuchItem)
         case "not_signed_in": return NSFileProviderError(.notAuthenticated)
-        case "network", "not_enumerated", "paused", "sync_pending":
+        case "network", "not_enumerated", "paused", "sync_pending", "local_file_changed":
             return NSFileProviderError(.serverUnreachable)
         case "ignored": return NSFileProviderError(.excludedFromSync)
         case "name_taken":

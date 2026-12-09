@@ -40,6 +40,8 @@ pub struct Item {
     pub version: String,
     /// Changes only when the content changes: tells whether to download again.
     pub content_version: String,
+    /// `quickXorHash` reported by OneDrive, when present.
+    pub hash: Option<String>,
     /// True when OneDrive/SharePoint denied write permission on this item or folder.
     pub read_only: bool,
     /// Granular effective SharePoint/OneDrive permissions (`Add`, `Edit`, `Delete`, checkout lock).
@@ -126,6 +128,15 @@ impl Provider {
         self.sync_package_cache()?;
         match self.store.remote_get(self.drive, id)? {
             Some(r) if !r.deleted && !self.hidden(&r)? => Ok(Some(to_item(r))),
+            _ => Ok(None),
+        }
+    }
+
+    /// A folder's child by name (ASCII case-insensitive); `None` if unknown, deleted or hidden.
+    pub fn child(&self, parent_id: &str, name: &str) -> Result<Option<Item>> {
+        self.sync_package_cache()?;
+        match self.store.remote_child(self.drive, parent_id, name)? {
+            Some(r) if !self.hidden(&r)? => Ok(Some(to_item(r))),
             _ => Ok(None),
         }
     }
@@ -228,7 +239,7 @@ impl Provider {
     }
 
     fn hidden(&self, r: &RemoteRow) -> Result<bool> {
-        if r.package {
+        if r.package || (r.parent_id.is_some() && !bd_model::names::is_safe_filename(&r.name)) {
             return Ok(true);
         }
         let mut chain = Vec::new();
@@ -243,7 +254,7 @@ impl Provider {
                 break;
             };
             chain.push(id);
-            if p.package || p.deleted {
+            if p.package || p.deleted || (p.parent_id.is_some() && !bd_model::names::is_safe_filename(&p.name)) {
                 found = true;
                 break;
             }
@@ -280,6 +291,7 @@ fn to_item(r: RemoteRow) -> Item {
         modified: r.modified,
         version,
         content_version,
+        hash: r.hash,
         read_only: r.read_only || r.perms.is_read_only(r.is_folder),
         perms: r.perms,
         shared: r.shared,
@@ -449,5 +461,229 @@ mod tests {
         assert!(f1_next.updated.is_empty());
         assert!(f1_next.deleted.is_empty());
         assert_eq!(f1_next.anchor, p.anchor().unwrap());
+    }
+
+    #[test]
+    fn child_lookup_handles_case_missing_deleted_and_onenote() {
+        let (_dir, mut p) = provider(&[
+            item("R", None, "root", true, false),
+            item("D", Some("R"), "Documents", true, false),
+            item("A", Some("D"), "Report.docx", false, false),
+            item("B", Some("D"), "Deleted.txt", false, false),
+            item("F", Some("D"), "OldFolder", true, false),
+            item("G", Some("F"), "inside.txt", false, false),
+            item("N", Some("D"), "Notebook", true, true),
+            item("S", Some("N"), "Section.one", false, false),
+        ]);
+        let drive = p.drive;
+        p.store
+            .apply_delta_page(
+                drive,
+                &[
+                    RemoteChange::Deleted { id: "B".into() },
+                    RemoteChange::Deleted { id: "F".into() },
+                ],
+                None,
+                Some("fin2"),
+            )
+            .unwrap();
+
+        // Exact and ASCII case-insensitive match
+        assert_eq!(p.child("D", "Report.docx").unwrap().unwrap().id, "A");
+        assert_eq!(p.child("D", "report.DOCX").unwrap().unwrap().id, "A");
+        assert_eq!(p.child("R", "DOCUMENTS").unwrap().unwrap().id, "D");
+
+        // Missing name
+        assert!(p.child("D", "missing.txt").unwrap().is_none());
+
+        // Deleted item and item inside a deleted parent folder
+        assert!(p.child("D", "Deleted.txt").unwrap().is_none());
+        assert!(p.child("D", "OldFolder").unwrap().is_none());
+        assert!(p.child("F", "inside.txt").unwrap().is_none());
+
+        // OneNote package and items inside it are hidden
+        assert!(p.child("D", "Notebook").unwrap().is_none());
+        assert!(p.child("N", "Section.one").unwrap().is_none());
+    }
+
+    #[test]
+    fn child_lookup_matches_full_scan_and_benchmarks_5000_siblings() {
+        let mut changes = Vec::with_capacity(5_002);
+        changes.push(item("R", None, "root", true, false));
+        changes.push(item("D", Some("R"), "Photos", true, false));
+        for i in 0..5_000 {
+            let id = format!("F{i:04}");
+            let name = format!("Photo_{i:04}.jpg");
+            changes.push(item(&id, Some("D"), &name, false, false));
+        }
+        let (_dir, p) = provider(&changes);
+
+        let queries: Vec<String> = (0..200)
+            .map(|i| {
+                if i % 4 == 0 {
+                    format!("missing_{i:04}.jpg")
+                } else {
+                    format!("photo_{:04}.JPG", (i * 25) % 5_000)
+                }
+            })
+            .collect();
+
+        let scan_start = std::time::Instant::now();
+        let mut scan_results = Vec::with_capacity(queries.len());
+        for name in &queries {
+            let mut cursor = None;
+            let mut found = None;
+            loop {
+                let page = p.children("D", cursor, 500).unwrap();
+                if let Some(hit) = page
+                    .items
+                    .into_iter()
+                    .find(|e| e.name.to_lowercase() == name.to_lowercase())
+                {
+                    found = Some(hit.id);
+                    break;
+                }
+                match page.next {
+                    Some(next) => cursor = Some(next),
+                    None => break,
+                }
+            }
+            scan_results.push(found);
+        }
+        let scan_elapsed = scan_start.elapsed();
+
+        let indexed_start = std::time::Instant::now();
+        let mut indexed_results = Vec::with_capacity(queries.len());
+        for name in &queries {
+            indexed_results.push(p.child("D", name).unwrap().map(|i| i.id));
+        }
+        let indexed_elapsed = indexed_start.elapsed();
+
+        eprintln!(
+            "5000 siblings x 200 lookups: full scan = {:?}, indexed Provider::child = {:?}",
+            scan_elapsed, indexed_elapsed
+        );
+        assert_eq!(indexed_results, scan_results);
+    }
+
+    #[test]
+    fn hides_unsafe_remote_item_names_and_preserves_root_and_safe_siblings() {
+        let (_dir, p) = provider(&[
+            item("R", None, "root", true, false),
+            item("SAFE1", Some("R"), "safe.txt", false, false),
+            item("TRAV1", Some("R"), "../../canary.txt", false, false),
+            item("TRAV2", Some("R"), "..\\canary.txt", false, false),
+            item("TRAV3", Some("R"), "..", true, false),
+            item("TRAV3_CHILD", Some("TRAV3"), "inside.txt", false, false),
+            item("TRAV4", Some("R"), "C:canary.txt", false, false),
+            item("SAFE2", Some("R"), "sibling.docx", false, false),
+        ]);
+
+        let root = p.root().unwrap();
+        assert_eq!(root.id, "R");
+        assert_eq!(root.parent_id, None);
+
+        let children = p.children("R", None, 100).unwrap();
+        assert_eq!(names(&children.items), vec!["safe.txt", "sibling.docx"]);
+        assert!(children
+            .items
+            .iter()
+            .all(|i| bd_model::names::is_safe_filename(&i.name)));
+
+        for bad_id in ["TRAV1", "TRAV2", "TRAV3", "TRAV3_CHILD", "TRAV4"] {
+            assert!(p.item(bad_id).unwrap().is_none(), "expected {bad_id} to be hidden");
+        }
+        assert!(p.children("TRAV3", None, 10).unwrap().items.is_empty());
+        assert_eq!(p.item("SAFE1").unwrap().unwrap().name, "safe.txt");
+        assert_eq!(p.item("SAFE2").unwrap().unwrap().name, "sibling.docx");
+
+        let changes = p.changes_since(0, 100, None).unwrap();
+        assert_eq!(names(&changes.updated), vec!["safe.txt", "sibling.docx"]);
+        assert!(changes
+            .updated
+            .iter()
+            .all(|i| bd_model::names::is_safe_filename(&i.name)));
+    }
+
+    #[test]
+    fn delta_feed_traversal_item_is_excluded_from_provider_queries() {
+        let delta_json_with_traversal_item = r#"{
+            "value": [
+                {
+                    "id": "root-id",
+                    "name": "root",
+                    "root": {},
+                    "folder": {}
+                },
+                {
+                    "id": "safe-id",
+                    "name": "report.txt",
+                    "size": 42,
+                    "parentReference": { "id": "root-id" }
+                },
+                {
+                    "id": "trav-id",
+                    "name": "../../canary.txt",
+                    "size": 10,
+                    "parentReference": { "id": "root-id" }
+                },
+                {
+                    "id": "trav-win-id",
+                    "name": "..\\canary.txt",
+                    "size": 10,
+                    "parentReference": { "id": "root-id" }
+                },
+                {
+                    "id": "trav-dotdot-id",
+                    "name": "..",
+                    "folder": {},
+                    "parentReference": { "id": "root-id" }
+                },
+                {
+                    "id": "trav-drive-id",
+                    "name": "C:canary.txt",
+                    "size": 10,
+                    "parentReference": { "id": "root-id" }
+                }
+            ],
+            "@odata.deltaLink": "https://graph.microsoft.com/delta?token=1"
+        }"#;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(&dir.path().join("etat.db")).unwrap();
+        let acc = store
+            .upsert_account(AccountKind::Personal, None, "test@example.invalid")
+            .unwrap();
+        let drive = store.upsert_drive(acc, "d").unwrap();
+        let page = bd_graph::parse_delta_page(delta_json_with_traversal_item.as_bytes()).unwrap();
+        store
+            .apply_delta_page(drive, &page.changes, None, page.delta_link.as_deref())
+            .unwrap();
+
+        let provider = Provider::new(store, drive);
+        assert!(provider
+            .children("root-id", None, 100)
+            .unwrap()
+            .items
+            .iter()
+            .all(|i| bd_model::names::is_safe_filename(&i.name)));
+        assert_eq!(
+            names(&provider.children("root-id", None, 100).unwrap().items),
+            vec!["report.txt"]
+        );
+        assert!(provider.item("trav-id").unwrap().is_none());
+        assert!(provider.item("trav-win-id").unwrap().is_none());
+        assert!(provider.item("trav-dotdot-id").unwrap().is_none());
+        assert!(provider.item("trav-drive-id").unwrap().is_none());
+        assert!(provider
+            .changes_since(0, 100, None)
+            .unwrap()
+            .updated
+            .iter()
+            .all(|i| bd_model::names::is_safe_filename(&i.name)));
+        assert_eq!(
+            names(&provider.changes_since(0, 100, None).unwrap().updated),
+            vec!["report.txt"]
+        );
     }
 }
