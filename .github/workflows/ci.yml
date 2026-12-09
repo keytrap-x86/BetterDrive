@@ -145,15 +145,25 @@ jobs:
 
   # The Linux app with its window: a Debian package, and an archive with an
   # installer for one person on any distribution. Built on the oldest
-  # supported Ubuntu so that it runs on newer systems too.
+  # supported Ubuntu for both x86_64 and ARM64 so it runs on newer systems too.
   linux-app:
-    runs-on: ubuntu-22.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-22.04
+            arch: x86_64
+            deb_arch: amd64
+          - runner: ubuntu-22.04-arm
+            arch: aarch64
+            deb_arch: arm64
+    runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
-          key: linux-app
+          key: linux-app-${{ matrix.arch }}
       - name: Libraries
         run: |
           sudo apt-get update
@@ -177,15 +187,15 @@ jobs:
           cp linux/betterdrive.desktop linux/install.sh linux/README.md target/archive/BetterDrive/
           cp docs/icon.png target/archive/BetterDrive/betterdrive.png
           strip target/archive/BetterDrive/betterdrive-app target/archive/BetterDrive/betterdrive
-          tar -C target/archive -czf "target/dist/BetterDrive-$version-linux-x86_64.tar.gz" BetterDrive
-          cp target/debian/*.deb "target/dist/BetterDrive-$version-linux-amd64.deb"
+          tar -C target/archive -czf "target/dist/BetterDrive-$version-linux-${{ matrix.arch }}.tar.gz" BetterDrive
+          cp target/debian/*.deb "target/dist/BetterDrive-$version-linux-${{ matrix.deb_arch }}.deb"
       - uses: actions/upload-artifact@v4
         with:
-          name: BetterDrive-linux-deb
+          name: BetterDrive-linux-${{ matrix.arch }}-deb
           path: target/dist/*.deb
       - uses: actions/upload-artifact@v4
         with:
-          name: BetterDrive-linux-archive
+          name: BetterDrive-linux-${{ matrix.arch }}-archive
           path: target/dist/*.tar.gz
 
   # On a version tag: a draft release with the Windows and Linux files and
@@ -202,7 +212,7 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           path: dist
-          pattern: "BetterDrive-{windows-x64-setup,windows-arm64-setup,linux-deb,linux-archive}"
+          pattern: "BetterDrive-{windows-x64-setup,windows-arm64-setup,linux-*-deb,linux-*-archive}"
           merge-multiple: true
       - name: Draft release
         env:

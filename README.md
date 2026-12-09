@@ -74,28 +74,54 @@ BetterDrive's native desktop window is built with [GPUI](https://www.gpui.rs) an
 | Local disk usage & *Free up space* / *Download all* | ✅ | ✅ Instant index + Finder | ✅ |
 | Pause, exclusions, bandwidth limits, folder picker | ✅ | ✅ | ✅ |
 | Reversible OneDrive handoff & profile migration | ✅ Full (incl. Known Folders) | ✅ Quit + Login Items link | ✅ `onedrive` service |
-| Packaging & auto-updates | Per-user installer (`.exe`), SHA-256 self-update | Signed & notarized universal `.dmg` + Sparkle | `.deb` package & per-user `.tar.gz` self-update |
+| Packaging & auto-updates | Winget, Scoop, per-user `.exe` installer (x64 & ARM64), SHA-256 self-update | Homebrew Cask (`auto_updates true`), signed & notarized universal `.dmg` + Sparkle | Signed APT repo & `.deb` (`amd64`/`arm64`); per-user `.tar.gz` self-update (`x86_64`/`aarch64`) |
 
 ---
 
 ## Install
 
-Download the latest build for your platform from the [GitHub Releases](https://github.com/keytrap-x86/BetterDrive/releases/latest) page. BetterDrive checks for and installs updates automatically afterwards.
+Install BetterDrive via your platform's package manager or download the latest release directly from [GitHub Releases](https://github.com/keytrap-x86/BetterDrive/releases/latest).
+
+### Package Managers
+
+- **Windows — Winget** (x64 & ARM64, silent Inno Setup flags built in):
+  ```powershell
+  winget install BetterDrive.BetterDrive
+  ```
+- **Windows — Scoop** (x64 & ARM64):
+  ```powershell
+  scoop bucket add betterdrive https://github.com/keytrap-x86/scoop-betterdrive
+  scoop install betterdrive
+  ```
+- **macOS — Homebrew Cask** (Apple silicon & Intel; Sparkle handles in-app updates):
+  ```sh
+  brew install --cask keytrap-x86/tap/betterdrive
+  ```
+- **Debian / Ubuntu — Signed APT Repository** (`amd64` & `arm64`, updates via `apt upgrade`):
+  ```sh
+  curl -fsSL https://keytrap-x86.github.io/BetterDrive/apt/pubkey.gpg | sudo gpg --dearmor -o /usr/share/keyrings/betterdrive.gpg
+  echo "deb [signed-by=/usr/share/keyrings/betterdrive.gpg] https://keytrap-x86.github.io/BetterDrive/apt stable main" | sudo tee /etc/apt/sources.list.d/betterdrive.list
+  sudo apt update && sudo apt install betterdrive
+  ```
+
+### Direct Downloads
 
 | Your computer | File |
 | --- | --- |
 | Mac (Apple silicon or Intel) | `BetterDrive-x.y.z-macos-universal.dmg` |
 | Windows 10 or 11 (Intel / AMD x64) | `BetterDrive-x.y.z-windows-x64-setup.exe` |
 | Windows on ARM (ARM64) | `BetterDrive-x.y.z-windows-arm64-setup.exe` |
-| Linux, any distribution | `BetterDrive-x.y.z-linux-x86_64.tar.gz` |
-| Debian or Ubuntu | `BetterDrive-x.y.z-linux-amd64.deb` |
+| Linux, any distribution (x86_64) | `BetterDrive-x.y.z-linux-x86_64.tar.gz` |
+| Linux, any distribution (ARM64) | `BetterDrive-x.y.z-linux-aarch64.tar.gz` |
+| Debian or Ubuntu (amd64) | `BetterDrive-x.y.z-linux-amd64.deb` |
+| Debian or Ubuntu (arm64) | `BetterDrive-x.y.z-linux-arm64.deb` |
 
-- **macOS:** Open the `.dmg` and drag **BetterDrive** to `Applications`.
+- **macOS:** Open the `.dmg` and drag **BetterDrive** to `Applications`. Updates are delivered automatically via Sparkle.
 - **Windows:** Run the setup program (per-user, no admin required; SmartScreen may prompt while unsigned). Silent fleet deploy:
   ```powershell
   BetterDrive-x.y.z-windows-x64-setup.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART
   ```
-- **Linux:** Debian/Ubuntu: `sudo apt install ./BetterDrive-x.y.z-linux-amd64.deb`. Other distros: extract the `.tar.gz` and run `./install.sh` (see [linux/README.md](linux/README.md)).
+- **Linux:** Use the signed APT repository above for automatic `apt upgrade` updates, install a `.deb` directly (`sudo apt install ./BetterDrive-x.y.z-linux-amd64.deb` or `arm64.deb`), or on any distribution extract the `.tar.gz` (`x86_64` or `aarch64`) and run `./install.sh` for per-user self-updates (see [linux/README.md](linux/README.md)).
 
 On first launch, BetterDrive opens Microsoft sign-in in your browser, optionally migrates settings and profile folders from the official OneDrive app, and mounts your drive right away.
 

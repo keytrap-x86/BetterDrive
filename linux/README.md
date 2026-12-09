@@ -6,12 +6,33 @@ is kept in a cache that the app can empty ("Free up space").
 
 ## Install
 
-- Debian, Ubuntu and relatives: `sudo apt install ./BetterDrive-<version>-linux-amd64.deb`
-- Any distribution, for the current user and without administrator rights:
-  unpack `BetterDrive-<version>-linux-x86_64.tar.gz` and run `./install.sh`
-  (`./install.sh --remove` undoes it). The folder needs the `fuse3` package.
+### Debian, Ubuntu, and relatives (signed APT repository — `amd64` and `arm64`)
 
-Both come out of the `linux-app` job of the CI workflow.
+Add the GPG-signed BetterDrive APT repository once so future releases arrive through `apt upgrade` (or `unattended-upgrades`):
+
+```sh
+curl -fsSL https://keytrap-x86.github.io/BetterDrive/apt/pubkey.gpg | sudo gpg --dearmor -o /usr/share/keyrings/betterdrive.gpg
+echo "deb [signed-by=/usr/share/keyrings/betterdrive.gpg] https://keytrap-x86.github.io/BetterDrive/apt stable main" | sudo tee /etc/apt/sources.list.d/betterdrive.list
+sudo apt update && sudo apt install betterdrive
+```
+
+You can also install a `.deb` package directly from GitHub Releases:
+
+- `sudo apt install ./BetterDrive-<version>-linux-amd64.deb` (x86_64)
+- `sudo apt install ./BetterDrive-<version>-linux-arm64.deb` (ARM64)
+
+System `.deb` installs (`/usr/bin/betterdrive-app`) disable built-in self-updates so APT remains the single source of truth.
+
+### Any distribution, per-user archive (`x86_64` and `aarch64`)
+
+Without administrator rights, unpack either:
+
+- `BetterDrive-<version>-linux-x86_64.tar.gz` (x86_64)
+- `BetterDrive-<version>-linux-aarch64.tar.gz` (ARM64)
+
+and run `./install.sh` (`./install.sh --remove` undoes it). Installs under `~/.local/bin/betterdrive-app` check for and apply future archive updates automatically on both `x86_64` and `aarch64`. The folder needs the `fuse3` package.
+
+All Linux packages come out of the `linux-app` job of the CI workflow.
 
 ## What the app does on Linux
 

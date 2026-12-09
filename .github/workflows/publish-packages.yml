@@ -1,0 +1,306 @@
+name: Publish Packages
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to publish (e.g. v0.3.31). Defaults to the latest published release."
+        required: false
+        type: string
+
+concurrency:
+  group: publish-packages-${{ github.event.release.tag_name || github.event.inputs.tag || github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  resolve:
+    if: github.event_name == 'workflow_dispatch' || !github.event.release.prerelease
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+    steps:
+      - name: Resolve release tag
+        id: meta
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_TAG: ${{ github.event.release.tag_name }}
+          INPUT_TAG: ${{ github.event.inputs.tag }}
+        run: |
+          tag="${EVENT_TAG:-$INPUT_TAG}"
+          if [ -z "$tag" ]; then
+            tag=$(gh release view --repo "${{ github.repository }}" --json tagName -q .tagName)
+          fi
+          version="${tag#v}"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+  # Generates a GPG-signed static APT repository (amd64 + arm64) and publishes it
+  # to GitHub Pages (zero intermediary servers).
+  apt-repo:
+    needs: resolve
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install APT repository tools
+        run: sudo apt-get update && sudo apt-get install -y dpkg-dev apt-utils gnupg
+      - name: Download release .deb packages
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.resolve.outputs.tag }}
+        run: |
+          mkdir -p debs
+          gh release download "$TAG" --repo "${{ github.repository }}" --dir debs --pattern "*.deb"
+          ls -la debs
+      - name: Import APT GPG signing key
+        id: gpg
+        env:
+          APT_GPG_PRIVATE_KEY: ${{ secrets.APT_GPG_PRIVATE_KEY }}
+        run: |
+          if [ -z "$APT_GPG_PRIVATE_KEY" ]; then
+            echo "::notice::APT_GPG_PRIVATE_KEY secret is not configured; skipping signed APT Pages deployment."
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          printf '%s\n' "$APT_GPG_PRIVATE_KEY" | gpg --batch --import
+          key_id=$(gpg --list-secret-keys --with-colons | awk -F: '/^fpr:/ {print $10; exit}')
+          if [ -z "$key_id" ]; then
+            echo "error: failed to determine imported GPG key fingerprint" >&2
+            exit 1
+          fi
+          echo "key_id=$key_id" >> "$GITHUB_OUTPUT"
+          echo "configured=true" >> "$GITHUB_OUTPUT"
+      - name: Build signed APT repository
+        if: steps.gpg.outputs.configured == 'true'
+        env:
+          GPG_PASSPHRASE: ${{ secrets.APT_GPG_PASSPHRASE }}
+        run: |
+          mkdir -p _site/apt
+          sh .github/scripts/build-apt-repo.sh \
+            --deb-dir debs \
+            --output-dir _site/apt \
+            --gpg-key-id "${{ steps.gpg.outputs.key_id }}"
+          cat > _site/index.html <<'HTML'
+          <!doctype html>
+          <html lang="en">
+          <head><meta charset="utf-8"><title>BetterDrive APT Repository</title></head>
+          <body>
+            <h1>BetterDrive APT Repository</h1>
+            <p>Signed Debian/Ubuntu APT repository (<code>amd64</code> and <code>arm64</code>) hosted on GitHub Pages.</p>
+            <p>See <a href="https://github.com/keytrap-x86/BetterDrive/blob/main/linux/README.md">linux/README.md</a> for installation instructions.</p>
+          </body>
+          </html>
+          HTML
+      - name: Configure GitHub Pages
+        if: steps.gpg.outputs.configured == 'true'
+        uses: actions/configure-pages@v5
+      - name: Upload Pages artifact
+        if: steps.gpg.outputs.configured == 'true'
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: _site
+      - name: Deploy to GitHub Pages
+        id: deployment
+        if: steps.gpg.outputs.configured == 'true'
+        uses: actions/deploy-pages@v4
+
+  # Generates Winget manifests (x64 + arm64 Inno Setup installers) and submits a
+  # PR to microsoft/winget-pkgs when WINGET_TOKEN is configured.
+  winget:
+    needs: resolve
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download Windows installers and compute SHA-256
+        id: hashes
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.resolve.outputs.tag }}
+          VERSION: ${{ needs.resolve.outputs.version }}
+        run: |
+          mkdir -p win
+          gh release download "$TAG" --repo "${{ github.repository }}" --dir win \
+            --pattern "BetterDrive-${VERSION}-windows-x64-setup.exe" \
+            --pattern "BetterDrive-${VERSION}-windows-arm64-setup.exe"
+          x64_sha=$(sha256sum "win/BetterDrive-${VERSION}-windows-x64-setup.exe" | awk '{print $1}')
+          arm64_sha=$(sha256sum "win/BetterDrive-${VERSION}-windows-arm64-setup.exe" | awk '{print $1}')
+          echo "x64=$x64_sha" >> "$GITHUB_OUTPUT"
+          echo "arm64=$arm64_sha" >> "$GITHUB_OUTPUT"
+      - name: Generate Winget manifests
+        run: |
+          sh .github/scripts/generate-winget-manifests.sh \
+            --version "${{ needs.resolve.outputs.version }}" \
+            --x64-sha256 "${{ steps.hashes.outputs.x64 }}" \
+            --arm64-sha256 "${{ steps.hashes.outputs.arm64 }}" \
+            --output-dir winget-out \
+            --repo "${{ github.repository }}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: winget-manifests-${{ needs.resolve.outputs.version }}
+          path: winget-out
+      - name: Submit PR to microsoft/winget-pkgs
+        env:
+          GH_TOKEN: ${{ secrets.WINGET_TOKEN }}
+          VERSION: ${{ needs.resolve.outputs.version }}
+          WINGET_FORK: ${{ vars.WINGET_FORK }}
+        run: |
+          if [ -z "$GH_TOKEN" ]; then
+            echo "::notice::WINGET_TOKEN secret is not configured; generated Winget manifests uploaded as workflow artifact."
+            exit 0
+          fi
+          owner="${WINGET_FORK:-$(gh api user -q .login)/winget-pkgs}"
+          gh repo fork microsoft/winget-pkgs --clone=false --default-branch-only || true
+          gh repo sync "$owner" --source microsoft/winget-pkgs --branch master || true
+          git clone --depth 1 "https://x-access-token:${GH_TOKEN}@github.com/${owner}.git" winget-pkgs
+          cd winget-pkgs
+          git config user.name "BetterDrive Release Bot"
+          git config user.email "release-bot@users.noreply.github.com"
+          branch="betterdrive-${VERSION}"
+          git checkout -B "$branch"
+          cp -R ../winget-out/manifests .
+          git add "manifests/b/BetterDrive/BetterDrive/${VERSION}"
+          if git diff --cached --quiet; then
+            echo "Winget manifests for ${VERSION} already up to date."
+            exit 0
+          fi
+          git commit -m "New version: BetterDrive.BetterDrive version ${VERSION}"
+          git push -u origin "$branch" --force-with-lease
+          fork_owner="${owner%%/*}"
+          gh pr create \
+            --repo microsoft/winget-pkgs \
+            --head "${fork_owner}:${branch}" \
+            --base master \
+            --title "New version: BetterDrive.BetterDrive version ${VERSION}" \
+            --body "Automated Winget manifest update for BetterDrive ${VERSION} (x64 and arm64 Inno Setup installers)." || true
+
+  # Generates bucket/betterdrive.json and pushes to the BetterDrive Scoop bucket.
+  scoop:
+    needs: resolve
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download Windows installers and compute SHA-256
+        id: hashes
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.resolve.outputs.tag }}
+          VERSION: ${{ needs.resolve.outputs.version }}
+        run: |
+          mkdir -p win
+          gh release download "$TAG" --repo "${{ github.repository }}" --dir win \
+            --pattern "BetterDrive-${VERSION}-windows-x64-setup.exe" \
+            --pattern "BetterDrive-${VERSION}-windows-arm64-setup.exe"
+          x64_sha=$(sha256sum "win/BetterDrive-${VERSION}-windows-x64-setup.exe" | awk '{print $1}')
+          arm64_sha=$(sha256sum "win/BetterDrive-${VERSION}-windows-arm64-setup.exe" | awk '{print $1}')
+          echo "x64=$x64_sha" >> "$GITHUB_OUTPUT"
+          echo "arm64=$arm64_sha" >> "$GITHUB_OUTPUT"
+      - name: Generate Scoop manifest
+        run: |
+          sh .github/scripts/generate-scoop-manifest.sh \
+            --version "${{ needs.resolve.outputs.version }}" \
+            --x64-sha256 "${{ steps.hashes.outputs.x64 }}" \
+            --arm64-sha256 "${{ steps.hashes.outputs.arm64 }}" \
+            --output scoop-out/bucket/betterdrive.json \
+            --repo "${{ github.repository }}"
+          jq empty scoop-out/bucket/betterdrive.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: scoop-manifest-${{ needs.resolve.outputs.version }}
+          path: scoop-out
+      - name: Push to Scoop bucket repository
+        env:
+          SCOOP_BUCKET_TOKEN: ${{ secrets.SCOOP_BUCKET_TOKEN }}
+          SCOOP_BUCKET_REPO: ${{ vars.SCOOP_BUCKET_REPO || 'keytrap-x86/scoop-betterdrive' }}
+          VERSION: ${{ needs.resolve.outputs.version }}
+        run: |
+          if [ -z "$SCOOP_BUCKET_TOKEN" ]; then
+            echo "::notice::SCOOP_BUCKET_TOKEN secret is not configured; generated Scoop manifest uploaded as workflow artifact."
+            exit 0
+          fi
+          git clone "https://x-access-token:${SCOOP_BUCKET_TOKEN}@github.com/${SCOOP_BUCKET_REPO}.git" scoop-repo
+          mkdir -p scoop-repo/bucket
+          cp scoop-out/bucket/betterdrive.json scoop-repo/bucket/betterdrive.json
+          cd scoop-repo
+          git config user.name "BetterDrive Release Bot"
+          git config user.email "release-bot@users.noreply.github.com"
+          git add bucket/betterdrive.json
+          if git diff --cached --quiet; then
+            echo "Scoop manifest for ${VERSION} already up to date."
+            exit 0
+          fi
+          git commit -m "betterdrive: Update to version ${VERSION}"
+          git push
+
+  # Generates Casks/betterdrive.rb (with `auto_updates true`) and pushes to the
+  # BetterDrive Homebrew tap repository.
+  homebrew-cask:
+    needs: resolve
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download macOS universal DMG and compute SHA-256
+        id: dmg
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.resolve.outputs.tag }}
+          VERSION: ${{ needs.resolve.outputs.version }}
+        run: |
+          mkdir -p mac-dist
+          if ! gh release download "$TAG" --repo "${{ github.repository }}" --dir mac-dist \
+            --pattern "BetterDrive-${VERSION}-macos-universal.dmg"; then
+            echo "::notice::BetterDrive-${VERSION}-macos-universal.dmg is not attached to ${TAG} yet; skipping Homebrew Cask update."
+            echo "present=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          dmg_sha=$(sha256sum "mac-dist/BetterDrive-${VERSION}-macos-universal.dmg" | awk '{print $1}')
+          echo "sha256=$dmg_sha" >> "$GITHUB_OUTPUT"
+          echo "present=true" >> "$GITHUB_OUTPUT"
+      - name: Generate Homebrew Cask
+        if: steps.dmg.outputs.present == 'true'
+        run: |
+          sh .github/scripts/generate-homebrew-cask.sh \
+            --version "${{ needs.resolve.outputs.version }}" \
+            --dmg-sha256 "${{ steps.dmg.outputs.sha256 }}" \
+            --output homebrew-out/Casks/betterdrive.rb \
+            --repo "${{ github.repository }}"
+      - uses: actions/upload-artifact@v4
+        if: steps.dmg.outputs.present == 'true'
+        with:
+          name: homebrew-cask-${{ needs.resolve.outputs.version }}
+          path: homebrew-out
+      - name: Push to Homebrew tap repository
+        if: steps.dmg.outputs.present == 'true'
+        env:
+          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          HOMEBREW_TAP_REPO: ${{ vars.HOMEBREW_TAP_REPO || 'keytrap-x86/homebrew-tap' }}
+          VERSION: ${{ needs.resolve.outputs.version }}
+        run: |
+          if [ -z "$HOMEBREW_TAP_TOKEN" ]; then
+            echo "::notice::HOMEBREW_TAP_TOKEN secret is not configured; generated Homebrew Cask uploaded as workflow artifact."
+            exit 0
+          fi
+          git clone "https://x-access-token:${HOMEBREW_TAP_TOKEN}@github.com/${HOMEBREW_TAP_REPO}.git" tap-repo
+          mkdir -p tap-repo/Casks
+          cp homebrew-out/Casks/betterdrive.rb tap-repo/Casks/betterdrive.rb
+          cd tap-repo
+          git config user.name "BetterDrive Release Bot"
+          git config user.email "release-bot@users.noreply.github.com"
+          git add Casks/betterdrive.rb
+          if git diff --cached --quiet; then
+            echo "Homebrew Cask for ${VERSION} already up to date."
+            exit 0
+          fi
+          git commit -m "betterdrive: update to ${VERSION}"
+          git push
