@@ -724,7 +724,7 @@ checksum = "ac07cdecf99051d9a5238b80f35af32cdeba5b336e55d957b318b50137e18da5"
 
 [[package]]
 name = "bd-activity"
-version = "0.3.33"
+version = "0.3.34"
 dependencies = [
  "bd-model",
  "serde",
@@ -734,26 +734,30 @@ dependencies = [
 
 [[package]]
 name = "bd-app"
-version = "0.3.33"
+version = "0.3.34"
 dependencies = [
  "bd-activity",
+ "bd-auth",
  "bd-cloudfiles",
  "bd-ffi",
  "bd-fuse",
  "bd-hash",
  "bd-model",
  "bd-mount",
+ "bd-store",
  "chrono",
- "dirs 5.0.1",
+ "dirs 7.0.0",
  "futures",
  "gpui-kit",
  "ksni",
  "libc",
  "notify-rust",
+ "rusqlite",
  "rust-i18n",
  "serde",
  "serde_json",
  "sys-locale",
+ "tempfile",
  "tracing",
  "tracing-subscriber",
  "tray-icon",
@@ -764,25 +768,28 @@ dependencies = [
 
 [[package]]
 name = "bd-auth"
-version = "0.3.33"
+version = "0.3.34"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
  "bd-model",
- "getrandom 0.2.17",
+ "getrandom 0.4.3",
  "reqwest",
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "tempfile",
  "thiserror 2.0.21",
  "tokio",
+ "toml 0.8.23",
  "tracing",
  "url",
+ "winreg",
 ]
 
 [[package]]
 name = "bd-cloudfiles"
-version = "0.3.33"
+version = "0.3.34"
 dependencies = [
  "bd-activity",
  "bd-hash",
@@ -794,7 +801,7 @@ dependencies = [
 
 [[package]]
 name = "bd-ffi"
-version = "0.3.33"
+version = "0.3.34"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -820,7 +827,7 @@ dependencies = [
 
 [[package]]
 name = "bd-fuse"
-version = "0.3.33"
+version = "0.3.34"
 dependencies = [
  "bd-cloudfiles",
  "bd-hash",
@@ -831,7 +838,7 @@ dependencies = [
 
 [[package]]
 name = "bd-graph"
-version = "0.3.33"
+version = "0.3.34"
 dependencies = [
  "async-trait",
  "bd-activity",
@@ -853,21 +860,21 @@ dependencies = [
 
 [[package]]
 name = "bd-hash"
-version = "0.3.33"
+version = "0.3.34"
 dependencies = [
  "base64 0.22.1",
 ]
 
 [[package]]
 name = "bd-model"
-version = "0.3.33"
+version = "0.3.34"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "bd-mount"
-version = "0.3.33"
+version = "0.3.34"
 dependencies = [
  "bd-activity",
  "bd-auth",
@@ -888,7 +895,7 @@ dependencies = [
 
 [[package]]
 name = "bd-provider"
-version = "0.3.33"
+version = "0.3.34"
 dependencies = [
  "bd-graph",
  "bd-model",
@@ -899,34 +906,42 @@ dependencies = [
 
 [[package]]
 name = "bd-store"
-version = "0.3.33"
+version = "0.3.34"
 dependencies = [
  "bd-model",
  "rusqlite",
+ "tempfile",
  "thiserror 2.0.21",
 ]
 
 [[package]]
 name = "bd-sync"
-version = "0.3.33"
+version = "0.3.34"
 dependencies = [
  "async-trait",
+ "base64 0.22.1",
  "bd-graph",
  "bd-hash",
  "bd-model",
  "bd-store",
  "rusqlite",
+ "rustls",
+ "rustls-pki-types",
+ "serde_json",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
+ "tokio-rustls",
  "tracing",
  "unicode-normalization",
+ "url",
+ "webpki-roots",
  "winapi-util",
 ]
 
 [[package]]
 name = "betterdrive"
-version = "0.3.33"
+version = "0.3.34"
 dependencies = [
  "anyhow",
  "bd-auth",
@@ -936,7 +951,7 @@ dependencies = [
  "bd-store",
  "bd-sync",
  "clap",
- "dirs 5.0.1",
+ "dirs 7.0.0",
  "memory-stats",
  "serde_json",
  "tokio",
@@ -3056,7 +3071,6 @@ dependencies = [
  "futures",
  "parking_lot",
  "rand 0.9.5",
- "wasm_thread",
  "web-time",
 ]
 
@@ -3085,7 +3099,6 @@ dependencies = [
  "uuid",
  "wasm-bindgen",
  "wasm-bindgen-futures",
- "wasm_thread",
  "web-sys",
  "web-time",
 ]
@@ -3157,7 +3170,6 @@ dependencies = [
  "gpui-base",
  "gpui-component",
  "gpui-fast-platform",
- "gpui-fast-web",
  "gpui-kit-assets",
  "gpui-pre",
  "gpui-pre-macros",
@@ -3536,7 +3548,6 @@ dependencies = [
  "futures",
  "parking_lot",
  "rand 0.9.5",
- "wasm_thread",
  "web-time",
 ]
 
@@ -3599,7 +3610,6 @@ dependencies = [
  "uuid",
  "wasm-bindgen",
  "wasm-bindgen-futures",
- "wasm_thread",
  "web-sys",
  "web-time",
 ]
@@ -6892,6 +6902,7 @@ version = "0.23.48"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "86c8de8f13bac4bb046743409c751e2343621c0293a805c143ede57c5c95c3f8"
 dependencies = [
+ "log",
  "once_cell",
  "ring",
  "rustls-pki-types",
@@ -8485,18 +8496,6 @@ dependencies = [
  "js-sys",
  "wasm-bindgen",
  "wasm-bindgen-futures",
- "web-sys",
-]
-
-[[package]]
-name = "wasm_thread"
-version = "0.3.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b7516db7f32decdadb1c3b8deb1b7d78b9df7606c5cc2f6241737c2ab3a0258e"
-dependencies = [
- "futures",
- "js-sys",
- "wasm-bindgen",
  "web-sys",
 ]
 

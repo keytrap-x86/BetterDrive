@@ -1,0 +1,8 @@
+[Nemo Action]
+Name=BetterDrive: Copy link
+Comment=Copy a view-only OneDrive sharing link to the clipboard
+Exec=betterdrive-app --copy-link %F
+Icon-Name=betterdrive
+Selection=s
+Extensions=any;
+Quote=double

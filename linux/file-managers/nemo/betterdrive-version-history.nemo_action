@@ -1,0 +1,8 @@
+[Nemo Action]
+Name=BetterDrive: Version history
+Comment=View version history on OneDrive / SharePoint
+Exec=betterdrive-app --version-history %F
+Icon-Name=betterdrive
+Selection=s
+Extensions=nodirs;
+Quote=double

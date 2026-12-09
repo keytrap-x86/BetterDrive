@@ -1,0 +1,85 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  BetterDrive per-machine enterprise MSI (WiX Toolset v4).
+  Installs to %ProgramFiles%\BetterDrive and registers uninstall metadata in HKLM.
+
+  Build with windows/msi/build-msi.ps1 or:
+    wix build windows/msi/BetterDrive.wxs -arch x64 -d AppVersion=0.3.31 -d BinDir=target/x86_64-pc-windows-msvc/release -o target/installer/BetterDrive-0.3.31-windows-x64.msi
+
+  Silent deployment (Intune / SCCM / GPO):
+    msiexec /i BetterDrive-0.3.31-windows-x64.msi /qn /norestart
+-->
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package Name="BetterDrive"
+           Manufacturer="BetterDrive contributors"
+           Version="$(var.AppVersion)"
+           UpgradeCode="B9B16C2D-6C2C-4F55-9614-4C8E7A20D7A1"
+           Scope="perMachine"
+           InstallerVersion="500">
+    <MajorUpgrade DowngradeErrorMessage="A newer version of BetterDrive is already installed."
+                  AllowSameVersionUpgrades="yes" />
+    <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
+
+    <Icon Id="BetterDrive.ico" SourceFile="..\..\crates\bd-app\windows\BetterDrive.ico" />
+    <Property Id="ARPPRODUCTICON" Value="BetterDrive.ico" />
+    <Property Id="ARPURLINFOABOUT" Value="https://github.com/keytrap-x86/BetterDrive" />
+    <Property Id="ARPHELPLINK" Value="https://github.com/keytrap-x86/BetterDrive/issues" />
+    <Property Id="ALLUSERS" Value="1" />
+
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="INSTALLFOLDER" Name="BetterDrive" />
+    </StandardDirectory>
+
+    <StandardDirectory Id="ProgramMenuFolder">
+      <Directory Id="ApplicationProgramsFolder" Name="BetterDrive" />
+    </StandardDirectory>
+
+    <ComponentGroup Id="ProductComponents" Directory="INSTALLFOLDER">
+      <Component Id="BetterDriveApp" Guid="4A735A36-508D-4AF8-9F88-7C8A6D0F4011">
+        <File Id="BetterDriveExe"
+              Name="BetterDrive.exe"
+              Source="$(var.BinDir)\betterdrive-app.exe"
+              KeyPath="yes" />
+      </Component>
+      <Component Id="BetterDriveCli" Guid="87D36C12-4375-4B43-A4F1-01A5C2E3A022">
+        <File Id="BetterDriveCliExe"
+              Name="betterdrive-cli.exe"
+              Source="$(var.BinDir)\betterdrive.exe"
+              KeyPath="yes" />
+      </Component>
+      <Component Id="LicenseFiles" Guid="C2B8D86A-0C0D-4F1D-A7C2-8B84E57C6033">
+        <File Id="LicenseMit" Name="LICENSE-MIT" Source="..\..\LICENSE-MIT" KeyPath="yes" />
+        <File Id="LicenseApache" Name="LICENSE-APACHE" Source="..\..\LICENSE-APACHE" />
+      </Component>
+      <Component Id="MachineRegistration" Guid="D1E9330A-917C-4F55-846C-90D2E9B7F044">
+        <RegistryKey Root="HKLM" Key="Software\BetterDrive">
+          <RegistryValue Name="InstallDir" Type="string" Value="[INSTALLFOLDER]" KeyPath="yes" />
+          <RegistryValue Name="Version" Type="string" Value="$(var.AppVersion)" />
+        </RegistryKey>
+      </Component>
+    </ComponentGroup>
+
+    <Component Id="StartMenuShortcut" Directory="ApplicationProgramsFolder" Guid="E4F5B881-63D9-48AB-9C1B-17D10A5F8055">
+      <Shortcut Id="BetterDriveStartMenuShortcut"
+                Name="BetterDrive"
+                Description="Light OneDrive client"
+                Target="[INSTALLFOLDER]BetterDrive.exe"
+                WorkingDirectory="INSTALLFOLDER"
+                Icon="BetterDrive.ico">
+        <ShortcutProperty Key="System.AppUserModel.ID" Value="BetterDrive.App" />
+      </Shortcut>
+      <RemoveFolder Id="CleanUpShortCut" Directory="ApplicationProgramsFolder" On="uninstall" />
+      <RegistryValue Root="HKLM"
+                     Key="Software\BetterDrive"
+                     Name="StartMenuShortcut"
+                     Type="integer"
+                     Value="1"
+                     KeyPath="yes" />
+    </Component>
+
+    <Feature Id="MainApplication" Title="BetterDrive" Level="1">
+      <ComponentGroupRef Id="ProductComponents" />
+      <ComponentRef Id="StartMenuShortcut" />
+    </Feature>
+  </Package>
+</Wix>

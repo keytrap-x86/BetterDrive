@@ -132,35 +132,18 @@ pub fn format_net_rate(kbps: f32) -> String {
 #[cfg(target_os = "macos")]
 fn sample_ram_mb() -> f32 {
     // Use `proc_pid_rusage(..., RUSAGE_INFO_V2)` for `ri_phys_footprint` (exact Activity Monitor figure).
-    const RUSAGE_INFO_V2: i32 = 2;
-    #[repr(C)]
-    struct RusageInfoV2 {
-        ri_uuid: [u8; 16],
-        ri_user_time: u64,
-        ri_system_time: u64,
-        ri_pkg_idle_wkups: u64,
-        ri_interrupt_wkups: u64,
-        ri_pageins: u64,
-        ri_wired_size: u64,
-        ri_resident_size: u64,
-        ri_phys_footprint: u64,
-        ri_proc_start_abstime: u64,
-        ri_proc_exit_abstime: u64,
-        ri_child_user_time: u64,
-        ri_child_system_time: u64,
-        ri_child_pkg_idle_wkups: u64,
-        ri_child_interrupt_wkups: u64,
-        ri_child_pageins: u64,
-        ri_child_elapsed_abstime: u64,
-        ri_diskio_bytesread: u64,
-        ri_diskio_byteswritten: u64,
-    }
-    extern "C" {
-        fn proc_pid_rusage(pid: libc::c_int, flavor: libc::c_int, buffer: *mut libc::c_void) -> libc::c_int;
-    }
-    let mut info = std::mem::MaybeUninit::<RusageInfoV2>::zeroed();
-    let rc = unsafe { proc_pid_rusage(libc::getpid(), RUSAGE_INFO_V2, info.as_mut_ptr().cast()) };
+    let mut info = std::mem::MaybeUninit::<libc::rusage_info_v2>::zeroed();
+    // SAFETY: `libc::getpid()` is the current process, `RUSAGE_INFO_V2` matches `rusage_info_v2`,
+    // and `info` is a valid writable buffer of the exact required size.
+    let rc = unsafe {
+        libc::proc_pid_rusage(
+            libc::getpid(),
+            libc::RUSAGE_INFO_V2,
+            info.as_mut_ptr().cast::<libc::rusage_info_t>(),
+        )
+    };
     if rc == 0 {
+        // SAFETY: `proc_pid_rusage` returned 0, so the kernel initialized `info`.
         let info = unsafe { info.assume_init() };
         let bytes = if info.ri_phys_footprint > 0 {
             info.ri_phys_footprint
@@ -171,7 +154,9 @@ fn sample_ram_mb() -> f32 {
     }
     // Fallback to rusage maxrss (bytes on macOS).
     let mut ru = std::mem::MaybeUninit::<libc::rusage>::zeroed();
+    // SAFETY: `ru` is a valid writable `libc::rusage` out-buffer for `RUSAGE_SELF`.
     if unsafe { libc::getrusage(libc::RUSAGE_SELF, ru.as_mut_ptr()) } == 0 {
+        // SAFETY: `getrusage` returned 0, so `ru` is initialized.
         let ru = unsafe { ru.assume_init() };
         return (ru.ru_maxrss as f32) / (1024.0 * 1024.0);
     }
@@ -184,6 +169,7 @@ fn sample_ram_mb() -> f32 {
         let mut parts = statm.split_whitespace();
         let _size = parts.next();
         if let Some(rss_pages) = parts.next().and_then(|s| s.parse::<u64>().ok()) {
+            // SAFETY: `libc::sysconf(_SC_PAGESIZE)` is a thread-safe POSIX query with no pointer arguments.
             let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(4096) as u64;
             return (rss_pages.saturating_mul(page_size)) as f32 / (1024.0 * 1024.0);
         }
@@ -197,12 +183,15 @@ fn sample_ram_mb() -> f32 {
         K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX, PROCESS_MEMORY_COUNTERS_EX2,
     };
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    // SAFETY: `GetCurrentProcess` returns a pseudo-handle for the current process and has no preconditions.
     let process = unsafe { GetCurrentProcess() };
     // Prefer `PrivateWorkingSetSize` (matches Windows 10/11 Task Manager's "Memory" column)
     // rather than total `WorkingSetSize` (which double-counts shared OS DLLs).
     let mut ex2 = std::mem::MaybeUninit::<PROCESS_MEMORY_COUNTERS_EX2>::zeroed();
     let cb2 = std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX2>() as u32;
+    // SAFETY: `ex2` is a valid writable buffer of size `cb2`, matching `PROCESS_MEMORY_COUNTERS_EX2`.
     if unsafe { K32GetProcessMemoryInfo(process, ex2.as_mut_ptr().cast::<PROCESS_MEMORY_COUNTERS>(), cb2) } != 0 {
+        // SAFETY: `K32GetProcessMemoryInfo` succeeded, so `ex2` is initialized.
         let counters = unsafe { ex2.assume_init() };
         let bytes = if counters.PrivateWorkingSetSize > 0 {
             counters.PrivateWorkingSetSize
@@ -215,7 +204,9 @@ fn sample_ram_mb() -> f32 {
     }
     let mut ex = std::mem::MaybeUninit::<PROCESS_MEMORY_COUNTERS_EX>::zeroed();
     let cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32;
+    // SAFETY: `ex` is a valid writable buffer of size `cb`, matching `PROCESS_MEMORY_COUNTERS_EX`.
     if unsafe { K32GetProcessMemoryInfo(process, ex.as_mut_ptr().cast::<PROCESS_MEMORY_COUNTERS>(), cb) } != 0 {
+        // SAFETY: `K32GetProcessMemoryInfo` succeeded, so `ex` is initialized.
         let counters = unsafe { ex.assume_init() };
         let bytes = if counters.PrivateUsage > 0 {
             counters.PrivateUsage
@@ -235,7 +226,9 @@ fn sample_ram_mb() -> f32 {
 #[cfg(unix)]
 fn sample_cpu_secs() -> f64 {
     let mut ru = std::mem::MaybeUninit::<libc::rusage>::zeroed();
+    // SAFETY: `ru` is a valid writable `libc::rusage` out-buffer for `RUSAGE_SELF`.
     if unsafe { libc::getrusage(libc::RUSAGE_SELF, ru.as_mut_ptr()) } == 0 {
+        // SAFETY: `getrusage` returned 0, so `ru` is initialized.
         let ru = unsafe { ru.assume_init() };
         let user = ru.ru_utime.tv_sec as f64 + ru.ru_utime.tv_usec as f64 / 1_000_000.0;
         let sys = ru.ru_stime.tv_sec as f64 + ru.ru_stime.tv_usec as f64 / 1_000_000.0;
@@ -255,6 +248,8 @@ fn sample_cpu_secs() -> f64 {
     let mut exit = create;
     let mut kernel = create;
     let mut user = create;
+    // SAFETY: All four `FILETIME` out-pointers are valid writable locals and `GetCurrentProcess()`
+    // returns the current process pseudo-handle.
     let ok = unsafe { GetProcessTimes(GetCurrentProcess(), &mut create, &mut exit, &mut kernel, &mut user) };
     if ok != 0 {
         let to_secs = |ft: FILETIME| -> f64 {
