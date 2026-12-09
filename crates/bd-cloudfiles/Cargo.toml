@@ -6,12 +6,12 @@ license.workspace = true
 description = "Windows adapter: the OneDrive tree as on-demand files in File Explorer (Cloud Files API)"
 
 [dependencies]
+bd-model.workspace = true
 serde.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 bd-activity.workspace = true
 bd-hash.workspace = true
-bd-model.workspace = true
 cloud-filter.workspace = true
 windows-sys = { workspace = true, features = [
     "Win32_Foundation",

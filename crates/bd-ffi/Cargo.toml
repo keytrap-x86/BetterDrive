@@ -29,4 +29,5 @@ sha2.workspace = true
 winreg.workspace = true
 
 [dev-dependencies]
+async-trait.workspace = true
 tempfile.workspace = true

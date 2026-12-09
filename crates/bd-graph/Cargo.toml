@@ -22,3 +22,6 @@ percent-encoding = "2"
 [dev-dependencies]
 wiremock = "0.6"
 tempfile.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+winapi-util.workspace = true

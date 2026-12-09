@@ -3,7 +3,7 @@ resolver = "2"
 members = ["crates/*", "tools/probe-office-service-win", "tools/probe-onedrive-takeover-win"]
 
 [workspace.package]
-version = "0.3.30"
+version = "0.3.33"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 
@@ -29,6 +29,7 @@ notify-rust = "4"
 sha2 = "0.10"
 tempfile = "3"
 url = "2"
+winapi-util = "0.1.11"
 windows-sys = "0.61"
 winreg = "0.56"
 
