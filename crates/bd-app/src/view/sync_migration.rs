@@ -3,15 +3,13 @@
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::{
-    div, prelude::FluentBuilder as _, px, AnyElement, Context, FontWeight,
-    IntoElement, ParentElement as _, Styled as _,
+    div, prelude::FluentBuilder as _, px, AnyElement, Context, FontWeight, IntoElement, ParentElement as _, Styled as _,
 };
 use rust_i18n::t;
 
 use crate::theme::Tokens;
 use crate::ui::{
-    actions, alert_card, btn_ghost, btn_icon, btn_secondary, divider_inset, icon_tile,
-    ButtonCursorExt as _,
+    actions, alert_card, btn_ghost, btn_icon, btn_secondary, divider_inset, icon_tile, ButtonCursorExt as _,
 };
 
 use super::components::text;
@@ -105,14 +103,9 @@ impl MainView {
                             .gap_3()
                             .items_center()
                             .child(
-                                icon_tile(
-                                    IconName::Replace,
-                                    palette.warning,
-                                    palette.warning.opacity(0.12),
-                                    34.,
-                                )
-                                .border_1()
-                                .border_color(palette.warning.opacity(0.22)),
+                                icon_tile(IconName::Replace, palette.warning, palette.warning.opacity(0.12), 34.)
+                                    .border_1()
+                                    .border_color(palette.warning.opacity(0.22)),
                             )
                             .child(
                                 v_flex()
@@ -125,12 +118,7 @@ impl MainView {
                                             .font_weight(FontWeight::MEDIUM)
                                             .child(text(t!("onedrive.title"))),
                                     )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(palette.warning)
-                                            .child(text(detail_text)),
-                                    ),
+                                    .child(div().text_xs().text_color(palette.warning).child(text(detail_text))),
                             ),
                     )
                     .child(
@@ -181,14 +169,9 @@ impl MainView {
                             .gap_3()
                             .items_center()
                             .child(
-                                icon_tile(
-                                    IconName::Folder,
-                                    palette.warning,
-                                    palette.warning.opacity(0.12),
-                                    34.,
-                                )
-                                .border_1()
-                                .border_color(palette.warning.opacity(0.22)),
+                                icon_tile(IconName::Folder, palette.warning, palette.warning.opacity(0.12), 34.)
+                                    .border_1()
+                                    .border_color(palette.warning.opacity(0.22)),
                             )
                             .child(
                                 v_flex()
@@ -201,12 +184,7 @@ impl MainView {
                                             .font_weight(FontWeight::MEDIUM)
                                             .child(text(t!("onedrive.profile_title"))),
                                     )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(palette.warning)
-                                            .child(text(desc)),
-                                    ),
+                                    .child(div().text_xs().text_color(palette.warning).child(text(desc))),
                             ),
                     )
                     .child(

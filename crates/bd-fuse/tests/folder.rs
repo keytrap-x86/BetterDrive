@@ -92,7 +92,8 @@ impl Drive {
         if self.offline.load(Ordering::SeqCst) {
             return Err(SourceError::passing("no network"));
         }
-        ok.then_some(()).ok_or_else(|| SourceError::refused("outside the test folder"))
+        ok.then_some(())
+            .ok_or_else(|| SourceError::refused("outside the test folder"))
     }
 
     fn taken(&self, parent: &str, name: &str, except: Option<&str>) -> bool {
@@ -365,7 +366,10 @@ fn a_folder_is_listed_read_on_demand_and_follows_the_source() {
     // Listing and reading: only what is read is downloaded.
     assert_eq!(names(&root), ["Docs", "Test", "hello.txt"]);
     assert_eq!(std::fs::read(root.join("hello.txt")).unwrap(), b"hello");
-    assert_eq!(std::fs::metadata(root.join("Docs/big.bin")).unwrap().len(), big.len() as u64);
+    assert_eq!(
+        std::fs::metadata(root.join("Docs/big.bin")).unwrap().len(),
+        big.len() as u64
+    );
     drive.take_log();
     let mut file = std::fs::File::open(root.join("Docs/big.bin")).unwrap();
     file.seek(SeekFrom::Start(2 * CHUNK + 10)).unwrap();
@@ -373,18 +377,30 @@ fn a_folder_is_listed_read_on_demand_and_follows_the_source() {
     file.read_exact(&mut piece).unwrap();
     assert_eq!(piece[..], big[2 * CHUNK as usize + 10..][..100]);
     let reads = drive.take_log();
-    assert!(!reads.is_empty() && reads.iter().all(|r| !r.starts_with("read f-big 0+")), "{reads:?}");
+    assert!(
+        !reads.is_empty() && reads.iter().all(|r| !r.starts_with("read f-big 0+")),
+        "{reads:?}"
+    );
     drop(file);
     assert_eq!(std::fs::read(root.join("Docs/big.bin")).unwrap(), big);
 
     // Outside the write folder everything is refused at once, nothing is sent.
-    assert!(std::fs::metadata(root.join("hello.txt")).unwrap().permissions().readonly());
-    assert!(!std::fs::metadata(root.join("Test/a.txt")).unwrap().permissions().readonly());
+    assert!(std::fs::metadata(root.join("hello.txt"))
+        .unwrap()
+        .permissions()
+        .readonly());
+    assert!(!std::fs::metadata(root.join("Test/a.txt"))
+        .unwrap()
+        .permissions()
+        .readonly());
     assert!(denied(std::fs::write(root.join("hello.txt"), "mine")));
     assert!(denied(std::fs::remove_file(root.join("hello.txt"))));
     assert!(denied(std::fs::write(root.join("Docs/new.txt"), "mine")));
     assert!(denied(std::fs::create_dir(root.join("Docs/Sub"))));
-    assert!(denied(std::fs::rename(root.join("hello.txt"), root.join("Test/hello.txt"))));
+    assert!(denied(std::fs::rename(
+        root.join("hello.txt"),
+        root.join("Test/hello.txt")
+    )));
     assert!(denied(std::fs::rename(root.join("Test"), root.join("Test2"))));
     assert_eq!(drive.data_of("f-hello"), b"hello");
     assert!(drive.take_log().iter().all(|l| l.starts_with("read ")));
@@ -402,7 +418,10 @@ fn a_folder_is_listed_read_on_demand_and_follows_the_source() {
     assert_eq!(names(&root.join("Test")), ["a.txt", "c.txt", "new.txt"]);
 
     // A modification in place keeps the item and sends the whole content.
-    let mut file = std::fs::OpenOptions::new().append(true).open(root.join("Test/a.txt")).unwrap();
+    let mut file = std::fs::OpenOptions::new()
+        .append(true)
+        .open(root.join("Test/a.txt"))
+        .unwrap();
     file.write_all(b" second").unwrap();
     drop(file);
     assert_eq!(std::fs::read(root.join("Test/a.txt")).unwrap(), b"first second");
@@ -438,7 +457,11 @@ fn a_folder_is_listed_read_on_demand_and_follows_the_source() {
     std::fs::remove_file(root.join("Test/Sub/b.txt")).unwrap();
     std::fs::remove_dir(root.join("Test/Sub")).unwrap();
     mounted.flush_mutations();
-    let log: Vec<String> = drive.take_log().into_iter().filter(|l| !l.starts_with("read ")).collect();
+    let log: Vec<String> = drive
+        .take_log()
+        .into_iter()
+        .filter(|l| !l.starts_with("read "))
+        .collect();
     assert_eq!(
         log,
         [
@@ -548,7 +571,10 @@ fn a_folder_is_listed_read_on_demand_and_follows_the_source() {
     // Give FUSE release a moment, promote the deferred CreatedLocal entry, then settle and replace.
     std::thread::sleep(Duration::from_millis(100));
     let promoted = mounted.send_local_changes();
-    assert_eq!((promoted.created, promoted.waiting, promoted.replaced, promoted.refused), (0, 1, 0, 0));
+    assert_eq!(
+        (promoted.created, promoted.waiting, promoted.replaced, promoted.refused),
+        (0, 1, 0, 0)
+    );
     let sent = settle_and_send(&mounted);
     assert_eq!((sent.created, sent.replaced, sent.refused), (0, 1, 0));
     assert_eq!(drive.data_of(&reopen_id), b"v1 + v2");
@@ -565,15 +591,27 @@ fn a_folder_is_listed_read_on_demand_and_follows_the_source() {
     // and checking item_status never triggers remote downloads.
     let _ = drive.take_log();
     assert_eq!(mounted.item_status(Path::new("more.txt")), bd_fuse::ItemStatus::Cloud);
-    assert!(drive.take_log().is_empty(), "item_status must never hydrate cloud-only files");
+    assert!(
+        drive.take_log().is_empty(),
+        "item_status must never hydrate cloud-only files"
+    );
     assert_eq!(mounted.item_status(Path::new("Docs")), bd_fuse::ItemStatus::Folder);
-    assert_eq!(mounted.item_status(Path::new("Docs/big.bin")), bd_fuse::ItemStatus::Cached);
+    assert_eq!(
+        mounted.item_status(Path::new("Docs/big.bin")),
+        bd_fuse::ItemStatus::Cached
+    );
     assert_eq!(mounted.item_status(Path::new("hello.txt")), bd_fuse::ItemStatus::Cached);
 
     // Evict only Docs/big.bin; hello.txt must remain cached.
     let freed_one = mounted.free_file(Path::new("Docs/big.bin"));
-    assert!(freed_one >= big.len() as u64, "expected big.bin bytes freed, got {freed_one}");
-    assert_eq!(mounted.item_status(Path::new("Docs/big.bin")), bd_fuse::ItemStatus::Cloud);
+    assert!(
+        freed_one >= big.len() as u64,
+        "expected big.bin bytes freed, got {freed_one}"
+    );
+    assert_eq!(
+        mounted.item_status(Path::new("Docs/big.bin")),
+        bd_fuse::ItemStatus::Cloud
+    );
     assert_eq!(mounted.item_status(Path::new("hello.txt")), bd_fuse::ItemStatus::Cached);
     assert_eq!(mounted.free_file(Path::new("Docs/big.bin")), 0);
     assert_eq!(mounted.free_file(Path::new("Docs")), 0);
@@ -582,7 +620,10 @@ fn a_folder_is_listed_read_on_demand_and_follows_the_source() {
     // Re-read Docs/big.bin, verify it is cached, then free space once the
     // kernel's asynchronous FUSE release marks it idle.
     assert_eq!(std::fs::read(root.join("Docs/big.bin")).unwrap(), big);
-    assert_eq!(mounted.item_status(Path::new("Docs/big.bin")), bd_fuse::ItemStatus::Cached);
+    assert_eq!(
+        mounted.item_status(Path::new("Docs/big.bin")),
+        bd_fuse::ItemStatus::Cached
+    );
 
     // Freeing space keeps every file readable.
     let deadline = Instant::now() + Duration::from_secs(2);
@@ -605,8 +646,14 @@ fn a_folder_is_listed_read_on_demand_and_follows_the_source() {
     drop(mounted);
     assert!(names(&root).is_empty());
     let mounted = start(&base, &drive).unwrap();
-    assert_eq!(std::fs::read(root.join("Test/new.txt")).unwrap(), b"edited before stopping");
-    assert_eq!(std::fs::read(root.join("Test/unsent.txt")).unwrap(), b"created before stopping");
+    assert_eq!(
+        std::fs::read(root.join("Test/new.txt")).unwrap(),
+        b"edited before stopping"
+    );
+    assert_eq!(
+        std::fs::read(root.join("Test/unsent.txt")).unwrap(),
+        b"created before stopping"
+    );
     let sent = settle_and_send(&mounted);
     assert_eq!((sent.created, sent.replaced), (1, 1));
     assert_eq!(drive.data_of(&new_id), b"edited before stopping");
@@ -658,7 +705,10 @@ fn wakeups_settle_deadlines_bounded_concurrency_and_nonblocking_refresh() {
     let wait_for = dispatched
         .next_ready_in
         .expect("waiting local file must report next_ready_in");
-    assert!(wait_for <= SETTLE, "next_ready_in {wait_for:?} exceeded SETTLE {SETTLE:?}");
+    assert!(
+        wait_for <= SETTLE,
+        "next_ready_in {wait_for:?} exceeded SETTLE {SETTLE:?}"
+    );
 
     std::thread::sleep(wait_for + Duration::from_millis(50));
     let sent = mounted.send_local_changes();
@@ -721,10 +771,7 @@ fn wakeups_settle_deadlines_bounded_concurrency_and_nonblocking_refresh() {
     {
         let mut started = slow_started.0.lock().unwrap();
         while !*started {
-            let (guard, timeout) = slow_started
-                .1
-                .wait_timeout(started, Duration::from_secs(5))
-                .unwrap();
+            let (guard, timeout) = slow_started.1.wait_timeout(started, Duration::from_secs(5)).unwrap();
             assert!(!timeout.timed_out(), "slow.bin never started uploading");
             started = guard;
         }
@@ -739,10 +786,7 @@ fn wakeups_settle_deadlines_bounded_concurrency_and_nonblocking_refresh() {
         if fast_done {
             break;
         }
-        assert!(
-            Instant::now() < deadline,
-            "fast files stalled behind slow.bin"
-        );
+        assert!(Instant::now() < deadline, "fast files stalled behind slow.bin");
         std::thread::sleep(Duration::from_millis(20));
     }
 
@@ -798,10 +842,7 @@ fn wakeups_settle_deadlines_bounded_concurrency_and_nonblocking_refresh() {
     {
         let mut started = edit_started.0.lock().unwrap();
         while !*started {
-            let (guard, timeout) = edit_started
-                .1
-                .wait_timeout(started, Duration::from_secs(5))
-                .unwrap();
+            let (guard, timeout) = edit_started.1.wait_timeout(started, Duration::from_secs(5)).unwrap();
             assert!(!timeout.timed_out(), "live.txt v1 never started uploading");
             started = guard;
         }
@@ -845,7 +886,8 @@ fn created_file_reopened_read_only_during_upload_promotes_immediately() {
         eprintln!("skipped: FUSE is not available on this machine");
         return;
     }
-    let base: PathBuf = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("bd-fuse-ro-reopen-{}", std::process::id()));
+    let base: PathBuf =
+        Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("bd-fuse-ro-reopen-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&base);
     std::fs::create_dir_all(&base).unwrap();
 
@@ -922,7 +964,8 @@ fn created_file_reopened_for_write_during_upload_defers_promotion_and_replaces()
         eprintln!("skipped: FUSE is not available on this machine");
         return;
     }
-    let base: PathBuf = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("bd-fuse-rw-reopen-{}", std::process::id()));
+    let base: PathBuf =
+        Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("bd-fuse-rw-reopen-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&base);
     std::fs::create_dir_all(&base).unwrap();
 

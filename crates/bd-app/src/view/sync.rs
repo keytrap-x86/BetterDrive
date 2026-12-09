@@ -1,11 +1,13 @@
 //! Sync overview page: hero status card, write refusals, and recent files.
 
 use gpui_kit::assets::IconName;
-use gpui_kit::component::{h_flex, menu::ContextMenuExt, progress::Progress, scroll::ScrollableElement as _, v_flex, ActiveTheme, Icon, Sizable as _};
+use gpui_kit::component::{
+    h_flex, menu::ContextMenuExt, progress::Progress, scroll::ScrollableElement as _, v_flex, ActiveTheme, Icon,
+    Sizable as _,
+};
 use gpui_kit::{
-    div, prelude::FluentBuilder as _, px, AnyElement, Context, Div, FontWeight,
-    InteractiveElement as _, IntoElement, ParentElement as _, SharedString,
-    Styled as _, Window,
+    div, prelude::FluentBuilder as _, px, AnyElement, Context, Div, FontWeight, InteractiveElement as _, IntoElement,
+    ParentElement as _, SharedString, Styled as _, Window,
 };
 use rust_i18n::t;
 
@@ -13,8 +15,8 @@ use crate::host::TaskProgressSnapshot;
 use crate::state::{human_size, Account, DiskUsage, DownloadCheck, SyncOverview};
 use crate::theme::Tokens;
 use crate::ui::{
-    actions, alert_card, btn_ghost, btn_icon, btn_primary, btn_secondary, card, divider,
-    divider_inset, heading, hero_card, section, ButtonCursorExt as _,
+    actions, alert_card, btn_ghost, btn_icon, btn_primary, btn_secondary, card, divider, divider_inset, heading,
+    hero_card, section, ButtonCursorExt as _,
 };
 
 use super::components::{
@@ -177,7 +179,11 @@ impl MainView {
             .min_w_0()
             .gap_3p5()
             .items_center()
-            .child(service_hero_badge(is_library, if layout.wide_hero { 48. } else { 44. }, palette))
+            .child(service_hero_badge(
+                is_library,
+                if layout.wide_hero { 48. } else { 44. },
+                palette,
+            ))
             .child(
                 v_flex()
                     .flex_1()
@@ -267,22 +273,21 @@ impl MainView {
                     btn_secondary("pause")
                         .icon(Icon::new(if paused { IconName::Play } else { IconName::Pause }))
                         .label(text(if paused { t!("sync.resume") } else { t!("sync.pause") }))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.state.update(cx, |s, cx| s.set_paused(!paused, cx))
-                        })),
+                        .on_click(
+                            cx.listener(move |this, _, _, cx| this.state.update(cx, |s, cx| s.set_paused(!paused, cx))),
+                        ),
                 )
                 .child(
                     btn_icon("refresh", IconName::RefreshCw, text(t!("folder.refresh")))
                         .disabled_cursor(busy || paused)
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.state.update(cx, |s, cx| s.refresh(cx))
-                        })),
+                        .on_click(cx.listener(|this, _, _, cx| this.state.update(cx, |s, cx| s.refresh(cx)))),
                 )
                 .child(
-                    btn_icon("hero-open-online", IconName::ExternalLink, text(t!("item.view_online")))
-                        .on_click(cx.listener(|this, _, _, cx| {
+                    btn_icon("hero-open-online", IconName::ExternalLink, text(t!("item.view_online"))).on_click(
+                        cx.listener(|this, _, _, cx| {
                             this.state.update(cx, |s, cx| s.view_online("", cx));
-                        })),
+                        }),
+                    ),
                 )
         };
         let hero_body: AnyElement = if layout.wide_hero {
@@ -307,22 +312,14 @@ impl MainView {
                 .into_any_element()
         };
         // Live sync progress bar inside the hero card for every active sync action (no dumb spinners).
-        let sync_progress_strip = sync_overview.map(|overview| {
-            self.sync_hero_progress_strip(overview, cancelling_download_all, palette, cx)
-        });
+        let sync_progress_strip =
+            sync_overview.map(|overview| self.sync_hero_progress_strip(overview, cancelling_download_all, palette, cx));
         let hero = hero_card(palette)
             .p_4()
             .gap_4()
             .child(hero_body)
             .children(sync_progress_strip)
-            .children(self.render_login_box(
-                "sync-login-code-presence",
-                login_prompt_now,
-                palette,
-                false,
-                window,
-                cx,
-            ));
+            .children(self.render_login_box("sync-login-code-presence", login_prompt_now, palette, false, window, cx));
 
         hero.into_any_element()
     }
@@ -435,96 +432,87 @@ impl MainView {
                                         })),
                                 ),
                         ),
-                    alert_card(palette.danger, palette)
-                        .child(
-                            v_flex()
-                                .max_h(px(260.))
-                                .py_1()
-                                .overflow_y_scrollbar()
-                                .children(state.sync.refusals.iter().take(50).enumerate().map(|(idx, refusal)| {
-                                    let what = refusal.what().to_owned();
-                                    let code = refusal.code().to_owned();
-                                    let hint = refusal_hint(&code);
-                                    let can_reveal = has_local
-                                        && !what.is_empty()
-                                        && matches!(
-                                            code.as_str(),
-                                            "bad_name" | "name_taken" | "changed" | "access_denied" | "locked"
-                                        );
-                                    let entry = h_flex()
-                                        .id(refusal.key.clone())
-                                        .px_4()
-                                        .py_2p5()
-                                        .gap_x_3()
-                                        .gap_y_2()
-                                        .items_center()
-                                        .flex_wrap()
-                                        .text_sm()
-                                        .hover(|s| s.bg(palette.row_hover))
-                                        .child(
-                                            h_flex()
-                                                .flex_1()
-                                                .min_w(px(220.))
-                                                .gap_2p5()
-                                                .items_start()
-                                                .child(
-                                                    div()
-                                                        .mt_0p5()
-                                                        .flex_none()
-                                                        .child(Icon::new(IconName::CircleAlert).small().text_color(palette.danger)),
-                                                )
-                                                .child(
-                                                    v_flex()
-                                                        .flex_1()
-                                                        .min_w_0()
-                                                        .gap_0p5()
-                                                        .child(
-                                                            h_flex()
-                                                                .gap_2()
-                                                                .items_baseline()
-                                                                .flex_wrap()
-                                                                .child(
-                                                                    div()
-                                                                        .flex_1()
-                                                                        .min_w(px(160.))
-                                                                        .font_weight(FontWeight::MEDIUM)
-                                                                        .child(refusal.text()),
-                                                                )
-                                                                .child(
-                                                                    div()
-                                                                        .flex_none()
-                                                                        .whitespace_nowrap()
-                                                                        .text_xs()
-                                                                        .font_family(mono_font.clone())
-                                                                        .text_color(palette.muted)
-                                                                        .child(refusal.time.clone()),
-                                                                ),
-                                                        )
-                                                        .when_some(hint, |col, guide| {
-                                                            col.child(
+                    alert_card(palette.danger, palette).child(
+                        v_flex().max_h(px(260.)).py_1().overflow_y_scrollbar().children(
+                            state.sync.refusals.iter().take(50).enumerate().map(|(idx, refusal)| {
+                                let what = refusal.what().to_owned();
+                                let code = refusal.code().to_owned();
+                                let hint = refusal_hint(&code);
+                                let can_reveal = has_local
+                                    && !what.is_empty()
+                                    && matches!(
+                                        code.as_str(),
+                                        "bad_name" | "name_taken" | "changed" | "access_denied" | "locked"
+                                    );
+                                let entry = h_flex()
+                                    .id(refusal.key.clone())
+                                    .px_4()
+                                    .py_2p5()
+                                    .gap_x_3()
+                                    .gap_y_2()
+                                    .items_center()
+                                    .flex_wrap()
+                                    .text_sm()
+                                    .hover(|s| s.bg(palette.row_hover))
+                                    .child(
+                                        h_flex()
+                                            .flex_1()
+                                            .min_w(px(220.))
+                                            .gap_2p5()
+                                            .items_start()
+                                            .child(div().mt_0p5().flex_none().child(
+                                                Icon::new(IconName::CircleAlert).small().text_color(palette.danger),
+                                            ))
+                                            .child(
+                                                v_flex()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .gap_0p5()
+                                                    .child(
+                                                        h_flex()
+                                                            .gap_2()
+                                                            .items_baseline()
+                                                            .flex_wrap()
+                                                            .child(
                                                                 div()
-                                                                    .text_xs()
-                                                                    .text_color(palette.muted)
-                                                                    .child(guide),
+                                                                    .flex_1()
+                                                                    .min_w(px(160.))
+                                                                    .font_weight(FontWeight::MEDIUM)
+                                                                    .child(refusal.text()),
                                                             )
-                                                        }),
-                                                ),
+                                                            .child(
+                                                                div()
+                                                                    .flex_none()
+                                                                    .whitespace_nowrap()
+                                                                    .text_xs()
+                                                                    .font_family(mono_font.clone())
+                                                                    .text_color(palette.muted)
+                                                                    .child(refusal.time.clone()),
+                                                            ),
+                                                    )
+                                                    .when_some(hint, |col, guide| {
+                                                        col.child(
+                                                            div().text_xs().text_color(palette.muted).child(guide),
+                                                        )
+                                                    }),
+                                            ),
+                                    )
+                                    .when(can_reveal, |row| {
+                                        let target = what.clone();
+                                        row.child(
+                                            btn_secondary(("refusal-reveal", idx))
+                                                .label(text(t!("item.reveal", app = file_manager)))
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.state.update(cx, |s, cx| s.reveal_item(&target, cx));
+                                                })),
                                         )
-                                        .when(can_reveal, |row| {
-                                            let target = what.clone();
-                                            row.child(
-                                                btn_secondary(("refusal-reveal", idx))
-                                                    .label(text(t!("item.reveal", app = file_manager)))
-                                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                                        this.state.update(cx, |s, cx| s.reveal_item(&target, cx));
-                                                    })),
-                                            )
-                                        });
-                                    v_flex()
-                                        .when(idx > 0, |wrap| wrap.child(divider(palette).ml_4()))
-                                        .child(entry)
-                                })),
+                                    });
+                                v_flex()
+                                    .when(idx > 0, |wrap| wrap.child(divider(palette).ml_4()))
+                                    .child(entry)
+                            }),
                         ),
+                    ),
                 )
             })
         };
@@ -532,7 +520,12 @@ impl MainView {
         refusals.map(IntoElement::into_any_element)
     }
 
-    fn sync_recent_files_section(&self, snap: &SyncSnap, palette: Tokens, cx: &mut Context<Self>) -> Option<AnyElement> {
+    fn sync_recent_files_section(
+        &self,
+        snap: &SyncSnap,
+        palette: Tokens,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
         let has_local = snap.has_local;
         let file_manager = snap.file_manager;
         let mono_font = snap.mono_font.clone();
@@ -547,9 +540,7 @@ impl MainView {
                 .activity
                 .recent
                 .iter()
-                .filter(|p| {
-                    !p.what.is_empty() && (p.account.is_empty() || p.account == acct_data)
-                })
+                .filter(|p| !p.what.is_empty() && (p.account.is_empty() || p.account == acct_data))
                 .take(3)
                 .cloned()
                 .collect();
@@ -561,12 +552,7 @@ impl MainView {
                         recent_card = recent_card.child(divider_inset(palette, 44.));
                     }
                     let (icon, tint) = activity_item_icon(&entry.what, entry.kind, entry.outcome, palette);
-                    let file_name = entry
-                        .what
-                        .rsplit(['/', '\\'])
-                        .next()
-                        .unwrap_or(&entry.what)
-                        .to_owned();
+                    let file_name = entry.what.rsplit(['/', '\\']).next().unwrap_or(&entry.what).to_owned();
                     let action_line: SharedString = match (entry.kind, entry.outcome) {
                         (bd_activity::Kind::Download, bd_activity::Outcome::Done) if entry.amount > 0 => {
                             text(t!("activity.downloaded", size = human_size(entry.amount)))

@@ -23,18 +23,13 @@ use super::{now, place_of, Account, AppState, SetupChoices, Status};
 /// Stopping OneDrive is skipped when migration was requested and either failed,
 /// skipped any folder, failed to copy any file, or migrated zero folders so the
 /// user's unmigrated profile folders do not silently stop syncing.
-pub(super) fn should_stop_onedrive(
-    stop_onedrive: bool,
-    migration: Option<&Result<MigrationReport, String>>,
-) -> bool {
+pub(super) fn should_stop_onedrive(stop_onedrive: bool, migration: Option<&Result<MigrationReport, String>>) -> bool {
     if !stop_onedrive {
         return false;
     }
     match migration {
         None => true,
-        Some(Ok(report)) => {
-            !report.migrated.is_empty() && report.skipped.is_empty() && report.failed_files.is_empty()
-        }
+        Some(Ok(report)) => !report.migrated.is_empty() && report.skipped.is_empty() && report.failed_files.is_empty(),
         Some(Err(_)) => false,
     }
 }
@@ -393,8 +388,7 @@ impl AppState {
                 let mut synced_items = first_read["upserted"].as_u64().unwrap_or(0);
                 if synced_items == 0 {
                     if let Ok(stats) = call(bridge.as_ref(), "drive_stats", json!({})) {
-                        synced_items =
-                            stats["files"].as_u64().unwrap_or(0) + stats["folders"].as_u64().unwrap_or(0);
+                        synced_items = stats["files"].as_u64().unwrap_or(0) + stats["folders"].as_u64().unwrap_or(0);
                     }
                 }
                 // Re-fetch account metadata from Graph and re-verify identity before any in-place takeover.
@@ -418,9 +412,11 @@ impl AppState {
                         effective_personal,
                     );
                 }
-                let takeover_verified = takeover_drive
-                    .as_ref()
-                    .is_some_and(|drive| loaded_account.as_ref().is_some_and(|acc| drive_matches_account(drive, acc)));
+                let takeover_verified = takeover_drive.as_ref().is_some_and(|drive| {
+                    loaded_account
+                        .as_ref()
+                        .is_some_and(|acc| drive_matches_account(drive, acc))
+                });
                 let mut takeover_notice = match apply_setup_folder(
                     host.as_ref(),
                     choices.folder,
@@ -469,9 +465,7 @@ impl AppState {
                                 }
                             }
                             if total_copied > 0 && takeover_notice.is_none() {
-                                takeover_notice = Some(
-                                    t!("status.unsynced_copied", count = total_copied).into_owned(),
-                                );
+                                takeover_notice = Some(t!("status.unsynced_copied", count = total_copied).into_owned());
                             }
                         }
                     }
@@ -480,11 +474,9 @@ impl AppState {
                 // and BEFORE stopping OneDrive so Explorer stops touching OneDrive's root.
                 let migrate_result: Option<Result<MigrationReport, String>> = if migrate_folders {
                     match (host.data_dir(), host.folder_path()) {
-                        (Ok(account_data_dir), Some(folder)) => Some(host.migrate_profile_folders(
-                            &account_data_dir,
-                            &folder,
-                            effective_email.as_deref(),
-                        )),
+                        (Ok(account_data_dir), Some(folder)) => {
+                            Some(host.migrate_profile_folders(&account_data_dir, &folder, effective_email.as_deref()))
+                        }
                         _ => Some(Err(t!("error.folder_unavailable").into_owned())),
                     }
                 } else {
@@ -495,11 +487,7 @@ impl AppState {
                 // stop OneDrive if a requested profile-folder migration did not complete.
                 let stop_allowed = should_stop_onedrive(stop_onedrive, migrate_result.as_ref());
                 let onedrive_kept_running = stop_onedrive && !stop_allowed;
-                let onedrive_err = if stop_allowed {
-                    host.stop_onedrive().err()
-                } else {
-                    None
-                };
+                let onedrive_err = if stop_allowed { host.stop_onedrive().err() } else { None };
                 let saved = call(bridge.as_ref(), "prefs", json!({}))?;
                 let mut host_state = HostTakeoverSnapshot::capture(host.as_ref());
                 if !audited_counts.is_empty() {
@@ -566,11 +554,8 @@ impl AppState {
                 if !self.auth.secondary {
                     self.host.take_sync_links();
                 }
-                let outcome = format_migration_outcome(
-                    migrate_result.as_ref(),
-                    onedrive_err.as_deref(),
-                    onedrive_kept_running,
-                );
+                let outcome =
+                    format_migration_outcome(migrate_result.as_ref(), onedrive_err.as_deref(), onedrive_kept_running);
                 if let Some(err) = outcome.error {
                     self.sync.notice = Some(Status::error(err));
                 } else if let Some(msg) = takeover_notice {

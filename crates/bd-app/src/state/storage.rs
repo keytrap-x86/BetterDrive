@@ -215,7 +215,10 @@ impl AppState {
             let result = cx
                 .background_spawn(async move {
                     if init_files == 0 && init_bytes == 0 {
-                        if let Some(reply) = bridge.as_ref().and_then(|b| call(b.as_ref(), "drive_stats", json!({})).ok()) {
+                        if let Some(reply) = bridge
+                            .as_ref()
+                            .and_then(|b| call(b.as_ref(), "drive_stats", json!({})).ok())
+                        {
                             progress.set_totals(
                                 reply["files"].as_u64().unwrap_or(0),
                                 reply["bytes"].as_u64().unwrap_or(0),
@@ -267,5 +270,4 @@ impl AppState {
     pub fn manage_storage(&self, cx: &mut Context<Self>) {
         cx.open_url("https://onedrive.live.com/?v=managestorage");
     }
-
 }

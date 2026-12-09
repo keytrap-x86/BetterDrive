@@ -75,10 +75,7 @@ impl AppState {
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                if let Err(e) = this
-                    .transfers
-                    .finish_pref_save(gen, saved, bd_ffi::prefs::current)
-                {
+                if let Err(e) = this.transfers.finish_pref_save(gen, saved, bd_ffi::prefs::current) {
                     this.status = Status::error(e);
                 }
                 this.update_menu();
@@ -194,5 +191,4 @@ impl AppState {
             }
         });
     }
-
 }

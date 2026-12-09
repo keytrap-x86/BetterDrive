@@ -3,9 +3,9 @@
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{h_flex, progress::Progress, v_flex, Icon, Sizable as _};
 use gpui_kit::{
-    div, prelude::FluentBuilder as _, px, rgb, AnyElement, Context, Div, Entity,
-    FontWeight, Hsla, InteractiveElement as _, IntoElement, ParentElement as _,
-    SharedString, StatefulInteractiveElement as _, Styled as _, Window,
+    div, prelude::FluentBuilder as _, px, rgb, AnyElement, Context, Div, Entity, FontWeight, Hsla,
+    InteractiveElement as _, IntoElement, ParentElement as _, SharedString, StatefulInteractiveElement as _,
+    Styled as _, Window,
 };
 use rust_i18n::t;
 
@@ -67,7 +67,8 @@ impl MainView {
                                     .iter()
                                     .filter(|task| {
                                         !task.what.is_empty()
-                                            && (task.account.is_empty() || task.account == state.auth.data_path.as_ref())
+                                            && (task.account.is_empty()
+                                                || task.account == state.auth.data_path.as_ref())
                                     })
                                     .map(|task| task.what.rsplit('/').next().unwrap_or(&task.what))
                                     .collect();
@@ -130,9 +131,7 @@ impl MainView {
                     btn_secondary("login-copy-code")
                         .icon(Icon::new(IconName::Copy))
                         .label(text(t!("account.copy_code")))
-                        .on_click(
-                            cx.listener(|this, _, _, cx| this.state.update(cx, |s, cx| s.copy_login_code(cx))),
-                        ),
+                        .on_click(cx.listener(|this, _, _, cx| this.state.update(cx, |s, cx| s.copy_login_code(cx)))),
                 );
             }
             LoginPrompt::Browser => {
@@ -149,16 +148,12 @@ impl MainView {
                 btn_secondary("login-open-page")
                     .icon(Icon::new(IconName::ExternalLink))
                     .label(text(t!("account.open_page")))
-                    .on_click(
-                        cx.listener(|this, _, _, cx| this.state.update(cx, |s, cx| s.open_login_page(cx))),
-                    ),
+                    .on_click(cx.listener(|this, _, _, cx| this.state.update(cx, |s, cx| s.open_login_page(cx)))),
             )
             .child(
                 btn_ghost("login-cancel", tokens, cx)
                     .label(text(t!("action.cancel")))
-                    .on_click(
-                        cx.listener(|this, _, _, cx| this.state.update(cx, |s, cx| s.cancel_sign_in(cx))),
-                    ),
+                    .on_click(cx.listener(|this, _, _, cx| this.state.update(cx, |s, cx| s.cancel_sign_in(cx)))),
             );
         panel.child(buttons)
     }
@@ -166,11 +161,7 @@ impl MainView {
     /// Modal confirmation prompt displayed before an `odopen://` SharePoint link
     /// can escalate OAuth scopes (`Files.ReadWrite.All`, `Sites.ReadWrite.All`) or
     /// add a SharePoint library.
-    pub(super) fn render_pending_link_dialog(
-        &self,
-        tokens: Tokens,
-        cx: &mut Context<Self>,
-    ) -> Option<AnyElement> {
+    pub(super) fn render_pending_link_dialog(&self, tokens: Tokens, cx: &mut Context<Self>) -> Option<AnyElement> {
         let pending = self.accounts.read(cx).pending_link().cloned()?;
         let site_label = if pending.link.site.is_empty() {
             "—".to_owned()
@@ -188,13 +179,7 @@ impl MainView {
                 .justify_between()
                 .items_start()
                 .gap_3()
-                .child(
-                    div()
-                        .flex_none()
-                        .text_xs()
-                        .text_color(tokens.muted)
-                        .child(label),
-                )
+                .child(div().flex_none().text_xs().text_color(tokens.muted).child(label))
                 .child(
                     div()
                         .flex_1()
@@ -225,11 +210,13 @@ impl MainView {
                 .p_5()
                 .bg(backdrop)
                 .on_click(cx.listener(|this, _, _, cx| {
-                    this.accounts.update(cx, |accounts, cx| accounts.cancel_pending_link(cx));
+                    this.accounts
+                        .update(cx, |accounts, cx| accounts.cancel_pending_link(cx));
                 }))
                 .on_key_down(cx.listener(|this, ev: &gpui_kit::KeyDownEvent, _, cx| {
                     if ev.keystroke.key.as_str() == "escape" {
-                        this.accounts.update(cx, |accounts, cx| accounts.cancel_pending_link(cx));
+                        this.accounts
+                            .update(cx, |accounts, cx| accounts.cancel_pending_link(cx));
                     }
                 }))
                 .child(
@@ -242,7 +229,11 @@ impl MainView {
                         .rounded(px(14.))
                         .bg(tokens.surface)
                         .border_1()
-                        .border_color(if tokens.dark { tokens.border_strong } else { tokens.border })
+                        .border_color(if tokens.dark {
+                            tokens.border_strong
+                        } else {
+                            tokens.border
+                        })
                         .shadow_lg()
                         .on_click(|_, _, cx| cx.stop_propagation())
                         .child(
@@ -302,17 +293,9 @@ impl MainView {
                                     true,
                                 ))
                                 .child(divider(tokens))
-                                .child(detail_row(
-                                    text(t!("library.confirm_site")),
-                                    site_label,
-                                    false,
-                                ))
+                                .child(detail_row(text(t!("library.confirm_site")), site_label, false))
                                 .child(divider(tokens))
-                                .child(detail_row(
-                                    text(t!("library.confirm_library")),
-                                    library_label,
-                                    false,
-                                ))
+                                .child(detail_row(text(t!("library.confirm_library")), library_label, false))
                                 .child(divider(tokens))
                                 .child(detail_row(
                                     text(t!("library.confirm_account")),
@@ -349,15 +332,10 @@ impl MainView {
                                                 .text_color(tokens.fg)
                                                 .child(text(t!("library.confirm_permissions_title"))),
                                         )
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .text_color(tokens.muted)
-                                                .child(text(t!(
-                                                    "library.confirm_permissions_detail",
-                                                    account = pending.account_email
-                                                ))),
-                                        ),
+                                        .child(div().text_xs().text_color(tokens.muted).child(text(t!(
+                                            "library.confirm_permissions_detail",
+                                            account = pending.account_email
+                                        )))),
                                 ),
                         )
                         .child(
@@ -432,7 +410,11 @@ impl MainView {
                         } else {
                             tokens.border
                         })
-                        .bg(if tokens.dark { rgb(0x211F33).into() } else { tokens.surface })
+                        .bg(if tokens.dark {
+                            rgb(0x211F33).into()
+                        } else {
+                            tokens.surface
+                        })
                         .shadow_lg()
                         .child(
                             Icon::new(if notice.failed {
@@ -507,5 +489,4 @@ impl MainView {
     }
 
     // ---- First-run setup wizard -----------------------------------------
-
 }

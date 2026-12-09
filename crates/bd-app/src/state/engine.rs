@@ -79,11 +79,7 @@ impl EngineClient for Arc<Bridge> {
 }
 
 /// Calls the engine and returns the value of `ok`, or `(code, message)` on failure.
-pub(crate) fn call_detailed(
-    bridge: &dyn EngineClient,
-    op: &str,
-    mut params: Value,
-) -> Result<Value, (String, String)> {
+pub(crate) fn call_detailed(bridge: &dyn EngineClient, op: &str, mut params: Value) -> Result<Value, (String, String)> {
     params["op"] = json!(op);
     let reply: Value = serde_json::from_str(&bridge.call_raw(&params.to_string()))
         .map_err(|e| ("internal".to_owned(), e.to_string()))?;

@@ -50,10 +50,7 @@ pub fn read_everything(folder: &std::path::Path) -> (u64, u64) {
 
 /// Like [`read_everything`], stopping promptly when `cancel` becomes `true`.
 #[cfg(any(windows, target_os = "linux"))]
-pub fn read_everything_cancellable(
-    folder: &std::path::Path,
-    cancel: &std::sync::atomic::AtomicBool,
-) -> (u64, u64) {
+pub fn read_everything_cancellable(folder: &std::path::Path, cancel: &std::sync::atomic::AtomicBool) -> (u64, u64) {
     bd_adapter_core::read_everything_cancellable(folder, cancel)
 }
 
@@ -156,11 +153,8 @@ pub fn set_folder_place(
             return Err(NameError::Taken);
         }
     }
-    bd_model::private_fs::write_private_atomic(
-        &data_dir.join(FOLDER_PLACE_FILE),
-        place.to_string_lossy().as_bytes(),
-    )
-    .map_err(|_| NameError::Invalid)?;
+    bd_model::private_fs::write_private_atomic(&data_dir.join(FOLDER_PLACE_FILE), place.to_string_lossy().as_bytes())
+        .map_err(|_| NameError::Invalid)?;
     // Remove the former folder only AFTER validating and persisting the new place (and only if empty).
     if wanted != former {
         let _ = std::fs::remove_dir(&former);
@@ -213,8 +207,7 @@ pub fn rename_folder(
         .iter()
         .any(|other| {
             other != data_dir
-                && (folder_name(other).eq_ignore_ascii_case(&name)
-                    || paths_overlap(&folder_path(other, home), &wanted))
+                && (folder_name(other).eq_ignore_ascii_case(&name) || paths_overlap(&folder_path(other, home), &wanted))
         });
     if taken {
         return Err(NameError::Taken);
@@ -240,7 +233,9 @@ pub fn adopt_existing_folder(
     folder: &std::path::Path,
 ) -> Result<std::path::PathBuf, NameError> {
     if !folder.is_absolute()
-        || folder.components().any(|c| matches!(c, std::path::Component::ParentDir))
+        || folder
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
         || !folder.is_dir()
         || std::fs::symlink_metadata(folder).is_ok_and(|m| m.file_type().is_symlink())
     {
@@ -271,11 +266,8 @@ pub fn adopt_existing_folder(
     if taken {
         return Err(NameError::Taken);
     }
-    bd_model::private_fs::write_private_atomic(
-        &data_dir.join(FOLDER_PLACE_FILE),
-        parent.to_string_lossy().as_bytes(),
-    )
-    .map_err(|_| NameError::Invalid)?;
+    bd_model::private_fs::write_private_atomic(&data_dir.join(FOLDER_PLACE_FILE), parent.to_string_lossy().as_bytes())
+        .map_err(|_| NameError::Invalid)?;
     bd_model::private_fs::write_private_atomic(&data_dir.join(FOLDER_NAME_FILE), raw_name.as_bytes())
         .map_err(|_| NameError::Invalid)?;
     Ok(parent.join(raw_name))

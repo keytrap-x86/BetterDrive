@@ -4,22 +4,20 @@ use std::rc::Rc;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
-    h_flex, input::Input, menu::ContextMenuExt, progress::Progress, scroll::ScrollableElement as _,
-    v_flex, v_virtual_list, ActiveTheme, Icon, Sizable as _,
+    h_flex, input::Input, menu::ContextMenuExt, progress::Progress, scroll::ScrollableElement as _, v_flex,
+    v_virtual_list, ActiveTheme, Icon, Sizable as _,
 };
 use gpui_kit::{
-    div, point, prelude::FluentBuilder as _, px, size, AnyElement, Context, Div, Entity,
-    FontWeight, InteractiveElement as _, IntoElement, ParentElement as _, Pixels, SharedString,
-    Size, Styled as _, Window,
+    div, point, prelude::FluentBuilder as _, px, size, AnyElement, Context, Div, Entity, FontWeight,
+    InteractiveElement as _, IntoElement, ParentElement as _, Pixels, SharedString, Size, Styled as _, Window,
 };
 use rust_i18n::t;
 
 use crate::state::{human_size, AppState};
 use crate::theme::Tokens;
 use crate::ui::{
-    actions, btn_ghost, btn_secondary, card, detail, divider, empty_state,
-    filter_toggle, heading, icon_tile, section, segmented,
-    tinted_row, ButtonCursorExt as _,
+    actions, btn_ghost, btn_secondary, card, detail, divider, empty_state, filter_toggle, heading, icon_tile, section,
+    segmented, tinted_row, ButtonCursorExt as _,
 };
 
 use super::components::{activity_item_icon, text, ItemMenu};
@@ -27,7 +25,12 @@ use super::{ActivityFilter, MainView};
 
 impl MainView {
     /// What is in progress, file by file, and what happened lately.
-    pub(super) fn page_activity(&mut self, palette: Tokens, window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
+    pub(super) fn page_activity(
+        &mut self,
+        palette: Tokens,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
         use bd_activity::{Kind, Outcome, Wait};
         let state = self.state.read(cx);
         let tile_alpha = if palette.dark { 0.16 } else { 0.11 };
@@ -181,7 +184,10 @@ impl MainView {
                 named(&task.account, &task.what)
             };
             let (task_name, task_dir) = match full_title.rsplit_once('/') {
-                Some((dir, file)) => (SharedString::from(file.to_owned()), Some(SharedString::from(dir.to_owned()))),
+                Some((dir, file)) => (
+                    SharedString::from(file.to_owned()),
+                    Some(SharedString::from(dir.to_owned())),
+                ),
                 None => (full_title, None),
             };
             let menu = (!task.what.is_empty()).then(|| item_menu(&task.account, &task.what, true));
@@ -305,10 +311,7 @@ impl MainView {
         let error_count = activity
             .recent
             .iter()
-            .filter(|p| {
-                p.outcome != Outcome::Done
-                    && (!active_account_only || p.account == current_data_path.as_ref())
-            })
+            .filter(|p| p.outcome != Outcome::Done && (!active_account_only || p.account == current_data_path.as_ref()))
             .count();
 
         let today = chrono::Local::now().date_naive();
@@ -397,8 +400,7 @@ impl MainView {
                             said.into_owned()
                         };
                         let tint = if wrong { palette.danger } else { palette.muted };
-                        let (item_icon, item_color) =
-                            activity_item_icon(&past.what, past.kind, past.outcome, palette);
+                        let (item_icon, item_color) = activity_item_icon(&past.what, past.kind, past.outcome, palette);
                         let menu = (!past.what.is_empty()).then(|| item_menu(&past.account, &past.what, !deleted));
                         let full_label = (!past.what.is_empty()).then(|| named(&past.account, &past.what));
                         let (file_name, parent_prefix) = match &full_label {
@@ -555,9 +557,9 @@ impl MainView {
                                     btn_ghost("activity-empty-refresh", palette, cx)
                                         .disabled_cursor(busy)
                                         .label(text(t!("folder.refresh")))
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.state.update(cx, |s, cx| s.refresh(cx))
-                                        })),
+                                        .on_click(
+                                            cx.listener(|this, _, _, cx| this.state.update(cx, |s, cx| s.refresh(cx))),
+                                        ),
                                 )
                             }),
                     )
@@ -613,9 +615,7 @@ impl MainView {
                 bar.child(
                     btn_ghost("activity-clear", palette, cx)
                         .label(text(t!("refusals.clear")))
-                        .on_click(
-                            cx.listener(|this, _, _, cx| this.accounts.update(cx, |a, cx| a.clear_activity(cx))),
-                        ),
+                        .on_click(cx.listener(|this, _, _, cx| this.accounts.update(cx, |a, cx| a.clear_activity(cx)))),
                 )
             });
 
@@ -632,7 +632,12 @@ impl MainView {
                         .min_w(px(190.))
                         .font_weight(FontWeight::NORMAL)
                         .text_xs()
-                        .child(Input::new(&activity_search_input).cleanable(true).h(px(34.)).rounded(px(8.))),
+                        .child(
+                            Input::new(&activity_search_input)
+                                .cleanable(true)
+                                .h(px(34.))
+                                .rounded(px(8.)),
+                        ),
                 )
                 .child(segmented(
                     "activity-filter",
@@ -694,5 +699,4 @@ impl MainView {
             recent_section.into_any_element(),
         ]
     }
-
 }

@@ -212,10 +212,7 @@ pub fn is_ooxml_filename(name: &str) -> bool {
 /// and never participate in co-authoring or conflict generation.
 pub fn is_office_temp_file(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
-    lower.starts_with("~$")
-        || lower.starts_with(".~")
-        || lower.ends_with(".tmp")
-        || lower.starts_with("~wrl")
+    lower.starts_with("~$") || lower.starts_with(".~") || lower.ends_with(".tmp") || lower.starts_with("~wrl")
 }
 
 /// Returns `true` if `name` is a non-temporary Office OOXML document eligible for co-authoring.
@@ -234,10 +231,7 @@ pub fn is_atomic_swap_backup(source_name: &str, target_name: &str) -> bool {
     if target_name.is_empty() {
         return false;
     }
-    if source_name.contains('.')
-        && target_name.len() == 8
-        && target_name.bytes().all(|b| b.is_ascii_hexdigit())
-    {
+    if source_name.contains('.') && target_name.len() == 8 && target_name.bytes().all(|b| b.is_ascii_hexdigit()) {
         return true;
     }
     if target_name.starts_with('~') && is_ooxml_filename(source_name) {
@@ -395,7 +389,10 @@ mod tests {
 
     #[test]
     fn conflict_names_follow_convention_and_respect_limits() {
-        assert_eq!(conflict_name("report.docx", "MacBook", 1), "report (conflict MacBook).docx");
+        assert_eq!(
+            conflict_name("report.docx", "MacBook", 1),
+            "report (conflict MacBook).docx"
+        );
         assert_eq!(
             conflict_name("report.docx", "MacBook", 2),
             "report (conflict MacBook 2).docx"
@@ -437,7 +434,16 @@ mod tests {
         assert_eq!(check_name("fin "), Some(NameProblem::EdgeSpace));
         assert_eq!(check_name("fin."), Some(NameProblem::TrailingDot));
         assert_eq!(check_name(""), Some(NameProblem::Reserved));
-        for reserved in ["CON", "nul", "Com1", "LPT9", ".lock", "CON.txt", "nul.docx", "com1.tar.gz"] {
+        for reserved in [
+            "CON",
+            "nul",
+            "Com1",
+            "LPT9",
+            ".lock",
+            "CON.txt",
+            "nul.docx",
+            "com1.tar.gz",
+        ] {
             assert_eq!(check_name(reserved), Some(NameProblem::Reserved), "{reserved}");
         }
         assert_eq!(check_name("mon_VTI_dossier"), Some(NameProblem::ContainsVti));

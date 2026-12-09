@@ -158,7 +158,9 @@ struct MacHost {
 impl MacHost {
     fn primary() -> Self {
         // SAFETY: `host.data_dir` takes no arguments and returns an owned C string freed by `take`.
-        let data_dir = host_vtable().and_then(|host| take(unsafe { (host.data_dir)() })).map(PathBuf::from);
+        let data_dir = host_vtable()
+            .and_then(|host| take(unsafe { (host.data_dir)() }))
+            .map(PathBuf::from);
         Self {
             data_dir,
             domain_id: bd_ffi::profiles::PRIMARY_DOMAIN_ID.to_owned(),
@@ -583,9 +585,12 @@ impl Host for MacHost {
         }
         // If OneDrive was started again (e.g. after reboot), clear the stale marker so
         // About accurately shows it as active instead of stuck on "Stopped".
-        // SAFETY: `host.onedrive` takes an action enum value with no pointer arguments.
-        if host_vtable().is_some_and(|host| unsafe { (host.onedrive)(BdOneDriveAction::Status) } & ONEDRIVE_RUNNING != 0)
-        {
+        let running = host_vtable().is_some_and(|host| {
+            // SAFETY: `host.onedrive` takes an action enum value with no pointer arguments.
+            let status = unsafe { (host.onedrive)(BdOneDriveAction::Status) };
+            status & ONEDRIVE_RUNNING != 0
+        });
+        if running {
             let _ = std::fs::remove_file(&marker);
             return false;
         }
@@ -810,12 +815,10 @@ fn daemon_loop(control: Arc<(Mutex<DaemonState>, Condvar)>) {
             if !bridges.iter().any(|(d, _, _, _)| d == dir) {
                 if let Ok(bridge) = bd_ffi::Bridge::open(dir) {
                     let domain = bd_ffi::profiles::domain_id(dir);
-                    let refusal_count = serde_json::from_str::<serde_json::Value>(
-                        &bridge.call(r#"{"op":"refusals"}"#),
-                    )
-                    .ok()
-                    .and_then(|v| v["ok"].as_array().map(|a| a.len()))
-                    .unwrap_or(0);
+                    let refusal_count = serde_json::from_str::<serde_json::Value>(&bridge.call(r#"{"op":"refusals"}"#))
+                        .ok()
+                        .and_then(|v| v["ok"].as_array().map(|a| a.len()))
+                        .unwrap_or(0);
                     bridges.push((dir.clone(), domain, bridge, refusal_count));
                 }
             }
@@ -868,9 +871,7 @@ fn daemon_loop(control: Arc<(Mutex<DaemonState>, Condvar)>) {
                         }
                     }
                 }
-                if let Ok(reply) = serde_json::from_str::<serde_json::Value>(
-                    &bridge.call(r#"{"op":"refusals"}"#),
-                ) {
+                if let Ok(reply) = serde_json::from_str::<serde_json::Value>(&bridge.call(r#"{"op":"refusals"}"#)) {
                     if let Some(list) = reply["ok"].as_array() {
                         let count = list.len();
                         if count > *known_refusals && settings.notify_refused {

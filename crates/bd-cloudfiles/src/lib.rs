@@ -226,8 +226,22 @@ mod tests {
             can_delete: true,
         };
 
-        for bad in ["", ".", "..", "../../canary.txt", "..\\canary.txt", "C:canary.txt", "a/b", "a\\b", "x\0y"] {
-            assert_eq!(safe_entry_path(dir, &make_entry(bad)), None, "expected None for {bad:?}");
+        for bad in [
+            "",
+            ".",
+            "..",
+            "../../canary.txt",
+            "..\\canary.txt",
+            "C:canary.txt",
+            "a/b",
+            "a\\b",
+            "x\0y",
+        ] {
+            assert_eq!(
+                safe_entry_path(dir, &make_entry(bad)),
+                None,
+                "expected None for {bad:?}"
+            );
         }
         assert_eq!(
             safe_entry_path(dir, &make_entry("report.docx")),

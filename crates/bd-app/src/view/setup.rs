@@ -5,8 +5,7 @@ use std::time::Instant;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{h_flex, scroll::ScrollableElement as _, v_flex, Icon, Sizable as _};
 use gpui_kit::{
-    div, prelude::FluentBuilder as _, px,
-    AnyElement, Context, FontWeight, InteractiveElement as _, IntoElement,
+    div, prelude::FluentBuilder as _, px, AnyElement, Context, FontWeight, InteractiveElement as _, IntoElement,
     ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _, Window,
 };
 use rust_i18n::t;
@@ -42,7 +41,6 @@ pub(super) struct WizardCtx {
     pub(super) using_takeover: bool,
     pub(super) can_migrate_setup: bool,
 }
-
 
 impl MainView {
     pub(super) fn set_wizard_step(&mut self, next: WizardStep, cx: &mut Context<Self>) {
@@ -88,12 +86,8 @@ impl MainView {
             (selected, all_sel, accounts_ref.migration.confirm_stop_with_unselected)
         };
         let needs_folder_access = found.as_ref().is_some_and(|f| f.needs_folder_access);
-        let settings_import_unavailable = !secondary
-            && found
-                .as_ref()
-                .is_some_and(|f| f.settings_import_unavailable);
-        let show_detected =
-            !library && (!detected_drives.is_empty() || (!secondary && needs_folder_access));
+        let settings_import_unavailable = !secondary && found.as_ref().is_some_and(|f| f.settings_import_unavailable);
+        let show_detected = !library && (!detected_drives.is_empty() || (!secondary && needs_folder_access));
 
         // Keep wizard step synced with sign-in transitions (e.g. completing OAuth in browser).
         if !signed_in {
@@ -104,7 +98,9 @@ impl MainView {
             } else if self.motion.wizard_step == WizardStep::Welcome && (secondary || library) {
                 self.motion.wizard_step = WizardStep::SignIn;
             }
-        } else if !self.motion.wizard_last_signed_in || matches!(self.motion.wizard_step, WizardStep::Welcome | WizardStep::SignIn) {
+        } else if !self.motion.wizard_last_signed_in
+            || matches!(self.motion.wizard_step, WizardStep::Welcome | WizardStep::SignIn)
+        {
             self.motion.wizard_dir = 1.0;
             self.motion.wizard_step = if show_detected {
                 WizardStep::Detected
@@ -118,19 +114,20 @@ impl MainView {
         self.motion.wizard_last_signed_in = signed_in;
 
         let steps: Vec<WizardStep> = if show_detected {
-            vec![WizardStep::SignIn, WizardStep::Detected, WizardStep::Mode, WizardStep::Review]
+            vec![
+                WizardStep::SignIn,
+                WizardStep::Detected,
+                WizardStep::Mode,
+                WizardStep::Review,
+            ]
         } else {
             vec![WizardStep::SignIn, WizardStep::Mode, WizardStep::Review]
         };
-        let active_idx = steps
-            .iter()
-            .position(|&s| s == self.motion.wizard_step)
-            .unwrap_or(0);
+        let active_idx = steps.iter().position(|&s| s == self.motion.wizard_step).unwrap_or(0);
 
         let using_takeover = choices.folder
             && choices.take_over_in_place
-            && (takeover_drive.is_some()
-                || selected_drives.iter().any(|d| d.can_take_over_in_place));
+            && (takeover_drive.is_some() || selected_drives.iter().any(|d| d.can_take_over_in_place));
         let can_migrate_setup = !using_takeover
             && supports_profile_migration
             && !secondary
@@ -154,23 +151,19 @@ impl MainView {
             .items_center()
             .justify_between()
             .child(
-                h_flex()
-                    .gap_3()
-                    .items_center()
-                    .child(logo(36.))
-                    .child(
-                        div()
-                            .text_base()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(palette.fg)
-                            .child(text(if library {
-                                t!("library.add")
-                            } else if secondary {
-                                t!("accounts.add")
-                            } else {
-                                t!("setup.title")
-                            })),
-                    ),
+                h_flex().gap_3().items_center().child(logo(36.)).child(
+                    div()
+                        .text_base()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(palette.fg)
+                        .child(text(if library {
+                            t!("library.add")
+                        } else if secondary {
+                            t!("accounts.add")
+                        } else {
+                            t!("setup.title")
+                        })),
+                ),
             )
             .when_some(account_email.filter(|_| signed_in), |bar, email| {
                 bar.child(
@@ -190,13 +183,7 @@ impl MainView {
                                 .text_color(palette.success)
                                 .flex_none(),
                         )
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(palette.muted)
-                                .truncate()
-                                .child(email),
-                        ),
+                        .child(div().text_xs().text_color(palette.muted).truncate().child(email)),
                 )
             });
 
@@ -255,17 +242,11 @@ impl MainView {
             stepper = stepper.child(step_item);
 
             if idx + 1 < steps.len() {
-                stepper = stepper.child(
-                    div()
-                        .flex_1()
-                        .h(px(2.))
-                        .rounded_full()
-                        .bg(if completed {
-                            palette.primary.opacity(0.65)
-                        } else {
-                            palette.border_subtle
-                        }),
-                );
+                stepper = stepper.child(div().flex_1().h(px(2.)).rounded_full().bg(if completed {
+                    palette.primary.opacity(0.65)
+                } else {
+                    palette.border_subtle
+                }));
             }
         }
 
@@ -318,11 +299,7 @@ impl MainView {
                                 .items_center()
                                 .child(div().size(px(4.)).rounded_full().bg(palette.muted.opacity(0.35)))
                                 .child(div().size(px(4.)).rounded_full().bg(palette.muted.opacity(0.60)))
-                                .child(
-                                    Icon::new(IconName::ChevronRight)
-                                        .small()
-                                        .text_color(palette.muted),
-                                ),
+                                .child(Icon::new(IconName::ChevronRight).small().text_color(palette.muted)),
                         )
                         .child(shiny_logo)
                         .into_any_element()
@@ -385,20 +362,16 @@ impl MainView {
                     )
                     .when(show_detected, |col| col.child(drive_chips))
                     .child(
-                        v_flex()
-                            .pt_2()
-                            .gap_2()
-                            .items_center()
-                            .child(
-                                wizard_primary("wizard-welcome-start")
-                                    .h(px(40.))
-                                    .px_8()
-                                    .rounded(px(10.))
-                                    .label(text(t!("wizard.get_started")))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.set_wizard_step(WizardStep::SignIn, cx);
-                                    })),
-                            ),
+                        v_flex().pt_2().gap_2().items_center().child(
+                            wizard_primary("wizard-welcome-start")
+                                .h(px(40.))
+                                .px_8()
+                                .rounded(px(10.))
+                                .label(text(t!("wizard.get_started")))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.set_wizard_step(WizardStep::SignIn, cx);
+                                })),
+                        ),
                     )
                     .into_any_element()
             }
@@ -457,7 +430,8 @@ impl MainView {
                                                     btn_ghost("setup-sign-in-device-code", palette, cx)
                                                         .label(text(t!("account.sign_in_device_code")))
                                                         .on_click(cx.listener(|this, _, _, cx| {
-                                                            this.state.update(cx, |s, cx| s.sign_in_with_device_code(cx))
+                                                            this.state
+                                                                .update(cx, |s, cx| s.sign_in_with_device_code(cx))
                                                         })),
                                                 )
                                             }),
@@ -468,9 +442,7 @@ impl MainView {
                                                 .label(text(t!("wizard.signin_different")))
                                                 .disabled_cursor(busy)
                                                 .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.state.update(cx, |s, cx| {
-                                                        s.sign_in_different_account(cx)
-                                                    })
+                                                    this.state.update(cx, |s, cx| s.sign_in_different_account(cx))
                                                 })),
                                         )
                                     }),

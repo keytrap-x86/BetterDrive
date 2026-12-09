@@ -181,7 +181,10 @@ fn finish_setup_takeover_failure_syncs_host_state_and_keeps_unboarded() {
 
     assert!(status.failed);
     assert!(status.text.contains("locked file"));
-    assert!(!state.settings.onboarded, "failed takeover must keep settings.onboarded false");
+    assert!(
+        !state.settings.onboarded,
+        "failed takeover must keep settings.onboarded false"
+    );
     assert_eq!(state.sync.folder_enabled, Some(false));
     assert_eq!(state.sync.folder_name.as_deref(), Some("BetterDrive"));
     assert_eq!(state.sync.folder_place.as_deref(), Some("/home/alice"));

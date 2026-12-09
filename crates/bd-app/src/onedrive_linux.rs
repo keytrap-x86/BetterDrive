@@ -146,9 +146,7 @@ fn read_drive_id_from_sqlite(db_path: &Path) -> Option<String> {
 
     let query_single = |sql: &str| -> Option<String> {
         let mut stmt = conn.prepare(sql).ok()?;
-        let rows = stmt
-            .query_map([], |row| row.get::<_, String>(0))
-            .ok()?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0)).ok()?;
         let mut ids: Vec<String> = Vec::new();
         for row in rows {
             let Ok(raw) = row else { continue };
@@ -173,12 +171,7 @@ fn read_drive_id_from_sqlite(db_path: &Path) -> Option<String> {
     query_single("SELECT DISTINCT driveId FROM item WHERE driveId IS NOT NULL AND TRIM(driveId) != '' LIMIT 2")
 }
 
-fn build_detected_drive(
-    folder: &Path,
-    confdir: &Path,
-    config: &ClientConfig,
-    sys_unit: Option<&str>,
-) -> DetectedDrive {
+fn build_detected_drive(folder: &Path, confdir: &Path, config: &ClientConfig, sys_unit: Option<&str>) -> DetectedDrive {
     let (files, bytes) = crate::host::dir_disk_usage(folder);
     let label = folder
         .file_name()
@@ -204,10 +197,7 @@ fn build_detected_drive(
             }
         }
     }
-    let kind = config
-        .drive_id
-        .as_ref()
-        .map(|_| DetectedDriveKind::SharePointLibrary);
+    let kind = config.drive_id.as_ref().map(|_| DetectedDriveKind::SharePointLibrary);
     let drive_id = config
         .drive_id
         .clone()
@@ -462,7 +452,9 @@ where
     }
     for (i, (raw, _)) in folder_excludes.iter().enumerate() {
         if !matched_excludes[i] {
-            warn(format!("sync_list exclusion not found on remote drive (skipped): {raw}"));
+            warn(format!(
+                "sync_list exclusion not found on remote drive (skipped): {raw}"
+            ));
         }
     }
 
@@ -471,11 +463,7 @@ where
 
 /// Reads `<sync_list_path>` and resolves its excluded remote folders against
 /// `state.db` via `bridge`, logging warnings for missing remote paths.
-pub fn resolve_sync_list_from_file(
-    bridge: &bd_ffi::Bridge,
-    sync_list_path: &Path,
-    account_label: &str,
-) -> Vec<String> {
+pub fn resolve_sync_list_from_file(bridge: &bd_ffi::Bridge, sync_list_path: &Path, account_label: &str) -> Vec<String> {
     let Ok(text) = std::fs::read_to_string(sync_list_path) else {
         bd_activity::log_warn(
             "migration",
@@ -512,8 +500,8 @@ fn list_remote_children(bridge: &bd_ffi::Bridge, folder_id: &str) -> Result<Vec<
             Some(c) => serde_json::json!({ "op": "children", "parent": folder_id, "cursor": c, "limit": 500 }),
             None => serde_json::json!({ "op": "children", "parent": folder_id, "limit": 500 }),
         };
-        let reply: serde_json::Value = serde_json::from_str(&bridge.call(&req.to_string()))
-            .map_err(|e| e.to_string())?;
+        let reply: serde_json::Value =
+            serde_json::from_str(&bridge.call(&req.to_string())).map_err(|e| e.to_string())?;
         if let Some(err) = reply.get("error") {
             return Err(err.to_string());
         }
@@ -716,8 +704,23 @@ fn discover_unit_names(systemd_user_dir: Option<&Path>) -> Vec<String> {
         }
     }
     for args in [
-        &["list-units", "--type=service", "--all", "--no-legend", "--plain", "onedrive.service", "onedrive@*.service"][..],
-        &["list-unit-files", "--type=service", "--no-legend", "--plain", "onedrive.service", "onedrive@*.service"][..],
+        &[
+            "list-units",
+            "--type=service",
+            "--all",
+            "--no-legend",
+            "--plain",
+            "onedrive.service",
+            "onedrive@*.service",
+        ][..],
+        &[
+            "list-unit-files",
+            "--type=service",
+            "--no-legend",
+            "--plain",
+            "onedrive.service",
+            "onedrive@*.service",
+        ][..],
     ] {
         if let Some((_, out)) = systemctl(args) {
             for line in out.lines() {
@@ -1129,9 +1132,7 @@ pub fn stop(data_dir: &Path) -> Result<(), String> {
         if let Some(name) = file.file_name() {
             let _ = std::fs::create_dir_all(&backup_dir);
             let dst = backup_dir.join(name);
-            if std::fs::rename(&file, &dst).is_ok()
-                && !undo.disabled_autostart.iter().any(|(orig, _)| orig == &file)
-            {
+            if std::fs::rename(&file, &dst).is_ok() && !undo.disabled_autostart.iter().any(|(orig, _)| orig == &file) {
                 undo.disabled_autostart.push((file, dst));
             }
         }
@@ -1243,10 +1244,7 @@ mod tests {
         );
         assert!(!tmp.path().join("items.sqlite3-wal").exists());
         assert!(!tmp.path().join("items.sqlite3-shm").exists());
-        assert_eq!(
-            std::fs::metadata(&db_path).unwrap().modified().unwrap(),
-            mtime_before
-        );
+        assert_eq!(std::fs::metadata(&db_path).unwrap().modified().unwrap(), mtime_before);
 
         // Missing or ambiguous (multiple drives without a root row) must fail closed.
         assert_eq!(read_drive_id_from_sqlite(&tmp.path().join("missing.sqlite3")), None);
@@ -1289,14 +1287,10 @@ mod tests {
             drives: vec![unknown_drive],
             ..OneDriveFound::default()
         };
-        assert!(crate::state::select_matching_takeover_drive(
-            Some(&account),
-            Some(&found_unknown),
-            false,
-            false,
-            true,
-        )
-        .is_none());
+        assert!(
+            crate::state::select_matching_takeover_drive(Some(&account), Some(&found_unknown), false, false, true,)
+                .is_none()
+        );
 
         // Matching drive_id from items.sqlite3 -> kind remains None and drive qualifies for takeover.
         {
@@ -1315,13 +1309,7 @@ mod tests {
             ..OneDriveFound::default()
         };
         assert_eq!(
-            crate::state::select_matching_takeover_drive(
-                Some(&account),
-                Some(&found_verified),
-                false,
-                false,
-                true,
-            ),
+            crate::state::select_matching_takeover_drive(Some(&account), Some(&found_verified), false, false, true,),
             Some(verified_drive)
         );
 
@@ -1333,14 +1321,10 @@ mod tests {
             drives: vec![wrong_drive],
             ..OneDriveFound::default()
         };
-        assert!(crate::state::select_matching_takeover_drive(
-            Some(&account),
-            Some(&found_wrong),
-            false,
-            false,
-            true,
-        )
-        .is_none());
+        assert!(
+            crate::state::select_matching_takeover_drive(Some(&account), Some(&found_wrong), false, false, true,)
+                .is_none()
+        );
     }
 
     #[test]
@@ -1543,24 +1527,56 @@ UnitFileState=enabled
         tree.insert(
             "root",
             vec![
-                RemoteChild { id: "d_docs".into(), name: "Documents".into(), is_folder: true },
-                RemoteChild { id: "d_photos".into(), name: "Photos".into(), is_folder: true },
-                RemoteChild { id: "d_work".into(), name: "Work".into(), is_folder: true },
-                RemoteChild { id: "f_readme".into(), name: "README.md".into(), is_folder: false },
+                RemoteChild {
+                    id: "d_docs".into(),
+                    name: "Documents".into(),
+                    is_folder: true,
+                },
+                RemoteChild {
+                    id: "d_photos".into(),
+                    name: "Photos".into(),
+                    is_folder: true,
+                },
+                RemoteChild {
+                    id: "d_work".into(),
+                    name: "Work".into(),
+                    is_folder: true,
+                },
+                RemoteChild {
+                    id: "f_readme".into(),
+                    name: "README.md".into(),
+                    is_folder: false,
+                },
             ],
         );
         tree.insert(
             "d_work",
             vec![
-                RemoteChild { id: "d_proj".into(), name: "Projects".into(), is_folder: true },
-                RemoteChild { id: "d_hr".into(), name: "HR".into(), is_folder: true },
+                RemoteChild {
+                    id: "d_proj".into(),
+                    name: "Projects".into(),
+                    is_folder: true,
+                },
+                RemoteChild {
+                    id: "d_hr".into(),
+                    name: "HR".into(),
+                    is_folder: true,
+                },
             ],
         );
         tree.insert(
             "d_proj",
             vec![
-                RemoteChild { id: "d_active".into(), name: "Active".into(), is_folder: true },
-                RemoteChild { id: "d_arch".into(), name: "Archive".into(), is_folder: true },
+                RemoteChild {
+                    id: "d_active".into(),
+                    name: "Active".into(),
+                    is_folder: true,
+                },
+                RemoteChild {
+                    id: "d_arch".into(),
+                    name: "Archive".into(),
+                    is_folder: true,
+                },
             ],
         );
 
@@ -1588,8 +1604,16 @@ UnitFileState=enabled
 
         let multi = Undo {
             units: vec![
-                StoppedUnit { unit: "onedrive.service".into(), enabled: true, active: true },
-                StoppedUnit { unit: "onedrive@work.service".into(), enabled: true, active: false },
+                StoppedUnit {
+                    unit: "onedrive.service".into(),
+                    enabled: true,
+                    active: true,
+                },
+                StoppedUnit {
+                    unit: "onedrive@work.service".into(),
+                    enabled: true,
+                    active: false,
+                },
             ],
             ..Undo::default()
         };

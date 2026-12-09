@@ -135,8 +135,7 @@ impl Provider {
         let row = if overlay.is_empty() {
             self.store.remote_get(self.drive, &resolved)?
         } else {
-            self.store
-                .effective_get_with_overlay(self.drive, &resolved, &overlay)?
+            self.store.effective_get_with_overlay(self.drive, &resolved, &overlay)?
         };
         match row {
             Some(r) if !r.deleted && !self.hidden_with_overlay(&r, &overlay)? => Ok(Some(to_item(r))),
@@ -639,10 +638,7 @@ mod tests {
         shortcut.remote_item_id = Some("REMOTE_ROOT".into());
         shortcut.shared = true;
 
-        let (_dir, mut p) = provider(&[
-            item("R", None, "root", true, false),
-            RemoteChange::Upsert(shortcut),
-        ]);
+        let (_dir, mut p) = provider(&[item("R", None, "root", true, false), RemoteChange::Upsert(shortcut)]);
         let drive = p.drive;
         let anchor_before = p.anchor().unwrap();
 
@@ -714,9 +710,15 @@ mod tests {
         assert!(p.item("B").unwrap().is_none(), "queued delete must hide item");
 
         // children() reflects all three mutations without reverting or resurrecting.
-        assert_eq!(names(&p.children("R", None, 100).unwrap().items), vec!["Docs", "Offline"]);
+        assert_eq!(
+            names(&p.children("R", None, 100).unwrap().items),
+            vec!["Docs", "Offline"]
+        );
         assert!(p.children("D", None, 100).unwrap().items.is_empty());
-        assert_eq!(names(&p.children(&local_id, None, 100).unwrap().items), vec!["a-moved.txt"]);
+        assert_eq!(
+            names(&p.children(&local_id, None, 100).unwrap().items),
+            vec!["a-moved.txt"]
+        );
 
         // changes_since() emits queued create, move, and delete.
         let changes = p.changes_since(before, 100, None).unwrap();
@@ -746,7 +748,10 @@ mod tests {
             .complete_pending_create_folder(p.drive, created.seq, &local_id, &real_folder)
             .unwrap();
         assert_eq!(p.item(&local_id).unwrap().unwrap().id, "REAL_OFFLINE");
-        assert_eq!(names(&p.children("REAL_OFFLINE", None, 100).unwrap().items), vec!["a-moved.txt"]);
+        assert_eq!(
+            names(&p.children("REAL_OFFLINE", None, 100).unwrap().items),
+            vec!["a-moved.txt"]
+        );
         let remap_changes = p.changes_since(after_queue, 100, None).unwrap();
         assert!(remap_changes.deleted.contains(&local_id));
         assert!(remap_changes.updated.iter().any(|i| i.id == "REAL_OFFLINE"));

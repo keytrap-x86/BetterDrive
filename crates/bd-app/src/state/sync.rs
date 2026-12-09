@@ -28,7 +28,6 @@ impl AppState {
         self.host.folder_path().map(|p| p.display().to_string().into())
     }
 
-
     pub fn tray_status(&self) -> (String, bool) {
         let has_refusals = !self.sync.refusals.is_empty();
         let has_error = self.status.failed;
@@ -55,7 +54,10 @@ impl AppState {
             return (self.status.text.to_string(), true);
         }
         if has_refusals {
-            return (t!("refusals.title", count = self.sync.refusals.len()).into_owned(), true);
+            return (
+                t!("refusals.title", count = self.sync.refusals.len()).into_owned(),
+                true,
+            );
         }
         if self.transfers.prefs.paused {
             return (t!("menu.paused").into_owned(), false);
@@ -72,13 +74,19 @@ impl AppState {
         if let Some(folder) = self.sync.folder_name.as_deref().filter(|s| !s.is_empty()) {
             return Some(folder.to_owned());
         }
-        self.auth.account
+        self.auth
+            .account
             .as_ref()
-            .map(|a| if a.email.is_empty() { a.name.as_ref() } else { a.email.as_ref() })
+            .map(|a| {
+                if a.email.is_empty() {
+                    a.name.as_ref()
+                } else {
+                    a.email.as_ref()
+                }
+            })
             .filter(|s| !s.is_empty())
             .map(str::to_owned)
     }
-
 
     pub fn is_idle(&self) -> bool {
         !self.busy && !self.status.failed && self.status.text == self.idle_status().text
@@ -199,11 +207,7 @@ impl AppState {
             cx,
             move |_, host| {
                 host.set_folder(enabled)?;
-                let usage = if enabled {
-                    host.local_disk_usage()
-                } else {
-                    Some((0, 0))
-                };
+                let usage = if enabled { host.local_disk_usage() } else { Some((0, 0)) };
                 Ok(usage)
             },
             move |this, usage| {
@@ -240,11 +244,8 @@ impl AppState {
             .iter()
             .filter(|task| super::types::task_belongs_to_account(task, self.auth.data_path.as_ref()))
             .collect();
-        let file_tasks: Vec<&bd_activity::Running> = account_tasks
-            .iter()
-            .copied()
-            .filter(|t| t.kind != Kind::Read)
-            .collect();
+        let file_tasks: Vec<&bd_activity::Running> =
+            account_tasks.iter().copied().filter(|t| t.kind != Kind::Read).collect();
         let read_task = account_tasks.iter().copied().find(|t| t.kind == Kind::Read);
 
         if self.storage.downloading_all {
@@ -355,8 +356,8 @@ impl AppState {
                     (d, tot)
                 }
             });
-            let pct = (total_bytes > 0)
-                .then(|| ((done_bytes as f64 / total_bytes as f64) * 100.0).clamp(0.0, 100.0) as f32);
+            let pct =
+                (total_bytes > 0).then(|| ((done_bytes as f64 / total_bytes as f64) * 100.0).clamp(0.0, 100.0) as f32);
             let title: SharedString = match current_name {
                 Some(name) if count > 1 => format!("{count_label} · {name} +{}", count - 1).into(),
                 Some(name) => format!("{count_label} · {name}").into(),
@@ -371,9 +372,7 @@ impl AppState {
                 ))
             });
             let sidebar_label: SharedString = match (count, pct) {
-                (1, Some(p)) => t!("sync.sidebar_one_pct", pct = format!("{p:.0}%"))
-                    .into_owned()
-                    .into(),
+                (1, Some(p)) => t!("sync.sidebar_one_pct", pct = format!("{p:.0}%")).into_owned().into(),
                 (n, Some(p)) => t!(
                     "sync.sidebar_many_pct",
                     count = group_thousands(n as u64),
@@ -404,16 +403,12 @@ impl AppState {
             .unwrap_or(0);
         if read_task.is_some() || self.sync.reading_items > 0 {
             let shown_total = read_total.max(read_items);
-            let pct = (read_total > 0 && read_items > 0).then(|| {
-                ((read_items as f64 / shown_total as f64) * 100.0).clamp(1.0, 99.0) as f32
-            });
+            let pct = (read_total > 0 && read_items > 0)
+                .then(|| ((read_items as f64 / shown_total as f64) * 100.0).clamp(1.0, 99.0) as f32);
             let title: SharedString = match (self.auth.library, read_items > 0) {
-                (true, true) => t!(
-                    "sync.progress_reading_sharepoint",
-                    items = group_thousands(read_items)
-                )
-                .into_owned()
-                .into(),
+                (true, true) => t!("sync.progress_reading_sharepoint", items = group_thousands(read_items))
+                    .into_owned()
+                    .into(),
                 (true, false) => t!("sync.progress_reading_sharepoint_start").into_owned().into(),
                 (false, true) => t!("sync.progress_reading", items = group_thousands(read_items))
                     .into_owned()

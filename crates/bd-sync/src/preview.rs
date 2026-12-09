@@ -187,10 +187,7 @@ impl<R: RemoteDrive> Engine<R> {
         decision: Decision,
     ) -> Result<()> {
         let remote_path = |r: &RemoteRow| -> Result<String> {
-            Ok(self
-                .store
-                .path_of(self.drive, &r.id)?
-                .unwrap_or_else(|| r.name.clone()))
+            Ok(self.store.path_of(self.drive, &r.id)?.unwrap_or_else(|| r.name.clone()))
         };
         let local_path = |l: &LocalRow| -> Result<String> { Ok(self.store.local_path(l.node_id)?.join("/")) };
 

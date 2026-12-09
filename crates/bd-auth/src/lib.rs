@@ -85,10 +85,7 @@ pub fn classify_rejection(code: &str, description: &str) -> AuthRejectionKind {
 
     // Check specific Entra ID AADSTS codes in the description first because
     // Entra often pairs them with a generic OAuth code like `invalid_grant` or `access_denied`.
-    if desc_uc.contains("AADSTS90094")
-        || desc_uc.contains("AADSTS65001")
-        || code_lc == "consent_required"
-    {
+    if desc_uc.contains("AADSTS90094") || desc_uc.contains("AADSTS65001") || code_lc == "consent_required" {
         return AuthRejectionKind::AdminConsentRequired;
     }
     if desc_uc.contains("AADSTS53000")
@@ -110,10 +107,7 @@ pub fn classify_rejection(code: &str, description: &str) -> AuthRejectionKind {
     {
         return AuthRejectionKind::UnauthorizedClient;
     }
-    if desc_uc.contains("AADSTS65004")
-        || code_lc == "access_denied"
-        || code_lc == "authorization_declined"
-    {
+    if desc_uc.contains("AADSTS65004") || code_lc == "access_denied" || code_lc == "authorization_declined" {
         return AuthRejectionKind::AccessDenied;
     }
     if code_lc == "expired_token" {
@@ -226,8 +220,7 @@ const BROWSER_LOGIN_TIMEOUT_SECS: u64 = 600;
 
 fn random_b64url(len: usize) -> Result<String> {
     let mut buf = vec![0u8; len];
-    getrandom::fill(&mut buf)
-        .map_err(|e| std::io::Error::other(format!("OS randomness unavailable: {e}")))?;
+    getrandom::fill(&mut buf).map_err(|e| std::io::Error::other(format!("OS randomness unavailable: {e}")))?;
     Ok(URL_SAFE_NO_PAD.encode(&buf))
 }
 
@@ -283,9 +276,7 @@ pub struct Authenticator {
 const EXPIRY_MARGIN_SECS: u64 = 120;
 
 fn now_unix() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs())
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
 
 fn lock_file_path(cache_path: &Path) -> PathBuf {
@@ -330,10 +321,7 @@ fn normalize_graph_scope(scope: &str) -> &str {
 }
 
 fn is_graph_scope(scope: &str) -> bool {
-    if let Some(rest) = scope
-        .strip_prefix("https://")
-        .or_else(|| scope.strip_prefix("http://"))
-    {
+    if let Some(rest) = scope.strip_prefix("https://").or_else(|| scope.strip_prefix("http://")) {
         let lower = rest.to_ascii_lowercase();
         GRAPH_SCOPE_HOSTS.iter().any(|host| lower.starts_with(host))
     } else {
@@ -363,10 +351,7 @@ fn ensure_offline_access(scopes: &str) -> String {
 }
 
 fn filter_graph_scopes(scopes: &str) -> Option<String> {
-    let kept: Vec<&str> = scopes
-        .split_whitespace()
-        .filter(|s| is_graph_scope(s))
-        .collect();
+    let kept: Vec<&str> = scopes.split_whitespace().filter(|s| is_graph_scope(s)).collect();
     if !kept.iter().any(|s| !is_oidc_meta_scope(s)) {
         return None;
     }
@@ -594,11 +579,7 @@ impl Authenticator {
             if now_unix() > deadline {
                 return Err(AuthError::LoginExpired);
             }
-            let accepted = tokio::time::timeout(
-                Duration::from_millis(250),
-                accept_any(&login.listeners),
-            )
-            .await;
+            let accepted = tokio::time::timeout(Duration::from_millis(250), accept_any(&login.listeners)).await;
             let mut stream = match accepted {
                 Ok(Ok(stream)) => stream,
                 Ok(Err(e)) => return Err(e.into()),
@@ -735,7 +716,8 @@ impl Authenticator {
                         if !expected_oid.eq_ignore_ascii_case(&actual_oid) {
                             return Err(AuthError::Rejected {
                                 code: "account_mismatch".into(),
-                                description: "consented with a different Microsoft account than the signed-in profile".into(),
+                                description: "consented with a different Microsoft account than the signed-in profile"
+                                    .into(),
                             });
                         }
                     }
@@ -783,10 +765,7 @@ impl Authenticator {
             access_token: tok.access_token,
             expires_at,
         }));
-        self.scoped_cached
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .clear();
+        self.scoped_cached.lock().unwrap_or_else(|p| p.into_inner()).clear();
         self.scoped_blocked_until
             .lock()
             .unwrap_or_else(|p| p.into_inner())
@@ -869,10 +848,7 @@ impl Authenticator {
     pub fn logout(&self) -> Result<()> {
         let _file_lock = lock_token_file(&self.cache_path)?;
         self.set_cached(None);
-        self.scoped_cached
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .clear();
+        self.scoped_cached.lock().unwrap_or_else(|p| p.into_inner()).clear();
         self.scoped_blocked_until
             .lock()
             .unwrap_or_else(|p| p.into_inner())
@@ -1050,9 +1026,7 @@ impl Authenticator {
         let granted_scopes = filter_graph_scopes(&tok.scope).unwrap_or(requested_scopes);
         let updated = StoredToken {
             client_id: stored.client_id.clone(),
-            refresh_token: tok
-                .refresh_token
-                .unwrap_or_else(|| stored.refresh_token.clone()),
+            refresh_token: tok.refresh_token.unwrap_or_else(|| stored.refresh_token.clone()),
             scopes: granted_scopes,
             access_token: Some(tok.access_token.clone()),
             access_expires_at: Some(expires_at),
@@ -1079,9 +1053,7 @@ impl Authenticator {
             || status == reqwest::StatusCode::REQUEST_TIMEOUT;
         match serde_json::from_slice::<ErrorResponse>(&body) {
             Ok(e) => {
-                if transient_status
-                    || matches!(e.error.as_str(), "temporarily_unavailable" | "server_error")
-                {
+                if transient_status || matches!(e.error.as_str(), "temporarily_unavailable" | "server_error") {
                     Err(AuthError::Transient {
                         status: code_u16,
                         description: if e.error_description.is_empty() {
@@ -1325,12 +1297,24 @@ async fn handle_loopback_request(stream: &mut TcpStream, expected_state: &str) -
     let method = parts.next().unwrap_or("");
     let target = parts.next().unwrap_or("");
     if method != "GET" || !target.starts_with('/') {
-        let _ = write_http_response(stream, "405 Method Not Allowed", "text/plain; charset=utf-8", "Method not allowed").await;
+        let _ = write_http_response(
+            stream,
+            "405 Method Not Allowed",
+            "text/plain; charset=utf-8",
+            "Method not allowed",
+        )
+        .await;
         return CallbackOutcome::Ignore;
     }
 
     let Ok(parsed) = Url::parse(&format!("http://localhost{target}")) else {
-        let _ = write_http_response(stream, "400 Bad Request", "text/plain; charset=utf-8", "Invalid request").await;
+        let _ = write_http_response(
+            stream,
+            "400 Bad Request",
+            "text/plain; charset=utf-8",
+            "Invalid request",
+        )
+        .await;
         return CallbackOutcome::Ignore;
     };
     if parsed.path() != "/" {
@@ -1415,7 +1399,12 @@ async fn handle_loopback_request(stream: &mut TcpStream, expected_state: &str) -
     CallbackOutcome::Ignore
 }
 
-async fn write_http_response(stream: &mut TcpStream, status: &str, content_type: &str, body: &str) -> std::io::Result<()> {
+async fn write_http_response(
+    stream: &mut TcpStream,
+    status: &str,
+    content_type: &str,
+    body: &str,
+) -> std::io::Result<()> {
     let response = format!(
         "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: no-store\r\n\r\n{body}",
         body.len()
@@ -1499,11 +1488,9 @@ mod tests {
         );
         assert!(html.contains("<title>Sign-in &lt;script&gt;&amp;&quot;bad&quot;&lt;/script&gt;</title>"));
         assert!(html.contains("<h1>Sign-in &lt;script&gt;&amp;&quot;bad&quot;&lt;/script&gt;</h1>"));
-        assert!(
-            html.contains(
-                "<p class=\"msg\">Error: &lt;img src=&quot;x&quot; onerror=&quot;alert(1)&quot;&gt; &amp; details</p>"
-            )
-        );
+        assert!(html.contains(
+            "<p class=\"msg\">Error: &lt;img src=&quot;x&quot; onerror=&quot;alert(1)&quot;&gt; &amp; details</p>"
+        ));
         assert!(!html.contains("<script>"));
         assert!(!html.contains("<img"));
     }
@@ -1522,10 +1509,7 @@ mod tests {
     fn pkce_challenge_matches_rfc7636_vector() {
         // RFC 7636 Appendix B test vector.
         let verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
-        assert_eq!(
-            pkce_challenge(verifier),
-            "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
-        );
+        assert_eq!(pkce_challenge(verifier), "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM");
     }
 
     #[tokio::test]
@@ -1552,7 +1536,10 @@ mod tests {
         let cache = std::env::temp_dir().join(format!("bd-auth-pkce-test-{}.json", std::process::id()));
         let _ = std::fs::remove_file(&cache);
         let auth = Authenticator::with_authority(&cache, &format!("http://127.0.0.1:{token_port}"));
-        let login = auth.begin_browser_login("cid-test", DEFAULT_SCOPES, None).await.unwrap();
+        let login = auth
+            .begin_browser_login("cid-test", DEFAULT_SCOPES, None)
+            .await
+            .unwrap();
 
         let parsed = Url::parse(&login.authorize_url).unwrap();
         let params: std::collections::HashMap<String, String> = parsed
@@ -1574,14 +1561,18 @@ mod tests {
         let client_task = tokio::spawn(async move {
             // 1. Browser fetches /favicon.ico first — must be ignored.
             let mut fav = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
-            fav.write_all(b"GET /favicon.ico HTTP/1.1\r\nHost: localhost\r\n\r\n").await.unwrap();
+            fav.write_all(b"GET /favicon.ico HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                .await
+                .unwrap();
             let mut sink = Vec::new();
             let _ = fav.read_to_end(&mut sink).await;
             assert!(String::from_utf8_lossy(&sink).starts_with("HTTP/1.1 404"));
 
             // 2. Stray request with wrong state — must be ignored.
             let mut bad = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
-            bad.write_all(b"GET /?code=evil&state=wrong HTTP/1.1\r\nHost: localhost\r\n\r\n").await.unwrap();
+            bad.write_all(b"GET /?code=evil&state=wrong HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                .await
+                .unwrap();
             sink.clear();
             let _ = bad.read_to_end(&mut sink).await;
             assert!(String::from_utf8_lossy(&sink).starts_with("HTTP/1.1 400"));
@@ -1615,7 +1606,10 @@ mod tests {
     async fn browser_login_surfaces_oauth_error_from_callback() {
         let cache = std::env::temp_dir().join(format!("bd-auth-pkce-err-{}.json", std::process::id()));
         let auth = Authenticator::with_authority(&cache, "http://127.0.0.1:1");
-        let login = auth.begin_browser_login("cid-test", DEFAULT_SCOPES, None).await.unwrap();
+        let login = auth
+            .begin_browser_login("cid-test", DEFAULT_SCOPES, None)
+            .await
+            .unwrap();
         let state = Url::parse(&login.authorize_url)
             .unwrap()
             .query_pairs()
@@ -1856,9 +1850,15 @@ mod tests {
                 let raw = String::from_utf8_lossy(&req[..n]).into_owned();
                 bodies_srv.lock().await.push(raw);
                 let body = match idx {
-                    0 => r#"{"access_token":"sp-tok","refresh_token":"ref-from-sp","expires_in":3600,"scope":"https://contoso.sharepoint.com/AllSites.Read"}"#,
-                    1 => r#"{"access_token":"graph-tok-2","refresh_token":"ref-graph-2","expires_in":3600,"scope":"Files.ReadWrite.All Sites.ReadWrite.All User.Read"}"#,
-                    _ => r#"{"access_token":"graph-tok-healed","refresh_token":"ref-healed","expires_in":3600,"scope":"Files.ReadWrite.All Sites.ReadWrite.All User.Read"}"#,
+                    0 => {
+                        r#"{"access_token":"sp-tok","refresh_token":"ref-from-sp","expires_in":3600,"scope":"https://contoso.sharepoint.com/AllSites.Read"}"#
+                    }
+                    1 => {
+                        r#"{"access_token":"graph-tok-2","refresh_token":"ref-graph-2","expires_in":3600,"scope":"Files.ReadWrite.All Sites.ReadWrite.All User.Read"}"#
+                    }
+                    _ => {
+                        r#"{"access_token":"graph-tok-healed","refresh_token":"ref-healed","expires_in":3600,"scope":"Files.ReadWrite.All Sites.ReadWrite.All User.Read"}"#
+                    }
                 };
                 let resp = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -1908,7 +1908,11 @@ mod tests {
         server.await.unwrap();
         let captured = bodies.lock().await;
         assert!(captured[1].contains("refresh_token=ref-from-sp"), "{}", captured[1]);
-        assert!(captured[1].contains("scope="), "Graph refresh must pass scope: {}", captured[1]);
+        assert!(
+            captured[1].contains("scope="),
+            "Graph refresh must pass scope: {}",
+            captured[1]
+        );
         assert!(captured[1].contains("Sites.ReadWrite.All"), "{}", captured[1]);
         assert!(!captured[1].contains("AllSites.Read"), "{}", captured[1]);
         assert!(captured[2].contains("Sites.ReadWrite.All"), "{}", captured[2]);
@@ -2107,10 +2111,7 @@ mod tests {
         })
         .unwrap();
         auth.invalidate().await;
-        assert_eq!(
-            auth.load().unwrap().access_token.as_deref(),
-            Some("acc-other-process")
-        );
+        assert_eq!(auth.load().unwrap().access_token.as_deref(), Some("acc-other-process"));
 
         cleanup_cache(&cache);
     }
@@ -2118,12 +2119,21 @@ mod tests {
     #[tokio::test]
     async fn parse_classifies_transient_and_rejected_errors() {
         let (port, _captured, server) = spawn_mock_http(vec![
-            ("503 Service Unavailable", r#"{"error":"service_down","error_description":"try later"}"#),
+            (
+                "503 Service Unavailable",
+                r#"{"error":"service_down","error_description":"try later"}"#,
+            ),
             ("429 Too Many Requests", "rate limited"),
             ("408 Request Timeout", "timed out"),
-            ("400 Bad Request", r#"{"error":"temporarily_unavailable","error_description":"busy"}"#),
+            (
+                "400 Bad Request",
+                r#"{"error":"temporarily_unavailable","error_description":"busy"}"#,
+            ),
             ("400 Bad Request", r#"{"error":"server_error","error_description":""}"#),
-            ("400 Bad Request", r#"{"error":"invalid_grant","error_description":"revoked"}"#),
+            (
+                "400 Bad Request",
+                r#"{"error":"invalid_grant","error_description":"revoked"}"#,
+            ),
             ("401 Unauthorized", "unauthorized plain text"),
         ])
         .await;
@@ -2134,7 +2144,10 @@ mod tests {
         for expected_status in [503u16, 429, 408, 400, 400] {
             let resp = http.post(&url).send().await.unwrap();
             let err = Authenticator::parse::<serde_json::Value>(resp).await.unwrap_err();
-            assert!(!err.is_permanent_rejection(), "expected transient for {expected_status}, got {err:?}");
+            assert!(
+                !err.is_permanent_rejection(),
+                "expected transient for {expected_status}, got {err:?}"
+            );
             match err {
                 AuthError::Transient { status, description } => {
                     assert_eq!(status, expected_status);
@@ -2302,7 +2315,10 @@ mod tests {
     #[test]
     fn classifies_entra_id_rejection_codes() {
         assert_eq!(
-            classify_rejection("consent_required", "AADSTS65001: The user or administrator has not consented"),
+            classify_rejection(
+                "consent_required",
+                "AADSTS65001: The user or administrator has not consented"
+            ),
             AuthRejectionKind::AdminConsentRequired
         );
         assert_eq!(
@@ -2310,11 +2326,17 @@ mod tests {
             AuthRejectionKind::AdminConsentRequired
         );
         assert_eq!(
-            classify_rejection("invalid_grant", "AADSTS53003: Access has been blocked by Conditional Access policies"),
+            classify_rejection(
+                "invalid_grant",
+                "AADSTS53003: Access has been blocked by Conditional Access policies"
+            ),
             AuthRejectionKind::ConditionalAccess
         );
         assert_eq!(
-            classify_rejection("unauthorized_client", "AADSTS700016: Application not found in directory"),
+            classify_rejection(
+                "unauthorized_client",
+                "AADSTS700016: Application not found in directory"
+            ),
             AuthRejectionKind::UnauthorizedClient
         );
         assert_eq!(
@@ -2335,7 +2357,9 @@ mod tests {
     fn recognizes_sovereign_graph_scope_hosts() {
         assert!(is_graph_scope("https://graph.microsoft.us/Files.ReadWrite"));
         assert!(is_graph_scope("https://dod-graph.microsoft.us/User.Read"));
-        assert!(is_graph_scope("https://microsoftgraph.chinacloudapi.cn/Files.ReadWrite.All"));
+        assert!(is_graph_scope(
+            "https://microsoftgraph.chinacloudapi.cn/Files.ReadWrite.All"
+        ));
         assert_eq!(
             normalize_graph_scope("https://graph.microsoft.us/Files.ReadWrite"),
             "Files.ReadWrite"

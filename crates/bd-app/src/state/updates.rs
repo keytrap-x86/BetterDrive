@@ -60,7 +60,9 @@ impl AppState {
         let current = std::env::var("BD_VERSION").unwrap_or_else(|_| self.updates.version.to_string());
         cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
             let reply = cx
-                .background_spawn(async move { call(bridge.as_ref(), "latest_release", json!({ "repo": crate::REPOSITORY })) })
+                .background_spawn(async move {
+                    call(bridge.as_ref(), "latest_release", json!({ "repo": crate::REPOSITORY }))
+                })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 this.updates.checking_updates = false;
@@ -173,7 +175,8 @@ impl AppState {
                     let _ = this.update(cx, |this, cx| {
                         this.updates.updating = false;
                         this.updates.update_asked = false;
-                        this.updates.update_note = Some(Status::info(t!("status.update_ready_manual", version = version)));
+                        this.updates.update_note =
+                            Some(Status::info(t!("status.update_ready_manual", version = version)));
                         cx.notify();
                     });
                     return;
@@ -204,5 +207,4 @@ impl AppState {
         })
         .detach();
     }
-
 }

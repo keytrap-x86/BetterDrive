@@ -7,9 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-use bd_model::names::{
-    has_office_lock_file, is_atomic_swap_backup, is_ooxml_filename as is_office_ooxml,
-};
+use bd_model::names::{has_office_lock_file, is_atomic_swap_backup, is_ooxml_filename as is_office_ooxml};
 use cloud_filter::error::{CResult, CloudErrorKind};
 use cloud_filter::ext::FileExt as _;
 use cloud_filter::filter::{info, ticket, Request, StateWatchEvent, SyncFilter};
@@ -159,11 +157,7 @@ impl Mount {
     pub fn refresh(&self) -> Result<Refreshed, Error> {
         let filter = self.filter();
         filter.ctx.stale.store(false, Ordering::SeqCst);
-        filter
-            .refused_dirs
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .clear();
+        filter.refused_dirs.lock().unwrap_or_else(|p| p.into_inner()).clear();
         let mut done = Refreshed::default();
         if let Some(root_entry) = filter.source.root_entry() {
             let _ = set_dir_readonly_acl(&self.path, root_entry.read_only);
@@ -439,26 +433,23 @@ pub fn mount(
         stale.clone(),
         presentation.display_name.clone(),
     );
-    let move_worker = spawn_move_worker(
-        moves.clone(),
-        source,
-        stale,
-        Duration::from_secs(2),
-        |item| {
-            // Windows marks a renamed item as changed; its content is not.
-            if !item.path.is_dir()
-                && unmodified(&item.path)
-                && with_mark(&item.path, |p| p.mark_in_sync(true, None).map(|_| ())).is_ok()
-            {
-                tell_shell_item(item.path.clone());
-            }
-        },
-    );
+    let move_worker = spawn_move_worker(moves.clone(), source, stale, Duration::from_secs(2), |item| {
+        // Windows marks a renamed item as changed; its content is not.
+        if !item.path.is_dir()
+            && unmodified(&item.path)
+            && with_mark(&item.path, |p| p.mark_in_sync(true, None).map(|_| ())).is_ok()
+        {
+            tell_shell_item(item.path.clone());
+        }
+    });
     bd_activity::log_info(
         "folder",
         &presentation.display_name,
         if needs_register {
-            format!("Mounted folder {} (registration updated for pinning & dehydration)", path.display())
+            format!(
+                "Mounted folder {} (registration updated for pinning & dehydration)",
+                path.display()
+            )
         } else {
             format!("Mounted folder {}", path.display())
         },
@@ -895,8 +886,11 @@ fn mark_at(path: &Path) -> Option<Vec<u8>> {
 pub(crate) fn set_pin_state(path: &Path, state: PinState) -> Result<(), String> {
     let first = match open_attr_placeholder(path, true)
         .map_err(|e| e.to_string())
-        .and_then(|mut p| p.mark_pin(state, PinOptions::default()).map(|_| ()).map_err(|e| e.to_string()))
-    {
+        .and_then(|mut p| {
+            p.mark_pin(state, PinOptions::default())
+                .map(|_| ())
+                .map_err(|e| e.to_string())
+        }) {
         Ok(()) => return Ok(()),
         Err(e) => e,
     };
@@ -904,7 +898,11 @@ pub(crate) fn set_pin_state(path: &Path, state: PinState) -> Result<(), String> 
         .write_access()
         .open(path)
         .map_err(|e| e.to_string())
-        .and_then(|mut p| p.mark_pin(state, PinOptions::default()).map(|_| ()).map_err(|e| e.to_string()))
+        .and_then(|mut p| {
+            p.mark_pin(state, PinOptions::default())
+                .map(|_| ())
+                .map_err(|e| e.to_string())
+        })
         .map_err(|second| format!("{first}; then {second}"))
 }
 
@@ -1031,8 +1029,7 @@ fn in_sync(path: &Path) -> bool {
 /// True when `path` is a BetterDrive Cloud Files placeholder marked in-sync
 /// with zero locally modified bytes (`InSync && ModifiedDataSize == 0`).
 pub fn is_placeholder_in_sync(path: &Path) -> bool {
-    placeholder_info(path)
-        .is_some_and(|i| !i.blob().is_empty() && i.is_in_sync() && i.modified_data_size() == 0)
+    placeholder_info(path).is_some_and(|i| !i.blob().is_empty() && i.is_in_sync() && i.modified_data_size() == 0)
 }
 
 /// Frees the disk space of every file under `root` that is safely at the
@@ -1527,8 +1524,7 @@ fn reconcile_dir(
                 subdirs.push((path, entry.id.clone()));
             } else if version != entry.version
                 || (in_sync(&path)
-                    && std::fs::symlink_metadata(&path)
-                        .is_ok_and(|m| m.is_file() && m.len() != entry.size))
+                    && std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_file() && m.len() != entry.size))
             {
                 // Never dehydrate or take an exclusive placeholder lock on an Office
                 // document while Word/Excel/PowerPoint holds a `~$` companion lock file:
@@ -1539,8 +1535,8 @@ fn reconcile_dir(
                     continue;
                 }
                 let new_mark = mark(entry);
-                let is_pinned = std::fs::symlink_metadata(&path)
-                    .is_ok_and(|m| m.file_attributes() & FILE_ATTRIBUTE_PINNED != 0);
+                let is_pinned =
+                    std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_attributes() & FILE_ATTRIBUTE_PINNED != 0);
                 // Cohabitation with Office direct uploads (AutoSave / Co-Authoring):
                 // if Office uploaded the new version to OneDrive AND wrote the identical
                 // bytes locally, adopt the new mark in-sync without dehydrating or conflicting.
@@ -1681,12 +1677,9 @@ fn reconcile_dir(
             // `placeholder.create` over it. Adopt as in-sync only if BOTH size and
             // QuickXorHash match OneDrive; otherwise leave it for `send_one` to upload.
             if !entry.is_folder && std::fs::symlink_metadata(&local).is_ok() {
-                let hash_matches = std::fs::metadata(&local)
-                    .is_ok_and(|m| m.is_file() && m.len() == entry.size)
+                let hash_matches = std::fs::metadata(&local).is_ok_and(|m| m.is_file() && m.len() == entry.size)
                     && !entry.version.is_empty()
-                    && bd_hash::hash_file(&local)
-                        .ok()
-                        .is_some_and(|h| h == entry.version);
+                    && bd_hash::hash_file(&local).ok().is_some_and(|h| h == entry.version);
                 if hash_matches {
                     match mark_file(&local, mark(entry)) {
                         Ok(()) => {
@@ -1703,10 +1696,7 @@ fn reconcile_dir(
                     }
                 }
                 if !has_office_lock_file(&local) {
-                    filter.note(format!(
-                        "kept {}: local file differs from OneDrive",
-                        local.display()
-                    ));
+                    filter.note(format!("kept {}: local file differs from OneDrive", local.display()));
                 }
                 done.skipped += 1;
                 continue;
@@ -2151,8 +2141,8 @@ fn spawn_root_watcher(
         FILE_NOTIFY_CHANGE_DIR_NAME, FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_WRITE,
         FILE_NOTIFY_CHANGE_SIZE,
     };
-    use windows_sys::Win32::System::IO::{GetOverlappedResult, OVERLAPPED};
     use windows_sys::Win32::System::Threading::{WaitForMultipleObjects, INFINITE};
+    use windows_sys::Win32::System::IO::{GetOverlappedResult, OVERLAPPED};
 
     let stop_event = Arc::new(OwnedEvent::new_manual_reset()?);
     let io_event = OwnedEvent::new_manual_reset()?;
@@ -2470,18 +2460,12 @@ impl WorkerContext {
     }
 
     fn requeue_touched(&self, path: PathBuf) {
-        self.touched
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .insert(path);
+        self.touched.lock().unwrap_or_else(|p| p.into_inner()).insert(path);
         self.wake_local();
     }
 
     fn record_completed(&self, sent: Sent) {
-        self.completed
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .merge(sent);
+        self.completed.lock().unwrap_or_else(|p| p.into_inner()).merge(sent);
     }
 
     fn take_completed(&self) -> Sent {
@@ -2497,10 +2481,7 @@ impl WorkerContext {
                 self.0.lock().unwrap_or_else(|p| p.into_inner()).remove(&self.1);
             }
         }
-        self.own
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .insert(id.to_owned());
+        self.own.lock().unwrap_or_else(|p| p.into_inner()).insert(id.to_owned());
         let _guard = OwnGuard(&self.own, id.to_owned());
         change()
     }
@@ -2557,10 +2538,7 @@ impl WorkerContext {
     }
 
     fn clear_pin_retry(&self, key: &str) {
-        self.pin_retries
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .remove(key);
+        self.pin_retries.lock().unwrap_or_else(|p| p.into_inner()).remove(key);
     }
 
     fn record_swap_base(&self, path: &Path, id: &str, base_version: &str) {
@@ -2585,10 +2563,7 @@ impl WorkerContext {
     }
 
     fn clear_swap_base(&self, key: &str) {
-        self.swap_bases
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .remove(key);
+        self.swap_bases.lock().unwrap_or_else(|p| p.into_inner()).remove(key);
     }
 
     /// Aligns a freshly uploaded placeholder when the server transformed the file
@@ -2606,9 +2581,7 @@ impl WorkerContext {
         let server_rewrote = entry.size != local_len
             || (is_office_ooxml(name)
                 && !entry.version.is_empty()
-                && bd_hash::hash_file(path)
-                    .ok()
-                    .is_some_and(|h| h != entry.version));
+                && bd_hash::hash_file(path).ok().is_some_and(|h| h != entry.version));
         if !server_rewrote {
             return;
         }
@@ -3011,8 +2984,8 @@ impl WorkerContext {
             };
         }
         let server_mark = mark(server);
-        let is_pinned = std::fs::symlink_metadata(&path)
-            .is_ok_and(|m| m.file_attributes() & FILE_ATTRIBUTE_PINNED != 0);
+        let is_pinned =
+            std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_attributes() & FILE_ATTRIBUTE_PINNED != 0);
         let aligned: Result<(), String> = if is_pinned {
             let prepared = if was_unmarked {
                 mark_file_state(&path, server_mark.clone(), true)
@@ -3085,10 +3058,7 @@ impl WorkerContext {
             PinGate::Ready => {}
             PinGate::Defer(_) => return HydrationOutcome { path, requeue: true },
             PinGate::Exhausted => {
-                return HydrationOutcome {
-                    path,
-                    requeue: false,
-                };
+                return HydrationOutcome { path, requeue: false };
             }
         }
         let rel = self.rel_what(&path);
@@ -3108,16 +3078,10 @@ impl WorkerContext {
                 if let Some(parent) = path.parent() {
                     tell_shell(parent.to_owned());
                 }
-                HydrationOutcome {
-                    path,
-                    requeue: false,
-                }
+                HydrationOutcome { path, requeue: false }
             }
             Err(e) => {
-                let requeue = matches!(
-                    self.record_pin_failure(key, &path, "hydrating", &e),
-                    Outcome::Wait(_)
-                );
+                let requeue = matches!(self.record_pin_failure(key, &path, "hydrating", &e), Outcome::Wait(_));
                 HydrationOutcome { path, requeue }
             }
         }
@@ -3271,11 +3235,7 @@ impl Filter {
             }
         }
         if !found.is_empty() {
-            self.ctx
-                .touched
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .extend(found);
+            self.ctx.touched.lock().unwrap_or_else(|p| p.into_inner()).extend(found);
         }
     }
 
@@ -3444,11 +3404,14 @@ impl Filter {
                 .flatten()
                 .filter(|e| e.is_folder);
             if let Some(entry) = existing {
-                let converted = Placeholder::options().write_access().open(path).and_then(|mut placeholder| {
-                    placeholder
-                        .convert_to_placeholder(ConvertOptions::default().blob(mark(&entry)).mark_in_sync(), None)
-                        .map(|_| ())
-                });
+                let converted = Placeholder::options()
+                    .write_access()
+                    .open(path)
+                    .and_then(|mut placeholder| {
+                        placeholder
+                            .convert_to_placeholder(ConvertOptions::default().blob(mark(&entry)).mark_in_sync(), None)
+                            .map(|_| ())
+                    });
                 match converted {
                     Ok(()) => tell_shell_item(path.to_owned()),
                     Err(e) => self.note(format!("marking folder {}: {e}", path.display())),
@@ -3462,11 +3425,17 @@ impl Filter {
             }
             return match self.source.create_folder(&parent_id, &name) {
                 Ok(entry) => {
-                    let converted = Placeholder::options().write_access().open(path).and_then(|mut placeholder| {
-                        placeholder
-                            .convert_to_placeholder(ConvertOptions::default().blob(mark(&entry)).mark_in_sync(), None)
-                            .map(|_| ())
-                    });
+                    let converted = Placeholder::options()
+                        .write_access()
+                        .open(path)
+                        .and_then(|mut placeholder| {
+                            placeholder
+                                .convert_to_placeholder(
+                                    ConvertOptions::default().blob(mark(&entry)).mark_in_sync(),
+                                    None,
+                                )
+                                .map(|_| ())
+                        });
                     match converted {
                         Ok(()) => tell_shell_item(path.to_owned()),
                         Err(e) => {
@@ -3526,7 +3495,9 @@ impl Filter {
                 }
             }
             Some((id, version)) => {
-                let Some(info) = info.as_ref() else { return Outcome::Nothing };
+                let Some(info) = info.as_ref() else {
+                    return Outcome::Nothing;
+                };
                 if info.is_in_sync() {
                     let key = path_key(path);
                     self.record_swap_base(path, id, version);
@@ -3574,7 +3545,6 @@ impl Filter {
             }
         }
     }
-
 
     /// Honors Explorer's "Free up space" (`PinState::Unpinned`) and "Always keep
     /// on this device" (`PinState::Pinned`) requests on an in-sync file placeholder.
@@ -3642,9 +3612,7 @@ impl Filter {
                         PinGate::Exhausted => return Outcome::Nothing,
                     }
                     match self.hydrations.enqueue(key, path.to_owned()) {
-                        EnqueueResult::Queued | EnqueueResult::Deduplicated | EnqueueResult::Closed => {
-                            Outcome::Nothing
-                        }
+                        EnqueueResult::Queued | EnqueueResult::Deduplicated | EnqueueResult::Closed => Outcome::Nothing,
                         EnqueueResult::Full => Outcome::Wait(Some(Duration::from_millis(100))),
                     }
                 } else {
@@ -3688,10 +3656,7 @@ impl Filter {
     ) -> CResult<()> {
         match asked {
             Ok(()) => {
-                self.pending
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .insert(id, then);
+                self.pending.lock().unwrap_or_else(|p| p.into_inner()).insert(id, then);
                 Ok(())
             }
             Err(err) => {
@@ -3797,10 +3762,7 @@ impl Filter {
     }
 
     fn take_swap_backup(&self, id: &str) -> Option<SwapBackup> {
-        self.swap_backups
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .remove(id)
+        self.swap_backups.lock().unwrap_or_else(|p| p.into_inner()).remove(id)
     }
 
     fn restore_swap_backup(&self, id: String, backup: SwapBackup) {
@@ -3859,9 +3821,7 @@ impl Filter {
         let mut bases = self.swap_bases.lock().unwrap_or_else(|p| p.into_inner());
         let mut fallback_version = String::new();
         if let Some(orig) = prev_swap.as_ref() {
-            if orig.original_path_key != target_key
-                && bases.get(&orig.original_path_key).is_some_and(|b| b.id == id)
-            {
+            if orig.original_path_key != target_key && bases.get(&orig.original_path_key).is_some_and(|b| b.id == id) {
                 if let Some(removed) = bases.remove(&orig.original_path_key) {
                     if fallback_version.is_empty() {
                         fallback_version = removed.base_version.clone();
@@ -3957,11 +3917,7 @@ impl Filter {
         let dir_key = path_key(dir);
         let prefix = format!("{}\\", dir_key.trim_end_matches(['\\', '/']));
         let mut bases = self.swap_bases.lock().unwrap_or_else(|p| p.into_inner());
-        let removing: Vec<String> = bases
-            .keys()
-            .filter(|k| k.starts_with(&prefix))
-            .cloned()
-            .collect();
+        let removing: Vec<String> = bases.keys().filter(|k| k.starts_with(&prefix)).cloned().collect();
         let mut undo_bases = Vec::with_capacity(removing.len());
         for key in removing {
             if let Some(removed) = bases.remove(&key) {
@@ -4011,10 +3967,7 @@ impl Filter {
     }
 
     fn clear_swap_base(&self, key: &str) {
-        self.swap_bases
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .remove(key);
+        self.swap_bases.lock().unwrap_or_else(|p| p.into_inner()).remove(key);
     }
 
     /// Prunes orphaned `swap_bases` entries whose paths no longer exist on disk
@@ -4147,7 +4100,10 @@ impl SyncFilter for Filter {
             if bd_model::names::is_safe_filename(&entry.name) {
                 safe_entries.push(entry);
             } else {
-                self.note(format!("skipped unsafe remote name {:?} while listing folder", entry.name));
+                self.note(format!(
+                    "skipped unsafe remote name {:?} while listing folder",
+                    entry.name
+                ));
             }
         }
         let mut placeholders: Vec<_> = safe_entries.iter().map(placeholder).collect();
@@ -4198,21 +4154,23 @@ impl SyncFilter for Filter {
             );
         }
         let mut cloud_err: Option<CloudErrorKind> = None;
-        let stream_res = self.source.read_chunks(&id, range.start, range.end, &mut |offset, bytes| {
-            let expected = CHUNK.min(range.end.saturating_sub(offset));
-            if bytes.len() as u64 != expected {
-                // The file is not the size Windows was told: trigger a refresh.
-                self.ctx.stale.store(true, Ordering::SeqCst);
-                cloud_err = Some(CloudErrorKind::NotInSync);
-                return Err("size mismatch".into());
-            }
-            if ticket.write_at(&bytes, offset).is_err() {
-                cloud_err = Some(CloudErrorKind::Unsuccessful);
-                return Err("ticket write failed".into());
-            }
-            let _ = ticket.report_progress(total, (offset + expected).saturating_sub(range.start));
-            Ok(())
-        });
+        let stream_res = self
+            .source
+            .read_chunks(&id, range.start, range.end, &mut |offset, bytes| {
+                let expected = CHUNK.min(range.end.saturating_sub(offset));
+                if bytes.len() as u64 != expected {
+                    // The file is not the size Windows was told: trigger a refresh.
+                    self.ctx.stale.store(true, Ordering::SeqCst);
+                    cloud_err = Some(CloudErrorKind::NotInSync);
+                    return Err("size mismatch".into());
+                }
+                if ticket.write_at(&bytes, offset).is_err() {
+                    cloud_err = Some(CloudErrorKind::Unsuccessful);
+                    return Err("ticket write failed".into());
+                }
+                let _ = ticket.report_progress(total, (offset + expected).saturating_sub(range.start));
+                Ok(())
+            });
         if stream_res.is_err() {
             return Err(cloud_err.unwrap_or(CloudErrorKind::NetworkUnavailable));
         }
@@ -4228,7 +4186,10 @@ impl SyncFilter for Filter {
         bd_activity::log_info(
             "folder",
             &self.folder_label(),
-            format!("Windows requested dehydration (allowed): {}", self.rel_what(&request.path())),
+            format!(
+                "Windows requested dehydration (allowed): {}",
+                self.rel_what(&request.path())
+            ),
         );
         ticket.pass().map_err(|_| CloudErrorKind::Unsuccessful)
     }
@@ -4306,9 +4267,9 @@ impl SyncFilter for Filter {
                 } else {
                     let prev_swap = self.take_swap_backup(&id);
                     let target_key = path_key(&target);
-                    let is_rollback = prev_swap
-                        .as_ref()
-                        .is_some_and(|orig| same_name(&orig.original_name, &name) && orig.original_path_key == target_key);
+                    let is_rollback = prev_swap.as_ref().is_some_and(|orig| {
+                        same_name(&orig.original_name, &name) && orig.original_path_key == target_key
+                    });
                     if is_rollback {
                         // App aborted its atomic save and restored the backup to its original name.
                         if let Some(orig) = prev_swap {
@@ -4325,13 +4286,9 @@ impl SyncFilter for Filter {
                             }
                         };
                         let asked = self.source.check_move(&id, &parent_id, &name);
-                        if let Err(err) = self.allow(
-                            &request,
-                            id.clone(),
-                            "move",
-                            asked,
-                            Pending::Move { parent_id, name },
-                        ) {
+                        if let Err(err) =
+                            self.allow(&request, id.clone(), "move", asked, Pending::Move { parent_id, name })
+                        {
                             if let Some(orig) = prev_swap {
                                 self.restore_swap_backup(id, orig);
                             }
@@ -4439,7 +4396,10 @@ mod tests {
             assert_eq!(w.last(), Some(&0));
             String::from_utf16(&w[..w.len() - 1]).unwrap()
         };
-        assert_eq!(decode(shell_path_wide(Path::new(r"C:\Users\Alice\Docs"))), r"C:\Users\Alice\Docs");
+        assert_eq!(
+            decode(shell_path_wide(Path::new(r"C:\Users\Alice\Docs"))),
+            r"C:\Users\Alice\Docs"
+        );
         assert_eq!(
             decode(shell_path_wide(Path::new(r"\\?\C:\Users\Alice\Docs"))),
             r"C:\Users\Alice\Docs"
@@ -4938,10 +4898,7 @@ mod tests {
         assert_eq!(send_and_wait(&filter, &renamed_path).replaced, 1);
         assert_eq!(
             *source.replace_calls.lock().unwrap(),
-            vec![
-                ("f-deep".into(), "v1".into()),
-                ("f-deep".into(), "v-uploaded".into()),
-            ]
+            vec![("f-deep".into(), "v1".into()), ("f-deep".into(), "v-uploaded".into()),]
         );
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -5111,7 +5068,10 @@ mod tests {
             delay = next_watcher_backoff_ms(delay);
             seq.push(delay);
         }
-        assert_eq!(seq, vec![500, 1_000, 2_000, 4_000, 8_000, 16_000, 30_000, 30_000, 30_000]);
+        assert_eq!(
+            seq,
+            vec![500, 1_000, 2_000, 4_000, 8_000, 16_000, 30_000, 30_000, 30_000]
+        );
     }
 
     #[test]

@@ -3,8 +3,8 @@
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{h_flex, v_flex, Icon, Sizable as _};
 use gpui_kit::{
-    div, prelude::FluentBuilder as _, px, AnyElement, Context, IntoElement, ParentElement as _,
-    SharedString, Styled as _, Window,
+    div, prelude::FluentBuilder as _, px, AnyElement, Context, IntoElement, ParentElement as _, SharedString,
+    Styled as _, Window,
 };
 use rust_i18n::t;
 
@@ -62,12 +62,8 @@ impl MainView {
         let selected_drives = &w.selected_drives;
         let account = w.account.as_ref();
 
-        let replaceable = found
-            .as_ref()
-            .filter(|f| !secondary && (f.running || f.autostart));
-        let signed_in_email = account
-            .map(|a| a.email.as_ref())
-            .filter(|e| !e.is_empty());
+        let replaceable = found.as_ref().filter(|f| !secondary && (f.running || f.autostart));
+        let signed_in_email = account.map(|a| a.email.as_ref()).filter(|e| !e.is_empty());
         let signed_in_personal = account.map(|a| a.personal);
         let hidden_import_count = found
             .as_ref()
@@ -80,23 +76,14 @@ impl MainView {
         let importable_profile = selected_drive.as_ref().filter(|d| {
             !secondary
                 && d.confdir.is_some()
-                && (d.rate_limit > 0
-                    || !d.skip_file.is_empty()
-                    || !d.skip_dir.is_empty()
-                    || d.sync_list.is_some())
+                && (d.rate_limit > 0 || !d.skip_file.is_empty() || !d.skip_dir.is_empty() || d.sync_list.is_some())
         });
         let importable = if importable_profile.is_some() {
             found.as_ref().filter(|_| !secondary)
         } else {
-            found
-                .as_ref()
-                .filter(|_| !secondary)
-                .filter(|f| {
-                    f.download_limit_kbps > 0
-                        || f.upload_limit_kbps > 0
-                        || !f.exclude.is_empty()
-                        || hidden_import_count > 0
-                })
+            found.as_ref().filter(|_| !secondary).filter(|f| {
+                f.download_limit_kbps > 0 || f.upload_limit_kbps > 0 || !f.exclude.is_empty() || hidden_import_count > 0
+            })
         };
 
         let typed_name = self
@@ -111,24 +98,23 @@ impl MainView {
                     .unwrap_or_else(|| "BetterDrive".into())
                     .to_string()
             });
-        let folder_summary: SharedString =
-            if let Some(drive) = takeover_drive.as_ref().filter(|_| using_takeover) {
-                drive.folder.display().to_string().into()
-            } else if !choices.folder {
-                text(t!("folder.disabled"))
-            } else if nameable {
-                match (&place, typed_name.is_empty()) {
-                    (Some(p), false) => {
-                        let sep = if cfg!(windows) { "\\" } else { "/" };
-                        format!("{p}{sep}{typed_name}").into()
-                    }
-                    (_, false) => typed_name.into(),
-                    (Some(p), true) => p.clone(),
-                    (None, true) => text(t!("setup.folder_title", app = file_manager)),
+        let folder_summary: SharedString = if let Some(drive) = takeover_drive.as_ref().filter(|_| using_takeover) {
+            drive.folder.display().to_string().into()
+        } else if !choices.folder {
+            text(t!("folder.disabled"))
+        } else if nameable {
+            match (&place, typed_name.is_empty()) {
+                (Some(p), false) => {
+                    let sep = if cfg!(windows) { "\\" } else { "/" };
+                    format!("{p}{sep}{typed_name}").into()
                 }
-            } else {
-                text(t!("setup.folder_title", app = file_manager))
-            };
+                (_, false) => typed_name.into(),
+                (Some(p), true) => p.clone(),
+                (None, true) => text(t!("setup.folder_title", app = file_manager)),
+            }
+        } else {
+            text(t!("setup.folder_title", app = file_manager))
+        };
 
         let mut summary = card(palette).child(
             row(
@@ -238,9 +224,8 @@ impl MainView {
                         cx,
                         move |next, _, cx| {
                             view.update(cx, |this, cx| {
-                                this.accounts.update(cx, |a, cx| {
-                                    a.set_confirm_stop_with_unselected(next, cx)
-                                });
+                                this.accounts
+                                    .update(cx, |a, cx| a.set_confirm_stop_with_unselected(next, cx));
                             });
                         },
                     )),
@@ -263,9 +248,8 @@ impl MainView {
                         cx,
                         move |next, _, cx| {
                             view.update(cx, |this, cx| {
-                                this.state.update(cx, |s, cx| {
-                                    s.toggle_setup(|c| c.stop_onedrive = next, cx)
-                                });
+                                this.state
+                                    .update(cx, |s, cx| s.toggle_setup(|c| c.stop_onedrive = next, cx));
                             });
                         },
                     )),
@@ -291,9 +275,8 @@ impl MainView {
                     cx,
                     move |next, _, cx| {
                         view.update(cx, |this, cx| {
-                            this.state.update(cx, |s, cx| {
-                                s.toggle_setup(|c| c.launch_at_login = next, cx)
-                            });
+                            this.state
+                                .update(cx, |s, cx| s.toggle_setup(|c| c.launch_at_login = next, cx));
                         });
                     },
                 )),
@@ -325,9 +308,8 @@ impl MainView {
                     cx,
                     move |next, _, cx| {
                         view.update(cx, |this, cx| {
-                            this.state.update(cx, |s, cx| {
-                                s.toggle_setup(|c| c.copy_unsynced_files = next, cx)
-                            });
+                            this.state
+                                .update(cx, |s, cx| s.toggle_setup(|c| c.copy_unsynced_files = next, cx));
                         });
                     },
                 )),
@@ -351,14 +333,10 @@ impl MainView {
                 }
             } else {
                 if found.download_limit_kbps > 0 {
-                    parts.push(
-                        t!("setup.import_download", limit = found.download_limit_kbps).into_owned(),
-                    );
+                    parts.push(t!("setup.import_download", limit = found.download_limit_kbps).into_owned());
                 }
                 if found.upload_limit_kbps > 0 {
-                    parts.push(
-                        t!("setup.import_upload", limit = found.upload_limit_kbps).into_owned(),
-                    );
+                    parts.push(t!("setup.import_upload", limit = found.upload_limit_kbps).into_owned());
                 }
                 if !found.exclude.is_empty() {
                     parts.push(t!("setup.import_exclude", count = found.exclude.len()).into_owned());
@@ -384,9 +362,8 @@ impl MainView {
                     cx,
                     move |next, _, cx| {
                         view.update(cx, |this, cx| {
-                            this.state.update(cx, |s, cx| {
-                                s.toggle_setup(|c| c.import_settings = next, cx)
-                            });
+                            this.state
+                                .update(cx, |s, cx| s.toggle_setup(|c| c.import_settings = next, cx));
                         });
                     },
                 )),
@@ -407,12 +384,11 @@ impl MainView {
             );
         }
 
-        let cta_label =
-            if using_takeover || (!secondary && replaceable.is_some() && will_stop_onedrive) {
-                text(t!("wizard.finish_switch"))
-            } else {
-                text(t!("setup.finish"))
-            };
+        let cta_label = if using_takeover || (!secondary && replaceable.is_some() && will_stop_onedrive) {
+            text(t!("wizard.finish_switch"))
+        } else {
+            text(t!("setup.finish"))
+        };
 
         v_flex()
             .gap_4()
@@ -485,8 +461,7 @@ impl MainView {
                                                 .to_string()
                                         })
                                 });
-                                this.accounts
-                                    .update(cx, |a, cx| a.finish_batch_migration(name, cx))
+                                this.accounts.update(cx, |a, cx| a.finish_batch_migration(name, cx))
                             })),
                     ),
             )

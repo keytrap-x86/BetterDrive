@@ -4,30 +4,30 @@ use std::rc::Rc;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
-    h_flex,
-    input::Input,
-    scroll::ScrollableElement as _,
-    v_flex, v_virtual_list, ActiveTheme, Icon, Sizable as _,
+    h_flex, input::Input, scroll::ScrollableElement as _, v_flex, v_virtual_list, ActiveTheme, Icon, Sizable as _,
 };
 use gpui_kit::{
-    div, point, prelude::FluentBuilder as _, px,
-    size, AnyElement, Context,
-    FontWeight, InteractiveElement as _, IntoElement, ParentElement as _, Pixels, SharedString, Size, StatefulInteractiveElement as _, Styled as _,
-    Window,
+    div, point, prelude::FluentBuilder as _, px, size, AnyElement, Context, FontWeight, InteractiveElement as _,
+    IntoElement, ParentElement as _, Pixels, SharedString, Size, StatefulInteractiveElement as _, Styled as _, Window,
 };
 use rust_i18n::t;
 
 use crate::theme::Tokens;
 use crate::ui::{
-    btn_ghost, card, divider, empty_state, focus_handle, segmented, severity_tag, status_pill,
-    ButtonCursorExt as _, SemanticTone,
+    btn_ghost, card, divider, empty_state, focus_handle, segmented, severity_tag, status_pill, ButtonCursorExt as _,
+    SemanticTone,
 };
 
 use super::components::{localize_log_message, text};
 use super::{LogFilter, MainView};
 
 impl MainView {
-    pub(super) fn page_logs(&mut self, palette: Tokens, window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
+    pub(super) fn page_logs(
+        &mut self,
+        palette: Tokens,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
         use bd_activity::LogLevel;
 
         let logs_search_input = self.ensure_logs_search(window, cx);
@@ -36,11 +36,7 @@ impl MainView {
         let is_fr = self.app.read(cx).settings.language.code() == "fr";
         let mono_font = cx.theme().mono_font_family.clone();
         let paused = self.logs_ui.paused;
-        let all_entries: &[bd_activity::LogEntry] = if paused {
-            &self.logs_ui.frozen
-        } else {
-            &state.sync.logs
-        };
+        let all_entries: &[bd_activity::LogEntry] = if paused { &self.logs_ui.frozen } else { &state.sync.logs };
         let warn_or_err_count = all_entries.iter().filter(|e| e.level != LogLevel::Info).count();
         let err_count = all_entries.iter().filter(|e| e.level == LogLevel::Error).count();
         let filter = self.logs_ui.filter;
@@ -152,11 +148,12 @@ impl MainView {
                         },
                     ))
                     .child(
-                        div()
-                            .w(px(188.))
-                            .font_weight(FontWeight::NORMAL)
-                            .text_xs()
-                            .child(Input::new(&logs_search_input).cleanable(true).h(px(34.)).rounded(px(8.))),
+                        div().w(px(188.)).font_weight(FontWeight::NORMAL).text_xs().child(
+                            Input::new(&logs_search_input)
+                                .cleanable(true)
+                                .h(px(34.))
+                                .rounded(px(8.)),
+                        ),
                     ),
             )
             .child(
@@ -254,12 +251,8 @@ impl MainView {
         let mut list_card = card(palette);
         if has_filtered {
             let row_h = 56.0_f32;
-            let row_sizes: Rc<Vec<Size<Pixels>>> = Rc::new(
-                filtered_indices
-                    .iter()
-                    .map(|_| size(px(0.), px(row_h)))
-                    .collect(),
-            );
+            let row_sizes: Rc<Vec<Size<Pixels>>> =
+                Rc::new(filtered_indices.iter().map(|_| size(px(0.), px(row_h))).collect());
             let filtered_indices = Rc::new(filtered_indices);
             let mono = mono_font.clone();
             let copied_id = self.logs_ui.copied_log_id;
@@ -425,7 +418,12 @@ impl MainView {
                     .gap_3()
                     .items_center()
                     .justify_between()
-                    .child(div().text_sm().text_color(palette.muted).child(text(t!("logs.no_matches"))))
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(palette.muted)
+                            .child(text(t!("logs.no_matches"))),
+                    )
                     .child(
                         btn_ghost("logs-filter-reset", palette, cx)
                             .label(text(t!("logs.filter_all")))
@@ -441,22 +439,19 @@ impl MainView {
             );
         }
 
-        vec![
-            v_flex()
-                .when(has_filtered, |col| col.flex_1().min_h_0())
-                .gap_3()
-                .child(toolbar.flex_none())
-                .child(list_card)
-                .child(
-                    div()
-                        .flex_none()
-                        .px_1()
-                        .text_xs()
-                        .text_color(palette.muted)
-                        .child(text(t!("logs.hint"))),
-                )
-                .into_any_element(),
-        ]
+        vec![v_flex()
+            .when(has_filtered, |col| col.flex_1().min_h_0())
+            .gap_3()
+            .child(toolbar.flex_none())
+            .child(list_card)
+            .child(
+                div()
+                    .flex_none()
+                    .px_1()
+                    .text_xs()
+                    .text_color(palette.muted)
+                    .child(text(t!("logs.hint"))),
+            )
+            .into_any_element()]
     }
-
 }

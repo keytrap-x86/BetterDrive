@@ -40,10 +40,7 @@ fn account_from_json_parses_identity_fields() {
         acc.web_url.as_deref(),
         Some("https://contoso-my.sharepoint.com/personal/alice_contoso_com/Documents")
     );
-    assert_eq!(
-        acc.tenant_id.as_deref(),
-        Some("72f988bf-86f1-41af-91ab-2d7cd011db47")
-    );
+    assert_eq!(acc.tenant_id.as_deref(), Some("72f988bf-86f1-41af-91ab-2d7cd011db47"));
 }
 
 #[test]
@@ -98,14 +95,10 @@ fn matching_takeover_drive_rejects_mismatched_email_without_tenant_and_web_url_m
         can_take_over_in_place: true,
         ..DetectedDrive::default()
     };
-    assert!(select_matching_takeover_drive(
-        Some(&account),
-        Some(&found_with(vec![tenant_only])),
-        false,
-        false,
-        true,
-    )
-    .is_none());
+    assert!(
+        select_matching_takeover_drive(Some(&account), Some(&found_with(vec![tenant_only])), false, false, true,)
+            .is_none()
+    );
 }
 
 #[test]
@@ -630,13 +623,7 @@ fn selective_sync_exclusions_resolve_and_persist_into_hidden_folders() {
     };
 
     let mut prefs = Prefs::default();
-    let applied = apply_selective_sync_exclusions(
-        &bridge,
-        &mut prefs,
-        &found,
-        Some("alice@outlook.com"),
-        Some(true),
-    );
+    let applied = apply_selective_sync_exclusions(&bridge, &mut prefs, &found, Some("alice@outlook.com"), Some(true));
     assert_eq!(applied, 3);
     assert_eq!(prefs.hidden_folders, vec!["F_PHOTOS", "F_OLD", "F_VIDEOS"]);
 

@@ -227,10 +227,7 @@ impl DownloadEstimate {
 
     /// True when the download fits on disk but leaves very little breathing room.
     pub fn low_margin(&self) -> bool {
-        self.total_bytes > 0
-            && self
-                .remaining_after()
-                .is_some_and(|rem| rem < Self::LOW_MARGIN_BYTES)
+        self.total_bytes > 0 && self.remaining_after().is_some_and(|rem| rem < Self::LOW_MARGIN_BYTES)
     }
 }
 
@@ -249,7 +246,10 @@ pub enum DiskUsage {
     #[default]
     Idle,
     Loading,
-    Ready { files: u64, bytes: u64 },
+    Ready {
+        files: u64,
+        bytes: u64,
+    },
     Unavailable,
 }
 
@@ -362,7 +362,10 @@ pub fn profile_folder_label(id: &str) -> String {
 
 /// Formats a list of Windows profile folder identifiers in the current language.
 pub fn format_profile_folders(ids: &[String]) -> String {
-    ids.iter().map(|id| profile_folder_label(id)).collect::<Vec<_>>().join(", ")
+    ids.iter()
+        .map(|id| profile_folder_label(id))
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 /// A size for people, in the units of the current language: 1.5 GB, 320 MB.

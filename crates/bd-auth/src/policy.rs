@@ -41,9 +41,7 @@ impl CloudPreset {
         let normalized = raw.trim().to_ascii_lowercase().replace(['_', ' '], "-");
         match normalized.as_str() {
             "" | "commercial" | "global" | "public" | "worldwide" => Ok(Self::Commercial),
-            "usgov" | "us-gov" | "gcchigh" | "gcc-high" | "usgovgcchigh" | "us-gov-gcc-high" => {
-                Ok(Self::UsGovGccHigh)
-            }
+            "usgov" | "us-gov" | "gcchigh" | "gcc-high" | "usgovgcchigh" | "us-gov-gcc-high" => Ok(Self::UsGovGccHigh),
             "dod" | "usgovdod" | "us-gov-dod" | "us-dod" => Ok(Self::UsGovDod),
             "china" | "cn" | "21vianet" | "gallatin" => Ok(Self::China),
             other => Err(PolicyError::InvalidCloud(other.to_owned())),
@@ -239,9 +237,7 @@ pub fn resolve_from_layers(
 ) -> std::result::Result<EnterprisePolicy, PolicyError> {
     let merged = os_layer.with_fallback(env_layer);
 
-    let client_id = merged
-        .client_id
-        .unwrap_or_else(|| default_client_id.trim().to_owned());
+    let client_id = merged.client_id.unwrap_or_else(|| default_client_id.trim().to_owned());
 
     let tenant_id = match merged.tenant_id {
         Some(t) => validate_tenant_id(&t)?,

@@ -355,9 +355,9 @@ impl Store {
     }
 
     pub fn get_mount(&self, mount_id: i64) -> Result<Option<SharedMountRow>> {
-        let mut st = self.conn.prepare_cached(&format!(
-            "SELECT {MOUNT_COLS} FROM shared_mounts WHERE mount_id = ?1"
-        ))?;
+        let mut st = self
+            .conn
+            .prepare_cached(&format!("SELECT {MOUNT_COLS} FROM shared_mounts WHERE mount_id = ?1"))?;
         Ok(st.query_row([mount_id], mount_row).optional()?)
     }
 
@@ -434,7 +434,9 @@ impl Store {
                 params![mount_id, drive_id],
             )?;
             let mut seq: i64 =
-                conn.query_row("SELECT change_seq FROM drives WHERE drive_id = ?1", [drive_id], |r| r.get(0))?;
+                conn.query_row("SELECT change_seq FROM drives WHERE drive_id = ?1", [drive_id], |r| {
+                    r.get(0)
+                })?;
             seq += 1;
             conn.execute(
                 "UPDATE items SET read_only = 1, perms = 0, change_seq = ?3
@@ -792,8 +794,7 @@ impl Store {
                 seq += 1;
                 let unique_id = it.etag.as_deref().and_then(extract_etag_guid);
                 let checked_out_other = it.checked_out_by.as_deref().is_some_and(|who| {
-                    !who.is_empty()
-                        && (account_username.is_empty() || !who.eq_ignore_ascii_case(&account_username))
+                    !who.is_empty() && (account_username.is_empty() || !who.eq_ignore_ascii_case(&account_username))
                 });
                 upsert.execute(params![
                     drive_id,
@@ -858,7 +859,9 @@ impl Store {
                     return Ok(0u64);
                 }
                 let mut seq: i64 =
-                    conn.query_row("SELECT change_seq FROM drives WHERE drive_id = ?1", [drive_id], |r| r.get(0))?;
+                    conn.query_row("SELECT change_seq FROM drives WHERE drive_id = ?1", [drive_id], |r| {
+                        r.get(0)
+                    })?;
                 let mut mark_stale = conn.prepare_cached(
                     "UPDATE items SET remote_deleted = 1, dirty = 1, change_seq = ?2 WHERE local_id = ?1",
                 )?;

@@ -4,28 +4,18 @@ use std::time::Duration;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::base::motion::transition;
-use gpui_kit::component::{
-    h_flex,
-    progress::Progress,
-    v_flex, ActiveTheme, Icon, Sizable as _,
-};
+use gpui_kit::component::{h_flex, progress::Progress, v_flex, ActiveTheme, Icon, Sizable as _};
 use gpui_kit::{
-    canvas, div, linear_color_stop, linear_gradient, prelude::FluentBuilder as _, px, Context, Div, Entity,
-    FontWeight, InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, WeakEntity,
-    Window,
+    canvas, div, linear_color_stop, linear_gradient, prelude::FluentBuilder as _, px, Context, Div, Entity, FontWeight,
+    InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString, StatefulInteractiveElement as _,
+    Styled as _, Subscription, WeakEntity, Window,
 };
 use rust_i18n::t;
 
 use crate::accounts::Accounts;
 use crate::telemetry::{format_net_rate, TelemetrySampler};
 use crate::theme::Tokens;
-use crate::ui::{
-    btn_icon_compact,
-    count_badge,
-    focus_handle,
-    telemetry_chip,
-    SemanticTone,
-};
+use crate::ui::{btn_icon_compact, count_badge, focus_handle, telemetry_chip, SemanticTone};
 
 use super::components::{paint_series, service_icon, text};
 use super::{Layout, MainView, Page};
@@ -97,19 +87,8 @@ impl Render for TelemetryFooter {
         let net_color = tokens.apricot;
         let base_fill = if tokens.dark { 0.20 } else { 0.14 };
 
-        let ram_min = (ram
-            .iter()
-            .copied()
-            .fold(f32::INFINITY, f32::min)
-            .min(last_ram)
-            - 8.0)
-            .max(0.0);
-        let ram_max = ram
-            .iter()
-            .copied()
-            .fold(0.0_f32, f32::max)
-            .max(ram_min + 24.0)
-            + 8.0;
+        let ram_min = (ram.iter().copied().fold(f32::INFINITY, f32::min).min(last_ram) - 8.0).max(0.0);
+        let ram_max = ram.iter().copied().fold(0.0_f32, f32::max).max(ram_min + 24.0) + 8.0;
         let cpu_peak = cpu.iter().copied().fold(8.0_f32, f32::max).max(8.0);
         let net_peak = net.iter().copied().fold(1024.0_f32, f32::max).max(1024.0);
 
@@ -128,8 +107,24 @@ impl Render for TelemetryFooter {
             |_, _, _| (),
             move |bounds, (), window, _| {
                 paint_series(window, bounds, &ram, ram_min, ram_max, ram_color.opacity(ram_a), ram_f);
-                paint_series(window, bounds, &cpu, 0.0, cpu_peak * 1.15, cpu_color.opacity(cpu_a), cpu_f);
-                paint_series(window, bounds, &net, 0.0, net_peak * 1.15, net_color.opacity(net_a), net_f);
+                paint_series(
+                    window,
+                    bounds,
+                    &cpu,
+                    0.0,
+                    cpu_peak * 1.15,
+                    cpu_color.opacity(cpu_a),
+                    cpu_f,
+                );
+                paint_series(
+                    window,
+                    bounds,
+                    &net,
+                    0.0,
+                    net_peak * 1.15,
+                    net_color.opacity(net_a),
+                    net_f,
+                );
             },
         )
         .size_full();
@@ -224,7 +219,6 @@ impl Render for TelemetryFooter {
 }
 
 impl MainView {
-
     // ---- Settings pages -------------------------------------------------
 
     /// The accounts of this computer, shown at the top of the sidebar on a crisp 9px left grid
@@ -414,11 +408,7 @@ impl MainView {
                                             .child(primary),
                                     )
                                     .children(subtitle.map(|sub| {
-                                        div()
-                                            .text_size(px(11.))
-                                            .text_color(tokens.muted)
-                                            .truncate()
-                                            .child(sub)
+                                        div().text_size(px(11.)).text_color(tokens.muted).truncate().child(sub)
                                     })),
                             )
                             .when_some(status_dot, |item, color| {
@@ -484,13 +474,14 @@ impl MainView {
             )
             .when(can_add, |bar| {
                 bar.child(
-                    btn_icon_compact("switcher-add-account", IconName::Plus, text(t!("accounts.add")))
-                        .on_click(cx.listener(|this, _, _, cx| {
+                    btn_icon_compact("switcher-add-account", IconName::Plus, text(t!("accounts.add"))).on_click(
+                        cx.listener(|this, _, _, cx| {
                             let added = this.accounts.update(cx, |accounts, cx| accounts.add(cx));
                             if let Err(e) = added {
                                 this.state.update(cx, |s, cx| s.report(Err(e), cx));
                             }
-                        })),
+                        }),
+                    ),
                 )
             });
 
@@ -506,7 +497,13 @@ impl MainView {
         )
     }
 
-    pub(super) fn render_sidebar(&mut self, tokens: Tokens, layout: Layout, window: &mut Window, cx: &mut Context<Self>) -> Div {
+    pub(super) fn render_sidebar(
+        &mut self,
+        tokens: Tokens,
+        layout: Layout,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let switcher = self.account_switcher(tokens, window, cx);
         let state = self.state.read(cx);
         let current = self.motion.page;
@@ -612,17 +609,14 @@ impl MainView {
             SemanticTone::Warning,
         );
 
-        let nav_group = div()
-            .relative()
-            .child(nav_sliding_bg)
-            .child(
-                v_flex()
-                    .relative()
-                    .gap(px(NAV_GAP))
-                    .child(nav_sync)
-                    .child(nav_activity)
-                    .child(nav_settings),
-            );
+        let nav_group = div().relative().child(nav_sliding_bg).child(
+            v_flex()
+                .relative()
+                .gap(px(NAV_GAP))
+                .child(nav_sync)
+                .child(nav_activity)
+                .child(nav_settings),
+        );
 
         v_flex()
             .w(px(layout.sidebar_w))
@@ -638,5 +632,4 @@ impl MainView {
             .child(div().flex_1())
             .child(self.telemetry_footer.clone())
     }
-
 }

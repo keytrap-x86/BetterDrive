@@ -237,9 +237,9 @@ impl Store {
     /// Returns the most recent pending `seq` targeting `id` (if any), for causal dependency chaining.
     pub fn latest_pending_seq_for(&self, drive: i64, id: &str) -> Result<Option<i64>> {
         let resolved = self.resolve_id(drive, id)?;
-        let mut st = self.conn.prepare_cached(
-            "SELECT MAX(seq) FROM pending_ops WHERE drive_id = ?1 AND target_id = ?2",
-        )?;
+        let mut st = self
+            .conn
+            .prepare_cached("SELECT MAX(seq) FROM pending_ops WHERE drive_id = ?1 AND target_id = ?2")?;
         Ok(st.query_row(params![drive, resolved], |r| r.get(0))?)
     }
 
@@ -452,13 +452,7 @@ impl Store {
     }
 
     /// Updates retry metadata after a transient replay failure.
-    pub fn record_pending_retry(
-        &self,
-        seq: i64,
-        retry_count: u32,
-        next_retry_at: i64,
-        last_error: &str,
-    ) -> Result<()> {
+    pub fn record_pending_retry(&self, seq: i64, retry_count: u32, next_retry_at: i64, last_error: &str) -> Result<()> {
         self.conn.execute(
             "UPDATE pending_ops SET retry_count = ?2, next_retry_at = ?3, last_error = ?4 WHERE seq = ?1",
             params![seq, retry_count as i64, next_retry_at, last_error],
@@ -488,10 +482,7 @@ impl Store {
                 }
                 let dep_dead = op.dep_seq.is_some_and(|d| to_remove_seqs.contains(&d));
                 let target_dead = dead_provisional.contains(&op.target_id);
-                let parent_dead = op
-                    .parent_id
-                    .as_deref()
-                    .is_some_and(|p| dead_provisional.contains(p));
+                let parent_dead = op.parent_id.as_deref().is_some_and(|p| dead_provisional.contains(p));
                 if dep_dead || target_dead || parent_dead {
                     to_remove_seqs.insert(op.seq);
                     if op.kind == PendingOpKind::CreateFolder && is_provisional_id(&op.target_id) {
@@ -503,10 +494,7 @@ impl Store {
                 break;
             }
         }
-        let removed: Vec<PendingOp> = all
-            .into_iter()
-            .filter(|o| to_remove_seqs.contains(&o.seq))
-            .collect();
+        let removed: Vec<PendingOp> = all.into_iter().filter(|o| to_remove_seqs.contains(&o.seq)).collect();
         self.immediate_tx(|conn| {
             let mut change_seq: i64 =
                 conn.query_row("SELECT change_seq FROM drives WHERE drive_id = ?1", [drive], |r| r.get(0))?;
@@ -831,9 +819,7 @@ impl Store {
         if !self.has_pending_ops(drive)? {
             return self.remote_child(drive, &parent_resolved, nfc_name.as_ref());
         }
-        let same = |candidate: &str| {
-            crate::trees::to_nfc(candidate).eq_ignore_ascii_case(nfc_name.as_ref())
-        };
+        let same = |candidate: &str| crate::trees::to_nfc(candidate).eq_ignore_ascii_case(nfc_name.as_ref());
         let overlay = self.pending_overlay(drive)?;
         // 1. Check created folders in this parent.
         for row in overlay.created.values() {
@@ -861,10 +847,7 @@ impl Store {
         // 3. Check DB child, ensuring it was not deleted or moved away in overlay.
         if let Some(db_child) = self.remote_child(drive, &parent_resolved, nfc_name.as_ref())? {
             if let Some(eff) = self.effective_get_with_overlay(drive, &db_child.id, &overlay)? {
-                if !eff.deleted
-                    && eff.parent_id.as_deref() == Some(parent_resolved.as_str())
-                    && same(&eff.name)
-                {
+                if !eff.deleted && eff.parent_id.as_deref() == Some(parent_resolved.as_str()) && same(&eff.name) {
                     return Ok(Some(eff));
                 }
             }
@@ -881,9 +864,7 @@ impl Store {
         let overlay = self.pending_overlay(drive)?;
         // Any offline-created folder inside `parent_resolved`?
         for row in overlay.created.values() {
-            if row.parent_id.as_deref() == Some(parent_resolved.as_str())
-                && !overlay.is_explicitly_deleted(&row.id)
-            {
+            if row.parent_id.as_deref() == Some(parent_resolved.as_str()) && !overlay.is_explicitly_deleted(&row.id) {
                 return Ok(true);
             }
         }

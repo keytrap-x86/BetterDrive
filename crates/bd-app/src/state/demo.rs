@@ -12,8 +12,8 @@ use crate::settings::Settings;
 
 use super::types::{read_summary, OneDriveRefreshGate};
 use super::{
-    Account, AppState, AuthState, DiskUsage, DownloadCheck, FolderList, MigrationState, Refusal,
-    SetupChoices, Status, StorageState, SyncState, TopFolder, TransferState, UpdateState,
+    Account, AppState, AuthState, DiskUsage, DownloadCheck, FolderList, MigrationState, Refusal, SetupChoices, Status,
+    StorageState, SyncState, TopFolder, TransferState, UpdateState,
 };
 
 /// What the activity page shows in the demo window.
@@ -257,8 +257,7 @@ impl AppState {
                 }),
                 onedrive_stopped: false,
                 supports_profile_migration: cfg!(windows),
-                supports_in_place_takeover: std::env::var_os("BD_SETUP").is_some()
-                    || host.supports_in_place_takeover(),
+                supports_in_place_takeover: std::env::var_os("BD_SETUP").is_some() || host.supports_in_place_takeover(),
                 takeover_active: false,
                 migrated_folders: Vec::new(),
                 setup: SetupChoices::default(),
@@ -266,5 +265,4 @@ impl AppState {
             host,
         }
     }
-
 }

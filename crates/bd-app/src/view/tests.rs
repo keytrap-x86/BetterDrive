@@ -31,10 +31,7 @@ fn localize_log_message_translates_structured_lines_for_french_and_cleans_englis
         localize_log_message("Refreshed folder: -3 added, 1 removed", false).as_ref(),
         "Refreshed folder: 3 added, 1 removed"
     );
-    assert_eq!(
-        localize_log_message("Plain log line", false).as_ref(),
-        "Plain log line"
-    );
+    assert_eq!(localize_log_message("Plain log line", false).as_ref(), "Plain log line");
     assert_eq!(
         localize_log_message("Refreshed file list (42 items)", true).as_ref(),
         "Liste des fichiers actualisée (42 éléments)"
@@ -68,7 +65,12 @@ fn typed_limit_parses_blank_as_zero_and_rejects_invalid_text() {
 
 #[test]
 fn login_prompt_prefers_device_code_then_browser_then_none() {
-    let mut state = AppState::demo(Arc::new(StubHost { data_dir: std::env::temp_dir() }), false);
+    let mut state = AppState::demo(
+        Arc::new(StubHost {
+            data_dir: std::env::temp_dir(),
+        }),
+        false,
+    );
     state.auth.login_code = None;
     state.auth.login_uri = None;
     assert_eq!(login_prompt(&state), None);
@@ -77,8 +79,5 @@ fn login_prompt_prefers_device_code_then_browser_then_none() {
     assert_eq!(login_prompt(&state), Some(LoginPrompt::Browser));
 
     state.auth.login_code = Some("ABCD-1234".into());
-    assert_eq!(
-        login_prompt(&state),
-        Some(LoginPrompt::DeviceCode("ABCD-1234".into()))
-    );
+    assert_eq!(login_prompt(&state), Some(LoginPrompt::DeviceCode("ABCD-1234".into())));
 }

@@ -142,10 +142,7 @@ impl<J: Send + 'static> DedupPool<J> {
     /// True if `key` is currently queued or running.
     pub fn is_active(&self, key: &str) -> bool {
         let (lock, _) = &*self.state;
-        lock.lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .active
-            .contains_key(key)
+        lock.lock().unwrap_or_else(|p| p.into_inner()).active.contains_key(key)
     }
 
     /// Marks an already-active key as needing a re-check when its active job
@@ -245,7 +242,10 @@ mod tests {
         pool.wait_idle();
         assert_eq!(done.load(Ordering::SeqCst), 12);
         let observed_peak = peak.load(Ordering::SeqCst);
-        assert!(observed_peak >= 2, "expected concurrent execution, peak={observed_peak}");
+        assert!(
+            observed_peak >= 2,
+            "expected concurrent execution, peak={observed_peak}"
+        );
         assert!(observed_peak <= 3, "exceeded worker bound: peak={observed_peak}");
         pool.shutdown();
     }

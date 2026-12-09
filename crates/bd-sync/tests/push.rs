@@ -139,7 +139,9 @@ async fn accept_ws(listener: &TcpListener) -> TcpStream {
         .lines()
         .find_map(|l| {
             let (k, v) = l.split_once(':')?;
-            k.trim().eq_ignore_ascii_case("sec-websocket-key").then(|| v.trim().to_owned())
+            k.trim()
+                .eq_ignore_ascii_case("sec-websocket-key")
+                .then(|| v.trim().to_owned())
         })
         .unwrap();
     let accept = test_ws_accept(&key);
@@ -221,21 +223,14 @@ async fn debounces_burst_notifications_into_single_wakeup_and_handles_ping_pong(
 
         // Send a rapid burst of 8 notification frames within ~20 ms.
         for i in 0..8 {
-            write_server_text(
-                &mut ws,
-                &format!(r#"42/cb,["notification",{{"seq":{i}}}]"#),
-            )
-            .await;
+            write_server_text(&mut ws, &format!(r#"42/cb,["notification",{{"seq":{i}}}]"#)).await;
             tokio::time::sleep(Duration::from_millis(3)).await;
         }
         // Keep connection open until test finishes.
         tokio::time::sleep(Duration::from_secs(2)).await;
     });
 
-    let source = Arc::new(MockPushSource::new(
-        format!("http://{addr}/cb?snthgk=tok"),
-        None,
-    ));
+    let source = Arc::new(MockPushSource::new(format!("http://{addr}/cb?snthgk=tok"), None));
     let handle = PushWatcher::spawn(source, Arc::new(|| false), fast_config());
 
     // Wait for Engine.IO pong verification.
@@ -355,11 +350,7 @@ async fn renews_subscription_proactively_before_expiry() {
     });
 
     // Format an expiration ~1 second in the future so renewal fires quickly.
-    let exp_secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_secs()
-        + 1;
+    let exp_secs = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() + 1;
     let exp_iso = format_unix_rfc3339(exp_secs);
 
     let source = Arc::new(MockPushSource::new(

@@ -308,10 +308,7 @@ pub(crate) fn match_takeover_drive(
         if !lib.title.is_empty() {
             if let Some(exact) = candidates.iter().find(|d| {
                 d.label.eq_ignore_ascii_case(&lib.title)
-                    && (lib.email.is_empty()
-                        || d.email
-                            .as_deref()
-                            .is_none_or(|e| e.eq_ignore_ascii_case(&lib.email)))
+                    && (lib.email.is_empty() || d.email.as_deref().is_none_or(|e| e.eq_ignore_ascii_case(&lib.email)))
             }) {
                 return Some((*exact).clone());
             }
@@ -339,11 +336,7 @@ pub(crate) fn select_matching_takeover_drive(
     }
     let account = account?;
     let found = found?;
-    found
-        .drives
-        .iter()
-        .find(|d| drive_matches_account(d, account))
-        .cloned()
+    found.drives.iter().find(|d| drive_matches_account(d, account)).cloned()
 }
 
 /// Executes the folder setup step of `finish_setup`, re-verifying the takeover candidate
@@ -505,14 +498,10 @@ pub(super) fn apply_selective_sync_exclusions(
                                 resolved = Some(parent);
                                 break;
                             }
-                            let next = call(
-                                bridge,
-                                "child",
-                                json!({ "parent": parent, "name": segments[idx] }),
-                            )
-                            .ok()
-                            .filter(|v| v.get("folder").and_then(|f| f.as_bool()).unwrap_or(false))
-                            .and_then(|v| v.get("id").and_then(|id| id.as_str()).map(str::to_owned));
+                            let next = call(bridge, "child", json!({ "parent": parent, "name": segments[idx] }))
+                                .ok()
+                                .filter(|v| v.get("folder").and_then(|f| f.as_bool()).unwrap_or(false))
+                                .and_then(|v| v.get("id").and_then(|id| id.as_str()).map(str::to_owned));
                             cur = next.map(|id| (id, idx + 1));
                         }
                     }

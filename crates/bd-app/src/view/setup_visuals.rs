@@ -4,23 +4,16 @@ use std::time::{Duration, Instant};
 
 use gpui_kit::assets::IconName;
 use gpui_kit::base::motion::transition;
-use gpui_kit::component::{
-    h_flex,
-    v_flex, Icon, Sizable as _,
-};
+use gpui_kit::component::{h_flex, v_flex, Icon, Sizable as _};
 use gpui_kit::{
-    canvas, div, img, point, px, rgb,
-    size, Bounds, BoxShadow, Context, Corners, Div,
-    FontWeight, Hsla, InteractiveElement as _, IntoElement, ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _,
-    Window,
+    canvas, div, img, point, px, rgb, size, Bounds, BoxShadow, Context, Corners, Div, FontWeight, Hsla,
+    InteractiveElement as _, IntoElement, ParentElement as _, SharedString, StatefulInteractiveElement as _,
+    Styled as _, Window,
 };
 
 use crate::settings::Appearance;
 use crate::theme::Tokens;
-use crate::ui::{
-    btn_primary_lg, btn_secondary_lg,
-    focus_handle,
-};
+use crate::ui::{btn_primary_lg, btn_secondary_lg, focus_handle};
 
 use super::MainView;
 
@@ -123,9 +116,27 @@ impl MainView {
             ]);
 
         let items: [(usize, &'static str, IconName, Appearance, Hsla); 3] = [
-            (0, "wizard-theme-sys", IconName::SunMoon, Appearance::System, palette.primary),
-            (1, "wizard-theme-light", IconName::Sun, Appearance::Light, palette.apricot),
-            (2, "wizard-theme-dark", IconName::Moon, Appearance::Dark, palette.primary),
+            (
+                0,
+                "wizard-theme-sys",
+                IconName::SunMoon,
+                Appearance::System,
+                palette.primary,
+            ),
+            (
+                1,
+                "wizard-theme-light",
+                IconName::Sun,
+                Appearance::Light,
+                palette.apricot,
+            ),
+            (
+                2,
+                "wizard-theme-dark",
+                IconName::Moon,
+                Appearance::Dark,
+                palette.primary,
+            ),
         ];
 
         let mut row = h_flex().relative().gap(px(gap)).items_center();
@@ -186,11 +197,7 @@ impl MainView {
                             crate::apply_appearance(choice, Some(window), cx);
                         }
                     }))
-                    .child(
-                        div()
-                            .mt(px(lift))
-                            .child(Icon::new(icon).small().text_color(icon_color)),
-                    ),
+                    .child(div().mt(px(lift)).child(Icon::new(icon).small().text_color(icon_color))),
             );
         }
 
@@ -255,7 +262,12 @@ fn icon_angle_color(ang: f32, color_shift: f32) -> Hsla {
 /// Renders the BetterDrive app icon surrounded by an organic, wavy solar-corona
 /// glow whose individual rays vary in length, thickness, and sway speed — colored
 /// from the icon's Indigo / Orchid Pink / Warm Apricot palette.
-pub(super) fn render_shiny_logo(side: f32, palette: Tokens, started_at: Instant, reduce_motion: bool) -> impl IntoElement {
+pub(super) fn render_shiny_logo(
+    side: f32,
+    palette: Tokens,
+    started_at: Instant,
+    reduce_motion: bool,
+) -> impl IntoElement {
     let stage: f32 = side + 200.0;
     let pad = (stage - side) * 0.5;
     let radius = side * 0.224;
@@ -493,33 +505,30 @@ pub(super) fn wizard_primary(id: &'static str, palette: Tokens) -> gpui_kit::com
 }
 
 pub(super) fn wizard_secondary(id: &'static str, palette: Tokens) -> gpui_kit::component::button::Button {
-    btn_secondary_lg(id)
-        .rounded(px(9.))
-        .shadow(vec![
-            BoxShadow {
-                color: gpui_kit::white().opacity(if palette.dark { 0.11 } else { 0.85 }),
-                offset: point(px(0.), px(1.)),
-                blur_radius: px(1.),
-                spread_radius: px(0.),
-                inset: true,
-            },
-            BoxShadow {
-                color: gpui_kit::black().opacity(if palette.dark { 0.30 } else { 0.08 }),
-                offset: point(px(0.), px(-1.2)),
-                blur_radius: px(1.5),
-                spread_radius: px(0.),
-                inset: true,
-            },
-            BoxShadow {
-                color: gpui_kit::black().opacity(if palette.dark { 0.24 } else { 0.06 }),
-                offset: point(px(0.), px(1.)),
-                blur_radius: px(3.),
-                spread_radius: px(0.),
-                inset: false,
-            },
-        ])
+    btn_secondary_lg(id).rounded(px(9.)).shadow(vec![
+        BoxShadow {
+            color: gpui_kit::white().opacity(if palette.dark { 0.11 } else { 0.85 }),
+            offset: point(px(0.), px(1.)),
+            blur_radius: px(1.),
+            spread_radius: px(0.),
+            inset: true,
+        },
+        BoxShadow {
+            color: gpui_kit::black().opacity(if palette.dark { 0.30 } else { 0.08 }),
+            offset: point(px(0.), px(-1.2)),
+            blur_radius: px(1.5),
+            spread_radius: px(0.),
+            inset: true,
+        },
+        BoxShadow {
+            color: gpui_kit::black().opacity(if palette.dark { 0.24 } else { 0.06 }),
+            offset: point(px(0.), px(1.)),
+            blur_radius: px(3.),
+            spread_radius: px(0.),
+            inset: false,
+        },
+    ])
 }
-
 
 pub(super) fn pill(label: SharedString, fg: Hsla, bg: Hsla) -> Div {
     div()

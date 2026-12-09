@@ -3,16 +3,14 @@
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{h_flex, v_flex, Icon, Sizable as _};
 use gpui_kit::{
-    div, prelude::FluentBuilder as _, px, AnyElement, Context, FontWeight, IntoElement,
-    ParentElement as _, SharedString, Styled as _, Window,
+    div, prelude::FluentBuilder as _, px, AnyElement, Context, FontWeight, IntoElement, ParentElement as _,
+    SharedString, Styled as _, Window,
 };
 use rust_i18n::t;
 
 use crate::state::{group_thousands, human_size};
 use crate::theme::Tokens;
-use crate::ui::{
-    animated_checkbox, btn_ghost, btn_secondary, card, divider, ButtonCursorExt as _,
-};
+use crate::ui::{animated_checkbox, btn_ghost, btn_secondary, card, divider, ButtonCursorExt as _};
 
 use super::components::{service_hero_badge, text};
 use super::setup::WizardCtx;
@@ -76,8 +74,7 @@ impl MainView {
                                 .label(text(t!("wizard.macos_grant_button")))
                                 .disabled_cursor(busy)
                                 .on_click(cx.listener(|this, _, _, cx| {
-                                    this.state
-                                        .update(cx, |s, cx| s.request_onedrive_folder_access(cx));
+                                    this.state.update(cx, |s, cx| s.request_onedrive_folder_access(cx));
                                 })),
                         ),
                 ),
@@ -94,9 +91,10 @@ impl MainView {
                     .as_deref()
                     .map(|email| self.accounts.read(cx).is_email_signed_in(email, cx))
                     .unwrap_or(true);
-                let group_has_sp = group.drives.iter().any(|d| {
-                    d.kind == Some(crate::host::DetectedDriveKind::SharePointLibrary)
-                });
+                let group_has_sp = group
+                    .drives
+                    .iter()
+                    .any(|d| d.kind == Some(crate::host::DetectedDriveKind::SharePointLibrary));
                 let header_label: SharedString = group
                     .email
                     .clone()
@@ -133,11 +131,7 @@ impl MainView {
                                 .disabled_cursor(busy)
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.accounts.update(cx, |a, cx| {
-                                        a.sign_in_for_migration(
-                                            sign_in_email.clone(),
-                                            group_has_sp,
-                                            cx,
-                                        );
+                                        a.sign_in_for_migration(sign_in_email.clone(), group_has_sp, cx);
                                     });
                                 }))
                                 .into_any_element()
@@ -153,8 +147,7 @@ impl MainView {
                             warnings.push(warning.clone());
                         }
                     }
-                    let is_sp =
-                        drive.kind == Some(crate::host::DetectedDriveKind::SharePointLibrary);
+                    let is_sp = drive.kind == Some(crate::host::DetectedDriveKind::SharePointLibrary);
                     let is_checked = self.accounts.read(cx).is_drive_selected(&drive.folder);
                     let folder_path = drive.folder.clone();
                     let view = cx.entity().clone();

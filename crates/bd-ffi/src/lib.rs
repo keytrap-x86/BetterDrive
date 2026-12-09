@@ -53,10 +53,10 @@ use bd_auth::{Authenticator, BrowserLogin, DeviceCode, DEFAULT_SCOPES};
 use bd_graph::{CancelToken, GraphClient};
 use bd_provider::{Item, Provider, ProviderError};
 use bd_store::Store;
-use unicode_normalization::UnicodeNormalization;
 pub use bd_sync::push::{PushConfig, WaitOutcome, FALLBACK_POLL_INTERVAL, SAFETY_POLL_INTERVAL};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use unicode_normalization::UnicodeNormalization;
 
 /// Number of Tokio worker threads for the shared bridge runtime.
 const TOKIO_WORKER_THREADS: usize = 4;
@@ -769,22 +769,18 @@ impl Bridge {
         let req = match req {
             Request::CreateFolder { parent, name } => {
                 let name = normalize_nfc(name);
-                return self.write_with_control(write::Op::CreateFolder { parent, name }, cancel, on_progress)
+                return self.write_with_control(write::Op::CreateFolder { parent, name }, cancel, on_progress);
             }
             Request::CreateFile { parent, name, src } => {
                 let name = normalize_nfc(name);
-                return self.write_with_control(write::Op::CreateFile { parent, name, src }, cancel, on_progress)
+                return self.write_with_control(write::Op::CreateFile { parent, name, src }, cancel, on_progress);
             }
             Request::Replace { id, src, base } => {
                 return self.write_with_control(write::Op::Replace { id, src, base }, cancel, on_progress)
             }
             Request::Move { id, parent, name, base } => {
                 let name = normalize_nfc(name);
-                return self.write_with_control(
-                    write::Op::Move { id, parent, name, base },
-                    cancel,
-                    on_progress,
-                )
+                return self.write_with_control(write::Op::Move { id, parent, name, base }, cancel, on_progress);
             }
             Request::MatchChild {
                 parent,
@@ -1071,9 +1067,7 @@ impl Bridge {
                     }
                     return Err(Failure::new("network", e));
                 }
-                let clean = |opt: Option<String>| {
-                    opt.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty())
-                };
+                let clean = |opt: Option<String>| opt.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
                 let host = clean(host).or_else(|| {
                     web_url
                         .as_deref()
@@ -1344,10 +1338,7 @@ impl Bridge {
                 .flatten()
                 .filter(|p| !p.is_empty())
                 .unwrap_or_else(|| item.name.clone());
-            let remote_target = item
-                .remote_drive_id
-                .clone()
-                .zip(item.remote_item_id.clone());
+            let remote_target = item.remote_drive_id.clone().zip(item.remote_item_id.clone());
             let remote_row = reader.store().remote_get(drive, id).ok().flatten();
             let size = remote_row.as_ref().map_or(item.size, |r| r.size);
             let is_file_shortcut = remote_row
@@ -1377,21 +1368,12 @@ impl Bridge {
         let download = match remote_target {
             Some((rd, ri)) => {
                 let target_graph = graph.for_drive(rd);
-                self.runtime.block_on(target_graph.download_cancellable(
-                    &ri,
-                    &tmp,
-                    &expected,
-                    cancel,
-                    on_progress,
-                ))
+                self.runtime
+                    .block_on(target_graph.download_cancellable(&ri, &tmp, &expected, cancel, on_progress))
             }
-            None => self.runtime.block_on(graph.download_cancellable(
-                id,
-                &tmp,
-                &expected,
-                cancel,
-                on_progress,
-            )),
+            None => self
+                .runtime
+                .block_on(graph.download_cancellable(id, &tmp, &expected, cancel, on_progress)),
         };
         match download {
             Ok(_receipt) => {
@@ -1487,8 +1469,7 @@ impl Bridge {
             self.runtime
                 .block_on(handle.wait_for_sync(poll_when_connected, poll_when_disconnected))
         } else {
-            self.runtime
-                .block_on(tokio::time::sleep(poll_when_disconnected));
+            self.runtime.block_on(tokio::time::sleep(poll_when_disconnected));
             WaitOutcome::Poll
         }
     }
@@ -1583,10 +1564,7 @@ impl Bridge {
                 },
             ));
         }
-        let is_initial_sync = !scan_provider
-            .store()
-            .has_completed_initial_sync(drive)
-            .unwrap_or(false);
+        let is_initial_sync = !scan_provider.store().has_completed_initial_sync(drive).unwrap_or(false);
         let base_items = scan_provider
             .store()
             .counts(drive)
@@ -1603,14 +1581,13 @@ impl Bridge {
         if is_initial_sync && base_items > 0 {
             self.reading.store(base_items, Ordering::Relaxed);
         }
-        let mut doing: Option<bd_activity::Doing> = (min_interval.is_none() || is_initial_sync)
-            .then(|| {
-                let task = bd_activity::begin(&account, bd_activity::Kind::Read, "", expected_total);
-                if is_initial_sync && base_items > 0 {
-                    task.at(base_items);
-                }
-                task
-            });
+        let mut doing: Option<bd_activity::Doing> = (min_interval.is_none() || is_initial_sync).then(|| {
+            let task = bd_activity::begin(&account, bd_activity::Kind::Read, "", expected_total);
+            if is_initial_sync && base_items > 0 {
+                task.at(base_items);
+            }
+            task
+        });
         let mut scan = self.runtime.block_on(bd_sync::observe_remote(
             &mut graph,
             scan_provider.store_mut(),
@@ -1743,7 +1720,11 @@ impl Bridge {
         let drive = inner.drive()?;
         let mut current = provider.root().map_err(provider_failure)?.id;
         for part in path.split(['/', '\\']).filter(|part| !part.is_empty()) {
-            match provider.store().effective_child(drive, &current, part).map_err(internal)? {
+            match provider
+                .store()
+                .effective_child(drive, &current, part)
+                .map_err(internal)?
+            {
                 Some(child) if !child.deleted => current = child.id,
                 _ => return Err(Failure::new("not_found", format!("not found on OneDrive: {path}"))),
             }
@@ -1801,15 +1782,10 @@ impl Bridge {
         let candidate = {
             let reader = self.readers.checkout(drive)?;
             let mut cache = HashMap::new();
-            let row = reader
-                .store()
-                .effective_child(drive, parent, name)
-                .map_err(internal)?;
+            let row = reader.store().effective_child(drive, parent, name).map_err(internal)?;
             match row {
                 Some(row) => match reader.item(&row.id).map_err(provider_failure)? {
-                    Some(item) if !hidden_cached(&reader, drive, &item.id, &mut cache) => {
-                        Some((row, item_json(&item)))
-                    }
+                    Some(item) if !hidden_cached(&reader, drive, &item.id, &mut cache) => Some((row, item_json(&item))),
                     _ => None,
                 },
                 None => None,
@@ -1882,20 +1858,14 @@ impl Bridge {
                     .ok()
                     .flatten()
                     .filter(|p| !p.is_empty())
-                    .or_else(|| {
-                        provider
-                            .store()
-                            .effective_get(drive, id)
-                            .ok()
-                            .flatten()
-                            .map(|r| r.name)
-                    })
+                    .or_else(|| provider.store().effective_get(drive, id).ok().flatten().map(|r| r.name))
                     .unwrap_or_else(|| id.to_owned())
             };
-            let child_path = |parent: &str, name: &str| match provider.store().effective_path_of(drive, parent).ok().flatten() {
-                Some(p) if !p.is_empty() => format!("{p}/{name}"),
-                _ => name.to_owned(),
-            };
+            let child_path =
+                |parent: &str, name: &str| match provider.store().effective_path_of(drive, parent).ok().flatten() {
+                    Some(p) if !p.is_empty() => format!("{p}/{name}"),
+                    _ => name.to_owned(),
+                };
             match &op {
                 write::Op::CreateFolder { parent, name } => (
                     "create_folder",
@@ -1968,14 +1938,7 @@ impl Bridge {
                 self.note_refusal(action, &what, code, &e.to_string());
                 if !matches!(code, "network" | "not_signed_in" | "internal" | "local_file_changed") {
                     let account = self.data_dir.to_string_lossy().into_owned();
-                    bd_activity::note(
-                        &account,
-                        kind,
-                        &what,
-                        bd_activity::Outcome::Refused,
-                        0,
-                        &e.to_string(),
-                    );
+                    bd_activity::note(&account, kind, &what, bd_activity::Outcome::Refused, 0, &e.to_string());
                 }
             }
         }
@@ -2330,10 +2293,7 @@ impl Bridge {
                 self.mark_needs_sign_in();
                 return Err(Failure::new(
                     "wrong_account",
-                    format!(
-                        "signed in as {}, expected {expected}",
-                        info.owner
-                    ),
+                    format!("signed in as {}, expected {expected}", info.owner),
                 ));
             }
             return Ok(json!({ "owner": info.owner, "kind": info.kind.as_str() }));
@@ -2343,7 +2303,11 @@ impl Bridge {
                 id: lib.drive_id,
                 kind: bd_model::AccountKind::Business,
                 owner: lib.email,
-                web_url: if info.web_url.is_empty() { lib.web_url } else { info.web_url },
+                web_url: if info.web_url.is_empty() {
+                    lib.web_url
+                } else {
+                    info.web_url
+                },
             },
             None => info,
         };
@@ -2410,9 +2374,10 @@ impl Bridge {
         if let Ok(mut active) = self.active_consent_cancel.lock() {
             *active = Some(cancel.clone());
         }
-        let finished = self
-            .runtime
-            .block_on(self.auth.finish_scope_consent_cancellable(&client_id, &scope, login, &cancel));
+        let finished = self.runtime.block_on(
+            self.auth
+                .finish_scope_consent_cancellable(&client_id, &scope, login, &cancel),
+        );
         if let Ok(mut active) = self.active_consent_cancel.lock() {
             *active = None;
         }
@@ -2438,8 +2403,13 @@ impl Bridge {
         let cache_path = profiles::shared_dir(&self.data_dir)
             .join("updates")
             .join(LATEST_RELEASE_CACHE_FILE);
-        self.runtime
-            .block_on(fetch_latest_release(&client, repo, &manifest_url, &api_url, &cache_path))
+        self.runtime.block_on(fetch_latest_release(
+            &client,
+            repo,
+            &manifest_url,
+            &api_url,
+            &cache_path,
+        ))
     }
 
     /// Fetches one file of a release of `repo` into `updates/` of the app's
@@ -2475,8 +2445,8 @@ impl Bridge {
                 .map_err(|e| Failure::new("network", e))?
                 .error_for_status()
                 .map_err(|e| Failure::new("network", e))?;
-            let std_file = bd_model::private_fs::open_private_truncate(&tmp)
-                .map_err(|e| Failure::new("internal", e))?;
+            let std_file =
+                bd_model::private_fs::open_private_truncate(&tmp).map_err(|e| Failure::new("internal", e))?;
             let mut file = tokio::fs::File::from_std(std_file);
             let mut hasher = sha2::Sha256::new();
             let mut total = 0u64;
@@ -2486,9 +2456,7 @@ impl Bridge {
                     return Err(Failure::new("network", "update file exceeds maximum allowed size"));
                 }
                 hasher.update(&chunk);
-                file.write_all(&chunk)
-                    .await
-                    .map_err(|e| Failure::new("internal", e))?;
+                file.write_all(&chunk).await.map_err(|e| Failure::new("internal", e))?;
             }
             file.sync_all().await.map_err(|e| Failure::new("internal", e))?;
             let found: String = hasher.finalize().iter().map(|b| format!("{b:02x}")).collect();
@@ -2584,8 +2552,8 @@ impl Bridge {
         if let Some(existing) = cached.as_ref() {
             return Ok(existing.clone());
         }
-        let client = GraphClient::from_policy(self.auth.clone(), &self.policy)
-            .map_err(|e| Failure::new("internal", e))?;
+        let client =
+            GraphClient::from_policy(self.auth.clone(), &self.policy).map_err(|e| Failure::new("internal", e))?;
         *cached = Some(client.clone());
         Ok(client)
     }
@@ -2716,10 +2684,7 @@ fn write_latest_release_cache(path: &Path, entry: &LatestReleaseCache) {
 }
 
 fn parse_manifest_release(repo: &str, body: &Value) -> Result<Value, Failure> {
-    let version = body["version"]
-        .as_str()
-        .unwrap_or_default()
-        .trim_start_matches('v');
+    let version = body["version"].as_str().unwrap_or_default().trim_start_matches('v');
     let raw_assets = match body.get("assets") {
         Some(Value::Array(list)) => list.as_slice(),
         Some(Value::Null) | None => &[],
@@ -2772,9 +2737,7 @@ async fn fetch_latest_release(
     cache_path: &Path,
 ) -> Reply {
     let manifest_cache = read_latest_release_cache(cache_path, repo, "manifest");
-    let mut req = client
-        .get(manifest_url)
-        .timeout(std::time::Duration::from_secs(20));
+    let mut req = client.get(manifest_url).timeout(std::time::Duration::from_secs(20));
     if let Some(etag) = manifest_cache.as_ref().and_then(|c| c.etag.as_deref()) {
         req = req.header(reqwest::header::IF_NONE_MATCH, etag);
     }
@@ -2783,7 +2746,10 @@ async fn fetch_latest_release(
         if let Some(cached) = manifest_cache {
             return parse_manifest_release(repo, &cached.payload);
         }
-        return Err(Failure::new("network", "unexpected 304 without cached release manifest"));
+        return Err(Failure::new(
+            "network",
+            "unexpected 304 without cached release manifest",
+        ));
     }
     if resp.status() != reqwest::StatusCode::NOT_FOUND {
         let resp = resp.error_for_status().map_err(|e| Failure::new("network", e))?;
@@ -2821,7 +2787,10 @@ async fn fetch_latest_release(
         if let Some(cached) = api_cache {
             return Ok(cached.payload);
         }
-        return Err(Failure::new("network", "unexpected 304 without cached release response"));
+        return Err(Failure::new(
+            "network",
+            "unexpected 304 without cached release response",
+        ));
     }
     let api_resp = api_resp.error_for_status().map_err(|e| Failure::new("network", e))?;
     let etag = api_resp
@@ -3358,10 +3327,7 @@ pub unsafe extern "C" fn bd_domain_id_for_profile(data_dir: *const c_char) -> *m
 /// # Safety
 /// `root_dir` and `domain_id` must be valid NUL-terminated C strings (or null).
 #[no_mangle]
-pub unsafe extern "C" fn bd_profile_dir_for_domain(
-    root_dir: *const c_char,
-    domain_id: *const c_char,
-) -> *mut c_char {
+pub unsafe extern "C" fn bd_profile_dir_for_domain(root_dir: *const c_char, domain_id: *const c_char) -> *mut c_char {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         if root_dir.is_null() {
             return std::ptr::null_mut();
@@ -3492,7 +3458,11 @@ mod tests {
         assert_eq!(begin["code"], "");
         let uri = begin["uri"].as_str().unwrap();
         assert!(uri.contains("code_challenge_method=S256"), "{uri}");
-        assert!(uri.contains("Files.ReadWrite+User.Read+offline_access") || uri.contains("Files.ReadWrite%20User.Read%20offline_access"), "{uri}");
+        assert!(
+            uri.contains("Files.ReadWrite+User.Read+offline_access")
+                || uri.contains("Files.ReadWrite%20User.Read%20offline_access"),
+            "{uri}"
+        );
         assert!(!uri.contains("Files.ReadWrite.All"), "{uri}");
         assert_eq!(ask(&b, json!({"op": "login_cancel"}))["ok"], Value::Null);
         assert_eq!(ask(&b, json!({"op": "login_finish"}))["code"], "bad_request");
@@ -3509,9 +3479,15 @@ mod tests {
         // Rights by default: the drive root allows adding items (not deleting root);
         // normal folders allow both adding and editing/renaming/deleting.
         let root = ask(&b, json!({"op": "root"}))["ok"].clone();
-        assert_eq!((root["canAdd"].clone(), root["canWrite"].clone()), (json!(true), json!(false)));
+        assert_eq!(
+            (root["canAdd"].clone(), root["canWrite"].clone()),
+            (json!(true), json!(false))
+        );
         let docs = ask(&b, json!({"op": "item", "id": "D"}))["ok"].clone();
-        assert_eq!((docs["canAdd"].clone(), docs["canWrite"].clone()), (json!(true), json!(true)));
+        assert_eq!(
+            (docs["canAdd"].clone(), docs["canWrite"].clone()),
+            (json!(true), json!(true))
+        );
         assert_eq!(ask(&b, json!({"op": "item", "id": "A"}))["ok"]["canWrite"], true);
 
         // No token in this folder: valid writes proceed past local guard and fail with "not_signed_in",
@@ -3533,14 +3509,8 @@ mod tests {
             ask(&b, json!({"op": "web_url", "path": "Docs"}))["code"],
             "not_signed_in"
         );
-        assert_eq!(
-            ask(&b, json!({"op": "web_url", "id": "D"}))["code"],
-            "not_signed_in"
-        );
-        assert_eq!(
-            ask(&b, json!({"op": "web_url"}))["code"],
-            "bad_request"
-        );
+        assert_eq!(ask(&b, json!({"op": "web_url", "id": "D"}))["code"], "not_signed_in");
+        assert_eq!(ask(&b, json!({"op": "web_url"}))["code"], "bad_request");
 
         // Marking an item/folder read-only (as learned from Graph 403) updates capabilities
         // and blocks writes locally with "access_denied".
@@ -3550,7 +3520,10 @@ mod tests {
             store.remote_set_read_only(drive, "D", true).unwrap();
         }
         let docs_ro = ask(&b, json!({"op": "item", "id": "D"}))["ok"].clone();
-        assert_eq!((docs_ro["canAdd"].clone(), docs_ro["canWrite"].clone()), (json!(false), json!(false)));
+        assert_eq!(
+            (docs_ro["canAdd"].clone(), docs_ro["canWrite"].clone()),
+            (json!(false), json!(false))
+        );
         assert_eq!(
             ask(&b, json!({"op": "create_folder", "parent": "D", "name": "Blocked"}))["code"],
             "access_denied"
@@ -3662,9 +3635,7 @@ mod tests {
         );
         let queued = ask(&b, json!({"op": "create_folder", "parent": "D", "name": "New"}));
         assert!(
-            queued["ok"]["id"]
-                .as_str()
-                .is_some_and(|id| id.starts_with("local:")),
+            queued["ok"]["id"].as_str().is_some_and(|id| id.starts_with("local:")),
             "expected queued provisional folder ID, got: {queued}"
         );
         let upload_src = dir.path().join("paused_upload.txt");
@@ -3850,10 +3821,7 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(first["version"], "0.4.0");
-            assert_eq!(
-                first["assets"][0]["name"],
-                "BetterDrive-0.4.0-linux-x86_64.tar.gz"
-            );
+            assert_eq!(first["assets"][0]["name"], "BetterDrive-0.4.0-linux-x86_64.tar.gz");
             assert!(cache_path.is_file());
 
             let second = fetch_latest_release(&client, repo, &manifest_url, &api_url, &cache_path)
@@ -4225,7 +4193,10 @@ mod tests {
         assert_eq!(updated, vec!["C"]);
         assert_eq!(deleted, vec!["A"]);
         assert_eq!(scoped["more"], false);
-        assert_eq!(scoped["anchor"].as_i64().unwrap(), ask(&b, json!({"op": "anchor"}))["ok"].as_i64().unwrap());
+        assert_eq!(
+            scoped["anchor"].as_i64().unwrap(),
+            ask(&b, json!({"op": "anchor"}))["ok"].as_i64().unwrap()
+        );
     }
 
     #[test]
@@ -4245,32 +4216,25 @@ mod tests {
             assert!(!token.is_null());
             bd_cancel(token);
 
-            let fetch_req = CString::new(
-                json!({"op": "fetch", "id": "A", "dest": dest}).to_string(),
-            )
-            .unwrap();
+            let fetch_req = CString::new(json!({"op": "fetch", "id": "A", "dest": dest}).to_string()).unwrap();
             let fetch_out = bd_call_transfer(h, fetch_req.as_ptr(), token, None, std::ptr::null_mut());
-            let fetch_json: Value =
-                serde_json::from_str(CStr::from_ptr(fetch_out).to_str().unwrap()).unwrap();
+            let fetch_json: Value = serde_json::from_str(CStr::from_ptr(fetch_out).to_str().unwrap()).unwrap();
             bd_string_free(fetch_out);
             assert_eq!(fetch_json["code"], "cancelled");
             assert!(!dest.exists());
 
-            let upload_req = CString::new(
-                json!({"op": "create_file", "parent": "D", "name": "new.bin", "src": src}).to_string(),
-            )
-            .unwrap();
+            let upload_req =
+                CString::new(json!({"op": "create_file", "parent": "D", "name": "new.bin", "src": src}).to_string())
+                    .unwrap();
             let upload_out = bd_call_transfer(h, upload_req.as_ptr(), token, None, std::ptr::null_mut());
-            let upload_json: Value =
-                serde_json::from_str(CStr::from_ptr(upload_out).to_str().unwrap()).unwrap();
+            let upload_json: Value = serde_json::from_str(CStr::from_ptr(upload_out).to_str().unwrap()).unwrap();
             bd_string_free(upload_out);
             assert_eq!(upload_json["code"], "cancelled");
 
             // Existing bd_call remains backward-compatible.
             let root_req = CString::new(r#"{"op":"root"}"#).unwrap();
             let root_out = bd_call(h, root_req.as_ptr());
-            let root_json: Value =
-                serde_json::from_str(CStr::from_ptr(root_out).to_str().unwrap()).unwrap();
+            let root_json: Value = serde_json::from_str(CStr::from_ptr(root_out).to_str().unwrap()).unwrap();
             bd_string_free(root_out);
             assert_eq!(root_json["ok"]["id"], "R");
 
@@ -4310,7 +4274,9 @@ mod tests {
         std::fs::write(dir.path().join("refresh.stamp"), b"").unwrap();
         let reply2 = ask(&b, json!({"op": "refresh", "min_interval": 60}))["ok"].clone();
         assert_eq!(reply2["skipped"], true);
-        let new_anchor = reply2["anchor"].as_i64().expect("anchor must be present on skipped refresh");
+        let new_anchor = reply2["anchor"]
+            .as_i64()
+            .expect("anchor must be present on skipped refresh");
         assert!(
             new_anchor > initial_anchor,
             "skipped refresh must expose the advanced SQLite anchor ({new_anchor} > {initial_anchor})"
@@ -4455,10 +4421,7 @@ mod tests {
         std::fs::write(&src_file, b"hello").unwrap();
         let dest_file = dir.path().join("download.txt");
         for (req, expected_code) in [
-            (
-                json!({ "op": "fetch", "id": "A", "dest": dest_file }),
-                "not_signed_in",
-            ),
+            (json!({ "op": "fetch", "id": "A", "dest": dest_file }), "not_signed_in"),
             (
                 json!({ "op": "create_folder", "parent": "D", "name": "NewFolder" }),
                 "not_signed_in",
@@ -4520,14 +4483,22 @@ mod tests {
             PathBuf::from("/tmp/BetterDrive").join("accounts").join("2")
         );
         assert_eq!(
-            PathBuf::from(take(unsafe { bd_profile_dir_for_domain(root.as_ptr(), d_bad.as_ptr()) })),
+            PathBuf::from(take(unsafe {
+                bd_profile_dir_for_domain(root.as_ptr(), d_bad.as_ptr())
+            })),
             PathBuf::from("/tmp/BetterDrive")
         );
         assert!(unsafe { bd_profile_dir_for_domain(std::ptr::null(), d1.as_ptr()) }.is_null());
 
         assert_eq!(take(unsafe { bd_domain_default_display_name(d1.as_ptr()) }), "OneDrive");
-        assert_eq!(take(unsafe { bd_domain_default_display_name(d2.as_ptr()) }), "OneDrive 2");
-        assert_eq!(take(unsafe { bd_domain_default_display_name(std::ptr::null()) }), "OneDrive");
+        assert_eq!(
+            take(unsafe { bd_domain_default_display_name(d2.as_ptr()) }),
+            "OneDrive 2"
+        );
+        assert_eq!(
+            take(unsafe { bd_domain_default_display_name(std::ptr::null()) }),
+            "OneDrive"
+        );
     }
 
     #[test]
@@ -4807,10 +4778,7 @@ mod tests {
                     },
                 )
                 .unwrap();
-            for (id, nfc_name) in [
-                ("id-videos", "Vid\u{00E9}os"),
-                ("id-pieces", "Pi\u{00E8}ces jointes"),
-            ] {
+            for (id, nfc_name) in [("id-videos", "Vid\u{00E9}os"), ("id-pieces", "Pi\u{00E8}ces jointes")] {
                 store
                     .remote_put(
                         drive,
@@ -4837,10 +4805,7 @@ mod tests {
         let bridge = Bridge::open(dir.path()).unwrap();
 
         // NFD decomposed names as delivered by macOS FileProvider / APFS.
-        for (expected_id, nfd_name) in [
-            ("id-videos", "Vide\u{0301}os"),
-            ("id-pieces", "Pie\u{0300}ces jointes"),
-        ] {
+        for (expected_id, nfd_name) in [("id-videos", "Vide\u{0301}os"), ("id-pieces", "Pie\u{0300}ces jointes")] {
             let child = ask(&bridge, json!({ "op": "child", "parent": "root", "name": nfd_name }));
             assert_eq!(child["ok"]["id"], expected_id, "child lookup missed NFD {nfd_name:?}");
 

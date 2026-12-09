@@ -119,10 +119,7 @@ pub(super) fn spawn_initial_loops(state: &mut AppState, cx: &mut Context<AppStat
         let wait_bridge = bridge.clone();
         let outcome = cx
             .background_spawn(async move {
-                wait_bridge.wait_push(
-                    bd_ffi::SAFETY_POLL_INTERVAL,
-                    bd_ffi::FALLBACK_POLL_INTERVAL,
-                )
+                wait_bridge.wait_push(bd_ffi::SAFETY_POLL_INTERVAL, bd_ffi::FALLBACK_POLL_INTERVAL)
             })
             .await;
         if outcome == bd_ffi::WaitOutcome::Stopped {
@@ -138,121 +135,121 @@ pub(super) fn spawn_initial_loops(state: &mut AppState, cx: &mut Context<AppStat
         let done = cx
             .background_spawn(async move {
                 match call(bridge.as_ref(), "refresh", json!({ "min_interval": min_interval })) {
-                        Ok(reply) => {
-                            if reply["skipped"].as_bool() == Some(true) {
-                                return None;
-                            }
-                            let changed = reply["upserted"].as_u64().unwrap_or(0)
-                                + reply["deleted"].as_u64().unwrap_or(0)
-                                + reply["permsUpdated"].as_u64().unwrap_or(0)
-                                > 0;
-                            if changed {
-                                host.signal();
-                            }
-                            Some(true)
+                    Ok(reply) => {
+                        if reply["skipped"].as_bool() == Some(true) {
+                            return None;
                         }
-                        Err(_) => {
-                            let status = call(bridge.as_ref(), "status", json!({})).ok()?;
-                            (status["signedIn"].as_bool() == Some(false)).then_some(false)
+                        let changed = reply["upserted"].as_u64().unwrap_or(0)
+                            + reply["deleted"].as_u64().unwrap_or(0)
+                            + reply["permsUpdated"].as_u64().unwrap_or(0)
+                            > 0;
+                        if changed {
+                            host.signal();
                         }
+                        Some(true)
                     }
-                })
-                .await;
-            let _ = this.update(cx, |this, cx| match done {
-                Some(true) => {
-                    this.sync.last_sync = Some(now());
-                    if !this.busy {
-                        this.status = this.idle_status();
+                    Err(_) => {
+                        let status = call(bridge.as_ref(), "status", json!({})).ok()?;
+                        (status["signedIn"].as_bool() == Some(false)).then_some(false)
                     }
-                    this.update_menu();
-                    cx.notify();
                 }
-                Some(false) if this.auth.signed_in => {
-                    this.auth.signed_in = false;
+            })
+            .await;
+        let _ = this.update(cx, |this, cx| match done {
+            Some(true) => {
+                this.sync.last_sync = Some(now());
+                if !this.busy {
                     this.status = this.idle_status();
-                    if this.notification_settings().notify_sign_in {
-                        this.host
-                            .notify(&t!("notify.sign_in_title"), &t!("notify.sign_in_body"));
-                    }
-                    this.update_menu();
-                    cx.notify();
                 }
-                _ => {}
-            });
-        })
-        .detach();
-
-        // The extension logs its refusals in a shared file: read it regularly off the UI thread.
-        cx.spawn(async move |this: WeakEntity<AppState>, cx: &mut AsyncApp| loop {
-            cx.background_executor().timer(Duration::from_secs(4)).await;
-            let Ok((bridge, host)) = this.update(cx, |this, _| (this.bridge.clone(), this.host.clone())) else {
-                break;
-            };
-            let (fetched_refusals, enabled, trouble) = cx
-                .background_spawn(async move {
-                    let refusals = bridge
-                        .as_ref()
-                        .and_then(|b| call(b.as_ref(), "refusals", json!({})).ok())
-                        .and_then(|v| match v {
-                            Value::Array(list) => Some(parse_refusals(&list)),
-                            _ => None,
-                        });
-                    let enabled = host.folder_enabled();
-                    let trouble = host.take_trouble();
-                    (refusals, enabled, trouble)
-                })
-                .await;
-            let updated = this.update(cx, |this, cx| {
-                let mut changed = false;
-                if let Some(refusals) = fetched_refusals {
-                    let new_sig = refusal_sig(&refusals);
-                    let had_new_refusal = new_sig.is_some() && new_sig != this.sync.last_refusal_sig;
-                    let list_changed = refusals.len() != this.sync.refusals.len() || new_sig != this.sync.last_refusal_sig;
-                    if list_changed {
-                        this.sync.refusals = refusals;
-                        this.sync.last_refusal_sig = new_sig;
-                        this.update_menu();
-                        changed = true;
-                    }
-                    if had_new_refusal && this.notification_settings().notify_refused {
-                        if let Some(latest) = this.sync.refusals.first() {
-                            this.host.notify(&t!("notify.refused_title"), latest.text().as_ref());
-                        }
-                    }
-                }
-                if !this.auth.secondary {
-                    this.remind_paused();
-                }
-                let next_enabled = enabled.or(this.sync.folder_enabled);
-                if next_enabled != this.sync.folder_enabled {
-                    this.sync.folder_enabled = next_enabled;
-                    if next_enabled == Some(false) {
-                        this.storage.disk_usage = DiskUsage::Ready { files: 0, bytes: 0 };
-                    }
-                    changed = true;
-                }
-                if this.auth.signed_in
-                    && this.sync.folder_enabled == Some(true)
-                    && matches!(this.storage.disk_usage, DiskUsage::Idle)
-                {
-                    this.refresh_disk_usage(cx);
-                    changed = true;
-                }
-                if let Some(trouble) = trouble {
-                    if !this.busy {
-                        this.status = Status::error(trouble);
-                    } else {
-                        this.tell(Status::error(trouble), cx);
-                    }
-                    changed = true;
-                }
-                if changed {
-                    cx.notify();
-                }
-            });
-            if updated.is_err() {
-                break;
+                this.update_menu();
+                cx.notify();
             }
-        })
-        .detach();
+            Some(false) if this.auth.signed_in => {
+                this.auth.signed_in = false;
+                this.status = this.idle_status();
+                if this.notification_settings().notify_sign_in {
+                    this.host
+                        .notify(&t!("notify.sign_in_title"), &t!("notify.sign_in_body"));
+                }
+                this.update_menu();
+                cx.notify();
+            }
+            _ => {}
+        });
+    })
+    .detach();
+
+    // The extension logs its refusals in a shared file: read it regularly off the UI thread.
+    cx.spawn(async move |this: WeakEntity<AppState>, cx: &mut AsyncApp| loop {
+        cx.background_executor().timer(Duration::from_secs(4)).await;
+        let Ok((bridge, host)) = this.update(cx, |this, _| (this.bridge.clone(), this.host.clone())) else {
+            break;
+        };
+        let (fetched_refusals, enabled, trouble) = cx
+            .background_spawn(async move {
+                let refusals = bridge
+                    .as_ref()
+                    .and_then(|b| call(b.as_ref(), "refusals", json!({})).ok())
+                    .and_then(|v| match v {
+                        Value::Array(list) => Some(parse_refusals(&list)),
+                        _ => None,
+                    });
+                let enabled = host.folder_enabled();
+                let trouble = host.take_trouble();
+                (refusals, enabled, trouble)
+            })
+            .await;
+        let updated = this.update(cx, |this, cx| {
+            let mut changed = false;
+            if let Some(refusals) = fetched_refusals {
+                let new_sig = refusal_sig(&refusals);
+                let had_new_refusal = new_sig.is_some() && new_sig != this.sync.last_refusal_sig;
+                let list_changed = refusals.len() != this.sync.refusals.len() || new_sig != this.sync.last_refusal_sig;
+                if list_changed {
+                    this.sync.refusals = refusals;
+                    this.sync.last_refusal_sig = new_sig;
+                    this.update_menu();
+                    changed = true;
+                }
+                if had_new_refusal && this.notification_settings().notify_refused {
+                    if let Some(latest) = this.sync.refusals.first() {
+                        this.host.notify(&t!("notify.refused_title"), latest.text().as_ref());
+                    }
+                }
+            }
+            if !this.auth.secondary {
+                this.remind_paused();
+            }
+            let next_enabled = enabled.or(this.sync.folder_enabled);
+            if next_enabled != this.sync.folder_enabled {
+                this.sync.folder_enabled = next_enabled;
+                if next_enabled == Some(false) {
+                    this.storage.disk_usage = DiskUsage::Ready { files: 0, bytes: 0 };
+                }
+                changed = true;
+            }
+            if this.auth.signed_in
+                && this.sync.folder_enabled == Some(true)
+                && matches!(this.storage.disk_usage, DiskUsage::Idle)
+            {
+                this.refresh_disk_usage(cx);
+                changed = true;
+            }
+            if let Some(trouble) = trouble {
+                if !this.busy {
+                    this.status = Status::error(trouble);
+                } else {
+                    this.tell(Status::error(trouble), cx);
+                }
+                changed = true;
+            }
+            if changed {
+                cx.notify();
+            }
+        });
+        if updated.is_err() {
+            break;
+        }
+    })
+    .detach();
 }

@@ -252,7 +252,12 @@ impl ksni::Tray for Tray {
     fn icon_pixmap(&self) -> Vec<ksni::Icon> {
         // Used when the named icon is not installed (running from a build folder).
         let rgba = include_bytes!("../windows/tray-32.rgba");
-        let data = rgba.as_chunks::<4>().0.iter().flat_map(|p| [p[3], p[0], p[1], p[2]]).collect();
+        let data = rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .flat_map(|p| [p[3], p[0], p[1], p[2]])
+            .collect();
         vec![ksni::Icon {
             width: 32,
             height: 32,
@@ -369,10 +374,8 @@ impl Host for LinuxHost {
         self.policy().client_id
     }
     fn policy(&self) -> bd_auth::policy::EnterprisePolicy {
-        let os = bd_auth::policy::load_linux_policy_from(std::path::Path::new(
-            bd_auth::policy::LINUX_POLICY_PATH,
-        ))
-        .unwrap_or_default();
+        let os = bd_auth::policy::load_linux_policy_from(std::path::Path::new(bd_auth::policy::LINUX_POLICY_PATH))
+            .unwrap_or_default();
         let env = bd_auth::policy::load_env_policy();
         bd_auth::policy::resolve_from_layers(os, env, crate::CLIENT_ID).unwrap_or_else(|e| {
             eprintln!("BetterDrive: invalid enterprise policy: {e}");
@@ -423,8 +426,7 @@ impl Host for LinuxHost {
     }
     fn free_file(&self, path: &std::path::Path) -> Result<u64, String> {
         let folder = self.folder();
-        let rel = strip_folder_prefix(path, &folder)
-            .ok_or_else(|| t!("error.folder_unavailable").into_owned())?;
+        let rel = strip_folder_prefix(path, &folder).ok_or_else(|| t!("error.folder_unavailable").into_owned())?;
         self.mounted.with_engine(|engine| {
             let engine = engine.ok_or_else(|| t!("error.folder_unavailable").into_owned())?;
             Ok(engine.free_file(&rel))
@@ -442,10 +444,12 @@ impl Host for LinuxHost {
         if !self.mounted.is_engine_running() {
             return Err(t!("error.folder_unavailable").into_owned());
         }
-        Ok(bd_mount::read_everything_with_progress(&self.folder(), cancel, |files, bytes, name| {
-            progress.update(files, bytes, name);
-        })
-        .1)
+        Ok(
+            bd_mount::read_everything_with_progress(&self.folder(), cancel, |files, bytes, name| {
+                progress.update(files, bytes, name);
+            })
+            .1,
+        )
     }
     fn available_disk_space(&self) -> Option<u64> {
         // On Linux, FUSE stores downloaded file contents in `data_dir/folder/contents`.
@@ -525,7 +529,8 @@ impl Host for LinuxHost {
         }
         let data_dir = self.mounted.data_dir();
         let home = dirs::home_dir().ok_or_else(|| t!("error.no_data_dir").into_owned())?;
-        let canon_od = std::fs::canonicalize(onedrive_folder).map_err(|_| t!("error.folder_place_invalid").into_owned())?;
+        let canon_od =
+            std::fs::canonicalize(onedrive_folder).map_err(|_| t!("error.folder_place_invalid").into_owned())?;
         let canon_home = std::fs::canonicalize(&home).unwrap_or_else(|_| home.clone());
         let canon_data = std::fs::canonicalize(data_dir).unwrap_or_else(|_| data_dir.to_path_buf());
         // Never allow renaming `$HOME`, `/`, or any directory containing/inside BetterDrive's own data dir.
@@ -742,8 +747,7 @@ impl Host for LinuxHost {
         let exe = std::env::current_exe().ok()?;
         let home = dirs::home_dir()?;
         let expected = home.join(".local/bin/betterdrive-app");
-        let matches = exe == expected
-            || std::fs::canonicalize(&exe).ok() == std::fs::canonicalize(&expected).ok();
+        let matches = exe == expected || std::fs::canonicalize(&exe).ok() == std::fs::canonicalize(&expected).ok();
         matches.then_some("-linux-x86_64.tar.gz")
     }
     fn install_update(&self, file: &std::path::Path) -> Result<(), String> {
@@ -766,11 +770,11 @@ impl Host for LinuxHost {
             .arg(file)
             .arg("-C")
             .arg(&dir))
-            .and_then(|()| {
-                run(std::process::Command::new("sh")
-                    .arg(dir.join("BetterDrive").join("install.sh"))
-                    .stdout(std::process::Stdio::null()))
-            });
+        .and_then(|()| {
+            run(std::process::Command::new("sh")
+                .arg(dir.join("BetterDrive").join("install.sh"))
+                .stdout(std::process::Stdio::null()))
+        });
         let _ = std::fs::remove_dir_all(&dir);
         install_res?;
         // Wait for this process to exit cleanly (releasing FUSE & socket) before relaunching.
@@ -890,7 +894,11 @@ fn is_quick_xor_hash(s: &str) -> bool {
 /// Copies any truly local-only or hash-differing files from `backup_root` into the
 /// newly mounted BetterDrive folder `dst_root`, checking `state.db` via `bd_ffi::Bridge`
 /// so already-synced files are never redundantly uploaded.
-fn copy_unsynced_from_backup(backup_root: &std::path::Path, dst_root: &std::path::Path, data_dir: &std::path::Path) -> u64 {
+fn copy_unsynced_from_backup(
+    backup_root: &std::path::Path,
+    dst_root: &std::path::Path,
+    data_dir: &std::path::Path,
+) -> u64 {
     let Ok(bridge) = bd_ffi::Bridge::open(data_dir) else {
         return 0;
     };
@@ -969,7 +977,10 @@ fn copy_unsynced_dir(
             continue;
         }
         let Ok(meta) = entry.metadata() else { continue };
-        let should_copy = match remote.as_ref().filter(|v| v.get("folder").and_then(serde_json::Value::as_bool) != Some(true)) {
+        let should_copy = match remote
+            .as_ref()
+            .filter(|v| v.get("folder").and_then(serde_json::Value::as_bool) != Some(true))
+        {
             None => true,
             Some(item) => {
                 let remote_size = item.get("size").and_then(serde_json::Value::as_u64).unwrap_or(0);
@@ -981,7 +992,9 @@ fn copy_unsynced_dir(
                 if meta.len() != remote_size {
                     true
                 } else if let Some(expected) = remote_hash {
-                    bd_hash::hash_file(&src_path).ok().is_some_and(|actual| actual != expected)
+                    bd_hash::hash_file(&src_path)
+                        .ok()
+                        .is_some_and(|actual| actual != expected)
                 } else {
                     false
                 }
@@ -1163,8 +1176,8 @@ fn free_file_via_socket(sock: &Path, abs_path: &Path) -> Result<Option<String>, 
 fn run_bridge_item_action(flag: &str, abs_path: &Path, root: Option<&Path>) -> Result<Option<String>, String> {
     let root = root.ok_or_else(|| t!("error.no_data_dir").into_owned())?;
     let home = dirs::home_dir().ok_or_else(|| t!("error.no_data_dir").into_owned())?;
-    let (data_dir, inside) = account_for_item(root, &home, abs_path)
-        .ok_or_else(|| t!("error.folder_unavailable").into_owned())?;
+    let (data_dir, inside) =
+        account_for_item(root, &home, abs_path).ok_or_else(|| t!("error.folder_unavailable").into_owned())?;
     let rel = inside.to_string_lossy().replace('\\', "/");
     let bridge = bd_ffi::Bridge::open(&data_dir).map_err(|e| e.to_string())?;
     if flag == COPY_LINK_FLAG {
@@ -1173,12 +1186,7 @@ fn run_bridge_item_action(flag: &str, abs_path: &Path, root: Option<&Path>) -> R
                 .map_err(|e| e.to_string())?;
         let url = match reply["ok"]["url"].as_str() {
             Some(url) if url.starts_with("https://") => url.to_owned(),
-            _ => {
-                return Err(reply["error"]
-                    .as_str()
-                    .unwrap_or("no answer from OneDrive")
-                    .to_owned())
-            }
+            _ => return Err(reply["error"].as_str().unwrap_or("no answer from OneDrive").to_owned()),
         };
         copy_text_linux(&url)?;
         let msg = if reply["ok"]["scope"].as_str() == Some("organization") {
@@ -1199,12 +1207,7 @@ fn run_bridge_item_action(flag: &str, abs_path: &Path, root: Option<&Path>) -> R
             .map_err(|e| e.to_string())?;
     let url = match reply["ok"][field].as_str() {
         Some(url) if url.starts_with("https://") => url.to_owned(),
-        _ => {
-            return Err(reply["error"]
-                .as_str()
-                .unwrap_or("no answer from OneDrive")
-                .to_owned())
-        }
+        _ => return Err(reply["error"].as_str().unwrap_or("no answer from OneDrive").to_owned()),
     };
     open_url_linux(&url)?;
     Ok(None)
@@ -1304,8 +1307,14 @@ mod tests {
             s.write_all(b"show").unwrap();
         }
         // 2. Non-hydrating status queries.
-        assert_eq!(query_status_via_socket(&sock, Path::new("/home/u/BetterDrive/a.txt")), "cached");
-        assert_eq!(query_status_via_socket(&sock, Path::new("/home/u/BetterDrive/b.txt")), "cloud");
+        assert_eq!(
+            query_status_via_socket(&sock, Path::new("/home/u/BetterDrive/a.txt")),
+            "cached"
+        );
+        assert_eq!(
+            query_status_via_socket(&sock, Path::new("/home/u/BetterDrive/b.txt")),
+            "cloud"
+        );
         // 3. Single-file eviction (freed bytes vs nothing to free).
         let freed_msg = free_file_via_socket(&sock, Path::new("/home/u/BetterDrive/a.txt"))
             .unwrap()
@@ -1321,7 +1330,10 @@ mod tests {
 
         // Missing socket fails softly for status ("none") and returns Err for free_file.
         let missing = dir.join("missing.sock");
-        assert_eq!(query_status_via_socket(&missing, Path::new("/home/u/BetterDrive/a.txt")), "none");
+        assert_eq!(
+            query_status_via_socket(&missing, Path::new("/home/u/BetterDrive/a.txt")),
+            "none"
+        );
         assert!(free_file_via_socket(&missing, Path::new("/home/u/BetterDrive/a.txt")).is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -1406,9 +1418,7 @@ mod tests {
             .expect("write allocated file");
         allocated_file.sync_data().expect("sync allocated file");
         drop(allocated_file);
-        let allocated_blocks = std::fs::metadata(&allocated_path)
-            .expect("allocated metadata")
-            .blocks();
+        let allocated_blocks = std::fs::metadata(&allocated_path).expect("allocated metadata").blocks();
         assert!(allocated_blocks > 0, "allocated file should consume disk blocks");
 
         // Sidecars with non-zero data that must be ignored.

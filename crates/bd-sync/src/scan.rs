@@ -75,8 +75,7 @@ impl<R: RemoteDrive> Engine<R> {
                         Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
                         Err(e) => {
                             // Unreadable is not deleted: keep what we knew about it.
-                            self.unreadable
-                                .insert(rel_path(&self.root, &entry_path), e.to_string());
+                            self.unreadable.insert(rel_path(&self.root, &entry_path), e.to_string());
                             if let Some(known) = self.store.local_child(self.drive, node, &name)? {
                                 self.store.local_keep_subtree(self.drive, known.node_id, scan)?;
                             }
@@ -146,8 +145,8 @@ impl<R: RemoteDrive> Engine<R> {
             // the directory listing actually contains the exact old filename before treating
             // it as a hard link.
             let old_path = checks::path_of(&self.store, &self.root, cand.node_id)?;
-            let still_there = stat(&old_path).is_ok_and(|old| old.file_id == st.file_id)
-                && exact_entry_exists(&old_path);
+            let still_there =
+                stat(&old_path).is_ok_and(|old| old.file_id == st.file_id) && exact_entry_exists(&old_path);
             if still_there {
                 continue;
             }

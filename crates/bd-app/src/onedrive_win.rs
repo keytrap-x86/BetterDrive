@@ -47,10 +47,8 @@ pub const RESTORE_ON_UNINSTALL_FLAG: &str = "--restore-on-uninstall";
 const ONEDRIVE_KEY: &str = r"Software\Microsoft\OneDrive";
 const POLICY_KEY: &str = r"SOFTWARE\Policies\Microsoft\OneDrive";
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
-const STARTUP_APPROVED_RUN_KEY: &str =
-    r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run";
-const DESKTOP_NAMESPACE_KEY: &str =
-    r"Software\Microsoft\Windows\CurrentVersion\Explorer\Desktop\NameSpace";
+const STARTUP_APPROVED_RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run";
+const DESKTOP_NAMESPACE_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Explorer\Desktop\NameSpace";
 const SYNC_ENGINES_ONEDRIVE_KEY: &str = r"SOFTWARE\SyncEngines\Providers\OneDrive";
 const RUN_NAME: &str = "OneDrive";
 const SHELL_FOLDERS_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders";
@@ -128,11 +126,7 @@ const KNOWN_FOLDERS: &[KnownFolderDef] = &[
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(untagged)]
 enum SavedRegValue {
-    Typed {
-        name: String,
-        vtype: u32,
-        bytes: Vec<u8>,
-    },
+    Typed { name: String, vtype: u32, bytes: Vec<u8> },
     LegacyString(String, String),
 }
 
@@ -611,7 +605,11 @@ fn onedrive_accounts_raw() -> Vec<RawOneDriveAccount> {
         let display_name = get_str("DisplayName");
         if let Some(folder_str) = get_str("UserFolder") {
             let folder = PathBuf::from(folder_str);
-            if folder.is_dir() && !out.iter().any(|existing: &RawOneDriveAccount| same_path(&existing.folder, &folder)) {
+            if folder.is_dir()
+                && !out
+                    .iter()
+                    .any(|existing: &RawOneDriveAccount| same_path(&existing.folder, &folder))
+            {
                 out.push(RawOneDriveAccount {
                     key_name: name,
                     is_business,
@@ -839,13 +837,9 @@ fn build_detected_drive(
         warnings.push(rust_i18n::t!("wizard.warn_personal_vault").into_owned());
     }
     if !audit.office_lock_files.is_empty() {
-        warnings.push(
-            rust_i18n::t!("wizard.warn_office_locks", count = audit.office_lock_files.len()).into_owned(),
-        );
+        warnings.push(rust_i18n::t!("wizard.warn_office_locks", count = audit.office_lock_files.len()).into_owned());
     } else if !open_office_apps.is_empty() {
-        warnings.push(
-            rust_i18n::t!("wizard.warn_office_running", apps = open_office_apps.join(", ")).into_owned(),
-        );
+        warnings.push(rust_i18n::t!("wizard.warn_office_running", apps = open_office_apps.join(", ")).into_owned());
     }
     if !audit.partial_modified_files.is_empty() {
         warnings.push(
@@ -857,9 +851,7 @@ fn build_detected_drive(
         );
     }
     if !gpo_policies.is_empty() {
-        warnings.push(
-            rust_i18n::t!("wizard.warn_gpo", policies = gpo_policies.join(", ")).into_owned(),
-        );
+        warnings.push(rust_i18n::t!("wizard.warn_gpo", policies = gpo_policies.join(", ")).into_owned());
     }
     let sync_root_id = audit.sync_root.as_ref().map(|r| r.id.clone());
     let owned_by_onedrive = audit.sync_root.as_ref().is_some_and(|r| r.is_onedrive());
@@ -1219,11 +1211,7 @@ fn parse_selective_sync_entry(raw: &str) -> Option<(Option<String>, Option<Strin
         }
         _ => {
             // Structured unquoted form like `<index> <item_id>` vs plain folder name with spaces.
-            if let Some(id) = tokens
-                .iter()
-                .rev()
-                .find(|tok| looks_like_onedrive_item_id(tok))
-            {
+            if let Some(id) = tokens.iter().rev().find(|tok| looks_like_onedrive_item_id(tok)) {
                 Some((Some((*id).to_owned()), None))
             } else {
                 normalize_relative_folder(entry).map(|p| (None, Some(p)))
@@ -1236,11 +1224,7 @@ fn parse_onedrive_ini(text: &str) -> ParsedOneDriveIni {
     let mut parsed = ParsedOneDriveIni::default();
     for line in text.lines() {
         let trimmed = line.trim().trim_start_matches('\u{FEFF}');
-        if trimmed.is_empty()
-            || trimmed.starts_with(';')
-            || trimmed.starts_with('#')
-            || trimmed.starts_with('[')
-        {
+        if trimmed.is_empty() || trimmed.starts_with(';') || trimmed.starts_with('#') || trimmed.starts_with('[') {
             continue;
         }
         let Some((raw_key, raw_val)) = trimmed.split_once('=') else {
@@ -2039,7 +2023,10 @@ where
         Ok(entries) => entries,
         Err(e) => {
             let msg = format!("read_dir failed: {e}");
-            eprintln!("BetterDrive migration: failed to read directory {}: {e}", src_dir.display());
+            eprintln!(
+                "BetterDrive migration: failed to read directory {}: {e}",
+                src_dir.display()
+            );
             return (0, vec![(src_dir.to_path_buf(), msg)]);
         }
     };
@@ -2063,7 +2050,10 @@ where
             Ok(ft) => ft,
             Err(e) => {
                 let msg = format!("file_type failed: {e}");
-                eprintln!("BetterDrive migration: failed to read file type {}: {e}", src_path.display());
+                eprintln!(
+                    "BetterDrive migration: failed to read file type {}: {e}",
+                    src_path.display()
+                );
                 failed.push((src_path, msg));
                 continue;
             }
@@ -2088,8 +2078,7 @@ where
         };
         let attrs = src_meta.file_attributes();
         if ft.is_dir() {
-            if attrs & FILE_ATTRIBUTE_RECALL_ON_OPEN != 0
-                || bd_cloudfiles::takeover::is_dir_unpopulated_path(&src_path)
+            if attrs & FILE_ATTRIBUTE_RECALL_ON_OPEN != 0 || bd_cloudfiles::takeover::is_dir_unpopulated_path(&src_path)
             {
                 continue;
             }
@@ -2327,13 +2316,8 @@ pub fn migrate_profile_folders(
             .as_ref()
             .zip(root_id.as_deref())
             .and_then(|(b, root)| bridge_resolve_folder(b, root, &pf.relative));
-        let (copied, failed) = copy_unsynced_files(
-            &pf.current,
-            &destination,
-            bridge.as_ref(),
-            remote_dir_id.as_deref(),
-            0,
-        );
+        let (copied, failed) =
+            copy_unsynced_files(&pf.current, &destination, bridge.as_ref(), remote_dir_id.as_deref(), 0);
         report.copied_files += copied;
         if !failed.is_empty() {
             let count = failed.len();
@@ -2621,16 +2605,36 @@ mod tests {
         let edited_dst = dst.join("edited.txt");
         std::fs::write(&edited_src, b"new!").unwrap();
         std::fs::write(&edited_dst, b"old!").unwrap();
-        std::fs::File::options().write(true).open(&edited_dst).unwrap().set_modified(old_time).unwrap();
-        std::fs::File::options().write(true).open(&edited_src).unwrap().set_modified(new_time).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&edited_dst)
+            .unwrap()
+            .set_modified(old_time)
+            .unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&edited_src)
+            .unwrap()
+            .set_modified(new_time)
+            .unwrap();
 
         // Same size, newer, identical content -> hash matches, should NOT copy.
         let same_src = src.join("same.txt");
         let same_dst = dst.join("same.txt");
         std::fs::write(&same_src, b"same").unwrap();
         std::fs::write(&same_dst, b"same").unwrap();
-        std::fs::File::options().write(true).open(&same_dst).unwrap().set_modified(old_time).unwrap();
-        std::fs::File::options().write(true).open(&same_src).unwrap().set_modified(new_time).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&same_dst)
+            .unwrap()
+            .set_modified(old_time)
+            .unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&same_src)
+            .unwrap()
+            .set_modified(new_time)
+            .unwrap();
 
         let (copied, failed) = copy_unsynced_files_with(&src, &dst, false, None, 0, &|_, _| None);
 
@@ -2715,10 +2719,7 @@ mod tests {
 
     #[test]
     fn real_save_migrated_failure_triggers_rollback() {
-        let data_dir = std::env::temp_dir().join(format!(
-            "bd-app-migrated-rollback-{}",
-            std::process::id()
-        ));
+        let data_dir = std::env::temp_dir().join(format!("bd-app-migrated-rollback-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&data_dir);
         let blocking_dir = migrated_path(&data_dir);
         std::fs::create_dir_all(&blocking_dir).unwrap();
@@ -2758,10 +2759,7 @@ mod tests {
             use std::sync::atomic::{AtomicU64, Ordering};
             static COUNTER: AtomicU64 = AtomicU64::new(0);
             let id = COUNTER.fetch_add(1, Ordering::Relaxed);
-            let path = std::env::temp_dir().join(format!(
-                "bd-onedrive-win-{label}-{}-{id}",
-                std::process::id()
-            ));
+            let path = std::env::temp_dir().join(format!("bd-onedrive-win-{label}-{}-{id}", std::process::id()));
             let _ = std::fs::remove_dir_all(&path);
             std::fs::create_dir_all(&path).expect("create temp test dir");
             Self(path)

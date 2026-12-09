@@ -36,16 +36,13 @@ use crate::i18n::{self, Language};
 use crate::settings::{Appearance, Settings};
 
 pub(crate) use engine::{call, call_detailed, EngineClient};
-pub use migration_match::{
-    onedrive_warning_count, show_overview_onedrive_card, show_settings_onedrive_section,
-};
 #[cfg(all(test, target_os = "linux"))]
 pub(crate) use migration_match::select_matching_takeover_drive;
+pub use migration_match::{onedrive_warning_count, show_overview_onedrive_card, show_settings_onedrive_section};
 pub(crate) use types::{activity_changed, task_belongs_to_account, SharedGlobalSnapshot};
 pub use types::{
-    format_profile_folders, group_thousands, human_size, Account, DiskUsage,
-    DownloadCheck, DownloadEstimate, FolderList, Refusal, SetupChoices, Status, SyncOverview,
-    TopFolder,
+    format_profile_folders, group_thousands, human_size, Account, DiskUsage, DownloadCheck, DownloadEstimate,
+    FolderList, Refusal, SetupChoices, Status, SyncOverview, TopFolder,
 };
 
 use types::{refusal_sig, OneDriveRefreshGate};
@@ -217,14 +214,13 @@ impl AppState {
             i18n::apply(settings.language);
         }
         let shared_dir = data_dir.as_deref().ok().map(bd_ffi::profiles::shared_dir);
-        let (bridge, data_path, open_error): (Option<Arc<dyn EngineClient>>, String, Option<String>) =
-            match data_dir {
-                Ok(dir) => match Bridge::open_with_policy(&dir, host.policy()) {
-                    Ok(bridge) => (Some(Arc::new(Arc::new(bridge))), dir.display().to_string(), None),
-                    Err(e) => (None, dir.display().to_string(), Some(e)),
-                },
-                Err(e) => (None, String::new(), Some(e)),
-            };
+        let (bridge, data_path, open_error): (Option<Arc<dyn EngineClient>>, String, Option<String>) = match data_dir {
+            Ok(dir) => match Bridge::open_with_policy(&dir, host.policy()) {
+                Ok(bridge) => (Some(Arc::new(Arc::new(bridge))), dir.display().to_string(), None),
+                Err(e) => (None, dir.display().to_string(), Some(e)),
+            },
+            Err(e) => (None, String::new(), Some(e)),
+        };
         let mut this = Self {
             bridge,
             settings,
@@ -364,14 +360,16 @@ impl AppState {
     /// Drops per-account UI-only caches (cached folder list, download estimate)
     /// when the main window closes into the system tray / menu bar.
     pub(crate) fn trim_per_account_caches(&mut self) {
-        if matches!(self.transfers.top_folders, FolderList::Loaded(_) | FolderList::Failed(_)) {
+        if matches!(
+            self.transfers.top_folders,
+            FolderList::Loaded(_) | FolderList::Failed(_)
+        ) {
             self.transfers.top_folders = FolderList::Idle;
         }
         if matches!(self.storage.download_check, DownloadCheck::Ready(_)) {
             self.storage.download_check = DownloadCheck::Idle;
         }
     }
-
 
     pub fn open_data_folder(&self, cx: &mut Context<Self>) {
         if let Ok(dir) = self.host.data_dir() {
@@ -430,12 +428,12 @@ impl AppState {
         self.tell(Status::info(t!("about.diagnostics_copied")), cx);
     }
 
-
     fn notification_settings(&self) -> Settings {
         if !self.auth.secondary {
             return self.settings.clone();
         }
-        self.auth.shared_dir
+        self.auth
+            .shared_dir
             .as_deref()
             .map(Settings::load)
             .unwrap_or_else(|| self.settings.clone())
@@ -557,7 +555,6 @@ impl AppState {
         }
         cx.notify();
     }
-
 
     pub fn set_appearance(&mut self, appearance: Appearance, cx: &mut Context<Self>) {
         self.settings.appearance = appearance;

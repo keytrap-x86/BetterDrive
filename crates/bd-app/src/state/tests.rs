@@ -13,8 +13,7 @@ use super::sync::read_remote;
 use super::transfers::save_prefs_via_engine;
 use super::types::{clean_reason_detail, parse_refusals};
 use super::{
-    Account, AppState, DiskUsage, DownloadCheck, DownloadEstimate, FolderList, Status, TopFolder,
-    TransferState,
+    Account, AppState, DiskUsage, DownloadCheck, DownloadEstimate, FolderList, Status, TopFolder, TransferState,
 };
 
 struct FakeEngine {
@@ -49,7 +48,12 @@ impl EngineClient for FakeEngine {
 }
 
 fn demo_state_with_engine(engine: Option<Arc<dyn EngineClient>>) -> AppState {
-    let mut state = AppState::demo(Arc::new(StubHost { data_dir: std::env::temp_dir() }), false);
+    let mut state = AppState::demo(
+        Arc::new(StubHost {
+            data_dir: std::env::temp_dir(),
+        }),
+        false,
+    );
     state.bridge = engine;
     state.sync.activity = Arc::new(Snapshot::default());
     state.busy = false;
@@ -336,7 +340,13 @@ fn engine_client_backs_status_refusals_refresh_and_pref_save_transitions() {
     assert_eq!(state.sync.refusals[0].what(), "bad?.txt");
 
     // 3. read_remote returns (upserted, deleted) through EngineClient
-    let counts = read_remote(fake.as_ref(), &StubHost { data_dir: std::env::temp_dir() }).expect("refresh succeeds");
+    let counts = read_remote(
+        fake.as_ref(),
+        &StubHost {
+            data_dir: std::env::temp_dir(),
+        },
+    )
+    .expect("refresh succeeds");
     assert_eq!(counts, (5, 1));
 
     // 4. save_prefs_via_engine round-trips Prefs through EngineClient
@@ -362,14 +372,16 @@ fn engine_client_backs_status_refusals_refresh_and_pref_save_transitions() {
         .into_iter()
         .filter_map(|v| v["op"].as_str().map(str::to_owned))
         .collect();
-    assert_eq!(
-        ops,
-        vec!["status", "refusals", "refresh", "set_prefs", "library_drive"]
-    );
+    assert_eq!(ops, vec!["status", "refusals", "refresh", "set_prefs", "library_drive"]);
 
     // Verify call() on an empty/default response returns Ok(Null)
     assert_eq!(call(fake.as_ref(), "noop", json!({})), Ok(Value::Null));
-    let _ = (Account::default(), DiskUsage::Idle, DownloadCheck::Idle, SharedString::from("ok"));
+    let _ = (
+        Account::default(),
+        DiskUsage::Idle,
+        DownloadCheck::Idle,
+        SharedString::from("ok"),
+    );
 }
 
 #[test]
@@ -574,23 +586,17 @@ fn migration_outcome_combines_migration_and_onedrive_errors() {
             .into_owned()
         )
     );
-    assert_eq!(
-        full_with_od_err.error,
-        Some("OneDrive is still running".to_owned())
-    );
+    assert_eq!(full_with_od_err.error, Some("OneDrive is still running".to_owned()));
 
     let no_migration_od_err = format_migration_outcome(None, Some("OneDrive is still running"), false);
     assert_eq!(no_migration_od_err.status, None);
-    assert_eq!(
-        no_migration_od_err.error,
-        Some("OneDrive is still running".to_owned())
-    );
+    assert_eq!(no_migration_od_err.error, Some("OneDrive is still running".to_owned()));
 }
 
 #[test]
 fn migration_report_error_summarizes_failed_files_and_skipped_folders() {
-    use std::path::PathBuf;
     use super::migration::migration_report_error;
+    use std::path::PathBuf;
 
     let empty = crate::host::MigrationReport::default();
     assert_eq!(migration_report_error(&empty), None);
@@ -603,7 +609,10 @@ fn migration_report_error_summarizes_failed_files_and_skipped_folders() {
     assert!(skipped_msg.contains("access denied"));
 
     let one_failed = crate::host::MigrationReport {
-        failed_files: vec![(PathBuf::from("C:/Users/me/OneDrive/Documents/report.docx"), "locked".into())],
+        failed_files: vec![(
+            PathBuf::from("C:/Users/me/OneDrive/Documents/report.docx"),
+            "locked".into(),
+        )],
         ..Default::default()
     };
     let one_msg = migration_report_error(&one_failed).expect("single failure notice");
@@ -632,9 +641,7 @@ fn open_url_guard_allows_only_https_with_host() {
     use super::is_safe_https_url;
 
     assert!(is_safe_https_url("https://onedrive.live.com/"));
-    assert!(is_safe_https_url(
-        "https://github.com/keytrap-x86/BetterDrive/releases"
-    ));
+    assert!(is_safe_https_url("https://github.com/keytrap-x86/BetterDrive/releases"));
     for bad in [
         "",
         "file:///tmp/canary.txt",

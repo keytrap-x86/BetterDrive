@@ -30,7 +30,9 @@ impl Default for MacosOfficeIntegration {
 
 impl MacosOfficeIntegration {
     pub fn new() -> Self {
-        Self { core: OfficeCore::new() }
+        Self {
+            core: OfficeCore::new(),
+        }
     }
 
     pub fn core(&self) -> &OfficeCore {

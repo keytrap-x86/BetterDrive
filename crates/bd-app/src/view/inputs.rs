@@ -3,10 +3,7 @@
 use std::time::Instant;
 
 use gpui_kit::component::input::{InputEvent, InputState};
-use gpui_kit::{
-    point, px, AppContext as _, Context, Entity,
-    Window,
-};
+use gpui_kit::{point, px, AppContext as _, Context, Entity, Window};
 use rust_i18n::t;
 
 use crate::state::AppState;
@@ -55,36 +52,48 @@ impl MainView {
             return input.clone();
         }
         let limit = self.state.read(cx).transfers.prefs.download_limit_kbps;
-        let initial = if limit > 0 { limit.to_string() } else { "1000".to_owned() };
-        let input = cx.new(|cx| InputState::new(window, cx).placeholder("1–10000000").default_value(initial));
-        let sub = cx.subscribe_in(&input, window, |this, input, event: &InputEvent, window, cx| match event {
-            InputEvent::Change => {
-                let valid = typed_limit(&input.read(cx).value()).is_some();
-                if this.inputs.download_limit_invalid == valid {
-                    this.inputs.download_limit_invalid = !valid;
-                    cx.notify();
+        let initial = if limit > 0 {
+            limit.to_string()
+        } else {
+            "1000".to_owned()
+        };
+        let input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("1–10000000")
+                .default_value(initial)
+        });
+        let sub = cx.subscribe_in(
+            &input,
+            window,
+            |this, input, event: &InputEvent, window, cx| match event {
+                InputEvent::Change => {
+                    let valid = typed_limit(&input.read(cx).value()).is_some();
+                    if this.inputs.download_limit_invalid == valid {
+                        this.inputs.download_limit_invalid = !valid;
+                        cx.notify();
+                    }
                 }
-            }
-            InputEvent::PressEnter { .. } | InputEvent::Blur => {
-                let typed = typed_limit(&input.read(cx).value());
-                let active = this.state.read(cx).transfers.prefs.download_limit_kbps;
-                if active > 0 {
-                    match typed {
-                        Some(limit) => {
-                            this.inputs.download_limit_invalid = false;
-                            this.inputs.synced_download_limit = limit;
-                            this.state.update(cx, |s, cx| s.set_limits(Some(limit), None, cx));
-                        }
-                        None => {
-                            this.inputs.download_limit_invalid = false;
-                            input.update(cx, |i, cx| i.set_value(active.to_string(), window, cx));
-                            cx.notify();
+                InputEvent::PressEnter { .. } | InputEvent::Blur => {
+                    let typed = typed_limit(&input.read(cx).value());
+                    let active = this.state.read(cx).transfers.prefs.download_limit_kbps;
+                    if active > 0 {
+                        match typed {
+                            Some(limit) => {
+                                this.inputs.download_limit_invalid = false;
+                                this.inputs.synced_download_limit = limit;
+                                this.state.update(cx, |s, cx| s.set_limits(Some(limit), None, cx));
+                            }
+                            None => {
+                                this.inputs.download_limit_invalid = false;
+                                input.update(cx, |i, cx| i.set_value(active.to_string(), window, cx));
+                                cx.notify();
+                            }
                         }
                     }
                 }
-            }
-            _ => {}
-        });
+                _ => {}
+            },
+        );
         self.inputs.download_limit = Some((input.clone(), sub));
         input
     }
@@ -94,36 +103,48 @@ impl MainView {
             return input.clone();
         }
         let limit = self.state.read(cx).transfers.prefs.upload_limit_kbps;
-        let initial = if limit > 0 { limit.to_string() } else { "1000".to_owned() };
-        let input = cx.new(|cx| InputState::new(window, cx).placeholder("1–10000000").default_value(initial));
-        let sub = cx.subscribe_in(&input, window, |this, input, event: &InputEvent, window, cx| match event {
-            InputEvent::Change => {
-                let valid = typed_limit(&input.read(cx).value()).is_some();
-                if this.inputs.upload_limit_invalid == valid {
-                    this.inputs.upload_limit_invalid = !valid;
-                    cx.notify();
+        let initial = if limit > 0 {
+            limit.to_string()
+        } else {
+            "1000".to_owned()
+        };
+        let input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("1–10000000")
+                .default_value(initial)
+        });
+        let sub = cx.subscribe_in(
+            &input,
+            window,
+            |this, input, event: &InputEvent, window, cx| match event {
+                InputEvent::Change => {
+                    let valid = typed_limit(&input.read(cx).value()).is_some();
+                    if this.inputs.upload_limit_invalid == valid {
+                        this.inputs.upload_limit_invalid = !valid;
+                        cx.notify();
+                    }
                 }
-            }
-            InputEvent::PressEnter { .. } | InputEvent::Blur => {
-                let typed = typed_limit(&input.read(cx).value());
-                let active = this.state.read(cx).transfers.prefs.upload_limit_kbps;
-                if active > 0 {
-                    match typed {
-                        Some(limit) => {
-                            this.inputs.upload_limit_invalid = false;
-                            this.inputs.synced_upload_limit = limit;
-                            this.state.update(cx, |s, cx| s.set_limits(None, Some(limit), cx));
-                        }
-                        None => {
-                            this.inputs.upload_limit_invalid = false;
-                            input.update(cx, |i, cx| i.set_value(active.to_string(), window, cx));
-                            cx.notify();
+                InputEvent::PressEnter { .. } | InputEvent::Blur => {
+                    let typed = typed_limit(&input.read(cx).value());
+                    let active = this.state.read(cx).transfers.prefs.upload_limit_kbps;
+                    if active > 0 {
+                        match typed {
+                            Some(limit) => {
+                                this.inputs.upload_limit_invalid = false;
+                                this.inputs.synced_upload_limit = limit;
+                                this.state.update(cx, |s, cx| s.set_limits(None, Some(limit), cx));
+                            }
+                            None => {
+                                this.inputs.upload_limit_invalid = false;
+                                input.update(cx, |i, cx| i.set_value(active.to_string(), window, cx));
+                                cx.notify();
+                            }
                         }
                     }
                 }
-            }
-            _ => {}
-        });
+                _ => {}
+            },
+        );
         self.inputs.upload_limit = Some((input.clone(), sub));
         input
     }
@@ -449,5 +470,4 @@ impl MainView {
         }
         cx.notify();
     }
-
 }

@@ -124,11 +124,7 @@ pub(crate) fn focus_existing_window() -> bool {
             return false;
         }
         let hwnd = search.found;
-        let cmd = if IsIconic(hwnd) != 0 {
-            SW_RESTORE
-        } else {
-            SW_SHOW
-        };
+        let cmd = if IsIconic(hwnd) != 0 { SW_RESTORE } else { SW_SHOW };
         let fg = GetForegroundWindow();
         let fg_tid = if !fg.is_null() {
             GetWindowThreadProcessId(fg, std::ptr::null_mut())
@@ -684,9 +680,7 @@ impl Host for WindowsHost {
         self.set_folder(false)?;
         // Scrub any surviving BetterDrive placeholders, clear pins, reset folder location,
         // and remove takeover-state.json via the shared rollback cleanup helper.
-        if let Some(default_folder) =
-            crate::onedrive_win::cleanup_takeover_account(data_dir, &taken_folder)
-        {
+        if let Some(default_folder) = crate::onedrive_win::cleanup_takeover_account(data_dir, &taken_folder) {
             self.mounted.set_folder_cached(default_folder);
         }
         crate::onedrive_win::clear_takeover_record(data_dir);
@@ -727,8 +721,8 @@ impl Host for WindowsHost {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         const DETACHED: u32 = 0x0000_0200; // CREATE_NEW_PROCESS_GROUP
-        // Spawn a helper instance of ourselves to wait on our PID and invoke the
-        // installer directly — no `cmd.exe` shell and no arbitrary sleep race.
+                                           // Spawn a helper instance of ourselves to wait on our PID and invoke the
+                                           // installer directly — no `cmd.exe` shell and no arbitrary sleep race.
         let exe = std::env::current_exe().map_err(|e| e.to_string())?;
         std::process::Command::new(exe)
             .arg(APPLY_UPDATE_FLAG)

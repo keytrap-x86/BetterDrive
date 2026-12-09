@@ -1248,10 +1248,7 @@ async fn preview_and_sync_agree_on_case_collision_twin_presence() {
 
     let r = h.sync_once().await;
     assert_eq!((r.blocked, r.uploaded), (1, 0));
-    assert_eq!(
-        h.engine.blocked().get("Rapport.txt"),
-        Some(&NameProblem::CaseCollision)
-    );
+    assert_eq!(h.engine.blocked().get("Rapport.txt"), Some(&NameProblem::CaseCollision));
 
     // Part B: twin deleted locally, new file with different case created -> NOT a case collision.
     let mut h = Harness::new();
@@ -1360,7 +1357,11 @@ async fn hashless_remote_deletion_trashes_local_file_without_resurrection() {
 
     assert_eq!(r.deleted_local, 1);
     assert_eq!(r.uploaded, 0);
-    assert!(h.remote().log.is_empty(), "unexpected remote writes: {:?}", h.remote().log);
+    assert!(
+        h.remote().log.is_empty(),
+        "unexpected remote writes: {:?}",
+        h.remote().log
+    );
     h.assert_same();
     assert!(
         h.trash_contents().contains(b"v1".as_slice()),
@@ -1379,7 +1380,11 @@ async fn hashless_remote_edit_updates_in_place_without_conflict_copies() {
     let r = h.sync().await;
 
     assert_eq!((r.downloaded, r.uploaded, r.conflicts), (1, 0, 0));
-    assert!(h.remote().log.is_empty(), "unexpected remote writes: {:?}", h.remote().log);
+    assert!(
+        h.remote().log.is_empty(),
+        "unexpected remote writes: {:?}",
+        h.remote().log
+    );
     h.assert_same();
     let tree = h.local_tree();
     assert_eq!(tree.len(), 1, "no conflict copy should be created: {:?}", keys(&tree));
@@ -1455,7 +1460,13 @@ async fn hashless_legacy_null_baseline_recovers_and_backfills_without_false_edit
     }
 
     // 1. Untouched file forced through reconciliation backfills synced.hash and local_nodes.hash.
-    let keep_node = h.engine.store.synced_by_remote(h.drive, &keep).unwrap().unwrap().node_id;
+    let keep_node = h
+        .engine
+        .store
+        .synced_by_remote(h.drive, &keep)
+        .unwrap()
+        .unwrap()
+        .node_id;
     h.engine.store.local_set_dirty(keep_node, true).unwrap();
     // 2. Remote delete of untouched legacy file trashes locally instead of resurrecting.
     h.remote().remove(&del).unwrap();
@@ -1522,7 +1533,11 @@ async fn fault_injection_push_new_rolls_back_deleted_parent_unlink() {
         "synced_forget must have rolled back"
     );
     assert!(
-        h.engine.store.remote_get(h.drive, &docs_sync.remote_id).unwrap().is_some(),
+        h.engine
+            .store
+            .remote_get(h.drive, &docs_sync.remote_id)
+            .unwrap()
+            .is_some(),
         "remote_forget must have rolled back"
     );
 
@@ -1576,7 +1591,11 @@ async fn fault_injection_push_move_rolls_back_deleted_parent_unlink() {
         "synced_forget must have rolled back"
     );
     assert!(
-        h.engine.store.remote_get(h.drive, &dest_sync.remote_id).unwrap().is_some(),
+        h.engine
+            .store
+            .remote_get(h.drive, &dest_sync.remote_id)
+            .unwrap()
+            .is_some(),
         "remote_forget must have rolled back"
     );
 
@@ -1695,11 +1714,7 @@ async fn fault_injection_materialize_rolls_back_local_insert_and_link() {
         "local_insert must have rolled back"
     );
     assert!(
-        h.engine
-            .store
-            .synced_by_remote(h.drive, &remote_dir)
-            .unwrap()
-            .is_none(),
+        h.engine.store.synced_by_remote(h.drive, &remote_dir).unwrap().is_none(),
         "synced_put must have rolled back"
     );
     assert!(
@@ -1764,7 +1779,11 @@ async fn pre_stranded_folder_recovers_automatically_on_next_sync() {
         "Stranded child should be re-synced"
     );
     assert_eq!(
-        h.engine.remote.snapshot().get("Stranded/child.txt").and_then(|v| v.as_deref()),
+        h.engine
+            .remote
+            .snapshot()
+            .get("Stranded/child.txt")
+            .and_then(|v| v.as_deref()),
         Some(b"must not be stranded".as_slice())
     );
 }
@@ -1813,12 +1832,7 @@ impl bd_graph::RemoteDrive for FaultyUploadDrive {
         Ok(item)
     }
 
-    async fn upload_replace(
-        &mut self,
-        id: &str,
-        if_match: &str,
-        src: &Path,
-    ) -> bd_graph::Result<bd_model::RemoteItem> {
+    async fn upload_replace(&mut self, id: &str, if_match: &str, src: &Path) -> bd_graph::Result<bd_model::RemoteItem> {
         if self.fail_upload_changed {
             return Err(bd_graph::GraphError::LocalFileChanged);
         }
@@ -1959,7 +1973,12 @@ async fn local_file_changed_during_upload_defers_and_uploads_next_pass() {
     assert_eq!(r2.uploaded, 1);
     assert_eq!(r2.deferred, 0);
     assert_eq!(
-        engine.remote.inner.snapshot().get("draft.txt").and_then(|v| v.as_deref()),
+        engine
+            .remote
+            .inner
+            .snapshot()
+            .get("draft.txt")
+            .and_then(|v| v.as_deref()),
         Some(&b"settled content"[..])
     );
 }
@@ -2025,12 +2044,7 @@ impl bd_graph::RemoteDrive for FaultyDrive {
         self.inner.upload_new(parent_id, name, src).await
     }
 
-    async fn upload_replace(
-        &mut self,
-        id: &str,
-        if_match: &str,
-        src: &Path,
-    ) -> bd_graph::Result<bd_model::RemoteItem> {
+    async fn upload_replace(&mut self, id: &str, if_match: &str, src: &Path) -> bd_graph::Result<bd_model::RemoteItem> {
         self.inner.upload_replace(id, if_match, src).await
     }
 
@@ -2078,23 +2092,36 @@ fn faulty_engine() -> (tempfile::TempDir, PathBuf, i64, Engine<FaultyDrive>) {
 #[tokio::test]
 async fn corrupted_download_never_commits_file_or_stamps_remote_hash() {
     let (_tmp, root, drive, mut engine) = faulty_engine();
-    let id = engine.remote.inner.put_file(ROOT, "report.txt", b"v1 authentic").unwrap();
+    let id = engine
+        .remote
+        .inner
+        .put_file(ROOT, "report.txt", b"v1 authentic")
+        .unwrap();
 
     // 1. Materialize path: corrupted download fails without creating dest or synced row.
     engine.remote.fault = DownloadFault::IntegrityMismatch;
     let err = engine.sync_once().await.unwrap_err();
     assert!(
-        matches!(err, bd_sync::SyncError::Graph(bd_graph::GraphError::IntegrityMismatch(_))),
+        matches!(
+            err,
+            bd_sync::SyncError::Graph(bd_graph::GraphError::IntegrityMismatch(_))
+        ),
         "unexpected error: {err}"
     );
-    assert!(!root.join("report.txt").exists(), "corrupted file must not be placed on disk");
+    assert!(
+        !root.join("report.txt").exists(),
+        "corrupted file must not be placed on disk"
+    );
     assert!(
         engine.store.synced_by_remote(drive, &id).unwrap().is_none(),
         "corrupted download must not create a synced record"
     );
     let exp = engine.remote.last_expectation.clone().unwrap();
     assert_eq!(exp.size, Some(b"v1 authentic".len() as u64));
-    assert_eq!(exp.quick_xor_hash.as_deref(), Some(bd_hash::hash_bytes(b"v1 authentic").as_str()));
+    assert_eq!(
+        exp.quick_xor_hash.as_deref(),
+        Some(bd_hash::hash_bytes(b"v1 authentic").as_str())
+    );
     assert!(exp.if_match.is_some());
 
     // Recover and sync v1 cleanly.
@@ -2108,7 +2135,10 @@ async fn corrupted_download_never_commits_file_or_stamps_remote_hash() {
     engine.remote.fault = DownloadFault::IntegrityMismatch;
     let err = engine.sync_once().await.unwrap_err();
     assert!(
-        matches!(err, bd_sync::SyncError::Graph(bd_graph::GraphError::IntegrityMismatch(_))),
+        matches!(
+            err,
+            bd_sync::SyncError::Graph(bd_graph::GraphError::IntegrityMismatch(_))
+        ),
         "unexpected error: {err}"
     );
     assert_eq!(

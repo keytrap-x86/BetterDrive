@@ -266,10 +266,7 @@ pub fn read_everything(root: &std::path::Path) -> (u64, u64) {
 }
 
 /// Like [`read_everything`], stopping promptly between chunks/files when `cancel` becomes `true`.
-pub fn read_everything_cancellable(
-    root: &std::path::Path,
-    cancel: &std::sync::atomic::AtomicBool,
-) -> (u64, u64) {
+pub fn read_everything_cancellable(root: &std::path::Path, cancel: &std::sync::atomic::AtomicBool) -> (u64, u64) {
     read_everything_with_progress(root, cancel, |_, _, _| {})
 }
 
@@ -424,8 +421,7 @@ mod tests {
         }
         impl Source for IndexedOnly {
             fn children(&self, _folder_id: &str) -> Result<Vec<Entry>, String> {
-                self.children_calls
-                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                self.children_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 panic!("Source::children must not be called when Source::child is overridden");
             }
             fn child(&self, folder_id: &str, name: &str) -> Result<Option<Entry>, String> {
@@ -446,10 +442,7 @@ mod tests {
         };
         assert_eq!(src.child("root", "REPORT.DOCX").unwrap().unwrap().id, "1");
         assert!(src.child("root", "missing.txt").unwrap().is_none());
-        assert_eq!(
-            src.children_calls.load(std::sync::atomic::Ordering::SeqCst),
-            0
-        );
+        assert_eq!(src.children_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 
     #[test]

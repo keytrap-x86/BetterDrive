@@ -53,12 +53,9 @@ impl AppState {
         cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
             let recovered = cx
                 .background_spawn(async move {
-                    call(bridge.as_ref(), "status", json!({}))
-                        .ok()
-                        .is_some_and(|reply| {
-                            reply["signedIn"].as_bool().unwrap_or(false)
-                                && reply["ready"].as_bool().unwrap_or(false)
-                        })
+                    call(bridge.as_ref(), "status", json!({})).ok().is_some_and(|reply| {
+                        reply["signedIn"].as_bool().unwrap_or(false) && reply["ready"].as_bool().unwrap_or(false)
+                    })
                 })
                 .await;
             if recovered {
@@ -133,7 +130,8 @@ impl AppState {
                 }
             }
         }
-        self.auth.account
+        self.auth
+            .account
             .as_ref()
             .map(|a| a.name.trim())
             .filter(|n| !n.is_empty())
@@ -189,12 +187,7 @@ impl AppState {
     }
 
     /// Sign-in requesting optional custom OAuth scopes and optional `login_hint`.
-    pub fn sign_in_with_hint(
-        &mut self,
-        scopes: Option<&str>,
-        login_hint: Option<&str>,
-        cx: &mut Context<Self>,
-    ) {
+    pub fn sign_in_with_hint(&mut self, scopes: Option<&str>, login_hint: Option<&str>, cx: &mut Context<Self>) {
         self.sign_in_with_options(scopes, None, login_hint, cx);
     }
 
@@ -230,10 +223,7 @@ impl AppState {
         cx.notify();
         let host = self.host.clone();
         let scopes = scopes.map(str::to_owned);
-        let login_hint = login_hint
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned);
+        let login_hint = login_hint.map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
         let mode = mode.map(str::to_owned);
         cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
             let engine = bridge.clone();
@@ -360,8 +350,10 @@ impl AppState {
                             cx.update(crate::show_window);
                             if read_now {
                                 let engine = bridge.clone();
-                                cx.background_spawn(async move { read_remote(engine.as_ref(), host.as_ref()).map(Some) })
-                                    .await
+                                cx.background_spawn(
+                                    async move { read_remote(engine.as_ref(), host.as_ref()).map(Some) },
+                                )
+                                .await
                             } else {
                                 Ok(None)
                             }
@@ -394,7 +386,6 @@ impl AppState {
         })
         .detach();
     }
-
 
     pub fn load_account(&mut self, cx: &mut Context<Self>) {
         let Some(bridge) = self.bridge.clone() else { return };
@@ -479,12 +470,8 @@ pub(super) fn format_sign_in_error_in_locale(code: &str, raw_message: &str, loca
             bd_auth::AuthRejectionKind::UnauthorizedClient => {
                 t!("error.auth_unauthorized_client", locale = locale).into_owned()
             }
-            bd_auth::AuthRejectionKind::AccessDenied => {
-                t!("error.auth_access_denied", locale = locale).into_owned()
-            }
-            bd_auth::AuthRejectionKind::Expired => {
-                t!("error.auth_expired", locale = locale).into_owned()
-            }
+            bd_auth::AuthRejectionKind::AccessDenied => t!("error.auth_access_denied", locale = locale).into_owned(),
+            bd_auth::AuthRejectionKind::Expired => t!("error.auth_expired", locale = locale).into_owned(),
             bd_auth::AuthRejectionKind::Other => raw_message.to_owned(),
         },
     }

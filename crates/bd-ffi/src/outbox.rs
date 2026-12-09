@@ -335,10 +335,7 @@ async fn execute_one<R: RemoteDrive>(op: &PendingOp, remote: &mut R) -> Result<E
                     Err(e) => return Err(ReplayErr::Permanent(e.into())),
                 }
             }
-            match remote
-                .delete(&op.target_id, op.expected_version.as_deref())
-                .await
-            {
+            match remote.delete(&op.target_id, op.expected_version.as_deref()).await {
                 Ok(()) | Err(GraphError::NotFound) => Ok(Executed::Deleted),
                 Err(e) if is_transient_graph_error(&e) => Err(ReplayErr::Transient(e.to_string())),
                 Err(e) => Err(ReplayErr::Permanent(e.into())),
@@ -347,13 +344,7 @@ async fn execute_one<R: RemoteDrive>(op: &PendingOp, remote: &mut R) -> Result<E
     }
 }
 
-fn handle_permanent_refusal(
-    store: &Store,
-    drive: i64,
-    op: &PendingOp,
-    err: &WriteError,
-    ctx: &ReplayContext<'_>,
-) {
+fn handle_permanent_refusal(store: &Store, drive: i64, op: &PendingOp, err: &WriteError, ctx: &ReplayContext<'_>) {
     // Update reactive permission bits in `items` on 403.
     // Transient HTTP 423 / `resourceLocked` locks expire without a delta event;
     // do not persist them into `CHECKED_OUT_OTHER`.
@@ -597,12 +588,7 @@ mod tests {
         async fn upload_new(&mut self, parent: &str, name: &str, src: &StdPath) -> bd_graph::Result<RemoteItem> {
             self.inner.upload_new(parent, name, src).await
         }
-        async fn upload_replace(
-            &mut self,
-            id: &str,
-            if_match: &str,
-            src: &StdPath,
-        ) -> bd_graph::Result<RemoteItem> {
+        async fn upload_replace(&mut self, id: &str, if_match: &str, src: &StdPath) -> bd_graph::Result<RemoteItem> {
             self.inner.upload_replace(id, if_match, src).await
         }
         async fn create_folder(&mut self, parent: &str, name: &str) -> bd_graph::Result<RemoteItem> {
@@ -709,28 +695,35 @@ mod tests {
     async fn permanent_4xx_refusals_clear_blocked_op_log_refusal_and_continue_unrelated_ops() {
         let (dir, store, drive, mut remote, docs, file) = setup_world().await;
         let other = remote.put_file(&docs, "keep.txt", b"ok").unwrap();
-        store.remote_record_write(drive, &RemoteItem {
-            id: other.clone(),
-            parent_id: Some(docs.clone()),
-            name: "keep.txt".into(),
-            is_folder: false,
-            size: 2,
-            etag: Some("e-keep".into()),
-            ctag: None,
-            quick_xor_hash: None,
-            modified: None,
-            package: false,
-            shared: false,
-            checked_out_by: None,
-            remote_drive_id: None,
-            remote_item_id: None,
-        }).unwrap();
+        store
+            .remote_record_write(
+                drive,
+                &RemoteItem {
+                    id: other.clone(),
+                    parent_id: Some(docs.clone()),
+                    name: "keep.txt".into(),
+                    is_folder: false,
+                    size: 2,
+                    etag: Some("e-keep".into()),
+                    ctag: None,
+                    quick_xor_hash: None,
+                    modified: None,
+                    package: false,
+                    shared: false,
+                    checked_out_by: None,
+                    remote_drive_id: None,
+                    remote_item_id: None,
+                },
+            )
+            .unwrap();
 
         // Queue:
         // 1. create_folder "ConflictDir" -> will fail with 409 NameConflict (and its dependent move must also be dropped)
         // 2. move `file` -> will fail with 403 AccessDenied
         // 3. delete `other` -> unrelated op, MUST still succeed!
-        let c = store.enqueue_create_folder(drive, ROOT_ID, "ConflictDir", None).unwrap();
+        let c = store
+            .enqueue_create_folder(drive, ROOT_ID, "ConflictDir", None)
+            .unwrap();
         store
             .enqueue_move(drive, &file, &c.target_id, "dep.txt", Some(c.seq))
             .unwrap();

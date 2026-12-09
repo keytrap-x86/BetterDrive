@@ -296,14 +296,13 @@ async fn read_only_shared_folder_blocks_local_writes_gracefully() {
     let mount = h.engine.store.get_mount_by_anchor(h.drive, &sc).unwrap().unwrap();
     assert!(mount.read_only);
     assert_eq!(std::fs::read(&local_new).unwrap(), b"my draft");
-    assert!(
-        !h.engine
-            .remote
-            .remote_drive_mut("DRV_RO")
-            .unwrap()
-            .snapshot()
-            .contains_key("ReadOnlyShare/local-draft.txt")
-    );
+    assert!(!h
+        .engine
+        .remote
+        .remote_drive_mut("DRV_RO")
+        .unwrap()
+        .snapshot()
+        .contains_key("ReadOnlyShare/local-draft.txt"));
 
     // Subsequent observe_mounts continues to work cleanly.
     observe_mounts(&mut h.engine.remote, &mut h.engine.store, h.drive, |_| {})

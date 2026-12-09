@@ -27,14 +27,12 @@ mod tests;
 use std::time::{Duration, Instant};
 
 use gpui_kit::component::{
-    h_flex, input::InputState, scroll::ScrollableElement as _, v_flex, ActiveTheme, TitleBar,
-    VirtualListScrollHandle,
+    h_flex, input::InputState, scroll::ScrollableElement as _, v_flex, ActiveTheme, TitleBar, VirtualListScrollHandle,
 };
 use gpui_kit::{
-    div, image_cache, prelude::FluentBuilder as _, px, AppContext as _, Context,
-    Entity, FocusHandle, Focusable, FontWeight, InteractiveElement as _, IntoElement,
-    ParentElement as _, Render, RetainAllImageCache, SharedString, Styled as _, Subscription,
-    Window,
+    div, image_cache, prelude::FluentBuilder as _, px, AppContext as _, Context, Entity, FocusHandle, Focusable,
+    FontWeight, InteractiveElement as _, IntoElement, ParentElement as _, Render, RetainAllImageCache, SharedString,
+    Styled as _, Subscription, Window,
 };
 use rust_i18n::t;
 
@@ -408,7 +406,8 @@ impl Render for MainView {
         let active_notice = self
             .state
             .read(cx)
-            .sync.notice
+            .sync
+            .notice
             .clone()
             .or_else(|| self.app.read(cx).sync.notice.clone())
             .or_else(|| {
@@ -433,7 +432,10 @@ impl Render for MainView {
         let content = if needs_setup {
             // The other accounts stay within reach while one is being set up.
             let show_switcher = self.accounts.read(cx).list.len() > 1;
-            match show_switcher.then(|| self.account_switcher(palette, window, cx)).flatten() {
+            match show_switcher
+                .then(|| self.account_switcher(palette, window, cx))
+                .flatten()
+            {
                 Some(switcher) => h_flex()
                     .flex_1()
                     .min_h_0()
@@ -604,16 +606,13 @@ impl Render for MainView {
                 .bg(palette.canvas)
                 .text_color(palette.fg)
                 .child(
-                    TitleBar::new()
-                        .bg(palette.canvas)
-                        .border_color(palette.border)
-                        .child(
-                            h_flex()
-                                .gap_2()
-                                .items_center()
-                                .child(logo(20.))
-                                .child(titlebar_wordmark(palette)),
-                        ),
+                    TitleBar::new().bg(palette.canvas).border_color(palette.border).child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .child(logo(20.))
+                            .child(titlebar_wordmark(palette)),
+                    ),
                 )
                 .child(content)
                 .children(pending_link_dialog)
@@ -621,4 +620,3 @@ impl Render for MainView {
         )
     }
 }
-

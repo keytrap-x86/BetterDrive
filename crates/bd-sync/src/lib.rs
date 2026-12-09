@@ -446,7 +446,10 @@ mod tests {
         let scan = observe_remote(&mut fake, &mut store, d, |_| {}).await.unwrap();
         assert!(scan.resynced);
         assert_eq!(scan.pages, 5);
-        assert_eq!(scan.upserted, 0, "unchanged items during re-enumeration do not bump upserted");
+        assert_eq!(
+            scan.upserted, 0,
+            "unchanged items during re-enumeration do not bump upserted"
+        );
         let c = store.counts(d).unwrap();
         assert_eq!(c.files + c.folders, 500, "no duplicate after re-enumeration");
     }

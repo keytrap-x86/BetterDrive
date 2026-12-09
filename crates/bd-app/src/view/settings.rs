@@ -1,15 +1,10 @@
 //! App settings page (appearance, language, notifications, updates, OneDrive, diagnostics).
 
-
 use gpui_kit::assets::IconName;
-use gpui_kit::component::{
-    h_flex,
-    v_flex, Icon,
-};
+use gpui_kit::component::{h_flex, v_flex, Icon};
 use gpui_kit::{
-    div, prelude::FluentBuilder as _, px, AnyElement, Context,
-    IntoElement, ParentElement as _, SharedString, Styled as _,
-    Window,
+    div, prelude::FluentBuilder as _, px, AnyElement, Context, IntoElement, ParentElement as _, SharedString,
+    Styled as _, Window,
 };
 use rust_i18n::t;
 
@@ -17,16 +12,20 @@ use crate::i18n::Language;
 use crate::settings::Appearance;
 use crate::theme::Tokens;
 use crate::ui::{
-    actions, animated_switch, btn_ghost, btn_primary, btn_secondary, card, detail,
-    disclosure_header, divider, heading, row, section, segmented, state_detail,
-    ButtonCursorExt as _,
+    actions, animated_switch, btn_ghost, btn_primary, btn_secondary, card, detail, disclosure_header, divider, heading,
+    row, section, segmented, state_detail, ButtonCursorExt as _,
 };
 
 use super::components::{animated_disclosure, issues_url, logo, source_url, text, wordmark};
 use super::MainView;
 
 impl MainView {
-    pub(super) fn page_settings(&mut self, palette: Tokens, window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
+    pub(super) fn page_settings(
+        &mut self,
+        palette: Tokens,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
         let mut sections: Vec<AnyElement> = Vec::new();
         let (appearance, language, launch_at_login, settings) = {
             let state = self.app.read(cx);
@@ -138,7 +137,8 @@ impl MainView {
                 cx,
                 move |next, _, cx| {
                     view.update(cx, |this, cx| {
-                        this.app.update(cx, |s, cx| s.set_notifications(|n| change(n, next), cx));
+                        this.app
+                            .update(cx, |s, cx| s.set_notifications(|n| change(n, next), cx));
                     });
                 },
             ))
@@ -223,7 +223,10 @@ impl MainView {
                         palette,
                     )
                     .when(
-                        (onedrive_stopped && cfg!(target_os = "macos")) || active || onedrive_stopped || takeover_active,
+                        (onedrive_stopped && cfg!(target_os = "macos"))
+                            || active
+                            || onedrive_stopped
+                            || takeover_active,
                         |r| {
                             r.child(
                                 actions()
@@ -259,13 +262,15 @@ impl MainView {
                                                 t!("onedrive.restore")
                                             }))
                                             .disabled_cursor(busy)
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                if takeover_active {
-                                                    this.accounts.update(cx, |a, cx| a.revert_all_takeovers(cx));
-                                                } else {
-                                                    this.app.update(cx, |s, cx| s.restore_onedrive(cx));
-                                                }
-                                            })),
+                                            .on_click(cx.listener(
+                                                move |this, _, _, cx| {
+                                                    if takeover_active {
+                                                        this.accounts.update(cx, |a, cx| a.revert_all_takeovers(cx));
+                                                    } else {
+                                                        this.app.update(cx, |s, cx| s.restore_onedrive(cx));
+                                                    }
+                                                },
+                                            )),
                                         )
                                     }),
                             )
@@ -275,10 +280,7 @@ impl MainView {
                 has_prev = true;
             }
 
-            let redirected = found_cloned
-                .as_ref()
-                .map(|f| f.redirected.clone())
-                .unwrap_or_default();
+            let redirected = found_cloned.as_ref().map(|f| f.redirected.clone()).unwrap_or_default();
             let redirected_owners: Vec<String> = found_cloned
                 .as_ref()
                 .map(|f| {
@@ -361,85 +363,83 @@ impl MainView {
             );
         }
 
-        let mut about_card = card(palette)
-            .child(
-                h_flex()
-                    .px_4()
-                    .py_3()
-                    .gap_x_3()
-                    .gap_y_2p5()
-                    .items_center()
-                    .flex_wrap()
-                    .child(
-                        h_flex()
-                            .flex_1()
-                            .min_w(px(210.))
-                            .gap_3()
-                            .items_center()
-                            .child(logo(32.))
-                            .child(
-                                v_flex()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .gap_1()
-                                    .child(wordmark(17., palette))
-                                    .child(div().text_xs().text_color(palette.muted).child(text(
-                                        match &new_version {
+        let mut about_card = card(palette).child(
+            h_flex()
+                .px_4()
+                .py_3()
+                .gap_x_3()
+                .gap_y_2p5()
+                .items_center()
+                .flex_wrap()
+                .child(
+                    h_flex()
+                        .flex_1()
+                        .min_w(px(210.))
+                        .gap_3()
+                        .items_center()
+                        .child(logo(32.))
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .gap_1()
+                                .child(wordmark(17., palette))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(palette.muted)
+                                        .child(text(match &new_version {
                                             Some(new) => t!("about.version_new", version = version, new = new),
                                             None => t!("about.version", version = version),
-                                        },
-                                    )))
-                                    .when_some(update_note, |column, note| {
-                                        column.child(
-                                            div()
-                                                .text_xs()
-                                                .text_color(if note.failed {
-                                                    palette.danger
-                                                } else {
-                                                    palette.primary
-                                                })
-                                                .child(note.text),
-                                        )
-                                    }),
-                            ),
-                    )
-                    .child(
-                        actions()
-                            .when(show_updates, |bar| {
-                                let btn = if can_expedite {
-                                    btn_primary("check-updates")
-                                } else {
-                                    btn_secondary("check-updates")
-                                };
-                                bar.child(
-                                    btn.disabled_cursor(update_disabled)
-                                        .label(text(if can_expedite {
-                                            t!("about.install_now")
-                                        } else {
-                                            t!("about.check_updates")
-                                        }))
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.app.update(cx, |s, cx| s.check_updates(cx))
                                         })),
                                 )
-                            })
-                            .child(
-                                btn_ghost("report", palette, cx)
-                                    .label(text(t!("about.report")))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.app.update(cx, |s, cx| s.open_url(&issues_url(), cx))
-                                    })),
+                                .when_some(update_note, |column, note| {
+                                    column.child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(if note.failed { palette.danger } else { palette.primary })
+                                            .child(note.text),
+                                    )
+                                }),
+                        ),
+                )
+                .child(
+                    actions()
+                        .when(show_updates, |bar| {
+                            let btn = if can_expedite {
+                                btn_primary("check-updates")
+                            } else {
+                                btn_secondary("check-updates")
+                            };
+                            bar.child(
+                                btn.disabled_cursor(update_disabled)
+                                    .label(text(if can_expedite {
+                                        t!("about.install_now")
+                                    } else {
+                                        t!("about.check_updates")
+                                    }))
+                                    .on_click(
+                                        cx.listener(|this, _, _, cx| this.app.update(cx, |s, cx| s.check_updates(cx))),
+                                    ),
                             )
-                            .child(
-                                btn_ghost("source", palette, cx)
-                                    .icon(Icon::new(IconName::ExternalLink))
-                                    .label("GitHub")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.app.update(cx, |s, cx| s.open_url(&source_url(), cx))
-                                    })),
-                            ),
-                    ),
-            );
+                        })
+                        .child(
+                            btn_ghost("report", palette, cx)
+                                .label(text(t!("about.report")))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.app.update(cx, |s, cx| s.open_url(&issues_url(), cx))
+                                })),
+                        )
+                        .child(
+                            btn_ghost("source", palette, cx)
+                                .icon(Icon::new(IconName::ExternalLink))
+                                .label("GitHub")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.app.update(cx, |s, cx| s.open_url(&source_url(), cx))
+                                })),
+                        ),
+                ),
+        );
 
         let show_diag_row = !data_path.is_empty();
         if show_diag_row {

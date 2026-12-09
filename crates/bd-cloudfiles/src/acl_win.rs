@@ -28,9 +28,9 @@ use windows_sys::Win32::Security::Authorization::{
     NO_MULTIPLE_TRUSTEE, SE_FILE_OBJECT, TRUSTEE_IS_SID, TRUSTEE_IS_USER, TRUSTEE_W,
 };
 use windows_sys::Win32::Security::{
-    AclSizeInformation, DeleteAce, EqualSid, GetAce, GetAclInformation, GetLengthSid, GetTokenInformation,
+    AclSizeInformation, DeleteAce, EqualSid, GetAce, GetAclInformation, GetLengthSid, GetTokenInformation, TokenUser,
     ACCESS_DENIED_ACE, ACE_HEADER, ACL, ACL_SIZE_INFORMATION, DACL_SECURITY_INFORMATION, NO_INHERITANCE,
-    PSECURITY_DESCRIPTOR, PSID, TOKEN_QUERY, TOKEN_USER, TokenUser,
+    PSECURITY_DESCRIPTOR, PSID, TOKEN_QUERY, TOKEN_USER,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     GetFileAttributesW, SetFileAttributesW, FILE_ADD_FILE, FILE_ADD_SUBDIRECTORY, FILE_ATTRIBUTE_DIRECTORY,
@@ -315,11 +315,7 @@ pub(crate) fn set_dir_readonly_acl(dir: &Path, read_only: bool) -> bool {
             if got_size && in_use >= std::mem::size_of::<ACL>() && alloc_bytes <= usize::from(u16::MAX) {
                 // DWORD-aligned buffer sized to cover the full `ACL.AclSize` (not just `AclBytesInUse`).
                 let mut copy = vec![0u32; words];
-                std::ptr::copy_nonoverlapping(
-                    old_dacl.cast::<u8>(),
-                    copy.as_mut_ptr().cast::<u8>(),
-                    in_use,
-                );
+                std::ptr::copy_nonoverlapping(old_dacl.cast::<u8>(), copy.as_mut_ptr().cast::<u8>(), in_use);
                 let acl_ptr = copy.as_mut_ptr().cast::<ACL>();
                 (*acl_ptr).AclSize = alloc_bytes as u16;
                 let mut deleted_all = true;

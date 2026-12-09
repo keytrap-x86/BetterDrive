@@ -211,7 +211,11 @@ mod tests {
         let accounts_dir = data_dir.join(ACCOUNTS_DIR);
 
         let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode(parent.path()), 0o755, "parent dir above data_dir must not be modified");
+        assert_eq!(
+            mode(parent.path()),
+            0o755,
+            "parent dir above data_dir must not be modified"
+        );
         assert_eq!(mode(&data_dir) & 0o077, 0);
         assert_eq!(mode(&accounts_dir) & 0o077, 0);
         assert_eq!(mode(&second) & 0o077, 0);

@@ -40,10 +40,7 @@ impl<R: RemoteDrive> Engine<R> {
             self.store.remote_set_dirty(self.drive, &r.id, false)?;
             return Ok(Outcome::Blocked);
         }
-        if s.is_none()
-            && !r.deleted
-            && checks::in_package(&self.store, self.drive, &mut self.package_cache, &r)?
-        {
+        if s.is_none() && !r.deleted && checks::in_package(&self.store, self.drive, &mut self.package_cache, &r)? {
             self.store.remote_set_dirty(self.drive, &r.id, false)?;
             return Ok(Outcome::Done);
         }
@@ -541,11 +538,9 @@ impl<R: RemoteDrive> Engine<R> {
         let parent_row = self.store.remote_get(self.drive, &parent)?;
         for n in 1..=20 {
             let name = format!("{} (move in progress {n})", r.name);
-            let moved = if let (Some(mid), Some(rd), Some(ri)) = (
-                r.mount_id,
-                r.remote_drive_id.as_deref(),
-                r.remote_item_id.as_deref(),
-            ) {
+            let moved = if let (Some(mid), Some(rd), Some(ri)) =
+                (r.mount_id, r.remote_drive_id.as_deref(), r.remote_item_id.as_deref())
+            {
                 let Some(parent_ri) = parent_row.as_ref().and_then(|p| p.remote_item_id.as_deref()) else {
                     return Ok(Outcome::Deferred);
                 };
@@ -615,17 +610,12 @@ impl<R: RemoteDrive> Engine<R> {
                 return Ok(Outcome::Requeued);
             }
         };
-        let moved = if let (Some(mid), Some(rd), Some(ri)) = (
-            r.mount_id,
-            r.remote_drive_id.as_deref(),
-            r.remote_item_id.as_deref(),
-        ) {
+        let moved = if let (Some(mid), Some(rd), Some(ri)) =
+            (r.mount_id, r.remote_drive_id.as_deref(), r.remote_item_id.as_deref())
+        {
             // Moves inside a mounted share must stay on the same target drive.
             let dest_same_drive = dest_row.remote_drive_id.as_deref() == Some(rd);
-            let Some(dest_ri) = dest_same_drive
-                .then_some(dest_row.remote_item_id.as_deref())
-                .flatten()
-            else {
+            let Some(dest_ri) = dest_same_drive.then_some(dest_row.remote_item_id.as_deref()).flatten() else {
                 return Ok(Outcome::Blocked);
             };
             self.remote
@@ -851,7 +841,9 @@ impl<R: RemoteDrive> Engine<R> {
             let res = if l.is_folder {
                 self.remote.create_folder_in_drive(&rd, &target_parent, &l.name).await
             } else {
-                self.remote.upload_new_in_drive(&rd, &target_parent, &l.name, &path).await
+                self.remote
+                    .upload_new_in_drive(&rd, &target_parent, &l.name, &path)
+                    .await
             };
             res.map(|mut item| {
                 let raw_id = item.id;
@@ -929,12 +921,7 @@ impl<R: RemoteDrive> Engine<R> {
         self.remote.delete(&r.id, if_match).await
     }
 
-    async fn upload_replace_remote(
-        &mut self,
-        r: &RemoteRow,
-        etag: &str,
-        path: &Path,
-    ) -> bd_graph::Result<RemoteItem> {
+    async fn upload_replace_remote(&mut self, r: &RemoteRow, etag: &str, path: &Path) -> bd_graph::Result<RemoteItem> {
         if let (Some(rd), Some(ri)) = (r.remote_drive_id.as_deref(), r.remote_item_id.as_deref()) {
             let mut item = self.remote.upload_replace_in_drive(rd, ri, etag, path).await?;
             item.id = r.id.clone();

@@ -6,9 +6,8 @@ use gpui_kit::component::{
     menu::{DropdownMenu, PopupMenu, PopupMenuItem},
 };
 use gpui_kit::{
-    div, img, linear_color_stop, linear_gradient, point, px,
-    rgb, AnyElement, Bounds, Context, Entity, FontWeight, Hsla, IntoElement, ParentElement as _,
-    PathBuilder, Pixels, SharedString, Styled as _, Window,
+    div, img, linear_color_stop, linear_gradient, point, px, rgb, AnyElement, Bounds, Context, Entity, FontWeight,
+    Hsla, IntoElement, ParentElement as _, PathBuilder, Pixels, SharedString, Styled as _, Window,
 };
 use rust_i18n::t;
 
@@ -63,7 +62,6 @@ pub(super) fn localize_log_message(raw: &str, fr: bool) -> SharedString {
     SharedString::from(raw.to_owned())
 }
 
-
 pub(super) fn source_url() -> String {
     format!("https://github.com/{}", crate::REPOSITORY)
 }
@@ -71,7 +69,6 @@ pub(super) fn source_url() -> String {
 pub(super) fn issues_url() -> String {
     format!("https://github.com/{}/issues", crate::REPOSITORY)
 }
-
 
 pub(super) fn login_prompt(state: &AppState) -> Option<LoginPrompt> {
     if let Some(code) = &state.auth.login_code {
@@ -82,7 +79,6 @@ pub(super) fn login_prompt(state: &AppState) -> Option<LoginPrompt> {
         None
     }
 }
-
 
 pub(super) fn text(value: std::borrow::Cow<'_, str>) -> SharedString {
     value.into_owned().into()
@@ -182,15 +178,9 @@ pub(super) fn activity_item_icon(
         return (icon, if wrong { tokens.danger } else { tokens.muted });
     }
     let name = what.rsplit(['/', '\\']).next().unwrap_or(what);
-    let color = |light_hex: u32, dark_hex: u32| -> Hsla {
-        rgb(if tokens.dark { dark_hex } else { light_hex }).into()
-    };
+    let color = |light_hex: u32, dark_hex: u32| -> Hsla { rgb(if tokens.dark { dark_hex } else { light_hex }).into() };
     let (icon, mut tint) = if kind == Kind::CreateFolder
-        || (!name.contains('.')
-            && matches!(
-                kind,
-                Kind::Remote | Kind::Move | Kind::Delete | Kind::RemoteDeleted
-            ))
+        || (!name.contains('.') && matches!(kind, Kind::Remote | Kind::Move | Kind::Delete | Kind::RemoteDeleted))
     {
         (IconName::Folder, color(0xD97706, 0xFBBF24))
     } else {
@@ -368,15 +358,11 @@ impl ItemMenu {
         btn_icon(
             id,
             IconName::Ellipsis,
-            text(t!(
-                "item.more",
-                name = self.what.rsplit('/').next().unwrap_or_default()
-            )),
+            text(t!("item.more", name = self.what.rsplit('/').next().unwrap_or_default())),
         )
         .dropdown_menu(move |popup, _, _| menu.fill(popup))
     }
 }
-
 
 pub(super) fn paint_series(
     window: &mut Window,
@@ -442,4 +428,3 @@ pub(super) fn paint_series(
         window.paint_path(path, color.opacity(0.92));
     }
 }
-

@@ -1,18 +1,21 @@
 //! Transfer rules (exclusions and bandwidth limits) and Account & connection accordions.
 
 use gpui_kit::assets::IconName;
-use gpui_kit::component::{h_flex, input::{Input, InputState}, v_flex};
+use gpui_kit::component::{
+    h_flex,
+    input::{Input, InputState},
+    v_flex,
+};
 use gpui_kit::{
-    div, prelude::FluentBuilder as _, px, AnyElement, Context, Div, Entity,
-    InteractiveElement as _, IntoElement, ParentElement as _, SharedString,
-    Styled as _, Window,
+    div, prelude::FluentBuilder as _, px, AnyElement, Context, Div, Entity, InteractiveElement as _, IntoElement,
+    ParentElement as _, SharedString, Styled as _, Window,
 };
 use rust_i18n::t;
 
 use crate::theme::Tokens;
 use crate::ui::{
-    actions, animated_switch, btn_danger, btn_icon_compact, btn_secondary, card, detail,
-    disclosure_header, divider, row, state_detail, tinted_row, ButtonCursorExt as _,
+    actions, animated_switch, btn_danger, btn_icon_compact, btn_secondary, card, detail, disclosure_header, divider,
+    row, state_detail, tinted_row, ButtonCursorExt as _,
 };
 
 use super::components::{animated_disclosure, text, typed_limit};
@@ -93,7 +96,10 @@ impl MainView {
 
         if rules_sample.should_render() {
             let rules_panel = self.sync_rules_panel(snap, limits_summary, palette, window, cx);
-            let child = div().opacity(rules_sample.progress).child(rules_panel).into_any_element();
+            let child = div()
+                .opacity(rules_sample.progress)
+                .child(rules_panel)
+                .into_any_element();
             rules_card = rules_card.child(
                 gpui_kit::base::MotionReveal::new(
                     gpui_kit::ElementId::NamedChild(gpui_kit::ElementId::from("panel-rules").into(), "reveal".into()),
@@ -121,15 +127,16 @@ impl MainView {
     ) -> Div {
         let prefs = &snap.prefs;
         let mono_font = snap.mono_font.clone();
-            let exclusion_input = self.ensure_exclusion(window, cx);
-            let download_limit_input = self.ensure_download_limit(window, cx);
-            let upload_limit_input = self.ensure_upload_limit(window, cx);
-            let can_add_exclusion = exclusion_input
-                .read(cx)
-                .value()
-                .split([',', ';', ' '])
-                .any(|p| bd_ffi::prefs::normalize_pattern(p).is_some());
-            let chips = h_flex()
+        let exclusion_input = self.ensure_exclusion(window, cx);
+        let download_limit_input = self.ensure_download_limit(window, cx);
+        let upload_limit_input = self.ensure_upload_limit(window, cx);
+        let can_add_exclusion = exclusion_input
+            .read(cx)
+            .value()
+            .split([',', ';', ' '])
+            .any(|p| bd_ffi::prefs::normalize_pattern(p).is_some());
+        let chips =
+            h_flex()
                 .pl(px(44.))
                 .pr_4()
                 .pb_3()
@@ -163,130 +170,125 @@ impl MainView {
                             })),
                         )
                 }));
-            let dl_invalid = self.inputs.download_limit_invalid;
-            let ul_invalid = self.inputs.upload_limit_invalid;
-            let mut limit_row = |id: &'static str,
-                                 title: SharedString,
-                                 limit: u64,
-                                 input: &Entity<InputState>,
-                                 invalid: bool,
-                                 download: bool| {
-                let field = input.clone();
-                let view = cx.entity().clone();
-                v_flex()
-                    .pl(px(44.))
-                    .pr_4()
-                    .py_2()
-                    .gap_1()
-                    .child(
-                        h_flex()
-                            .gap_3()
-                            .items_center()
-                            .flex_wrap()
-                            .child(div().flex_1().min_w(px(160.)).text_sm().child(title))
-                            .when(limit > 0, |row| {
-                                row.child(
-                                    h_flex()
-                                        .gap_1p5()
-                                        .items_center()
-                                        .child(div().w(px(96.)).child(Input::new(input)))
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .text_color(palette.muted)
-                                                .child(text(t!("limits.unit"))),
-                                        ),
-                                )
-                            })
-                            .child(animated_switch(
-                                id,
-                                limit > 0,
-                                false,
-                                palette,
-                                window,
-                                cx,
-                                move |on, _, cx| {
-                                    let field = field.clone();
-                                    view.update(cx, |this, cx| {
-                                        let wanted = if on {
-                                            typed_limit(&field.read(cx).value()).unwrap_or(1000)
-                                        } else {
-                                            0
-                                        };
-                                        if download {
-                                            this.inputs.download_limit_invalid = false;
-                                        } else {
-                                            this.inputs.upload_limit_invalid = false;
-                                        }
-                                        this.state.update(cx, |s, cx| {
-                                            if download {
-                                                s.set_limits(Some(wanted), None, cx)
-                                            } else {
-                                                s.set_limits(None, Some(wanted), cx)
-                                            }
-                                        });
-                                    });
-                                },
-                            )),
-                    )
-                    .when(limit > 0 && invalid, |col| {
-                        col.child(
-                            div()
-                                .text_xs()
-                                .text_color(palette.danger)
-                                .child(text(t!("limits.invalid"))),
-                        )
-                    })
-            };
-            let dl_row = limit_row(
-                "limit-download",
-                text(t!("limits.download")),
-                prefs.download_limit_kbps,
-                &download_limit_input,
-                dl_invalid,
-                true,
-            );
-            let ul_row = limit_row(
-                "limit-upload",
-                text(t!("limits.upload")),
-                prefs.upload_limit_kbps,
-                &upload_limit_input,
-                ul_invalid,
-                false,
-            );
-            let rules_panel = v_flex()
-                .rounded_b(px(11.))
-                .border_t_1()
-                .border_color(palette.border_subtle)
-                .child(row(
-                    IconName::Ban,
-                    text(t!("section.excluded")),
-                    detail(text(t!("exclude.detail")), palette.muted),
-                    palette,
-                ))
+        let dl_invalid = self.inputs.download_limit_invalid;
+        let ul_invalid = self.inputs.upload_limit_invalid;
+        let mut limit_row = |id: &'static str,
+                             title: SharedString,
+                             limit: u64,
+                             input: &Entity<InputState>,
+                             invalid: bool,
+                             download: bool| {
+            let field = input.clone();
+            let view = cx.entity().clone();
+            v_flex()
+                .pl(px(44.))
+                .pr_4()
+                .py_2()
+                .gap_1()
                 .child(
                     h_flex()
-                        .pl(px(44.))
-                        .pr_4()
-                        .pb_3()
-                        .gap_2()
-                        .child(div().flex_1().child(Input::new(&exclusion_input)))
-                        .child(
-                            btn_secondary("add-exclusion")
-                                .disabled_cursor(!can_add_exclusion)
-                                .label(text(t!("exclude.add")))
-                                .on_click(cx.listener(|this, _, window, cx| this.add_exclusion(window, cx))),
-                        ),
+                        .gap_3()
+                        .items_center()
+                        .flex_wrap()
+                        .child(div().flex_1().min_w(px(160.)).text_sm().child(title))
+                        .when(limit > 0, |row| {
+                            row.child(
+                                h_flex()
+                                    .gap_1p5()
+                                    .items_center()
+                                    .child(div().w(px(96.)).child(Input::new(input)))
+                                    .child(div().text_xs().text_color(palette.muted).child(text(t!("limits.unit")))),
+                            )
+                        })
+                        .child(animated_switch(
+                            id,
+                            limit > 0,
+                            false,
+                            palette,
+                            window,
+                            cx,
+                            move |on, _, cx| {
+                                let field = field.clone();
+                                view.update(cx, |this, cx| {
+                                    let wanted = if on {
+                                        typed_limit(&field.read(cx).value()).unwrap_or(1000)
+                                    } else {
+                                        0
+                                    };
+                                    if download {
+                                        this.inputs.download_limit_invalid = false;
+                                    } else {
+                                        this.inputs.upload_limit_invalid = false;
+                                    }
+                                    this.state.update(cx, |s, cx| {
+                                        if download {
+                                            s.set_limits(Some(wanted), None, cx)
+                                        } else {
+                                            s.set_limits(None, Some(wanted), cx)
+                                        }
+                                    });
+                                });
+                            },
+                        )),
                 )
-                .when(!prefs.exclude.is_empty(), |panel| panel.child(chips))
-                .child(divider(palette))
-                .child(row(
-                    IconName::ArrowDown,
-                    text(t!("limits.title")),
-                    detail(limits_summary, palette.muted),
-                    palette,
-                ))
-                .child(v_flex().pb_2().child(dl_row).child(ul_row));
+                .when(limit > 0 && invalid, |col| {
+                    col.child(
+                        div()
+                            .text_xs()
+                            .text_color(palette.danger)
+                            .child(text(t!("limits.invalid"))),
+                    )
+                })
+        };
+        let dl_row = limit_row(
+            "limit-download",
+            text(t!("limits.download")),
+            prefs.download_limit_kbps,
+            &download_limit_input,
+            dl_invalid,
+            true,
+        );
+        let ul_row = limit_row(
+            "limit-upload",
+            text(t!("limits.upload")),
+            prefs.upload_limit_kbps,
+            &upload_limit_input,
+            ul_invalid,
+            false,
+        );
+        let rules_panel = v_flex()
+            .rounded_b(px(11.))
+            .border_t_1()
+            .border_color(palette.border_subtle)
+            .child(row(
+                IconName::Ban,
+                text(t!("section.excluded")),
+                detail(text(t!("exclude.detail")), palette.muted),
+                palette,
+            ))
+            .child(
+                h_flex()
+                    .pl(px(44.))
+                    .pr_4()
+                    .pb_3()
+                    .gap_2()
+                    .child(div().flex_1().child(Input::new(&exclusion_input)))
+                    .child(
+                        btn_secondary("add-exclusion")
+                            .disabled_cursor(!can_add_exclusion)
+                            .label(text(t!("exclude.add")))
+                            .on_click(cx.listener(|this, _, window, cx| this.add_exclusion(window, cx))),
+                    ),
+            )
+            .when(!prefs.exclude.is_empty(), |panel| panel.child(chips))
+            .child(divider(palette))
+            .child(row(
+                IconName::ArrowDown,
+                text(t!("limits.title")),
+                detail(limits_summary, palette.muted),
+                palette,
+            ))
+            .child(v_flex().pb_2().child(dl_row).child(ul_row));
 
         rules_panel
     }
