@@ -19,9 +19,9 @@ mac-host = []
 
 [dependencies]
 bd-activity.workspace = true
-bd-ffi = { path = "../bd-ffi" }
+bd-ffi.workspace = true
 bd-model.workspace = true
-gpui-kit = "0.12"
+gpui-kit = { version = "0.12", default-features = false, features = ["gpui-pre", "component", "assets"] }
 serde_json.workspace = true
 futures = "0.3"
 rust-i18n = "4"
@@ -29,27 +29,28 @@ sys-locale = "0.3"
 serde.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
-chrono = { version = "0.4", default-features = false, features = ["clock"] }
+chrono = { workspace = true, features = ["clock"] }
 
 [target.'cfg(unix)'.dependencies]
-libc = "0.2"
+libc.workspace = true
 
 [target.'cfg(windows)'.dependencies]
-bd-cloudfiles = { path = "../bd-cloudfiles" }
+bd-cloudfiles.workspace = true
 bd-hash.workspace = true
-bd-mount = { path = "../bd-mount" }
-dirs = "5"
+bd-mount.workspace = true
+dirs.workspace = true
 tray-icon = "0.28"
-winreg = "0.56"
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_Com", "Win32_System_Threading", "Win32_System_ProcessStatus", "Win32_System_RemoteDesktop", "Win32_Security", "Win32_System_Diagnostics_ToolHelp", "Win32_System_DataExchange", "Win32_System_Memory", "Win32_UI_WindowsAndMessaging", "Win32_UI_Shell"] }
-notify-rust = "4"
+winreg.workspace = true
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_Com", "Win32_System_Threading", "Win32_System_ProcessStatus", "Win32_System_RemoteDesktop", "Win32_Security", "Win32_System_Diagnostics_ToolHelp", "Win32_System_DataExchange", "Win32_System_Memory", "Win32_UI_WindowsAndMessaging", "Win32_UI_Shell"] }
+notify-rust.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
-bd-fuse = { path = "../bd-fuse" }
+bd-fuse.workspace = true
 bd-hash.workspace = true
-bd-mount = { path = "../bd-mount" }
-dirs = "5"
-notify-rust = "4"
+bd-mount.workspace = true
+dirs.workspace = true
+gpui-kit = { version = "0.12", default-features = false, features = ["x11"] }
+notify-rust.workspace = true
 ksni = { version = "0.3", default-features = false, features = ["blocking", "async-io"] }
 
 [target.'cfg(windows)'.build-dependencies]

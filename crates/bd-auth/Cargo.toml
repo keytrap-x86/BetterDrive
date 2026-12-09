@@ -7,13 +7,13 @@ license.workspace = true
 [dependencies]
 async-trait.workspace = true
 bd-model.workspace = true
-base64 = "0.22"
-getrandom = "0.2"
+base64.workspace = true
+getrandom = "0.4"
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-sha2 = "0.10"
+sha2.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
-url = "2"
+url.workspace = true

@@ -15,9 +15,9 @@ async-trait.workspace = true
 unicode-normalization.workspace = true
 
 [target.'cfg(windows)'.dependencies]
-winapi-util = "0.1.11"
+winapi-util.workspace = true
 
 [dev-dependencies]
 rusqlite.workspace = true
-tempfile = "3"
+tempfile.workspace = true
 tokio.workspace = true

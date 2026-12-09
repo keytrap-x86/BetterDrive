@@ -12,8 +12,8 @@ serde.workspace = true
 [target.'cfg(windows)'.dependencies]
 bd-activity.workspace = true
 bd-hash.workspace = true
-cloud-filter = "0.1"
-windows-sys = { version = "0.61", features = [
+cloud-filter.workspace = true
+windows-sys = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_Security",
     "Win32_Security_Authorization",
