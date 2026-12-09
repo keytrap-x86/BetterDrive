@@ -57,6 +57,8 @@ error:
   login_item: "the system refused the login setting"
   no_data_dir: "data folder not found"
   folder_unavailable: "the folder only exists in the installed app"
+  migration_no_folders: "no matching profile folders were found to migrate"
+  onedrive_kept_running: "OneDrive was left running because folder migration did not complete"
 header:
   connected: "Connected"
 account:
