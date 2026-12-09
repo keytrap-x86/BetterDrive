@@ -1099,21 +1099,75 @@ impl TokenSource for Authenticator {
         // Clear the shared on-disk access token if it matches the rejected one so the
         // next refresh call hits `/token` instead of re-reading the revoked token.
         let path = self.cache_path.clone();
-        let _ = tokio::task::spawn_blocking(move || {
-            let Ok(_lock) = lock_token_file(&path) else { return };
-            let Ok(bytes) = std::fs::read(&path) else { return };
-            let Ok(mut stored) = serde_json::from_slice::<StoredToken>(&bytes) else { return };
+        let join_path = self.cache_path.clone();
+        if let Err(err) = tokio::task::spawn_blocking(move || {
+            let _lock = match lock_token_file(&path) {
+                Ok(lock) => lock,
+                Err(err) => {
+                    tracing::warn!(
+                        path = %path.display(),
+                        error = %err,
+                        "failed to lock token file during invalidation"
+                    );
+                    return;
+                }
+            };
+            let bytes = match std::fs::read(&path) {
+                Ok(bytes) => bytes,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => return,
+                Err(err) => {
+                    tracing::warn!(
+                        path = %path.display(),
+                        error = %err,
+                        "failed to read token file during invalidation"
+                    );
+                    return;
+                }
+            };
+            let mut stored = match serde_json::from_slice::<StoredToken>(&bytes) {
+                Ok(stored) => stored,
+                Err(err) => {
+                    tracing::warn!(
+                        path = %path.display(),
+                        error = %err,
+                        "failed to parse token file during invalidation"
+                    );
+                    return;
+                }
+            };
             if let Some(ref rejected) = evicted {
                 if stored.access_token.as_deref() == Some(rejected.as_str()) {
                     stored.access_token = None;
                     stored.access_expires_at = None;
-                    if let Ok(encoded) = serde_json::to_vec(&stored) {
-                        let _ = write_private(&path, &encoded);
+                    match serde_json::to_vec(&stored) {
+                        Ok(encoded) => {
+                            if let Err(err) = write_private(&path, &encoded) {
+                                tracing::warn!(
+                                    path = %path.display(),
+                                    error = %err,
+                                    "failed to write token file during invalidation"
+                                );
+                            }
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                path = %path.display(),
+                                error = %err,
+                                "failed to serialize token file during invalidation"
+                            );
+                        }
                     }
                 }
             }
         })
-        .await;
+        .await
+        {
+            tracing::warn!(
+                path = %join_path.display(),
+                error = %err,
+                "token invalidation task failed"
+            );
+        }
     }
 }
 
@@ -1762,5 +1816,71 @@ mod tests {
 
         let _ = std::fs::remove_file(&cache);
         let _ = std::fs::remove_file(lock_file_path(&cache));
+    }
+
+    #[tokio::test]
+    async fn invalidate_handles_corrupt_unreadable_and_missing_token_files() {
+        let dir = std::env::temp_dir().join(format!("bd-auth-invalidate-errors-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 1. Corrupt token.json: invalidation evicts in-memory cache and leaves the file untouched.
+        let corrupt_path = dir.join("corrupt-token.json");
+        std::fs::write(&corrupt_path, b"{not valid json").unwrap();
+        let auth = Authenticator::new(&corrupt_path);
+        auth.set_cached(Some(Cached {
+            access_token: "revoked-tok".into(),
+            expires_at: now_unix() + 3600,
+        }));
+        auth.invalidate().await;
+        assert!(auth.fresh_cached().is_none());
+        assert_eq!(std::fs::read(&corrupt_path).unwrap(), b"{not valid json");
+
+        // 2. Unreadable token path (directory instead of regular file): evicts cache without panicking.
+        let unreadable_path = dir.join("token-as-dir.json");
+        std::fs::create_dir_all(&unreadable_path).unwrap();
+        let auth = Authenticator::new(&unreadable_path);
+        auth.set_cached(Some(Cached {
+            access_token: "revoked-tok".into(),
+            expires_at: now_unix() + 3600,
+        }));
+        auth.invalidate().await;
+        assert!(auth.fresh_cached().is_none());
+        assert!(unreadable_path.is_dir());
+
+        // 3. Missing token.json (NotFound): evicts cache cleanly.
+        let missing_path = dir.join("missing-token.json");
+        let auth = Authenticator::new(&missing_path);
+        auth.set_cached(Some(Cached {
+            access_token: "revoked-tok".into(),
+            expires_at: now_unix() + 3600,
+        }));
+        auth.invalidate().await;
+        assert!(auth.fresh_cached().is_none());
+        assert!(!missing_path.exists());
+
+        // 4. Valid token.json: clears matching on-disk access token while preserving refresh token.
+        let valid_path = dir.join("valid-token.json");
+        let auth = Authenticator::new(&valid_path);
+        auth.save(&StoredToken {
+            client_id: "cid".into(),
+            refresh_token: "ref-keep".into(),
+            scopes: DEFAULT_SCOPES.into(),
+            access_token: Some("revoked-tok".into()),
+            access_expires_at: Some(now_unix() + 3600),
+        })
+        .unwrap();
+        auth.set_cached(Some(Cached {
+            access_token: "revoked-tok".into(),
+            expires_at: now_unix() + 3600,
+        }));
+        auth.invalidate().await;
+        assert!(auth.fresh_cached().is_none());
+        let saved = auth.load().unwrap();
+        assert_eq!(saved.refresh_token, "ref-keep");
+        assert!(saved.access_token.is_none());
+        assert!(saved.access_expires_at.is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

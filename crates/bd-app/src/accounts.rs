@@ -31,7 +31,13 @@ impl Accounts {
         if let Ok(root) = host.data_dir() {
             for dir in bd_ffi::profiles::all(&root).into_iter().skip(1) {
                 if !bd_ffi::library::token_path(&dir).exists() {
-                    let _ = bd_ffi::profiles::remove(&dir);
+                    if let Err(err) = bd_ffi::profiles::remove(&dir) {
+                        tracing::warn!(
+                            dir = %dir.display(),
+                            error = %err,
+                            "failed to remove unauthenticated profile directory"
+                        );
+                    }
                     continue;
                 }
                 if let Some(account) = host.for_account(&dir) {
@@ -177,7 +183,13 @@ impl Accounts {
         let root = self.host.data_dir()?;
         let dir = bd_ffi::profiles::add(&root).map_err(|e| e.to_string())?;
         let Some(account) = self.host.for_account(&dir) else {
-            let _ = bd_ffi::profiles::remove(&dir);
+            if let Err(err) = bd_ffi::profiles::remove(&dir) {
+                tracing::warn!(
+                    dir = %dir.display(),
+                    error = %err,
+                    "failed to remove profile directory after host creation failed"
+                );
+            }
             return Err(rust_i18n::t!("error.not_on_this_system").into_owned());
         };
         let entity = cx.new(|cx| AppState::new(account, cx));
@@ -335,7 +347,13 @@ impl Accounts {
                             match this.host.for_account(&dir) {
                                 Some(host) => Ok(host),
                                 None => {
-                                    let _ = bd_ffi::profiles::remove(&dir);
+                                    if let Err(err) = bd_ffi::profiles::remove(&dir) {
+                                        tracing::warn!(
+                                            dir = %dir.display(),
+                                            error = %err,
+                                            "failed to remove library profile directory after host creation failed"
+                                        );
+                                    }
                                     Err(t!("error.not_on_this_system").into_owned())
                                 }
                             }
@@ -343,7 +361,13 @@ impl Accounts {
                     match added {
                         Ok(host) => {
                             // Named like the library; the person can change it before syncing.
-                            let _ = host.set_folder_name(&title);
+                            if let Err(err) = host.set_folder_name(&title) {
+                                tracing::warn!(
+                                    title = %title,
+                                    error = %err,
+                                    "failed to set library folder name"
+                                );
+                            }
                             let entity = cx.new(|cx| AppState::new(host, cx));
                             this._watchers.push(Self::watch_account(&entity, cx));
                             this.list.push(entity.clone());
@@ -444,14 +468,33 @@ impl Accounts {
         let host = state.read(cx).host.clone();
         state.update(cx, |s, cx| s.cancel_sign_in(cx));
         if was_enabled {
-            let _ = host.set_folder(false);
+            if let Err(err) = host.set_folder(false) {
+                tracing::warn!(error = %err, "failed to disable folder while forgetting account");
+            }
         }
         host.stop();
         drop(state);
         if let Some(dir) = dir {
             // Best effort: what is left is removed at the next start.
-            let _ = std::fs::remove_file(dir.join("token.json"));
-            let _ = bd_ffi::profiles::remove(&dir);
+            let token_path = dir.join("token.json");
+            match std::fs::remove_file(&token_path) {
+                Ok(()) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => {
+                    tracing::warn!(
+                        path = %token_path.display(),
+                        error = %err,
+                        "failed to remove token file while forgetting account"
+                    );
+                }
+            }
+            if let Err(err) = bd_ffi::profiles::remove(&dir) {
+                tracing::warn!(
+                    dir = %dir.display(),
+                    error = %err,
+                    "failed to remove profile directory while forgetting account"
+                );
+            }
         }
         if self.current >= self.list.len() || self.current == index {
             self.current = 0;

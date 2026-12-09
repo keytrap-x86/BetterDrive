@@ -445,7 +445,11 @@ async fn a_ranged_download_asks_for_the_bytes_and_cuts_a_whole_answer() {
     Mock::given(method("GET"))
         .and(path("/me/drive/items/A/content"))
         .and(header("range", "bytes=10-14"))
-        .respond_with(ResponseTemplate::new(206).set_body_bytes(b"klmno".to_vec()))
+        .respond_with(
+            ResponseTemplate::new(206)
+                .insert_header("Content-Range", "bytes 10-14/20")
+                .set_body_bytes(b"klmno".to_vec()),
+        )
         .expect(1)
         .mount(&server)
         .await;
