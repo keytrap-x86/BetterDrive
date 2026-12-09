@@ -6,7 +6,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bd_auth::{Authenticator, ScopedToken};
 use bd_graph::{sharepoint_scope_for_url, SharePointClient, SharePointListMeta};
@@ -242,12 +242,69 @@ pub async fn fetch_remote_item_count(data_dir: &Path, auth: &Arc<Authenticator>)
 }
 
 /// Minimum interval (seconds) between routine SharePoint REST permission full sweeps
-/// when `GetChanges` is unavailable and no explicit refresh was requested.
-pub const PERMS_REFRESH_INTERVAL_SECS: i64 = 300;
+/// when `GetChanges` is unavailable (for small libraries <= `MEDIUM_LIBRARY_ITEMS`) and
+/// O(1) library-level checks.
+pub const PERMS_REFRESH_INTERVAL_SECS: i64 = 1_800;
+/// Minimum interval (seconds) between full item-level permission crawls on medium
+/// SharePoint libraries (`MEDIUM_LIBRARY_ITEMS + 1 ..= MAX_FULL_PERMS_CRAWL_ITEMS`).
+pub const MEDIUM_PERMS_REFRESH_INTERVAL_SECS: i64 = 6 * 3_600;
+/// Above this item count, throttle full item-level permission crawls to every 6 hours.
+const MEDIUM_LIBRARY_ITEMS: u64 = 10_000;
+/// Above this item count (e.g. multi-hundred-thousand-document company libraries),
+/// avoid crawling every `/items?$top=2000` page in the background: sync O(1) library-level
+/// `EffectiveBasePermissions` + `ForceCheckout` and rely on incremental `GetChanges`,
+/// Graph `publication` facets, and reactive 403/423 enforcement for per-item restrictions.
+const MAX_FULL_PERMS_CRAWL_ITEMS: u64 = 50_000;
+/// Base cooldown (seconds) after a transient SharePoint REST permission error (exponential up to 1 h).
+const PERMS_FAILURE_BACKOFF_SECS: u64 = 300;
+const PERMS_FAILURE_MAX_BACKOFF_SECS: u64 = 3_600;
 
 /// Maximum number of changed SharePoint item IDs from `GetChanges` fetched individually
 /// by numeric `Id` before falling back to a full paginated `perms_page` sweep.
 pub const MAX_INCREMENTAL_ITEMS: usize = 200;
+
+fn perms_backoff_map() -> &'static Mutex<HashMap<String, (u32, Instant)>> {
+    static MAP: OnceLock<Mutex<HashMap<String, (u32, Instant)>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn perms_backoff_active(list_id: &str) -> bool {
+    let guard = perms_backoff_map().lock().unwrap_or_else(|p| p.into_inner());
+    guard.get(list_id).is_some_and(|(_, retry_at)| Instant::now() < *retry_at)
+}
+
+fn record_perms_failure(list_id: &str) -> Duration {
+    let mut guard = perms_backoff_map().lock().unwrap_or_else(|p| p.into_inner());
+    let attempts = guard.get(list_id).map_or(0, |(n, _)| *n).saturating_add(1);
+    let shift = attempts.saturating_sub(1).min(4);
+    let secs = (PERMS_FAILURE_BACKOFF_SECS << shift).min(PERMS_FAILURE_MAX_BACKOFF_SECS);
+    let wait = Duration::from_secs(secs);
+    guard.insert(list_id.to_owned(), (attempts, Instant::now() + wait));
+    wait
+}
+
+fn clear_perms_failure(list_id: &str) {
+    perms_backoff_map()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .remove(list_id);
+}
+
+/// Returns whether a SharePoint library of `item_count` items should run the full
+/// paginated `/items?$top=2000` permission crawl (`true`) or use O(1) library-level
+/// `list_meta()` sync + reactive enforcement (`false`).
+pub fn should_crawl_item_permissions(item_count: u64) -> bool {
+    item_count <= MAX_FULL_PERMS_CRAWL_ITEMS
+}
+
+/// Returns the routine permission refresh cadence (seconds) for a library of `item_count` items.
+pub fn effective_perms_interval_secs(item_count: u64) -> i64 {
+    if item_count <= MEDIUM_LIBRARY_ITEMS || !should_crawl_item_permissions(item_count) {
+        PERMS_REFRESH_INTERVAL_SECS
+    } else {
+        MEDIUM_PERMS_REFRESH_INTERVAL_SECS
+    }
+}
 
 /// Outcome of [`sync_permissions_or_schedule`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -422,22 +479,34 @@ enum IncrementalStep {
 
 async fn try_incremental_sync(
     title: &str,
+    backoff_key: Option<&str>,
     client: &SharePointClient,
     store: &Store,
     drive_id: i64,
     force: bool,
 ) -> Result<IncrementalStep, String> {
+    let item_count = store
+        .counts(drive_id)
+        .map(|c| c.files + c.folders)
+        .unwrap_or(0);
+    let refresh_interval = effective_perms_interval_secs(item_count);
     let now = unix_now();
     let state = store.drive_perms_state(drive_id).unwrap_or_default();
 
-    // When no change token exists (e.g. GetChanges denied with 403), gate routine
-    // full sweeps by PERMS_REFRESH_INTERVAL_SECS unless forced.
-    if state.change_token.is_none()
-        && !force
-        && state.synced_at > 0
-        && now.saturating_sub(state.synced_at) < PERMS_REFRESH_INTERVAL_SECS
-    {
-        return Ok(IncrementalStep::Done(0));
+    if !force {
+        if backoff_key.is_some_and(perms_backoff_active) {
+            return Ok(IncrementalStep::Done(0));
+        }
+        // When no change token exists (e.g. GetChanges denied with 403), gate routine
+        // full sweeps by the adaptive refresh interval unless forced.
+        if state.change_token.is_none()
+            && state.synced_at > 0
+            && now.saturating_sub(state.synced_at) < refresh_interval
+        {
+            return Ok(IncrementalStep::Done(0));
+        }
+    } else if let Some(key) = backoff_key {
+        clear_perms_failure(key);
     }
 
     let meta = match client.list_meta_with_cached_user(state.current_user_id).await {
@@ -459,7 +528,19 @@ async fn try_incremental_sync(
             return Ok(IncrementalStep::Done(0));
         }
         Err(e) => {
-            bd_activity::log_warn("sync", title, format!("SharePoint REST list_meta failed: {e}"));
+            if let Some(key) = backoff_key {
+                let wait = record_perms_failure(key);
+                bd_activity::log_warn(
+                    "sync",
+                    title,
+                    format!(
+                        "SharePoint REST list_meta failed (backing off {}s): {e}",
+                        wait.as_secs()
+                    ),
+                );
+            } else {
+                bd_activity::log_warn("sync", title, format!("SharePoint REST list_meta failed: {e}"));
+            }
             return Err(e.to_string());
         }
     };
@@ -491,7 +572,7 @@ async fn try_incremental_sync(
                 let meta_changed = next_token.as_deref() != state.change_token.as_deref()
                     || meta.current_user_id != state.current_user_id
                     || state.root_perms != Some(meta.root_perms);
-                if meta_changed || now.saturating_sub(state.synced_at) >= PERMS_REFRESH_INTERVAL_SECS {
+                if meta_changed || now.saturating_sub(state.synced_at) >= refresh_interval {
                     let _ = store.drive_set_perms_state(
                         drive_id,
                         now,
@@ -500,6 +581,9 @@ async fn try_incremental_sync(
                         meta.current_user_id,
                         Some(meta.root_perms),
                     );
+                }
+                if let Some(key) = backoff_key {
+                    clear_perms_failure(key);
                 }
                 return Ok(IncrementalStep::Done(0));
             }
@@ -520,7 +604,20 @@ async fn try_incremental_sync(
                         save_token: false,
                     });
                 }
-                Err(e) => return Err(e.to_string()),
+                Err(e) => {
+                    if let Some(key) = backoff_key {
+                        let wait = record_perms_failure(key);
+                        bd_activity::log_warn(
+                            "sync",
+                            title,
+                            format!(
+                                "SharePoint REST targeted item permissions failed (backing off {}s): {e}",
+                                wait.as_secs()
+                            ),
+                        );
+                    }
+                    return Err(e.to_string());
+                }
             };
 
             let changed = if items.is_empty() {
@@ -538,6 +635,9 @@ async fn try_incremental_sync(
                 meta.current_user_id,
                 Some(meta.root_perms),
             );
+            if let Some(key) = backoff_key {
+                clear_perms_failure(key);
+            }
             if changed > 0 {
                 bd_activity::log_info(
                     "sync",
@@ -569,17 +669,29 @@ async fn try_incremental_sync(
                 meta.current_user_id,
                 Some(meta.root_perms),
             );
-            if force || state.synced_at == 0 || now.saturating_sub(state.synced_at) >= PERMS_REFRESH_INTERVAL_SECS {
+            if force || state.synced_at == 0 || now.saturating_sub(state.synced_at) >= refresh_interval {
                 Ok(IncrementalStep::NeedsFullSweep {
                     meta,
                     save_token: false,
                 })
             } else {
+                if let Some(key) = backoff_key {
+                    clear_perms_failure(key);
+                }
                 Ok(IncrementalStep::Done(0))
             }
         }
         Err(e) => {
-            bd_activity::log_warn("sync", title, format!("SharePoint GetChanges failed: {e}"));
+            if let Some(key) = backoff_key {
+                let wait = record_perms_failure(key);
+                bd_activity::log_warn(
+                    "sync",
+                    title,
+                    format!("SharePoint GetChanges failed (backing off {}s): {e}", wait.as_secs()),
+                );
+            } else {
+                bd_activity::log_warn("sync", title, format!("SharePoint GetChanges failed: {e}"));
+            }
             Err(e.to_string())
         }
     }
@@ -604,6 +716,7 @@ impl PermsStore for Mutex<Store> {
 
 async fn run_full_perms_sweep<S: PermsStore>(
     title: &str,
+    backoff_key: Option<&str>,
     client: &SharePointClient,
     store: &S,
     drive_id: i64,
@@ -611,7 +724,52 @@ async fn run_full_perms_sweep<S: PermsStore>(
     save_token: bool,
 ) -> Result<usize, String> {
     let now = unix_now();
-    let last_synced = store.with_store(|s| s.drive_perms_synced_at(drive_id).unwrap_or(0));
+    let (last_synced, item_count) = store.with_store(|s| {
+        (
+            s.drive_perms_synced_at(drive_id).unwrap_or(0),
+            s.counts(drive_id).map(|c| c.files + c.folders).unwrap_or(0),
+        )
+    });
+
+    if !should_crawl_item_permissions(item_count) {
+        let mut total_changed = store
+            .with_store(|s| s.remote_apply_sharepoint_perms_page(drive_id, Some(meta.root_perms), &HashMap::new()))
+            .map_err(|e| e.to_string())?;
+        if last_synced == 0 || total_changed > 0 {
+            total_changed += store
+                .with_store(|s| s.remote_apply_drive_default_perms(drive_id, meta.root_perms))
+                .map_err(|e| e.to_string())?;
+        }
+        let token_to_save = if save_token {
+            meta.current_change_token.as_deref()
+        } else {
+            None
+        };
+        store.with_store(|s| {
+            let _ = s.drive_set_perms_state(
+                drive_id,
+                now,
+                meta.force_checkout,
+                token_to_save,
+                meta.current_user_id,
+                Some(meta.root_perms),
+            );
+        });
+        if let Some(key) = backoff_key {
+            clear_perms_failure(key);
+        }
+        if last_synced == 0 || total_changed > 0 {
+            bd_activity::log_info(
+                "sync",
+                title,
+                format!(
+                    "Applied library-level SharePoint permissions for large library ({item_count} items, {total_changed} updated{})",
+                    if meta.force_checkout { ", Require Check-Out" } else { "" }
+                ),
+            );
+        }
+        return Ok(total_changed);
+    }
     if last_synced == 0 {
         store.with_store(|s| {
             let _ = s.backfill_unique_ids(drive_id);
@@ -661,11 +819,23 @@ async fn run_full_perms_sweep<S: PermsStore>(
                 break;
             }
             Err(e) => {
-                bd_activity::log_warn(
-                    "sync",
-                    title,
-                    format!("SharePoint REST item permissions enumeration failed (will retry on next sync): {e}"),
-                );
+                if let Some(key) = backoff_key {
+                    let wait = record_perms_failure(key);
+                    bd_activity::log_warn(
+                        "sync",
+                        title,
+                        format!(
+                            "SharePoint REST item permissions enumeration failed (backing off {}s): {e}",
+                            wait.as_secs()
+                        ),
+                    );
+                } else {
+                    bd_activity::log_warn(
+                        "sync",
+                        title,
+                        format!("SharePoint REST item permissions enumeration failed (will retry on next sync): {e}"),
+                    );
+                }
                 transient_err = Some(e.to_string());
                 break;
             }
@@ -697,6 +867,9 @@ async fn run_full_perms_sweep<S: PermsStore>(
             Some(meta.root_perms),
         );
     });
+    if let Some(key) = backoff_key {
+        clear_perms_failure(key);
+    }
     if total_changed > 0 {
         bd_activity::log_info(
             "sync",
@@ -710,6 +883,22 @@ async fn run_full_perms_sweep<S: PermsStore>(
     Ok(total_changed)
 }
 
+async fn sync_permissions_with_client_inner(
+    title: &str,
+    backoff_key: Option<&str>,
+    client: &SharePointClient,
+    store: &Store,
+    drive_id: i64,
+    force: bool,
+) -> Result<usize, String> {
+    match try_incremental_sync(title, backoff_key, client, store, drive_id, force).await? {
+        IncrementalStep::Done(changed) => Ok(changed),
+        IncrementalStep::NeedsFullSweep { meta, save_token } => {
+            run_full_perms_sweep(title, backoff_key, client, store, drive_id, &meta, save_token).await
+        }
+    }
+}
+
 /// Executes incremental SharePoint permission sync (or an inline fallback full sweep)
 /// against an explicit [`SharePointClient`].
 pub async fn sync_permissions_with_client(
@@ -719,12 +908,7 @@ pub async fn sync_permissions_with_client(
     drive_id: i64,
     force: bool,
 ) -> Result<usize, String> {
-    match try_incremental_sync(title, client, store, drive_id, force).await? {
-        IncrementalStep::Done(changed) => Ok(changed),
-        IncrementalStep::NeedsFullSweep { meta, save_token } => {
-            run_full_perms_sweep(title, client, store, drive_id, &meta, save_token).await
-        }
-    }
+    sync_permissions_with_client_inner(title, None, client, store, drive_id, force).await
 }
 
 impl PermsSweepCoordinator {
@@ -744,13 +928,29 @@ impl PermsSweepCoordinator {
         force: bool,
         nudge: Option<Arc<tokio::sync::Notify>>,
     ) -> Result<PermsSyncOutcome, String> {
+        self.sync_or_schedule_with_client_inner(data_dir, title, None, client, store, drive_id, force, nudge)
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn sync_or_schedule_with_client_inner(
+        self: &Arc<Self>,
+        data_dir: &Path,
+        title: &str,
+        backoff_key: Option<String>,
+        client: SharePointClient,
+        store: &Store,
+        drive_id: i64,
+        force: bool,
+        nudge: Option<Arc<tokio::sync::Notify>>,
+    ) -> Result<PermsSyncOutcome, String> {
         let key = (data_dir.to_path_buf(), drive_id);
         let _inc_guard = match self.try_begin_incremental(&key, nudge.as_ref()) {
             Ok(guard) => guard,
             Err(outcome) => return Ok(outcome),
         };
 
-        match try_incremental_sync(title, &client, store, drive_id, force).await? {
+        match try_incremental_sync(title, backoff_key.as_deref(), &client, store, drive_id, force).await? {
             IncrementalStep::Done(changed) => Ok(PermsSyncOutcome::Completed { changed }),
             IncrementalStep::NeedsFullSweep { meta, save_token } => {
                 let Some(sweep_guard) = self.try_begin_full_sweep(&key, nudge.as_ref()) else {
@@ -762,6 +962,7 @@ impl PermsSweepCoordinator {
                 let key_bg = key;
                 let db_path = data_dir.join("state.db");
                 let title_bg = title.to_owned();
+                let backoff_bg = backoff_key;
                 tokio::spawn(async move {
                     let mut sweep_guard = sweep_guard;
                     let Ok(bg_store) = Store::open(&db_path) else {
@@ -779,6 +980,7 @@ impl PermsSweepCoordinator {
                     loop {
                         match run_full_perms_sweep(
                             &title_bg,
+                            backoff_bg.as_deref(),
                             &client,
                             &bg_store,
                             drive_id,
@@ -849,7 +1051,11 @@ impl PermsSweepCoordinator {
 ///
 /// - No-op for non-SharePoint drives (OneDrive Personal / own OneDrive for Business).
 /// - Uses incremental SharePoint `GetChanges` when a change token is persisted.
-/// - Streams pages of 2,000 items directly into SQLite on full sweeps so peak RAM stays O(single page).
+/// - For libraries up to 50,000 items, streams pages of 2,000 items directly into SQLite
+///   on fallback full sweeps so peak RAM stays O(single page).
+/// - For very large libraries (>50,000 items), applies O(1) library-level `list_meta()`
+///   permissions + `ForceCheckout` without paginating hundreds of thousands of items.
+/// - Applies exponential failure backoff (5 min → 60 min) on transient errors.
 /// - Gracefully returns `Ok(0)` if the tenant has not consented to SharePoint REST
 ///   `AllSites.Read`, allowing BetterDrive to fall back cleanly to Graph `publication`
 ///   facets and reactive 403/423 handling.
@@ -868,7 +1074,7 @@ pub async fn sync_permissions(
     };
     let tokens = Arc::new(ScopedToken::new(auth.clone(), scope));
     let client = SharePointClient::new(tokens, &lib.web_url, &lib.list_id).map_err(|e| e.to_string())?;
-    sync_permissions_with_client(&lib.title, &client, store, drive_id, force).await
+    sync_permissions_with_client_inner(&lib.title, Some(&lib.list_id), &client, store, drive_id, force).await
 }
 
 /// Non-blocking SharePoint permission sync used by `bd-mount` and `Bridge::refresh`.
@@ -892,7 +1098,16 @@ pub async fn sync_permissions_or_schedule(
     let tokens = Arc::new(ScopedToken::new(auth.clone(), scope));
     let client = SharePointClient::new(tokens, &lib.web_url, &lib.list_id).map_err(|e| e.to_string())?;
     global_perms_coordinator()
-        .sync_or_schedule_with_client(data_dir, &lib.title, client, store, drive_id, force, nudge)
+        .sync_or_schedule_with_client_inner(
+            data_dir,
+            &lib.title,
+            Some(lib.list_id),
+            client,
+            store,
+            drive_id,
+            force,
+            nudge,
+        )
         .await
 }
 
@@ -1581,5 +1796,31 @@ mod tests {
         assert_eq!(perms_page_hits.load(Ordering::SeqCst), 1);
 
         server.abort();
+    }
+
+    #[test]
+    fn adaptive_perms_schedule_scales_with_library_size_and_backs_off() {
+        assert!(should_crawl_item_permissions(0));
+        assert!(should_crawl_item_permissions(10_000));
+        assert!(should_crawl_item_permissions(50_000));
+        assert!(!should_crawl_item_permissions(50_001));
+        assert!(!should_crawl_item_permissions(834_692));
+
+        assert_eq!(effective_perms_interval_secs(1_000), PERMS_REFRESH_INTERVAL_SECS);
+        assert_eq!(effective_perms_interval_secs(10_000), PERMS_REFRESH_INTERVAL_SECS);
+        assert_eq!(effective_perms_interval_secs(10_001), MEDIUM_PERMS_REFRESH_INTERVAL_SECS);
+        assert_eq!(effective_perms_interval_secs(50_000), MEDIUM_PERMS_REFRESH_INTERVAL_SECS);
+        assert_eq!(effective_perms_interval_secs(834_692), PERMS_REFRESH_INTERVAL_SECS);
+
+        let key = "test-backoff-list-id";
+        clear_perms_failure(key);
+        assert!(!perms_backoff_active(key));
+        let d1 = record_perms_failure(key);
+        assert_eq!(d1.as_secs(), 300);
+        assert!(perms_backoff_active(key));
+        let d2 = record_perms_failure(key);
+        assert_eq!(d2.as_secs(), 600);
+        clear_perms_failure(key);
+        assert!(!perms_backoff_active(key));
     }
 }

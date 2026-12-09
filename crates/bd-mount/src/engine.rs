@@ -868,7 +868,7 @@ async fn serve(
                                     &auth,
                                     updates,
                                     drive_id,
-                                    scan.upserted > 0,
+                                    false,
                                     Some(nudge.clone()),
                                 )
                                 .await
