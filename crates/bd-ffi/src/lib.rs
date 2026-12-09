@@ -234,6 +234,8 @@ enum Request {
         scopes: Option<String>,
         #[serde(default)]
         mode: Option<String>,
+        #[serde(default)]
+        login_hint: Option<String>,
     },
     #[serde(rename = "login_finish")]
     LoginFinish,
@@ -326,6 +328,23 @@ enum Request {
     #[serde(rename = "library_drive")]
     LibraryDrive {
         link: String,
+    },
+    #[serde(rename = "resolve_library")]
+    ResolveLibrary {
+        #[serde(default)]
+        host: Option<String>,
+        #[serde(default)]
+        site_id: Option<String>,
+        #[serde(default)]
+        web_id: Option<String>,
+        #[serde(default)]
+        list_id: Option<String>,
+        #[serde(default)]
+        web_url: Option<String>,
+        #[serde(default)]
+        site_title: Option<String>,
+        #[serde(default)]
+        library_title: Option<String>,
     },
     /// A view-only sharing link for an item, by its path or remote id.
     #[serde(rename = "share_link")]
@@ -533,7 +552,8 @@ impl Bridge {
                 client_id,
                 scopes,
                 mode,
-            } => return self.login_begin(client_id, scopes, mode),
+                login_hint,
+            } => return self.login_begin(client_id, scopes, mode, login_hint),
             Request::LoginFinish => return self.login_finish(),
             Request::LoginCancel => return self.login_cancel(),
             Request::ConsentScopeBegin {
@@ -637,6 +657,121 @@ impl Bridge {
                     "needsSharepointRestConsent": needs_sp_rest_consent,
                 }));
             }
+            Request::ResolveLibrary {
+                host,
+                site_id,
+                web_id,
+                list_id,
+                web_url,
+                site_title,
+                library_title,
+            } => {
+                let graph = self.base_graph()?;
+                if let Err(e) = self.runtime.block_on(self.auth.ensure_scopes(SHAREPOINT_SCOPES)) {
+                    if e.is_permanent_rejection() {
+                        return Err(Failure::new("needs_sharepoint_consent", e));
+                    }
+                    return Err(Failure::new("network", e));
+                }
+                let clean = |opt: Option<String>| {
+                    opt.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty())
+                };
+                let host = clean(host).or_else(|| {
+                    web_url
+                        .as_deref()
+                        .and_then(|u| url::Url::parse(u.trim()).ok())
+                        .and_then(|u| u.host_str().map(|h| h.to_lowercase()))
+                });
+                let site_id = clean(site_id);
+                let web_id = clean(web_id);
+                let list_id = clean(list_id);
+                let web_url = clean(web_url);
+                let site_title = clean(site_title);
+                let library_title = clean(library_title);
+
+                // 1. Direct GUID lookup when SiteId, WebId, ListId, and Host are available.
+                let mut resolved_drive: Option<String> = None;
+                let mut resolved_list_id: Option<String> = list_id.clone();
+                let mut resolved_url: Option<String> = web_url.clone();
+                let mut resolved_title: Option<String> = match (&site_title, &library_title) {
+                    (Some(s), Some(l)) => Some(format!("{s} - {l}")),
+                    (Some(s), None) => Some(s.clone()),
+                    (None, Some(l)) => Some(l.clone()),
+                    (None, None) => None,
+                };
+                if let (Some(h), Some(s), Some(w), Some(l)) = (&host, &site_id, &web_id, &list_id) {
+                    match self.runtime.block_on(graph.library_drive(h, s, w, l)) {
+                        Ok(id) => resolved_drive = Some(id),
+                        Err(bd_graph::GraphError::NotFound) => {}
+                        Err(e) => return Err(self.graph_failure(e)),
+                    }
+                }
+                // 2. Fallback: Graph site-by-URL lookup.
+                if resolved_drive.is_none() {
+                    if let Some(url_str) = web_url.as_deref() {
+                        match self
+                            .runtime
+                            .block_on(graph.library_drive_by_url(url_str, library_title.as_deref()))
+                        {
+                            Ok(res) => {
+                                resolved_drive = Some(res.drive_id);
+                                if resolved_list_id.is_none() {
+                                    resolved_list_id = res.list_id;
+                                }
+                                if resolved_url.is_none() || !res.web_url.is_empty() {
+                                    resolved_url = Some(res.web_url);
+                                }
+                                if resolved_title.is_none() && !res.title.is_empty() {
+                                    resolved_title = Some(res.title);
+                                }
+                            }
+                            Err(bd_graph::GraphError::NotFound) => {}
+                            Err(e) => return Err(self.graph_failure(e)),
+                        }
+                    }
+                }
+                // 3. Fallback: Graph site search by name (e.g. macOS OneDrive-SharedLibraries-*).
+                if resolved_drive.is_none() {
+                    if let Some(query) = site_title.as_deref().or(library_title.as_deref()) {
+                        let res = self
+                            .runtime
+                            .block_on(graph.find_sharepoint_drive_by_name(query, library_title.as_deref()))
+                            .map_err(|e| self.graph_failure(e))?;
+                        resolved_drive = Some(res.drive_id);
+                        if resolved_list_id.is_none() {
+                            resolved_list_id = res.list_id;
+                        }
+                        if resolved_url.is_none() && !res.web_url.is_empty() {
+                            resolved_url = Some(res.web_url);
+                        }
+                        if resolved_title.is_none() && !res.title.is_empty() {
+                            resolved_title = Some(res.title);
+                        }
+                    }
+                }
+                let drive_id = resolved_drive
+                    .ok_or_else(|| Failure::new("not_found", "SharePoint library could not be resolved"))?;
+                let final_url = resolved_url.unwrap_or_default();
+                let sp_scope = (!final_url.is_empty())
+                    .then(|| bd_graph::sharepoint::sharepoint_scope_for_url(&final_url))
+                    .flatten();
+                let needs_sp_rest_consent = match sp_scope.as_deref() {
+                    Some(scope) => match self.runtime.block_on(self.auth.access_token_for_scope(scope)) {
+                        Ok(_) => false,
+                        Err(e) if e.is_permanent_rejection() => true,
+                        Err(_) => false,
+                    },
+                    None => false,
+                };
+                return Ok(json!({
+                    "driveId": drive_id,
+                    "listId": resolved_list_id.unwrap_or_else(|| drive_id.clone()),
+                    "title": resolved_title.unwrap_or_else(|| "SharePoint".to_owned()),
+                    "webUrl": final_url,
+                    "sharepointScope": sp_scope,
+                    "needsSharepointRestConsent": needs_sp_rest_consent,
+                }));
+            }
             Request::ShareLink { path, id } => {
                 // View-only links may be made for any item (the person's choice):
                 // they are created on a click, one item at a time.
@@ -684,6 +819,7 @@ impl Bridge {
             | Request::ItemActions { .. }
             | Request::ShareLink { .. }
             | Request::LibraryDrive { .. }
+            | Request::ResolveLibrary { .. }
             | Request::DownloadUpdate { .. }
             | Request::Progress
             | Request::Account { .. } => {
@@ -1313,7 +1449,13 @@ impl Bridge {
         json!(lines)
     }
 
-    fn login_begin(&self, client_id: String, scopes: Option<String>, mode: Option<String>) -> Reply {
+    fn login_begin(
+        &self,
+        client_id: String,
+        scopes: Option<String>,
+        mode: Option<String>,
+        login_hint: Option<String>,
+    ) -> Reply {
         let auth = &self.auth;
         let default_scopes = if library::needs_sharepoint_scopes(&self.data_dir) {
             SHAREPOINT_SCOPES
@@ -1323,7 +1465,10 @@ impl Bridge {
         let requested = scopes.as_deref().unwrap_or(default_scopes);
         let force_device = mode.as_deref() == Some("device_code");
         let (flow, reply) = if !force_device {
-            match self.runtime.block_on(auth.begin_browser_login(&client_id, requested)) {
+            match self
+                .runtime
+                .block_on(auth.begin_browser_login(&client_id, requested, login_hint.as_deref()))
+            {
                 Ok(login) => {
                     let reply = json!({
                         "uri": login.authorize_url,

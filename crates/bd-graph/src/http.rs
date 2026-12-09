@@ -496,6 +496,113 @@ impl GraphClient {
         }
     }
 
+    /// Fallback lookup when local registry / `.ini` files lack SharePoint GUIDs:
+    /// resolves the site from its SharePoint URL via `/sites/{host}:/{path}` and
+    /// selects the matching document library drive.
+    pub async fn library_drive_by_url(
+        &self,
+        web_url: &str,
+        library_hint: Option<&str>,
+    ) -> Result<ResolvedLibraryDrive> {
+        let candidates = sharepoint_site_candidates(web_url).ok_or(GraphError::NotFound)?;
+        let mut last_err: Option<GraphError> = None;
+        for (host, site_path, url_library_hint) in candidates {
+            let site_url = if site_path.is_empty() {
+                format!("{}/sites/{}?$select=id,displayName,webUrl", self.base, encode(&host))
+            } else {
+                let encoded_path: String = site_path
+                    .split('/')
+                    .filter(|s| !s.is_empty())
+                    .map(encode)
+                    .collect::<Vec<_>>()
+                    .join("/");
+                format!(
+                    "{}/sites/{}:/{}:?$select=id,displayName,webUrl",
+                    self.base,
+                    encode(&host),
+                    encoded_path
+                )
+            };
+            let site_body = match self.get(&site_url).await {
+                Ok(b) => b,
+                Err(e) => {
+                    last_err = Some(e);
+                    continue;
+                }
+            };
+            let site: serde_json::Value = serde_json::from_slice(&site_body)?;
+            let Some(site_id) = site["id"].as_str().filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            let site_title = site["displayName"].as_str().unwrap_or_default().trim();
+            let drives_body = self
+                .get(&format!(
+                    "{}/sites/{}/drives?$select=id,name,webUrl,driveType,sharePointIds",
+                    self.base,
+                    encode(site_id)
+                ))
+                .await?;
+            let drives: serde_json::Value = serde_json::from_slice(&drives_body)?;
+            let hint = library_hint
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or(url_library_hint.as_deref());
+            if let Some(resolved) = select_library_drive(&drives, Some(web_url), site_title, hint) {
+                return Ok(resolved);
+            }
+        }
+        Err(last_err.unwrap_or(GraphError::NotFound))
+    }
+
+    /// Fallback lookup when neither GUIDs nor a SharePoint URL are available locally
+    /// (for example macOS `~/Library/CloudStorage/OneDrive-SharedLibraries-*` folders):
+    /// searches Microsoft Graph sites by title and selects the matching library drive.
+    pub async fn find_sharepoint_drive_by_name(
+        &self,
+        site_hint: &str,
+        library_hint: Option<&str>,
+    ) -> Result<ResolvedLibraryDrive> {
+        let query = site_hint.trim();
+        if query.is_empty() {
+            return Err(GraphError::NotFound);
+        }
+        let body = self
+            .get(&format!(
+                "{}/sites?search={}&$select=id,displayName,name,webUrl",
+                self.base,
+                encode(query)
+            ))
+            .await?;
+        let v: serde_json::Value = serde_json::from_slice(&body)?;
+        let sites = v["value"].as_array().into_iter().flatten();
+        for site in sites {
+            let Some(site_id) = site["id"].as_str().filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            let site_title = site["displayName"]
+                .as_str()
+                .or_else(|| site["name"].as_str())
+                .unwrap_or_default()
+                .trim();
+            let drives_body = match self
+                .get(&format!(
+                    "{}/sites/{}/drives?$select=id,name,webUrl,driveType,sharePointIds",
+                    self.base,
+                    encode(site_id)
+                ))
+                .await
+            {
+                Ok(b) => b,
+                Err(_) => continue,
+            };
+            let drives: serde_json::Value = serde_json::from_slice(&drives_body)?;
+            if let Some(resolved) = select_library_drive(&drives, None, site_title, library_hint) {
+                return Ok(resolved);
+            }
+        }
+        Err(GraphError::NotFound)
+    }
+
     /// The address of an item on the OneDrive website.
     pub async fn web_url(&self, id: &str) -> Result<String> {
         Ok(self.item_web_actions(id).await?.view_online)
@@ -924,6 +1031,155 @@ impl DeltaSource for GraphClient {
     }
 }
 
+/// Metadata returned when resolving a SharePoint document library drive by URL or name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedLibraryDrive {
+    pub drive_id: String,
+    pub list_id: Option<String>,
+    pub title: String,
+    pub web_url: String,
+}
+
+/// Breaks a SharePoint URL (e.g. `https://contoso.sharepoint.com/sites/Eng/Shared%20Documents`)
+/// into candidate `(host, site_relative_path, trailing_library_hint)` tuples, most-specific first.
+fn sharepoint_site_candidates(raw_url: &str) -> Option<Vec<(String, String, Option<String>)>> {
+    let url = reqwest::Url::parse(raw_url.trim()).ok()?;
+    if url.scheme() != "https" {
+        return None;
+    }
+    let host = url.host_str()?.to_lowercase();
+    let segments: Vec<String> = url
+        .path_segments()
+        .into_iter()
+        .flatten()
+        .filter(|s| !s.is_empty())
+        .map(|s| percent_encoding::percent_decode_str(s).decode_utf8_lossy().into_owned())
+        .collect();
+    let mut out = Vec::new();
+    if segments.is_empty() {
+        out.push((host, String::new(), None));
+        return Some(out);
+    }
+    // If URL looks like /sites/<Site>/<Library...>, try /sites/<Site> first with <Library> as hint,
+    // then the full path in case of a subsite, and finally root site.
+    if segments.len() >= 3
+        && (segments[0].eq_ignore_ascii_case("sites") || segments[0].eq_ignore_ascii_case("teams"))
+    {
+        let site_path = format!("{}/{}", segments[0], segments[1]);
+        let lib_hint = segments[2].clone();
+        out.push((host.clone(), site_path, Some(lib_hint)));
+    }
+    if segments.len() >= 2 {
+        let parent_path = segments[..segments.len() - 1].join("/");
+        let tail = segments.last().cloned();
+        if !out.iter().any(|(_, p, _)| p == &parent_path) {
+            out.push((host.clone(), parent_path, tail));
+        }
+    }
+    let full_path = segments.join("/");
+    if !out.iter().any(|(_, p, _)| p == &full_path) {
+        out.push((host.clone(), full_path, None));
+    }
+    if !out.iter().any(|(_, p, _)| p.is_empty()) {
+        out.push((host, String::new(), segments.first().cloned()));
+    }
+    Some(out)
+}
+
+fn format_library_title(site_title: &str, drive_name: &str) -> String {
+    match (site_title.trim().is_empty(), drive_name.trim().is_empty()) {
+        (false, false) => format!("{} - {}", site_title.trim(), drive_name.trim()),
+        (false, true) => site_title.trim().to_owned(),
+        (true, false) => drive_name.trim().to_owned(),
+        (true, true) => "SharePoint".to_owned(),
+    }
+}
+
+fn select_library_drive(
+    drives_json: &serde_json::Value,
+    target_url: Option<&str>,
+    site_title: &str,
+    library_hint: Option<&str>,
+) -> Option<ResolvedLibraryDrive> {
+    let drives: Vec<&serde_json::Value> = drives_json["value"]
+        .as_array()?
+        .iter()
+        .filter(|d| d["id"].as_str().is_some_and(|id| !id.is_empty()))
+        .collect();
+    if drives.is_empty() {
+        return None;
+    }
+    let normalize_url = |u: &str| {
+        percent_encoding::percent_decode_str(u.trim().trim_end_matches('/'))
+            .decode_utf8_lossy()
+            .to_lowercase()
+    };
+    let to_resolved = |d: &serde_json::Value| -> Option<ResolvedLibraryDrive> {
+        let drive_id = d["id"].as_str()?.to_owned();
+        let name = d["name"].as_str().unwrap_or_default();
+        let web_url = d["webUrl"].as_str().unwrap_or_default().trim_end_matches('/').to_owned();
+        let list_id = d["sharePointIds"]["listId"]
+            .as_str()
+            .map(|s| s.trim_matches(|c| c == '{' || c == '}').to_lowercase())
+            .filter(|s| !s.is_empty());
+        Some(ResolvedLibraryDrive {
+            drive_id,
+            list_id,
+            title: format_library_title(site_title, name),
+            web_url,
+        })
+    };
+
+    // 1. Exact or prefix URL match.
+    if let Some(target) = target_url.map(normalize_url).filter(|u| !u.is_empty()) {
+        if let Some(matched) = drives.iter().find(|d| {
+            d["webUrl"].as_str().map(normalize_url).is_some_and(|u| {
+                !u.is_empty() && (u == target || target.starts_with(&format!("{u}/")) || u.starts_with(&format!("{target}/")))
+            })
+        }) {
+            return to_resolved(matched);
+        }
+    }
+
+    // 2. Library title / URL segment hint match.
+    if let Some(hint) = library_hint.map(str::trim).filter(|h| !h.is_empty()) {
+        let hint_lower = hint.to_lowercase();
+        let is_default_docs = matches!(
+            hint_lower.as_str(),
+            "shared documents" | "documents" | "documents partages" | "documents partagés"
+        );
+        if let Some(matched) = drives.iter().find(|d| {
+            let name = d["name"].as_str().unwrap_or_default().trim();
+            let last_seg = d["webUrl"]
+                .as_str()
+                .and_then(|u| u.trim_end_matches('/').rsplit('/').next())
+                .map(|s| percent_encoding::percent_decode_str(s).decode_utf8_lossy().into_owned())
+                .unwrap_or_default();
+            name.eq_ignore_ascii_case(hint)
+                || last_seg.eq_ignore_ascii_case(hint)
+                || (is_default_docs
+                    && (last_seg.eq_ignore_ascii_case("Shared Documents")
+                        || name.eq_ignore_ascii_case("Documents")))
+        }) {
+            return to_resolved(matched);
+        }
+    }
+
+    // 3. Unambiguous single document library fallback.
+    let doc_libs: Vec<_> = drives
+        .iter()
+        .copied()
+        .filter(|d| d["driveType"].as_str().is_none_or(|t| t == "documentLibrary"))
+        .collect();
+    if doc_libs.len() == 1 {
+        return to_resolved(doc_libs[0]);
+    }
+    if drives.len() == 1 {
+        return to_resolved(drives[0]);
+    }
+    None
+}
+
 fn parse_item_web_actions(v: &serde_json::Value) -> Result<ItemWebActions> {
     let view_online = v["webUrl"]
         .as_str()
@@ -1006,5 +1262,47 @@ mod tests {
     fn item_web_actions_errors_without_web_url() {
         let v = serde_json::json!({ "id": "ABC123" });
         assert!(parse_item_web_actions(&v).is_err());
+    }
+
+    #[test]
+    fn sharepoint_site_candidates_splits_site_and_library() {
+        let cands = sharepoint_site_candidates("https://contoso.sharepoint.com/sites/Engineering/Shared%20Documents").unwrap();
+        assert_eq!(cands[0], ("contoso.sharepoint.com".into(), "sites/Engineering".into(), Some("Shared Documents".into())));
+    }
+
+    #[test]
+    fn select_library_drive_matches_by_url_and_hint() {
+        let drives = serde_json::json!({
+            "value": [
+                {
+                    "id": "b!drive-docs",
+                    "name": "Documents",
+                    "driveType": "documentLibrary",
+                    "webUrl": "https://contoso.sharepoint.com/sites/Eng/Shared%20Documents",
+                    "sharePointIds": { "listId": "{11111111-2222-3333-4444-555555555555}" }
+                },
+                {
+                    "id": "b!drive-specs",
+                    "name": "Specs",
+                    "driveType": "documentLibrary",
+                    "webUrl": "https://contoso.sharepoint.com/sites/Eng/Specs",
+                    "sharePointIds": { "listId": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee" }
+                }
+            ]
+        });
+        let by_url = select_library_drive(
+            &drives,
+            Some("https://contoso.sharepoint.com/sites/Eng/Specs"),
+            "Engineering",
+            None,
+        )
+        .unwrap();
+        assert_eq!(by_url.drive_id, "b!drive-specs");
+        assert_eq!(by_url.list_id.as_deref(), Some("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"));
+        assert_eq!(by_url.title, "Engineering - Specs");
+
+        let by_hint = select_library_drive(&drives, None, "Engineering", Some("Shared Documents")).unwrap();
+        assert_eq!(by_hint.drive_id, "b!drive-docs");
+        assert_eq!(by_hint.list_id.as_deref(), Some("11111111-2222-3333-4444-555555555555"));
     }
 }

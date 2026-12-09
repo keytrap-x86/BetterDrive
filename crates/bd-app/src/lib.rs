@@ -18,7 +18,9 @@ mod onedrive_linux;
 #[cfg(windows)]
 mod onedrive_win;
 mod settings;
+pub(crate) mod sharepoint_discovery;
 mod state;
+pub(crate) mod takeover_journal;
 pub(crate) mod telemetry;
 pub(crate) mod theme;
 pub(crate) mod ui;

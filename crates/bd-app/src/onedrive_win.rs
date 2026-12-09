@@ -573,9 +573,29 @@ fn onedrive_accounts_raw() -> Vec<RawOneDriveAccount> {
     out
 }
 
+struct SyncEngineMount {
+    mount_point: PathBuf,
+    url_namespace: Option<String>,
+    library_type: Option<String>,
+    site_id: Option<String>,
+    web_id: Option<String>,
+    list_id: Option<String>,
+}
+
+struct DiscoveredSharePointLib {
+    folder: PathBuf,
+    email: Option<String>,
+    web_url: Option<String>,
+    site_id: Option<String>,
+    web_id: Option<String>,
+    list_id: Option<String>,
+    site_title: Option<String>,
+    library_title: Option<String>,
+}
+
 /// Reads `HKCU\SOFTWARE\SyncEngines\Providers\OneDrive\*` to map mount paths to
-/// `(UrlNamespace / WebUrl, LibraryType)`.
-fn sync_engine_mount_info() -> Vec<(PathBuf, Option<String>, Option<String>)> {
+/// `UrlNamespace`, `LibraryType`, and SharePoint GUIDs (`SiteId`, `WebId`, `ListId`).
+fn sync_engine_mount_info() -> Vec<SyncEngineMount> {
     let hkcu = RegKey::predef(HKEY_CURRENT_USER);
     let Ok(od) = hkcu.open_subkey_with_flags(SYNC_ENGINES_ONEDRIVE_KEY, KEY_READ) else {
         return Vec::new();
@@ -588,30 +608,77 @@ fn sync_engine_mount_info() -> Vec<(PathBuf, Option<String>, Option<String>)> {
         let Ok(mp) = k.get_value::<String, _>("MountPoint") else {
             continue;
         };
-        let url = k
-            .get_value::<String, _>("UrlNamespace")
-            .ok()
-            .or_else(|| k.get_value::<String, _>("WebUrl").ok())
-            .filter(|s| !s.is_empty());
-        let lib_type = k.get_value::<String, _>("LibraryType").ok().filter(|s| !s.is_empty());
-        out.push((PathBuf::from(mp), url, lib_type));
+        let get_str = |field: &str| {
+            k.get_value::<String, _>(field)
+                .ok()
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+        };
+        let url_namespace = get_str("UrlNamespace").or_else(|| get_str("WebUrl"));
+        let library_type = get_str("LibraryType");
+        let site_id = get_str("SiteId").and_then(|s| crate::sharepoint_discovery::normalize_guid(&s));
+        let web_id = get_str("WebId").and_then(|s| crate::sharepoint_discovery::normalize_guid(&s));
+        let list_id = get_str("ListId").and_then(|s| crate::sharepoint_discovery::normalize_guid(&s));
+        out.push(SyncEngineMount {
+            mount_point: PathBuf::from(mp),
+            url_namespace,
+            library_type,
+            site_id,
+            web_id,
+            list_id,
+        });
     }
     out
 }
 
-/// Discovers synced SharePoint document libraries from `Accounts\Business*\ScopeIdToMountPointPathCache`
-/// and `SyncEngines\Providers\OneDrive\*` (`LibraryType == teamsite`).
-fn discover_sharepoint_libraries(accounts: &[RawOneDriveAccount]) -> Vec<(PathBuf, Option<String>, Option<String>)> {
+/// Reads OneDrive `libraryScope` entries from `%LOCALAPPDATA%\Microsoft\OneDrive\settings\<key_name>\*.ini`.
+fn read_business_library_scopes(account_key_name: &str) -> Vec<crate::sharepoint_discovery::LibraryScopeEntry> {
+    let Some(local_app_data) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) else {
+        return Vec::new();
+    };
+    let settings_dir = local_app_data
+        .join("Microsoft")
+        .join("OneDrive")
+        .join("settings")
+        .join(account_key_name);
+    let Ok(entries) = std::fs::read_dir(&settings_dir) else {
+        return Vec::new();
+    };
+    let mut scopes = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("ini"))
+        {
+            if let Ok(bytes) = std::fs::read(&path) {
+                let text = crate::sharepoint_discovery::decode_ini_bytes(&bytes);
+                scopes.extend(crate::sharepoint_discovery::parse_library_scope_ini(&text));
+            }
+        }
+    }
+    scopes
+}
+
+/// Discovers synced SharePoint document libraries from `Accounts\Business*\ScopeIdToMountPointPathCache`,
+/// `%LOCALAPPDATA%\Microsoft\OneDrive\settings\Business*\*.ini` (`libraryScope`), and
+/// `SyncEngines\Providers\OneDrive\*` (`LibraryType == teamsite`).
+fn discover_sharepoint_libraries(
+    accounts: &[RawOneDriveAccount],
+    sync_mounts: &[SyncEngineMount],
+) -> Vec<DiscoveredSharePointLib> {
     let hkcu = RegKey::predef(HKEY_CURRENT_USER);
-    let mut libs: Vec<(PathBuf, Option<String>, Option<String>)> = Vec::new();
-    let already_known = |p: &Path, libs: &[(PathBuf, Option<String>, Option<String>)]| {
-        accounts.iter().any(|a| same_path(&a.folder, p)) || libs.iter().any(|(f, _, _)| same_path(f, p))
+    let mut libs: Vec<DiscoveredSharePointLib> = Vec::new();
+    let already_known = |p: &Path, libs: &[DiscoveredSharePointLib]| {
+        accounts.iter().any(|a| same_path(&a.folder, p)) || libs.iter().any(|l| same_path(&l.folder, p))
     };
 
     for acc in accounts.iter().filter(|a| a.is_business) {
+        let ini_scopes = read_business_library_scopes(&acc.key_name);
         let cache_path = format!(r"{ONEDRIVE_KEY}\Accounts\{}\ScopeIdToMountPointPathCache", acc.key_name);
         if let Ok(cache) = hkcu.open_subkey_with_flags(&cache_path, KEY_READ) {
-            for (_, val) in cache.enum_values().flatten() {
+            for (scope_key, val) in cache.enum_values().flatten() {
                 let raw = val.to_string();
                 let trimmed = raw.trim().trim_matches('"');
                 if trimmed.is_empty() {
@@ -619,23 +686,61 @@ fn discover_sharepoint_libraries(accounts: &[RawOneDriveAccount]) -> Vec<(PathBu
                 }
                 let p = PathBuf::from(trimmed);
                 if p.is_dir() && !already_known(&p, &libs) {
-                    libs.push((p, acc.email.clone(), None));
+                    let norm_scope = crate::sharepoint_discovery::normalize_guid(&scope_key);
+                    let matched_ini = norm_scope.as_deref().and_then(|sid| {
+                        ini_scopes
+                            .iter()
+                            .find(|e| !e.scope_id.is_empty() && e.scope_id.eq_ignore_ascii_case(sid))
+                    });
+                    libs.push(DiscoveredSharePointLib {
+                        folder: p,
+                        email: acc.email.clone(),
+                        web_url: matched_ini.and_then(|e| e.url_namespace.clone()),
+                        site_id: matched_ini.and_then(|e| e.site_id.clone()),
+                        web_id: matched_ini.and_then(|e| e.web_id.clone()),
+                        list_id: matched_ini.and_then(|e| e.list_id.clone()),
+                        site_title: matched_ini.and_then(|e| e.site_title.clone()),
+                        library_title: matched_ini.and_then(|e| e.library_title.clone()),
+                    });
                 }
             }
         }
     }
 
-    for (mp, url, lib_type) in sync_engine_mount_info() {
-        if !mp.is_dir() {
+    for se in sync_mounts {
+        if !se.mount_point.is_dir() {
             continue;
         }
-        if let Some(existing) = libs.iter_mut().find(|(p, _, _)| same_path(p, &mp)) {
-            if existing.2.is_none() {
-                existing.2 = url;
+        if let Some(existing) = libs.iter_mut().find(|l| same_path(&l.folder, &se.mount_point)) {
+            if existing.web_url.is_none() {
+                existing.web_url = se.url_namespace.clone();
             }
-        } else if lib_type.as_deref().is_some_and(|t| t.eq_ignore_ascii_case("teamsite")) && !already_known(&mp, &libs) {
+            if existing.site_id.is_none() {
+                existing.site_id = se.site_id.clone();
+            }
+            if existing.web_id.is_none() {
+                existing.web_id = se.web_id.clone();
+            }
+            if existing.list_id.is_none() {
+                existing.list_id = se.list_id.clone();
+            }
+        } else if se
+            .library_type
+            .as_deref()
+            .is_some_and(|t| t.eq_ignore_ascii_case("teamsite"))
+            && !already_known(&se.mount_point, &libs)
+        {
             let email = accounts.iter().find(|a| a.is_business).and_then(|a| a.email.clone());
-            libs.push((mp, email, url));
+            libs.push(DiscoveredSharePointLib {
+                folder: se.mount_point.clone(),
+                email,
+                web_url: se.url_namespace.clone(),
+                site_id: se.site_id.clone(),
+                web_id: se.web_id.clone(),
+                list_id: se.list_id.clone(),
+                site_title: None,
+                library_title: None,
+            });
         }
     }
     libs
@@ -724,6 +829,11 @@ fn build_detected_drive(
         tenant_id,
         cid,
         web_url,
+        site_id: None,
+        web_id: None,
+        list_id: None,
+        site_title: None,
+        library_title: None,
         folder,
         sync_root_id,
         hydrated_files: audit.hydrated_files,
@@ -765,8 +875,8 @@ pub fn find() -> Option<OneDriveFound> {
         roots.push((acc.email.clone(), acc.folder.clone()));
         let se_url = sync_mounts
             .iter()
-            .find(|(mp, _, _)| same_path(mp, &acc.folder))
-            .and_then(|(_, url, _)| url.clone());
+            .find(|se| same_path(&se.mount_point, &acc.folder))
+            .and_then(|se| se.url_namespace.clone());
         let label = acc
             .folder
             .file_name()
@@ -789,25 +899,33 @@ pub fn find() -> Option<OneDriveFound> {
             &gpo_policies,
         ));
     }
-    for (lib_folder, email, url) in discover_sharepoint_libraries(&accounts_raw) {
-        if !found.folders.iter().any(|f| same_path(f, &lib_folder)) {
-            found.folders.push(lib_folder.clone());
+    for lib in discover_sharepoint_libraries(&accounts_raw, &sync_mounts) {
+        if !found.folders.iter().any(|f| same_path(f, &lib.folder)) {
+            found.folders.push(lib.folder.clone());
         }
-        let label = lib_folder
+        let label = lib
+            .folder
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| "SharePoint".to_owned());
-        found.drives.push(build_detected_drive(
+        let (parsed_site, parsed_lib) = crate::sharepoint_discovery::parse_site_and_library_title(&label);
+        let mut drive = build_detected_drive(
             DetectedDriveKind::SharePointLibrary,
             label,
-            email,
+            lib.email,
             None,
             None,
-            url,
-            lib_folder,
+            lib.web_url,
+            lib.folder,
             &open_office_apps,
             &gpo_policies,
-        ));
+        );
+        drive.site_id = lib.site_id;
+        drive.web_id = lib.web_id;
+        drive.list_id = lib.list_id;
+        drive.site_title = lib.site_title.or(Some(parsed_site));
+        drive.library_title = lib.library_title.or(parsed_lib);
+        found.drives.push(drive);
     }
     let shell = hkcu.open_subkey_with_flags(SHELL_FOLDERS_KEY, KEY_READ).ok();
     for kf in KNOWN_FOLDERS {

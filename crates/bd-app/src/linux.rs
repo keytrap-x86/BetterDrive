@@ -383,8 +383,21 @@ impl Host for LinuxHost {
     }
     fn takeover_active(&self) -> bool {
         crate::onedrive_linux::takeover_active(&self.data_dir)
+            || (self.primary && crate::takeover_journal::has_active_takeover(&self.data_dir))
     }
     fn take_over_onedrive_folder(
+        &self,
+        onedrive_folder: &std::path::Path,
+        account_data_dir: &std::path::Path,
+    ) -> Result<crate::host::TakeoverSummary, String> {
+        crate::onedrive_linux::stop(&self.data_dir)?;
+        let res = self.take_over_onedrive_folder_without_stopping(onedrive_folder, account_data_dir);
+        if res.is_err() {
+            let _ = crate::onedrive_linux::restore(&self.data_dir);
+        }
+        res
+    }
+    fn take_over_onedrive_folder_without_stopping(
         &self,
         onedrive_folder: &std::path::Path,
         account_data_dir: &std::path::Path,
@@ -431,13 +444,12 @@ impl Host for LinuxHost {
             }
         };
 
-        // 1. Stop any active FUSE mount on this account and stop the old Linux `onedrive` service/process.
+        // 1. Stop any active FUSE mount on this account (OneDrive was already stopped in Phase 3).
         if let Ok(mut guard) = self.engine.lock() {
             if let Some(engine) = guard.take() {
                 engine.stop();
             }
         }
-        crate::onedrive_linux::stop(&self.data_dir)?;
 
         // 2. Measure the existing directory, then move it safely aside to `<name>.onedrive-backup`
         //    so FUSE mounts over a clean empty directory at the exact original path without hiding files.
@@ -456,12 +468,10 @@ impl Host for LinuxHost {
             suffix += 1;
         }
         if let Err(e) = std::fs::rename(onedrive_folder, &backup) {
-            let _ = crate::onedrive_linux::restore(&self.data_dir);
             return Err(e.to_string());
         }
         if let Err(e) = std::fs::create_dir_all(onedrive_folder) {
             let _ = std::fs::rename(&backup, onedrive_folder);
-            let _ = crate::onedrive_linux::restore(&self.data_dir);
             return Err(e.to_string());
         }
 
@@ -469,8 +479,8 @@ impl Host for LinuxHost {
             let _ = std::fs::remove_dir(od);
             let _ = std::fs::rename(bk, od);
             crate::onedrive_linux::clear_takeover_record(data_dir);
+            let _ = crate::takeover_journal::remove_root(data_dir, data_dir);
             restore_folder_config();
-            let _ = crate::onedrive_linux::restore(data_dir);
         };
 
         let record = crate::onedrive_linux::LinuxTakeoverRecord {
@@ -481,6 +491,21 @@ impl Host for LinuxHost {
             rollback(&self.data_dir, onedrive_folder, &backup);
             return Err(e);
         }
+        let kind_label = if bd_ffi::library::load(&self.data_dir).is_some() {
+            Some("sharepoint".to_owned())
+        } else {
+            None
+        };
+        let _ = crate::takeover_journal::upsert_root(
+            &self.data_dir,
+            crate::takeover_journal::TakenOverRoot {
+                account_data_dir: self.data_dir.clone(),
+                folder: onedrive_folder.to_path_buf(),
+                backup: Some(backup.clone()),
+                kind: kind_label.clone(),
+                phase: "preparing".into(),
+            },
+        );
 
         let adopted = match bd_mount::adopt_existing_folder(&self.data_dir, &home, onedrive_folder) {
             Ok(p) => p,
@@ -500,7 +525,19 @@ impl Host for LinuxHost {
         // 3. Copy any truly unsynced / modified local-only files from the backup into the
         //    mounted BetterDrive folder, verified via QuickXorHash against state.db.
         let unsynced_copied = copy_unsynced_from_backup(&backup, &adopted, account_data_dir);
-        self.take_sync_links();
+        let _ = crate::takeover_journal::upsert_root(
+            &self.data_dir,
+            crate::takeover_journal::TakenOverRoot {
+                account_data_dir: self.data_dir.clone(),
+                folder: adopted.clone(),
+                backup: Some(backup.clone()),
+                kind: kind_label,
+                phase: "mounted".into(),
+            },
+        );
+        if self.primary {
+            self.take_sync_links();
+        }
 
         Ok(crate::host::TakeoverSummary {
             folder: adopted,
@@ -512,7 +549,7 @@ impl Host for LinuxHost {
             unsynced_copied,
         })
     }
-    fn revert_onedrive_takeover(&self) -> Result<(), String> {
+    fn revert_takeover_root_only(&self) -> Result<(), String> {
         let rec = crate::onedrive_linux::load_takeover_record(&self.data_dir);
         self.set_folder(false)?;
         if let Some(rec) = rec {
@@ -558,6 +595,11 @@ impl Host for LinuxHost {
             }
         }
         crate::onedrive_linux::clear_takeover_record(&self.data_dir);
+        let _ = crate::takeover_journal::remove_root(&self.data_dir, &self.data_dir);
+        Ok(())
+    }
+    fn revert_onedrive_takeover(&self) -> Result<(), String> {
+        self.revert_takeover_root_only()?;
         if crate::onedrive_linux::stopped(&self.data_dir) {
             crate::onedrive_linux::restore(&self.data_dir)?;
         }

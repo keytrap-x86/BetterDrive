@@ -394,6 +394,37 @@ impl Host for MacHost {
                     } else {
                         crate::host::DetectedDriveKind::Business
                     };
+                    if kind == crate::host::DetectedDriveKind::SharePointLibrary {
+                        let mut child_libs = Vec::new();
+                        if let Ok(sub_entries) = std::fs::read_dir(&path) {
+                            for sub in sub_entries.flatten() {
+                                let sub_path = sub.path();
+                                let sub_name = sub.file_name().to_string_lossy().into_owned();
+                                if !sub_path.is_dir() || sub_name.starts_with('.') {
+                                    continue;
+                                }
+                                let (site_title, library_title) =
+                                    crate::sharepoint_discovery::parse_site_and_library_title(&sub_name);
+                                child_libs.push((sub_name, sub_path, site_title, library_title));
+                            }
+                        }
+                        if !child_libs.is_empty() {
+                            for (sub_name, sub_path, site_title, library_title) in child_libs {
+                                found.folders.push(sub_path.clone());
+                                found.drives.push(crate::host::DetectedDrive {
+                                    kind: Some(kind),
+                                    label: sub_name,
+                                    site_title: Some(site_title),
+                                    library_title,
+                                    folder: sub_path,
+                                    can_take_over_in_place: false,
+                                    warnings: vec![rust_i18n::t!("wizard.warn_macos_isolated").into_owned()],
+                                    ..crate::host::DetectedDrive::default()
+                                });
+                            }
+                            continue;
+                        }
+                    }
                     found.folders.push(path.clone());
                     found.drives.push(crate::host::DetectedDrive {
                         kind: Some(kind),

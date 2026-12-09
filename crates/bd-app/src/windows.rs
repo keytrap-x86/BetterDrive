@@ -562,8 +562,21 @@ impl Host for WindowsHost {
     }
     fn takeover_active(&self) -> bool {
         crate::onedrive_win::takeover_active(&self.data_dir)
+            || (self.primary && crate::takeover_journal::has_active_takeover(&self.data_dir))
     }
     fn take_over_onedrive_folder(
+        &self,
+        onedrive_folder: &std::path::Path,
+        account_data_dir: &std::path::Path,
+    ) -> Result<crate::host::TakeoverSummary, String> {
+        crate::onedrive_win::stop(&self.data_dir)?;
+        let summary = self.take_over_onedrive_folder_without_stopping(onedrive_folder, account_data_dir)?;
+        if self.primary {
+            crate::links_win::take();
+        }
+        Ok(summary)
+    }
+    fn take_over_onedrive_folder_without_stopping(
         &self,
         onedrive_folder: &std::path::Path,
         _account_data_dir: &std::path::Path,
@@ -579,13 +592,13 @@ impl Host for WindowsHost {
             let _ = bd_mount::unregister(&self.data_dir);
         }
 
-        // 2. Stop official OneDrive cleanly and detach its SyncEngines entry for this root
-        //    so Office does not COM-revive FileCoAuth.exe / OneDrive.exe.
-        crate::onedrive_win::stop(&self.data_dir)?;
+        // 2. Detach OneDrive's SyncEngines entry for this root so Office does not
+        //    COM-revive FileCoAuth.exe / OneDrive.exe (OneDrive itself was already stopped in Phase 3).
         crate::onedrive_win::detach_sync_engine_for_root(&self.data_dir, onedrive_folder);
 
-        // 3. Persist initial takeover journal BEFORE unregistering OneDrive's sync root so
-        //    a crash or locked-file failure still exposes "Revert to OneDrive" in Settings.
+        // 3. Persist initial takeover journal (per-account + shared multi-root journal) BEFORE
+        //    unregistering OneDrive's sync root so a crash or locked-file failure still exposes
+        //    "Revert to OneDrive" in Settings.
         let mut record = crate::onedrive_win::TakeoverRecord {
             folder: onedrive_folder.to_path_buf(),
             phase: "preparing".into(),
@@ -593,6 +606,21 @@ impl Host for WindowsHost {
             pinned_relative_paths: Vec::new(),
         };
         crate::onedrive_win::save_takeover_record(&self.data_dir, &record)?;
+        let kind_label = if bd_ffi::library::load(&self.data_dir).is_some() {
+            Some("sharepoint".to_owned())
+        } else {
+            None
+        };
+        let _ = crate::takeover_journal::upsert_root(
+            &self.data_dir,
+            crate::takeover_journal::TakenOverRoot {
+                account_data_dir: self.data_dir.clone(),
+                folder: onedrive_folder.to_path_buf(),
+                backup: None,
+                kind: kind_label.clone(),
+                phase: "preparing".into(),
+            },
+        );
 
         // 4. Unregister OneDrive's Cloud Files sync root and scrub any leftover foreign
         //    placeholders (hydrated -> normal NTFS via CfRevertPlaceholder, dehydrated stubs -> removed).
@@ -607,6 +635,16 @@ impl Host for WindowsHost {
         record.unregistered_sync_root_id = report.unregistered_sync_root_id.clone();
         record.pinned_relative_paths = report.pre_audit.pinned_relative_paths.clone();
         crate::onedrive_win::save_takeover_record(&self.data_dir, &record)?;
+        let _ = crate::takeover_journal::upsert_root(
+            &self.data_dir,
+            crate::takeover_journal::TakenOverRoot {
+                account_data_dir: self.data_dir.clone(),
+                folder: onedrive_folder.to_path_buf(),
+                backup: None,
+                kind: kind_label.clone(),
+                phase: "adopted".into(),
+            },
+        );
 
         // 5. Point this BetterDrive account at the exact original OneDrive folder path and
         //    queue the pinned paths so `bd-mount`'s engine restores `PinState::Pinned`
@@ -627,7 +665,16 @@ impl Host for WindowsHost {
         let pins_queued = record.pinned_relative_paths.len();
         record.phase = "mounted".into();
         let _ = crate::onedrive_win::save_takeover_record(&self.data_dir, &record);
-        crate::links_win::take();
+        let _ = crate::takeover_journal::upsert_root(
+            &self.data_dir,
+            crate::takeover_journal::TakenOverRoot {
+                account_data_dir: self.data_dir.clone(),
+                folder: adopted.clone(),
+                backup: None,
+                kind: kind_label,
+                phase: "mounted".into(),
+            },
+        );
 
         Ok(crate::host::TakeoverSummary {
             folder: adopted,
@@ -638,7 +685,7 @@ impl Host for WindowsHost {
             unsynced_copied: 0,
         })
     }
-    fn revert_onedrive_takeover(&self) -> Result<(), String> {
+    fn revert_takeover_root_only(&self) -> Result<(), String> {
         let taken_folder = crate::onedrive_win::load_takeover_record(&self.data_dir)
             .map(|r| r.folder)
             .unwrap_or_else(|| self.folder());
@@ -655,6 +702,11 @@ impl Host for WindowsHost {
             }
         }
         crate::onedrive_win::clear_takeover_record(&self.data_dir);
+        let _ = crate::takeover_journal::remove_root(&self.data_dir, &self.data_dir);
+        Ok(())
+    }
+    fn revert_onedrive_takeover(&self) -> Result<(), String> {
+        self.revert_takeover_root_only()?;
         // 2. Restore OneDrive's Sync links, NavPane CLSIDs, Providers\OneDrive, Run, tasks & launch it.
         crate::links_win::release_odopen_only();
         if crate::onedrive_win::stopped(&self.data_dir) {
