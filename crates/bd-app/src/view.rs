@@ -32,10 +32,10 @@ use crate::state::{group_thousands, human_size, AppState, DiskUsage, DownloadChe
 use crate::telemetry::{format_net_rate, TelemetrySampler};
 use crate::theme::Tokens;
 use crate::ui::{
-    actions, alert_card, animated_checkbox, animated_switch, btn_danger, btn_ghost, btn_icon, btn_primary,
-    btn_primary_lg, btn_secondary, btn_secondary_lg, card, detail, divider, divider_inset, empty_state, filter_toggle,
-    focus_handle, heading, hero_card, icon_tile, row, sample_entrance, section, segmented, state_detail, status_pill,
-    tinted_row, ButtonCursorExt as _,
+    actions, alert_card, animated_checkbox, animated_switch, btn_danger, btn_ghost, btn_icon, btn_icon_compact,
+    btn_primary, btn_primary_lg, btn_secondary, btn_secondary_lg, card, compact_chip, detail, divider, divider_inset,
+    empty_state, filter_toggle, focus_handle, heading, hero_card, icon_tile, row, sample_entrance, section, segmented,
+    state_detail, status_pill, tinted_row, ButtonCursorExt as _,
 };
 
 /// Concise, localized recovery guidance shown inline beneath a write refusal.
@@ -1291,9 +1291,7 @@ impl MainView {
                                 .child(notice.text),
                         )
                         .child(
-                            btn_icon("dismiss-notice", IconName::Close)
-                                .size(px(24.))
-                                .rounded(px(6.))
+                            btn_icon_compact("dismiss-notice", IconName::Close)
                                 .on_click(cx.listener(|this, _, _, cx| this.clear_notices(cx))),
                         ),
                 )
@@ -3159,7 +3157,7 @@ impl TelemetryFooter {
 }
 
 impl Render for TelemetryFooter {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let tokens = Tokens::from_theme(cx.theme());
         let paused = self.accounts.read(cx).shown().read(cx).prefs.paused;
         let ram: Vec<f32> = self.telemetry.ram_mb.iter().copied().collect();
@@ -3224,37 +3222,32 @@ impl Render for TelemetryFooter {
                 linear_color_stop(tokens.sidebar.opacity(0.0), 1.0),
             ));
 
-        let legend_chip = |id: &'static str, idx: u8, color: Hsla, label: String| {
+        let mut legend_chip = |id: &'static str, idx: u8, color: Hsla, label: String| {
             let is_focused = focused == Some(idx);
             let dimmed = focused.is_some() && !is_focused;
-            h_flex()
-                .id(id)
-                .px_1p5()
-                .py_0p5()
-                .gap_1()
-                .items_center()
-                .rounded(px(5.))
-                .cursor_pointer()
-                .when(is_focused, |el| el.bg(color.opacity(0.14)))
-                .hover(|s| s.bg(tokens.row_hover))
-                .opacity(if dimmed { 0.45 } else { 1.0 })
-                .child(div().size(px(5.5)).flex_none().rounded_full().bg(color))
-                .child(
-                    div()
-                        .text_size(px(10.5))
-                        .font_family(Tokens::mono_font())
-                        .text_color(if is_focused { tokens.fg } else { tokens.muted })
-                        .whitespace_nowrap()
-                        .child(label),
-                )
-                .on_click(cx.listener(move |this, _, _, cx| {
+            let footer = cx.entity().clone();
+            compact_chip(id, tokens, window, cx, move |_, cx| {
+                footer.update(cx, |this, cx| {
                     this.focused_metric = if this.focused_metric == Some(idx) {
                         None
                     } else {
                         Some(idx)
                     };
                     cx.notify();
-                }))
+                });
+            })
+            .when(is_focused, |el| el.bg(color.opacity(0.14)))
+            .hover(|s| s.bg(tokens.row_hover))
+            .opacity(if dimmed { 0.45 } else { 1.0 })
+            .child(div().size(px(5.5)).flex_none().rounded_full().bg(color))
+            .child(
+                div()
+                    .text_size(px(10.5))
+                    .font_family(Tokens::mono_font())
+                    .text_color(if is_focused { tokens.fg } else { tokens.muted })
+                    .whitespace_nowrap()
+                    .child(label),
+            )
         };
 
         v_flex()
@@ -3544,9 +3537,7 @@ impl MainView {
             )
             .when(can_add, |bar| {
                 bar.child(
-                    btn_icon("switcher-add-account", IconName::Plus)
-                        .size(px(24.))
-                        .rounded(px(6.))
+                    btn_icon_compact("switcher-add-account", IconName::Plus)
                         .tooltip(text(t!("accounts.add")))
                         .on_click(cx.listener(|this, _, _, cx| {
                             let added = this.accounts.update(cx, |accounts, cx| accounts.add(cx));
@@ -4190,9 +4181,7 @@ impl MainView {
                                         )
                                         .when(account_info.personal, |row| {
                                             row.child(
-                                                btn_icon("manage-storage", IconName::ExternalLink)
-                                                    .size(px(22.))
-                                                    .rounded(px(6.))
+                                                btn_icon_compact("manage-storage", IconName::ExternalLink)
                                                     .tooltip(text(t!("storage.manage")))
                                                     .on_click(cx.listener(|this, _, _, cx| {
                                                         this.state.update(cx, |s, cx| s.manage_storage(cx))
@@ -4309,9 +4298,7 @@ impl MainView {
                                                         .child(value_label),
                                                 )
                                                 .child(
-                                                    btn_icon("refresh-disk-usage", IconName::RefreshCw)
-                                                        .size(px(22.))
-                                                        .rounded(px(6.))
+                                                    btn_icon_compact("refresh-disk-usage", IconName::RefreshCw)
                                                         .tooltip(text(t!("storage.disk_refresh")))
                                                         .on_click(cx.listener(|this, _, _, cx| {
                                                             this.state.update(cx, |s, cx| s.refresh_disk_usage(cx));
@@ -4394,9 +4381,7 @@ impl MainView {
                                                     .child(text(t!("ondemand.download_size_unknown"))),
                                             )
                                             .child(
-                                                btn_icon("refresh-disk-usage", IconName::RefreshCw)
-                                                    .size(px(22.))
-                                                    .rounded(px(6.))
+                                                btn_icon_compact("refresh-disk-usage", IconName::RefreshCw)
                                                     .tooltip(text(t!("storage.disk_refresh")))
                                                     .on_click(cx.listener(|this, _, _, cx| {
                                                         this.state.update(cx, |s, cx| s.refresh_disk_usage(cx));
@@ -5291,8 +5276,9 @@ impl MainView {
                         .id(("exclusion", index))
                         .pl_2p5()
                         .pr_1()
-                        .py_0p5()
+                        .py(px(1.))
                         .gap_1()
+                        .items_center()
                         .rounded_full()
                         .bg(palette.surface_subtle)
                         .border_1()
@@ -5301,8 +5287,7 @@ impl MainView {
                         .font_family(mono_font.clone())
                         .child(SharedString::from(pattern.clone()))
                         .child(
-                            btn_icon(("remove-exclusion", index), IconName::Close)
-                                .size(px(20.))
+                            btn_icon_compact(("remove-exclusion", index), IconName::Close)
                                 .rounded_full()
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.state.update(cx, |s, cx| s.remove_exclusion(&removed, cx))
