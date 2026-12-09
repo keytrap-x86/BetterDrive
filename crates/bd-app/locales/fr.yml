@@ -57,6 +57,11 @@ error:
   login_item: "le système a refusé le réglage d'ouverture de session"
   no_data_dir: "dossier de données introuvable"
   folder_unavailable: "le dossier n'existe que dans l'app installée"
+  update_unsigned: "mise à jour bloquée : l’installeur n’est pas signé numériquement"
+  update_tampered: "mise à jour bloquée : la signature de l’installeur est invalide ou le fichier a été modifié"
+  update_untrusted: "mise à jour bloquée : le certificat de l’installeur n’est pas approuvé (%{code})"
+  update_wrong_publisher: "mise à jour bloquée : l’éditeur de l’installeur ne correspond pas à BetterDrive"
+  update_missing_subject: "mise à jour bloquée : l’identité du signataire de l’installeur est illisible"
 header:
   connected: "Connecté"
 account:

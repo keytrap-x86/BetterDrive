@@ -3406,6 +3406,18 @@ impl AppState {
                         .map(std::path::PathBuf::from)
                         .ok_or_else(|| t!("error.engine_unavailable").into_owned())
                 });
+            let host = this.update(cx, |this, _| this.host.clone()).ok();
+            let downloaded = match (downloaded, host.clone()) {
+                (Ok(file), Some(host)) => {
+                    let check_path = file.clone();
+                    match cx.background_spawn(async move { host.verify_update(&check_path) }).await {
+                        Ok(()) => Ok(file),
+                        Err(e) => Err(e),
+                    }
+                }
+                (Err(e), _) => Err(e),
+                (Ok(_), None) => return,
+            };
             // Transfers in progress are left to finish, for up to an hour.
             // Never force-quit mid-transfer if the user did not explicitly ask to install now.
             if downloaded.is_ok() {
@@ -3439,7 +3451,6 @@ impl AppState {
                     return;
                 }
             }
-            let host = this.update(cx, |this, _| this.host.clone()).ok();
             let installed = match (downloaded, host) {
                 (Ok(file), Some(host)) => cx.background_spawn(async move { host.install_update(&file) }).await,
                 (Err(e), _) => Err(e),

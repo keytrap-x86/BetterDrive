@@ -57,6 +57,11 @@ error:
   login_item: "the system refused the login setting"
   no_data_dir: "data folder not found"
   folder_unavailable: "the folder only exists in the installed app"
+  update_unsigned: "update blocked: installer is not digitally signed"
+  update_tampered: "update blocked: installer signature is invalid or the file was modified"
+  update_untrusted: "update blocked: installer certificate is not trusted (%{code})"
+  update_wrong_publisher: "update blocked: installer publisher does not match BetterDrive"
+  update_missing_subject: "update blocked: installer signer identity could not be read"
 header:
   connected: "Connected"
 account:

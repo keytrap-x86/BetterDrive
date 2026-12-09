@@ -22,6 +22,7 @@ jobs:
     runs-on: windows-latest
     permissions:
       contents: write
+      id-token: write
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -30,19 +31,144 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: app-x64
+      - name: Determine signing mode
+        id: signing
+        shell: pwsh
+        env:
+          IS_RELEASE_TAG: ${{ startsWith(github.ref, 'refs/tags/v') }}
+          IS_MANUAL: ${{ github.event_name == 'workflow_dispatch' }}
+          IS_PR: ${{ github.event_name == 'pull_request' }}
+          AZURE_CLIENT_ID: ${{ github.event_name != 'pull_request' && secrets.AZURE_CLIENT_ID || '' }}
+          AZURE_TENANT_ID: ${{ github.event_name != 'pull_request' && secrets.AZURE_TENANT_ID || '' }}
+          AZURE_SUBSCRIPTION_ID: ${{ github.event_name != 'pull_request' && secrets.AZURE_SUBSCRIPTION_ID || '' }}
+          AZURE_SIGNING_ENDPOINT: ${{ github.event_name != 'pull_request' && vars.AZURE_SIGNING_ENDPOINT || '' }}
+          AZURE_SIGNING_ACCOUNT: ${{ github.event_name != 'pull_request' && vars.AZURE_SIGNING_ACCOUNT || '' }}
+          AZURE_SIGNING_CERT_PROFILE: ${{ github.event_name != 'pull_request' && vars.AZURE_SIGNING_CERT_PROFILE || '' }}
+        run: |
+          if ($env:IS_PR -eq 'true') {
+            "enabled=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+            exit 0
+          }
+          if (($env:IS_RELEASE_TAG -ne 'true') -and ($env:IS_MANUAL -ne 'true')) {
+            "enabled=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+            exit 0
+          }
+          $required = @(
+            'AZURE_CLIENT_ID',
+            'AZURE_TENANT_ID',
+            'AZURE_SUBSCRIPTION_ID',
+            'AZURE_SIGNING_ENDPOINT',
+            'AZURE_SIGNING_ACCOUNT',
+            'AZURE_SIGNING_CERT_PROFILE'
+          )
+          $missing = $required | Where-Object { [string]::IsNullOrWhiteSpace((Get-Item "env:$_").Value) }
+          if ($missing.Count -gt 0) {
+            if ($env:IS_RELEASE_TAG -eq 'true') {
+              Write-Error "Release tag builds require Azure Artifact Signing configuration. Missing: $($missing -join ', ')"
+              exit 1
+            }
+            Write-Host "Skipping Azure Artifact Signing on manual dispatch (missing: $($missing -join ', '))"
+            "enabled=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+            exit 0
+          }
+          "enabled=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
       - name: App and command-line tool
+        env:
+          BD_WINDOWS_PUBLISHER_DN: ${{ vars.WINDOWS_SIGNING_PUBLISHER_DN }}
         run: cargo build --release --target x86_64-pc-windows-msvc -p bd-app -p betterdrive
       - name: Tests of the app
         run: cargo test --target x86_64-pc-windows-msvc -p bd-app
+      - name: Azure login (OIDC)
+        if: steps.signing.outputs.enabled == 'true' && github.event_name != 'pull_request'
+        uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+      - name: Sign binaries (Azure Artifact Signing)
+        id: sign_tools
+        if: steps.signing.outputs.enabled == 'true' && github.event_name != 'pull_request'
+        shell: pwsh
+        env:
+          AZURE_SIGNING_ENDPOINT: ${{ vars.AZURE_SIGNING_ENDPOINT }}
+          AZURE_SIGNING_ACCOUNT: ${{ vars.AZURE_SIGNING_ACCOUNT }}
+          AZURE_SIGNING_CERT_PROFILE: ${{ vars.AZURE_SIGNING_CERT_PROFILE }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $signtool = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\signtool.exe" |
+            Sort-Object FullName -Descending | Select-Object -First 1 -ExpandProperty FullName
+          if (-not $signtool) { throw "signtool.exe not found in Windows SDK" }
+
+          $signingDir = Join-Path $env:RUNNER_TEMP "azure-signing"
+          New-Item -ItemType Directory -Force -Path $signingDir | Out-Null
+          $nupkg = Join-Path $signingDir "Microsoft.Trusted.Signing.Client.zip"
+          Invoke-WebRequest -Uri "https://www.nuget.org/api/v2/package/Microsoft.Trusted.Signing.Client" -OutFile $nupkg
+          Expand-Archive -Path $nupkg -DestinationPath (Join-Path $signingDir "client") -Force
+          $dlib = Get-ChildItem (Join-Path $signingDir "client") -Recurse -Filter "Azure.CodeSigning.Dlib.dll" |
+            Where-Object { $_.DirectoryName -match 'x64' } | Select-Object -First 1 -ExpandProperty FullName
+          if (-not $dlib) { throw "Azure.CodeSigning.Dlib.dll (x64) not found in NuGet package" }
+
+          $metadata = Join-Path $signingDir "metadata.json"
+          @{
+            Endpoint               = $env:AZURE_SIGNING_ENDPOINT
+            CodeSigningAccountName = $env:AZURE_SIGNING_ACCOUNT
+            CertificateProfileName = $env:AZURE_SIGNING_CERT_PROFILE
+          } | ConvertTo-Json | Set-Content -Path $metadata -Encoding utf8
+
+          foreach ($bin in @(
+            "target\x86_64-pc-windows-msvc\release\betterdrive-app.exe",
+            "target\x86_64-pc-windows-msvc\release\betterdrive.exe"
+          )) {
+            & $signtool sign /v /fd SHA256 /tr http://timestamp.acs.microsoft.com /td SHA256 /dlib $dlib /dmdf $metadata $bin
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+
+          "signtool=$signtool" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "dlib=$dlib" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "metadata=$metadata" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
       - name: Installer
         shell: pwsh
+        env:
+          SIGN_ENABLED: ${{ steps.signing.outputs.enabled }}
+          SIGNTOOL: ${{ steps.sign_tools.outputs.signtool }}
+          SIGN_DLIB: ${{ steps.sign_tools.outputs.dlib }}
+          SIGN_METADATA: ${{ steps.sign_tools.outputs.metadata }}
         run: |
           $version = (cargo metadata --no-deps --format-version 1 | ConvertFrom-Json).packages |
             Where-Object name -eq 'bd-app' | Select-Object -ExpandProperty version
           $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
           if (-not (Test-Path $iscc)) { choco install innosetup --no-progress -y }
-          & $iscc "/DAppVersion=$version" "/DBinDir=..\target\x86_64-pc-windows-msvc\release" windows\installer.iss
+          $isccArgs = @(
+            "/DAppVersion=$version",
+            "/DBinDir=..\target\x86_64-pc-windows-msvc\release"
+          )
+          if ($env:SIGN_ENABLED -eq 'true') {
+            $signCmd = "`$q$($env:SIGNTOOL)`$q sign /v /fd SHA256 /tr http://timestamp.acs.microsoft.com /td SHA256 /dlib `$q$($env:SIGN_DLIB)`$q /dmdf `$q$($env:SIGN_METADATA)`$q `$f"
+            $isccArgs += @("/DSign", "/Sazuresign=$signCmd")
+          }
+          $isccArgs += "windows\installer.iss"
+          & $iscc @isccArgs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Verify signatures
+        if: steps.signing.outputs.enabled == 'true' && github.event_name != 'pull_request'
+        shell: pwsh
+        env:
+          SIGNTOOL: ${{ steps.sign_tools.outputs.signtool }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $artifacts = @(
+            "target\x86_64-pc-windows-msvc\release\betterdrive-app.exe",
+            "target\x86_64-pc-windows-msvc\release\betterdrive.exe"
+          ) + (Get-ChildItem "target\installer\*.exe" | Select-Object -ExpandProperty FullName)
+          if ($artifacts.Count -lt 3) { throw "Expected signed binaries and installer executable" }
+          foreach ($file in $artifacts) {
+            $out = & $env:SIGNTOOL verify /pa /v $file 2>&1
+            $out | Write-Host
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            if (-not (($out -join "`n") -match 'timestamped')) {
+              throw "Missing RFC 3161 timestamp on signed artifact: $file"
+            }
+          }
       - uses: actions/upload-artifact@v4
         with:
           name: BetterDrive-windows-x64-setup
@@ -102,6 +228,9 @@ jobs:
   windows-arm64:
     if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
     runs-on: windows-latest
+    permissions:
+      contents: read
+      id-token: write
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -110,17 +239,143 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: app-arm64
+      - name: Determine signing mode
+        id: signing
+        shell: pwsh
+        env:
+          IS_RELEASE_TAG: ${{ startsWith(github.ref, 'refs/tags/v') }}
+          IS_MANUAL: ${{ github.event_name == 'workflow_dispatch' }}
+          IS_PR: ${{ github.event_name == 'pull_request' }}
+          AZURE_CLIENT_ID: ${{ github.event_name != 'pull_request' && secrets.AZURE_CLIENT_ID || '' }}
+          AZURE_TENANT_ID: ${{ github.event_name != 'pull_request' && secrets.AZURE_TENANT_ID || '' }}
+          AZURE_SUBSCRIPTION_ID: ${{ github.event_name != 'pull_request' && secrets.AZURE_SUBSCRIPTION_ID || '' }}
+          AZURE_SIGNING_ENDPOINT: ${{ github.event_name != 'pull_request' && vars.AZURE_SIGNING_ENDPOINT || '' }}
+          AZURE_SIGNING_ACCOUNT: ${{ github.event_name != 'pull_request' && vars.AZURE_SIGNING_ACCOUNT || '' }}
+          AZURE_SIGNING_CERT_PROFILE: ${{ github.event_name != 'pull_request' && vars.AZURE_SIGNING_CERT_PROFILE || '' }}
+        run: |
+          if ($env:IS_PR -eq 'true') {
+            "enabled=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+            exit 0
+          }
+          if (($env:IS_RELEASE_TAG -ne 'true') -and ($env:IS_MANUAL -ne 'true')) {
+            "enabled=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+            exit 0
+          }
+          $required = @(
+            'AZURE_CLIENT_ID',
+            'AZURE_TENANT_ID',
+            'AZURE_SUBSCRIPTION_ID',
+            'AZURE_SIGNING_ENDPOINT',
+            'AZURE_SIGNING_ACCOUNT',
+            'AZURE_SIGNING_CERT_PROFILE'
+          )
+          $missing = $required | Where-Object { [string]::IsNullOrWhiteSpace((Get-Item "env:$_").Value) }
+          if ($missing.Count -gt 0) {
+            if ($env:IS_RELEASE_TAG -eq 'true') {
+              Write-Error "Release tag builds require Azure Artifact Signing configuration. Missing: $($missing -join ', ')"
+              exit 1
+            }
+            Write-Host "Skipping Azure Artifact Signing on manual dispatch (missing: $($missing -join ', '))"
+            "enabled=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+            exit 0
+          }
+          "enabled=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
       - name: App and command-line tool
+        env:
+          BD_WINDOWS_PUBLISHER_DN: ${{ vars.WINDOWS_SIGNING_PUBLISHER_DN }}
         run: cargo build --release --target aarch64-pc-windows-msvc -p bd-app -p betterdrive
+      - name: Azure login (OIDC)
+        if: steps.signing.outputs.enabled == 'true' && github.event_name != 'pull_request'
+        uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+      - name: Sign binaries (Azure Artifact Signing)
+        id: sign_tools
+        if: steps.signing.outputs.enabled == 'true' && github.event_name != 'pull_request'
+        shell: pwsh
+        env:
+          AZURE_SIGNING_ENDPOINT: ${{ vars.AZURE_SIGNING_ENDPOINT }}
+          AZURE_SIGNING_ACCOUNT: ${{ vars.AZURE_SIGNING_ACCOUNT }}
+          AZURE_SIGNING_CERT_PROFILE: ${{ vars.AZURE_SIGNING_CERT_PROFILE }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $signtool = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\signtool.exe" |
+            Sort-Object FullName -Descending | Select-Object -First 1 -ExpandProperty FullName
+          if (-not $signtool) { throw "signtool.exe not found in Windows SDK" }
+
+          $signingDir = Join-Path $env:RUNNER_TEMP "azure-signing"
+          New-Item -ItemType Directory -Force -Path $signingDir | Out-Null
+          $nupkg = Join-Path $signingDir "Microsoft.Trusted.Signing.Client.zip"
+          Invoke-WebRequest -Uri "https://www.nuget.org/api/v2/package/Microsoft.Trusted.Signing.Client" -OutFile $nupkg
+          Expand-Archive -Path $nupkg -DestinationPath (Join-Path $signingDir "client") -Force
+          $dlib = Get-ChildItem (Join-Path $signingDir "client") -Recurse -Filter "Azure.CodeSigning.Dlib.dll" |
+            Where-Object { $_.DirectoryName -match 'x64' } | Select-Object -First 1 -ExpandProperty FullName
+          if (-not $dlib) { throw "Azure.CodeSigning.Dlib.dll (x64) not found in NuGet package" }
+
+          $metadata = Join-Path $signingDir "metadata.json"
+          @{
+            Endpoint               = $env:AZURE_SIGNING_ENDPOINT
+            CodeSigningAccountName = $env:AZURE_SIGNING_ACCOUNT
+            CertificateProfileName = $env:AZURE_SIGNING_CERT_PROFILE
+          } | ConvertTo-Json | Set-Content -Path $metadata -Encoding utf8
+
+          foreach ($bin in @(
+            "target\aarch64-pc-windows-msvc\release\betterdrive-app.exe",
+            "target\aarch64-pc-windows-msvc\release\betterdrive.exe"
+          )) {
+            & $signtool sign /v /fd SHA256 /tr http://timestamp.acs.microsoft.com /td SHA256 /dlib $dlib /dmdf $metadata $bin
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+
+          "signtool=$signtool" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "dlib=$dlib" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "metadata=$metadata" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
       - name: Installer
         shell: pwsh
+        env:
+          SIGN_ENABLED: ${{ steps.signing.outputs.enabled }}
+          SIGNTOOL: ${{ steps.sign_tools.outputs.signtool }}
+          SIGN_DLIB: ${{ steps.sign_tools.outputs.dlib }}
+          SIGN_METADATA: ${{ steps.sign_tools.outputs.metadata }}
         run: |
           $version = (cargo metadata --no-deps --format-version 1 | ConvertFrom-Json).packages |
             Where-Object name -eq 'bd-app' | Select-Object -ExpandProperty version
           $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
           if (-not (Test-Path $iscc)) { choco install innosetup --no-progress -y }
-          & $iscc "/DAppVersion=$version" "/DBinDir=..\target\aarch64-pc-windows-msvc\release" /DArm64 windows\installer.iss
+          $isccArgs = @(
+            "/DAppVersion=$version",
+            "/DBinDir=..\target\aarch64-pc-windows-msvc\release",
+            "/DArm64"
+          )
+          if ($env:SIGN_ENABLED -eq 'true') {
+            $signCmd = "`$q$($env:SIGNTOOL)`$q sign /v /fd SHA256 /tr http://timestamp.acs.microsoft.com /td SHA256 /dlib `$q$($env:SIGN_DLIB)`$q /dmdf `$q$($env:SIGN_METADATA)`$q `$f"
+            $isccArgs += @("/DSign", "/Sazuresign=$signCmd")
+          }
+          $isccArgs += "windows\installer.iss"
+          & $iscc @isccArgs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Verify signatures
+        if: steps.signing.outputs.enabled == 'true' && github.event_name != 'pull_request'
+        shell: pwsh
+        env:
+          SIGNTOOL: ${{ steps.sign_tools.outputs.signtool }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $artifacts = @(
+            "target\aarch64-pc-windows-msvc\release\betterdrive-app.exe",
+            "target\aarch64-pc-windows-msvc\release\betterdrive.exe"
+          ) + (Get-ChildItem "target\installer\*.exe" | Select-Object -ExpandProperty FullName)
+          if ($artifacts.Count -lt 3) { throw "Expected signed binaries and installer executable" }
+          foreach ($file in $artifacts) {
+            $out = & $env:SIGNTOOL verify /pa /v $file 2>&1
+            $out | Write-Host
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            if (-not (($out -join "`n") -match 'timestamped')) {
+              throw "Missing RFC 3161 timestamp on signed artifact: $file"
+            }
+          }
       # The runners are Intel/AMD: the test of the folder is built for ARM
       # here and run on a Windows on ARM computer (BD_TEST_DIR=<folder>).
       - name: Folder test for Windows on ARM

@@ -22,6 +22,7 @@ mod state;
 pub(crate) mod telemetry;
 pub(crate) mod theme;
 pub(crate) mod ui;
+pub(crate) mod update_verify;
 mod view;
 #[cfg(windows)]
 mod windows;
