@@ -155,6 +155,26 @@ pub fn token_path(data_dir: &Path) -> PathBuf {
     data_dir.join("token.json")
 }
 
+/// Returns `true` if `data_dir` is a SharePoint library or is an account profile
+/// that owns at least one SharePoint library (sharing its `token.json`).
+pub fn needs_sharepoint_scopes(data_dir: &Path) -> bool {
+    if load(data_dir).is_some() {
+        return true;
+    }
+    let shared = profiles::shared_dir(data_dir);
+    let own_token = data_dir.join("token.json");
+    let own_num = profiles::number(data_dir);
+    profiles::all(&shared).into_iter().any(|dir| {
+        if dir == data_dir {
+            return false;
+        }
+        let Some(lib) = load(&dir) else {
+            return false;
+        };
+        lib.account_profile == Some(own_num) || token_path(&dir) == own_token
+    })
+}
+
 /// The data folder that already serves this library, if one does.
 pub fn find(root: &Path, list_id: &str) -> Option<PathBuf> {
     profiles::all(root)
@@ -194,6 +214,31 @@ pub fn create(root: &Path, account_dir: &Path, library: &Library) -> Result<Path
             Err(e)
         }
     }
+}
+
+/// Fetches the total remote item count (`ItemCount`, matching SharePoint Site Contents)
+/// in a single O(1) SharePoint REST call so initial and full enumerations display
+/// real determinate progress instead of an indeterminate marquee.
+///
+/// Best-effort: returns `None` for Personal OneDrive or when SharePoint REST
+/// `AllSites.Read` has not been consented.
+pub async fn fetch_remote_item_count(data_dir: &Path, auth: &Arc<Authenticator>) -> Option<u64> {
+    if let Some(lib) = load(data_dir) {
+        let scope = sharepoint_scope_for_url(&lib.web_url)?;
+        let tokens = Arc::new(ScopedToken::new(auth.clone(), scope));
+        let client = SharePointClient::new(tokens, &lib.web_url, &lib.list_id).ok()?;
+        return client.item_count().await.ok().filter(|&n| n > 0);
+    }
+    let web_url = std::fs::read(data_dir.join(crate::ACCOUNT_FILE))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+        .and_then(|v| v["webUrl"].as_str().map(str::to_owned))?;
+    let scope = sharepoint_scope_for_url(&web_url)?;
+    let tokens = Arc::new(ScopedToken::new(auth.clone(), scope));
+    SharePointClient::item_count_for_drive_url(tokens, &web_url)
+        .await
+        .ok()
+        .filter(|&n| n > 0)
 }
 
 /// Minimum interval (seconds) between routine SharePoint REST permission full sweeps
@@ -912,6 +957,10 @@ mod tests {
         assert_eq!(load(&dir), Some(expected));
         assert_eq!(token_path(&dir), root.join("token.json"));
         assert!(!dir.join("token.json").exists(), "library shares parent token.json");
+        assert!(needs_sharepoint_scopes(&dir));
+        assert!(needs_sharepoint_scopes(root));
+        let other = profiles::add(root).unwrap();
+        assert!(!needs_sharepoint_scopes(&other));
         assert!(load(root).is_none());
         assert_eq!(find(root, &library.list_id), Some(dir.clone()));
         let store = Store::open(&dir.join("state.db")).unwrap();

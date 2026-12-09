@@ -3,6 +3,29 @@
 What changed in each version of BetterDrive. The release notes on GitHub are
 taken from this file.
 
+## [0.3.31]
+
+### Added
+- **Real determinate progress bar during initial & full SharePoint/OneDrive syncs**:
+  - Fetches the library’s exact `ItemCount` (matching SharePoint Online’s Site Contents count) in a single O(1) metadata request at the start of initial and full enumerations (for SharePoint document libraries and OneDrive for Business).
+  - Displays live `done / total · %` and a real filled progress bar across the Overview Hero card, Sidebar space card, and Activity tab (preserving cumulative progress when resuming an interrupted initial scan, and using the previous item count during `410 Gone` full re-syncs).
+  - Shows SharePoint-specific reading labels (`Reading SharePoint` / `Lecture de SharePoint`) for SharePoint libraries.
+
+## [0.3.30]
+
+### Added
+- **Desktop notifications for first sync & account reconnect**:
+  - Shows a localized desktop notification when the first sync of a OneDrive or SharePoint library completes, including the synced item count and file manager.
+  - Shows a localized desktop notification when clicking **Reconnect** / **Se reconnecter**, naming the exact Microsoft account email to select in the browser.
+
+### Fixed
+- **Recurring "Sign-in expired" / "Connexion expirée" on SharePoint libraries**:
+  - Always passes explicit Microsoft Graph scopes when refreshing tokens (filtering out secondary SharePoint REST resource scopes such as `https://<tenant>.sharepoint.com/AllSites.Read` and always keeping `offline_access`), preventing Entra ID from returning a SharePoint-audience token after SharePoint REST token rotation.
+  - Automatically rejects and self-heals cached `token.json` entries previously polluted by a SharePoint REST scope, and adds brief retry handling for transient Windows file-sharing locks during token reads/renames.
+- **SharePoint library reconnect loop ("already added on this computer")**:
+  - Skips the duplicate-account check when re-authenticating a SharePoint library (which intentionally shares its Microsoft account with its owning OneDrive profile), stopping the false *"already added on this computer"* error and preventing `state.db` from being wiped.
+  - Preserves `Files.ReadWrite.All` and `Sites.ReadWrite.All` scopes when re-signing in on a SharePoint library or any work account owning SharePoint libraries, auto-heals libraries whose `state.db` was previously cleared, and propagates successful re-sign-in across sibling spaces sharing `token.json`.
+
 ## [0.3.29]
 
 ### Fixed

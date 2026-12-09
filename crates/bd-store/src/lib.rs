@@ -195,6 +195,19 @@ impl Store {
         )?)
     }
 
+    /// True once at least one full enumeration has finished (`delta_link` is set).
+    pub fn has_completed_initial_sync(&self, drive_id: i64) -> Result<bool> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT delta_link IS NOT NULL FROM drives WHERE drive_id = ?1",
+                [drive_id],
+                |r| r.get::<_, bool>(0),
+            )
+            .optional()?
+            .unwrap_or(false))
+    }
+
     /// Link to use for the next delta request: resume an interrupted enumeration
     /// first, otherwise the last `deltaLink`, otherwise `None` (start from scratch).
     pub fn next_delta_request(&self, drive_id: i64) -> Result<Option<String>> {
