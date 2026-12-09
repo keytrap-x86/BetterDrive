@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -29,6 +30,82 @@ const MAX_ATTEMPTS: u32 = 8;
 const MAX_BACKOFF: Duration = Duration::from_secs(300);
 /// Cap concurrent Graph HTTP requests so bulk folder operations never flood Microsoft Graph.
 const MAX_CONCURRENT_REQUESTS: usize = 6;
+/// Conservative TTL for cached pre-authenticated download URLs (Microsoft Graph URLs live ~1 hour).
+const DOWNLOAD_URL_TTL: Duration = Duration::from_secs(15 * 60);
+/// Upper bound on cached pre-authenticated download URLs per client.
+const DOWNLOAD_URL_CACHE_CAPACITY: usize = 256;
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct DownloadUrlKey {
+    item_id: String,
+    if_match: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+struct CachedDownloadUrl {
+    url: String,
+    expires_at: tokio::time::Instant,
+    seq: u64,
+}
+
+#[derive(Default)]
+struct DownloadUrlCache {
+    entries: HashMap<DownloadUrlKey, CachedDownloadUrl>,
+    next_seq: u64,
+}
+
+impl DownloadUrlCache {
+    fn get(&mut self, key: &DownloadUrlKey, now: tokio::time::Instant) -> Option<String> {
+        let expired = self.entries.get(key).is_some_and(|entry| entry.expires_at <= now);
+        if expired {
+            self.entries.remove(key);
+            return None;
+        }
+        self.entries.get(key).map(|entry| entry.url.clone())
+    }
+
+    fn insert(&mut self, key: DownloadUrlKey, url: String, ttl: Duration, now: tokio::time::Instant) {
+        if ttl.is_zero() {
+            self.entries.remove(&key);
+            return;
+        }
+        if !self.entries.contains_key(&key) && self.entries.len() >= DOWNLOAD_URL_CACHE_CAPACITY {
+            self.entries.retain(|_, entry| entry.expires_at > now);
+            while self.entries.len() >= DOWNLOAD_URL_CACHE_CAPACITY {
+                if let Some(oldest_key) = self
+                    .entries
+                    .iter()
+                    .min_by_key(|(_, entry)| entry.seq)
+                    .map(|(k, _)| k.clone())
+                {
+                    self.entries.remove(&oldest_key);
+                } else {
+                    break;
+                }
+            }
+        }
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.wrapping_add(1);
+        self.entries.insert(
+            key,
+            CachedDownloadUrl {
+                url,
+                expires_at: now + ttl,
+                seq,
+            },
+        );
+    }
+
+    fn remove(&mut self, key: &DownloadUrlKey) {
+        self.entries.remove(key);
+    }
+
+    fn remove_if_url(&mut self, key: &DownloadUrlKey, url: &str) {
+        if self.entries.get(key).is_some_and(|entry| entry.url == url) {
+            self.entries.remove(key);
+        }
+    }
+}
 
 const DELTA_SELECT: &str =
     "id,name,size,eTag,cTag,lastModifiedDateTime,parentReference,folder,file,package,deleted,root,shared,publication";
@@ -80,6 +157,10 @@ pub struct GraphClient {
     limiter: Arc<tokio::sync::Semaphore>,
     /// Shared Retry-After deadline so one 429/503 pauses all queued requests together.
     throttle_until: Arc<std::sync::Mutex<Option<tokio::time::Instant>>>,
+    /// Shared cache of pre-authenticated CDN download URLs keyed by `(item_id, if_match)`.
+    download_urls: Arc<std::sync::Mutex<DownloadUrlCache>>,
+    /// TTL for cached pre-authenticated download URLs.
+    download_url_ttl: Duration,
 }
 
 impl GraphClient {
@@ -105,12 +186,15 @@ impl GraphClient {
             delta_top: Some(1000),
             limiter: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_REQUESTS)),
             throttle_until: Arc::new(std::sync::Mutex::new(None)),
+            download_urls: Arc::new(std::sync::Mutex::new(DownloadUrlCache::default())),
+            download_url_ttl: DOWNLOAD_URL_TTL,
         })
     }
 
     /// Targets a specific drive (SharePoint library) instead of `/me/drive`.
     pub fn for_drive(mut self, drive_id: impl Into<String>) -> Self {
         self.drive_id = Some(drive_id.into());
+        self.download_urls = Arc::new(std::sync::Mutex::new(DownloadUrlCache::default()));
         self
     }
 
@@ -127,6 +211,12 @@ impl GraphClient {
     pub fn with_upload_limits(mut self, simple_upload_max: u64, chunk_size: usize) -> Self {
         self.simple_upload_max = simple_upload_max;
         self.chunk_size = chunk_size.max(1);
+        self
+    }
+
+    /// Overrides the TTL of cached pre-authenticated download URLs (for tests).
+    pub fn with_download_url_ttl(mut self, ttl: Duration) -> Self {
+        self.download_url_ttl = ttl;
         self
     }
 
@@ -358,6 +448,77 @@ impl GraphClient {
         self.download_range_matching(id, offset, len, None).await
     }
 
+    fn build_range_request(&self, url: &str, range: &str, if_match: Option<&str>) -> reqwest::RequestBuilder {
+        let req = self.http.get(url).header(header::RANGE, range);
+        match if_match {
+            Some(etag) => req.header(header::IF_MATCH, etag),
+            None => req,
+        }
+    }
+
+    fn cached_download_url(&self, key: &DownloadUrlKey) -> Option<String> {
+        self.download_urls
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(key, tokio::time::Instant::now())
+    }
+
+    fn cache_download_url(&self, key: &DownloadUrlKey, final_url: &str) {
+        if !same_origin(&self.base, final_url) {
+            self.download_urls.lock().unwrap_or_else(|p| p.into_inner()).insert(
+                key.clone(),
+                final_url.to_owned(),
+                self.download_url_ttl,
+                tokio::time::Instant::now(),
+            );
+        }
+    }
+
+    fn evict_download_url(&self, key: &DownloadUrlKey) {
+        self.download_urls
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(key);
+    }
+
+    fn evict_download_url_if_matches(&self, key: &DownloadUrlKey, url: &str) {
+        self.download_urls
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove_if_url(key, url);
+    }
+
+    async fn fetch_range_response(
+        &self,
+        cache_key: &DownloadUrlKey,
+        content_url: &str,
+        range: &str,
+        if_match: Option<&str>,
+    ) -> Result<reqwest::Response> {
+        if let Some(cached_url) = self.cached_download_url(cache_key) {
+            // Never attach the Graph Bearer token to a cached pre-authenticated CDN URL.
+            match self
+                .send(false, || self.build_range_request(&cached_url, range, if_match))
+                .await
+            {
+                Ok(resp) => return Ok(resp),
+                Err(GraphError::PreconditionFailed) => {
+                    self.evict_download_url(cache_key);
+                    return Err(GraphError::PreconditionFailed);
+                }
+                Err(e) if is_stale_download_url_error(&e) => {
+                    self.evict_download_url_if_matches(cache_key, &cached_url);
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        let resp = self
+            .send(true, || self.build_range_request(content_url, range, if_match))
+            .await?;
+        self.cache_download_url(cache_key, resp.url().as_str());
+        Ok(resp)
+    }
+
     /// Like [`download_range`], additionally checking `If-Match` when an eTag is known
     /// so cross-version range splicing returns `PreconditionFailed`.
     pub async fn download_range_matching(
@@ -370,19 +531,18 @@ impl GraphClient {
         if len == 0 {
             return Ok(Vec::new());
         }
-        let url = format!("{}/content", self.item_url(id));
+        let if_match = if_match.filter(|etag| !etag.is_empty());
+        let cache_key = DownloadUrlKey {
+            item_id: id.to_owned(),
+            if_match: if_match.map(str::to_owned),
+        };
+        let content_url = format!("{}/content", self.item_url(id));
         let end = offset.saturating_add(len - 1);
         let range = format!("bytes={offset}-{end}");
         let mut backoff = Duration::from_secs(2);
         for attempt in 1..=MAX_ATTEMPTS {
             let mut resp = self
-                .send(true, || {
-                    let req = self.http.get(&url).header(header::RANGE, &range);
-                    match if_match {
-                        Some(etag) if !etag.is_empty() => req.header(header::IF_MATCH, etag),
-                        _ => req,
-                    }
-                })
+                .fetch_range_response(&cache_key, &content_url, &range, if_match)
                 .await?;
             if resp.status() == StatusCode::OK {
                 // Prevent O(N^2) re-downloads when a server ignores Range on large offsets.
@@ -744,6 +904,18 @@ fn jittered(base: Duration) -> Duration {
     Duration::from_millis((base.as_millis() as u64).saturating_mul(pct) / 100).max(Duration::from_millis(200))
 }
 
+/// Whether a cached pre-authenticated download URL error (401/403/404/410)
+/// indicates the cached URL is stale and should be refreshed via Graph `/content`.
+fn is_stale_download_url_error(err: &GraphError) -> bool {
+    matches!(
+        err,
+        GraphError::Status { status: 401, .. }
+            | GraphError::AccessDenied(_)
+            | GraphError::NotFound
+            | GraphError::DeltaTokenExpired
+    )
+}
+
 /// Ensures a delta continuation URL points to the same origin as `base` before
 /// attaching the user's Bearer token.
 fn same_origin(base: &str, candidate: &str) -> bool {
@@ -1015,5 +1187,79 @@ mod tests {
     fn item_web_actions_errors_without_web_url() {
         let v = serde_json::json!({ "id": "ABC123" });
         assert!(parse_item_web_actions(&v).is_err());
+    }
+
+    #[test]
+    fn download_url_cache_evicts_expired_then_oldest_at_capacity() {
+        let mut cache = DownloadUrlCache::default();
+        let t0 = tokio::time::Instant::now();
+        let key = |i: usize| DownloadUrlKey {
+            item_id: format!("item-{i}"),
+            if_match: None,
+        };
+
+        for i in 0..DOWNLOAD_URL_CACHE_CAPACITY {
+            cache.insert(key(i), format!("https://cdn.example/{i}"), Duration::from_secs(60), t0);
+        }
+        assert_eq!(cache.entries.len(), DOWNLOAD_URL_CACHE_CAPACITY);
+
+        // Updating an existing key at capacity does not evict other entries.
+        cache.insert(key(0), "https://cdn.example/0-new".into(), Duration::from_secs(60), t0);
+        assert_eq!(cache.entries.len(), DOWNLOAD_URL_CACHE_CAPACITY);
+        assert_eq!(cache.get(&key(0), t0).as_deref(), Some("https://cdn.example/0-new"));
+        assert_eq!(cache.get(&key(1), t0).as_deref(), Some("https://cdn.example/1"));
+
+        // Inserting a new key at capacity evicts the oldest entry (item-1, since item-0 was updated).
+        cache.insert(
+            key(DOWNLOAD_URL_CACHE_CAPACITY),
+            "https://cdn.example/overflow".into(),
+            Duration::from_secs(60),
+            t0,
+        );
+        assert_eq!(cache.entries.len(), DOWNLOAD_URL_CACHE_CAPACITY);
+        assert_eq!(cache.get(&key(1), t0), None);
+        assert_eq!(
+            cache.get(&key(DOWNLOAD_URL_CACHE_CAPACITY), t0).as_deref(),
+            Some("https://cdn.example/overflow")
+        );
+
+        // Expired entries are evicted before live oldest entries when at capacity.
+        let t_later = t0 + Duration::from_secs(30);
+        cache.insert(
+            key(2),
+            "https://cdn.example/2-short".into(),
+            Duration::from_secs(5),
+            t_later,
+        );
+        let t_after_short = t_later + Duration::from_secs(10);
+        cache.insert(
+            key(DOWNLOAD_URL_CACHE_CAPACITY + 1),
+            "https://cdn.example/fresh".into(),
+            Duration::from_secs(60),
+            t_after_short,
+        );
+        assert_eq!(cache.entries.len(), DOWNLOAD_URL_CACHE_CAPACITY);
+        assert_eq!(cache.get(&key(2), t_after_short), None);
+        assert_eq!(
+            cache.get(&key(3), t_after_short).as_deref(),
+            Some("https://cdn.example/3")
+        );
+    }
+
+    #[test]
+    fn download_url_cache_expires_entries_after_ttl() {
+        let mut cache = DownloadUrlCache::default();
+        let t0 = tokio::time::Instant::now();
+        let key = DownloadUrlKey {
+            item_id: "A".into(),
+            if_match: Some("e1".into()),
+        };
+        cache.insert(key.clone(), "https://cdn.example/a".into(), Duration::from_secs(10), t0);
+        assert_eq!(
+            cache.get(&key, t0 + Duration::from_secs(9)).as_deref(),
+            Some("https://cdn.example/a")
+        );
+        assert_eq!(cache.get(&key, t0 + Duration::from_secs(10)), None);
+        assert!(cache.entries.is_empty());
     }
 }

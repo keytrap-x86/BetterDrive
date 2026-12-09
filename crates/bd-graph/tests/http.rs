@@ -2,12 +2,13 @@
 //! sent (paths, headers, chunks) and how responses are mapped.
 
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use bd_auth::StaticToken;
 use bd_graph::{DeltaSource, GraphClient, GraphError, RemoteDrive};
 use bd_model::RemoteChange;
 use wiremock::matchers::{body_bytes, body_json, header, method, path, query_param};
-use wiremock::{Mock, MockServer, ResponseTemplate};
+use wiremock::{Match, Mock, MockServer, Request, Respond, ResponseTemplate};
 
 fn client(server: &MockServer) -> GraphClient {
     GraphClient::with_base(Arc::new(StaticToken("jeton".into())), &server.uri()).unwrap()
@@ -462,4 +463,405 @@ async fn empty_file_uploads_send_explicit_content_length() {
     assert_eq!(created.id, "E1");
     let replaced = c.upload_replace("E1", "e1", &empty).await.unwrap();
     assert_eq!(replaced.etag.as_deref(), Some("e2"));
+}
+
+struct RangeResponder {
+    data: Vec<u8>,
+    delay: Duration,
+}
+
+impl Respond for RangeResponder {
+    fn respond(&self, request: &Request) -> ResponseTemplate {
+        let range = request
+            .headers
+            .get("range")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.strip_prefix("bytes="))
+            .and_then(|s| s.split_once('-'))
+            .and_then(|(a, b)| Some((a.parse::<usize>().ok()?, b.parse::<usize>().ok()?)));
+        let Some((start, end)) = range else {
+            return ResponseTemplate::new(400);
+        };
+        let end_exclusive = (end + 1).min(self.data.len());
+        let slice = self.data.get(start..end_exclusive).unwrap_or_default().to_vec();
+        let mut resp = ResponseTemplate::new(206).set_body_bytes(slice);
+        if !self.delay.is_zero() {
+            resp = resp.set_delay(self.delay);
+        }
+        resp
+    }
+}
+
+#[tokio::test]
+async fn ranged_download_caches_redirected_cdn_url_without_leaking_token() {
+    let graph = MockServer::start().await;
+    let cdn = MockServer::start().await;
+    let payload: Vec<u8> = (0..100u8).collect();
+    let cdn_url = format!("{}/blob?sig=preauth", cdn.uri());
+
+    Mock::given(method("GET"))
+        .and(path("/me/drive/items/ITEM1/content"))
+        .and(header("authorization", "Bearer jeton"))
+        .and(header("if-match", "\"e1\""))
+        .respond_with(ResponseTemplate::new(302).insert_header("Location", cdn_url))
+        .expect(1)
+        .mount(&graph)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/blob"))
+        .and(query_param("sig", "preauth"))
+        .and(header("if-match", "\"e1\""))
+        .respond_with(RangeResponder {
+            data: payload.clone(),
+            delay: Duration::ZERO,
+        })
+        .expect(10)
+        .mount(&cdn)
+        .await;
+
+    let c = client(&graph);
+    let c_clone = c.clone();
+    for i in 0..10u64 {
+        let active = if i < 5 { &c } else { &c_clone };
+        let chunk = active
+            .download_range_matching("ITEM1", i * 10, 10, Some("\"e1\""))
+            .await
+            .unwrap();
+        assert_eq!(chunk, payload[(i * 10) as usize..((i + 1) * 10) as usize]);
+    }
+
+    let graph_reqs = graph.received_requests().await.unwrap();
+    let cdn_reqs = cdn.received_requests().await.unwrap();
+    assert_eq!(graph_reqs.len(), 1);
+    assert_eq!(cdn_reqs.len(), 10);
+    assert!(
+        cdn_reqs.iter().all(|r| !r.headers.contains_key("authorization")),
+        "Bearer token must never be sent to cached CDN URLs"
+    );
+}
+
+async fn assert_stale_cdn_status_evicts_and_refreshes(stale_status: u16) {
+    let graph = MockServer::start().await;
+    let cdn = MockServer::start().await;
+    let payload: Vec<u8> = b"0123456789abcdef".to_vec();
+
+    // First redirect points to /blob-v1, second redirect points to /blob-v2.
+    Mock::given(method("GET"))
+        .and(path("/me/drive/items/STALE/content"))
+        .and(header("authorization", "Bearer jeton"))
+        .respond_with(ResponseTemplate::new(302).insert_header("Location", format!("{}/blob-v1", cdn.uri())))
+        .up_to_n_times(1)
+        .expect(1)
+        .mount(&graph)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/me/drive/items/STALE/content"))
+        .and(header("authorization", "Bearer jeton"))
+        .respond_with(ResponseTemplate::new(302).insert_header("Location", format!("{}/blob-v2", cdn.uri())))
+        .expect(1)
+        .mount(&graph)
+        .await;
+
+    // /blob-v1 succeeds once, then fails with the stale status (401/403/404/410).
+    Mock::given(method("GET"))
+        .and(path("/blob-v1"))
+        .respond_with(RangeResponder {
+            data: payload.clone(),
+            delay: Duration::ZERO,
+        })
+        .up_to_n_times(1)
+        .expect(1)
+        .mount(&cdn)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/blob-v1"))
+        .respond_with(ResponseTemplate::new(stale_status))
+        .expect(1)
+        .mount(&cdn)
+        .await;
+
+    // /blob-v2 serves the refreshed fallback request and subsequent cached hits.
+    Mock::given(method("GET"))
+        .and(path("/blob-v2"))
+        .respond_with(RangeResponder {
+            data: payload.clone(),
+            delay: Duration::ZERO,
+        })
+        .expect(2)
+        .mount(&cdn)
+        .await;
+
+    let c = client(&graph);
+    assert_eq!(c.download_range("STALE", 0, 4).await.unwrap(), b"0123");
+    assert_eq!(c.download_range("STALE", 4, 4).await.unwrap(), b"4567");
+    assert_eq!(c.download_range("STALE", 8, 4).await.unwrap(), b"89ab");
+
+    let cdn_reqs = cdn.received_requests().await.unwrap();
+    assert!(
+        cdn_reqs.iter().all(|r| !r.headers.contains_key("authorization")),
+        "Bearer token leaked to CDN on status {stale_status}"
+    );
+}
+
+#[tokio::test]
+async fn cached_download_url_stale_statuses_evict_and_fallback_to_graph() {
+    for status in [401, 403, 404, 410] {
+        assert_stale_cdn_status_evicts_and_refreshes(status).await;
+    }
+}
+
+#[tokio::test]
+async fn cached_download_url_412_evicts_and_returns_precondition_failed_without_fallback() {
+    let graph = MockServer::start().await;
+    let cdn = MockServer::start().await;
+    let payload: Vec<u8> = b"abcdefghij".to_vec();
+
+    Mock::given(method("GET"))
+        .and(path("/me/drive/items/ETAG/content"))
+        .and(header("authorization", "Bearer jeton"))
+        .and(header("if-match", "\"v1\""))
+        .respond_with(ResponseTemplate::new(302).insert_header("Location", format!("{}/blob", cdn.uri())))
+        .expect(2)
+        .mount(&graph)
+        .await;
+
+    // First CDN request succeeds, second returns 412, third (after cache eviction + Graph miss) also returns 412.
+    Mock::given(method("GET"))
+        .and(path("/blob"))
+        .and(header("if-match", "\"v1\""))
+        .respond_with(RangeResponder {
+            data: payload,
+            delay: Duration::ZERO,
+        })
+        .up_to_n_times(1)
+        .expect(1)
+        .mount(&cdn)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/blob"))
+        .and(header("if-match", "\"v1\""))
+        .respond_with(ResponseTemplate::new(412))
+        .expect(2)
+        .mount(&cdn)
+        .await;
+
+    let c = client(&graph);
+    assert_eq!(
+        c.download_range_matching("ETAG", 0, 5, Some("\"v1\"")).await.unwrap(),
+        b"abcde"
+    );
+    assert_eq!(graph.received_requests().await.unwrap().len(), 1);
+
+    // Cache hit gets 412: must NOT fall back to Graph, must return PreconditionFailed, and must evict the entry.
+    let err = c
+        .download_range_matching("ETAG", 5, 5, Some("\"v1\""))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, GraphError::PreconditionFailed));
+    assert_eq!(
+        graph.received_requests().await.unwrap().len(),
+        1,
+        "412 on cached URL must not fall back to Graph"
+    );
+
+    // Subsequent call must miss the cache and hit Graph again (confirming eviction).
+    let err2 = c
+        .download_range_matching("ETAG", 5, 5, Some("\"v1\""))
+        .await
+        .unwrap_err();
+    assert!(matches!(err2, GraphError::PreconditionFailed));
+    assert_eq!(graph.received_requests().await.unwrap().len(), 2);
+}
+
+struct NoHeader(&'static str);
+
+impl Match for NoHeader {
+    fn matches(&self, request: &Request) -> bool {
+        !request.headers.contains_key(self.0)
+    }
+}
+
+#[tokio::test]
+async fn cached_download_url_isolates_etags_and_respects_ttl() {
+    let graph = MockServer::start().await;
+    let cdn = MockServer::start().await;
+
+    // Distinct If-Match values resolve and cache separate CDN URLs.
+    Mock::given(method("GET"))
+        .and(path("/me/drive/items/VER/content"))
+        .and(header("if-match", "\"v1\""))
+        .respond_with(ResponseTemplate::new(302).insert_header("Location", format!("{}/v1", cdn.uri())))
+        .expect(1)
+        .mount(&graph)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/me/drive/items/VER/content"))
+        .and(header("if-match", "\"v2\""))
+        .respond_with(ResponseTemplate::new(302).insert_header("Location", format!("{}/v2", cdn.uri())))
+        .expect(1)
+        .mount(&graph)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/me/drive/items/VER/content"))
+        .and(NoHeader("if-match"))
+        .respond_with(ResponseTemplate::new(302).insert_header("Location", format!("{}/none", cdn.uri())))
+        .expect(1)
+        .mount(&graph)
+        .await;
+
+    for (p, body) in [
+        ("/v1", b"aaaaa".to_vec()),
+        ("/v2", b"bbbbb".to_vec()),
+        ("/none", b"ccccc".to_vec()),
+    ] {
+        Mock::given(method("GET"))
+            .and(path(p))
+            .respond_with(RangeResponder {
+                data: body,
+                delay: Duration::ZERO,
+            })
+            .expect(2)
+            .mount(&cdn)
+            .await;
+    }
+
+    let c = client(&graph);
+    assert_eq!(
+        c.download_range_matching("VER", 0, 5, Some("\"v1\"")).await.unwrap(),
+        b"aaaaa"
+    );
+    assert_eq!(
+        c.download_range_matching("VER", 0, 5, Some("\"v2\"")).await.unwrap(),
+        b"bbbbb"
+    );
+    assert_eq!(c.download_range_matching("VER", 0, 5, None).await.unwrap(), b"ccccc");
+    // Second pass reuses each eTag's own cached URL without hitting Graph again.
+    assert_eq!(
+        c.download_range_matching("VER", 0, 5, Some("\"v1\"")).await.unwrap(),
+        b"aaaaa"
+    );
+    assert_eq!(
+        c.download_range_matching("VER", 0, 5, Some("\"v2\"")).await.unwrap(),
+        b"bbbbb"
+    );
+    assert_eq!(c.download_range_matching("VER", 0, 5, None).await.unwrap(), b"ccccc");
+
+    // Expired TTL entries must not be reused.
+    let ttl_graph = MockServer::start().await;
+    let ttl_cdn = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/me/drive/items/TTL/content"))
+        .respond_with(ResponseTemplate::new(302).insert_header("Location", format!("{}/old", ttl_cdn.uri())))
+        .up_to_n_times(1)
+        .expect(1)
+        .mount(&ttl_graph)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/me/drive/items/TTL/content"))
+        .respond_with(ResponseTemplate::new(302).insert_header("Location", format!("{}/fresh", ttl_cdn.uri())))
+        .expect(1)
+        .mount(&ttl_graph)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/old"))
+        .respond_with(RangeResponder {
+            data: b"old!!".to_vec(),
+            delay: Duration::ZERO,
+        })
+        .expect(2)
+        .mount(&ttl_cdn)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/fresh"))
+        .respond_with(RangeResponder {
+            data: b"fresh".to_vec(),
+            delay: Duration::ZERO,
+        })
+        .expect(1)
+        .mount(&ttl_cdn)
+        .await;
+
+    let short_ttl_client = client(&ttl_graph).with_download_url_ttl(Duration::from_millis(60));
+    assert_eq!(short_ttl_client.download_range("TTL", 0, 5).await.unwrap(), b"old!!");
+    assert_eq!(short_ttl_client.download_range("TTL", 0, 5).await.unwrap(), b"old!!");
+    tokio::time::sleep(Duration::from_millis(90)).await;
+    assert_eq!(short_ttl_client.download_range("TTL", 0, 5).await.unwrap(), b"fresh");
+}
+
+async fn run_100_chunk_benchmark(ttl: Option<Duration>, delay: Duration) -> (usize, usize, Duration) {
+    let graph = MockServer::start().await;
+    let cdn = MockServer::start().await;
+    let chunk_len = 64usize;
+    let chunks = 100usize;
+    let payload: Vec<u8> = (0..(chunk_len * chunks)).map(|i| (i % 251) as u8).collect();
+    let cdn_url = format!("{}/blob?sig=bench", cdn.uri());
+
+    let mut redirect = ResponseTemplate::new(302).insert_header("Location", cdn_url);
+    if !delay.is_zero() {
+        redirect = redirect.set_delay(delay);
+    }
+    Mock::given(method("GET"))
+        .and(path("/me/drive/items/BENCH/content"))
+        .and(header("authorization", "Bearer jeton"))
+        .respond_with(redirect)
+        .mount(&graph)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/blob"))
+        .and(query_param("sig", "bench"))
+        .respond_with(RangeResponder {
+            data: payload.clone(),
+            delay,
+        })
+        .mount(&cdn)
+        .await;
+
+    let c = match ttl {
+        Some(t) => client(&graph).with_download_url_ttl(t),
+        None => client(&graph),
+    };
+
+    let started = Instant::now();
+    for i in 0..chunks {
+        let offset = (i * chunk_len) as u64;
+        let bytes = c
+            .download_range_matching("BENCH", offset, chunk_len as u64, Some("\"bench-v1\""))
+            .await
+            .unwrap();
+        assert_eq!(bytes, payload[i * chunk_len..(i + 1) * chunk_len]);
+    }
+    let elapsed = started.elapsed();
+
+    let graph_reqs = graph.received_requests().await.unwrap().len();
+    let cdn_reqs = cdn.received_requests().await.unwrap();
+    assert!(cdn_reqs.iter().all(|r| !r.headers.contains_key("authorization")));
+    (graph_reqs, cdn_reqs.len(), elapsed)
+}
+
+#[tokio::test]
+async fn benchmark_100_sequential_ranged_reads_before_and_after_caching() {
+    let delay = Duration::from_millis(10);
+    let (uncached_graph, uncached_cdn, uncached_elapsed) = run_100_chunk_benchmark(Some(Duration::ZERO), delay).await;
+    let (cached_graph, cached_cdn, cached_elapsed) = run_100_chunk_benchmark(None, delay).await;
+
+    eprintln!(
+        "100-chunk benchmark (10 ms server delay): uncached={} graph + {} cdn ({} total) in {:.1} ms; cached={} graph + {} cdn ({} total) in {:.1} ms",
+        uncached_graph,
+        uncached_cdn,
+        uncached_graph + uncached_cdn,
+        uncached_elapsed.as_secs_f64() * 1000.0,
+        cached_graph,
+        cached_cdn,
+        cached_graph + cached_cdn,
+        cached_elapsed.as_secs_f64() * 1000.0,
+    );
+
+    assert_eq!(uncached_graph, 100);
+    assert_eq!(uncached_cdn, 100);
+    assert_eq!(cached_graph, 1);
+    assert_eq!(cached_cdn, 100);
+    assert!(
+        cached_elapsed < uncached_elapsed,
+        "cached download ({cached_elapsed:?}) should be faster than uncached ({uncached_elapsed:?})"
+    );
 }
