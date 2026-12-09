@@ -1,0 +1,61 @@
+<?xml version="1.0" encoding="utf-8"?>
+<policyDefinitionResources xmlns:xsd="http://www.w3.org/2001/XMLSchema"
+                           xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+                           revision="1.0"
+                           schemaVersion="1.0"
+                           xmlns="http://schemas.microsoft.com/GroupPolicy/2006/07/PolicyDefinitions">
+  <displayName>Stratégies d'entreprise BetterDrive</displayName>
+  <description>Configure le locataire Microsoft Entra ID, l'identifiant d'application et les points de terminaison cloud souverains de BetterDrive.</description>
+  <resources>
+    <stringTable>
+      <string id="BetterDrive">BetterDrive</string>
+      <string id="BetterDrive_Explain">Paramètres de configuration d'entreprise pour BetterDrive.</string>
+      <string id="Authentication">Authentification et points de terminaison cloud</string>
+      <string id="Authentication_Explain">Contrôle le locataire Microsoft Entra ID, l'identifiant d'application et les points de terminaison Microsoft Graph. Les stratégies ordinateur (HKLM) priment sur les stratégies utilisateur (HKCU), les variables d'environnement et les valeurs par défaut.</string>
+
+      <string id="ClientId">ID d'application (client) Microsoft Entra ID</string>
+      <string id="ClientId_Explain">Spécifie l'ID d'application (client) public Microsoft Entra ID utilisé par BetterDrive pour la connexion OAuth 2.0 PKCE et par code d'appareil.</string>
+
+      <string id="TenantId">ID de locataire Microsoft Entra ID</string>
+      <string id="TenantId_Explain">Restreint la connexion à un GUID ou domaine vérifié Microsoft Entra ID spécifique (par exemple contoso.onmicrosoft.com), ou utilise organizations/common.</string>
+
+      <string id="Cloud">Environnement cloud Microsoft</string>
+      <string id="Cloud_Explain">Sélectionne le préréglage cloud Microsoft (Commercial, US Government GCC High, US Government DoD ou Chine 21Vianet) pour OAuth et Microsoft Graph.</string>
+      <string id="Cloud_Commercial">Commercial (Mondial)</string>
+      <string id="Cloud_UsGovGccHigh">US Government GCC High</string>
+      <string id="Cloud_UsGovDod">US Government DoD</string>
+      <string id="Cloud_China">Chine (21Vianet)</string>
+
+      <string id="AuthorityUrl">URL d'autorité OAuth 2.0 personnalisée</string>
+      <string id="AuthorityUrl_Explain">Surcharge facultative d'URL d'autorité OAuth 2.0 v2.0 HTTPS (par exemple https://login.microsoftonline.us/contoso.onmicrosoft.com/oauth2/v2.0). Doit utiliser HTTPS.</string>
+
+      <string id="GraphBaseUrl">URL de base Microsoft Graph personnalisée</string>
+      <string id="GraphBaseUrl_Explain">Surcharge facultative d'URL de base Microsoft Graph v1.0 HTTPS (par exemple https://graph.microsoft.us/v1.0). Doit utiliser HTTPS.</string>
+    </stringTable>
+    <presentationTable>
+      <presentation id="ClientId">
+        <textBox refId="ClientId_Value">
+          <label>ID d'application (client) :</label>
+        </textBox>
+      </presentation>
+      <presentation id="TenantId">
+        <textBox refId="TenantId_Value">
+          <label>ID ou domaine du locataire :</label>
+        </textBox>
+      </presentation>
+      <presentation id="Cloud">
+        <dropdownList refId="Cloud_Value" noSort="true">Préréglage cloud :</dropdownList>
+      </presentation>
+      <presentation id="AuthorityUrl">
+        <textBox refId="AuthorityUrl_Value">
+          <label>URL d'autorité (HTTPS) :</label>
+        </textBox>
+      </presentation>
+      <presentation id="GraphBaseUrl">
+        <textBox refId="GraphBaseUrl_Value">
+          <label>URL de base Microsoft Graph (HTTPS) :</label>
+        </textBox>
+      </presentation>
+    </presentationTable>
+  </resources>
+</policyDefinitionResources>

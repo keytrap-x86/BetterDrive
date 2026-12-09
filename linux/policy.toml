@@ -1,0 +1,18 @@
+# BetterDrive machine-wide enterprise policy (/etc/betterdrive/policy.toml).
+#
+# Precedence: /etc/betterdrive/policy.toml -> environment variables -> built-in defaults.
+# Package upgrades preserve this file as a configuration file (conffile).
+# Uncomment and customize the keys below to enforce an organization Entra ID tenant or sovereign cloud.
+
+# Microsoft Entra ID public application (client) ID:
+# client_id = "00000000-0000-0000-0000-000000000000"
+
+# Restrict sign-in to a specific Entra ID tenant GUID or verified domain (default: "common"):
+# tenant_id = "contoso.onmicrosoft.com"
+
+# Microsoft cloud preset: "commercial" (default), "us-gov-gcc-high", "us-gov-dod", or "china":
+# cloud = "commercial"
+
+# Optional custom HTTPS endpoints (override the preset defaults above; HTTPS is required):
+# authority_url = "https://login.microsoftonline.us/contoso.onmicrosoft.com/oauth2/v2.0"
+# graph_base_url = "https://graph.microsoft.us/v1.0"

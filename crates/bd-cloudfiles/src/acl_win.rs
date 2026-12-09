@@ -51,37 +51,42 @@ fn wide_path(path: &Path) -> Vec<u16> {
 /// Returns a 4-byte-aligned raw SID buffer for the current Windows user, cached once per process.
 fn current_user_sid() -> Option<&'static [u32]> {
     static SID: OnceLock<Option<Vec<u32>>> = OnceLock::new();
-    SID.get_or_init(|| unsafe {
-        let mut token: HANDLE = std::ptr::null_mut();
-        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
-            return None;
-        }
-        let mut needed = 0u32;
-        let _ = GetTokenInformation(token, TokenUser, std::ptr::null_mut(), 0, &mut needed);
-        let needed_usize = needed as usize;
-        if needed_usize < std::mem::size_of::<TOKEN_USER>() {
+    SID.get_or_init(|| {
+        // SAFETY: `OpenProcessToken` returns an owned token handle closed before every return;
+        // `buf` is pointer-aligned and sized to `needed` bytes for `GetTokenInformation(TokenUser)`;
+        // `aligned` is 4-byte aligned and sized to `GetLengthSid(user.User.Sid)` bytes.
+        unsafe {
+            let mut token: HANDLE = std::ptr::null_mut();
+            if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+                return None;
+            }
+            let mut needed = 0u32;
+            let _ = GetTokenInformation(token, TokenUser, std::ptr::null_mut(), 0, &mut needed);
+            let needed_usize = needed as usize;
+            if needed_usize < std::mem::size_of::<TOKEN_USER>() {
+                CloseHandle(token);
+                return None;
+            }
+            // Pointer-aligned buffer so `TOKEN_USER` is properly aligned on both x64 and ARM64.
+            let mut buf = vec![0usize; needed_usize.div_ceil(std::mem::size_of::<usize>())];
+            let ok = GetTokenInformation(token, TokenUser, buf.as_mut_ptr().cast(), needed, &mut needed);
             CloseHandle(token);
-            return None;
+            if ok == 0 {
+                return None;
+            }
+            let user = std::ptr::read_unaligned(buf.as_ptr().cast::<TOKEN_USER>());
+            if user.User.Sid.is_null() {
+                return None;
+            }
+            let len = GetLengthSid(user.User.Sid) as usize;
+            if len == 0 {
+                return None;
+            }
+            // Win32 `SID` contains `u32 SubAuthority[]` and requires 4-byte (`DWORD`) alignment.
+            let mut aligned = vec![0u32; len.div_ceil(4)];
+            std::ptr::copy_nonoverlapping(user.User.Sid.cast::<u8>(), aligned.as_mut_ptr().cast::<u8>(), len);
+            Some(aligned)
         }
-        // Pointer-aligned buffer so `TOKEN_USER` is properly aligned on both x64 and ARM64.
-        let mut buf = vec![0usize; needed_usize.div_ceil(std::mem::size_of::<usize>())];
-        let ok = GetTokenInformation(token, TokenUser, buf.as_mut_ptr().cast(), needed, &mut needed);
-        CloseHandle(token);
-        if ok == 0 {
-            return None;
-        }
-        let user = std::ptr::read_unaligned(buf.as_ptr().cast::<TOKEN_USER>());
-        if user.User.Sid.is_null() {
-            return None;
-        }
-        let len = GetLengthSid(user.User.Sid) as usize;
-        if len == 0 {
-            return None;
-        }
-        // Win32 `SID` contains `u32 SubAuthority[]` and requires 4-byte (`DWORD`) alignment.
-        let mut aligned = vec![0u32; len.div_ceil(4)];
-        std::ptr::copy_nonoverlapping(user.User.Sid.cast::<u8>(), aligned.as_mut_ptr().cast::<u8>(), len);
-        Some(aligned)
     })
     .as_deref()
 }
@@ -103,12 +108,14 @@ pub(crate) fn set_file_readonly(path: &Path, read_only: bool) -> bool {
     } else {
         attrs & !FILE_ATTRIBUTE_READONLY
     };
+    // SAFETY: `wide` is a valid NUL-terminated UTF-16 path living through the call.
     unsafe { SetFileAttributesW(wide.as_ptr(), next) != 0 }
 }
 
 /// Returns `true` if `path` is a regular file carrying `FILE_ATTRIBUTE_READONLY`.
 pub(crate) fn is_file_readonly(path: &Path) -> bool {
     let wide = wide_path(path);
+    // SAFETY: `wide` is a valid NUL-terminated UTF-16 path living through the call.
     let attrs = unsafe { GetFileAttributesW(wide.as_ptr()) };
     attrs != INVALID_FILE_ATTRIBUTES
         && (attrs & FILE_ATTRIBUTE_DIRECTORY == 0)
@@ -147,6 +154,10 @@ impl Drop for WritableFileGuard {
 }
 
 /// Returns the indices of BetterDrive's exact managed Deny ACEs in `dacl`.
+///
+/// # Safety
+/// `dacl`, if non-null, must point to a valid Win32 `ACL` structure that remains
+/// live for the duration of the call, and `user_sid` must point to a valid Win32 `SID`.
 unsafe fn find_managed_deny_aces(dacl: *const ACL, user_sid: PSID) -> Vec<u32> {
     if dacl.is_null() {
         return Vec::new();
