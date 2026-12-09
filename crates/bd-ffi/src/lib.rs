@@ -34,6 +34,7 @@
 
 pub mod library;
 pub mod office_integration;
+pub mod outbox;
 pub mod prefs;
 pub mod profiles;
 pub mod write;
@@ -782,7 +783,7 @@ impl Bridge {
                 let found = inner
                     .provider()?
                     .store()
-                    .remote_child(drive, &parent, &name)
+                    .effective_child(drive, &parent, &name)
                     .map_err(internal)?
                     .and_then(|row| inner.provider().ok()?.item(&row.id).ok().flatten())
                     .filter(|i| !self.hidden_cached(&inner, &i.id, &mut cache))
@@ -946,6 +947,18 @@ impl Bridge {
             *cached_provider = Some((drive, Provider::new(store, drive)));
         }
         let (_, scan_provider) = cached_provider.as_mut().expect("initialized above");
+        let account = self.data_dir.to_string_lossy().into_owned();
+        if !prefs::current().paused {
+            let _replay = self.runtime.block_on(outbox::replay_due(
+                scan_provider.store(),
+                drive,
+                &mut graph,
+                outbox::ReplayContext {
+                    data_dir: Some(&self.data_dir),
+                    account: Some(&account),
+                },
+            ));
+        }
         let is_initial_sync = !scan_provider
             .store()
             .has_completed_initial_sync(drive)
@@ -966,7 +979,6 @@ impl Bridge {
         if is_initial_sync && base_items > 0 {
             self.reading.store(base_items, Ordering::Relaxed);
         }
-        let account = self.data_dir.to_string_lossy().into_owned();
         let mut doing: Option<bd_activity::Doing> = (min_interval.is_none() || is_initial_sync)
             .then(|| {
                 let task = bd_activity::begin(&account, bd_activity::Kind::Read, "", expected_total);
@@ -1088,7 +1100,7 @@ impl Bridge {
         let drive = inner.drive()?;
         let mut current = provider.root().map_err(provider_failure)?.id;
         for part in path.split(['/', '\\']).filter(|part| !part.is_empty()) {
-            match provider.store().remote_child(drive, &current, part).map_err(internal)? {
+            match provider.store().effective_child(drive, &current, part).map_err(internal)? {
                 Some(child) if !child.deleted => current = child.id,
                 _ => return Err(Failure::new("not_found", format!("not found on OneDrive: {path}"))),
             }
@@ -1119,7 +1131,7 @@ impl Bridge {
                 break;
             }
             chain.push(cur.clone());
-            match provider.store().remote_get(drive, &cur) {
+            match provider.store().effective_get(drive, &cur) {
                 Ok(Some(row)) => match row.parent_id {
                     Some(parent) => cur = parent,
                     None => break,
@@ -1142,7 +1154,7 @@ impl Bridge {
         Ok(inner)
     }
 
-    fn write(&self, op: write::Op) -> Reply {
+    fn write(&self, mut op: write::Op) -> Reply {
         // Reload shared preferences (exclusions, bandwidth limits, paused) before every write.
         let current_prefs = prefs::sync(&self.data_dir);
         if let write::Op::CreateFolder { name, .. } | write::Op::CreateFile { name, .. } = &op {
@@ -1150,8 +1162,15 @@ impl Bridge {
                 return Err(write_failure(write::WriteError::Ignored(name.clone())));
             }
         }
-        if current_prefs.paused {
+        let paused = current_prefs.paused;
+        if paused && !op.is_structural() {
             return Err(Failure::new("paused", "sync is paused"));
+        }
+        // Resolve any already-remapped provisional IDs before checks and reporting.
+        if let Ok(inner) = self.locked() {
+            if let (Ok(provider), Ok(drive)) = (inner.provider(), inner.drive()) {
+                let _ = op.resolve_ids(provider.store(), drive);
+            }
         }
         let reactive_perm_target = match &op {
             write::Op::CreateFolder { parent, .. } | write::Op::CreateFile { parent, .. } => {
@@ -1167,7 +1186,7 @@ impl Bridge {
                     .and_then(|inner| {
                         let p = inner.provider().ok()?;
                         let d = inner.drive().ok()?;
-                        p.store().remote_get(d, id).ok().flatten()
+                        p.store().effective_get(d, id).ok().flatten()
                     })
                     .is_some_and(|r| r.parent_id.as_deref() == Some(parent.as_str()));
                 same_parent.then(|| (id.clone(), bd_model::ItemPermissions::EDIT))
@@ -1186,21 +1205,21 @@ impl Bridge {
             let rel_of = |id: &str| {
                 provider
                     .store()
-                    .path_of(drive, id)
+                    .effective_path_of(drive, id)
                     .ok()
                     .flatten()
                     .filter(|p| !p.is_empty())
                     .or_else(|| {
                         provider
                             .store()
-                            .remote_get(drive, id)
+                            .effective_get(drive, id)
                             .ok()
                             .flatten()
                             .map(|r| r.name)
                     })
                     .unwrap_or_else(|| id.to_owned())
             };
-            let child_path = |parent: &str, name: &str| match provider.store().path_of(drive, parent).ok().flatten() {
+            let child_path = |parent: &str, name: &str| match provider.store().effective_path_of(drive, parent).ok().flatten() {
                 Some(p) if !p.is_empty() => format!("{p}/{name}"),
                 _ => name.to_owned(),
             };
@@ -1236,7 +1255,7 @@ impl Bridge {
                 write::Op::Delete { id, .. } => ("delete", rel_of(id), bd_activity::Kind::Delete, 0, None),
             }
         };
-        let done = self.write_inner(op, kind, &what, activity_size, keyed_src.as_deref());
+        let done = self.write_inner(op, paused, kind, &what, activity_size, keyed_src.as_deref());
         if let Err(e) = &done {
             if matches!(e, write::WriteError::AccessDenied(_)) {
                 if let (Some((target, bit)), Ok(inner)) = (reactive_perm_target, self.locked()) {
@@ -1288,6 +1307,7 @@ impl Bridge {
     fn write_inner(
         &self,
         op: write::Op,
+        paused: bool,
         kind: bd_activity::Kind,
         what: &str,
         size: u64,
@@ -1295,21 +1315,40 @@ impl Bridge {
     ) -> Result<Option<bd_model::RemoteItem>, write::WriteError> {
         use write::WriteError as W;
         let lock = || self.locked().map_err(|f| W::NotSignedIn(f.message));
+        let structural = op.is_structural();
         // 1. Check, lock held. No network call before this succeeds.
-        let (plan, drive) = {
+        let (plan, drive, must_queue) = {
             let inner = lock()?;
             let provider = inner.provider().map_err(|f| W::NotSignedIn(f.message))?;
             let drive = inner.drive().map_err(|f| W::NotSignedIn(f.message))?;
-            (
-                write::Guard {
-                    store: provider.store(),
-                    drive,
-                    scope: write::WriteScope::All,
+            // Reject content uploads targeting an unremapped provisional folder with a transient
+            // error so the OS retries once the folder is created on OneDrive.
+            if !structural {
+                let waits_for_provisional = match &op {
+                    write::Op::CreateFile { parent, .. } => bd_store::is_provisional_id(parent),
+                    write::Op::Replace { id, .. } => bd_store::is_provisional_id(id),
+                    _ => false,
+                };
+                if waits_for_provisional {
+                    return Err(W::Remote(bd_graph::GraphError::Io(std::io::Error::new(
+                        std::io::ErrorKind::WouldBlock,
+                        "parent folder pending sync",
+                    ))));
                 }
-                .check(op)?,
+            }
+            let plan = write::Guard {
+                store: provider.store(),
                 drive,
-            )
+                scope: write::WriteScope::All,
+            }
+            .check(op)?;
+            let must_queue = structural && (paused || outbox::must_queue_structural(provider.store(), drive, plan.op())?);
+            if must_queue {
+                return outbox::enqueue_structural(provider.store(), drive, &plan);
+            }
+            (plan, drive, must_queue)
         };
+        let _ = must_queue;
         // 2. Send, without the lock. Record in Activity so macOS Finder writes appear in the app.
         let mut graph = self.graph().map_err(|f| W::NotSignedIn(f.message))?;
         let account = self.data_dir.to_string_lossy().into_owned();
@@ -1317,12 +1356,30 @@ impl Bridge {
         if let Some(key) = keyed_src {
             doing = doing.keyed(key);
         }
+        // Keep a clone of the structural op & if_match in case we need to enqueue on transient failure.
+        let fallback = structural.then(|| (plan.op().clone(), plan.if_match().map(str::to_owned), plan.is_folder()));
         let done = match self.runtime.block_on(plan.run(&mut graph)) {
             Ok(done) => {
                 doing.done();
                 done
             }
             Err(e) => {
+                if write::is_transient_write_error(&e) {
+                    if let Some((fb_op, fb_if_match, _)) = fallback {
+                        let inner = lock()?;
+                        let provider = inner.provider().map_err(|f| W::NotSignedIn(f.message))?;
+                        let fb_plan = write::Guard {
+                            store: provider.store(),
+                            drive,
+                            scope: write::WriteScope::All,
+                        }
+                        .check(fb_op)?;
+                        let _ = fb_if_match;
+                        let queued = outbox::enqueue_structural(provider.store(), drive, &fb_plan)?;
+                        doing.done();
+                        return Ok(queued);
+                    }
+                }
                 doing.failed(&e.to_string());
                 return Err(e);
             }
@@ -2375,13 +2432,26 @@ mod tests {
         );
         assert!(ask(&b, json!({"op": "child", "parent": "D", "name": "missing.txt"}))["ok"].is_null());
 
-        // When paused, write and fetch fail with "paused" before touching the network.
+        // When paused, structural mutations queue in `pending_ops` with provisional IDs,
+        // while content uploads and fetches fail with "paused" before touching the network.
         assert_eq!(
             ask(&b, json!({"op": "set_prefs", "prefs": {"paused": true}}))["ok"]["paused"],
             true
         );
+        let queued = ask(&b, json!({"op": "create_folder", "parent": "D", "name": "New"}));
+        assert!(
+            queued["ok"]["id"]
+                .as_str()
+                .is_some_and(|id| id.starts_with("local:")),
+            "expected queued provisional folder ID, got: {queued}"
+        );
+        let upload_src = dir.path().join("paused_upload.txt");
+        std::fs::write(&upload_src, b"hello").unwrap();
         assert_eq!(
-            ask(&b, json!({"op": "create_folder", "parent": "D", "name": "New"}))["code"],
+            ask(
+                &b,
+                json!({"op": "create_file", "parent": "D", "name": "paused.txt", "src": upload_src})
+            )["code"],
             "paused"
         );
         let dest = dir.path().join("fetched.txt");

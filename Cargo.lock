@@ -792,6 +792,7 @@ dependencies = [
 name = "bd-ffi"
 version = "0.3.31"
 dependencies = [
+ "async-trait",
  "base64 0.22.1",
  "bd-activity",
  "bd-auth",

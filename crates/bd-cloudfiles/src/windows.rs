@@ -40,8 +40,8 @@ const REPEAT: Duration = Duration::from_secs(2);
 const DELETE_SETTLE: Duration = Duration::from_millis(250);
 /// Maximum wait before starting to flush a continuous burst of deletes.
 const DELETE_MAX_WAIT: Duration = Duration::from_millis(1500);
-/// Maximum retries for a delete that failed due to transient network/throttling issues.
-const MAX_DELETE_RETRIES: u8 = 5;
+/// Maximum capped backoff for transient delete retries before the source persists them.
+const MAX_DELETE_BACKOFF_SECS: u64 = 60;
 /// Maximum retries for transient pin/dehydrate failures (e.g. Explorer preview handle).
 const MAX_PIN_RETRIES: u8 = 6;
 /// Cooldown after exhausting pin retries before a new event may try again.
@@ -97,7 +97,8 @@ pub struct Mount {
 impl Drop for Mount {
     fn drop(&mut self) {
         // Stop watching first, then disconnect so Windows stops delivering new callbacks,
-        // and finally stop the delete worker.
+        // and finally close the delete queue so the worker flushes any remaining queued
+        // deletes into the durable outbox before exiting.
         self.watcher.take();
         self.connection.take();
         self.deletes.close();
@@ -1092,6 +1093,28 @@ fn reconcile(dir: &Path, folder_id: &str, filter: &Filter, done: &mut Refreshed)
                 continue;
             }
             let Some(entry) = by_id.get(id).copied() else {
+                // Provisional offline folder (`local:<seq>`) that was replayed and remapped to
+                // a real OneDrive ID: update its placeholder mark in-place instead of removing it.
+                if id.starts_with("local:") && path.is_dir() {
+                    if let Some(real) = wanted
+                        .iter()
+                        .find(|e| e.is_folder && !present.contains(&e.id) && same_name(&item_name, &e.name))
+                    {
+                        let new_mark = mark(real);
+                        if with_mark(&path, |p| {
+                            p.update(UpdateOptions::default().blob(&new_mark).mark_in_sync(), None)
+                                .map(|_| ())
+                        })
+                        .is_ok()
+                        {
+                            present.insert(real.id.clone());
+                            apply_item_permissions(&path, real, filter);
+                            updated_items.push(path.clone());
+                            subdirs.push((path, real.id.clone()));
+                            continue;
+                        }
+                    }
+                }
                 // Gone from the source. What was changed here and not sent stays.
                 if filter.as_own(id, || remove_synced(&path)) {
                     done.removed += 1;
@@ -1453,24 +1476,28 @@ fn spawn_delete_worker(
             let batch = {
                 let mut st = deletes.state.lock().unwrap_or_else(|p| p.into_inner());
                 loop {
-                    if st.closed {
-                        return;
-                    }
                     if st.queue.is_empty() {
+                        if st.closed {
+                            return;
+                        }
                         st = deletes.wake.wait(st).unwrap_or_else(|p| p.into_inner());
                         continue;
                     }
-                    let now = Instant::now();
-                    let settle = st.settle_until.unwrap_or(now);
-                    let max_deadline = st.first_queued.map_or(settle, |f| f + DELETE_MAX_WAIT);
-                    let deadline = settle.min(max_deadline);
-                    if now < deadline {
-                        let (guard, _) = deletes
-                            .wake
-                            .wait_timeout(st, deadline.saturating_duration_since(now))
-                            .unwrap_or_else(|p| p.into_inner());
-                        st = guard;
-                        continue;
+                    // When closing, flush any remaining settled/pending deletes immediately
+                    // so `source.delete` persists them into `pending_ops` before exit.
+                    if !st.closed {
+                        let now = Instant::now();
+                        let settle = st.settle_until.unwrap_or(now);
+                        let max_deadline = st.first_queued.map_or(settle, |f| f + DELETE_MAX_WAIT);
+                        let deadline = settle.min(max_deadline);
+                        if now < deadline {
+                            let (guard, _) = deletes
+                                .wake
+                                .wait_timeout(st, deadline.saturating_duration_since(now))
+                                .unwrap_or_else(|p| p.into_inner());
+                            st = guard;
+                            continue;
+                        }
                     }
                     st.settle_until = None;
                     st.first_queued = None;
@@ -1494,14 +1521,11 @@ fn spawn_delete_worker(
                 );
             }
             for mut item in kept {
-                let skip_or_closed = {
+                let skip = {
                     let st = deletes.state.lock().unwrap_or_else(|p| p.into_inner());
-                    if st.closed {
-                        return;
-                    }
                     st.queue.iter().any(|q| is_ancestor_path(&q.path, &item.path))
                 };
-                if skip_or_closed {
+                if skip {
                     deletes
                         .state
                         .lock()
@@ -1514,16 +1538,19 @@ fn spawn_delete_worker(
                 let retry_after = match result {
                     Ok(()) => None,
                     Err(reason) => {
-                        if source.passing() && item.attempts < MAX_DELETE_RETRIES {
-                            item.attempts += 1;
-                            let wait = Duration::from_secs(u64::from(item.attempts).saturating_mul(2).min(10));
+                        if source.passing() {
+                            item.attempts = item.attempts.saturating_add(1);
+                            let wait_secs = 2_u64
+                                .saturating_pow(u32::from(item.attempts.min(6)))
+                                .min(MAX_DELETE_BACKOFF_SECS);
+                            let wait = Duration::from_secs(wait_secs);
                             bd_activity::log_warn(
                                 "folder",
                                 &folder_label,
                                 format!(
-                                    "Retry {}/{MAX_DELETE_RETRIES} deleting {} in {}s: {reason}",
-                                    item.attempts,
+                                    "Transient failure deleting {} (attempt {}), retrying in {}s: {reason}",
                                     item.name,
+                                    item.attempts,
                                     wait.as_secs()
                                 ),
                             );
@@ -2712,9 +2739,11 @@ impl Filter {
                     }
                 }
                 Err(reason) => {
-                    // The folder now differs from the source: the next refresh puts it back.
-                    self.stale.store(true, Ordering::SeqCst);
-                    self.source.refused("move", &Self::name_of(request), &reason);
+                    if !self.source.passing() {
+                        // Permanent refusal: the folder now differs from the source, so the next refresh puts it back.
+                        self.stale.store(true, Ordering::SeqCst);
+                        self.source.refused("move", &Self::name_of(request), &reason);
+                    }
                 }
             },
         }
