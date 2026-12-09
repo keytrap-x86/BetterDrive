@@ -286,8 +286,13 @@ where
         .gap_2()
         .items_center()
         .min_w_0()
+        .rounded(px(6.))
+        .p(px(2.))
+        .border_1()
+        .border_color(gpui_kit::transparent_black())
         .track_focus(&fh)
         .tab_stop(!disabled)
+        .focus_visible(|s| s.border_color(tokens.ring))
         .when(disabled, |el| el.opacity(0.55).cursor_default())
         .when(!disabled, |el| {
             el.cursor_pointer()
