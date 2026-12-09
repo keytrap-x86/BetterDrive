@@ -119,11 +119,28 @@ CREATE INDEX IF NOT EXISTS items_stale_epoch
     WHERE remote_deleted = 0 AND remote_parent_id IS NOT NULL;
 "#;
 
+pub(crate) const SCHEMA_V12: &str = r#"
+-- SharePoint change log cursor (`GetChanges`), cached SharePoint numeric user ID,
+-- and last known root folder effective permissions for incremental permission sync.
+ALTER TABLE drives ADD COLUMN perms_change_token TEXT;
+ALTER TABLE drives ADD COLUMN current_user_id INTEGER;
+ALTER TABLE drives ADD COLUMN root_perms INTEGER;
+"#;
+
 pub(crate) const SCHEMA_V3: &str = r#"
 -- Node parked by the engine under a temporary name: not a rename by the user.
 ALTER TABLE local_nodes ADD COLUMN parked INTEGER NOT NULL DEFAULT 0;
 CREATE INDEX local_nodes_file ON local_nodes (drive_id, file_id) WHERE file_id <> 0;
 "#;
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DrivePermsState {
+    pub synced_at: i64,
+    pub force_checkout: bool,
+    pub change_token: Option<String>,
+    pub current_user_id: Option<i64>,
+    pub root_perms: Option<ItemPermissions>,
+}
 
 #[derive(Debug, Clone)]
 pub struct RemoteRow {
@@ -767,11 +784,55 @@ impl Store {
         )?)
     }
 
+    /// Loads the persisted SharePoint permission sync state (last sync time, `ForceCheckout`,
+    /// `GetChanges` token, cached SharePoint numeric user ID, and last root permissions).
+    pub fn drive_perms_state(&self, drive: i64) -> Result<DrivePermsState> {
+        Ok(self.conn.query_row(
+            "SELECT perms_synced_at, force_checkout, perms_change_token, current_user_id, root_perms
+             FROM drives WHERE drive_id = ?1",
+            [drive],
+            |r| {
+                let root_bits: Option<i64> = r.get(4)?;
+                Ok(DrivePermsState {
+                    synced_at: r.get(0)?,
+                    force_checkout: r.get(1)?,
+                    change_token: r.get(2)?,
+                    current_user_id: r.get(3)?,
+                    root_perms: root_bits.map(|b| ItemPermissions::from_bits(b as u8)),
+                })
+            },
+        )?)
+    }
+
     /// Records the last SharePoint REST permission sync timestamp and library `ForceCheckout` flag.
     pub fn drive_set_perms_meta(&self, drive: i64, synced_at: i64, force_checkout: bool) -> Result<()> {
         self.conn.execute(
             "UPDATE drives SET perms_synced_at = ?2, force_checkout = ?3 WHERE drive_id = ?1",
             params![drive, synced_at, force_checkout],
+        )?;
+        Ok(())
+    }
+
+    /// Persists the SharePoint permission sync state after an incremental check or full sweep.
+    pub fn drive_set_perms_state(
+        &self,
+        drive: i64,
+        synced_at: i64,
+        force_checkout: bool,
+        change_token: Option<&str>,
+        current_user_id: Option<i64>,
+        root_perms: Option<ItemPermissions>,
+    ) -> Result<()> {
+        let root_bits = root_perms.map(|p| p.bits() as i64);
+        self.conn.execute(
+            "UPDATE drives
+             SET perms_synced_at = ?2,
+                 force_checkout = ?3,
+                 perms_change_token = ?4,
+                 current_user_id = ?5,
+                 root_perms = ?6
+             WHERE drive_id = ?1",
+            params![drive, synced_at, force_checkout, change_token, current_user_id, root_bits],
         )?;
         Ok(())
     }
@@ -807,63 +868,107 @@ impl Store {
 
     /// Applies one streamed page of SharePoint REST `EffectiveBasePermissions` updates
     /// (matched by indexed `unique_id`, plus optional root folder permissions).
-    /// Bumps `change_seq` ONLY for rows whose effective permissions changed.
+    /// Fetches existing rows in a batched read BEFORE opening `immediate_tx`, skips opening
+    /// a write transaction when nothing changed, and bumps `change_seq` ONLY for rows whose
+    /// effective permissions changed.
     pub fn remote_apply_sharepoint_perms_page(
         &self,
         drive: i64,
         root_perms: Option<ItemPermissions>,
         by_unique_id: &HashMap<String, ItemPermissions>,
     ) -> Result<usize> {
-        self.immediate_tx(|conn| {
-            let mut seq: i64 =
-                conn.query_row("SELECT change_seq FROM drives WHERE drive_id = ?1", [drive], |r| r.get(0))?;
-            let start_seq = seq;
-            let mut changed = 0usize;
+        let (changed, _) = self.remote_apply_sharepoint_perms_page_inner(drive, root_perms, by_unique_id)?;
+        Ok(changed)
+    }
 
-            if let Some(rp) = root_perms {
-                let root: Option<(i64, i64)> = conn
-                    .prepare_cached(
-                        "SELECT local_id, perms FROM items
-                         WHERE drive_id = ?1 AND remote_parent_id IS NULL AND remote_deleted = 0 LIMIT 1",
-                    )?
-                    .query_row([drive], |r| Ok((r.get(0)?, r.get(1)?)))
-                    .optional()?;
-                if let Some((lid, old_bits)) = root {
-                    let new_bits = rp.bits() as i64;
-                    if old_bits != new_bits {
-                        seq += 1;
-                        conn.execute(
-                            "UPDATE items SET perms = ?2, read_only = ?3, change_seq = ?4 WHERE local_id = ?1",
-                            params![lid, new_bits, rp.is_read_only(true), seq],
-                        )?;
-                        changed += 1;
-                    }
+    pub(crate) fn remote_apply_sharepoint_perms_page_inner(
+        &self,
+        drive: i64,
+        root_perms: Option<ItemPermissions>,
+        by_unique_id: &HashMap<String, ItemPermissions>,
+    ) -> Result<(usize, usize)> {
+        // Phase 1: read-only batched lookup outside any write transaction.
+        let mut pending: Vec<(i64, i64, bool)> = Vec::new();
+        let mut select_queries = 0usize;
+
+        if let Some(rp) = root_perms {
+            select_queries += 1;
+            let root: Option<(i64, i64)> = self
+                .conn
+                .prepare_cached(
+                    "SELECT local_id, perms FROM items
+                     WHERE drive_id = ?1 AND remote_parent_id IS NULL AND remote_deleted = 0 LIMIT 1",
+                )?
+                .query_row([drive], |r| Ok((r.get(0)?, r.get(1)?)))
+                .optional()?;
+            if let Some((lid, old_bits)) = root {
+                let new_bits = rp.bits() as i64;
+                if old_bits != new_bits {
+                    pending.push((lid, new_bits, rp.is_read_only(true)));
                 }
             }
+        }
 
-            if !by_unique_id.is_empty() {
-                let mut find = conn.prepare_cached(
-                    "SELECT local_id, is_folder, perms FROM items
-                     WHERE drive_id = ?1 AND unique_id = ?2 AND remote_deleted = 0",
-                )?;
-                let mut upd = conn.prepare_cached(
-                    "UPDATE items SET perms = ?2, read_only = ?3, change_seq = ?4 WHERE local_id = ?1",
-                )?;
-                for (guid, perms) in by_unique_id {
-                    let rows: Vec<(i64, bool, i64)> = find
-                        .query_map(params![drive, guid], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
-                        .collect::<rusqlite::Result<_>>()?;
-                    for (lid, is_folder, old_bits) in rows {
+        if !by_unique_id.is_empty() {
+            // Stay comfortably below SQLite's 32,766 variable limit (a standard 2,000-item page runs in 1 query).
+            const BATCH_SIZE: usize = 10_000;
+            let keys: Vec<&str> = by_unique_id.keys().map(String::as_str).collect();
+            for chunk in keys.chunks(BATCH_SIZE) {
+                select_queries += 1;
+                let mut sql = String::with_capacity(110 + chunk.len() * 2);
+                sql.push_str(
+                    "SELECT unique_id, local_id, is_folder, perms FROM items \
+                     WHERE drive_id = ?1 AND remote_deleted = 0 AND unique_id IS NOT NULL AND unique_id IN (",
+                );
+                for i in 0..chunk.len() {
+                    if i > 0 {
+                        sql.push(',');
+                    }
+                    sql.push('?');
+                }
+                sql.push(')');
+
+                let mut params_vec: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(1 + chunk.len());
+                params_vec.push(&drive);
+                for guid in chunk {
+                    params_vec.push(guid);
+                }
+
+                let mut stmt = self.conn.prepare(&sql)?;
+                let mut rows = stmt.query(params_vec.as_slice())?;
+                while let Some(row) = rows.next()? {
+                    let guid: String = row.get(0)?;
+                    let lid: i64 = row.get(1)?;
+                    let is_folder: bool = row.get(2)?;
+                    let old_bits: i64 = row.get(3)?;
+                    if let Some(perms) = by_unique_id.get(&guid) {
                         let new_bits = perms.bits() as i64;
                         if old_bits != new_bits {
-                            seq += 1;
-                            upd.execute(params![lid, new_bits, perms.is_read_only(is_folder), seq])?;
-                            changed += 1;
+                            pending.push((lid, new_bits, perms.is_read_only(is_folder)));
                         }
                     }
                 }
             }
+        }
 
+        if pending.is_empty() {
+            return Ok((0, select_queries));
+        }
+
+        // Phase 2: open an IMMEDIATE write transaction only when at least one row changed.
+        let changed = self.immediate_tx(|conn| {
+            let mut seq: i64 =
+                conn.query_row("SELECT change_seq FROM drives WHERE drive_id = ?1", [drive], |r| r.get(0))?;
+            let start_seq = seq;
+            let mut upd = conn.prepare_cached(
+                "UPDATE items SET perms = ?2, read_only = ?3, change_seq = ?4 WHERE local_id = ?1",
+            )?;
+            let mut changed = 0usize;
+            for &(lid, new_bits, read_only) in &pending {
+                seq += 1;
+                upd.execute(params![lid, new_bits, read_only, seq])?;
+                changed += 1;
+            }
             if seq != start_seq {
                 conn.execute(
                     "UPDATE drives SET change_seq = ?2 WHERE drive_id = ?1",
@@ -871,7 +976,8 @@ impl Store {
                 )?;
             }
             Ok(changed)
-        })
+        })?;
+        Ok((changed, select_queries))
     }
 
     /// Applies library-wide root permissions (and `ForceCheckout`) to every live item on

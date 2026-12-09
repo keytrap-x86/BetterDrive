@@ -1168,14 +1168,16 @@ async fn serve(
                             refresh = true;
                         }
                         if bd_ffi::library::load(&config.data_dir).is_some() {
-                            if let Ok(changed) = bd_ffi::library::sync_permissions(
-                                &config.data_dir,
-                                &auth,
-                                updates,
-                                drive_id,
-                                false,
-                            )
-                            .await
+                            if let Ok(bd_ffi::library::PermsSyncOutcome::Completed { changed }) =
+                                bd_ffi::library::sync_permissions_or_schedule(
+                                    &config.data_dir,
+                                    &auth,
+                                    updates,
+                                    drive_id,
+                                    false,
+                                    Some(nudge.clone()),
+                                )
+                                .await
                             {
                                 refresh |= changed > 0;
                             }

@@ -1219,20 +1219,24 @@ impl Bridge {
                     self.auth.clear_scope_cooldowns();
                 }
                 let force_perms = min_interval.is_none();
-                perms_updated = self
+                let outcome = self
                     .runtime
-                    .block_on(library::sync_permissions(
+                    .block_on(library::sync_permissions_or_schedule(
                         &self.data_dir,
                         &self.auth,
                         scan_provider.store(),
                         drive,
                         force_perms,
+                        None,
                     ))
-                    .unwrap_or(0);
-                // If SharePoint REST permissions have never succeeded (e.g. tenant lacks AllSites.Read),
-                // allow explicit refresh to clear stale reactive 403 flags.
-                if min_interval.is_none() && scan_provider.store().drive_perms_synced_at(drive).unwrap_or(0) == 0 {
-                    perms_updated += scan_provider.store().remote_clear_read_only(drive).unwrap_or(0);
+                    .unwrap_or(library::PermsSyncOutcome::Completed { changed: 0 });
+                if let library::PermsSyncOutcome::Completed { changed } = outcome {
+                    perms_updated = changed;
+                    // If SharePoint REST permissions have never succeeded (e.g. tenant lacks AllSites.Read),
+                    // allow explicit refresh to clear stale reactive 403 flags.
+                    if min_interval.is_none() && scan_provider.store().drive_perms_synced_at(drive).unwrap_or(0) == 0 {
+                        perms_updated += scan_provider.store().remote_clear_read_only(drive).unwrap_or(0);
+                    }
                 }
             } else if min_interval.is_none() {
                 // Non-SharePoint drive: explicit user refresh clears cached reactive read-only flags.
