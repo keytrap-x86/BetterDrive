@@ -8,3 +8,7 @@ license.workspace = true
 bd-model.workspace = true
 rusqlite.workspace = true
 thiserror.workspace = true
+unicode-normalization.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
