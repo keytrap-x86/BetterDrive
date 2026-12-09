@@ -128,8 +128,14 @@ pub struct Bridge {
     data_dir: PathBuf,
     /// Microsoft refused the stored sign-in: the person must sign in again.
     needs_sign_in: AtomicBool,
+    /// Fingerprint of `token.json` when `needs_sign_in` was raised, so sibling
+    /// spaces automatically recover once the shared `token.json` is re-authenticated.
+    failed_token_fp: Mutex<Option<Option<[u8; 32]>>>,
     /// Items received so far by the read of OneDrive in progress; 0 when idle.
     reading: AtomicU64,
+    /// Expected total items for the read in progress (from SharePoint `ItemCount`
+    /// or previous drive count on full resync); 0 when unknown or incremental.
+    reading_total: AtomicU64,
 }
 
 /// The database is open; the account may not be known yet.
@@ -368,11 +374,35 @@ impl Bridge {
     /// `data_dir` holds `state.db` and `token.json`, as for the command-line tool.
     pub fn open(data_dir: &Path) -> Result<Self, String> {
         let store = Store::open(&data_dir.join("state.db")).map_err(|e| e.to_string())?;
-        let drive = store
+        let mut drive = store
             .list_drives()
             .map_err(|e| e.to_string())?
             .first()
             .map(|d| d.drive_id);
+        let token_path = library::token_path(data_dir);
+        // Auto-heal a SharePoint library whose `state.db` lost its drive row (e.g.
+        // from an interrupted setup or the previous reconnect bug) while its shared
+        // owning account token is still present.
+        if drive.is_none() && token_path.exists() {
+            if let Some(lib) = library::load(data_dir) {
+                if let Ok(account) = store.upsert_account(bd_model::AccountKind::Business, None, &lib.email) {
+                    if let Ok(reattached) = store.upsert_drive(account, &lib.drive_id) {
+                        drive = Some(reattached);
+                        let account_file = data_dir.join(ACCOUNT_FILE);
+                        if !account_file.exists() {
+                            let shown = json!({
+                                "driveId": lib.drive_id,
+                                "name": lib.title,
+                                "email": lib.email,
+                                "driveType": "documentLibrary",
+                                "webUrl": lib.web_url,
+                            });
+                            let _ = write_atomic_file(&account_file, shown.to_string().as_bytes());
+                        }
+                    }
+                }
+            }
+        }
         // Reuse one process-wide Tokio runtime across all accounts and mounts.
         let runtime = shared_runtime()?;
         let inner = match drive {
@@ -386,10 +416,14 @@ impl Bridge {
         bd_activity::open(&profiles::shared_dir(data_dir));
         // Clean up any legacy write-scope file left over from earlier read-only-by-default versions.
         let _ = std::fs::remove_file(data_dir.join(WRITE_SCOPE_FILE));
+        let mut auth = Authenticator::new(token_path);
+        if library::needs_sharepoint_scopes(data_dir) {
+            auth = auth.with_required_scopes(SHAREPOINT_SCOPES);
+        }
         Ok(Self {
             inner: Mutex::new(inner),
             runtime,
-            auth: Arc::new(Authenticator::new(library::token_path(data_dir))),
+            auth: Arc::new(auth),
             graph: Mutex::new(None),
             refresh_provider: Mutex::new(None),
             refusals_path: data_dir.join(REFUSALS_FILE),
@@ -399,8 +433,47 @@ impl Bridge {
             active_consent_cancel: Mutex::new(None),
             data_dir: data_dir.to_owned(),
             needs_sign_in: AtomicBool::new(false),
+            failed_token_fp: Mutex::new(None),
             reading: AtomicU64::new(0),
+            reading_total: AtomicU64::new(0),
         })
+    }
+
+    fn mark_needs_sign_in(&self) {
+        let fp = self.auth.token_fingerprint();
+        if let Ok(mut slot) = self.failed_token_fp.lock() {
+            *slot = Some(fp);
+        }
+        self.needs_sign_in.store(true, Ordering::Relaxed);
+    }
+
+    fn clear_needs_sign_in(&self) {
+        self.needs_sign_in.store(false, Ordering::Relaxed);
+        if let Ok(mut slot) = self.failed_token_fp.lock() {
+            *slot = None;
+        }
+    }
+
+    /// Returns `true` if this bridge's sign-in is still rejected. Automatically
+    /// clears the rejection and evicts any stale cached token once another space
+    /// or process writes fresh credentials to the shared `token.json`.
+    fn needs_sign_in_active(&self) -> bool {
+        if !self.needs_sign_in.load(Ordering::Relaxed) {
+            return false;
+        }
+        let current_fp = self.auth.token_fingerprint();
+        let changed = self
+            .failed_token_fp
+            .lock()
+            .ok()
+            .and_then(|slot| *slot)
+            .is_some_and(|recorded| current_fp.is_some() && current_fp != recorded);
+        if changed {
+            self.auth.evict_cached();
+            self.clear_needs_sign_in();
+            return false;
+        }
+        true
     }
 
     /// The data folder this bridge was opened on.
@@ -502,7 +575,8 @@ impl Bridge {
             Request::Account { cached } => return self.account(cached),
             Request::Progress => {
                 let reading = self.reading.load(std::sync::atomic::Ordering::Relaxed);
-                return Ok(json!({ "reading": reading }));
+                let total = self.reading_total.load(std::sync::atomic::Ordering::Relaxed);
+                return Ok(json!({ "reading": reading, "total": total }));
             }
             Request::LatestRelease { repo } => return self.latest_release(&repo),
             Request::WebUrl { path } => {
@@ -666,7 +740,7 @@ impl Bridge {
                         flag.store(true, Ordering::Relaxed);
                     }
                 }
-                self.needs_sign_in.store(false, Ordering::Relaxed);
+                self.clear_needs_sign_in();
                 if let Ok(mut cached) = self.graph.lock() {
                     *cached = None;
                 }
@@ -687,8 +761,7 @@ impl Bridge {
                 Ok(Value::Null)
             }
             Request::Status => Ok(json!({
-                "signedIn": self.auth.is_logged_in()
-                    && !self.needs_sign_in.load(Ordering::Relaxed),
+                "signedIn": self.auth.is_logged_in() && !self.needs_sign_in_active(),
                 "ready": matches!(*inner, Inner::Ready { .. }),
             })),
             Request::Root => Ok(item_json(&inner.provider()?.root().map_err(provider_failure)?)),
@@ -814,7 +887,7 @@ impl Bridge {
     fn graph_failure(&self, e: bd_graph::GraphError) -> Failure {
         if let bd_graph::GraphError::Auth(auth_err) = &e {
             if auth_err.is_permanent_rejection() {
-                self.needs_sign_in.store(true, Ordering::Relaxed);
+                self.mark_needs_sign_in();
                 return Failure::new("not_signed_in", e);
             }
         }
@@ -873,36 +946,75 @@ impl Bridge {
             *cached_provider = Some((drive, Provider::new(store, drive)));
         }
         let (_, scan_provider) = cached_provider.as_mut().expect("initialized above");
+        let is_initial_sync = !scan_provider
+            .store()
+            .has_completed_initial_sync(drive)
+            .unwrap_or(false);
+        let base_items = scan_provider
+            .store()
+            .counts(drive)
+            .map(|c| c.files + c.folders)
+            .unwrap_or(0);
+        let mut expected_total = if is_initial_sync {
+            self.runtime
+                .block_on(library::fetch_remote_item_count(&self.data_dir, &self.auth))
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        self.reading_total.store(expected_total, Ordering::Relaxed);
+        if is_initial_sync && base_items > 0 {
+            self.reading.store(base_items, Ordering::Relaxed);
+        }
         let account = self.data_dir.to_string_lossy().into_owned();
-        let mut doing: Option<bd_activity::Doing> = min_interval
-            .is_none()
-            .then(|| bd_activity::begin(&account, bd_activity::Kind::Read, "", 0));
+        let mut doing: Option<bd_activity::Doing> = (min_interval.is_none() || is_initial_sync)
+            .then(|| {
+                let task = bd_activity::begin(&account, bd_activity::Kind::Read, "", expected_total);
+                if is_initial_sync && base_items > 0 {
+                    task.at(base_items);
+                }
+                task
+            });
         let scan = self.runtime.block_on(bd_sync::observe_remote(
             &mut graph,
             scan_provider.store_mut(),
             drive,
             |scan| {
-                let items = scan.upserted + scan.deleted;
-                self.reading.store(items, Ordering::Relaxed);
+                if scan.resynced && expected_total == 0 && base_items > 0 {
+                    expected_total = base_items;
+                    self.reading_total.store(expected_total, Ordering::Relaxed);
+                    if let Some(task) = doing.as_ref() {
+                        task.set_total(expected_total);
+                    }
+                }
+                let page_items = scan.upserted + scan.deleted;
+                let display_items = if is_initial_sync && !scan.resynced {
+                    base_items.saturating_add(page_items)
+                } else {
+                    page_items
+                };
+                self.reading.store(display_items, Ordering::Relaxed);
                 let _ = std::fs::write(&stamp, b"");
-                if items > 0 {
-                    doing
-                        .get_or_insert_with(|| bd_activity::begin(&account, bd_activity::Kind::Read, "", 0))
-                        .at(items);
+                if display_items > 0 {
+                    let task = doing.get_or_insert_with(|| {
+                        bd_activity::begin(&account, bd_activity::Kind::Read, "", expected_total)
+                    });
+                    task.at(display_items);
                 }
             },
         ));
         drop(doing);
         self.reading.store(0, Ordering::Relaxed);
+        self.reading_total.store(0, Ordering::Relaxed);
         let _ = std::fs::write(&stamp, b"");
         let mut perms_updated = 0usize;
         if let Ok(scan) = &scan {
-            self.needs_sign_in.store(false, Ordering::Relaxed);
+            self.clear_needs_sign_in();
             if library::load(&self.data_dir).is_some() {
                 if min_interval.is_none() {
                     self.auth.clear_scope_cooldowns();
                 }
-                let force_perms = min_interval.is_none() || scan.upserted > 0;
+                let force_perms = min_interval.is_none();
                 perms_updated = self
                     .runtime
                     .block_on(library::sync_permissions(
@@ -928,7 +1040,7 @@ impl Bridge {
         let scan = scan.map_err(|e| {
             if let bd_sync::SyncError::Graph(bd_graph::GraphError::Auth(auth_err)) = &e {
                 if auth_err.is_permanent_rejection() {
-                    self.needs_sign_in.store(true, Ordering::Relaxed);
+                    self.mark_needs_sign_in();
                     return Failure::new("not_signed_in", e);
                 }
             }
@@ -1143,7 +1255,7 @@ impl Bridge {
             }
             if let write::WriteError::Remote(bd_graph::GraphError::Auth(auth_err)) = e {
                 if auth_err.is_permanent_rejection() {
-                    self.needs_sign_in.store(true, Ordering::Relaxed);
+                    self.mark_needs_sign_in();
                 }
             }
             // Ignored files (.DS_Store…) do not deserve an alert.
@@ -1247,7 +1359,12 @@ impl Bridge {
 
     fn login_begin(&self, client_id: String, scopes: Option<String>, mode: Option<String>) -> Reply {
         let auth = &self.auth;
-        let requested = scopes.as_deref().unwrap_or(DEFAULT_SCOPES);
+        let default_scopes = if library::needs_sharepoint_scopes(&self.data_dir) {
+            SHAREPOINT_SCOPES
+        } else {
+            DEFAULT_SCOPES
+        };
+        let requested = scopes.as_deref().unwrap_or(default_scopes);
         let force_device = mode.as_deref() == Some("device_code");
         let (flow, reply) = if !force_device {
             match self.runtime.block_on(auth.begin_browser_login(&client_id, requested)) {
@@ -1357,7 +1474,7 @@ impl Bridge {
             bd_auth::AuthError::Cancelled => Failure::new("cancelled", e),
             other => Failure::new("sign_in_failed", other),
         })?;
-        self.needs_sign_in.store(false, Ordering::Relaxed);
+        self.clear_needs_sign_in();
         let graph = self.graph()?;
         // Check existing account before attaching: if re-authenticating an already linked
         // profile, reject if the user signed into a different Microsoft account so state.db
@@ -1379,10 +1496,11 @@ impl Bridge {
             .block_on(graph.drive_info())
             .map_err(|e| self.graph_failure(e))?;
         cache_drive_metadata(&self.data_dir, &info);
+        let lib = library::load(&self.data_dir);
         if let Some(expected) = existing_username {
-            if library::load(&self.data_dir).is_none() && !expected.eq_ignore_ascii_case(&info.owner) {
+            if lib.is_none() && !expected.eq_ignore_ascii_case(&info.owner) {
                 let _ = self.auth.logout();
-                self.needs_sign_in.store(true, Ordering::Relaxed);
+                self.mark_needs_sign_in();
                 return Err(Failure::new(
                     "wrong_account",
                     format!(
@@ -1393,6 +1511,15 @@ impl Bridge {
             }
             return Ok(json!({ "owner": info.owner, "kind": info.kind.as_str() }));
         }
+        let info = match lib {
+            Some(lib) => bd_graph::DriveInfo {
+                id: lib.drive_id,
+                kind: bd_model::AccountKind::Business,
+                owner: lib.email,
+                web_url: if info.web_url.is_empty() { lib.web_url } else { info.web_url },
+            },
+            None => info,
+        };
         let mut inner = self.locked()?;
         let (owner, kind) = attach_info(&mut inner, info)?;
         Ok(json!({ "owner": owner, "kind": kind }))
@@ -2262,5 +2389,68 @@ mod tests {
             ask(&b, json!({"op": "fetch", "id": "A", "dest": dest}))["code"],
             "paused"
         );
+    }
+
+    #[test]
+    fn sharepoint_library_requests_sp_scopes_auto_heals_db_and_recovers_on_shared_token_update() {
+        let root = tempfile::tempdir().unwrap();
+        let root_path = root.path();
+        let token_v1 = json!({
+            "client_id": "cid-demo",
+            "refresh_token": "ref-v1",
+            "scopes": SHAREPOINT_SCOPES,
+            "access_token": "acc-v1",
+            "access_expires_at": 4_000_000_000u64,
+        });
+        std::fs::write(root_path.join("token.json"), token_v1.to_string()).unwrap();
+
+        let lib = library::Library {
+            drive_id: "b!sp-drive".into(),
+            list_id: "99999999-8888-7777-6666-555555555555".into(),
+            title: "Codex Cloud - Documents".into(),
+            web_url: "https://contoso.sharepoint.com/sites/codex".into(),
+            email: "eball@codextime.com".into(),
+            account_profile: None,
+        };
+        let lib_dir = library::create(root_path, root_path, &lib).unwrap();
+
+        // Both the SharePoint library and its owning account request SHAREPOINT_SCOPES on login_begin.
+        let parent_bridge = Bridge::open(root_path).unwrap();
+        let lib_bridge = Bridge::open(&lib_dir).unwrap();
+        for b in [&parent_bridge, &lib_bridge] {
+            let begin = ask(b, json!({"op": "login_begin", "client_id": "cid-demo"}))["ok"].clone();
+            let uri = begin["uri"].as_str().unwrap();
+            assert!(uri.contains("Sites.ReadWrite.All"), "{uri}");
+            assert!(uri.contains("Files.ReadWrite.All"), "{uri}");
+            let _ = ask(b, json!({"op": "login_cancel"}));
+        }
+
+        // Simulate a library whose state.db & account.json were wiped by the old duplicate-account sign_out bug.
+        assert_eq!(ask(&lib_bridge, json!({"op": "sign_out"}))["ok"], Value::Null);
+        assert_eq!(ask(&lib_bridge, json!({"op": "status"}))["ok"]["ready"], false);
+        drop(lib_bridge);
+
+        // Reopening Bridge auto-heals the library's state.db and account.json from library.json.
+        let healed = Bridge::open(&lib_dir).unwrap();
+        assert_eq!(
+            ask(&healed, json!({"op": "status"}))["ok"],
+            json!({"signedIn": true, "ready": true})
+        );
+        assert!(lib_dir.join(ACCOUNT_FILE).exists());
+
+        // When needs_sign_in is raised on the library, updating the shared token.json on disk
+        // (as when the user re-authenticates the owning OneDrive account) automatically recovers it.
+        healed.mark_needs_sign_in();
+        assert_eq!(ask(&healed, json!({"op": "status"}))["ok"]["signedIn"], false);
+
+        let token_v2 = json!({
+            "client_id": "cid-demo",
+            "refresh_token": "ref-v2",
+            "scopes": SHAREPOINT_SCOPES,
+            "access_token": "acc-v2",
+            "access_expires_at": 4_000_000_000u64,
+        });
+        std::fs::write(root_path.join("token.json"), token_v2.to_string()).unwrap();
+        assert_eq!(ask(&healed, json!({"op": "status"}))["ok"]["signedIn"], true);
     }
 }

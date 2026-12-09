@@ -55,11 +55,24 @@ impl Accounts {
     }
 
     fn watch_account(entity: &Entity<AppState>, cx: &mut Context<Self>) -> Subscription {
-        cx.observe(entity, |this, state, cx| {
-            let gone = {
+        let mut seen_sign_in_seq = entity.read(cx).sign_in_seq;
+        cx.observe(entity, move |this, state, cx| {
+            let (gone, new_seq) = {
                 let s = state.read(cx);
-                s.secondary && s.unlinked && !s.busy
+                (s.secondary && s.unlinked && !s.busy, s.sign_in_seq)
             };
+            if new_seq != seen_sign_in_seq {
+                seen_sign_in_seq = new_seq;
+                let others: Vec<Entity<AppState>> = this
+                    .list
+                    .iter()
+                    .filter(|other| *other != &state)
+                    .cloned()
+                    .collect();
+                for other in others {
+                    other.update(cx, |s, cx| s.check_recovered_auth(cx));
+                }
+            }
             if gone {
                 if let Some(index) = this.list.iter().position(|e| e == &state) {
                     this.forget(index, cx);
