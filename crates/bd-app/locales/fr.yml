@@ -57,6 +57,8 @@ error:
   login_item: "le système a refusé le réglage d'ouverture de session"
   no_data_dir: "dossier de données introuvable"
   folder_unavailable: "le dossier n'existe que dans l'app installée"
+  migration_no_folders: "aucun dossier du profil correspondant n’a été trouvé à migrer"
+  onedrive_kept_running: "OneDrive est resté en cours d’exécution car la migration des dossiers est incomplète"
 header:
   connected: "Connecté"
 account:
