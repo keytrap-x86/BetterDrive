@@ -134,6 +134,16 @@ pub struct DetectedDrive {
     pub cid: Option<String>,
     pub drive_id: Option<String>,
     pub web_url: Option<String>,
+    /// SharePoint SiteId GUID (when discovered from registry or OneDrive `libraryScope` `.ini`).
+    pub site_id: Option<String>,
+    /// SharePoint WebId GUID (when discovered from registry or OneDrive `libraryScope` `.ini`).
+    pub web_id: Option<String>,
+    /// SharePoint ListId GUID (when discovered from registry or OneDrive `libraryScope` `.ini`).
+    pub list_id: Option<String>,
+    /// SharePoint site display title (used for Graph URL/name fallback and UI grouping).
+    pub site_title: Option<String>,
+    /// SharePoint document library display title (used for Graph URL/name fallback).
+    pub library_title: Option<String>,
     pub folder: PathBuf,
     pub sync_root_id: Option<String>,
     /// Files already completely resident on disk (adopted with zero re-download).
@@ -483,10 +493,25 @@ pub trait Host: Send + Sync + 'static {
     ) -> Result<TakeoverSummary, String> {
         Err(rust_i18n::t!("error.not_on_this_system").into_owned())
     }
+    /// Takes over `onedrive_folder` in-place as part of a coordinated multi-drive batch
+    /// where the official OneDrive client has already been stopped once in Phase 3.
+    fn take_over_onedrive_folder_without_stopping(
+        &self,
+        onedrive_folder: &std::path::Path,
+        account_data_dir: &std::path::Path,
+    ) -> Result<TakeoverSummary, String> {
+        self.take_over_onedrive_folder(onedrive_folder, account_data_dir)
+    }
     /// Cleanly reverts an in-place takeover so the official OneDrive client can
     /// resume managing the folder without placeholder conflicts.
     fn revert_onedrive_takeover(&self) -> Result<(), String> {
         Err(rust_i18n::t!("error.not_on_this_system").into_owned())
+    }
+    /// Reverts only this account's taken-over BetterDrive root (unregistering its sync root,
+    /// scrubbing placeholders / restoring Linux backup, and clearing its per-account record)
+    /// without relaunching OneDrive yet — used by atomic multi-root rollback.
+    fn revert_takeover_root_only(&self) -> Result<(), String> {
+        self.revert_onedrive_takeover()
     }
     /// Opens the OS Login Items settings screen when the user explicitly asks
     /// (macOS does not let an app disable another app's login item programmatically).

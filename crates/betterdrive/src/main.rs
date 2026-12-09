@@ -220,7 +220,7 @@ async fn main() -> Result<()> {
                 println!("Waiting for confirmation…");
                 auth.finish_device_login(client_id, &code).await?;
             } else {
-                match auth.begin_browser_login(client_id, DEFAULT_SCOPES).await {
+                match auth.begin_browser_login(client_id, DEFAULT_SCOPES, None).await {
                     Ok(login) => {
                         println!("Open this URL in your browser to sign in:\n{}", login.authorize_url);
                         println!("Waiting for confirmation…");

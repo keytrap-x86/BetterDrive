@@ -1636,11 +1636,21 @@ impl MainView {
         let nameable = state.folder_name.is_some();
         let account = state.account.clone();
         let file_manager = state.file_manager();
+        let login_hint = state.preferred_login_hint();
         let login_prompt_now = login_prompt(state);
         let show_status = busy || state.status.failed;
 
-        let detected_drives = found.as_ref().map(|f| f.drives.clone()).unwrap_or_default();
-        let show_detected = !secondary && !library && !detected_drives.is_empty();
+        let detected_drives = found
+            .as_ref()
+            .map(|f| self.accounts.read(cx).unmigrated_detected_drives(f, cx))
+            .unwrap_or_default();
+        let (selected_drives, all_drives_selected, confirm_stop_partial) = {
+            let accounts_ref = self.accounts.read(cx);
+            let selected = accounts_ref.migration.selected_drives(&detected_drives);
+            let all_sel = accounts_ref.migration.all_selected(&detected_drives);
+            (selected, all_sel, accounts_ref.migration.confirm_stop_with_unselected)
+        };
+        let show_detected = !library && !detected_drives.is_empty();
 
         // Keep wizard step synced with sign-in transitions (e.g. completing OAuth in browser).
         if !signed_in {
@@ -1674,7 +1684,10 @@ impl MainView {
             .position(|&s| s == self.wizard_step)
             .unwrap_or(0);
 
-        let using_takeover = choices.folder && choices.take_over_in_place && takeover_drive.is_some();
+        let using_takeover = choices.folder
+            && choices.take_over_in_place
+            && (takeover_drive.is_some()
+                || selected_drives.iter().any(|d| d.can_take_over_in_place));
         let replaceable = found.as_ref().filter(|f| !secondary && (f.running || f.autostart));
         let signed_in_email = account
             .as_ref()
@@ -2052,6 +2065,10 @@ impl MainView {
 
             WizardStep::SignIn => {
                 let requesting_code = busy && login_prompt_now.is_none();
+                let sign_in_label = match login_hint.as_deref() {
+                    Some(email) => text(t!("wizard.signin_hint_btn", email = email)),
+                    None => text(t!("account.sign_in")),
+                };
                 v_flex()
                     .gap_4()
                     .child(
@@ -2075,6 +2092,8 @@ impl MainView {
                                         h_flex()
                                             .gap_2()
                                             .items_center()
+                                            .flex_wrap()
+                                            .justify_center()
                                             .when(requesting_code, |bar| {
                                                 bar.child(
                                                     btn_ghost("setup-cancel-request", palette, cx)
@@ -2087,13 +2106,25 @@ impl MainView {
                                             .child(
                                                 wizard_primary("setup-sign-in")
                                                     .px_6()
-                                                    .label(text(t!("account.sign_in")))
+                                                    .label(sign_in_label)
                                                     .disabled_cursor(busy)
                                                     .on_click(cx.listener(|this, _, _, cx| {
                                                         this.state.update(cx, |s, cx| s.sign_in(cx))
                                                     })),
                                             ),
-                                    ),
+                                    )
+                                    .when(login_hint.is_some() && !requesting_code, |col| {
+                                        col.child(
+                                            btn_ghost("setup-sign-in-different", palette, cx)
+                                                .label(text(t!("wizard.signin_different")))
+                                                .disabled_cursor(busy)
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.state.update(cx, |s, cx| {
+                                                        s.sign_in_different_account(cx)
+                                                    })
+                                                })),
+                                        )
+                                    }),
                             )
                             .children(self.render_login_box(
                                 "setup-login-code-presence",
@@ -2120,70 +2151,174 @@ impl MainView {
             }
 
             WizardStep::Detected => {
-                let mut list = card(palette);
+                let groups = crate::accounts::group_detected_drives(&detected_drives);
                 let mut warnings: Vec<String> = Vec::new();
-                for (idx, drive) in detected_drives.iter().enumerate() {
-                    if idx > 0 {
-                        list = list.child(divider_inset(palette, 64.));
-                    }
-                    for w in &drive.warnings {
-                        if !warnings.contains(w) {
-                            warnings.push(w.clone());
-                        }
-                    }
-                    let is_sp = drive.kind == Some(crate::host::DetectedDriveKind::SharePointLibrary);
-                    let mut badges = h_flex().gap_1p5().items_center().flex_wrap();
-                    if drive.hydrated_bytes > 0 {
-                        badges = badges.child(pill(
-                            text(t!("wizard.badge_local", size = human_size(drive.hydrated_bytes))),
-                            palette.active_text,
-                            palette.primary_soft,
-                        ));
-                    }
-                    if drive.dehydrated_files > 0 {
-                        badges = badges.child(pill(
-                            text(t!("wizard.badge_cloud", count = group_thousands(drive.dehydrated_files))),
-                            palette.muted,
-                            palette.surface_subtle,
-                        ));
-                    }
-                    if drive.pinned_count > 0 {
-                        badges = badges.child(pill(
-                            text(t!("setup.drive_pinned_count", count = drive.pinned_count)),
-                            palette.muted,
-                            palette.surface_subtle,
-                        ));
-                    }
-                    list = list.child(
+                if !all_drives_selected {
+                    warnings.push(t!("wizard.warn_partial_selection").into_owned());
+                }
+                let mut groups_col = v_flex().gap_3();
+                let mut drive_row_idx: usize = 0;
+
+                for (group_idx, group) in groups.into_iter().enumerate() {
+                    let group_signed_in = group
+                        .email
+                        .as_deref()
+                        .map(|email| self.accounts.read(cx).is_email_signed_in(email, cx))
+                        .unwrap_or(true);
+                    let group_has_sp = group.drives.iter().any(|d| {
+                        d.kind == Some(crate::host::DetectedDriveKind::SharePointLibrary)
+                    });
+                    let header_label: SharedString = group
+                        .email
+                        .clone()
+                        .map(Into::into)
+                        .unwrap_or_else(|| text(t!("wizard.group_local")));
+                    let sign_in_email = group.email.clone();
+
+                    let mut group_card = card(palette).child(
                         h_flex()
                             .px_4()
-                            .py_3p5()
-                            .gap_3()
+                            .py_2p5()
+                            .gap_2()
                             .items_center()
-                            .child(service_hero_badge(is_sp, 36., palette))
+                            .justify_between()
+                            .bg(palette.surface_subtle.opacity(0.6))
                             .child(
-                                v_flex()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .gap_1()
-                                    .child(
-                                        div()
-                                            .text_sm()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(palette.fg)
-                                            .truncate()
-                                            .child(drive.label.clone()),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(palette.muted)
-                                            .truncate()
-                                            .child(drive.folder.display().to_string()),
-                                    )
-                                    .child(badges),
-                            ),
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(palette.muted)
+                                    .truncate()
+                                    .child(header_label),
+                            )
+                            .child(if group_signed_in {
+                                pill(
+                                    text(t!("wizard.group_signed_in")),
+                                    palette.success,
+                                    palette.success.opacity(0.14),
+                                )
+                                .into_any_element()
+                            } else {
+                                btn_secondary(("wizard-group-signin", group_idx))
+                                    .label(text(t!("wizard.group_sign_in")))
+                                    .disabled_cursor(busy)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.accounts.update(cx, |a, cx| {
+                                            a.sign_in_for_migration(
+                                                sign_in_email.clone(),
+                                                group_has_sp,
+                                                cx,
+                                            );
+                                        });
+                                    }))
+                                    .into_any_element()
+                            }),
                     );
+
+                    for drive in group.drives {
+                        let idx = drive_row_idx;
+                        drive_row_idx += 1;
+                        group_card = group_card.child(divider(palette));
+                        for w in &drive.warnings {
+                            if !warnings.contains(w) {
+                                warnings.push(w.clone());
+                            }
+                        }
+                        let is_sp = drive.kind == Some(crate::host::DetectedDriveKind::SharePointLibrary);
+                        let is_checked = self.accounts.read(cx).is_drive_selected(&drive.folder);
+                        let folder_path = drive.folder.clone();
+                        let view = cx.entity().clone();
+
+                        let mut badges = h_flex().gap_1p5().items_center().flex_wrap();
+                        if !group_signed_in {
+                            badges = badges.child(pill(
+                                text(t!("wizard.badge_needs_signin")),
+                                palette.warning,
+                                palette.warning.opacity(0.14),
+                            ));
+                        } else if drive.can_take_over_in_place {
+                            badges = badges.child(pill(
+                                text(t!("wizard.badge_ready_inplace")),
+                                palette.success,
+                                palette.success.opacity(0.14),
+                            ));
+                        } else {
+                            badges = badges.child(pill(
+                                text(t!("wizard.badge_parallel_mount")),
+                                palette.muted,
+                                palette.surface_subtle,
+                            ));
+                        }
+                        if drive.hydrated_bytes > 0 {
+                            badges = badges.child(pill(
+                                text(t!("wizard.badge_local", size = human_size(drive.hydrated_bytes))),
+                                palette.active_text,
+                                palette.primary_soft,
+                            ));
+                        }
+                        if drive.dehydrated_files > 0 {
+                            badges = badges.child(pill(
+                                text(t!("wizard.badge_cloud", count = group_thousands(drive.dehydrated_files))),
+                                palette.muted,
+                                palette.surface_subtle,
+                            ));
+                        }
+                        if drive.pinned_count > 0 {
+                            badges = badges.child(pill(
+                                text(t!("setup.drive_pinned_count", count = drive.pinned_count)),
+                                palette.muted,
+                                palette.surface_subtle,
+                            ));
+                        }
+                        group_card = group_card.child(
+                            h_flex()
+                                .px_4()
+                                .py_3p5()
+                                .gap_3()
+                                .items_center()
+                                .child(animated_checkbox(
+                                    ("wizard-drive-check", idx),
+                                    is_checked,
+                                    busy,
+                                    None::<SharedString>,
+                                    palette,
+                                    window,
+                                    cx,
+                                    move |_, _, cx| {
+                                        let folder = folder_path.clone();
+                                        view.update(cx, |this, cx| {
+                                            this.accounts.update(cx, |a, cx| {
+                                                a.toggle_detected_drive(&folder, cx);
+                                            });
+                                        });
+                                    },
+                                ))
+                                .child(service_hero_badge(is_sp, 36., palette))
+                                .child(
+                                    v_flex()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .gap_1()
+                                        .child(
+                                            div()
+                                                .text_sm()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(palette.fg)
+                                                .truncate()
+                                                .child(drive.label.clone()),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(palette.muted)
+                                                .truncate()
+                                                .child(drive.folder.display().to_string()),
+                                        )
+                                        .child(badges),
+                                ),
+                        );
+                    }
+                    groups_col = groups_col.child(group_card);
                 }
 
                 v_flex()
@@ -2192,7 +2327,7 @@ impl MainView {
                         text(t!("wizard.detected_title")),
                         text(t!("wizard.detected_subtitle")),
                     ))
-                    .child(list)
+                    .child(groups_col)
                     .children(warnings.into_iter().map(|warning| {
                         h_flex()
                             .px_3p5()
@@ -2637,6 +2772,31 @@ impl MainView {
                     }),
                 );
 
+                let is_multi_drive_batch = selected_drives.len() > 1
+                    || selected_drives
+                        .iter()
+                        .any(|d| d.kind == Some(crate::host::DetectedDriveKind::SharePointLibrary));
+                if is_multi_drive_batch {
+                    let names = selected_drives
+                        .iter()
+                        .map(|d| d.label.as_str())
+                        .collect::<Vec<_>>()
+                        .join(" · ");
+                    summary = summary.child(divider(palette)).child(
+                        row(
+                            IconName::HardDrive,
+                            text(t!("wizard.review_selected_drives")),
+                            detail(names, palette.muted),
+                            palette,
+                        )
+                        .child(pill(
+                            text(t!("wizard.review_drives_count", count = selected_drives.len())),
+                            palette.active_text,
+                            palette.primary_soft,
+                        )),
+                    );
+                }
+
                 if !secondary && can_migrate_setup && choices.migrate_folders && !using_takeover {
                     let kfm_folders = found
                         .as_ref()
@@ -2652,9 +2812,14 @@ impl MainView {
                     );
                 }
 
+                let will_stop_onedrive = crate::accounts::should_stop_onedrive(
+                    all_drives_selected,
+                    confirm_stop_partial,
+                    using_takeover || choices.stop_onedrive,
+                );
                 if !secondary && (using_takeover || replaceable.is_some()) {
                     summary = summary.child(divider(palette));
-                    if using_takeover {
+                    if using_takeover && all_drives_selected {
                         summary = summary.child(
                             row(
                                 IconName::Power,
@@ -2666,6 +2831,38 @@ impl MainView {
                                 text(t!("wizard.pill_disabled")),
                                 palette.success,
                                 palette.success.opacity(0.14),
+                            )),
+                        );
+                    } else if !all_drives_selected {
+                        let view = cx.entity().clone();
+                        summary = summary.child(
+                            row(
+                                IconName::Power,
+                                text(t!("wizard.review_onedrive")),
+                                detail(
+                                    text(if confirm_stop_partial {
+                                        t!("wizard.confirm_stop_partial")
+                                    } else {
+                                        t!("wizard.review_od_keep_running")
+                                    }),
+                                    palette.muted,
+                                ),
+                                palette,
+                            )
+                            .child(animated_switch(
+                                "wizard-review-confirm-stop-partial",
+                                confirm_stop_partial,
+                                busy,
+                                palette,
+                                window,
+                                cx,
+                                move |next, _, cx| {
+                                    view.update(cx, |this, cx| {
+                                        this.accounts.update(cx, |a, cx| {
+                                            a.set_confirm_stop_with_unselected(next, cx)
+                                        });
+                                    });
+                                },
                             )),
                         );
                     } else {
@@ -2763,7 +2960,7 @@ impl MainView {
                     );
                 }
 
-                let cta_label = if using_takeover || (!secondary && replaceable.is_some() && choices.stop_onedrive) {
+                let cta_label = if using_takeover || (!secondary && replaceable.is_some() && will_stop_onedrive) {
                     text(t!("wizard.finish_switch"))
                 } else {
                     text(t!("setup.finish"))
@@ -2775,6 +2972,33 @@ impl MainView {
                         text(t!("wizard.review_title")),
                         text(t!("wizard.review_subtitle")),
                     ))
+                    .when(!all_drives_selected && (using_takeover || replaceable.is_some()), |col| {
+                        col.child(
+                            h_flex()
+                                .px_3p5()
+                                .py_2p5()
+                                .gap_2()
+                                .items_start()
+                                .rounded(px(10.))
+                                .bg(palette.warning.opacity(0.12))
+                                .border_1()
+                                .border_color(palette.warning.opacity(0.28))
+                                .text_xs()
+                                .child(
+                                    Icon::new(IconName::TriangleAlert)
+                                        .small()
+                                        .text_color(palette.warning)
+                                        .flex_none(),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_color(palette.fg)
+                                        .child(text(t!("wizard.warn_partial_selection"))),
+                                ),
+                        )
+                    })
                     .child(summary)
                     .child(
                         h_flex()
@@ -2808,7 +3032,7 @@ impl MainView {
                                                         .to_string()
                                                 })
                                         });
-                                        this.state.update(cx, |s, cx| s.finish_setup(name, cx))
+                                        this.accounts.update(cx, |a, cx| a.finish_batch_migration(name, cx))
                                     })),
                             ),
                     )
@@ -7248,7 +7472,7 @@ impl MainView {
         let show_updates = state.updates_available || state.manual_updates;
         let can_expedite = state.can_expedite_update();
         let update_disabled = state.is_checking_updates() || state.is_installing_update();
-        let takeover_active = state.takeover_active;
+        let takeover_active = self.accounts.read(cx).any_takeover_active(cx);
         let onedrive_stopped = state.onedrive_stopped;
         let supports_migration = state.supports_profile_migration;
         let migrated_folders = state.migrated_folders.clone();
@@ -7328,7 +7552,7 @@ impl MainView {
                                             .disabled_cursor(busy)
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 if takeover_active {
-                                                    this.app.update(cx, |s, cx| s.revert_onedrive_takeover(cx));
+                                                    this.accounts.update(cx, |a, cx| a.revert_all_takeovers(cx));
                                                 } else {
                                                     this.app.update(cx, |s, cx| s.restore_onedrive(cx));
                                                 }

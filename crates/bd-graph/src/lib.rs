@@ -10,7 +10,7 @@ pub mod sharepoint;
 mod wire;
 
 pub use fake::FakeDrive;
-pub use http::{AccountInfo, DriveInfo, GraphClient, ItemWebActions, GRAPH_BASE};
+pub use http::{AccountInfo, DriveInfo, GraphClient, ItemWebActions, ResolvedLibraryDrive, GRAPH_BASE};
 pub use memory::{MemoryDrive, ROOT_ID as MEMORY_ROOT_ID};
 pub use readonly::ReadOnly;
 pub use sharepoint::{sharepoint_scope_for_url, SharePointClient, SharePointListMeta, SharePointPermsPage};

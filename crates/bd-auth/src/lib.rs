@@ -516,8 +516,15 @@ impl Authenticator {
 
     /// Step 1 of the PKCE + loopback flow: binds a local callback port and builds
     /// the Microsoft authorization URL to open in the user's system browser.
-    pub async fn begin_browser_login(&self, client_id: &str, scopes: &str) -> Result<BrowserLogin> {
-        Self::bind_loopback_login(&self.authority, client_id, scopes, None, true).await
+    /// When `login_hint` is non-empty, Microsoft pre-fills that account; otherwise
+    /// `prompt=select_account` is sent so the user can choose freely.
+    pub async fn begin_browser_login(
+        &self,
+        client_id: &str,
+        scopes: &str,
+        login_hint: Option<&str>,
+    ) -> Result<BrowserLogin> {
+        Self::bind_loopback_login(&self.authority, client_id, scopes, login_hint, true).await
     }
 
     /// Step 2 of the PKCE + loopback flow: waits for the browser redirect and
@@ -1445,7 +1452,7 @@ mod tests {
         let cache = std::env::temp_dir().join(format!("bd-auth-pkce-test-{}.json", std::process::id()));
         let _ = std::fs::remove_file(&cache);
         let auth = Authenticator::with_authority(&cache, &format!("http://127.0.0.1:{token_port}"));
-        let login = auth.begin_browser_login("cid-test", DEFAULT_SCOPES).await.unwrap();
+        let login = auth.begin_browser_login("cid-test", DEFAULT_SCOPES, None).await.unwrap();
 
         let parsed = Url::parse(&login.authorize_url).unwrap();
         let params: std::collections::HashMap<String, String> = parsed
@@ -1508,7 +1515,7 @@ mod tests {
     async fn browser_login_surfaces_oauth_error_from_callback() {
         let cache = std::env::temp_dir().join(format!("bd-auth-pkce-err-{}.json", std::process::id()));
         let auth = Authenticator::with_authority(&cache, "http://127.0.0.1:1");
-        let login = auth.begin_browser_login("cid-test", DEFAULT_SCOPES).await.unwrap();
+        let login = auth.begin_browser_login("cid-test", DEFAULT_SCOPES, None).await.unwrap();
         let state = Url::parse(&login.authorize_url)
             .unwrap()
             .query_pairs()
@@ -2160,6 +2167,36 @@ mod tests {
 
         server.await.unwrap();
         cleanup_cache(&cache);
+    }
+
+    #[tokio::test]
+    async fn browser_login_sets_login_hint_or_select_account() {
+        let cache = std::env::temp_dir().join(format!("bd-auth-hint-test-{}.json", std::process::id()));
+        let auth = Authenticator::with_authority(&cache, "http://127.0.0.1:1");
+
+        let with_hint = auth
+            .begin_browser_login("cid-test", DEFAULT_SCOPES, Some("alice@contoso.com"))
+            .await
+            .unwrap();
+        let params: std::collections::HashMap<String, String> = Url::parse(&with_hint.authorize_url)
+            .unwrap()
+            .query_pairs()
+            .map(|(k, v)| (k.into_owned(), v.into_owned()))
+            .collect();
+        assert_eq!(params.get("login_hint").map(String::as_str), Some("alice@contoso.com"));
+        assert!(!params.contains_key("prompt"));
+
+        let without_hint = auth
+            .begin_browser_login("cid-test", DEFAULT_SCOPES, None)
+            .await
+            .unwrap();
+        let params: std::collections::HashMap<String, String> = Url::parse(&without_hint.authorize_url)
+            .unwrap()
+            .query_pairs()
+            .map(|(k, v)| (k.into_owned(), v.into_owned()))
+            .collect();
+        assert!(!params.contains_key("login_hint"));
+        assert_eq!(params.get("prompt").map(String::as_str), Some("select_account"));
     }
 
     #[tokio::test]

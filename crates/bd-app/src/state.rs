@@ -124,7 +124,7 @@ pub struct Status {
 }
 
 impl Status {
-    fn info(text: impl Into<String>) -> Self {
+    pub(crate) fn info(text: impl Into<String>) -> Self {
         Self {
             text: text.into().into(),
             failed: false,
@@ -627,6 +627,8 @@ pub struct AppState {
     paused_notice: Option<std::time::Instant>,
     /// Shared app data directory (used by secondary accounts to read notification toggles).
     shared_dir: Option<std::path::PathBuf>,
+    /// Optional OAuth `login_hint` pre-filled from a detected OneDrive account email.
+    pub login_hint: Option<String>,
 }
 
 /// Calls the engine and returns the value of `ok`, or `(code, message)` on failure.
@@ -950,6 +952,7 @@ impl AppState {
             manual_updates: host.manual_updates(),
             paused_notice: None,
             shared_dir,
+            login_hint: None,
             host,
         };
         if let Some(bridge) = &this.bridge {
@@ -993,9 +996,12 @@ impl AppState {
             this.refresh_disk_usage(cx);
         }
         // Detect the official OneDrive app and migrated profile folders off the UI thread.
-        // Only run the full per-drive folder audit during first-run onboarding; onboarded
-        // accounts and SharePoint libraries use the lightweight status probe.
-        if let Some(scope) = startup_discovery_scope(secondary, this.library, this.settings.onboarded) {
+        // Only run the full per-drive folder audit during first-run onboarding (including
+        // secondary accounts so secondary onboarding can offer takeover of remaining roots);
+        // onboarded accounts and SharePoint libraries use the lightweight status probe.
+        let discovery_scope = startup_discovery_scope(secondary, this.library, this.settings.onboarded)
+            .or_else(|| (!this.library && !this.settings.onboarded).then_some(OneDriveDiscovery::WithDriveAudit));
+        if let Some(scope) = discovery_scope {
             if let Some(token) = this.onedrive_refresh.try_begin() {
                 let host = this.host.clone();
                 cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
@@ -1010,6 +1016,13 @@ impl AppState {
                         .await;
                     let _ = this.update(cx, |this, cx| {
                         if this.onedrive_refresh.finish(token) {
+                            if this.login_hint.is_none() {
+                                if let Some(ref f) = found {
+                                    if f.accounts.len() == 1 {
+                                        this.login_hint = Some(f.accounts[0].clone());
+                                    }
+                                }
+                            }
                             this.onedrive = found;
                             this.onedrive_stopped = stopped;
                             this.migrated_folders = migrated;
@@ -1416,6 +1429,7 @@ impl AppState {
             manual_updates: false,
             paused_notice: None,
             shared_dir: None,
+            login_hint: Some("sam@example.com".into()),
             host,
         }
     }
@@ -1870,13 +1884,54 @@ impl AppState {
             .map(str::to_owned)
     }
 
-    /// Browser PKCE sign-in (falling back to device code if loopback binding is unavailable).
+    /// Returns the preferred OAuth `login_hint` for this account (explicit hint,
+    /// signed-in account email, or single detected OneDrive account email).
+    pub fn preferred_login_hint(&self) -> Option<String> {
+        if let Some(hint) = self.login_hint.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            return Some(hint.to_owned());
+        }
+        if let Some(email) = self
+            .account
+            .as_ref()
+            .map(|a| a.email.trim())
+            .filter(|e| !e.is_empty())
+        {
+            return Some(email.to_owned());
+        }
+        if let Some(found) = &self.onedrive {
+            if found.accounts.len() == 1 && !found.accounts[0].trim().is_empty() {
+                return Some(found.accounts[0].trim().to_owned());
+            }
+        }
+        None
+    }
+
+    /// Browser PKCE sign-in (falling back to device code if loopback binding is unavailable),
+    /// pre-filling `login_hint` when a detected OneDrive account email is known.
     pub fn sign_in(&mut self, cx: &mut Context<Self>) {
-        self.sign_in_with_scopes(None, cx);
+        let hint = self.preferred_login_hint();
+        self.sign_in_with_hint(None, hint.as_deref(), cx);
+    }
+
+    /// Browser PKCE sign-in forcing `prompt=select_account` (no `login_hint`) so the user
+    /// can choose a different Microsoft account.
+    pub fn sign_in_different_account(&mut self, cx: &mut Context<Self>) {
+        self.sign_in_with_hint(None, None, cx);
     }
 
     /// Sign-in requesting optional custom OAuth scopes (e.g. incremental SharePoint consent).
     pub fn sign_in_with_scopes(&mut self, scopes: Option<&str>, cx: &mut Context<Self>) {
+        let hint = self.preferred_login_hint();
+        self.sign_in_with_hint(scopes, hint.as_deref(), cx);
+    }
+
+    /// Sign-in requesting optional custom OAuth scopes and optional `login_hint`.
+    pub fn sign_in_with_hint(
+        &mut self,
+        scopes: Option<&str>,
+        login_hint: Option<&str>,
+        cx: &mut Context<Self>,
+    ) {
         let client_id = self.host.client_id();
         let Some(bridge) = self.bridge.clone() else {
             // Demo mode: advance immediately into the guided wizard without network I/O.
@@ -1902,11 +1957,18 @@ impl AppState {
         cx.notify();
         let host = self.host.clone();
         let scopes = scopes.map(str::to_owned);
+        let login_hint = login_hint
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
         cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
             let engine = bridge.clone();
             let mut params = json!({ "client_id": client_id });
             if let Some(s) = scopes {
                 params["scopes"] = json!(s);
+            }
+            if let Some(h) = login_hint {
+                params["login_hint"] = json!(h);
             }
             let begin = cx
                 .background_spawn(async move { call(&engine, "login_begin", params) })
@@ -2786,16 +2848,19 @@ impl AppState {
         }
     }
 
-    /// Returns the detected OneDrive root folder that matches the signed-in account
-    /// and is eligible for safe in-place takeover, if any.
+    /// Returns the detected OneDrive or SharePoint root folder that matches this
+    /// account (primary, secondary, or SharePoint library) and is eligible for safe
+    /// in-place takeover, if any.
     pub fn matching_takeover_drive(&self) -> Option<crate::host::DetectedDrive> {
-        select_matching_takeover_drive(
-            self.account.as_ref(),
-            self.onedrive.as_ref(),
-            self.secondary,
-            self.library,
-            self.supports_in_place_takeover,
-        )
+        if !self.supports_in_place_takeover {
+            return None;
+        }
+        let found = self.onedrive.as_ref()?;
+        let library_meta = self
+            .library
+            .then(|| self.host.data_dir().ok().and_then(|d| bd_ffi::library::load(&d)))
+            .flatten();
+        match_takeover_drive(&found.drives, self.account.as_ref(), self.library, library_meta.as_ref())
     }
 
     pub fn toggle_setup(&mut self, change: impl FnOnce(&mut SetupChoices), cx: &mut Context<Self>) {
@@ -2826,11 +2891,9 @@ impl AppState {
         }
         let mut choices = self.setup;
         if self.secondary {
-            // The app itself was set up with the first account.
+            // App-wide settings stay scoped to the primary account; drive-level
+            // migration and in-place takeover remain available for secondary accounts.
             choices.launch_at_login = false;
-            choices.stop_onedrive = false;
-            choices.take_over_in_place = false;
-            choices.migrate_folders = false;
             choices.import_settings = false;
         }
         let takeover_drive = if choices.folder && choices.take_over_in_place {
@@ -3126,7 +3189,7 @@ impl AppState {
         self.tell(Status::info(text), cx);
     }
 
-    fn tell(&mut self, notice: Status, cx: &mut Context<Self>) {
+    pub(crate) fn tell(&mut self, notice: Status, cx: &mut Context<Self>) {
         let text = notice.text.clone();
         self.notice = Some(notice);
         cx.notify();
@@ -3773,6 +3836,71 @@ fn update_check_delay(base: Duration, max_jitter: Duration) -> Duration {
     hasher.write_u32(std::process::id());
     let jitter_secs = hasher.finish() % (max_secs + 1);
     base + Duration::from_secs(jitter_secs)
+}
+
+/// Pure matching logic for selecting the detected OneDrive or SharePoint root
+/// eligible for safe in-place takeover for a given account or SharePoint library.
+///
+/// Personal and Business accounts require strict Graph-to-local identity verification
+/// via [`drive_matches_account`] (failing closed when identity is absent or conflicting).
+pub(crate) fn match_takeover_drive(
+    drives: &[crate::host::DetectedDrive],
+    account: Option<&Account>,
+    is_library: bool,
+    library_meta: Option<&bd_ffi::library::Library>,
+) -> Option<crate::host::DetectedDrive> {
+    if is_library {
+        let lib = library_meta?;
+        let candidates: Vec<&crate::host::DetectedDrive> = drives
+            .iter()
+            .filter(|d| {
+                d.can_take_over_in_place && d.kind == Some(crate::host::DetectedDriveKind::SharePointLibrary)
+            })
+            .collect();
+        if candidates.is_empty() {
+            return None;
+        }
+        // 1. Match by SharePoint ListId GUID.
+        if !lib.list_id.is_empty() {
+            if let Some(exact) = candidates.iter().find(|d| {
+                d.list_id
+                    .as_deref()
+                    .is_some_and(|id| id.eq_ignore_ascii_case(&lib.list_id))
+            }) {
+                return Some((*exact).clone());
+            }
+        }
+        // 2. Match by normalized webUrl.
+        if !lib.web_url.is_empty() {
+            let target = lib.web_url.trim_end_matches('/').to_lowercase();
+            if let Some(exact) = candidates.iter().find(|d| {
+                d.web_url
+                    .as_deref()
+                    .map(|u| u.trim_end_matches('/').to_lowercase())
+                    .is_some_and(|u| {
+                        u == target || u.starts_with(&format!("{target}/")) || target.starts_with(&format!("{u}/"))
+                    })
+            }) {
+                return Some((*exact).clone());
+            }
+        }
+        // 3. Match by title + owning email.
+        if !lib.title.is_empty() {
+            if let Some(exact) = candidates.iter().find(|d| {
+                d.label.eq_ignore_ascii_case(&lib.title)
+                    && (lib.email.is_empty()
+                        || d.email
+                            .as_deref()
+                            .is_none_or(|e| e.eq_ignore_ascii_case(&lib.email)))
+            }) {
+                return Some((*exact).clone());
+            }
+        }
+        return None;
+    }
+
+    let account = account?;
+    drives.iter().find(|d| drive_matches_account(d, account)).cloned()
 }
 
 fn resolve_local_path(base: Option<std::path::PathBuf>, what: &str) -> Option<std::path::PathBuf> {
@@ -4883,6 +5011,68 @@ mod tests {
             assert!(d >= base && d <= base + max_jitter, "{d:?}");
         }
         assert_eq!(super::update_check_delay(base, super::Duration::ZERO), base);
+    }
+
+    #[test]
+    fn match_takeover_drive_supports_personal_business_and_sharepoint() {
+        use crate::host::{DetectedDrive, DetectedDriveKind};
+        let drives = vec![
+            DetectedDrive {
+                kind: Some(DetectedDriveKind::Personal),
+                label: "OneDrive".into(),
+                email: Some("me@outlook.com".into()),
+                folder: std::path::PathBuf::from("/tmp/OneDrive"),
+                can_take_over_in_place: true,
+                ..DetectedDrive::default()
+            },
+            DetectedDrive {
+                kind: Some(DetectedDriveKind::Business),
+                label: "OneDrive - Contoso".into(),
+                email: Some("alice@contoso.com".into()),
+                folder: std::path::PathBuf::from("/tmp/OneDrive - Contoso"),
+                can_take_over_in_place: true,
+                ..DetectedDrive::default()
+            },
+            DetectedDrive {
+                kind: Some(DetectedDriveKind::SharePointLibrary),
+                label: "Engineering - Documents".into(),
+                email: Some("alice@contoso.com".into()),
+                list_id: Some("11111111-2222-3333-4444-555555555555".into()),
+                web_url: Some("https://contoso.sharepoint.com/sites/Engineering/Shared Documents".into()),
+                folder: std::path::PathBuf::from("/tmp/Contoso/Engineering - Documents"),
+                can_take_over_in_place: true,
+                ..DetectedDrive::default()
+            },
+        ];
+
+        let personal = super::Account {
+            name: "Me".into(),
+            email: "me@outlook.com".into(),
+            personal: true,
+            ..super::Account::default()
+        };
+        let matched_personal = super::match_takeover_drive(&drives, Some(&personal), false, None).unwrap();
+        assert_eq!(matched_personal.label, "OneDrive");
+
+        let business = super::Account {
+            name: "Alice".into(),
+            email: "alice@contoso.com".into(),
+            personal: false,
+            ..super::Account::default()
+        };
+        let matched_business = super::match_takeover_drive(&drives, Some(&business), false, None).unwrap();
+        assert_eq!(matched_business.label, "OneDrive - Contoso");
+
+        let sp_lib = bd_ffi::library::Library {
+            drive_id: "b!drive-1".into(),
+            list_id: "11111111-2222-3333-4444-555555555555".into(),
+            title: "Engineering - Documents".into(),
+            web_url: "https://contoso.sharepoint.com/sites/Engineering/Shared Documents".into(),
+            email: "alice@contoso.com".into(),
+            account_profile: Some(2),
+        };
+        let matched_sp = super::match_takeover_drive(&drives, Some(&business), true, Some(&sp_lib)).unwrap();
+        assert_eq!(matched_sp.label, "Engineering - Documents");
     }
 
     #[test]
