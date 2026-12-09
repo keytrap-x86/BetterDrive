@@ -161,6 +161,35 @@ pub fn same_path_ci(a: &Path, b: &Path) -> bool {
     norm(a) == norm(b)
 }
 
+/// Read-only lock preflight check run before unregistering a foreign sync root.
+///
+/// Fails early if Office lock files (`~$*`) were discovered during the pre-audit or
+/// if probing foreign placeholders for write-attribute access reports locked items.
+#[cfg(any(windows, test))]
+fn check_preflight_locks(
+    pre_audit: &FolderAudit,
+    opts: &TakeoverOptions,
+    probe_locked: impl FnOnce() -> Vec<PathBuf>,
+) -> Result<(), String> {
+    if opts.ignore_locked {
+        return Ok(());
+    }
+    if !pre_audit.office_lock_files.is_empty() {
+        return Err(format!(
+            "refusing in-place takeover: {} Office lock file(s) detected (close open Office apps and retry)",
+            pre_audit.office_lock_files.len()
+        ));
+    }
+    let locked = probe_locked();
+    if !locked.is_empty() {
+        return Err(format!(
+            "refusing in-place takeover: {} file(s) are locked by another app; close them and retry",
+            locked.len()
+        ));
+    }
+    Ok(())
+}
+
 #[cfg(windows)]
 mod win {
     use super::*;
@@ -387,8 +416,8 @@ mod win {
             ..TakeoverReport::default()
         };
 
-        // 1. Unregister the existing foreign sync root (if still registered).
-        match SyncRootId::from_path(root) {
+        // 1. Inspect the existing sync root before making any changes.
+        let existing_foreign = match SyncRootId::from_path(root) {
             Ok(existing_id) => {
                 let raw = existing_id.to_os_string().to_string_lossy().into_owned();
                 let (provider, _) = SyncRootRecord::split_id(&raw);
@@ -401,21 +430,31 @@ mod win {
                         "folder is owned by unexpected sync provider '{provider}' (expected '{expected_provider}')"
                     )));
                 }
-                existing_id
-                    .unregister()
-                    .map_err(|e| Error::System(format!("unregistering foreign sync root '{raw}': {e}")))?;
-                report.unregistered_sync_root_id = Some(raw);
+                Some((existing_id, raw))
             }
-            Err(_) if opts.allow_unregistered => {}
+            Err(_) if opts.allow_unregistered => None,
             Err(e) => {
                 return Err(Error::System(format!(
                     "no active sync root found at {} ({e})",
                     root.display()
                 )));
             }
+        };
+
+        // 2. Read-only lock preflight check BEFORE unregistering OneDrive's sync root so
+        //    open Office documents or locked placeholders abort cleanly without stranding OneDrive.
+        check_preflight_locks(&pre_audit, opts, || probe_locked_foreign_placeholders(root))
+            .map_err(Error::System)?;
+
+        // 3. Unregister the existing foreign sync root (if still registered).
+        if let Some((existing_id, raw)) = existing_foreign {
+            existing_id
+                .unregister()
+                .map_err(|e| Error::System(format!("unregistering foreign sync root '{raw}': {e}")))?;
+            report.unregistered_sync_root_id = Some(raw);
         }
 
-        // 2. Scrub any surviving foreign placeholder reparse points bottom-up so
+        // 4. Scrub any surviving foreign placeholder reparse points bottom-up so
         //    BetterDrive's `reconcile()` never sees a foreign `FileIdentity` blob.
         scrub_foreign_placeholders(root, &mut report);
 
@@ -426,6 +465,75 @@ mod win {
             )));
         }
         Ok(report)
+    }
+
+    /// Non-hydrating, read-only probe checking whether `path` can be opened for
+    /// write-attribute access (required by `CfRevertPlaceholder`).
+    fn probe_write_attributes(path: &Path, is_dir: bool) -> bool {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.access_mode(FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES)
+            .share_mode(0x7);
+        if is_dir {
+            opts.custom_flags(FILE_FLAG_BACKUP_SEMANTICS);
+        }
+        opts.open(path).is_ok()
+    }
+
+    /// Walks `root` without hydrating placeholders and returns any foreign placeholder
+    /// files or directories whose write-attribute access probe fails.
+    fn probe_locked_foreign_placeholders(root: &Path) -> Vec<PathBuf> {
+        let mut locked = Vec::new();
+        let mut dirs_to_visit = vec![(root.to_owned(), 0usize)];
+
+        while let Some((dir, depth)) = dirs_to_visit.pop() {
+            if depth > 64 {
+                continue;
+            }
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                    continue;
+                };
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if depth == 0 && is_personal_vault_name(&name) {
+                    continue;
+                }
+                if meta.file_type().is_symlink() {
+                    continue;
+                }
+                let attrs = meta.file_attributes();
+
+                if meta.is_dir() {
+                    let is_placeholder = placeholder_info(&path).is_some();
+                    if !is_placeholder && (attrs & FILE_ATTRIBUTE_REPARSE_POINT != 0) {
+                        continue;
+                    }
+                    let unpopulated = is_placeholder && is_dir_unpopulated(&path, attrs);
+                    if !unpopulated {
+                        dirs_to_visit.push((path.clone(), depth + 1));
+                    }
+                    if is_placeholder && !probe_write_attributes(&path, true) {
+                        locked.push(path);
+                    }
+                    continue;
+                }
+
+                if !meta.is_file() {
+                    continue;
+                }
+                if placeholder_info(&path).is_some() && !probe_write_attributes(&path, false) {
+                    locked.push(path);
+                }
+            }
+        }
+
+        if placeholder_info(root).is_some() && !probe_write_attributes(root, true) {
+            locked.push(root.to_owned());
+        }
+        locked
     }
 
     fn scrub_foreign_placeholders(root: &Path, report: &mut TakeoverReport) {
@@ -671,5 +779,52 @@ mod tests {
             Path::new("C:/Users/Alice/OneDrive"),
             Path::new("C:/Users/Alice/BetterDrive")
         ));
+    }
+
+    #[test]
+    fn preflight_rejects_office_lock_files_before_probing() {
+        let audit = FolderAudit {
+            office_lock_files: vec![PathBuf::from("Docs/~$Budget.xlsx")],
+            ..FolderAudit::default()
+        };
+        let opts = TakeoverOptions::default();
+        let mut probed = false;
+        let err = check_preflight_locks(&audit, &opts, || {
+            probed = true;
+            Vec::new()
+        })
+        .unwrap_err();
+        assert!(!probed, "should fail on Office lock files before probing placeholders");
+        assert!(err.contains("Office lock"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn preflight_rejects_locked_foreign_placeholders() {
+        let audit = FolderAudit::default();
+        let opts = TakeoverOptions::default();
+        let err = check_preflight_locks(&audit, &opts, || vec![PathBuf::from("C:/OneDrive/Report.docx")]).unwrap_err();
+        assert!(err.contains("locked"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn preflight_allows_clean_folder_or_ignore_locked() {
+        let clean = FolderAudit::default();
+        assert!(check_preflight_locks(&clean, &TakeoverOptions::default(), Vec::new).is_ok());
+
+        let with_locks = FolderAudit {
+            office_lock_files: vec![PathBuf::from("~$Report.docx")],
+            ..FolderAudit::default()
+        };
+        let ignore = TakeoverOptions {
+            ignore_locked: true,
+            ..TakeoverOptions::default()
+        };
+        let mut probed = false;
+        assert!(check_preflight_locks(&with_locks, &ignore, || {
+            probed = true;
+            vec![PathBuf::from("locked.docx")]
+        })
+        .is_ok());
+        assert!(!probed);
     }
 }
