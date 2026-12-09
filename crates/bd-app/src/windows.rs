@@ -57,7 +57,9 @@ pub fn claim_single_instance() -> bool {
     if event.is_null() {
         return true;
     }
+    // SAFETY: `GetLastError` reads the calling thread's last Win32 error code and has no preconditions.
     if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+        // SAFETY: `event` is a valid Win32 event handle returned by `CreateEventW` above and closed here.
         unsafe {
             // Grant foreground activation permission to the running instance before waking it.
             AllowSetForegroundWindow(ASFW_ANY);
@@ -68,6 +70,7 @@ pub fn claim_single_instance() -> bool {
     }
     // Held until the app exits: the installer waits for it before replacing files.
     let mutex = wide("BetterDrive.Running");
+    // SAFETY: `mutex` is a valid NUL-terminated UTF-16 string; the handle is intentionally kept until process exit.
     unsafe { CreateMutexW(std::ptr::null(), 0, mutex.as_ptr()) };
     // The handle is a plain number: carry it to the waiting thread as one.
     let event = event as usize;
@@ -89,6 +92,8 @@ pub(crate) fn focus_existing_window() -> bool {
         pid: u32,
         found: HWND,
     }
+    /// # Safety
+    /// `lparam` must be a valid, aligned pointer to a live `Search` struct for the duration of `EnumWindows`.
     unsafe extern "system" fn check(hwnd: HWND, lparam: LPARAM) -> BOOL {
         let search = &mut *(lparam as *mut Search);
         let mut window_pid = 0u32;

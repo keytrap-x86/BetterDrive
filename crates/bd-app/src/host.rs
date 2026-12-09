@@ -500,6 +500,7 @@ pub(crate) fn available_disk_space_at(path: &std::path::Path) -> Option<u64> {
     while let Some(p) = current {
         if p.exists() {
             let c_path = CString::new(p.as_os_str().as_bytes()).ok()?;
+            // SAFETY: `libc::statvfs` is a plain C struct where all-zero is a valid initial state.
             let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
             // SAFETY: `c_path` is a valid NUL-terminated path and `stat` is a writable out-param.
             if unsafe { libc::statvfs(c_path.as_ptr(), &mut stat) } == 0 {

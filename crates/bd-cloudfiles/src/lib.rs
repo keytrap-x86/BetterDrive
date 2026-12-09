@@ -381,4 +381,56 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn drop_guard_runs_on_normal_exit_and_panic_in_reverse_order() {
+        use std::sync::{Arc, Mutex};
+
+        struct OrderGuard {
+            label: &'static str,
+            log: Arc<Mutex<Vec<&'static str>>>,
+        }
+        impl Drop for OrderGuard {
+            fn drop(&mut self) {
+                self.log.lock().unwrap().push(self.label);
+            }
+        }
+
+        let log = Arc::new(Mutex::new(Vec::new()));
+        {
+            let _buffer = OrderGuard {
+                label: "buffer",
+                log: Arc::clone(&log),
+            };
+            let _overlapped = OrderGuard {
+                label: "overlapped",
+                log: Arc::clone(&log),
+            };
+            let _cancel = OrderGuard {
+                label: "cancel",
+                log: Arc::clone(&log),
+            };
+        }
+        assert_eq!(*log.lock().unwrap(), vec!["cancel", "overlapped", "buffer"]);
+
+        log.lock().unwrap().clear();
+        let panic_log = Arc::clone(&log);
+        let res = std::panic::catch_unwind(move || {
+            let _buffer = OrderGuard {
+                label: "buffer",
+                log: Arc::clone(&panic_log),
+            };
+            let _overlapped = OrderGuard {
+                label: "overlapped",
+                log: Arc::clone(&panic_log),
+            };
+            let _cancel = OrderGuard {
+                label: "cancel",
+                log: Arc::clone(&panic_log),
+            };
+            panic!("simulated panic");
+        });
+        assert!(res.is_err());
+        assert_eq!(*log.lock().unwrap(), vec!["cancel", "overlapped", "buffer"]);
+    }
 }

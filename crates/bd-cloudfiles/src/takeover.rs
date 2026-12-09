@@ -200,6 +200,7 @@ mod win {
         let file = try_open(FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES, 0x7)
             .or_else(|_| try_open(0xC000_0000 /* GENERIC_READ|WRITE */, 0x7))
             .map_err(|e| e.to_string())?;
+        // SAFETY: `file` owns a valid open Win32 file/directory handle for the duration of the call.
         let hr = unsafe {
             CfRevertPlaceholder(
                 file.as_raw_handle() as HANDLE,

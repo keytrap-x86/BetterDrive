@@ -1574,28 +1574,122 @@ enum Pending {
 /// Maximum pending paths buffered before switching to a `listed(&dir)`-safe dirty rescan.
 const MAX_TOUCHED_PATHS: usize = 4096;
 
+/// RAII wrapper around a Win32 event `HANDLE` that closes it on drop.
+struct OwnedEvent(windows_sys::Win32::Foundation::HANDLE);
+
+// SAFETY: Win32 event handles are kernel objects safe to wait on, signal, and close from any thread.
+unsafe impl Send for OwnedEvent {}
+// SAFETY: Win32 event handles are kernel objects safe to wait on and signal concurrently across threads.
+unsafe impl Sync for OwnedEvent {}
+
+impl OwnedEvent {
+    fn new_manual_reset() -> std::io::Result<Self> {
+        use windows_sys::Win32::System::Threading::CreateEventW;
+        // SAFETY: Creating an unnamed, initially non-signaled manual-reset Win32 event.
+        let handle = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
+        if handle.is_null() {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(Self(handle))
+    }
+
+    fn raw(&self) -> windows_sys::Win32::Foundation::HANDLE {
+        self.0
+    }
+
+    fn set(&self) {
+        use windows_sys::Win32::System::Threading::SetEvent;
+        // SAFETY: `self.0` is a valid Win32 event handle owned by `self`.
+        unsafe {
+            SetEvent(self.0);
+        }
+    }
+
+    fn reset(&self) {
+        use windows_sys::Win32::System::Threading::ResetEvent;
+        // SAFETY: `self.0` is a valid Win32 event handle owned by `self`.
+        unsafe {
+            ResetEvent(self.0);
+        }
+    }
+}
+
+impl Drop for OwnedEvent {
+    fn drop(&mut self) {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        // SAFETY: `self.0` is a valid owned Win32 event handle and is closed exactly once on drop.
+        unsafe {
+            CloseHandle(self.0);
+        }
+    }
+}
+
+/// Drop guard that cancels in-flight overlapped `ReadDirectoryChangesW` I/O and waits
+/// for the kernel to release its references before the I/O buffers are freed.
+///
+/// Must be declared *after* `directory`, `buffer`, and `overlapped` so Rust drops it first.
+struct OverlappedCancelGuard {
+    dir_h: windows_sys::Win32::Foundation::HANDLE,
+    pending_overlapped: Option<*const windows_sys::Win32::System::IO::OVERLAPPED>,
+}
+
+impl OverlappedCancelGuard {
+    fn new(dir_h: windows_sys::Win32::Foundation::HANDLE) -> Self {
+        Self {
+            dir_h,
+            pending_overlapped: None,
+        }
+    }
+
+    fn arm(&mut self, overlapped: *const windows_sys::Win32::System::IO::OVERLAPPED) {
+        self.pending_overlapped = Some(overlapped);
+    }
+
+    fn disarm(&mut self) {
+        self.pending_overlapped = None;
+    }
+
+    fn cancel_and_drain(&mut self) {
+        use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult};
+        if let Some(overlapped) = self.pending_overlapped.take() {
+            let mut drained = 0u32;
+            // SAFETY: `dir_h` is owned by `directory` and `overlapped` points to the pinned
+            // `Box<OVERLAPPED>`, both of which are declared before this guard and therefore
+            // remain live until `CancelIoEx` and synchronous `GetOverlappedResult` complete.
+            unsafe {
+                CancelIoEx(self.dir_h, overlapped);
+                GetOverlappedResult(self.dir_h, overlapped, &mut drained, 1);
+            }
+        }
+    }
+}
+
+impl Drop for OverlappedCancelGuard {
+    fn drop(&mut self) {
+        self.cancel_and_drain();
+    }
+}
+
 /// Event-driven `ReadDirectoryChangesW` watcher that replaces `cloud-filter`'s
 /// built-in watcher (which uses a 16 KiB buffer and runs an unbounded recursive
 /// `fs::read_dir` scan on overflow, hydrating unpopulated Cloud Files folders).
 struct RootWatcher {
-    stop_event: usize,
+    stop_event: Arc<OwnedEvent>,
+    folder_label: String,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Drop for RootWatcher {
     fn drop(&mut self) {
-        use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
-        use windows_sys::Win32::System::Threading::SetEvent;
-        let handle = self.stop_event as HANDLE;
-        // SAFETY: `stop_event` is owned by `RootWatcher` until `Drop` completes.
-        unsafe {
-            SetEvent(handle);
-        }
+        self.stop_event.set();
         if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
-        unsafe {
-            CloseHandle(handle);
+            if let Err(err) = thread.join() {
+                bd_activity::log_warn(
+                    "folder",
+                    &self.folder_label,
+                    format!("Folder watcher thread panicked: {err:?}"),
+                );
+            }
         }
     }
 }
@@ -1638,60 +1732,55 @@ fn spawn_root_watcher(
 ) -> std::io::Result<RootWatcher> {
     use std::os::windows::io::AsRawHandle as _;
     use windows_sys::Win32::Foundation::{
-        CloseHandle, GetLastError, ERROR_IO_PENDING, ERROR_NOTIFY_ENUM_DIR, ERROR_OPERATION_ABORTED, HANDLE,
-        WAIT_OBJECT_0,
+        GetLastError, ERROR_IO_PENDING, ERROR_NOTIFY_ENUM_DIR, ERROR_OPERATION_ABORTED, HANDLE, WAIT_OBJECT_0,
     };
     use windows_sys::Win32::Storage::FileSystem::{
         ReadDirectoryChangesW, FILE_FLAG_OVERLAPPED, FILE_LIST_DIRECTORY, FILE_NOTIFY_CHANGE_ATTRIBUTES,
         FILE_NOTIFY_CHANGE_DIR_NAME, FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_WRITE,
         FILE_NOTIFY_CHANGE_SIZE,
     };
-    use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
-    use windows_sys::Win32::System::Threading::{
-        CreateEventW, ResetEvent, WaitForMultipleObjects, WaitForSingleObject, INFINITE,
-    };
+    use windows_sys::Win32::System::IO::{GetOverlappedResult, OVERLAPPED};
+    use windows_sys::Win32::System::Threading::{WaitForMultipleObjects, WaitForSingleObject, INFINITE};
 
     let directory = std::fs::OpenOptions::new()
         .access_mode(FILE_LIST_DIRECTORY)
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED)
         .open(&root)?;
-    // SAFETY: standard Win32 manual-reset events.
-    let stop_event: HANDLE = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
-    if stop_event.is_null() {
-        return Err(std::io::Error::last_os_error());
-    }
-    let io_event: HANDLE = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
-    if io_event.is_null() {
-        unsafe { CloseHandle(stop_event) };
-        return Err(std::io::Error::last_os_error());
-    }
-    let stop_raw = stop_event as usize;
-    let io_raw = io_event as usize;
+    let stop_event = Arc::new(OwnedEvent::new_manual_reset()?);
+    let io_event = OwnedEvent::new_manual_reset()?;
+    let stop_for_thread = Arc::clone(&stop_event);
+    let label_for_thread = folder_label.clone();
     let thread = std::thread::Builder::new()
         .name("betterdrive-root-watch".into())
         .spawn(move || {
-            let stop_h = stop_raw as HANDLE;
-            let io_h = io_raw as HANDLE;
+            let stop_h = stop_for_thread.raw();
+            let io_h = io_event.raw();
             let dir_h = directory.as_raw_handle() as HANDLE;
             // 64 KiB DWORD-aligned heap buffer so address stays pinned across overlapped I/O.
             let mut buffer = vec![0u32; 16 * 1024].into_boxed_slice();
+            // SAFETY: `OVERLAPPED` is a plain Win32 C struct where all-zero is a valid initial state.
             let mut overlapped = Box::new(OVERLAPPED {
                 hEvent: io_h,
                 ..unsafe { std::mem::zeroed() }
             });
+            // Declared after `buffer` and `overlapped` (and captured `directory`/`io_event`/`stop_for_thread`)
+            // so Rust drops `cancel_guard` first and cancels pending kernel I/O on panic or exit.
+            let mut cancel_guard = OverlappedCancelGuard::new(dir_h);
             let notify_filter = FILE_NOTIFY_CHANGE_ATTRIBUTES
                 | FILE_NOTIFY_CHANGE_FILE_NAME
                 | FILE_NOTIFY_CHANGE_DIR_NAME
                 | FILE_NOTIFY_CHANGE_SIZE
                 | FILE_NOTIFY_CHANGE_LAST_WRITE;
             loop {
+                // SAFETY: `OVERLAPPED` is a plain Win32 C struct where all-zero is a valid initial state.
                 *overlapped = OVERLAPPED {
                     hEvent: io_h,
                     ..unsafe { std::mem::zeroed() }
                 };
-                unsafe {
-                    ResetEvent(io_h);
-                }
+                io_event.reset();
+                // SAFETY: `dir_h` is a valid overlapped directory handle, `buffer` is a pinned 64 KiB
+                // DWORD-aligned slice, and `overlapped` is a pinned `Box<OVERLAPPED>`; `cancel_guard`
+                // ensures any pending kernel I/O is cancelled and drained before either buffer is freed.
                 let ok = unsafe {
                     ReadDirectoryChangesW(
                         dir_h,
@@ -1705,10 +1794,12 @@ fn spawn_root_watcher(
                     )
                 };
                 if ok == 0 {
+                    // SAFETY: `GetLastError` reads the calling thread's last Win32 error code and has no preconditions.
                     let err = unsafe { GetLastError() };
                     if err != ERROR_IO_PENDING {
                         scan_dirty.store(true, Ordering::SeqCst);
                         if err == ERROR_NOTIFY_ENUM_DIR {
+                            // SAFETY: `stop_h` is owned by `stop_for_thread` for the lifetime of this thread.
                             if unsafe { WaitForSingleObject(stop_h, 200) } == WAIT_OBJECT_0 {
                                 break;
                             }
@@ -1716,25 +1807,26 @@ fn spawn_root_watcher(
                         }
                         bd_activity::log_warn(
                             "folder",
-                            &folder_label,
+                            &label_for_thread,
                             format!("Folder watcher failed to start (win32={err}) — falling back to rescan"),
                         );
                         break;
                     }
                 }
+                cancel_guard.arm(&*overlapped);
                 let handles = [stop_h, io_h];
+                // SAFETY: `handles` contains two valid event handles owned by `stop_for_thread` and `io_event`.
                 let wait = unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, INFINITE) };
                 if wait != WAIT_OBJECT_0 + 1 {
-                    let mut drained = 0u32;
-                    unsafe {
-                        CancelIoEx(dir_h, &*overlapped);
-                        GetOverlappedResult(dir_h, &*overlapped, &mut drained, 1);
-                    }
+                    cancel_guard.cancel_and_drain();
                     break;
                 }
                 let mut bytes = 0u32;
+                // SAFETY: `io_event` has been signaled, and `dir_h` and `overlapped` remain live and valid.
                 let completed = unsafe { GetOverlappedResult(dir_h, &*overlapped, &mut bytes, 0) };
+                cancel_guard.disarm();
                 if completed == 0 {
+                    // SAFETY: `GetLastError` reads the calling thread's last Win32 error code and has no preconditions.
                     let err = unsafe { GetLastError() };
                     if err == ERROR_OPERATION_ABORTED {
                         break;
@@ -1745,7 +1837,7 @@ fn spawn_root_watcher(
                     }
                     bd_activity::log_warn(
                         "folder",
-                        &folder_label,
+                        &label_for_thread,
                         format!("Folder watcher stopped (win32={err}) — rescanning folder"),
                     );
                     break;
@@ -1755,6 +1847,8 @@ fn spawn_root_watcher(
                     scan_dirty.store(true, Ordering::SeqCst);
                     continue;
                 }
+                // SAFETY: `bytes` was bounds-checked against `size_of_val(&*buffer)` above, and
+                // `ReadDirectoryChangesW` initialized the first `bytes` bytes of `buffer`.
                 let slice = unsafe { std::slice::from_raw_parts(buffer.as_ptr().cast::<u8>(), bytes as usize) };
                 let Some(paths) = parse_notify_changes(&root, slice) else {
                     scan_dirty.store(true, Ordering::SeqCst);
@@ -1769,23 +1863,12 @@ fn spawn_root_watcher(
                     set.extend(paths);
                 }
             }
-            unsafe {
-                CloseHandle(io_h);
-            }
-        });
-    match thread {
-        Ok(handle) => Ok(RootWatcher {
-            stop_event: stop_raw,
-            thread: Some(handle),
-        }),
-        Err(e) => {
-            unsafe {
-                CloseHandle(io_event);
-                CloseHandle(stop_event);
-            }
-            Err(e)
-        }
-    }
+        })?;
+    Ok(RootWatcher {
+        stop_event,
+        folder_label,
+        thread: Some(thread),
+    })
 }
 
 struct Filter {
@@ -3090,5 +3173,90 @@ mod tests {
             decode(shell_path_wide(Path::new(r"\\?\UNC\server\share\Docs"))),
             r"\\server\share\Docs"
         );
+    }
+
+    #[test]
+    fn owned_event_signals_resets_and_drops_on_exit_and_unwind() {
+        use windows_sys::Win32::Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT};
+        use windows_sys::Win32::System::Threading::WaitForSingleObject;
+
+        // Normal exit: event starts non-signaled, responds to set/reset, and closes cleanly on drop.
+        {
+            let ev = OwnedEvent::new_manual_reset().expect("create manual-reset event");
+            // SAFETY: `ev` owns a valid Win32 event handle for the duration of this scope.
+            assert_eq!(unsafe { WaitForSingleObject(ev.raw(), 0) }, WAIT_TIMEOUT);
+            ev.set();
+            // SAFETY: `ev` owns a valid Win32 event handle for the duration of this scope.
+            assert_eq!(unsafe { WaitForSingleObject(ev.raw(), 0) }, WAIT_OBJECT_0);
+            ev.reset();
+            // SAFETY: `ev` owns a valid Win32 event handle for the duration of this scope.
+            assert_eq!(unsafe { WaitForSingleObject(ev.raw(), 0) }, WAIT_TIMEOUT);
+        }
+
+        // Panic unwind: Arc<OwnedEvent> drops its reference cleanly when a worker unwinds.
+        let shared = Arc::new(OwnedEvent::new_manual_reset().expect("create shared event"));
+        let worker_ref = Arc::clone(&shared);
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _local_io = OwnedEvent::new_manual_reset().expect("create io event");
+            worker_ref.set();
+            panic!("simulated watcher panic");
+        }));
+        assert!(res.is_err());
+        assert_eq!(Arc::strong_count(&shared), 1);
+        // SAFETY: `shared` still owns the valid Win32 event handle until it drops.
+        assert_eq!(unsafe { WaitForSingleObject(shared.raw(), 0) }, WAIT_OBJECT_0);
+    }
+
+    #[test]
+    fn overlapped_cancel_guard_cancels_on_normal_exit_and_panic_unwind() {
+        use std::os::windows::io::AsRawHandle as _;
+        use windows_sys::Win32::Foundation::HANDLE;
+        use windows_sys::Win32::Storage::FileSystem::{
+            ReadDirectoryChangesW, FILE_FLAG_OVERLAPPED, FILE_LIST_DIRECTORY, FILE_NOTIFY_CHANGE_FILE_NAME,
+        };
+        use windows_sys::Win32::System::IO::OVERLAPPED;
+
+        let dir_path = std::env::temp_dir().join(format!("bd-watch-guard-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir_path);
+
+        for should_panic in [false, true] {
+            let path = dir_path.clone();
+            let res = std::panic::catch_unwind(move || {
+                let directory = std::fs::OpenOptions::new()
+                    .access_mode(FILE_LIST_DIRECTORY)
+                    .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED)
+                    .open(&path)
+                    .expect("open temp dir for overlapped I/O");
+                let io_event = OwnedEvent::new_manual_reset().expect("create io event");
+                let dir_h = directory.as_raw_handle() as HANDLE;
+                let mut buffer = vec![0u32; 1024].into_boxed_slice();
+                // SAFETY: `OVERLAPPED` is a plain Win32 C struct where all-zero is a valid initial state.
+                let mut overlapped = Box::new(OVERLAPPED {
+                    hEvent: io_event.raw(),
+                    ..unsafe { std::mem::zeroed() }
+                });
+                let mut cancel_guard = OverlappedCancelGuard::new(dir_h);
+                // SAFETY: `dir_h`, `buffer`, and `overlapped` outlive `cancel_guard`.
+                let _ = unsafe {
+                    ReadDirectoryChangesW(
+                        dir_h,
+                        buffer.as_mut_ptr().cast(),
+                        std::mem::size_of_val(&*buffer) as u32,
+                        0,
+                        FILE_NOTIFY_CHANGE_FILE_NAME,
+                        std::ptr::null_mut(),
+                        &mut *overlapped,
+                        None,
+                    )
+                };
+                cancel_guard.arm(&*overlapped);
+                if should_panic {
+                    panic!("simulated panic during pending overlapped I/O");
+                }
+            });
+            assert_eq!(res.is_err(), should_panic);
+        }
+
+        let _ = std::fs::remove_dir_all(&dir_path);
     }
 }

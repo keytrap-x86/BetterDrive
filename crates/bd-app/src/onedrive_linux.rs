@@ -128,6 +128,7 @@ fn units() -> Vec<(String, bool, bool)> {
 }
 
 fn onedrive_process_running() -> bool {
+    // SAFETY: `libc::getuid()` is always safe to call and has no preconditions.
     let uid = unsafe { libc::getuid() }.to_string();
     Command::new("pgrep")
         .args(["-u", &uid, "-x", "onedrive"])
@@ -141,6 +142,7 @@ fn stop_onedrive_processes() -> bool {
     if !onedrive_process_running() {
         return true;
     }
+    // SAFETY: `libc::getuid()` is always safe to call and has no preconditions.
     let uid = unsafe { libc::getuid() }.to_string();
     let _ = Command::new("pkill")
         .args(["-TERM", "-u", &uid, "-x", "onedrive"])
