@@ -12,7 +12,7 @@ use serde_json::{json, Value};
 
 use bd_ffi::prefs::Prefs;
 
-use crate::host::{Host, MenuLabels, MigrationReport, OneDriveFound, TaskProgress, TaskProgressSnapshot};
+use crate::host::{Host, MenuLabels, MigrationReport, OneDriveDiscovery, OneDriveFound, TaskProgress, TaskProgressSnapshot};
 use crate::i18n::{self, Language};
 use crate::settings::{Appearance, Settings};
 
@@ -471,6 +471,57 @@ pub fn human_size(bytes: u64) -> String {
     format!("{formatted} {}", units[unit])
 }
 
+/// Tracks single-flight OneDrive status refreshes and invalidates stale background
+/// probes when an explicit mutation (stop/restore/migrate/setup) supersedes them.
+#[derive(Default)]
+struct OneDriveRefreshGate {
+    in_flight: bool,
+    generation: u64,
+}
+
+impl OneDriveRefreshGate {
+    /// Begins a refresh if none is currently in flight, returning its generation token.
+    fn try_begin(&mut self) -> Option<u64> {
+        if self.in_flight {
+            return None;
+        }
+        self.in_flight = true;
+        self.generation = self.generation.wrapping_add(1);
+        Some(self.generation)
+    }
+
+    /// Completes a refresh, returning `true` only if no newer mutation invalidated it.
+    fn finish(&mut self, token: u64) -> bool {
+        if self.generation == token {
+            self.in_flight = false;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Advances the generation after an explicit state mutation so any older
+    /// in-flight probe cannot overwrite newer state, and clears `in_flight`.
+    fn supersede(&mut self) {
+        self.in_flight = false;
+        self.generation = self.generation.wrapping_add(1);
+    }
+}
+
+/// Decides which OneDrive discovery probe to run at startup:
+/// - secondary accounts skip discovery entirely (`None`),
+/// - first-run primary onboarding runs the full drive audit (`WithDriveAudit`),
+/// - onboarded accounts and SharePoint libraries run the lightweight probe (`StatusOnly`).
+fn startup_discovery_scope(secondary: bool, library: bool, onboarded: bool) -> Option<OneDriveDiscovery> {
+    if secondary {
+        None
+    } else if !library && !onboarded {
+        Some(OneDriveDiscovery::WithDriveAudit)
+    } else {
+        Some(OneDriveDiscovery::StatusOnly)
+    }
+}
+
 pub struct AppState {
     pub(crate) host: Arc<dyn Host>,
     bridge: Option<Arc<Bridge>>,
@@ -547,6 +598,8 @@ pub struct AppState {
     disk_usage_gen: u64,
     /// The official OneDrive app, as found at launch and after each change.
     pub onedrive: Option<OneDriveFound>,
+    /// Single-flight gate and generation counter for background OneDrive status probes.
+    onedrive_refresh: OneDriveRefreshGate,
     /// BetterDrive stopped OneDrive here and can bring it back.
     pub onedrive_stopped: bool,
     /// This platform can migrate redirected profile folders (Desktop, Documents, …).
@@ -881,6 +934,7 @@ impl AppState {
             disk_usage: DiskUsage::Idle,
             disk_usage_gen: 0,
             onedrive: None,
+            onedrive_refresh: OneDriveRefreshGate::default(),
             onedrive_stopped: host.onedrive_stopped(),
             supports_profile_migration: host.supports_profile_migration(),
             supports_in_place_takeover: host.supports_in_place_takeover(),
@@ -939,26 +993,32 @@ impl AppState {
             this.refresh_disk_usage(cx);
         }
         // Detect the official OneDrive app and migrated profile folders off the UI thread.
-        if !secondary {
-            let host = this.host.clone();
-            cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
-                let (found, stopped, migrated) = cx
-                    .background_spawn(async move {
-                        (
-                            host.find_onedrive(),
-                            host.onedrive_stopped(),
-                            host.migrated_folders(),
-                        )
-                    })
-                    .await;
-                let _ = this.update(cx, |this, cx| {
-                    this.onedrive = found;
-                    this.onedrive_stopped = stopped;
-                    this.migrated_folders = migrated;
-                    cx.notify();
-                });
-            })
-            .detach();
+        // Only run the full per-drive folder audit during first-run onboarding; onboarded
+        // accounts and SharePoint libraries use the lightweight status probe.
+        if let Some(scope) = startup_discovery_scope(secondary, this.library, this.settings.onboarded) {
+            if let Some(token) = this.onedrive_refresh.try_begin() {
+                let host = this.host.clone();
+                cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+                    let (found, stopped, migrated) = cx
+                        .background_spawn(async move {
+                            let found = match scope {
+                                OneDriveDiscovery::WithDriveAudit => host.find_onedrive(),
+                                OneDriveDiscovery::StatusOnly => host.find_onedrive_status(),
+                            };
+                            (found, host.onedrive_stopped(), host.migrated_folders())
+                        })
+                        .await;
+                    let _ = this.update(cx, |this, cx| {
+                        if this.onedrive_refresh.finish(token) {
+                            this.onedrive = found;
+                            this.onedrive_stopped = stopped;
+                            this.migrated_folders = migrated;
+                            cx.notify();
+                        }
+                    });
+                })
+                .detach();
+            }
         }
         // Where the host does not update the app itself: look shortly after
         // start, then roughly every six hours (with randomized jitter so
@@ -1305,6 +1365,7 @@ impl AppState {
                 bytes: 18_400_000_000,
             },
             disk_usage_gen: 0,
+            onedrive_refresh: OneDriveRefreshGate::default(),
             onedrive: Some(OneDriveFound {
                 running: true,
                 autostart: true,
@@ -2946,6 +3007,7 @@ impl AppState {
         self.folder_enabled = self.host.folder_enabled().or(self.folder_enabled);
         self.folder_name = self.host.folder_name().map(Into::into);
         self.folder_place = place_of(self.host.as_ref());
+        self.onedrive_refresh.supersede();
         self.onedrive = snapshot.onedrive;
         self.onedrive_stopped = snapshot.onedrive_stopped;
         self.takeover_active = snapshot.takeover_active;
@@ -3244,22 +3306,30 @@ impl AppState {
     }
 
     /// Re-reads the live OneDrive and migrated profile-folder state off the UI thread.
+    /// Concurrent calls are deduplicated so rapid Settings / Diagnostics clicks never
+    /// launch overlapping probes.
     pub fn refresh_onedrive(&mut self, cx: &mut Context<Self>) {
         if self.secondary {
             return;
         }
+        let Some(token) = self.onedrive_refresh.try_begin() else {
+            return;
+        };
         let host = self.host.clone();
         cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
             let (found, stopped, migrated) = cx
                 .background_spawn(async move {
                     (
-                        host.find_onedrive(),
+                        host.find_onedrive_status(),
                         host.onedrive_stopped(),
                         host.migrated_folders(),
                     )
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
+                if !this.onedrive_refresh.finish(token) {
+                    return;
+                }
                 if this.onedrive != found || this.onedrive_stopped != stopped || this.migrated_folders != migrated {
                     this.onedrive = found;
                     this.onedrive_stopped = stopped;
@@ -3278,9 +3348,14 @@ impl AppState {
             cx,
             |_, host| {
                 host.stop_onedrive()?;
-                Ok((host.find_onedrive(), host.onedrive_stopped(), host.migrated_folders()))
+                Ok((
+                    host.find_onedrive_status(),
+                    host.onedrive_stopped(),
+                    host.migrated_folders(),
+                ))
             },
             |this, (onedrive, stopped, migrated)| {
+                this.onedrive_refresh.supersede();
                 this.onedrive = onedrive;
                 this.onedrive_stopped = stopped;
                 this.migrated_folders = migrated;
@@ -3311,13 +3386,14 @@ impl AppState {
                     host.restore_onedrive()?;
                 }
                 Ok((
-                    host.find_onedrive(),
+                    host.find_onedrive_status(),
                     host.onedrive_stopped(),
                     host.takeover_active(),
                     host.migrated_folders(),
                 ))
             },
             |this, (onedrive, stopped, takeover, migrated)| {
+                this.onedrive_refresh.supersede();
                 this.onedrive = onedrive;
                 this.onedrive_stopped = stopped;
                 this.takeover_active = takeover;
@@ -3350,12 +3426,13 @@ impl AppState {
                     host.migrate_profile_folders(&account_data_dir, &target_folder, account_email.as_deref())?;
                 Ok((
                     report,
-                    host.find_onedrive(),
+                    host.find_onedrive_status(),
                     host.onedrive_stopped(),
                     host.migrated_folders(),
                 ))
             },
             |this, (report, onedrive, stopped, migrated)| {
+                this.onedrive_refresh.supersede();
                 this.onedrive = onedrive;
                 this.onedrive_stopped = stopped;
                 this.migrated_folders = migrated;
@@ -3378,12 +3455,13 @@ impl AppState {
                 let restored = host.restore_profile_folders()?;
                 Ok((
                     restored,
-                    host.find_onedrive(),
+                    host.find_onedrive_status(),
                     host.onedrive_stopped(),
                     host.migrated_folders(),
                 ))
             },
             |this, (restored, onedrive, stopped, migrated)| {
+                this.onedrive_refresh.supersede();
                 this.onedrive = onedrive;
                 this.onedrive_stopped = stopped;
                 this.migrated_folders = migrated;
@@ -3690,7 +3768,7 @@ struct HostTakeoverSnapshot {
 impl HostTakeoverSnapshot {
     fn capture(host: &dyn Host) -> Self {
         Self {
-            onedrive: host.find_onedrive(),
+            onedrive: host.find_onedrive_status(),
             onedrive_stopped: host.onedrive_stopped(),
             takeover_active: host.takeover_active(),
         }
@@ -4141,6 +4219,7 @@ mod tests {
             disk_usage: DiskUsage::Idle,
             disk_usage_gen: 0,
             onedrive: None,
+            onedrive_refresh: super::OneDriveRefreshGate::default(),
             onedrive_stopped: false,
             supports_profile_migration: false,
             supports_in_place_takeover: true,
@@ -4925,5 +5004,114 @@ mod tests {
         assert_eq!(state.onedrive, Some(expected_od));
         assert!(state.onedrive_stopped);
         assert!(state.takeover_active);
+    }
+
+    #[test]
+    fn onedrive_refresh_gate_deduplicates_and_discards_stale_results() {
+        let mut gate = super::OneDriveRefreshGate::default();
+        let t1 = gate.try_begin().expect("first refresh should start");
+        assert!(gate.try_begin().is_none(), "overlapping refresh must be skipped");
+        assert!(gate.finish(t1), "matching token should complete");
+
+        let t2 = gate.try_begin().expect("new refresh should start after completion");
+        // An explicit mutation (e.g. stop_onedrive) supersedes the in-flight probe.
+        gate.supersede();
+        assert!(!gate.finish(t2), "superseded refresh must be ignored");
+
+        let t3 = gate.try_begin().expect("refresh should start after supersede");
+        assert!(gate.try_begin().is_none());
+        assert!(!gate.finish(t2), "stale token must not clear active refresh");
+        assert!(gate.try_begin().is_none(), "active refresh must remain in flight");
+        assert!(gate.finish(t3));
+    }
+
+    #[test]
+    fn startup_discovery_scope_routes_only_first_run_onboarding_to_full_audit() {
+        use crate::host::OneDriveDiscovery;
+        assert_eq!(
+            super::startup_discovery_scope(false, false, false),
+            Some(OneDriveDiscovery::WithDriveAudit)
+        );
+        assert_eq!(
+            super::startup_discovery_scope(false, false, true),
+            Some(OneDriveDiscovery::StatusOnly)
+        );
+        assert_eq!(
+            super::startup_discovery_scope(false, true, false),
+            Some(OneDriveDiscovery::StatusOnly)
+        );
+        assert_eq!(super::startup_discovery_scope(true, false, false), None);
+        assert_eq!(super::startup_discovery_scope(true, false, true), None);
+    }
+
+    #[test]
+    fn host_status_probe_defaults_to_find_onedrive_and_supports_lightweight_override() {
+        use crate::host::{Host, OneDriveFound, StubHost};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let stub = StubHost {
+            data_dir: std::env::temp_dir(),
+        };
+        assert_eq!(stub.find_onedrive(), None);
+        assert_eq!(stub.find_onedrive_status(), None);
+
+        struct CountingHost {
+            full_calls: AtomicUsize,
+            status_calls: AtomicUsize,
+        }
+        impl Host for CountingHost {
+            fn data_dir(&self) -> Result<std::path::PathBuf, String> {
+                Ok(std::env::temp_dir())
+            }
+            fn client_id(&self) -> String {
+                String::new()
+            }
+            fn version(&self) -> String {
+                String::new()
+            }
+            fn file_manager(&self) -> &'static str {
+                "Files"
+            }
+            fn folder_enabled(&self) -> Option<bool> {
+                None
+            }
+            fn set_folder(&self, _: bool) -> Result<(), String> {
+                Ok(())
+            }
+            fn signal(&self) {}
+            fn updates_available(&self) -> bool {
+                false
+            }
+            fn check_updates(&self) {}
+            fn launch_at_login(&self) -> bool {
+                false
+            }
+            fn set_launch_at_login(&self, v: bool) -> Result<bool, String> {
+                Ok(v)
+            }
+            fn set_menu(&self, _: &str, _: bool) {}
+            fn find_onedrive(&self) -> Option<OneDriveFound> {
+                self.full_calls.fetch_add(1, Ordering::SeqCst);
+                Some(OneDriveFound {
+                    running: true,
+                    ..OneDriveFound::default()
+                })
+            }
+            fn find_onedrive_status(&self) -> Option<OneDriveFound> {
+                self.status_calls.fetch_add(1, Ordering::SeqCst);
+                Some(OneDriveFound {
+                    running: true,
+                    ..OneDriveFound::default()
+                })
+            }
+        }
+
+        let host = CountingHost {
+            full_calls: AtomicUsize::new(0),
+            status_calls: AtomicUsize::new(0),
+        };
+        assert!(host.find_onedrive_status().is_some());
+        assert_eq!(host.status_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(host.full_calls.load(Ordering::SeqCst), 0);
     }
 }

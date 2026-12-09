@@ -364,6 +364,9 @@ impl Host for LinuxHost {
     fn find_onedrive(&self) -> Option<OneDriveFound> {
         crate::onedrive_linux::find()
     }
+    fn find_onedrive_status(&self) -> Option<OneDriveFound> {
+        crate::onedrive_linux::find_status()
+    }
     fn take_sync_links(&self) {
         // Best effort: the desktop file says BetterDrive opens these links;
         // this makes it the one chosen when another app says so too.
