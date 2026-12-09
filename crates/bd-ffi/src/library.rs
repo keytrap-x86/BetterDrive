@@ -67,6 +67,32 @@ fn guid(text: &str) -> Option<String> {
     well_formed.then_some(id)
 }
 
+const SHAREPOINT_HOST_SUFFIXES: &[&str] = &[
+    ".sharepoint.com",
+    ".sharepoint.us",
+    ".sharepoint.cn",
+    ".sharepoint.de",
+    ".sharepoint-df.com",
+    ".sharepoint-mil.us",
+    ".sharepoint.microsoftonline.us",
+];
+
+fn is_sharepoint_host(host: &str) -> bool {
+    let Some(prefix) = SHAREPOINT_HOST_SUFFIXES
+        .iter()
+        .find_map(|suffix| host.strip_suffix(suffix))
+    else {
+        return false;
+    };
+    !prefix.is_empty()
+        && prefix.split('.').all(|label| {
+            !label.is_empty()
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+}
+
 /// Reads a "Sync" link. `None` for anything that does not name a library of
 /// a SharePoint site reached over https.
 pub fn parse(link: &str) -> Option<SyncLink> {
@@ -81,11 +107,22 @@ pub fn parse(link: &str) -> Option<SyncLink> {
             .unwrap_or_default()
     };
     let web = url::Url::parse(&value("webUrl")).ok()?;
-    if web.scheme() != "https" {
+    if web.scheme() != "https"
+        || !web.username().is_empty()
+        || web.password().is_some()
+        || web.port().is_some()
+    {
+        return None;
+    }
+    let url::Host::Domain(domain) = web.host()? else {
+        return None;
+    };
+    let host = domain.to_ascii_lowercase();
+    if !is_sharepoint_host(&host) {
         return None;
     }
     Some(SyncLink {
-        host: web.host_str()?.to_lowercase(),
+        host,
         web_url: web.as_str().trim_end_matches('/').to_owned(),
         site_id: guid(&value("siteId"))?,
         web_id: guid(&value("webId"))?,
@@ -534,6 +571,54 @@ mod tests {
         // An id that could slip something else into a request is refused.
         assert!(parse(&LINK.replace("11111111-2222-3333-4444-555555555555", "x/../../me")).is_none());
         assert!(parse(&LINK.replace("https%3A", "http%3A")).is_none());
+    }
+
+    #[test]
+    fn accepts_legitimate_sharepoint_clouds_and_rejects_untrusted_hosts() {
+        let with_web_url = |web_url: &str| {
+            let encoded = url::form_urlencoded::byte_serialize(web_url.as_bytes()).collect::<String>();
+            format!(
+                "odopen://sync/?userEmail=Sam%40contoso.com&siteId=%7B11111111-2222-3333-4444-555555555555%7D&webId=%7Baaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee%7D&listId=%7B99999999-8888-7777-6666-555555555555%7D&webTitle=Team&listTitle=Documents&webUrl={encoded}"
+            )
+        };
+
+        // Legitimate Microsoft 365 and sovereign SharePoint cloud hosts.
+        for valid in [
+            "https://contoso.sharepoint.com/sites/team",
+            "https://CONTOSO-my.SHAREPOINT.COM:443/personal/sam",
+            "https://tenant.sharepoint.us/sites/gov",
+            "https://tenant.sharepoint.cn/sites/cn",
+            "https://tenant.sharepoint.de/sites/de",
+            "https://tenant.sharepoint-df.com/sites/df",
+            "https://tenant.sharepoint-mil.us/sites/dod",
+            "https://tenant.sharepoint.microsoftonline.us/sites/us",
+        ] {
+            assert!(parse(&with_web_url(valid)).is_some(), "expected valid SharePoint URL: {valid}");
+        }
+
+        // Untrusted domains, suffix tricks, bare hosts, IP literals, non-default ports, and userinfo.
+        for invalid in [
+            "https://untrusted.example/sites/team",
+            "https://evilsharepoint.com/sites/team",
+            "https://attacker-sharepoint.com/sites/team",
+            "https://contoso.sharepoint.com.evil.com/sites/team",
+            "https://sharepoint.com/sites/team",
+            "https://sharepoint.us/sites/team",
+            "https://sharepoint.cn/sites/team",
+            "https://sharepoint.de/sites/team",
+            "https://sharepoint-df.com/sites/team",
+            "https://.sharepoint.com/sites/team",
+            "https://a..sharepoint.com/sites/team",
+            "https://-bad.sharepoint.com/sites/team",
+            "https://127.0.0.1/sites/team",
+            "https://[::1]/sites/team",
+            "https://user@contoso.sharepoint.com/sites/team",
+            "https://user:pass@contoso.sharepoint.com/sites/team",
+            "https://:pass@contoso.sharepoint.com/sites/team",
+            "https://contoso.sharepoint.com:8443/sites/team",
+        ] {
+            assert!(parse(&with_web_url(invalid)).is_none(), "expected rejected URL: {invalid}");
+        }
     }
 
     #[test]

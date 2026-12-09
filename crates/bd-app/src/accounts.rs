@@ -9,14 +9,30 @@ use gpui_kit::{AppContext, Context, Entity, Subscription};
 use crate::host::Host;
 use crate::state::AppState;
 
+/// A validated `odopen://` SharePoint library link waiting for explicit user
+/// confirmation before escalating OAuth scopes or adding the library.
+#[derive(Clone)]
+pub struct PendingLibraryLink {
+    pub raw_link: String,
+    pub link: bd_ffi::library::SyncLink,
+    pub root: std::path::PathBuf,
+    pub account_idx: usize,
+    pub source: std::path::PathBuf,
+    pub account_email: String,
+    pub bridge: Arc<bd_ffi::Bridge>,
+}
+
 pub struct Accounts {
     pub list: Vec<Entity<AppState>>,
     /// Index of the account the window shows.
     pub current: usize,
     /// The first account's host: it makes the hosts of the others.
     host: Arc<dyn Host>,
-    /// SharePoint library `list_id`s currently being added (prevents duplicate rapid clicks).
+    /// SharePoint library `list_id`s currently awaiting confirmation or being added
+    /// (prevents duplicate rapid clicks).
     adding_links: std::collections::HashSet<String>,
+    /// Validated SharePoint links awaiting explicit user confirmation.
+    pending_links: std::collections::VecDeque<PendingLibraryLink>,
     /// Watches secondary accounts so unlinking cleans them up even if the user switched away.
     _watchers: Vec<Subscription>,
 }
@@ -48,6 +64,7 @@ impl Accounts {
             current: 0,
             host,
             adding_links: std::collections::HashSet::new(),
+            pending_links: std::collections::VecDeque::new(),
             _watchers: watchers,
         };
         accounts.sync_tray(cx);
@@ -138,6 +155,7 @@ impl Accounts {
             current: 0,
             host,
             adding_links: std::collections::HashSet::new(),
+            pending_links: std::collections::VecDeque::new(),
             _watchers: Vec::new(),
         }
     }
@@ -268,9 +286,63 @@ impl Accounts {
             shown.update(cx, |state, cx| state.report(Err(told), cx));
             return;
         };
+        self.pending_links.push_back(PendingLibraryLink {
+            raw_link: raw_link.to_owned(),
+            link,
+            root,
+            account_idx,
+            source,
+            account_email: email,
+            bridge,
+        });
+        cx.notify();
+    }
+
+    /// The SharePoint library link currently awaiting user confirmation, if any.
+    pub fn pending_link(&self) -> Option<&PendingLibraryLink> {
+        self.pending_links.front()
+    }
+
+    /// Dismisses or declines the current SharePoint library confirmation prompt
+    /// and cleans up its pending `adding_links` reservation.
+    pub fn cancel_pending_link(&mut self, cx: &mut Context<Self>) {
+        if let Some(pending) = self.pending_links.pop_front() {
+            self.adding_links.remove(&pending.link.list_id.to_lowercase());
+            cx.notify();
+        }
+    }
+
+    /// Confirms the current SharePoint library prompt and dispatches
+    /// `library_drive`, scope upgrade (`sign_in_with_scopes`), and `library::create`.
+    pub fn confirm_pending_link(&mut self, cx: &mut Context<Self>) {
+        use bd_ffi::library;
+        use rust_i18n::t;
+
+        let Some(pending) = self.pending_links.pop_front() else {
+            return;
+        };
+        cx.notify();
+
+        let PendingLibraryLink {
+            raw_link,
+            link,
+            root,
+            account_idx,
+            source,
+            account_email: email,
+            bridge,
+        } = pending;
         let title = link.title();
+        // Re-check for duplicate before dispatching network / scope upgrade work.
+        if library::find(&root, &link.list_id).is_some() {
+            self.adding_links.remove(&link.list_id.to_lowercase());
+            let told = t!("library.already", name = title).into_owned();
+            self.shown().update(cx, |state, cx| state.report(Ok(told), cx));
+            cx.notify();
+            return;
+        }
         // Forward the already-validated original link so percent-encoding in `webUrl` is preserved.
-        let address = raw_link.to_owned();
+        let address = raw_link;
         let consent_bridge = bridge.clone();
         cx.spawn(
             async move |this: gpui_kit::WeakEntity<Self>, cx: &mut gpui_kit::AsyncApp| {
@@ -449,6 +521,16 @@ impl Accounts {
         host.stop();
         drop(state);
         if let Some(dir) = dir {
+            // Cancel any pending library confirmation targeting the forgotten account.
+            let mut kept = std::collections::VecDeque::with_capacity(self.pending_links.len());
+            while let Some(pending) = self.pending_links.pop_front() {
+                if pending.source == dir {
+                    self.adding_links.remove(&pending.link.list_id.to_lowercase());
+                } else {
+                    kept.push_back(pending);
+                }
+            }
+            self.pending_links = kept;
             // Best effort: what is left is removed at the next start.
             let _ = std::fs::remove_file(dir.join("token.json"));
             let _ = bd_ffi::profiles::remove(&dir);
