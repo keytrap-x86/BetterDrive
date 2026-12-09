@@ -961,15 +961,25 @@ impl AppState {
             })
             .detach();
         }
-        // Where the host does not update the app itself: look at start,
-        // then every six hours.
+        // Where the host does not update the app itself: look shortly after
+        // start, then roughly every six hours (with randomized jitter so
+        // fleets do not synchronize update checks).
         if this.host.manual_updates() && !secondary {
-            cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| loop {
-                cx.background_executor().timer(Duration::from_secs(60)).await;
-                if this.update(cx, |this, cx| this.look_for_update(false, cx)).is_err() {
-                    break;
+            cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+                cx.background_executor()
+                    .timer(update_check_delay(Duration::from_secs(60), Duration::from_secs(120)))
+                    .await;
+                loop {
+                    if this.update(cx, |this, cx| this.look_for_update(false, cx)).is_err() {
+                        break;
+                    }
+                    cx.background_executor()
+                        .timer(update_check_delay(
+                            Duration::from_secs(6 * 3600),
+                            Duration::from_secs(30 * 60),
+                        ))
+                        .await;
                 }
-                cx.background_executor().timer(Duration::from_secs(6 * 3600)).await;
             })
             .detach();
         }
@@ -3642,6 +3652,18 @@ impl AppState {
     }
 }
 
+fn update_check_delay(base: Duration, max_jitter: Duration) -> Duration {
+    use std::hash::{BuildHasher as _, Hasher as _};
+    let max_secs = max_jitter.as_secs();
+    if max_secs == 0 {
+        return base;
+    }
+    let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
+    hasher.write_u32(std::process::id());
+    let jitter_secs = hasher.finish() % (max_secs + 1);
+    base + Duration::from_secs(jitter_secs)
+}
+
 fn resolve_local_path(base: Option<std::path::PathBuf>, what: &str) -> Option<std::path::PathBuf> {
     let base = base?;
     bd_model::names::safe_join(&base, what)
@@ -3765,6 +3787,17 @@ mod tests {
 
         let unknown = crate::host::TaskProgress::default();
         assert_eq!(unknown.snapshot().percent(), None);
+    }
+
+    #[test]
+    fn update_check_delay_stays_within_jitter_bounds() {
+        let base = super::Duration::from_secs(60);
+        let max_jitter = super::Duration::from_secs(120);
+        for _ in 0..32 {
+            let d = super::update_check_delay(base, max_jitter);
+            assert!(d >= base && d <= base + max_jitter, "{d:?}");
+        }
+        assert_eq!(super::update_check_delay(base, super::Duration::ZERO), base);
     }
 
     #[test]
