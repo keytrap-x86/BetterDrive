@@ -164,7 +164,7 @@ pub struct TakeoverRecord {
     pub pinned_relative_paths: Vec<PathBuf>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct MigratedRecord {
     id: String,
     previous: PathBuf,
@@ -1447,6 +1447,53 @@ fn copy_unsynced_files(
     copied
 }
 
+/// Redirects a single Known Folder and persists the updated undo records.
+/// If persisting fails, reverts the Known Folder path and restores `records`
+/// so no un-revertable migration is left behind.
+fn apply_and_persist_migration(
+    records: &mut Vec<MigratedRecord>,
+    pf: &ProfileFolder,
+    destination: &Path,
+    mut set_path: impl FnMut(&Path) -> Result<(), String>,
+    mut persist: impl FnMut(&[MigratedRecord]) -> Result<(), String>,
+) -> Result<(), String> {
+    set_path(destination)?;
+
+    let previous_records = records.clone();
+    // Record undo entry (preserve original `previous` if re-migrated).
+    if let Some(existing) = records.iter_mut().find(|r| r.id.eq_ignore_ascii_case(&pf.id)) {
+        existing.current = destination.to_path_buf();
+    } else {
+        records.push(MigratedRecord {
+            id: pf.id.clone(),
+            previous: pf.current.clone(),
+            current: destination.to_path_buf(),
+        });
+    }
+    if let Err(err) = persist(records) {
+        tracing::warn!(
+            folder = %pf.id,
+            from = %pf.current.display(),
+            to = %destination.display(),
+            error = %err,
+            "failed to persist migrated Known Folder record; reverting folder path"
+        );
+        if let Err(revert_err) = set_path(&pf.current) {
+            tracing::error!(
+                folder = %pf.id,
+                from = %pf.current.display(),
+                to = %destination.display(),
+                save_error = %err,
+                revert_error = %revert_err,
+                "failed to revert Known Folder path after persistence error"
+            );
+        }
+        *records = previous_records;
+        return Err(err);
+    }
+    Ok(())
+}
+
 /// Redirects Windows profile folders currently inside OneDrive into `target_root`
 /// (a mounted BetterDrive folder). Non-destructive and reversible via [`restore_profile_folders`].
 pub fn migrate_profile_folders(
@@ -1509,22 +1556,16 @@ pub fn migrate_profile_folders(
             0,
         );
 
-        if let Err(e) = set_known_folder_path(&kf.guid, &destination) {
+        if let Err(e) = apply_and_persist_migration(
+            &mut records,
+            pf,
+            &destination,
+            |path| set_known_folder_path(&kf.guid, path),
+            |recs| save_migrated(data_dir, recs),
+        ) {
             report.skipped.push((pf.id.clone(), e));
             continue;
         }
-
-        // Record undo entry (preserve original `previous` if re-migrated).
-        if let Some(existing) = records.iter_mut().find(|r| r.id.eq_ignore_ascii_case(&pf.id)) {
-            existing.current = destination.clone();
-        } else {
-            records.push(MigratedRecord {
-                id: pf.id.clone(),
-                previous: pf.current.clone(),
-                current: destination.clone(),
-            });
-        }
-        let _ = save_migrated(data_dir, &records);
         notify_folder_changed(&pf.current, &destination);
         report.migrated.push(pf.id.clone());
     }
@@ -1636,5 +1677,115 @@ mod tests {
         assert_eq!(select_folders_to_migrate(&folders, Some("EBALL@acme.com")).len(), 2);
         // Alias mismatch with single owner still succeeds:
         assert_eq!(select_folders_to_migrate(&folders, Some("eric.ball@acme.com")).len(), 2);
+    }
+
+    #[test]
+    fn save_migrated_failure_reverts_known_folder_and_restores_records() {
+        let pf = ProfileFolder {
+            id: "Desktop".into(),
+            relative: PathBuf::from("Desktop"),
+            current: PathBuf::from(r"C:\Users\alice\OneDrive\Desktop"),
+            account: Some("alice@acme.com".into()),
+        };
+        let destination = PathBuf::from(r"C:\Users\alice\BetterDrive\Desktop");
+        let existing_doc = MigratedRecord {
+            id: "Documents".into(),
+            previous: PathBuf::from(r"C:\Users\alice\OneDrive\Documents"),
+            current: PathBuf::from(r"C:\Users\alice\BetterDrive\Documents"),
+        };
+        let mut records = vec![existing_doc.clone()];
+        let mut set_calls = Vec::new();
+
+        let err = apply_and_persist_migration(
+            &mut records,
+            &pf,
+            &destination,
+            |path| {
+                set_calls.push(path.to_path_buf());
+                Ok(())
+            },
+            |_| Err("disk full".into()),
+        )
+        .unwrap_err();
+
+        assert_eq!(err, "disk full");
+        assert_eq!(set_calls, vec![destination.clone(), pf.current.clone()]);
+        assert_eq!(records, vec![existing_doc]);
+    }
+
+    #[test]
+    fn save_migrated_failure_on_remigration_restores_previous_record_and_handles_revert_error() {
+        let pf = ProfileFolder {
+            id: "Desktop".into(),
+            relative: PathBuf::from("Desktop"),
+            current: PathBuf::from(r"C:\Users\alice\OneDrive\Desktop"),
+            account: None,
+        };
+        let original = MigratedRecord {
+            id: "Desktop".into(),
+            previous: PathBuf::from(r"C:\Users\alice\Desktop"),
+            current: PathBuf::from(r"C:\Users\alice\OneDrive\Desktop"),
+        };
+        let destination = PathBuf::from(r"C:\Users\alice\BetterDrive\Desktop");
+        let mut records = vec![original.clone()];
+        let mut set_calls = Vec::new();
+
+        let err = apply_and_persist_migration(
+            &mut records,
+            &pf,
+            &destination,
+            |path| {
+                set_calls.push(path.to_path_buf());
+                if path == pf.current {
+                    Err("access denied on revert".into())
+                } else {
+                    Ok(())
+                }
+            },
+            |_| Err("permission denied".into()),
+        )
+        .unwrap_err();
+
+        assert_eq!(err, "permission denied");
+        assert_eq!(set_calls, vec![destination, pf.current]);
+        assert_eq!(records, vec![original]);
+    }
+
+    #[test]
+    fn real_save_migrated_failure_triggers_rollback() {
+        let data_dir = std::env::temp_dir().join(format!(
+            "bd-app-migrated-rollback-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&data_dir);
+        let blocking_dir = migrated_path(&data_dir);
+        std::fs::create_dir_all(&blocking_dir).unwrap();
+
+        let pf = ProfileFolder {
+            id: "Pictures".into(),
+            relative: PathBuf::from("Pictures"),
+            current: PathBuf::from(r"C:\Users\alice\OneDrive\Pictures"),
+            account: None,
+        };
+        let destination = PathBuf::from(r"C:\Users\alice\BetterDrive\Pictures");
+        let mut records = Vec::new();
+        let mut set_calls = Vec::new();
+
+        let res = apply_and_persist_migration(
+            &mut records,
+            &pf,
+            &destination,
+            |path| {
+                set_calls.push(path.to_path_buf());
+                Ok(())
+            },
+            |recs| save_migrated(&data_dir, recs),
+        );
+
+        assert!(res.is_err());
+        assert_eq!(set_calls, vec![destination, pf.current]);
+        assert!(records.is_empty());
+
+        let _ = std::fs::remove_dir_all(&data_dir);
     }
 }
