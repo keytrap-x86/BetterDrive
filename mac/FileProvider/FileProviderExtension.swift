@@ -9,11 +9,21 @@ import UniformTypeIdentifiers
 /// Creating, modifying and deleting are only possible in the write folder
 /// chosen in the app; without it, everything stays read-only.
 final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, @unchecked Sendable {
-    // @unchecked Sendable: all mutable state is only touched on `queue`.
+    // @unchecked Sendable: `engine`, `rootID`, `watcher`, and `reimportChecked` are
+    // synchronized by `stateLock`; lazy engine opening is serialized by `openLock`.
     private let domain: NSFileProviderDomain
     private let log = Logger(subsystem: "betterdrive", category: "fileprovider")
-    /// The engine is not reentrant on the database side: one call at a time.
-    private let queue = DispatchQueue(label: "betterdrive.engine")
+    /// Protects mutable cached state (`engine`, `rootID`, `watcher`, `reimportChecked`).
+    private let stateLock = NSLock()
+    /// Serializes lazy `Engine` creation and `root` refresh without blocking concurrent reads.
+    private let openLock = NSLock()
+    /// Concurrent queue for read-only metadata lookups and folder enumerations backed by
+    /// the Rust SQLite WAL reader pool.
+    private let metadataQueue = DispatchQueue(
+        label: "betterdrive.metadata",
+        qos: .userInitiated,
+        attributes: .concurrent
+    )
     /// Bounded transfer queue: caps concurrent uploads/downloads without blocking GCD threads on a semaphore.
     private let transfers: OperationQueue = {
         let q = OperationQueue()
@@ -24,9 +34,11 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
     }()
     private var engine: Engine?
     private var rootID: String?
-    private var watcher: DispatchSourceTimer?
+    private var lastSignaledAnchor: Int64?
+    private var watching = false
+    private let pushQueue = DispatchQueue(label: "betterdrive.push", qos: .utility)
     private var reimportChecked = false
-    private static let reimportVersion = 1
+    private static let reimportVersion = 2
 
     required init(domain: NSFileProviderDomain) {
         self.domain = domain
@@ -59,65 +71,233 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
     }
 
     func invalidate() {
-        watcher?.cancel()
-        watcher = nil
+        stateLock.lock()
+        watching = false
+        let currentEngine = engine
+        stateLock.unlock()
+        if let currentEngine {
+            _ = try? currentEngine.call("stop_push")
+        }
         transfers.cancelAllOperations()
     }
 
+    /// Clears the cached `rootID` when the engine reports sign-out or an unenumerated drive.
+    private func invalidateRootCache(ifNeeded error: Error) {
+        guard let e = error as? EngineError,
+              e.code == "not_signed_in" || e.code == "not_enumerated"
+        else { return }
+        stateLock.lock()
+        rootID = nil
+        stateLock.unlock()
+    }
+
+    /// Updates `progress` from byte counts emitted by `bd_call_transfer` without holding locks.
+    private static func updateProgress(_ progress: Progress, completed: UInt64, total: UInt64) {
+        if total > 0 {
+            let clampedTotal = total > UInt64(Int64.max) ? Int64.max : Int64(total)
+            if progress.totalUnitCount != clampedTotal {
+                progress.totalUnitCount = clampedTotal
+            }
+        }
+        let clampedCompleted = completed > UInt64(Int64.max) ? Int64.max : Int64(completed)
+        let currentTotal = progress.totalUnitCount
+        progress.completedUnitCount = currentTotal > 0 ? min(clampedCompleted, currentTotal) : clampedCompleted
+    }
+
     /// Enqueues a cancellable transfer operation bound to `progress`.
-    private func enqueueTransfer(progress: Progress, _ work: @escaping () -> Void) {
-        let op = BlockOperation(block: work)
-        progress.cancellationHandler = { op.cancel() }
+    /// Cancelling `progress` immediately signals the Rust `CancelHandle` and cancels the queued
+    /// operation; if cancelled before starting, `onCancel` is still called so Finder never hangs.
+    private func enqueueTransfer(
+        progress: Progress,
+        onCancel: @escaping () -> Void,
+        _ work: @escaping (CancelHandle) -> Void
+    ) {
+        let cancelHandle = CancelHandle()
+        let stateGuard = NSLock()
+        var started = false
+        var cancelNotified = false
+
+        let op = BlockOperation {
+            stateGuard.lock()
+            let alreadyCancelled = progress.isCancelled || cancelHandle.isCancelled
+            if alreadyCancelled {
+                let shouldNotify = !cancelNotified
+                cancelNotified = true
+                stateGuard.unlock()
+                if shouldNotify { onCancel() }
+                return
+            }
+            started = true
+            stateGuard.unlock()
+            work(cancelHandle)
+        }
+        op.completionBlock = {
+            stateGuard.lock()
+            let shouldNotify = !started && !cancelNotified
+            if shouldNotify { cancelNotified = true }
+            stateGuard.unlock()
+            if shouldNotify { onCancel() }
+        }
+        progress.cancellationHandler = {
+            cancelHandle.cancel()
+            op.cancel()
+        }
         transfers.addOperation(op)
     }
 
-    /// While the extension runs, it reads OneDrive again every 10 seconds and
-    /// tells the system when something is new. A read with no change is a
-    /// single small request. The app does the same: the engine avoids duplicates.
+    /// Watches OneDrive via Microsoft Graph Socket.IO push notifications (with a
+    /// 60-second safety poll while connected, reverting to 10-second polling when
+    /// disconnected). Tracks `lastSignaledAnchor` so Finder is signaled even when
+    /// the desktop app wins `refresh.lock` and this process receives `skipped: true`.
     private func startWatching() {
-        let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
-        timer.schedule(deadline: .now() + 5, repeating: 10, leeway: .seconds(2))
-        timer.setEventHandler { [weak self] in
-            guard let self, let (engine, _) = try? self.queue.sync(execute: { try self.ready() }) else { return }
-            guard let reply = try? engine.call("refresh", ["min_interval": 8]) as? [String: Any] else { return }
+        stateLock.lock()
+        watching = true
+        stateLock.unlock()
+        pushQueue.asyncAfter(deadline: .now() + 5) { [weak self] in
+            self?.runWatchLoop()
+        }
+    }
+
+    private func isWatching() -> Bool {
+        stateLock.lock()
+        let active = watching
+        stateLock.unlock()
+        return active
+    }
+
+    private func runWatchLoop() {
+        while isWatching() {
+            let engine: Engine
+            do {
+                (engine, _) = try self.ready(forceRefreshRoot: true)
+            } catch {
+                self.invalidateRootCache(ifNeeded: error)
+                Thread.sleep(forTimeInterval: 10)
+                continue
+            }
+            let waitReply = try? engine.call(
+                "wait_push",
+                ["connected_ms": 60_000, "fallback_ms": 10_000]
+            ) as? [String: Any]
+            guard isWatching() else { break }
+            let reason = (waitReply?["reason"] as? String) ?? "poll"
+            if reason == "stopped" {
+                break
+            }
+            let minInterval = (reason == "push") ? 1 : 8
+            let reply: [String: Any]
+            do {
+                guard let dict = try engine.call("refresh", ["min_interval": minInterval]) as? [String: Any] else {
+                    continue
+                }
+                reply = dict
+            } catch {
+                self.invalidateRootCache(ifNeeded: error)
+                continue
+            }
             let upserted = (reply["upserted"] as? NSNumber)?.intValue ?? 0
             let deleted = (reply["deleted"] as? NSNumber)?.intValue ?? 0
             let permsUpdated = (reply["permsUpdated"] as? NSNumber)?.intValue ?? 0
-            if upserted + deleted + permsUpdated > 0 {
+            let anchor = (reply["anchor"] as? NSNumber)?.int64Value
+            stateLock.lock()
+            var anchorAdvanced = false
+            if let anchor {
+                anchorAdvanced = self.lastSignaledAnchor.map { anchor > $0 } ?? false
+                if let current = self.lastSignaledAnchor {
+                    if anchor > current {
+                        self.lastSignaledAnchor = anchor
+                    }
+                } else {
+                    self.lastSignaledAnchor = anchor
+                }
+            }
+            stateLock.unlock()
+            if upserted + deleted + permsUpdated > 0 || anchorAdvanced {
                 NSFileProviderManager(for: self.domain)?.signalEnumerator(for: .workingSet) { _ in }
             }
         }
-        timer.resume()
-        watcher = timer
     }
 
-    /// Opens the engine once (avoiding Tokio runtime churn) and verifies the active
-    /// drive root so sign-out / re-sign-in in the app is picked up cleanly. Call on `queue`.
-    private func ready() throws -> (Engine, String) {
-        let opened: Engine
-        if let existing = engine {
-            opened = existing
-        } else {
+    /// Opens the engine once (avoiding Tokio runtime churn) and caches the active
+    /// drive `rootID`. Pass `forceRefreshRoot: true` to re-verify against the engine
+    /// (used by `startWatching` to detect account switches).
+    private func ready(forceRefreshRoot: Bool = false) throws -> (Engine, String) {
+        if !forceRefreshRoot {
+            stateLock.lock()
+            let cachedEngine = engine
+            let cachedRoot = rootID
+            stateLock.unlock()
+            if let cachedEngine, let cachedRoot {
+                reimportIfNeeded()
+                return (cachedEngine, cachedRoot)
+            }
+        }
+
+        openLock.lock()
+        defer { openLock.unlock() }
+
+        if !forceRefreshRoot {
+            stateLock.lock()
+            let cachedEngine = engine
+            let cachedRoot = rootID
+            stateLock.unlock()
+            if let cachedEngine, let cachedRoot {
+                reimportIfNeeded()
+                return (cachedEngine, cachedRoot)
+            }
+        }
+
+        stateLock.lock()
+        var opened = engine
+        stateLock.unlock()
+
+        if opened == nil {
             let created = try Engine(dataDirectory: try Engine.dataDirectory(for: domain))
+            stateLock.lock()
             engine = created
+            stateLock.unlock()
             opened = created
         }
+        guard let opened else {
+            throw EngineError(code: "internal", message: "could not open engine")
+        }
+
         let reply: Any
         do {
             reply = try opened.call("root")
         } catch let error as EngineError where error.code == "not_signed_in" || error.code == "not_enumerated" {
+            stateLock.lock()
             rootID = nil
+            stateLock.unlock()
             throw error
         }
         guard let root = reply as? [String: Any], let id = root["id"] as? String else {
+            stateLock.lock()
             rootID = nil
+            stateLock.unlock()
             throw EngineError(code: "not_enumerated", message: "The OneDrive has not been read yet.")
         }
-        if let previous = rootID, previous != id {
+
+        stateLock.lock()
+        let previous = rootID
+        rootID = id
+        if let previous, previous != id {
             // Switched account: force Finder to re-enumerate under the new root.
+            lastSignaledAnchor = nil
+        }
+        let needAnchor = lastSignaledAnchor == nil
+        stateLock.unlock()
+
+        if let previous, previous != id {
             NSFileProviderManager(for: domain)?.signalEnumerator(for: .workingSet) { _ in }
         }
-        rootID = id
+        if needAnchor, let anchor = (try? opened.call("anchor") as? NSNumber)?.int64Value {
+            stateLock.lock()
+            if lastSignaledAnchor == nil {
+                lastSignaledAnchor = anchor
+            }
+            stateLock.unlock()
+        }
         reimportIfNeeded()
         return (opened, id)
     }
@@ -126,8 +306,14 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
     /// so macOS `fileproviderd` refreshes stale read-only `uchg` folder capabilities and
     /// `userInfo` action metadata left over from earlier versions (zero network traffic).
     private func reimportIfNeeded() {
-        guard !reimportChecked else { return }
+        stateLock.lock()
+        if reimportChecked {
+            stateLock.unlock()
+            return
+        }
         reimportChecked = true
+        stateLock.unlock()
+
         let key = "bd_fp_reimport_v_\(domain.identifier.rawValue)"
         let defaults = UserDefaults.standard
         guard defaults.integer(forKey: key) < Self.reimportVersion else { return }
@@ -135,7 +321,10 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
         manager.reimportItems(below: .rootContainer) { [weak self] error in
             if let error {
                 self?.log.error("reimportItems failed: \(error.localizedDescription, privacy: .public)")
-                self?.queue.async { self?.reimportChecked = false }
+                guard let self else { return }
+                self.stateLock.lock()
+                self.reimportChecked = false
+                self.stateLock.unlock()
             } else {
                 defaults.set(Self.reimportVersion, forKey: key)
             }
@@ -172,7 +361,7 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
 
     func item(for identifier: NSFileProviderItemIdentifier, request: NSFileProviderRequest,
               completionHandler: @escaping (NSFileProviderItem?, Error?) -> Void) -> Progress {
-        queue.async {
+        metadataQueue.async {
             do {
                 let (engine, rootID) = try self.ready()
                 let id = self.engineID(identifier, rootID: rootID)
@@ -183,6 +372,7 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
                 }
                 completionHandler(item, nil)
             } catch {
+                self.invalidateRootCache(ifNeeded: error)
                 self.log.error("item: \(error.localizedDescription, privacy: .public)")
                 completionHandler(nil, Enumerator.providerError(error))
             }
@@ -194,14 +384,13 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
                        request: NSFileProviderRequest,
                        completionHandler: @escaping (URL?, NSFileProviderItem?, Error?) -> Void) -> Progress {
         let progress = Progress(totalUnitCount: 1)
-        enqueueTransfer(progress: progress) {
-            if progress.isCancelled {
-                completionHandler(nil, nil, CocoaError(.userCancelled))
-                return
-            }
+        enqueueTransfer(
+            progress: progress,
+            onCancel: { completionHandler(nil, nil, CocoaError(.userCancelled)) }
+        ) { cancel in
             var dest: URL?
             do {
-                let (engine, rootID) = try self.queue.sync { try self.ready() }
+                let (engine, rootID) = try self.ready()
                 guard let manager = NSFileProviderManager(for: self.domain) else {
                     throw EngineError(code: "internal", message: "domain not found")
                 }
@@ -213,8 +402,14 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
                 // system then moves it into place without copying it.
                 let target = try manager.temporaryDirectoryURL().appendingPathComponent(UUID().uuidString)
                 dest = target
-                try engine.call("fetch", ["id": itemIdentifier.rawValue, "dest": target.path])
-                if progress.isCancelled {
+                try engine.callTransfer(
+                    "fetch",
+                    ["id": itemIdentifier.rawValue, "dest": target.path],
+                    cancel: cancel
+                ) { completed, total in
+                    Self.updateProgress(progress, completed: completed, total: total)
+                }
+                if progress.isCancelled || cancel.isCancelled {
                     try? FileManager.default.removeItem(at: target)
                     completionHandler(nil, nil, CocoaError(.userCancelled))
                     return
@@ -226,6 +421,11 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
                 completionHandler(target, item, nil)
             } catch {
                 if let dest { try? FileManager.default.removeItem(at: dest) }
+                self.invalidateRootCache(ifNeeded: error)
+                if progress.isCancelled || cancel.isCancelled {
+                    completionHandler(nil, nil, CocoaError(.userCancelled))
+                    return
+                }
                 self.log.error("fetch: \(error.localizedDescription, privacy: .public)")
                 completionHandler(nil, nil, Enumerator.providerError(error))
             }
@@ -239,22 +439,30 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
             // No trash in this prototype: macOS still asks for it on activation.
             return EmptyEnumerator()
         }
-        let (engine, rootID) = try queue.sync {
-            do {
-                return try self.ready()
-            } catch let error as EngineError where error.code == "not_enumerated" {
-                // Initial sync still in progress: avoid flashing "Server Unreachable" if signed in.
-                if let eng = self.engine,
-                   let status = try? eng.call("status") as? [String: Any],
-                   status["signedIn"] as? Bool == true {
-                    throw EngineError(code: "sync_pending", message: error.message)
-                }
-                throw error
+        let (engine, rootID): (Engine, String)
+        do {
+            (engine, rootID) = try self.ready()
+        } catch let error as EngineError where error.code == "not_enumerated" {
+            // Initial sync still in progress: avoid flashing "Server Unreachable" if signed in.
+            stateLock.lock()
+            let existingEngine = self.engine
+            stateLock.unlock()
+            if let eng = existingEngine,
+               let status = try? eng.call("status") as? [String: Any],
+               status["signedIn"] as? Bool == true {
+                throw EngineError(code: "sync_pending", message: error.message)
             }
+            throw error
         }
         let container: String? =
             containerItemIdentifier == .workingSet ? nil : engineID(containerItemIdentifier, rootID: rootID)
-        return Enumerator(engine: engine, rootID: rootID, containerID: container, queue: queue)
+        return Enumerator(
+            engine: engine,
+            rootID: rootID,
+            containerID: container,
+            queue: metadataQueue,
+            onError: { [weak self] error in self?.invalidateRootCache(ifNeeded: error) }
+        )
     }
 
     // ----- Writes -----
@@ -274,17 +482,16 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
         let name = itemTemplate.filename
         let parent = itemTemplate.parentItemIdentifier
         let type = itemTemplate.contentType ?? .data
-        enqueueTransfer(progress: progress) {
-            if progress.isCancelled {
-                completionHandler(nil, [], false, CocoaError(.userCancelled))
-                return
-            }
+        enqueueTransfer(
+            progress: progress,
+            onCancel: { completionHandler(nil, [], false, CocoaError(.userCancelled)) }
+        ) { cancel in
             var tempEmpty: URL?
             defer {
                 if let tempEmpty { try? FileManager.default.removeItem(at: tempEmpty) }
             }
             do {
-                let (engine, rootID) = try self.queue.sync { try self.ready() }
+                let (engine, rootID) = try self.ready()
                 let parentID = self.engineID(parent, rootID: rootID)
                 let isFolder = type == .folder || (type.conforms(to: .directory) && !type.conforms(to: .package))
                 if !isFolder && (type == .symbolicLink || type == .aliasFile || type.conforms(to: .package)) {
@@ -337,9 +544,20 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
                             tempEmpty = empty
                             source = empty
                         }
-                        reply = try engine.call("create_file", ["parent": parentID, "name": name, "src": source.path])
+                        reply = try engine.callTransfer(
+                            "create_file",
+                            ["parent": parentID, "name": name, "src": source.path],
+                            cancel: cancel
+                        ) { completed, total in
+                            Self.updateProgress(progress, completed: completed, total: total)
+                        }
                     }
                 } catch {
+                    self.invalidateRootCache(ifNeeded: error)
+                    if progress.isCancelled || cancel.isCancelled {
+                        completionHandler(nil, [], false, CocoaError(.userCancelled))
+                        return
+                    }
                     self.log.error("create \(name, privacy: .public): \(error.localizedDescription, privacy: .public)")
                     completionHandler(nil, [], false, self.collisionAwareError(error, engine: engine, parentID: parentID, name: name, rootID: rootID))
                     return
@@ -350,6 +568,11 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
                 progress.completedUnitCount = progress.totalUnitCount
                 completionHandler(item, [], false, nil)
             } catch {
+                self.invalidateRootCache(ifNeeded: error)
+                if progress.isCancelled || cancel.isCancelled {
+                    completionHandler(nil, [], false, CocoaError(.userCancelled))
+                    return
+                }
                 self.log.error("create \(name, privacy: .public): \(error.localizedDescription, privacy: .public)")
                 completionHandler(nil, [], false, Enumerator.providerError(error))
             }
@@ -365,17 +588,16 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
         let identifier = item.itemIdentifier
         let name = item.filename
         let parent = item.parentItemIdentifier
-        enqueueTransfer(progress: progress) {
-            if progress.isCancelled {
-                completionHandler(nil, [], false, CocoaError(.userCancelled))
-                return
-            }
+        enqueueTransfer(
+            progress: progress,
+            onCancel: { completionHandler(nil, [], false, CocoaError(.userCancelled)) }
+        ) { cancel in
             var tempEmpty: URL?
             defer {
                 if let tempEmpty { try? FileManager.default.removeItem(at: tempEmpty) }
             }
             do {
-                let (engine, rootID) = try self.queue.sync { try self.ready() }
+                let (engine, rootID) = try self.ready()
                 let id = self.engineID(identifier, rootID: rootID)
                 let targetParentID = self.engineID(parent, rootID: rootID)
                 var reply: Any?
@@ -392,6 +614,7 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
                     do {
                         reply = try engine.call("move", moveParams)
                     } catch {
+                        self.invalidateRootCache(ifNeeded: error)
                         self.log.error("modify \(name, privacy: .public): \(error.localizedDescription, privacy: .public)")
                         completionHandler(nil, [], false, self.collisionAwareError(error, engine: engine, parentID: targetParentID, name: name, rootID: rootID))
                         return
@@ -401,6 +624,7 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
                         currentBase = movedVersion
                     }
                 }
+                var shouldFetchContent = false
                 if changedFields.contains(.contents) {
                     let source: URL
                     if let newContents {
@@ -421,7 +645,13 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
                     var params: [String: Any] = ["id": id, "src": source.path]
                     if let base = currentBase { params["base"] = base }
                     do {
-                        reply = try engine.call("replace", params)
+                        reply = try engine.callTransfer("replace", params, cancel: cancel) { completed, total in
+                            Self.updateProgress(progress, completed: completed, total: total)
+                        }
+                        if let dict = reply as? [String: Any], dict["conflict"] != nil {
+                            shouldFetchContent = true
+                            NSFileProviderManager(for: self.domain)?.signalEnumerator(for: .workingSet) { _ in }
+                        }
                     } catch let error as EngineError where error.code == "changed" {
                         self.log.error("modify \(name, privacy: .public): \(error.localizedDescription, privacy: .public)")
                         self.refreshAfterConflict(engine)
@@ -436,8 +666,13 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
                     return
                 }
                 progress.completedUnitCount = progress.totalUnitCount
-                completionHandler(result, [], false, nil)
+                completionHandler(result, [], shouldFetchContent, nil)
             } catch {
+                self.invalidateRootCache(ifNeeded: error)
+                if progress.isCancelled || cancel.isCancelled {
+                    completionHandler(nil, [], false, CocoaError(.userCancelled))
+                    return
+                }
                 self.log.error("modify \(name, privacy: .public): \(error.localizedDescription, privacy: .public)")
                 completionHandler(nil, [], false, Enumerator.providerError(error))
             }
@@ -449,13 +684,12 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
                     options: NSFileProviderDeleteItemOptions = [], request: NSFileProviderRequest,
                     completionHandler: @escaping (Error?) -> Void) -> Progress {
         let progress = Progress(totalUnitCount: 1)
-        enqueueTransfer(progress: progress) {
-            if progress.isCancelled {
-                completionHandler(CocoaError(.userCancelled))
-                return
-            }
+        enqueueTransfer(
+            progress: progress,
+            onCancel: { completionHandler(CocoaError(.userCancelled)) }
+        ) { _ in
             do {
-                let (engine, rootID) = try self.queue.sync { try self.ready() }
+                let (engine, rootID) = try self.ready()
                 var params: [String: Any] = [
                     "id": self.engineID(identifier, rootID: rootID),
                     "recursive": options.contains(.recursive),
@@ -477,6 +711,7 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
                 // Already deleted elsewhere: the wanted result is reached.
                 completionHandler(nil)
             } catch {
+                self.invalidateRootCache(ifNeeded: error)
                 self.log.error("delete: \(error.localizedDescription, privacy: .public)")
                 completionHandler(Enumerator.providerError(error))
             }
@@ -486,6 +721,7 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
 }
 
 extension FileProviderExtension: NSFileProviderCustomAction {
+    private static let actionOpenWithAutoSave = "io.github.keytrap-x86.betterdrive.action.openWithAutoSave"
     private static let actionShare = "io.github.keytrap-x86.betterdrive.action.share"
     private static let actionCopyLink = "io.github.keytrap-x86.betterdrive.action.copyLink"
     private static let actionManageAccess = "io.github.keytrap-x86.betterdrive.action.manageAccess"
@@ -501,15 +737,24 @@ extension FileProviderExtension: NSFileProviderCustomAction {
             completionHandler(nil)
             return progress
         }
-        enqueueTransfer(progress: progress) {
-            if progress.isCancelled {
-                completionHandler(CocoaError(.userCancelled))
-                return
-            }
+        enqueueTransfer(
+            progress: progress,
+            onCancel: { completionHandler(CocoaError(.userCancelled)) }
+        ) { _ in
             do {
-                let (engine, rootID) = try self.queue.sync { try self.ready() }
+                let (engine, rootID) = try self.ready()
                 let id = self.engineID(first, rootID: rootID)
                 let rawAction = actionIdentifier.rawValue
+                if rawAction == Self.actionOpenWithAutoSave {
+                    self.performOpenWithAutoSave(
+                        engine: engine,
+                        itemIdentifier: first,
+                        itemID: id,
+                        progress: progress,
+                        completionHandler: completionHandler
+                    )
+                    return
+                }
                 if rawAction == Self.actionCopyLink {
                     let reply = try engine.call("share_link", ["id": id]) as? [String: Any]
                     guard let urlString = reply?["url"] as? String, urlString.hasPrefix("https://") else {
@@ -543,10 +788,115 @@ extension FileProviderExtension: NSFileProviderCustomAction {
                 progress.completedUnitCount = 1
                 completionHandler(nil)
             } catch {
+                self.invalidateRootCache(ifNeeded: error)
                 self.log.error("action \(actionIdentifier.rawValue, privacy: .public): \(error.localizedDescription, privacy: .public)")
                 completionHandler(Enumerator.providerError(error))
             }
         }
         return progress
+    }
+
+    /// Resolves the cloud `https://` URL (offline via `bd_office_props_for_path`, then online via
+    /// `web_url`), constructs an `ms-word:` / `ms-excel:` / `ms-powerpoint:` URI, and launches
+    /// desktop Microsoft Office with AutoSave. Falls back gracefully if offline or Office is absent.
+    private func performOpenWithAutoSave(
+        engine: Engine,
+        itemIdentifier: NSFileProviderItemIdentifier,
+        itemID: String,
+        progress: Progress,
+        completionHandler: @escaping (Error?) -> Void
+    ) {
+        do {
+            let meta = try engine.call("item", ["id": itemID]) as? [String: Any]
+            let filename = meta?["name"] as? String ?? ""
+            guard OfficeURI.scheme(forFilename: filename) != nil else {
+                throw EngineError(code: "bad_request", message: "This file type does not support Office AutoSave.")
+            }
+
+            // 1. Try zero-network offline resolution via `bd_office_props_for_path`.
+            var remoteURL: String?
+            if let props = engine.officeProps(itemID: itemID),
+               let wopiSrc = props["wopiSrc"] as? String,
+               wopiSrc.hasPrefix("https://") {
+                remoteURL = wopiSrc
+            }
+
+            // 2. Fall back to Microsoft Graph `web_url` if offline metadata is unavailable.
+            if remoteURL == nil {
+                if let reply = try? engine.call("web_url", ["id": itemID]) as? [String: Any],
+                   let urlString = reply["url"] as? String,
+                   urlString.hasPrefix("https://") {
+                    remoteURL = urlString
+                }
+            }
+
+            // 3. If still unavailable (offline or unsynced item), fall back to the local file or report clearly.
+            guard let httpsURL = remoteURL,
+                  let officeURI = OfficeURI.buildOpenURI(remoteURL: httpsURL, filename: filename),
+                  let officeURL = OfficeURI.url(from: officeURI) else {
+                if let manager = NSFileProviderManager(for: self.domain) {
+                    let sem = DispatchSemaphore(value: 0)
+                    var localURL: URL?
+                    manager.getUserVisibleURL(for: itemIdentifier) { url, _ in
+                        localURL = url
+                        sem.signal()
+                    }
+                    _ = sem.wait(timeout: .now() + 5)
+                    if let localURL, FileManager.default.fileExists(atPath: localURL.path) {
+                        DispatchQueue.main.async {
+                            NSWorkspace.shared.open(localURL)
+                        }
+                        progress.completedUnitCount = 1
+                        completionHandler(nil)
+                        return
+                    }
+                }
+                throw EngineError(
+                    code: "network",
+                    message: "Unable to open with AutoSave: no cloud URL is available yet. Check your connection and make sure the file has finished syncing."
+                )
+            }
+
+            let webURL = URL(string: httpsURL)
+            DispatchQueue.main.async {
+                if NSWorkspace.shared.urlForApplication(toOpen: officeURL) != nil {
+                    NSWorkspace.shared.open(officeURL, configuration: NSWorkspace.OpenConfiguration()) { _, error in
+                        if let error {
+                            self.log.error("Office URI open failed: \(error.localizedDescription, privacy: .public)")
+                            if let webURL {
+                                DispatchQueue.main.async {
+                                    NSWorkspace.shared.open(webURL)
+                                }
+                                progress.completedUnitCount = 1
+                                completionHandler(nil)
+                            } else {
+                                completionHandler(error)
+                            }
+                        } else {
+                            progress.completedUnitCount = 1
+                            completionHandler(nil)
+                        }
+                    }
+                } else if let webURL {
+                    // Desktop Microsoft Office is not installed: open in Office on the web instead of failing.
+                    NSWorkspace.shared.open(webURL)
+                    progress.completedUnitCount = 1
+                    completionHandler(nil)
+                } else {
+                    completionHandler(
+                        NSError(
+                            domain: NSCocoaErrorDomain,
+                            code: NSFileReadUnknownError,
+                            userInfo: [
+                                NSLocalizedDescriptionKey: "Microsoft Office is not installed on this Mac."
+                            ]
+                        )
+                    )
+                }
+            }
+        } catch {
+            self.log.error("action openWithAutoSave: \(error.localizedDescription, privacy: .public)")
+            completionHandler(Enumerator.providerError(error))
+        }
     }
 }

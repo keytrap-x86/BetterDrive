@@ -11,11 +11,19 @@
 #ifndef BETTERDRIVE_H
 #define BETTERDRIVE_H
 
+#include <stdint.h>
+
 #ifdef __cplusplus
 extern "C" {
 #endif
 
 typedef struct BdHandle BdHandle;
+typedef struct BdCancelToken BdCancelToken;
+
+// Progress callback invoked from a worker thread during a transfer (`fetch`,
+// `create_file`, `replace`). Never invoked while holding internal Rust locks,
+// and guaranteed never to be invoked after `bd_call_transfer` returns.
+typedef void (*BdProgressCallback)(uint64_t completed, uint64_t total, void *ctx);
 
 // Opens the state database and the token stored in `data_dir`. Returns NULL on
 // failure; `bd_last_error` then gives the reason.
@@ -25,6 +33,26 @@ void bd_close(BdHandle *handle);
 // Runs an operation. The returned string must be released with `bd_string_free`.
 // May block (network): do not call from the main thread.
 char *bd_call(BdHandle *handle, const char *request_json);
+
+// Creates a thread-safe cancellation token for `bd_call_transfer`.
+// `bd_cancel` may be called from any thread (including a Progress cancellationHandler).
+// Release with `bd_cancel_token_free` once no thread will call `bd_cancel` on it.
+BdCancelToken *bd_cancel_token_new(void);
+void bd_cancel(BdCancelToken *token);
+void bd_cancel_token_free(BdCancelToken *token);
+
+// Runs a transfer operation (`fetch`, `create_file`, `replace`, or any other op)
+// with an optional cancellation token and byte progress callback.
+// `cancel_token`, `progress_cb`, and `progress_ctx` may be NULL.
+// The returned string must be released with `bd_string_free`.
+char *bd_call_transfer(
+    BdHandle *handle,
+    const char *request_json,
+    BdCancelToken *cancel_token,
+    BdProgressCallback progress_cb,
+    void *progress_ctx
+);
+
 void bd_string_free(char *s);
 
 // Reason of the last `bd_open` failure on this thread (empty string if none).

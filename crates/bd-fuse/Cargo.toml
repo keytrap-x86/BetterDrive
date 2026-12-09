@@ -12,4 +12,4 @@ bd-model.workspace = true
 bd-adapter-core.workspace = true
 bd-hash.workspace = true
 fuser = { version = "0.19", default-features = false }
-libc = "0.2"
+libc.workspace = true

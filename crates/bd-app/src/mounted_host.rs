@@ -71,6 +71,11 @@ impl MountedHost {
         }
     }
 
+    #[cfg(windows)]
+    pub(crate) fn folder_lock(&self) -> &Mutex<PathBuf> {
+        &self.folder
+    }
+
     pub(crate) fn folder_enabled(&self) -> bool {
         self.enabled.load(Ordering::Relaxed)
     }

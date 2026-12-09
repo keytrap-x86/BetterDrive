@@ -3,9 +3,12 @@ resolver = "2"
 members = ["crates/*", "tools/probe-office-service-win", "tools/probe-onedrive-takeover-win"]
 
 [workspace.package]
-version = "0.3.33"
+version = "0.3.34"
 edition = "2021"
 license = "MIT OR Apache-2.0"
+
+[workspace.lints.clippy]
+undocumented_unsafe_blocks = "warn"
 
 [workspace.dependencies]
 anyhow = "1"
@@ -13,17 +16,33 @@ thiserror = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 unicode-normalization = "0.1"
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "fs", "io-util", "net", "signal"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "fs", "io-util", "net", "signal"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "gzip"] }
 rusqlite = { version = "0.32", features = ["bundled"] }
 async-trait = "0.1"
 tracing = "0.1"
 tracing-subscriber = "0.3"
 clap = { version = "4", features = ["derive", "env"] }
+base64 = "0.22"
+chrono = { version = "0.4", default-features = false }
+cloud-filter = "0.1"
+dirs = "7"
+libc = "0.2"
+notify-rust = "4"
+sha2 = "0.10"
+tempfile = "3"
+url = "2"
+winapi-util = "0.1.11"
+windows-sys = "0.61"
+winreg = "0.56"
 
 bd-activity = { path = "crates/bd-activity" }
 bd-adapter-core = { path = "crates/bd-adapter-core" }
+bd-cloudfiles = { path = "crates/bd-cloudfiles" }
+bd-ffi = { path = "crates/bd-ffi" }
+bd-fuse = { path = "crates/bd-fuse" }
 bd-model = { path = "crates/bd-model" }
+bd-mount = { path = "crates/bd-mount" }
 bd-store = { path = "crates/bd-store" }
 bd-graph = { path = "crates/bd-graph" }
 bd-auth = { path = "crates/bd-auth" }

@@ -20,6 +20,7 @@ type ProgressCallback = unsafe extern "C" fn(
     name: *const c_char,
 );
 type CancelCallback = unsafe extern "C" fn(ctx: *mut c_void) -> i32;
+type BookmarkCallback = unsafe extern "C" fn(ctx: *mut c_void, root_path: *const c_char) -> i32;
 
 extern "C" {
     fn bd_host_data_dir() -> *mut c_char;
@@ -43,9 +44,25 @@ extern "C" {
     );
     fn bd_host_ready();
     fn bd_host_onedrive(action: i32) -> i32;
+    fn bd_host_take_sync_links() -> i32;
+    fn bd_host_restore_sync_links() -> i32;
+    fn bd_host_request_cloud_storage_access(prompt: *const c_char, message: *const c_char) -> i32;
+    fn bd_host_onedrive_inventory() -> *mut c_char;
+    fn bd_host_with_cloud_storage_access(callback: BookmarkCallback, ctx: *mut c_void) -> i32;
+    fn bd_host_copy_unsynced_files(
+        source_root: *const c_char,
+        domain_id: *const c_char,
+        rel_paths_json: *const c_char,
+    ) -> i64;
     fn bd_host_notify(title: *const c_char, body: *const c_char);
     fn bd_host_open_folder(domain_id: *const c_char);
     fn bd_host_open_item(domain_id: *const c_char, rel_path: *const c_char) -> i32;
+    fn bd_host_open_office_item(
+        domain_id: *const c_char,
+        rel_path: *const c_char,
+        office_uri: *const c_char,
+        web_url: *const c_char,
+    ) -> i32;
     fn bd_host_reveal_item(domain_id: *const c_char, rel_path: *const c_char) -> i32;
     fn bd_host_disk_usage(domain_id: *const c_char, files: *mut u64, bytes: *mut u64) -> i32;
     fn bd_host_available_disk_space() -> u64;
@@ -68,6 +85,7 @@ extern "C" {
 }
 
 pub(crate) fn launched_at_login() -> bool {
+    // SAFETY: `bd_host_launched_at_login` is a stateless C host query with no pointer arguments.
     unsafe { bd_host_launched_at_login() != 0 }
 }
 
@@ -84,6 +102,7 @@ fn take(raw: *mut c_char) -> Option<String> {
     }
     // SAFETY: Swift returns a valid C string allocated by malloc and hands it over.
     let text = unsafe { CStr::from_ptr(raw) }.to_string_lossy().into_owned();
+    // SAFETY: `raw` was allocated by Swift via `strdup`/`malloc` and is owned exclusively by `take`.
     unsafe { free(raw.cast()) };
     Some(text)
 }
@@ -98,9 +117,14 @@ fn c_string(text: &str) -> CString {
 
 fn info(key: &str) -> String {
     let key = c_string(key);
-    take(unsafe { bd_host_info(key.as_ptr()) }).unwrap_or_default()
+    // SAFETY: `key` is a valid NUL-terminated C string; the returned pointer is freed by `take`.
+    let raw = unsafe { bd_host_info(key.as_ptr()) };
+    take(raw).unwrap_or_default()
 }
 
+/// # Safety
+/// - `ctx`, if non-null, must be a valid, aligned pointer to a live `TaskProgress` that outlives this callback.
+/// - `name`, if non-null, must point to a valid NUL-terminated C string for the duration of this callback.
 unsafe extern "C" fn on_progress(
     ctx: *mut c_void,
     files: u64,
@@ -124,6 +148,8 @@ unsafe extern "C" fn on_progress(
     progress.update(files, bytes, &name_str);
 }
 
+/// # Safety
+/// `ctx`, if non-null, must be a valid, aligned pointer to a live `AtomicBool` that outlives this callback.
 unsafe extern "C" fn is_cancelled(ctx: *mut c_void) -> i32 {
     if ctx.is_null() {
         return 0;
@@ -155,8 +181,10 @@ struct MacHost {
 
 impl MacHost {
     fn primary() -> Self {
+        // SAFETY: `bd_host_data_dir` takes no arguments and returns an owned C string freed by `take`.
+        let raw = unsafe { bd_host_data_dir() };
         Self {
-            data_dir: take(unsafe { bd_host_data_dir() }).map(PathBuf::from),
+            data_dir: take(raw).map(PathBuf::from),
             domain_id: bd_ffi::profiles::PRIMARY_DOMAIN_ID.to_owned(),
             primary: true,
         }
@@ -203,12 +231,33 @@ impl Host for MacHost {
         if let Some(dir) = &self.data_dir {
             return Ok(dir.clone());
         }
-        take(unsafe { bd_host_data_dir() })
+        // SAFETY: `bd_host_data_dir` takes no arguments and returns an owned C string freed by `take`.
+        let raw = unsafe { bd_host_data_dir() };
+        take(raw)
             .map(PathBuf::from)
             .ok_or_else(|| t!("error.no_data_dir").into_owned())
     }
     fn client_id(&self) -> String {
-        info("client_id")
+        self.policy().client_id
+    }
+    fn policy(&self) -> bd_auth::policy::EnterprisePolicy {
+        let opt = |key: &str| {
+            let v = info(key);
+            let trimmed = v.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+        };
+        let os_layer = bd_auth::policy::PolicyLayer {
+            client_id: opt("client_id_managed"),
+            tenant_id: opt("tenant_id"),
+            cloud: opt("cloud"),
+            authority_url: opt("authority_url"),
+            graph_base_url: opt("graph_base_url"),
+        };
+        bd_auth::policy::set_os_policy_override(os_layer.clone());
+        let bundle_client_id = opt("client_id").unwrap_or_else(|| crate::CLIENT_ID.to_owned());
+        let env = bd_auth::policy::load_env_policy();
+        bd_auth::policy::resolve_from_layers(os_layer, env, &bundle_client_id)
+            .unwrap_or_else(|_| bd_auth::policy::EnterprisePolicy::default())
     }
     fn version(&self) -> String {
         info("version")
@@ -231,6 +280,7 @@ impl Host for MacHost {
     }
     fn folder_enabled(&self) -> Option<bool> {
         let domain = self.domain_c();
+        // SAFETY: `domain` is a valid NUL-terminated C string living through the call.
         match unsafe { bd_host_folder_state(domain.as_ptr()) } {
             0 => Some(false),
             1 => Some(true),
@@ -240,21 +290,27 @@ impl Host for MacHost {
     fn set_folder(&self, enabled: bool) -> Result<(), String> {
         let domain = self.domain_c();
         let display = c_string(&self.domain_display_name());
-        match take(unsafe { bd_host_set_folder(domain.as_ptr(), display.as_ptr(), enabled as i32) }) {
+        // SAFETY: `domain` and `display` are valid NUL-terminated C strings; any returned error string is freed by `take`.
+        let err = unsafe { bd_host_set_folder(domain.as_ptr(), display.as_ptr(), enabled as i32) };
+        match take(err) {
             Some(error) => Err(error),
             None => Ok(()),
         }
     }
     fn signal(&self) {
         let domain = self.domain_c();
+        // SAFETY: `domain` is a valid NUL-terminated C string living through the call.
         unsafe { bd_host_signal(domain.as_ptr()) }
     }
     fn folder_path(&self) -> Option<PathBuf> {
         let domain = self.domain_c();
-        take(unsafe { bd_host_folder_path(domain.as_ptr()) }).map(PathBuf::from)
+        // SAFETY: `domain` is a valid NUL-terminated C string; the returned pointer is freed by `take`.
+        let raw = unsafe { bd_host_folder_path(domain.as_ptr()) };
+        take(raw).map(PathBuf::from)
     }
     fn open_folder(&self) -> bool {
         let domain = self.domain_c();
+        // SAFETY: `domain` is a valid NUL-terminated C string living through the call.
         unsafe { bd_host_open_folder(domain.as_ptr()) };
         true
     }
@@ -264,7 +320,19 @@ impl Host for MacHost {
         }
         let domain = self.domain_c();
         let rel = c_string(what);
+        // SAFETY: `domain` and `rel` are valid NUL-terminated C strings living through the call.
         unsafe { bd_host_open_item(domain.as_ptr(), rel.as_ptr()) != 0 }
+    }
+    fn open_office_item(&self, what: &str, office_uri: &str, web_url: &str) -> bool {
+        if !bd_model::names::is_safe_relative_path(what) {
+            return false;
+        }
+        let domain = self.domain_c();
+        let rel = c_string(what);
+        let uri = c_string(office_uri);
+        let web = c_string(web_url);
+        // SAFETY: `domain`, `rel`, `uri`, and `web` are valid NUL-terminated C strings living through the call.
+        unsafe { bd_host_open_office_item(domain.as_ptr(), rel.as_ptr(), uri.as_ptr(), web.as_ptr()) != 0 }
     }
     fn reveal_item(&self, what: &str) -> bool {
         if !bd_model::names::is_safe_relative_path(what) {
@@ -272,9 +340,11 @@ impl Host for MacHost {
         }
         let domain = self.domain_c();
         let rel = c_string(what);
+        // SAFETY: `domain` and `rel` are valid NUL-terminated C strings living through the call.
         unsafe { bd_host_reveal_item(domain.as_ptr(), rel.as_ptr()) != 0 }
     }
     fn set_window_visible(&self, visible: bool) {
+        // SAFETY: `bd_host_window_visible` takes a plain integer flag with no pointer arguments.
         unsafe { bd_host_window_visible(visible as i32) }
     }
     fn on_demand_actions(&self) -> bool {
@@ -338,6 +408,7 @@ impl Host for MacHost {
         }
     }
     fn available_disk_space(&self) -> Option<u64> {
+        // SAFETY: `bd_host_available_disk_space` is a host query with no pointer arguments.
         let bytes = unsafe { bd_host_available_disk_space() };
         if bytes > 0 {
             Some(bytes)
@@ -355,55 +426,114 @@ impl Host for MacHost {
         (ok != 0).then_some((files, bytes))
     }
 
-    // macOS keeps OneDrive's settings out of reach of other apps: only its
-    // presence and CloudStorage domains are inspectable, and Apple's fileproviderd
-    // forbids third-party in-place takeover of `~/Library/CloudStorage/OneDrive-*`.
+    // macOS keeps OneDrive's private settings out of reach under App Sandbox;
+    // CloudStorage folders are discovered through a user-consented read-only
+    // security-scoped bookmark and audited metadata-only (zero hydration).
     fn find_onedrive(&self) -> Option<OneDriveFound> {
+        // SAFETY: `bd_host_onedrive` takes an action code integer with no pointer arguments.
         let state = unsafe { bd_host_onedrive(0) };
         if state & 1 == 0 {
             return None;
         }
-        let mut found = OneDriveFound {
+        // SAFETY: `bd_host_onedrive_inventory` returns an owned C string freed by `take`.
+        let raw_inv = take(unsafe { bd_host_onedrive_inventory() }).unwrap_or_default();
+        let inventory = crate::onedrive_mac::parse_inventory_json(&raw_inv);
+        let (drives, folders) = crate::onedrive_mac::build_detected_drives(&inventory);
+        Some(OneDriveFound {
             running: state & 2 != 0,
+            folders,
+            drives,
+            needs_folder_access: !inventory.granted,
+            settings_import_unavailable: true,
             ..OneDriveFound::default()
-        };
-        if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
-            let cloud = home.join("Library/CloudStorage");
-            if let Ok(entries) = std::fs::read_dir(&cloud) {
-                for entry in entries.flatten() {
-                    let path = entry.path();
-                    let name = entry.file_name().to_string_lossy().into_owned();
-                    let Some(suffix) = name.strip_prefix("OneDrive-") else {
-                        continue;
-                    };
-                    if !path.is_dir() {
-                        continue;
-                    }
-                    let kind = if suffix.eq_ignore_ascii_case("Personal") || suffix.eq_ignore_ascii_case("Personnel") {
-                        crate::host::DetectedDriveKind::Personal
-                    } else if suffix.to_ascii_lowercase().starts_with("sharedlibraries-") {
-                        crate::host::DetectedDriveKind::SharePointLibrary
-                    } else {
-                        crate::host::DetectedDriveKind::Business
-                    };
-                    found.folders.push(path.clone());
-                    found.drives.push(crate::host::DetectedDrive {
-                        kind: Some(kind),
-                        label: name,
-                        folder: path,
-                        can_take_over_in_place: false,
-                        warnings: vec![rust_i18n::t!("wizard.warn_macos_isolated").into_owned()],
-                        ..crate::host::DetectedDrive::default()
-                    });
-                }
-                found.drives.sort_by(|a, b| a.label.cmp(&b.label));
-                found.folders.sort();
-            }
+        })
+    }
+    fn request_onedrive_folder_access(&self) -> Result<Option<OneDriveFound>, String> {
+        let prompt = c_string(&t!("wizard.macos_grant_prompt"));
+        let message = c_string(&t!("wizard.macos_grant_message"));
+        // SAFETY: Both pointers come from valid `CString` instances alive across the call.
+        let granted = unsafe { bd_host_request_cloud_storage_access(prompt.as_ptr(), message.as_ptr()) };
+        if granted == 0 {
+            return Ok(self.find_onedrive());
         }
-        Some(found)
+        Ok(self.find_onedrive())
+    }
+    fn audit_onedrive_unsynced(&self, account_data_dir: &Path) -> Result<Vec<(PathBuf, Vec<String>)>, String> {
+        // SAFETY: `bd_host_onedrive_inventory` returns an owned C string freed by `take`.
+        let raw_inv = take(unsafe { bd_host_onedrive_inventory() }).unwrap_or_default();
+        let inventory = crate::onedrive_mac::parse_inventory_json(&raw_inv);
+        if !inventory.granted || inventory.drives.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        struct AuditCtx<'a> {
+            inventory: &'a crate::onedrive_mac::CloudStorageInventory,
+            data_dir: &'a Path,
+            result: Result<Vec<(PathBuf, Vec<String>)>, String>,
+        }
+
+        unsafe extern "C" fn run_audit(ctx: *mut c_void, _root_path: *const c_char) -> i32 {
+            if ctx.is_null() {
+                return -1;
+            }
+            // SAFETY: `ctx` is a valid, exclusively borrowed `&mut AuditCtx` passed from `audit_onedrive_unsynced`.
+            let audit = unsafe { &mut *(ctx as *mut AuditCtx<'_>) };
+            let mut out = Vec::new();
+            for scanned in &audit.inventory.drives {
+                let folder = PathBuf::from(&scanned.path);
+                match crate::onedrive_mac::audit_materialized_files_against_state_db(
+                    &folder,
+                    &scanned.materialized_files,
+                    audit.data_dir,
+                ) {
+                    Ok(unsynced) => out.push((folder, unsynced)),
+                    Err(e) => {
+                        audit.result = Err(e);
+                        return -1;
+                    }
+                }
+            }
+            audit.result = Ok(out);
+            0
+        }
+
+        let mut ctx = AuditCtx {
+            inventory: &inventory,
+            data_dir: account_data_dir,
+            result: Ok(Vec::new()),
+        };
+        // SAFETY: `ctx` lives on this stack frame for the duration of the synchronous callback invocation.
+        let status = unsafe { bd_host_with_cloud_storage_access(run_audit, (&mut ctx as *mut AuditCtx<'_>).cast()) };
+        if status < 0 && ctx.result.is_ok() {
+            return Err("CloudStorage security-scoped access unavailable".to_owned());
+        }
+        ctx.result
+    }
+    fn copy_onedrive_unsynced(&self, source_root: &Path, rel_paths: &[String]) -> Result<u64, String> {
+        if rel_paths.is_empty() {
+            return Ok(0);
+        }
+        let src = c_string(&source_root.to_string_lossy());
+        let domain = self.domain_c();
+        let json = serde_json::to_string(rel_paths).map_err(|e| e.to_string())?;
+        let json_c = c_string(&json);
+        // SAFETY: All three pointers reference live null-terminated `CString` buffers.
+        let copied = unsafe { bd_host_copy_unsynced_files(src.as_ptr(), domain.as_ptr(), json_c.as_ptr()) };
+        if copied < 0 {
+            Err(t!("error.folder_unavailable").into_owned())
+        } else {
+            Ok(copied as u64)
+        }
+    }
+    fn take_sync_links(&self) {
+        if self.primary {
+            // SAFETY: `bd_host_take_sync_links` takes no arguments and claims the `odopen` URL scheme.
+            let _ = unsafe { bd_host_take_sync_links() };
+        }
     }
     fn stop_onedrive(&self) -> Result<(), String> {
         let marker = self.data_dir()?.join(STOPPED_FILE);
+        // SAFETY: `bd_host_onedrive` takes an action code integer with no pointer arguments.
         if unsafe { bd_host_onedrive(1) } != 1 {
             return Err(t!("error.onedrive_running").into_owned());
         }
@@ -411,10 +541,14 @@ impl Host for MacHost {
         Ok(())
     }
     fn open_login_items(&self) -> bool {
+        // SAFETY: `bd_host_onedrive` takes an action code integer with no pointer arguments.
         unsafe { bd_host_onedrive(3) == 1 }
     }
     fn restore_onedrive(&self) -> Result<(), String> {
         let marker = self.data_dir()?.join(STOPPED_FILE);
+        // SAFETY: `bd_host_restore_sync_links` takes no pointer arguments.
+        let _ = unsafe { bd_host_restore_sync_links() };
+        // SAFETY: `bd_host_onedrive` takes an action code integer with no pointer arguments.
         let launched = unsafe { bd_host_onedrive(2) } == 1;
         match std::fs::remove_file(marker) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.to_string()),
@@ -433,6 +567,7 @@ impl Host for MacHost {
         }
         // If OneDrive was started again (e.g. after reboot), clear the stale marker so
         // About accurately shows it as active instead of stuck on "Stopped".
+        // SAFETY: `bd_host_onedrive` takes an action code integer with no pointer arguments.
         if unsafe { bd_host_onedrive(0) } & 2 != 0 {
             let _ = std::fs::remove_file(&marker);
             return false;
@@ -442,6 +577,7 @@ impl Host for MacHost {
 
     fn notify(&self, title: &str, body: &str) {
         let (title, body) = (c_string(title), c_string(body));
+        // SAFETY: `title` and `body` are valid NUL-terminated C strings living through the call.
         unsafe { bd_host_notify(title.as_ptr(), body.as_ptr()) }
     }
 
@@ -449,12 +585,15 @@ impl Host for MacHost {
         info("updates") == "1"
     }
     fn check_updates(&self) {
+        // SAFETY: `bd_host_check_updates` takes no arguments and delegates to the Swift host.
         unsafe { bd_host_check_updates() }
     }
     fn launch_at_login(&self) -> bool {
+        // SAFETY: `bd_host_login_item` takes an integer action code with no pointer arguments.
         unsafe { bd_host_login_item(-1) == 1 }
     }
     fn set_launch_at_login(&self, wanted: bool) -> Result<bool, String> {
+        // SAFETY: `bd_host_login_item` takes an integer action code with no pointer arguments.
         match unsafe { bd_host_login_item(wanted as i32) } {
             0 => Ok(false),
             1 => Ok(true),
@@ -466,6 +605,7 @@ impl Host for MacHost {
             return;
         }
         let summary = c_string(summary);
+        // SAFETY: `summary` is a valid NUL-terminated C string living through the call.
         unsafe { bd_host_menu(summary.as_ptr(), alert as i32) }
     }
     fn set_menu_labels(&self, labels: &MenuLabels) {
@@ -479,6 +619,7 @@ impl Host for MacHost {
             c_string(&labels.updates),
             c_string(&labels.quit),
         );
+        // SAFETY: All five label `CString`s are valid NUL-terminated C strings living through the call.
         unsafe {
             bd_host_menu_labels(
                 show.as_ptr(),
@@ -491,6 +632,7 @@ impl Host for MacHost {
     }
     fn ready(self: Arc<Self>) {
         if self.primary {
+            // SAFETY: `bd_host_ready` takes no arguments and notifies the Swift host that UI is ready.
             unsafe { bd_host_ready() }
         }
     }
@@ -499,6 +641,7 @@ impl Host for MacHost {
     }
     fn request_quit_all(&self) {
         if is_ui_child() {
+            // SAFETY: `bd_host_request_quit_all` takes no arguments and signals the Swift host to exit.
             unsafe { bd_host_request_quit_all() }
         }
     }
@@ -543,6 +686,7 @@ fn push_daemon_menu_labels() {
     let refresh = c_string(&t!("menu.refresh"));
     let updates = c_string(&t!("menu.updates"));
     let quit = c_string(&t!("menu.quit"));
+    // SAFETY: All five label `CString`s are valid NUL-terminated C strings living through the call.
     unsafe {
         bd_host_menu_labels(
             show.as_ptr(),
@@ -556,11 +700,14 @@ fn push_daemon_menu_labels() {
 
 fn push_daemon_menu(summary: &str, alert: bool) {
     let summary = c_string(summary);
+    // SAFETY: `summary` is a valid NUL-terminated C string living through the call.
     unsafe { bd_host_menu(summary.as_ptr(), alert as i32) };
 }
 
 fn daemon_loop(control: Arc<(Mutex<DaemonState>, Condvar)>) {
-    let Some(root) = take(unsafe { bd_host_data_dir() }).map(PathBuf::from) else {
+    // SAFETY: `bd_host_data_dir` takes no arguments and returns an owned C string freed by `take`.
+    let raw_root = unsafe { bd_host_data_dir() };
+    let Some(root) = take(raw_root).map(PathBuf::from) else {
         return;
     };
     bd_activity::open(&root);
@@ -657,6 +804,7 @@ fn daemon_loop(control: Arc<(Mutex<DaemonState>, Condvar)>) {
                             let deleted = ok["deleted"].as_u64().unwrap_or(0);
                             if upserted > 0 || deleted > 0 {
                                 let dom_c = c_string(domain);
+                                // SAFETY: `dom_c` is a valid NUL-terminated C string living through the call.
                                 unsafe { bd_host_signal(dom_c.as_ptr()) };
                             }
                             last_sync = Some(chrono::Local::now().format("%H:%M").to_string());
@@ -679,6 +827,7 @@ fn daemon_loop(control: Arc<(Mutex<DaemonState>, Condvar)>) {
                         if count > *known_refusals && settings.notify_refused {
                             let title = c_string(&t!("notify.refused_title"));
                             let body = c_string(&t!("refusals.title", count = count));
+                            // SAFETY: `title` and `body` are valid NUL-terminated C strings living through the call.
                             unsafe { bd_host_notify(title.as_ptr(), body.as_ptr()) };
                         }
                         *known_refusals = count;
@@ -777,21 +926,34 @@ pub extern "C" fn bd_app_daemon_refresh() {
     cv.notify_all();
 }
 
-/// Saves a SharePoint "Sync" (`odopen://`) link for the UI process to open.
+/// Validates an incoming SharePoint "Sync" (`odopen://`) link, persists it for
+/// `take_link`, and dispatches `Command::ShowWindow` so `Accounts::open_link` runs.
+/// Returns `1` when the URL was a valid SharePoint sync link, `0` otherwise.
 #[no_mangle]
-pub extern "C" fn bd_app_daemon_leave_link(link: *const c_char) {
+pub extern "C" fn bd_app_open_link(link: *const c_char) -> i32 {
     if link.is_null() {
-        return;
+        return 0;
     }
     // SAFETY: Caller passes a valid null-terminated UTF-8 string from Swift.
     let Ok(raw) = unsafe { CStr::from_ptr(link) }.to_str() else {
-        return;
+        return 0;
     };
-    if bd_ffi::library::is_link(raw) {
-        if let Some(root) = take(unsafe { bd_host_data_dir() }).map(PathBuf::from) {
-            bd_ffi::library::leave(&root, raw);
-        }
+    if !bd_ffi::library::is_link(raw) || bd_ffi::library::parse(raw).is_none() {
+        return 0;
     }
+    // SAFETY: `bd_host_data_dir` takes no arguments and returns an owned C string freed by `take`.
+    let Some(root) = take(unsafe { bd_host_data_dir() }).map(PathBuf::from) else {
+        return 0;
+    };
+    bd_ffi::library::leave(&root, raw);
+    crate::send(crate::Command::ShowWindow);
+    1
+}
+
+/// Saves a SharePoint "Sync" (`odopen://`) link for the UI process to open.
+#[no_mangle]
+pub extern "C" fn bd_app_daemon_leave_link(link: *const c_char) {
+    let _ = bd_app_open_link(link);
 }
 
 /// Stops the background daemon thread cleanly before the macOS host exits.

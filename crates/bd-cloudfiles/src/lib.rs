@@ -13,8 +13,8 @@
 //! re-exported here; `mount` exists on Windows only.
 
 pub use bd_adapter_core::{
-    chunks, read_everything, read_everything_cancellable, read_everything_with_progress, Entry, Refreshed, Sent,
-    Source, CHUNK, SETTLE,
+    chunks, read_everything, read_everything_cancellable, read_everything_with_progress, Entry, Refreshed,
+    ReplaceOutcome, Sent, Source, SourceError, Wakeup, CHUNK, SETTLE,
 };
 
 /// Joins `entry.name` onto `dir` only if `entry.name` is a single safe path component.
@@ -95,6 +95,9 @@ pub struct Presentation {
     pub version: String,
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) mod move_queue;
+pub use bd_adapter_core::pool;
 pub mod takeover;
 
 #[cfg(windows)]
@@ -149,6 +152,58 @@ mod tests {
         assert!(read_mark_shared(b"A!1\nv2\n1"));
         assert_eq!(read_mark(b"old-style"), Some(("old-style", "")));
         assert_eq!(read_mark(&[0xff]), None);
+    }
+
+    #[test]
+    fn drop_guard_runs_on_normal_exit_and_panic_in_reverse_order() {
+        use std::sync::{Arc, Mutex};
+
+        struct OrderGuard {
+            label: &'static str,
+            log: Arc<Mutex<Vec<&'static str>>>,
+        }
+        impl Drop for OrderGuard {
+            fn drop(&mut self) {
+                self.log.lock().unwrap().push(self.label);
+            }
+        }
+
+        let log = Arc::new(Mutex::new(Vec::new()));
+        {
+            let _buffer = OrderGuard {
+                label: "buffer",
+                log: Arc::clone(&log),
+            };
+            let _overlapped = OrderGuard {
+                label: "overlapped",
+                log: Arc::clone(&log),
+            };
+            let _cancel = OrderGuard {
+                label: "cancel",
+                log: Arc::clone(&log),
+            };
+        }
+        assert_eq!(*log.lock().unwrap(), vec!["cancel", "overlapped", "buffer"]);
+
+        log.lock().unwrap().clear();
+        let panic_log = Arc::clone(&log);
+        let res = std::panic::catch_unwind(move || {
+            let _buffer = OrderGuard {
+                label: "buffer",
+                log: Arc::clone(&panic_log),
+            };
+            let _overlapped = OrderGuard {
+                label: "overlapped",
+                log: Arc::clone(&panic_log),
+            };
+            let _cancel = OrderGuard {
+                label: "cancel",
+                log: Arc::clone(&panic_log),
+            };
+            panic!("simulated panic");
+        });
+        assert!(res.is_err());
+        assert_eq!(*log.lock().unwrap(), vec!["cancel", "overlapped", "buffer"]);
     }
 
     #[test]

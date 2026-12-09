@@ -6,16 +6,17 @@
 //! the "aside" folder, one directory per OneDrive folder, until it is sent;
 //! files that are never sent (temporary files, exclusions) stay there.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::os::unix::fs::FileExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use bd_adapter_core::{Entry, Sent, Source, SETTLE};
+use bd_adapter_core::pool::{DedupPool, EnqueueResult};
+use bd_adapter_core::{Entry, ReplaceOutcome, Sent, Source, SourceError, Wakeup};
 use fuser::{
     Errno, FileAttr, FileHandle, FileType, Filesystem, FopenFlags, Generation, INodeNo, LockOwner, OpenAccMode,
     OpenFlags, RenameFlags, ReplyAttr, ReplyCreate, ReplyData, ReplyDirectory, ReplyEmpty, ReplyEntry, ReplyOpen,
@@ -23,7 +24,7 @@ use fuser::{
 };
 
 use crate::cache::{Cache, Content, Dirty};
-use crate::{conflict_name, is_indexer, is_scratch};
+use crate::{is_indexer, is_scratch};
 
 /// How long Linux may remember a name or a size without asking again.
 const TTL: Duration = Duration::from_secs(1);
@@ -35,6 +36,232 @@ const WRITABLE: Duration = Duration::from_secs(5);
 const REPEAT: Duration = Duration::from_secs(2);
 /// Shown by a listing for an item nobody looked up yet.
 const UNKNOWN_INO: u64 = u64::MAX - 1;
+/// Maximum concurrent local file uploads in the FUSE adapter.
+const MAX_UPLOAD_WORKERS: usize = 3;
+/// Upper bound on queued upload jobs to keep memory bounded under burst writes.
+const MAX_QUEUED_UPLOADS: usize = 256;
+/// Prefix for optimistic temporary folder IDs before Graph assigns a canonical ID.
+const PENDING_DIR_PREFIX: &str = "__bd_pending_dir_";
+
+enum Mutation {
+    Mkdir {
+        temp_id: String,
+        parent_id: String,
+        name: String,
+    },
+    Delete {
+        id: String,
+        parent_id: String,
+        name: String,
+    },
+    Move {
+        id: String,
+        from_parent: String,
+        to_parent: String,
+        old_name: String,
+        new_name: String,
+    },
+    ReplaceOver {
+        src: Box<Entry>,
+        dst: Box<Entry>,
+        from_parent: String,
+        to_parent: String,
+        src_name: String,
+        dst_name: String,
+    },
+}
+
+struct QueuedMutation {
+    op: Mutation,
+    touched_dirs: Vec<String>,
+}
+
+#[derive(Default)]
+struct MutationState {
+    queue: VecDeque<QueuedMutation>,
+    in_flight: bool,
+    closed: bool,
+    /// Optimistic temporary folder ID -> canonical server ID once `create_folder` succeeds.
+    aliases: HashMap<String, String>,
+    /// Optimistic temporary folder ID -> nearest real ancestor ID for local policy checks.
+    ancestors: HashMap<String, String>,
+    /// Temporary folder IDs whose creation failed on the server.
+    failed: HashSet<String>,
+    /// Number of queued/in-flight mutations touching each folder ID.
+    pending_dirs: HashMap<String, usize>,
+    /// Folders whose optimistic state diverged after a background error and need refresh.
+    stale_dirs: HashSet<String>,
+}
+
+struct MutationQueue {
+    state: Mutex<MutationState>,
+    wake: Condvar,
+    drained: Condvar,
+}
+
+impl MutationQueue {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(MutationState::default()),
+            wake: Condvar::new(),
+            drained: Condvar::new(),
+        }
+    }
+
+    fn is_pending_id(id: &str) -> bool {
+        id.starts_with(PENDING_DIR_PREFIX)
+    }
+
+    fn resolve_id(&self, id: &str) -> String {
+        let st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let mut cur = id;
+        let mut hops = 0;
+        while let Some(next) = st.aliases.get(cur) {
+            cur = next;
+            hops += 1;
+            if hops > 64 {
+                break;
+            }
+        }
+        cur.to_owned()
+    }
+
+    fn policy_parent(&self, id: &str) -> String {
+        let st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let mut cur = id;
+        let mut hops = 0;
+        while let Some(next) = st.aliases.get(cur) {
+            cur = next;
+            hops += 1;
+            if hops > 64 {
+                break;
+            }
+        }
+        if Self::is_pending_id(cur) {
+            if let Some(anc) = st.ancestors.get(cur) {
+                return anc.clone();
+            }
+        }
+        cur.to_owned()
+    }
+
+    fn register_pending_dir(&self, temp_id: &str, real_ancestor: String) {
+        let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        st.ancestors.insert(temp_id.to_owned(), real_ancestor);
+    }
+
+    fn record_alias(&self, temp_id: &str, real_id: String) {
+        let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        st.aliases.insert(temp_id.to_owned(), real_id.clone());
+        if let Some(count) = st.pending_dirs.remove(temp_id) {
+            *st.pending_dirs.entry(real_id).or_insert(0) += count;
+        }
+    }
+
+    fn record_failed(&self, temp_id: &str) {
+        let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        st.failed.insert(temp_id.to_owned());
+    }
+
+    fn is_failed(&self, id: &str) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .failed
+            .contains(id)
+    }
+
+    fn has_pending_dir(&self, folder_id: &str) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .pending_dirs
+            .get(folder_id)
+            .copied()
+            .unwrap_or(0)
+            > 0
+    }
+
+    fn mark_stale(&self, folder_id: &str) {
+        self.state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .stale_dirs
+            .insert(folder_id.to_owned());
+    }
+
+    fn clear_stale(&self) {
+        self.state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .stale_dirs
+            .clear();
+    }
+
+    #[cfg(test)]
+    fn is_stale(&self, folder_id: &str) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .stale_dirs
+            .contains(folder_id)
+    }
+
+    fn enqueue(&self, op: Mutation, dirs: &[&str]) {
+        let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        if st.closed {
+            return;
+        }
+        let mut touched_dirs = Vec::new();
+        for &d in dirs {
+            if !touched_dirs.iter().any(|existing: &String| existing == d) {
+                touched_dirs.push(d.to_owned());
+                *st.pending_dirs.entry(d.to_owned()).or_insert(0) += 1;
+            }
+        }
+        st.queue.push_back(QueuedMutation { op, touched_dirs });
+        self.wake.notify_one();
+    }
+
+    fn complete_dirs(&self, dirs: &[String]) -> Vec<String> {
+        let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let mut now_idle = Vec::new();
+        for dir in dirs {
+            let mut key = dir.as_str();
+            let mut hops = 0;
+            while let Some(next) = st.aliases.get(key) {
+                key = next;
+                hops += 1;
+                if hops > 64 {
+                    break;
+                }
+            }
+            let resolved = key.to_owned();
+            if let Some(count) = st.pending_dirs.get_mut(&resolved) {
+                *count = count.saturating_sub(1);
+                if *count == 0 {
+                    st.pending_dirs.remove(&resolved);
+                    now_idle.push(resolved);
+                }
+            }
+        }
+        now_idle
+    }
+
+    fn flush(&self) {
+        let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        while !st.closed && (!st.queue.is_empty() || st.in_flight) {
+            st = self.drained.wait(st).unwrap_or_else(|p| p.into_inner());
+        }
+    }
+
+    fn close(&self) {
+        let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        st.closed = true;
+        self.wake.notify_all();
+        self.drained.notify_all();
+    }
+}
 
 struct Listing {
     at: Instant,
@@ -209,8 +436,25 @@ enum Found {
     Local(std::fs::Metadata),
 }
 
+enum UploadJob {
+    Modified {
+        content: Arc<Mutex<Content>>,
+    },
+    Created {
+        parent_id: String,
+        name: String,
+        path: PathBuf,
+    },
+}
+
+struct UploadOutcome {
+    sent: Sent,
+    rewake: bool,
+}
+
 pub struct Shared {
     source: Arc<dyn Source>,
+    root_id: String,
     cache: Cache,
     aside: PathBuf,
     nodes: Mutex<Nodes>,
@@ -224,6 +468,18 @@ pub struct Shared {
     refusals: Mutex<HashMap<String, Instant>>,
     /// Files aside that the source refused, with the date they had then.
     refused_local: Mutex<HashMap<PathBuf, SystemTime>>,
+    settle: Duration,
+    on_local_change: Option<Wakeup>,
+    uploads: OnceLock<DedupPool<UploadJob>>,
+    /// Completed upload counts accumulated by worker threads between calls.
+    completed: Mutex<Sent>,
+    /// Ordered background queue for `mkdir`, `remove`, and `rename` Graph calls.
+    mutations: MutationQueue,
+    next_pending_dir: AtomicU64,
+    mutation_worker: Mutex<Option<std::thread::JoinHandle<()>>>,
+    /// Modified remote files whose upload was permanently refused, keyed by item id
+    /// with `(wrote, size)` so we don't retry or spam refusals until edited again.
+    refused_modified: Mutex<HashMap<String, (Instant, u64)>>,
     uid: u32,
     gid: u32,
 }
@@ -271,7 +527,25 @@ fn decode(name: &str) -> Option<String> {
 }
 
 impl Shared {
-    pub fn new(source: Arc<dyn Source>, root_id: &str, cache: Cache, aside: PathBuf) -> Self {
+    #[cfg(test)]
+    pub fn new(
+        source: Arc<dyn Source>,
+        root_id: &str,
+        cache: Cache,
+        aside: PathBuf,
+        on_local_change: Option<Wakeup>,
+    ) -> Arc<Self> {
+        Self::new_with_settle(source, root_id, cache, aside, on_local_change, bd_adapter_core::SETTLE)
+    }
+
+    pub fn new_with_settle(
+        source: Arc<dyn Source>,
+        root_id: &str,
+        cache: Cache,
+        aside: PathBuf,
+        on_local_change: Option<Wakeup>,
+        settle: Duration,
+    ) -> Arc<Self> {
         let root_entry = source.root_entry().unwrap_or(Entry {
             id: root_id.to_owned(),
             name: String::new(),
@@ -288,6 +562,7 @@ impl Shared {
             can_delete: false,
             writable: None,
         });
+        let root_id = root_entry.id.clone();
         let root = Node {
             kind: Kind::Remote(root_entry),
             parent_id: String::new(),
@@ -298,8 +573,9 @@ impl Shared {
             by_ino: HashMap::from([(1, root)]),
             next: 1,
         };
-        Self {
+        let shared = Arc::new(Self {
             source,
+            root_id,
             cache,
             aside,
             nodes: Mutex::new(nodes),
@@ -310,9 +586,369 @@ impl Shared {
             writable: Mutex::new(HashMap::new()),
             refusals: Mutex::new(HashMap::new()),
             refused_local: Mutex::new(HashMap::new()),
+            settle,
+            on_local_change,
+            uploads: OnceLock::new(),
+            completed: Mutex::new(Sent::default()),
+            mutations: MutationQueue::new(),
+            next_pending_dir: AtomicU64::new(1),
+            mutation_worker: Mutex::new(None),
+            refused_modified: Mutex::new(HashMap::new()),
             // SAFETY: these calls cannot fail and touch no memory.
             uid: unsafe { libc::getuid() },
             gid: unsafe { libc::getgid() },
+        });
+        let weak_run = Arc::downgrade(&shared);
+        let weak_done = Arc::downgrade(&shared);
+        let pool = DedupPool::new(
+            "bd-fuse-upload",
+            MAX_UPLOAD_WORKERS,
+            MAX_QUEUED_UPLOADS,
+            move |job| {
+                let Some(shared) = weak_run.upgrade() else {
+                    return UploadOutcome {
+                        sent: Sent::default(),
+                        rewake: false,
+                    };
+                };
+                match job {
+                    UploadJob::Modified { content } => shared.send_modified(&content),
+                    UploadJob::Created { parent_id, name, path } => shared.send_created(&parent_id, &name, &path),
+                }
+            },
+            move |outcome, dirty_again, backpressured| {
+                let Some(shared) = weak_done.upgrade() else {
+                    return;
+                };
+                if let Ok(mut completed) = shared.completed.lock() {
+                    completed.merge(outcome.sent);
+                }
+                if outcome.rewake || dirty_again || backpressured {
+                    shared.wake_local();
+                }
+            },
+        );
+        let _ = shared.uploads.set(pool);
+        Self::start_mutation_worker(&shared);
+        shared
+    }
+
+    fn uploads(&self) -> &DedupPool<UploadJob> {
+        self.uploads.get().expect("upload pool initialized in Shared::new")
+    }
+
+    fn wake_local(&self) {
+        if let Some(wake) = &self.on_local_change {
+            wake();
+        }
+    }
+
+    fn start_mutation_worker(shared: &Arc<Self>) {
+        let weak: Weak<Self> = Arc::downgrade(shared);
+        let handle = std::thread::Builder::new()
+            .name("betterdrive-fuse-mutations".into())
+            .spawn(move || loop {
+                let Some(this) = weak.upgrade() else {
+                    return;
+                };
+                let item = {
+                    let mut st = this.mutations.state.lock().unwrap_or_else(|p| p.into_inner());
+                    loop {
+                        if let Some(next) = st.queue.pop_front() {
+                            st.in_flight = true;
+                            break Some(next);
+                        }
+                        if st.closed {
+                            break None;
+                        }
+                        st = this.mutations.wake.wait(st).unwrap_or_else(|p| p.into_inner());
+                    }
+                };
+                let Some(item) = item else {
+                    return;
+                };
+                this.run_mutation(item.op);
+                let now_idle = this.mutations.complete_dirs(&item.touched_dirs);
+                for dir in now_idle {
+                    this.invalidate(&dir);
+                }
+                {
+                    let mut st = this.mutations.state.lock().unwrap_or_else(|p| p.into_inner());
+                    st.in_flight = false;
+                    if st.queue.is_empty() {
+                        this.mutations.drained.notify_all();
+                    }
+                }
+            })
+            .ok();
+        if let Ok(mut slot) = shared.mutation_worker.lock() {
+            *slot = handle;
+        }
+    }
+
+    /// Waits for all queued background mutations to finish executing.
+    pub fn flush_mutations(&self) {
+        self.mutations.flush();
+    }
+
+    /// Drains pending mutations and stops the background worker thread and upload pool cleanly.
+    pub fn shutdown(&self) {
+        self.mutations.flush();
+        self.mutations.close();
+        if let Some(worker) = self.mutation_worker.lock().ok().and_then(|mut w| w.take()) {
+            let _ = worker.join();
+        }
+        if let Some(pool) = self.uploads.get() {
+            pool.shutdown();
+        }
+    }
+
+    fn next_pending_dir_id(&self) -> String {
+        let n = self.next_pending_dir.fetch_add(1, Ordering::Relaxed);
+        format!("{PENDING_DIR_PREFIX}{n}")
+    }
+
+    fn run_mutation(&self, op: Mutation) {
+        match op {
+            Mutation::Mkdir {
+                temp_id,
+                parent_id,
+                name,
+            } => {
+                let real_parent = self.mutations.resolve_id(&parent_id);
+                if self.mutations.is_failed(&parent_id) || MutationQueue::is_pending_id(&real_parent) {
+                    self.mutations.record_failed(&temp_id);
+                    self.mutations.mark_stale(&real_parent);
+                    self.invalidate(&real_parent);
+                    return;
+                }
+                match self.source.create_folder(&real_parent, &name) {
+                    Ok(real_entry) => {
+                        self.mutations.record_alias(&temp_id, real_entry.id.clone());
+                        self.rekey_optimistic_folder(&temp_id, &real_entry, &real_parent);
+                    }
+                    Err(reason) => {
+                        self.mutations.record_failed(&temp_id);
+                        self.refuse("create_folder", &name, &reason);
+                        if let Ok(mut nodes) = self.nodes.lock() {
+                            nodes.drop_key(&remote_key(&temp_id));
+                        }
+                        self.invalidate(&temp_id);
+                        self.invalidate(&real_parent);
+                        self.mutations.mark_stale(&real_parent);
+                    }
+                }
+            }
+            Mutation::Delete { id, parent_id, name } => {
+                let real_id = self.mutations.resolve_id(&id);
+                let real_parent = self.mutations.resolve_id(&parent_id);
+                if self.mutations.is_failed(&id) || MutationQueue::is_pending_id(&real_id) {
+                    return;
+                }
+                if let Err(reason) = self.source.delete(&real_id) {
+                    self.refuse("delete", &name, &reason);
+                    self.invalidate(&real_parent);
+                    self.mutations.mark_stale(&real_parent);
+                }
+            }
+            Mutation::Move {
+                id,
+                from_parent,
+                to_parent,
+                old_name,
+                new_name,
+            } => {
+                let real_id = self.mutations.resolve_id(&id);
+                let real_from = self.mutations.resolve_id(&from_parent);
+                let real_to = self.mutations.resolve_id(&to_parent);
+                if self.mutations.is_failed(&id)
+                    || self.mutations.is_failed(&to_parent)
+                    || MutationQueue::is_pending_id(&real_id)
+                    || MutationQueue::is_pending_id(&real_to)
+                {
+                    self.invalidate(&real_from);
+                    self.invalidate(&real_to);
+                    self.mutations.mark_stale(&real_from);
+                    self.mutations.mark_stale(&real_to);
+                    return;
+                }
+                if let Err(reason) = self.source.move_item(&real_id, &real_to, &new_name) {
+                    self.refuse("move", &old_name, &reason);
+                    self.invalidate(&real_from);
+                    self.invalidate(&real_to);
+                    self.mutations.mark_stale(&real_from);
+                    self.mutations.mark_stale(&real_to);
+                }
+            }
+            Mutation::ReplaceOver {
+                src,
+                dst,
+                from_parent,
+                to_parent,
+                src_name,
+                dst_name,
+            } => {
+                let real_from = self.mutations.resolve_id(&from_parent);
+                let real_to = self.mutations.resolve_id(&to_parent);
+                let seq = self.next_fh.fetch_add(1, Ordering::Relaxed);
+                let stage = match self.local_path(&real_to, &format!(".{dst_name}.{seq}.betterdrive-move")) {
+                    Ok(path) => path,
+                    Err(_) => {
+                        self.refuse("replace", &dst_name, &SourceError::refused("invalid destination name"));
+                        self.invalidate(&real_from);
+                        self.invalidate(&real_to);
+                        self.mutations.mark_stale(&real_from);
+                        self.mutations.mark_stale(&real_to);
+                        return;
+                    }
+                };
+                let _ = bd_model::private_fs::create_private_dir_all(&self.aside_dir(&real_to));
+                let hydrated = (|| -> Result<(), String> {
+                    let content = self
+                        .cache
+                        .get(&src)
+                        .map_err(|_| "could not open source cache entry".to_owned())?;
+                    Content::hydrate_locked(&content, &*self.source)
+                        .map_err(|_| "could not download source file".to_owned())?;
+                    let src_path = content
+                        .lock()
+                        .map_err(|_| "cache lock poisoned".to_owned())?
+                        .path()
+                        .to_owned();
+                    bd_model::private_fs::copy_private(&src_path, &stage).map_err(|e| e.to_string())?;
+                    Ok(())
+                })();
+                if let Err(reason) = hydrated {
+                    let _ = std::fs::remove_file(&stage);
+                    self.cache.evict_if_idle(&src.id);
+                    self.refuse("replace", &dst_name, &SourceError::refused(reason));
+                    self.invalidate(&real_from);
+                    self.invalidate(&real_to);
+                    self.mutations.mark_stale(&real_from);
+                    self.mutations.mark_stale(&real_to);
+                    return;
+                }
+                match self.source.replace(&dst.id, &dst.version, &stage) {
+                    Ok(ReplaceOutcome::Replaced(updated)) => {
+                        if let Ok(dst_content) = self.cache.get(&updated) {
+                            let how = Dirty {
+                                base: updated.version.clone(),
+                                parent_id: real_to.clone(),
+                                name: updated.name.clone(),
+                            };
+                            if let Ok(mut guard) = dst_content.lock() {
+                                if guard.take(&stage, &how).is_ok() {
+                                    guard.sent(&updated);
+                                }
+                            }
+                            self.cache.evict_if_idle(&updated.id);
+                        }
+                        let _ = std::fs::remove_file(&stage);
+                        if let Err(reason) = self.source.delete(&src.id) {
+                            self.refuse("delete", &src_name, &reason);
+                            self.invalidate(&real_from);
+                            self.mutations.mark_stale(&real_from);
+                        }
+                        self.cache.forget(&src.id);
+                    }
+                    Ok(ReplaceOutcome::Conflicted { .. }) => {
+                        let _ = std::fs::remove_file(&stage);
+                        self.cache.forget(&dst.id);
+                        if let Err(reason) = self.source.delete(&src.id) {
+                            self.refuse("delete", &src_name, &reason);
+                        }
+                        self.cache.forget(&src.id);
+                        self.invalidate(&real_from);
+                        self.invalidate(&real_to);
+                    }
+                    Err(reason) => {
+                        let _ = std::fs::remove_file(&stage);
+                        self.cache.evict_if_idle(&src.id);
+                        self.refuse("replace", &dst_name, &reason);
+                        self.invalidate(&real_from);
+                        self.invalidate(&real_to);
+                        self.mutations.mark_stale(&real_from);
+                        self.mutations.mark_stale(&real_to);
+                    }
+                }
+            }
+        }
+    }
+
+    fn rekey_optimistic_folder(&self, temp_id: &str, real_entry: &Entry, real_parent: &str) {
+        let old_aside = self.aside_dir(temp_id);
+        let new_aside = self.aside_dir(&real_entry.id);
+        if old_aside.exists() && !new_aside.exists() {
+            let _ = std::fs::rename(&old_aside, &new_aside);
+        }
+        if let Ok(mut dirs) = self.dirs.lock() {
+            if let Some(sub) = dirs.remove(temp_id) {
+                dirs.insert(real_entry.id.clone(), sub);
+            }
+            if let Some(parent_listing) = dirs.get(real_parent).cloned() {
+                let mut entries = parent_listing.entries.clone();
+                if let Some(pos) = entries.iter().position(|e| e.id == temp_id) {
+                    entries[pos] = real_entry.clone();
+                    dirs.insert(real_parent.to_owned(), Self::build_listing(entries));
+                }
+            }
+        }
+        if let Ok(mut nodes) = self.nodes.lock() {
+            if let Some(ino) = nodes.known(&remote_key(temp_id)) {
+                nodes.rebind(ino, Kind::Remote(real_entry.clone()), real_parent);
+            }
+            let child_inos: Vec<u64> = nodes
+                .by_ino
+                .iter()
+                .filter_map(|(&ino, n)| (n.parent_id == temp_id).then_some(ino))
+                .collect();
+            for ino in child_inos {
+                if let Some(node) = nodes.by_ino.get(&ino).cloned() {
+                    nodes.rebind(ino, node.kind, &real_entry.id);
+                }
+            }
+        }
+    }
+
+    fn build_listing(entries: Vec<Entry>) -> Arc<Listing> {
+        Arc::new(Listing {
+            at: Instant::now(),
+            by_name: entries.iter().enumerate().map(|(i, e)| (e.name.clone(), i)).collect(),
+            by_id: entries.iter().enumerate().map(|(i, e)| (e.id.clone(), i)).collect(),
+            entries,
+        })
+    }
+
+    fn listing_add(&self, folder_id: &str, entry: Entry) {
+        let folder_id = self.mutations.resolve_id(folder_id);
+        let base = self
+            .dirs
+            .lock()
+            .ok()
+            .and_then(|d| d.get(&folder_id).cloned())
+            .or_else(|| self.listing(&folder_id).ok());
+        let mut entries = base.map(|l| l.entries.clone()).unwrap_or_default();
+        entries.retain(|e| e.id != entry.id && e.name != entry.name);
+        entries.push(entry);
+        if let Ok(mut dirs) = self.dirs.lock() {
+            dirs.insert(folder_id, Self::build_listing(entries));
+        }
+    }
+
+    fn listing_remove(&self, folder_id: &str, item_id: &str) {
+        let folder_id = self.mutations.resolve_id(folder_id);
+        let base = self.dirs.lock().ok().and_then(|d| d.get(&folder_id).cloned());
+        let Some(base) = base else { return };
+        let mut entries = base.entries.clone();
+        entries.retain(|e| e.id != item_id);
+        if let Ok(mut dirs) = self.dirs.lock() {
+            dirs.insert(folder_id, Self::build_listing(entries));
+        }
+    }
+
+    fn listing_create_empty(&self, folder_id: &str) {
+        if let Ok(mut dirs) = self.dirs.lock() {
+            dirs.insert(folder_id.to_owned(), Self::build_listing(Vec::new()));
         }
     }
 
@@ -320,14 +956,129 @@ impl Shared {
         &self.cache
     }
 
+    /// Frees the disk space of one idle, clean remote file at `relative` path
+    /// inside the mount. Never evicts open, dirty, or local-aside files.
+    pub fn free_file(&self, relative: &Path) -> u64 {
+        let mut names = Vec::new();
+        for comp in relative.components() {
+            match comp {
+                std::path::Component::CurDir => continue,
+                std::path::Component::Normal(n) => {
+                    let Some(s) = n.to_str() else { return 0 };
+                    names.push(s);
+                }
+                _ => return 0,
+            }
+        }
+        if names.is_empty() {
+            return 0;
+        }
+        let mut current_id = self.root_id.clone();
+        let last_idx = names.len() - 1;
+        for (i, name) in names.iter().enumerate() {
+            let Ok(local) = self.local_path(&current_id, name) else { return 0 };
+            if local.exists() {
+                return 0;
+            }
+            let Ok(listing) = self.listing(&current_id) else { return 0 };
+            let Some(&idx) = listing.by_name.get(*name) else { return 0 };
+            let entry = &listing.entries[idx];
+            if i < last_idx {
+                if !entry.is_folder {
+                    return 0;
+                }
+                current_id = entry.id.clone();
+            } else {
+                if entry.is_folder {
+                    return 0;
+                }
+                return self.cache.free_id(&entry.id);
+            }
+        }
+        0
+    }
+
+    /// Returns the local sync/cache state of `relative` path inside the mount
+    /// without hydrating or downloading any remote content.
+    pub fn item_status(&self, relative: &Path) -> crate::ItemStatus {
+        use crate::ItemStatus;
+        let mut names = Vec::new();
+        for comp in relative.components() {
+            match comp {
+                std::path::Component::CurDir => continue,
+                std::path::Component::Normal(n) => {
+                    let Some(s) = n.to_str() else { return ItemStatus::Unknown };
+                    names.push(s);
+                }
+                _ => return ItemStatus::Unknown,
+            }
+        }
+        let mut current_id = self.root_id.clone();
+        let mut current_is_folder = true;
+        let last_idx = names.len().saturating_sub(1);
+        for (i, name) in names.iter().enumerate() {
+            let Ok(local) = self.local_path(&current_id, name) else {
+                return ItemStatus::Unknown;
+            };
+            if std::fs::metadata(&local).is_ok_and(|m| m.is_file()) {
+                if i == last_idx {
+                    if is_scratch(name) || self.source.stays_local(name) {
+                        return ItemStatus::Unknown;
+                    }
+                    return ItemStatus::Syncing;
+                }
+                return ItemStatus::Unknown;
+            }
+            let Ok(listing) = self.listing(&current_id) else {
+                return ItemStatus::Unknown;
+            };
+            let Some(&idx) = listing.by_name.get(*name) else {
+                return ItemStatus::Unknown;
+            };
+            let entry = &listing.entries[idx];
+            if i < last_idx && !entry.is_folder {
+                return ItemStatus::Unknown;
+            }
+            current_id = entry.id.clone();
+            current_is_folder = entry.is_folder;
+        }
+        if current_is_folder {
+            let has_pending_local = self.locals(&current_id).into_iter().any(|(name, _)| {
+                let s = name.to_string_lossy();
+                !is_scratch(&s) && !self.source.stays_local(&s)
+            });
+            if has_pending_local {
+                ItemStatus::Syncing
+            } else {
+                ItemStatus::Folder
+            }
+        } else {
+            self.cache.status_of(&current_id)
+        }
+    }
+
     /// Folders are listed again from the source at their next use.
     pub fn refresh(&self) {
         if let Ok(mut dirs) = self.dirs.lock() {
-            dirs.clear();
+            dirs.retain(|id, _| self.mutations.has_pending_dir(id));
         }
         if let Ok(mut writable) = self.writable.lock() {
             writable.clear();
         }
+        self.mutations.clear_stale();
+    }
+
+    /// Inode numbers currently known for remote items, so `Mount::refresh` can
+    /// invalidate cached kernel attributes and page cache immediately.
+    pub fn remote_inodes(&self) -> Vec<u64> {
+        let Ok(nodes) = self.nodes.lock() else {
+            return Vec::new();
+        };
+        nodes
+            .by_ino
+            .iter()
+            .filter_map(|(&ino, node)| matches!(node.kind, Kind::Remote(_)).then_some(ino))
+            .collect()
     }
 
     fn invalidate(&self, folder_id: &str) {
@@ -346,31 +1097,32 @@ impl Shared {
     /// The identifier of the folder behind this number.
     fn folder(&self, ino: INodeNo) -> Result<String, Errno> {
         match self.node(ino)?.kind {
-            Kind::Remote(entry) if entry.is_folder => Ok(entry.id),
+            Kind::Remote(entry) if entry.is_folder => Ok(self.mutations.resolve_id(&entry.id)),
             _ => Err(Errno::ENOTDIR),
         }
     }
 
     fn listing(&self, folder_id: &str) -> Result<Arc<Listing>, Errno> {
-        if let Some(found) = lock(&self.dirs)?.get(folder_id) {
-            if found.at.elapsed() < LISTING {
+        let folder_id = self.mutations.resolve_id(folder_id);
+        if let Some(found) = lock(&self.dirs)?.get(&folder_id) {
+            if found.at.elapsed() < LISTING || self.mutations.has_pending_dir(&folder_id) {
                 return Ok(found.clone());
             }
         }
+        if MutationQueue::is_pending_id(&folder_id) {
+            let empty = Self::build_listing(Vec::new());
+            lock(&self.dirs)?.insert(folder_id, empty.clone());
+            return Ok(empty);
+        }
         let entries: Vec<Entry> = self
             .source
-            .children(folder_id)
+            .children(&folder_id)
             .map_err(|_| Errno::EIO)?
             .into_iter()
             .filter(|e| bd_model::names::is_safe_filename(&e.name))
             .collect();
-        let listing = Arc::new(Listing {
-            at: Instant::now(),
-            by_name: entries.iter().enumerate().map(|(i, e)| (e.name.clone(), i)).collect(),
-            by_id: entries.iter().enumerate().map(|(i, e)| (e.id.clone(), i)).collect(),
-            entries,
-        });
-        lock(&self.dirs)?.insert(folder_id.to_owned(), listing.clone());
+        let listing = Self::build_listing(entries);
+        lock(&self.dirs)?.insert(folder_id, listing.clone());
         Ok(listing)
     }
 
@@ -423,6 +1175,7 @@ impl Shared {
 
     /// May things be created in this folder?
     fn is_writable(&self, folder_id: &str) -> bool {
+        let folder_id = self.mutations.policy_parent(folder_id);
         let key = format!("d:{folder_id}");
         if let Ok(known) = self.writable.lock() {
             if let Some(&(at, answer)) = known.get(&key) {
@@ -431,7 +1184,7 @@ impl Shared {
                 }
             }
         }
-        let answer = self.source.check_create(folder_id, "betterdrive-write-probe").is_ok();
+        let answer = self.source.check_create(&folder_id, "betterdrive-write-probe").is_ok();
         self.cache_writable(key, answer);
         answer
     }
@@ -539,7 +1292,7 @@ impl Shared {
     }
 
     /// Writes a refusal in the journal, once per attempt.
-    fn refuse(&self, action: &str, what: &str, reason: &str) {
+    fn refuse(&self, action: &str, what: &str, err: &SourceError) {
         let key = format!("{action}\n{what}");
         if let Ok(mut seen) = self.refusals.lock() {
             seen.retain(|_, at| at.elapsed() < REPEAT);
@@ -547,20 +1300,20 @@ impl Shared {
                 return;
             }
         }
-        self.source.refused(action, what, reason);
+        self.source.refused(action, what, err);
     }
 
     /// A refusal is "permission denied"; a passing trouble is an I/O error.
-    fn failed(&self, action: &str, what: &str, reason: &str) -> Errno {
-        if self.source.passing() {
+    fn failed(&self, action: &str, what: &str, err: &SourceError) -> Errno {
+        if err.passing {
             return Errno::EIO;
         }
-        self.refuse(action, what, reason);
+        self.refuse(action, what, err);
         Errno::EACCES
     }
 
-    fn stays_aside(&self, name: &str) -> bool {
-        is_scratch(name) || self.source.stays_local(name)
+    fn stays_aside(&self, parent_id: &str, name: &str) -> bool {
+        is_scratch(name) || self.source.stays_local_in(parent_id, name)
     }
 
     fn register(&self, handle: Handle) -> Result<FileHandle, Errno> {
@@ -585,9 +1338,10 @@ impl Shared {
         if self.find(&parent_id, name)?.is_some() {
             return Err(Errno::EEXIST);
         }
-        if !self.stays_aside(name) {
-            if let Err(reason) = self.source.check_create(&parent_id, name) {
-                return Err(self.failed("create_file", name, &reason));
+        if !self.stays_aside(&parent_id, name) {
+            let policy_parent = self.mutations.policy_parent(&parent_id);
+            if let Err(err) = self.source.check_create(&policy_parent, name) {
+                return Err(self.failed("create_file", name, &err));
             }
         }
         let path = self.local_path(&parent_id, name)?;
@@ -605,66 +1359,102 @@ impl Shared {
             Kind::Local { name } => {
                 let path = self.local_path(&node.parent_id, &name)?;
                 let mut open = lock(&self.local)?;
-                let file = File::options().read(true).write(write).open(&path).map_err(Errno::from)?;
-                let state = open.entry(path.clone()).or_default();
-                state.opens += 1;
-                if write {
-                    state.writes += 1;
-                }
-                drop(open);
-                let res = self.register(Handle::Local {
-                    file,
-                    path: path.clone(),
-                    write,
-                });
-                if res.is_err() {
-                    if let Ok(mut open) = self.local.lock() {
-                        release_local(&mut open, &path, write);
-                    }
-                }
-                res
-            }
-            Kind::Remote(entry) if entry.is_folder => Err(Errno::EISDIR),
-            Kind::Remote(entry) => {
-                if write && self.source.check_replace(&entry.id).is_err() {
-                    // Told to the program at once; not worth a line in the journal.
-                    return Err(Errno::EACCES);
-                }
-                let content = self.cache.get(&entry).map_err(errno)?;
-                {
-                    let mut guard = match lock(&content) {
-                        Ok(g) => g,
-                        Err(e) => {
-                            self.cache.evict_if_idle(&entry.id);
-                            return Err(e);
+                match File::options().read(true).write(write).open(&path) {
+                    Ok(file) => {
+                        let state = open.entry(path.clone()).or_default();
+                        state.opens += 1;
+                        if write {
+                            state.writes += 1;
                         }
-                    };
-                    if !guard.is_complete() && asked_by_indexer(pid) {
-                        // It would download the whole drive, one file after the other.
-                        // Release the cache entry so the FD is not leaked (opens was not incremented).
-                        drop(guard);
-                        self.cache.evict_if_idle(&entry.id);
-                        return Err(Errno::EACCES);
+                        drop(open);
+                        let res = self.register(Handle::Local {
+                            file,
+                            path: path.clone(),
+                            write,
+                        });
+                        if res.is_err() {
+                            if let Ok(mut open) = self.local.lock() {
+                                release_local(&mut open, &path, write);
+                            }
+                        }
+                        res
                     }
-                    guard.opens += 1;
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        drop(open);
+                        // `send_created` may have just migrated this file to `Kind::Remote`.
+                        let refreshed = self.node(ino)?;
+                        match refreshed.kind {
+                            Kind::Remote(entry) => self.open_remote_node(ino, entry, refreshed.parent_id, write, pid),
+                            Kind::Local { .. } => Err(Errno::ENOENT),
+                        }
+                    }
+                    Err(e) => Err(Errno::from(e)),
                 }
-                let id = entry.id.clone();
-                let res = self.register(Handle::Remote {
-                    content,
-                    how: Dirty {
-                        base: entry.version,
-                        parent_id: node.parent_id,
-                        name: entry.name,
-                    },
-                    id: entry.id,
-                    write,
-                });
-                if res.is_err() {
-                    self.cache.closed(&id);
-                }
-                res
             }
+            Kind::Remote(entry) => self.open_remote_node(ino, entry, node.parent_id, write, pid),
         }
+    }
+
+    fn open_remote_node(
+        &self,
+        ino: INodeNo,
+        entry: Entry,
+        parent_id: String,
+        write: bool,
+        pid: u32,
+    ) -> Result<FileHandle, Errno> {
+        if entry.is_folder {
+            return Err(Errno::EISDIR);
+        }
+        let entry = self
+            .listing(&parent_id)
+            .ok()
+            .and_then(|listing| listing.by_id.get(&entry.id).map(|&i| listing.entries[i].clone()))
+            .inspect(|fresh| {
+                if let Ok(mut nodes) = self.nodes.lock() {
+                    if let Some(kept) = nodes.by_ino.get_mut(&ino.0) {
+                        kept.kind = Kind::Remote(fresh.clone());
+                    }
+                }
+            })
+            .unwrap_or(entry);
+        if write && self.source.check_replace(&entry.id).is_err() {
+            // Told to the program at once; not worth a line in the journal.
+            return Err(Errno::EACCES);
+        }
+        let content = self.cache.get(&entry).map_err(errno)?;
+        {
+            let mut guard = match lock(&content) {
+                Ok(g) => g,
+                Err(e) => {
+                    self.cache.evict_if_idle(&entry.id);
+                    return Err(e);
+                }
+            };
+            if !guard.is_complete() && asked_by_indexer(pid) {
+                // It would download the whole drive, one file after the other.
+                // Release the cache entry so the FD is not leaked (opens was not incremented).
+                drop(guard);
+                self.cache.evict_if_idle(&entry.id);
+                return Err(Errno::EACCES);
+            }
+            guard.opens += 1;
+        }
+        let id = entry.id.clone();
+        let res = self.register(Handle::Remote {
+            content,
+            how: Dirty {
+                base: entry.version,
+                parent_id,
+                name: entry.name,
+            },
+            id: entry.id,
+            write,
+        });
+        if res.is_err() {
+            self.cache.closed(&id);
+        }
+        res
     }
 
     fn close(&self, fh: FileHandle) {
@@ -672,14 +1462,93 @@ impl Shared {
             return;
         };
         match &*handle {
-            Handle::Remote { id, .. } => self.cache.closed(id),
+            Handle::Remote { id, write, .. } => {
+                self.cache.closed(id);
+                if *write {
+                    self.wake_local();
+                }
+            }
             Handle::Local { path, write, .. } => {
-                if let Ok(mut open) = self.local.lock() {
+                let last_writer_closed = if let Ok(mut open) = self.local.lock() {
                     release_local(&mut open, path, *write);
+                    *write && open.get(path).is_none_or(|s| s.writes == 0)
+                } else {
+                    false
+                };
+                if last_writer_closed {
+                    let parent_id = path
+                        .parent()
+                        .and_then(|p| p.file_name())
+                        .and_then(|n| n.to_str())
+                        .and_then(decode);
+                    let is_scratch_file = path.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+                        if let Some(ref pid) = parent_id {
+                            self.stays_aside(pid, n)
+                        } else {
+                            is_scratch(n) || self.source.stays_local(n)
+                        }
+                    });
+                    if !is_scratch_file {
+                        self.wake_local();
+                    }
                 }
             }
             Handle::Dir(_) => {}
         }
+    }
+
+    fn mkdir(&self, parent: INodeNo, name: &OsStr) -> Result<FileAttr, Errno> {
+        let parent_id = self.folder(parent)?;
+        let name = Self::name(name)?;
+        if self.find(&parent_id, name)?.is_some() {
+            return Err(Errno::EEXIST);
+        }
+        if self.stays_aside(&parent_id, name) {
+            self.refuse(
+                "create_folder",
+                name,
+                &SourceError::new("ignored", "folders that are not synced cannot be created in this folder", false),
+            );
+            return Err(Errno::EPERM);
+        }
+        let policy_parent = self.mutations.policy_parent(&parent_id);
+        if let Err(reason) = self.source.check_create(&policy_parent, name) {
+            return Err(self.failed("create_folder", name, &reason));
+        }
+        let temp_id = self.next_pending_dir_id();
+        self.mutations.register_pending_dir(&temp_id, policy_parent);
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .ok()
+            .map(|d| d.as_secs() as i64);
+        let optimistic = Entry {
+            id: temp_id.clone(),
+            name: name.to_owned(),
+            is_folder: true,
+            size: 0,
+            modified: now,
+            version: String::new(),
+            hash: None,
+            shared: false,
+            read_only: false,
+            locked: false,
+            writable: Some(true),
+            can_add: true,
+            can_edit: true,
+            can_delete: true,
+        };
+        self.listing_add(&parent_id, optimistic.clone());
+        self.listing_create_empty(&temp_id);
+        let attr = self.entry_of(&parent_id, name, Found::Remote(optimistic))?;
+        self.mutations.enqueue(
+            Mutation::Mkdir {
+                temp_id: temp_id.clone(),
+                parent_id: parent_id.clone(),
+                name: name.to_owned(),
+            },
+            &[&parent_id, &temp_id],
+        );
+        Ok(attr)
     }
 
     fn remove(&self, parent: INodeNo, name: &OsStr, folder: bool) -> Result<(), Errno> {
@@ -700,18 +1569,37 @@ impl Shared {
                 if entry.is_folder != folder {
                     return Err(if folder { Errno::ENOTDIR } else { Errno::EISDIR });
                 }
-                if folder && (!self.listing(&entry.id)?.entries.is_empty() || !self.locals(&entry.id).is_empty()) {
+                let entry_id = self.mutations.resolve_id(&entry.id);
+                if folder && (!self.listing(&entry_id)?.entries.is_empty() || !self.locals(&entry_id).is_empty()) {
                     return Err(Errno::ENOTEMPTY);
                 }
-                if let Err(reason) = self.source.check_delete(&entry.id) {
-                    return Err(self.failed(action, name, &reason));
+                if !MutationQueue::is_pending_id(&entry_id) {
+                    if let Err(err) = self.source.check_delete(&entry_id) {
+                        return Err(self.failed(action, name, &err));
+                    }
                 }
-                if let Err(reason) = self.source.delete(&entry.id) {
-                    return Err(self.failed(action, name, &reason));
+                self.cache.forget(&entry_id);
+                self.listing_remove(&parent_id, &entry.id);
+                if entry_id != entry.id {
+                    self.listing_remove(&parent_id, &entry_id);
                 }
-                self.cache.forget(&entry.id);
-                self.invalidate(&parent_id);
-                lock(&self.nodes)?.drop_key(&remote_key(&entry.id));
+                if folder {
+                    self.invalidate(&entry_id);
+                }
+                let mut nodes = lock(&self.nodes)?;
+                nodes.drop_key(&remote_key(&entry.id));
+                if entry_id != entry.id {
+                    nodes.drop_key(&remote_key(&entry_id));
+                }
+                drop(nodes);
+                self.mutations.enqueue(
+                    Mutation::Delete {
+                        id: entry_id,
+                        parent_id: parent_id.clone(),
+                        name: name.to_owned(),
+                    },
+                    &[&parent_id],
+                );
                 Ok(())
             }
         }
@@ -740,8 +1628,8 @@ impl Shared {
                         if old.is_folder {
                             return Err(Errno::EISDIR);
                         }
-                        if let Err(reason) = self.source.check_replace(&old.id) {
-                            return Err(self.failed("replace", new_name, &reason));
+                        if let Err(err) = self.source.check_replace(&old.id) {
+                            return Err(self.failed("replace", new_name, &err));
                         }
                         let how = Dirty {
                             base: old.version.clone(),
@@ -758,11 +1646,13 @@ impl Shared {
                         if let Some(ino) = ino {
                             lock(&self.nodes)?.rebind(ino, Kind::Remote(old), &to);
                         }
+                        self.wake_local();
                     }
                     Some(Found::Local(_)) | None => {
-                        if target.is_none() && !self.stays_aside(new_name) {
-                            if let Err(reason) = self.source.check_create(&to, new_name) {
-                                return Err(self.failed("create_file", new_name, &reason));
+                        if target.is_none() && !self.stays_aside(&to, new_name) {
+                            let policy_to = self.mutations.policy_parent(&to);
+                            if let Err(err) = self.source.check_create(&policy_to, new_name) {
+                                return Err(self.failed("create_file", new_name, &err));
                             }
                         }
                         let target_path = self.local_path(&to, new_name)?;
@@ -780,12 +1670,16 @@ impl Shared {
                             };
                             nodes.rebind(ino, kind, &to);
                         }
+                        drop(nodes);
+                        if !self.stays_aside(&to, new_name) {
+                            self.wake_local();
+                        }
                     }
                 }
                 Ok(())
             }
             Found::Remote(moved) => {
-                if self.stays_aside(new_name) {
+                if self.stays_aside(&to, new_name) {
                     // It would leave OneDrive while staying in the folder.
                     return Err(Errno::EPERM);
                 }
@@ -795,56 +1689,64 @@ impl Shared {
                         if moved.is_folder || old.is_folder {
                             return Err(Errno::ENOTEMPTY);
                         }
-                        if let Err(reason) = self.source.check_replace(&old.id) {
-                            return Err(self.failed("replace", new_name, &reason));
+                        if let Err(err) = self.source.check_replace(&old.id) {
+                            return Err(self.failed("replace", new_name, &err));
                         }
-                        if let Err(reason) = self.source.check_delete(&moved.id) {
-                            return Err(self.failed("delete", name, &reason));
+                        if let Err(err) = self.source.check_delete(&moved.id) {
+                            return Err(self.failed("delete", name, &err));
                         }
-                        // The content of the moved file becomes a modification of the other one.
-                        let copy = self.local_path(&to, &format!(".{new_name}.betterdrive-move"))?;
-                        bd_model::private_fs::create_private_dir_all(&self.aside_dir(&to)).map_err(Errno::from)?;
-                        let copied = (|| -> Result<(), Errno> {
-                            let content = self.cache.get(&moved).map_err(errno)?;
-                            let mut content = lock(&content)?;
-                            if content.opens > 0 {
-                                return Err(Errno::EBUSY);
-                            }
-                            content.hydrate(&*self.source).map_err(errno)?;
-                            bd_model::private_fs::copy_private(content.path(), &copy).map_err(Errno::from)?;
-                            Ok(())
-                        })();
-                        if let Err(e) = copied {
-                            let _ = std::fs::remove_file(&copy);
+                        // Refuse if the source file is currently open locally.
+                        let src_content = self.cache.get(&moved).map_err(errno)?;
+                        let is_open = lock(&src_content)?.opens > 0;
+                        if is_open {
                             self.cache.evict_if_idle(&moved.id);
-                            return Err(e);
+                            return Err(Errno::EBUSY);
                         }
-                        let how = Dirty {
-                            base: old.version.clone(),
-                            parent_id: to.clone(),
-                            name: old.name.clone(),
+                        self.cache.evict_if_idle(&moved.id);
+
+                        // Optimistically update local listings/nodes and enqueue hydration +
+                        // replacement + source deletion onto the background mutation worker.
+                        let updated_old = Entry {
+                            size: moved.size,
+                            ..old.clone()
                         };
-                        let content = self.cache.get(&old).map_err(errno)?;
-                        let taken = lock(&content).and_then(|mut c| c.take(&copy, &how).map_err(errno));
-                        if let Err(e) = taken {
-                            let _ = std::fs::remove_file(&copy);
-                            self.cache.evict_if_idle(&old.id);
-                            self.cache.evict_if_idle(&moved.id);
-                            return Err(e);
-                        }
-                        if let Err(reason) = self.source.delete(&moved.id) {
-                            self.refuse("delete", name, &reason);
-                        }
-                        self.cache.forget(&moved.id);
+                        self.cache.forget(&old.id);
+                        self.listing_remove(&from, &moved.id);
+                        self.listing_add(&to, updated_old.clone());
                         let mut nodes = lock(&self.nodes)?;
                         match ino {
-                            Some(ino) => nodes.rebind(ino, Kind::Remote(old), &to),
+                            Some(ino) => nodes.rebind(ino, Kind::Remote(updated_old), &to),
                             None => nodes.drop_key(&remote_key(&moved.id)),
                         }
+                        drop(nodes);
+                        self.mutations.enqueue(
+                            Mutation::ReplaceOver {
+                                src: Box::new(moved),
+                                dst: Box::new(old),
+                                from_parent: from.clone(),
+                                to_parent: to.clone(),
+                                src_name: name.to_owned(),
+                                dst_name: new_name.to_owned(),
+                            },
+                            &[&from, &to],
+                        );
                     }
                     other => {
-                        if let Err(reason) = self.source.check_move(&moved.id, &to, new_name) {
-                            return Err(self.failed("move", name, &reason));
+                        let moved_id = self.mutations.resolve_id(&moved.id);
+                        if !MutationQueue::is_pending_id(&moved_id) && !MutationQueue::is_pending_id(&to) {
+                            if let Err(err) = self.source.check_move(&moved_id, &to, new_name) {
+                                return Err(self.failed("move", name, &err));
+                            }
+                        } else {
+                            let policy_to = self.mutations.policy_parent(&to);
+                            if let Err(err) = self.source.check_create(&policy_to, new_name) {
+                                return Err(self.failed("move", name, &err));
+                            }
+                            if !MutationQueue::is_pending_id(&moved_id) {
+                                if let Err(err) = self.source.check_delete(&moved_id) {
+                                    return Err(self.failed("move", name, &err));
+                                }
+                            }
                         }
                         if matches!(other, Some(Found::Local(_))) {
                             let mut open = lock(&self.local)?;
@@ -854,21 +1756,35 @@ impl Shared {
                             }
                             lock(&self.nodes)?.drop_key(&local_key(&to, new_name));
                         }
-                        if let Err(reason) = self.source.move_item(&moved.id, &to, new_name) {
-                            return Err(self.failed("move", name, &reason));
+                        let updated = Entry {
+                            id: moved_id.clone(),
+                            name: new_name.to_owned(),
+                            ..moved.clone()
+                        };
+                        self.listing_remove(&from, &moved.id);
+                        if moved_id != moved.id {
+                            self.listing_remove(&from, &moved_id);
                         }
+                        self.listing_add(&to, updated.clone());
                         if let Some(ino) = ino {
-                            let entry = Entry {
-                                name: new_name.to_owned(),
+                            let rebound = Entry {
                                 writable: None,
-                                ..moved
+                                ..updated
                             };
-                            lock(&self.nodes)?.rebind(ino, Kind::Remote(entry), &to);
+                            lock(&self.nodes)?.rebind(ino, Kind::Remote(rebound), &to);
                         }
+                        self.mutations.enqueue(
+                            Mutation::Move {
+                                id: moved_id,
+                                from_parent: from.clone(),
+                                to_parent: to.clone(),
+                                old_name: name.to_owned(),
+                                new_name: new_name.to_owned(),
+                            },
+                            &[&from, &to],
+                        );
                     }
                 }
-                self.invalidate(&from);
-                self.invalidate(&to);
                 Ok(())
             }
         }
@@ -887,8 +1803,8 @@ impl Shared {
             }
             Kind::Remote(entry) if entry.is_folder => Err(Errno::EISDIR),
             Kind::Remote(entry) => {
-                if let Err(reason) = self.source.check_replace(&entry.id) {
-                    return Err(self.failed("replace", &entry.name, &reason));
+                if let Err(err) = self.source.check_replace(&entry.id) {
+                    return Err(self.failed("replace", &entry.name, &err));
                 }
                 let how = Dirty {
                     base: entry.version.clone(),
@@ -896,7 +1812,7 @@ impl Shared {
                     name: entry.name.clone(),
                 };
                 let content = self.cache.get(&entry).map_err(errno)?;
-                let res = lock(&content).and_then(|mut c| c.truncate(&*self.source, size, &how).map_err(errno));
+                let res = Content::truncate_locked(&content, &*self.source, size, &how).map_err(errno);
                 if res.is_err() {
                     self.cache.evict_if_idle(&entry.id);
                 }
@@ -905,12 +1821,47 @@ impl Shared {
         }
     }
 
-    /// Sends what was created or modified in the folder and has settled.
-    pub fn send_local_changes(&self) -> Sent {
-        let mut sent = Sent::default();
+    fn take_completed(&self) -> Sent {
+        self.completed
+            .lock()
+            .map(|mut c| std::mem::take(&mut *c))
+            .unwrap_or_default()
+    }
+
+    /// Dispatches settled local creations and modifications into the bounded
+    /// upload worker pool without blocking on active transfers.
+    pub fn dispatch_local_changes(&self) -> Sent {
+        let mut sent = self.take_completed();
+        let pool = self.uploads();
+
         for content in self.cache.dirty() {
-            self.send_modified(&content, &mut sent);
+            let key = {
+                let Ok(guard) = content.lock() else { continue };
+                if guard.dirty.is_none() {
+                    continue;
+                }
+                if guard.opens > 0 {
+                    sent.waiting += 1;
+                    continue;
+                }
+                if let Some(remaining) = self.settle.checked_sub(guard.wrote.elapsed()) {
+                    sent.wait_until(remaining);
+                    continue;
+                }
+                format!("id:{}", guard.id)
+            };
+            match pool.enqueue(key, UploadJob::Modified { content }) {
+                EnqueueResult::Queued => {}
+                EnqueueResult::Deduplicated => {
+                    sent.waiting += 1;
+                }
+                EnqueueResult::Full => {
+                    sent.wait_until(Duration::from_millis(50));
+                }
+                EnqueueResult::Closed => return sent,
+            }
         }
+
         let Ok(folders) = std::fs::read_dir(&self.aside) else {
             return sent;
         };
@@ -921,29 +1872,133 @@ impl Shared {
             let Some(parent_id) = folder.file_name().to_str().and_then(decode) else {
                 continue;
             };
+            let resolved_parent = self.mutations.resolve_id(&parent_id);
+            if MutationQueue::is_pending_id(&resolved_parent) {
+                sent.waiting += 1;
+                continue;
+            }
             let Ok(files) = std::fs::read_dir(folder.path()) else { continue };
             for file in files.flatten() {
                 let Ok(name) = file.file_name().into_string() else { continue };
-                if !self.stays_aside(&name) {
-                    self.send_created(&parent_id, &name, &file.path(), &mut sent);
+                if self.stays_aside(&resolved_parent, &name) {
+                    continue;
+                }
+                let path = file.path();
+                let modified = {
+                    let Ok(open) = self.local.lock() else { continue };
+                    if let Some(state) = open.get(&path) {
+                        if state.writes > 0 {
+                            sent.waiting += 1;
+                            continue;
+                        }
+                        if state.created.is_some() {
+                            None
+                        } else {
+                            let Ok(meta) = std::fs::metadata(&path) else { continue };
+                            if !meta.is_file() {
+                                continue;
+                            }
+                            let modified = meta.modified().unwrap_or(UNIX_EPOCH);
+                            if let Ok(age) = modified.elapsed() {
+                                if let Some(remaining) = self.settle.checked_sub(age) {
+                                    sent.wait_until(remaining);
+                                    continue;
+                                }
+                            }
+                            Some(modified)
+                        }
+                    } else {
+                        let Ok(meta) = std::fs::metadata(&path) else { continue };
+                        if !meta.is_file() {
+                            continue;
+                        }
+                        let modified = meta.modified().unwrap_or(UNIX_EPOCH);
+                        if let Ok(age) = modified.elapsed() {
+                            if let Some(remaining) = self.settle.checked_sub(age) {
+                                sent.wait_until(remaining);
+                                continue;
+                            }
+                        }
+                        Some(modified)
+                    }
+                };
+                if let Some(modified) = modified {
+                    if self
+                        .refused_local
+                        .lock()
+                        .is_ok_and(|r| r.get(&path) == Some(&modified))
+                    {
+                        continue;
+                    }
+                }
+                let key = format!("path:{}", path.to_string_lossy());
+                match pool.enqueue(
+                    key,
+                    UploadJob::Created {
+                        parent_id: resolved_parent.clone(),
+                        name,
+                        path,
+                    },
+                ) {
+                    EnqueueResult::Queued => {}
+                    EnqueueResult::Deduplicated => {
+                        sent.waiting += 1;
+                    }
+                    EnqueueResult::Full => {
+                        sent.wait_until(Duration::from_millis(50));
+                    }
+                    EnqueueResult::Closed => return sent,
                 }
             }
-            // Nothing left to send for this folder.
+            // Nothing left to send for this folder (succeeds only when empty).
             let _ = std::fs::remove_dir(folder.path());
         }
         sent
     }
 
-    fn send_modified(&self, content: &Arc<Mutex<Content>>, sent: &mut Sent) {
+    /// Sends what was created or modified in the folder and has settled,
+    /// dispatching into the bounded upload worker pool and waiting for the
+    /// active batch to finish.
+    pub fn send_local_changes(&self) -> Sent {
+        let mut total = self.dispatch_local_changes();
+        self.uploads().wait_idle();
+        total.merge(self.take_completed());
+        // If a conflict set a file aside in `aside/`, dispatch and flush it in the same pass.
+        if total.refused > 0 {
+            let followup = self.dispatch_local_changes();
+            self.uploads().wait_idle();
+            total.merge(followup);
+            total.merge(self.take_completed());
+        }
+        total
+    }
+
+    fn send_modified(&self, content: &Arc<Mutex<Content>>) -> UploadOutcome {
+        let mut sent = Sent::default();
         // Snapshot metadata and stage an immutable copy under the per-file lock,
         // then drop the lock BEFORE any network upload so FUSE worker threads
         // never block on slow uploads.
         let (id, how, snap_wrote, snap_size, stage) = {
-            let Ok(guard) = content.lock() else { return };
-            let Some(how) = guard.dirty.clone() else { return };
-            if guard.opens > 0 || guard.wrote.elapsed() < SETTLE {
+            let Ok(guard) = content.lock() else {
+                return UploadOutcome { sent, rewake: false };
+            };
+            let Some(how) = guard.dirty.clone() else {
+                return UploadOutcome { sent, rewake: false };
+            };
+            if guard.opens > 0 {
                 sent.waiting += 1;
-                return;
+                return UploadOutcome { sent, rewake: false };
+            }
+            if let Some(remaining) = self.settle.checked_sub(guard.wrote.elapsed()) {
+                sent.wait_until(remaining);
+                return UploadOutcome { sent, rewake: true };
+            }
+            if self
+                .refused_modified
+                .lock()
+                .is_ok_and(|r| r.get(&guard.id) == Some(&(guard.wrote, guard.size)))
+            {
+                return UploadOutcome { sent, rewake: false };
             }
             guard.sync_data();
             let seq = self.next_fh.fetch_add(1, Ordering::Relaxed);
@@ -953,30 +2008,25 @@ impl Shared {
             if bd_model::private_fs::copy_private(guard.path(), &stage).is_err() {
                 let _ = std::fs::remove_file(&stage);
                 sent.waiting += 1;
-                return;
+                return UploadOutcome { sent, rewake: true };
             }
             (guard.id.clone(), how, guard.wrote, guard.size, stage)
         };
 
         self.invalidate(&how.parent_id);
-        // Never over a version this computer has not seen.
-        let theirs = self
-            .listing(&how.parent_id)
-            .ok()
-            .and_then(|listing| listing.by_id.get(&id).map(|&i| listing.entries[i].version.clone()));
-        let result = match theirs {
-            Some(version) if version != how.base => Err((false, "the file changed on OneDrive meanwhile".to_owned())),
-            _ => self
-                .source
-                .replace(&id, &how.base, &stage)
-                .map_err(|reason| (self.source.passing(), reason)),
-        };
+        let result = self.source.replace(&id, &how.base, &stage);
         let _ = std::fs::remove_file(&stage);
 
+        let mut rewake = false;
         match result {
-            Ok(entry) => {
+            Ok(ReplaceOutcome::Replaced(entry)) => {
+                if let Ok(mut refused) = self.refused_modified.lock() {
+                    refused.remove(&id);
+                }
                 let evict = {
-                    let Ok(mut guard) = content.lock() else { return };
+                    let Ok(mut guard) = content.lock() else {
+                        return UploadOutcome { sent, rewake: false };
+                    };
                     if guard.dirty.as_ref() != Some(&how) {
                         false
                     } else if guard.wrote == snap_wrote && guard.size == snap_size && guard.opens == 0 {
@@ -987,70 +2037,65 @@ impl Shared {
                         // of the newly uploaded version so the newer edits are never lost.
                         guard.rebased(&entry);
                         sent.waiting += 1;
+                        rewake = true;
                         false
                     }
                 };
                 if evict {
                     self.cache.evict_if_idle(&id);
                 }
+                if let Ok(mut nodes) = self.nodes.lock() {
+                    if let Some(ino) = nodes.known(&remote_key(&entry.id)) {
+                        nodes.rebind(ino, Kind::Remote(entry), &how.parent_id);
+                    }
+                }
                 sent.replaced += 1;
             }
-            Err((true, _)) => sent.waiting += 1,
-            Err((false, reason)) => {
-                if !bd_model::names::is_safe_filename(&how.name) {
-                    self.source.refused("replace", &how.name, "unsafe filename");
-                    sent.refused += 1;
-                    return;
+            Ok(ReplaceOutcome::Conflicted { server, .. }) => {
+                if let Ok(mut refused) = self.refused_modified.lock() {
+                    refused.remove(&id);
                 }
-                // Choose a free conflict name without holding the per-file mutex.
-                let mut name = conflict_name(&how.name, 1);
-                let mut n = 1u32;
-                let mut free = false;
-                while n <= 1000 {
-                    match self.find(&how.parent_id, &name) {
-                        Ok(None) => {
-                            free = true;
-                            break;
-                        }
-                        Ok(Some(_)) => {
-                            n += 1;
-                            name = conflict_name(&how.name, n);
-                        }
-                        Err(_) => {
-                            // Cannot verify conflict name availability right now: retry later.
-                            sent.waiting += 1;
-                            return;
-                        }
-                    }
-                }
-                if !free {
-                    sent.waiting += 1;
-                    return;
-                }
-                let Ok(aside_path) = self.local_path(&how.parent_id, &name) else {
-                    self.source.refused("replace", &how.name, "unsafe filename");
-                    sent.refused += 1;
-                    return;
-                };
-                let aside_ok = {
-                    let Ok(mut guard) = content.lock() else { return };
+                // The shared engine already uploaded the local snapshot as a conflict copy
+                // and recorded both `server` and the conflict copy in `bd-store`.
+                let drop_dirty = {
+                    let Ok(mut guard) = content.lock() else {
+                        return UploadOutcome { sent, rewake: false };
+                    };
                     if guard.dirty.as_ref() != Some(&how) {
-                        return;
-                    }
-                    if guard.opens > 0 {
+                        false
+                    } else if guard.wrote == snap_wrote && guard.size == snap_size && guard.opens == 0 {
+                        true
+                    } else {
+                        // Newer edits arrived while the conflict copy was uploading: keep
+                        // them dirty on top of `server` so they are never lost.
+                        guard.rebased(&server);
                         sent.waiting += 1;
-                        return;
+                        rewake = true;
+                        false
                     }
-                    guard.set_aside(&aside_path).is_ok()
                 };
-                if aside_ok {
+                if drop_dirty {
                     self.cache.forget(&id);
-                    self.source.refused("replace", &how.name, &reason);
-                    sent.refused += 1;
                 }
+                sent.replaced += 1;
+            }
+            Err(err) if err.passing => {
+                sent.waiting += 1;
+                rewake = true;
+            }
+            Err(err) => {
+                // Non-conflict permanent error (AccessDenied, QuotaExceeded, Locked, ReadOnly,
+                // OutOfScope): record the refusal without calling `set_aside` or creating
+                // spurious `(conflict)` files.
+                if let Ok(mut refused) = self.refused_modified.lock() {
+                    refused.insert(id.clone(), (snap_wrote, snap_size));
+                }
+                self.source.refused("replace", &how.name, &err);
+                sent.refused += 1;
             }
         }
         self.invalidate(&how.parent_id);
+        UploadOutcome { sent, rewake }
     }
 
     fn promote_created(
@@ -1061,12 +2106,12 @@ impl Shared {
         created: CreatedLocal,
         mut open: MutexGuard<'_, HashMap<PathBuf, LocalState>>,
         sent: &mut Sent,
-    ) {
+    ) -> bool {
         let Ok(meta) = std::fs::metadata(path) else {
             clear_created(&mut open, path);
             drop(open);
             self.invalidate(parent_id);
-            return;
+            return false;
         };
         let unchanged = meta.len() == created.len && meta.modified().unwrap_or(UNIX_EPOCH) == created.modified;
         // The file sent is the content of the new item: keep it.
@@ -1090,7 +2135,7 @@ impl Shared {
             self.cache.evict_if_idle(&entry_id);
             self.invalidate(parent_id);
             sent.waiting += 1;
-            return;
+            return true;
         }
         clear_created(&mut open, path);
         if kept.is_err() && unchanged {
@@ -1102,55 +2147,76 @@ impl Shared {
             }
         }
         drop(open);
-        if unchanged {
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::remove_dir(dir);
+        }
+        let rewake = if unchanged {
             self.cache.evict_if_idle(&created.entry.id);
+            false
         } else {
             sent.waiting += 1;
-        }
+            true
+        };
         self.invalidate(parent_id);
+        rewake
     }
 
-    fn send_created(&self, parent_id: &str, name: &str, path: &Path, sent: &mut Sent) {
+    fn send_created(&self, parent_id: &str, name: &str, path: &Path) -> UploadOutcome {
+        let mut sent = Sent::default();
         let (len, modified, stage) = {
-            let Ok(mut open) = self.local.lock() else { return };
+            let Ok(mut open) = self.local.lock() else {
+                return UploadOutcome { sent, rewake: false };
+            };
             if open.get(path).is_some_and(|state| state.created.is_some()) {
                 if open.get(path).is_some_and(|state| state.writes > 0) {
                     sent.waiting += 1;
-                    return;
+                    return UploadOutcome { sent, rewake: false };
                 }
+                let mut rewake = false;
                 if let Some(created) = open.get_mut(path).and_then(|state| state.created.take()) {
-                    self.promote_created(parent_id, name, path, created, open, sent);
+                    rewake = self.promote_created(parent_id, name, path, created, open, &mut sent);
                 }
-                return;
+                return UploadOutcome { sent, rewake };
             }
-            let Ok(meta) = std::fs::metadata(path) else { return };
+            let Ok(meta) = std::fs::metadata(path) else {
+                return UploadOutcome { sent, rewake: false };
+            };
             if !meta.is_file() {
-                return;
+                return UploadOutcome { sent, rewake: false };
             }
             let modified = meta.modified().unwrap_or(UNIX_EPOCH);
             let writes = open.get(path).map_or(0, |state| state.writes);
-            if writes > 0 || modified.elapsed().is_ok_and(|age| age < SETTLE) {
+            if writes > 0 {
                 sent.waiting += 1;
-                return;
+                return UploadOutcome { sent, rewake: false };
+            }
+            if let Ok(age) = modified.elapsed() {
+                if let Some(remaining) = self.settle.checked_sub(age) {
+                    sent.wait_until(remaining);
+                    return UploadOutcome { sent, rewake: true };
+                }
             }
             if self.refused_local.lock().is_ok_and(|r| r.get(path) == Some(&modified)) {
-                return;
+                return UploadOutcome { sent, rewake: false };
             }
             let seq = self.next_fh.fetch_add(1, Ordering::Relaxed);
             let stage = self.aside.join(format!("upload-{}-{seq}", std::process::id()));
-            if std::fs::copy(path, &stage).is_err() {
+            if bd_model::private_fs::copy_private(path, &stage).is_err() {
                 let _ = std::fs::remove_file(&stage);
                 sent.waiting += 1;
-                return;
+                return UploadOutcome { sent, rewake: true };
             }
             (meta.len(), modified, stage)
         };
         // Release `self.local` before network upload so other local files stay responsive.
+        let mut rewake = false;
         let result = self.source.create_file(parent_id, name, &stage);
         let _ = std::fs::remove_file(&stage);
         match result {
             Ok(entry) => {
-                let Ok(mut open) = self.local.lock() else { return };
+                let Ok(mut open) = self.local.lock() else {
+                    return UploadOutcome { sent, rewake: false };
+                };
                 let created = CreatedLocal { entry, len, modified };
                 if open.get(path).is_some_and(|state| state.writes > 0) {
                     // Re-opened for writing while uploading: defer promotion until writers close.
@@ -1159,20 +2225,24 @@ impl Shared {
                     self.invalidate(parent_id);
                     sent.created += 1;
                     sent.waiting += 1;
-                    return;
+                    return UploadOutcome { sent, rewake: true };
                 }
-                self.promote_created(parent_id, name, path, created, open, sent);
+                rewake = self.promote_created(parent_id, name, path, created, open, &mut sent);
                 sent.created += 1;
             }
-            Err(_) if self.source.passing() => sent.waiting += 1,
-            Err(reason) => {
+            Err(err) if err.passing => {
+                sent.waiting += 1;
+                rewake = true;
+            }
+            Err(err) => {
                 if let Ok(mut refused) = self.refused_local.lock() {
                     refused.insert(path.to_owned(), modified);
                 }
-                self.source.refused("create_file", name, &reason);
+                self.source.refused("create_file", name, &err);
                 sent.refused += 1;
             }
         }
+        UploadOutcome { sent, rewake }
     }
 }
 
@@ -1261,7 +2331,12 @@ impl Filesystem for Fs {
             return reply.error(Errno::EPERM);
         }
         match self.0.make_local(parent, name) {
-            Ok((_, _, _, attr)) => reply.entry(&TTL, &attr, Generation(0)),
+            Ok((parent_id, _, _, attr)) => {
+                if name.to_str().is_some_and(|n| !self.0.stays_aside(&parent_id, n)) {
+                    self.0.wake_local();
+                }
+                reply.entry(&TTL, &attr, Generation(0));
+            }
             Err(e) => reply.error(e),
         }
     }
@@ -1276,24 +2351,7 @@ impl Filesystem for Fs {
         _owner: fuser::Owner,
         reply: ReplyEntry,
     ) {
-        let s = &self.0;
-        let made = s.folder(parent).and_then(|parent_id| {
-            let name = Shared::name(name)?;
-            if s.find(&parent_id, name)?.is_some() {
-                return Err(Errno::EEXIST);
-            }
-            if s.stays_aside(name) {
-                s.refuse("create_folder", name, "folders that are not synced cannot be created in this folder");
-                return Err(Errno::EPERM);
-            }
-            let entry = s
-                .source
-                .create_folder(&parent_id, name)
-                .map_err(|reason| s.failed("create_folder", name, &reason))?;
-            s.invalidate(&parent_id);
-            s.entry_of(&parent_id, name, Found::Remote(entry))
-        });
-        match made {
+        match self.0.mkdir(parent, name) {
             Ok(attr) => reply.entry(&TTL, &attr, Generation(0)),
             Err(e) => reply.error(e),
         }
@@ -1350,7 +2408,7 @@ impl Filesystem for Fs {
     ) {
         let s = &self.0;
         let data = s.handle(fh).and_then(|handle| match &*handle {
-            Handle::Remote { content, .. } => lock(content)?.read(&*s.source, offset, size as u64).map_err(errno),
+            Handle::Remote { content, .. } => Content::read_locked(content, &*s.source, offset, size as u64).map_err(errno),
             Handle::Local { file, .. } => {
                 let mut data = vec![0; size as usize];
                 let mut filled = 0;
@@ -1388,7 +2446,7 @@ impl Filesystem for Fs {
         let done = s.handle(fh).and_then(|handle| match &*handle {
             Handle::Remote { write: false, .. } => Err(Errno::EBADF),
             Handle::Remote { content, how, .. } => {
-                lock(content)?.write(&*s.source, offset, data, how).map_err(errno)
+                Content::write_locked(content, &*s.source, offset, data, how).map_err(errno)
             }
             Handle::Local { write: false, .. } => Err(Errno::EBADF),
             Handle::Local { file, .. } => file.write_all_at(data, offset).map_err(Errno::from),
@@ -1546,6 +2604,312 @@ impl Filesystem for Fs {
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
+    use std::sync::mpsc;
+
+    struct MockItem {
+        entry: Entry,
+        parent: String,
+        data: Vec<u8>,
+    }
+
+    struct AsyncMockSource {
+        items: Mutex<HashMap<String, MockItem>>,
+        log: Mutex<Vec<String>>,
+        refused: Mutex<Vec<(String, String, String)>>,
+        counter: AtomicU64,
+        fail_move: Mutex<Option<String>>,
+        /// Optional barrier to hold background Graph calls until the test releases them.
+        gate: Mutex<Option<mpsc::Receiver<()>>>,
+    }
+
+    impl AsyncMockSource {
+        fn new() -> Self {
+            Self {
+                items: Mutex::new(HashMap::new()),
+                log: Mutex::new(Vec::new()),
+                refused: Mutex::new(Vec::new()),
+                counter: AtomicU64::new(1),
+                fail_move: Mutex::new(None),
+                gate: Mutex::new(None),
+            }
+        }
+
+        fn add(&self, id: &str, parent: &str, name: &str, data: Option<&[u8]>) {
+            let entry = Entry {
+                id: id.into(),
+                name: name.into(),
+                is_folder: data.is_none(),
+                size: data.map_or(0, |d| d.len() as u64),
+                modified: Some(1_700_000_000),
+                version: "v1".into(),
+                hash: None,
+                shared: false,
+                read_only: false,
+                locked: false,
+                writable: Some(true),
+                can_add: true,
+                can_edit: true,
+                can_delete: true,
+            };
+            self.items.lock().unwrap().insert(
+                id.into(),
+                MockItem {
+                    entry,
+                    parent: parent.into(),
+                    data: data.unwrap_or_default().to_vec(),
+                },
+            );
+        }
+
+        fn wait_gate(&self) {
+            if let Some(rx) = self.gate.lock().unwrap().take() {
+                let _ = rx.recv_timeout(Duration::from_secs(5));
+            }
+        }
+    }
+
+    impl Source for AsyncMockSource {
+        fn children(&self, folder_id: &str) -> Result<Vec<Entry>, String> {
+            let items = self.items.lock().unwrap();
+            let mut list: Vec<Entry> = items
+                .values()
+                .filter(|i| i.parent == folder_id)
+                .map(|i| i.entry.clone())
+                .collect();
+            list.sort_by(|a, b| a.name.cmp(&b.name));
+            Ok(list)
+        }
+
+        fn read(&self, file_id: &str, offset: u64, len: u64) -> Result<Vec<u8>, String> {
+            self.wait_gate();
+            let items = self.items.lock().unwrap();
+            let data = &items.get(file_id).ok_or("gone")?.data;
+            let end = (offset + len).min(data.len() as u64);
+            Ok(data[offset as usize..end as usize].to_vec())
+        }
+
+        fn check_create(&self, _parent_id: &str, _name: &str) -> Result<(), SourceError> {
+            Ok(())
+        }
+
+        fn check_delete(&self, _id: &str) -> Result<(), SourceError> {
+            Ok(())
+        }
+
+        fn check_move(&self, _id: &str, _parent_id: &str, _name: &str) -> Result<(), SourceError> {
+            Ok(())
+        }
+
+        fn check_replace(&self, _id: &str) -> Result<(), SourceError> {
+            Ok(())
+        }
+
+        fn create_folder(&self, parent_id: &str, name: &str) -> Result<Entry, SourceError> {
+            self.wait_gate();
+            let id = format!("srv-dir-{}", self.counter.fetch_add(1, Ordering::Relaxed));
+            self.add(&id, parent_id, name, None);
+            self.log
+                .lock()
+                .unwrap()
+                .push(format!("mkdir {parent_id}/{name} -> {id}"));
+            Ok(self.items.lock().unwrap()[&id].entry.clone())
+        }
+
+        fn move_item(&self, id: &str, parent_id: &str, name: &str) -> Result<(), SourceError> {
+            self.wait_gate();
+            if self.fail_move.lock().unwrap().as_deref() == Some(id) {
+                return Err(SourceError::refused("server rejected move"));
+            }
+            let mut items = self.items.lock().unwrap();
+            let item = items.get_mut(id).ok_or_else(|| SourceError::refused("not found"))?;
+            item.parent = parent_id.into();
+            item.entry.name = name.into();
+            drop(items);
+            self.log
+                .lock()
+                .unwrap()
+                .push(format!("move {id} -> {parent_id}/{name}"));
+            Ok(())
+        }
+
+        fn delete(&self, id: &str) -> Result<(), SourceError> {
+            self.wait_gate();
+            self.items.lock().unwrap().remove(id);
+            self.log.lock().unwrap().push(format!("delete {id}"));
+            Ok(())
+        }
+
+        fn replace(&self, id: &str, _version: &str, content: &Path) -> Result<ReplaceOutcome, SourceError> {
+            let bytes = std::fs::read(content).map_err(|e| SourceError::refused(e.to_string()))?;
+            let mut items = self.items.lock().unwrap();
+            let item = items.get_mut(id).ok_or_else(|| SourceError::refused("not found"))?;
+            item.data = bytes;
+            item.entry.size = item.data.len() as u64;
+            item.entry.version = format!("v{}", self.counter.fetch_add(1, Ordering::Relaxed));
+            let entry = item.entry.clone();
+            drop(items);
+            self.log.lock().unwrap().push(format!("replace {id}"));
+            Ok(ReplaceOutcome::Replaced(entry))
+        }
+
+        fn refused(&self, action: &str, what: &str, err: &SourceError) {
+            self.refused
+                .lock()
+                .unwrap()
+                .push((action.into(), what.into(), err.message.clone()));
+        }
+    }
+
+    fn make_shared(tag: &str, source: Arc<AsyncMockSource>) -> (PathBuf, Arc<Shared>) {
+        let base = std::env::temp_dir().join(format!("bd-fuse-fs-test-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let cache = Cache::open(&base.join("cache")).unwrap();
+        let aside = base.join("aside");
+        std::fs::create_dir_all(&aside).unwrap();
+        let shared = Shared::new(source, "root", cache, aside, None);
+        (base, shared)
+    }
+
+    #[test]
+    fn mkdir_move_and_remove_return_immediately_and_drain_in_causal_order() {
+        let source = Arc::new(AsyncMockSource::new());
+        source.add("f1", "root", "doc.txt", Some(b"hello"));
+        let (tx, rx) = mpsc::channel();
+        *source.gate.lock().unwrap() = Some(rx);
+        let (base, shared) = make_shared("causal-order", source.clone());
+
+        // Trigger all three mutations while the background worker is blocked at `gate`.
+        let dir_attr = shared.mkdir(INodeNo(1), OsStr::new("Projects")).unwrap();
+        shared
+            .rename(
+                INodeNo(1),
+                OsStr::new("doc.txt"),
+                dir_attr.ino,
+                OsStr::new("moved.txt"),
+                RenameFlags::empty(),
+            )
+            .unwrap();
+        shared
+            .remove(dir_attr.ino, OsStr::new("moved.txt"), false)
+            .unwrap();
+
+        // None of the Graph calls have completed yet because `gate` is still held,
+        // yet all FUSE callbacks already returned Ok.
+        assert!(source.log.lock().unwrap().is_empty());
+
+        tx.send(()).unwrap();
+        shared.shutdown();
+
+        assert_eq!(
+            *source.log.lock().unwrap(),
+            vec![
+                "mkdir root/Projects -> srv-dir-1",
+                "move f1 -> srv-dir-1/moved.txt",
+                "delete f1",
+            ]
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn rename_remote_over_remote_is_nonblocking_and_replaces_then_deletes_in_background() {
+        let source = Arc::new(AsyncMockSource::new());
+        source.add("f-src", "root", "src.txt", Some(b"new content"));
+        source.add("f-dst", "root", "dst.txt", Some(b"old content"));
+        let (tx, rx) = mpsc::channel();
+        *source.gate.lock().unwrap() = Some(rx);
+        let (base, shared) = make_shared("replace-over", source.clone());
+
+        shared
+            .rename(
+                INodeNo(1),
+                OsStr::new("src.txt"),
+                INodeNo(1),
+                OsStr::new("dst.txt"),
+                RenameFlags::empty(),
+            )
+            .unwrap();
+        // FUSE rename returned without blocking on `read` (hydration) or `delete`.
+        assert!(source.log.lock().unwrap().is_empty());
+
+        tx.send(()).unwrap();
+        shared.shutdown();
+
+        assert_eq!(*source.log.lock().unwrap(), vec!["replace f-dst", "delete f-src"]);
+        assert_eq!(source.items.lock().unwrap()["f-dst"].data, b"new content");
+        assert!(!source.items.lock().unwrap().contains_key("f-src"));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn background_mutation_failure_reports_refusal_and_reconciles_stale_folder() {
+        let source = Arc::new(AsyncMockSource::new());
+        source.add("f1", "root", "keep.txt", Some(b"data"));
+        *source.fail_move.lock().unwrap() = Some("f1".into());
+        let (base, shared) = make_shared("stale-reconcile", source.clone());
+
+        shared
+            .rename(
+                INodeNo(1),
+                OsStr::new("keep.txt"),
+                INodeNo(1),
+                OsStr::new("renamed.txt"),
+                RenameFlags::empty(),
+            )
+            .unwrap();
+        shared.flush_mutations();
+
+        assert!(shared.mutations.is_stale("root"));
+        let refused = source.refused.lock().unwrap().clone();
+        assert_eq!(
+            refused,
+            vec![("move".into(), "keep.txt".into(), "server rejected move".into())]
+        );
+        // Subsequent listing reconciles back to canonical server state (`keep.txt`).
+        let names: Vec<String> = shared
+            .listing("root")
+            .unwrap()
+            .entries
+            .iter()
+            .map(|e| e.name.clone())
+            .collect();
+        assert_eq!(names, vec!["keep.txt"]);
+
+        shared.shutdown();
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    fn test_entry(id: &str, name: &str, is_folder: bool) -> Entry {
+        Entry {
+            id: id.into(),
+            name: name.into(),
+            is_folder,
+            size: if is_folder { 0 } else { 10 },
+            modified: None,
+            version: "v1".into(),
+            hash: None,
+            shared: false,
+            read_only: false,
+            locked: false,
+            writable: Some(true),
+            can_add: true,
+            can_edit: true,
+            can_delete: true,
+        }
+    }
+
+    fn new_nodes() -> Nodes {
+        let root = Node {
+            kind: Kind::Remote(test_entry("root", "", true)),
+            parent_id: String::new(),
+            lookups: 1,
+        };
+        Nodes {
+            by_key: HashMap::from([(root.key(), 1)]),
+            by_ino: HashMap::from([(1, root)]),
+            next: 1,
+        }
+    }
 
     struct CountingSource {
         root: Entry,
@@ -1572,22 +2936,22 @@ mod tests {
             Ok(Vec::new())
         }
 
-        fn check_create(&self, _parent_id: &str, _name: &str) -> Result<(), String> {
+        fn check_create(&self, _parent_id: &str, _name: &str) -> Result<(), SourceError> {
             self.check_create_calls.fetch_add(1, Ordering::SeqCst);
             Ok(())
         }
 
-        fn check_replace(&self, _id: &str) -> Result<(), String> {
+        fn check_replace(&self, _id: &str) -> Result<(), SourceError> {
             self.check_replace_calls.fetch_add(1, Ordering::SeqCst);
             Ok(())
         }
 
-        fn check_move(&self, _id: &str, _parent_id: &str, _name: &str) -> Result<(), String> {
+        fn check_move(&self, _id: &str, _parent_id: &str, _name: &str) -> Result<(), SourceError> {
             self.check_move_calls.fetch_add(1, Ordering::SeqCst);
             Ok(())
         }
 
-        fn move_item(&self, _id: &str, _parent_id: &str, _name: &str) -> Result<(), String> {
+        fn move_item(&self, _id: &str, _parent_id: &str, _name: &str) -> Result<(), SourceError> {
             Ok(())
         }
     }
@@ -1611,13 +2975,13 @@ mod tests {
         }
     }
 
-    fn temp_shared(source: Arc<CountingSource>, tag: &str) -> (Shared, PathBuf) {
+    fn temp_shared(source: Arc<CountingSource>, tag: &str) -> (Arc<Shared>, PathBuf) {
         let dir = std::env::temp_dir().join(format!("bd-fuse-test-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let cache = Cache::open(&dir.join("cache")).unwrap();
         let aside = dir.join("aside");
         std::fs::create_dir_all(&aside).unwrap();
-        let shared = Shared::new(source, "root", cache, aside);
+        let shared = Shared::new(source, "root", cache, aside, None);
         (shared, dir)
     }
 
@@ -1670,6 +3034,7 @@ mod tests {
 
         assert_eq!(source.check_create_calls.load(Ordering::SeqCst), 0);
         assert_eq!(source.check_replace_calls.load(Ordering::SeqCst), 0);
+        shared.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1697,6 +3062,7 @@ mod tests {
 
         assert_eq!(source.check_create_calls.load(Ordering::SeqCst), 1);
         assert_eq!(source.check_replace_calls.load(Ordering::SeqCst), 1);
+        shared.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1731,9 +3097,9 @@ mod tests {
             }
             Kind::Local { .. } => panic!("expected remote node after rename"),
         }
+        shared.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
     }
-
 
     struct DummySource {
         entries: Vec<Entry>,
@@ -1746,7 +3112,7 @@ mod tests {
         fn read(&self, _file_id: &str, _offset: u64, _len: u64) -> Result<Vec<u8>, String> {
             Ok(Vec::new())
         }
-        fn check_create(&self, _parent_id: &str, _name: &str) -> Result<(), String> {
+        fn check_create(&self, _parent_id: &str, _name: &str) -> Result<(), SourceError> {
             Ok(())
         }
     }
@@ -1771,6 +3137,90 @@ mod tests {
     }
 
     #[test]
+    fn nodes_remember_assigns_and_reuses_inodes_and_tracks_lookups() {
+        let mut nodes = new_nodes();
+        let entry1 = test_entry("f1", "a.txt", false);
+
+        // Remember without lookup: inode allocated, lookups == 0.
+        let ino = nodes.remember(Kind::Remote(entry1.clone()), "root", false);
+        assert_eq!(ino, 2);
+        assert_eq!(nodes.known(&remote_key("f1")), Some(2));
+        assert_eq!(nodes.by_ino[&2].lookups, 0);
+
+        // Lookup same key: reuses inode 2, increments lookups, updates entry metadata.
+        let mut updated = entry1;
+        updated.version = "v2".into();
+        let ino_again = nodes.remember(Kind::Remote(updated), "root", true);
+        assert_eq!(ino_again, 2);
+        assert_eq!(nodes.by_ino[&2].lookups, 1);
+        match &nodes.by_ino[&2].kind {
+            Kind::Remote(e) => assert_eq!(e.version, "v2"),
+            Kind::Local { .. } => panic!("expected Remote"),
+        }
+
+        // Local file gets a distinct inode.
+        let local_ino = nodes.remember(Kind::Local { name: "new.txt".into() }, "root", true);
+        assert_eq!(local_ino, 3);
+        assert_eq!(nodes.known(&local_key("root", "new.txt")), Some(3));
+    }
+
+    #[test]
+    fn nodes_rebind_switches_key_and_preserves_inode_and_lookups() {
+        let mut nodes = new_nodes();
+        let ino = nodes.remember(Kind::Local { name: "draft.txt".into() }, "root", true);
+        nodes.remember(Kind::Local { name: "draft.txt".into() }, "root", true);
+        assert_eq!(nodes.by_ino[&ino].lookups, 2);
+
+        // After upload, local file is rebound to its remote Entry under the same inode.
+        let remote = test_entry("f-uploaded", "draft.txt", false);
+        nodes.rebind(ino, Kind::Remote(remote), "root");
+
+        assert!(nodes.known(&local_key("root", "draft.txt")).is_none());
+        assert_eq!(nodes.known(&remote_key("f-uploaded")), Some(ino));
+        assert_eq!(nodes.by_ino[&ino].lookups, 2);
+        assert!(matches!(nodes.by_ino[&ino].kind, Kind::Remote(ref e) if e.id == "f-uploaded"));
+    }
+
+    #[test]
+    fn nodes_drop_key_and_forget_respect_lookup_counts_and_protect_root() {
+        let mut nodes = new_nodes();
+        let unlooked = nodes.remember(Kind::Remote(test_entry("f1", "a.txt", false)), "root", false);
+        let looked = nodes.remember(Kind::Remote(test_entry("f2", "b.txt", false)), "root", true);
+        nodes.remember(Kind::Remote(test_entry("f2", "b.txt", false)), "root", true);
+
+        // Dropping key with 0 lookups removes both by_key and by_ino immediately.
+        nodes.drop_key(&remote_key("f1"));
+        assert!(nodes.known(&remote_key("f1")).is_none());
+        assert!(!nodes.by_ino.contains_key(&unlooked));
+
+        // Dropping key with active lookups removes by_key but retains by_ino until forgotten.
+        nodes.drop_key(&remote_key("f2"));
+        assert!(nodes.known(&remote_key("f2")).is_none());
+        assert!(nodes.by_ino.contains_key(&looked));
+
+        // Partial forget keeps node; forgetting remaining lookups removes it.
+        nodes.forget(looked, 1);
+        assert_eq!(nodes.by_ino[&looked].lookups, 1);
+        nodes.forget(looked, 5); // saturates safely to 0
+        assert!(!nodes.by_ino.contains_key(&looked));
+
+        // Root inode 1 is never forgotten.
+        nodes.forget(1, 100);
+        assert!(nodes.by_ino.contains_key(&1));
+    }
+
+    #[test]
+    fn encode_and_decode_round_trip_special_characters() {
+        for raw in ["root", "ABC!123-def_456", "drive/with spaces%and:colons"] {
+            let enc = encode(raw);
+            assert!(!enc.contains('/'));
+            assert_eq!(decode(&enc).as_deref(), Some(raw));
+        }
+        assert!(decode("bad%ZZ").is_none());
+        assert!(decode("truncated%2").is_none());
+    }
+
+    #[test]
     fn local_path_and_listing_reject_unsafe_names() {
         let base = std::env::temp_dir().join(format!("bd-fuse-fs-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
@@ -1784,7 +3234,7 @@ mod tests {
             ],
         });
         let cache = Cache::open(&base.join("cache")).unwrap();
-        let shared = Shared::new(source, "root-id", cache, base.join("aside"));
+        let shared = Shared::new(source, "root-id", cache, base.join("aside"), None);
 
         for bad in ["", ".", "..", "../../canary.txt", "..\\canary.txt", "C:canary.txt", "a/b"] {
             assert_eq!(shared.local_path("root-id", bad), Err(Errno::EINVAL), "bad: {bad:?}");
@@ -1797,6 +3247,7 @@ mod tests {
         let names: Vec<&str> = listing.entries.iter().map(|e| e.name.as_str()).collect();
         assert_eq!(names, vec!["safe.txt"]);
 
+        shared.shutdown();
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -1820,6 +3271,7 @@ mod tests {
             "root",
             cache,
             aside.clone(),
+            None,
         );
         let (_parent_id, staged_path, _file, _attr) = shared
             .make_local(INodeNo::ROOT, OsStr::new("draft.txt"))
@@ -1832,6 +3284,7 @@ mod tests {
         assert_eq!(mode(staged_path.parent().unwrap()) & 0o077, 0);
         assert_eq!(mode(&staged_path) & 0o077, 0);
 
+        shared.shutdown();
         let _ = std::fs::remove_dir_all(&parent);
     }
 }

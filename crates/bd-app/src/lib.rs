@@ -17,10 +17,14 @@ pub(crate) mod motion;
 mod mounted_host;
 #[cfg(target_os = "linux")]
 mod onedrive_linux;
+#[cfg(any(all(target_os = "macos", feature = "mac-host"), test))]
+mod onedrive_mac;
 #[cfg(windows)]
 mod onedrive_win;
 mod settings;
+pub(crate) mod sharepoint_discovery;
 mod state;
+pub(crate) mod takeover_journal;
 pub(crate) mod telemetry;
 pub(crate) mod theme;
 pub(crate) mod ui;
@@ -155,6 +159,11 @@ pub fn run_helper() -> bool {
             }
         }
         links_win::RELEASE_FLAG => links_win::release(),
+        onedrive_win::RESTORE_ON_UNINSTALL_FLAG => {
+            if let Some(root) = dirs::data_local_dir() {
+                onedrive_win::restore_on_uninstall(&root.join("BetterDrive"));
+            }
+        }
         bd_ffi::office_integration::windows::OFFICE_COM_SERVER_FLAG => {
             bd_ffi::office_integration::windows::run_com_server();
         }
@@ -179,6 +188,32 @@ pub fn run_helper() -> bool {
         _ => return false,
     }
     true
+}
+
+/// Helper modes of the Linux app: item context-menu actions (`--share`,
+/// `--copy-link`, `--manage-access`, `--view-online`, `--version-history`,
+/// `--free-file`) and non-hydrating sync status queries (`--status`).
+/// Returns `true` when handled and the process should exit.
+#[cfg(target_os = "linux")]
+pub fn run_helper() -> bool {
+    let mut args = std::env::args().skip(1);
+    let flag = args.next().unwrap_or_default();
+    let target = args.next().map(std::path::PathBuf::from);
+    match flag.as_str() {
+        linux::SHARE_FLAG
+        | linux::COPY_LINK_FLAG
+        | linux::MANAGE_ACCESS_FLAG
+        | linux::VIEW_ONLINE_FLAG
+        | linux::VERSION_HISTORY_FLAG
+        | linux::FREE_FILE_FLAG
+        | linux::STATUS_FLAG => {
+            if let Some(item) = target {
+                linux::run_helper_action(&flag, &item);
+            }
+            true
+        }
+        _ => false,
+    }
 }
 
 /// Was the app started by the system at sign-in (no window wanted)?
@@ -417,10 +452,7 @@ fn open_main_window(cx: &mut App) {
         }
     }
     WINDOW_OPEN.store(true, Ordering::Relaxed);
-    let states = accounts.read(cx).list.clone();
-    for state in states {
-        state.update(cx, |state, cx| state.on_window_opened(cx));
-    }
+    accounts.update(cx, |accounts, cx| accounts.on_window_opened(cx));
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
             None,
@@ -613,17 +645,8 @@ pub fn run(host: Arc<dyn Host>, demo: bool) {
                         return;
                     }
                     let bridges: Vec<Arc<bd_ffi::Bridge>> = cx.update(|cx| {
-                        let states = cx.global::<Shell>().accounts.read(cx).list.clone();
-                        let mut bridges = Vec::new();
-                        for state in states {
-                            state.update(cx, |s, _| {
-                                s.trim_for_background();
-                                if let Some(b) = s.bridge() {
-                                    bridges.push(b);
-                                }
-                            });
-                        }
-                        bridges
+                        let accounts = cx.global::<Shell>().accounts.clone();
+                        accounts.update(cx, |accounts, cx| accounts.trim_for_background(cx))
                     });
                     cx.background_spawn(async move {
                         for bridge in bridges {

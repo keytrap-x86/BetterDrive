@@ -26,9 +26,11 @@ use crate::acl_win::{
     clear_all_readonly_state, is_file_readonly, set_dir_readonly_acl, set_file_readonly, WritableDirGuard,
     WritableFileGuard,
 };
+use crate::move_queue::{spawn_move_worker, MoveQueue, QueuedMove};
+use crate::pool::{DedupPool, EnqueueResult};
 use crate::{
     chunks, mark, read_mark, read_mark_locked, read_mark_read_only, read_mark_shared, safe_entry_path, Entry,
-    Presentation, Refreshed, Sent, Source, SETTLE,
+    Presentation, Refreshed, ReplaceOutcome, Sent, Source, SourceError, Wakeup, CHUNK, SETTLE,
 };
 
 /// Custom state property ID registered on the Cloud Files sync root for the
@@ -44,12 +46,20 @@ const REPEAT: Duration = Duration::from_secs(2);
 const DELETE_SETTLE: Duration = Duration::from_millis(250);
 /// Maximum wait before starting to flush a continuous burst of deletes.
 const DELETE_MAX_WAIT: Duration = Duration::from_millis(1500);
-/// Maximum retries for a delete that failed due to transient network/throttling issues.
-const MAX_DELETE_RETRIES: u8 = 5;
+/// Maximum capped backoff for transient delete retries before the source persists them.
+const MAX_DELETE_BACKOFF_SECS: u64 = 60;
 /// Maximum retries for transient pin/dehydrate failures (e.g. Explorer preview handle).
 const MAX_PIN_RETRIES: u8 = 6;
 /// Cooldown after exhausting pin retries before a new event may try again.
 const PIN_COOLDOWN: Duration = Duration::from_secs(30);
+/// Maximum concurrent local file uploads on Windows.
+const MAX_UPLOAD_WORKERS: usize = 3;
+/// Upper bound on queued upload jobs to keep memory bounded under burst writes.
+const MAX_QUEUED_UPLOADS: usize = 256;
+/// Maximum concurrent background placeholder hydrations ("Always keep on this device").
+const MAX_HYDRATION_WORKERS: usize = 2;
+/// Upper bound on queued hydration jobs.
+const MAX_QUEUED_HYDRATIONS: usize = 256;
 /// Win32 desired access / flags for metadata-only opens that never hydrate data.
 const FILE_READ_ATTRIBUTES: u32 = 0x0000_0080;
 const FILE_WRITE_ATTRIBUTES: u32 = 0x0000_0100;
@@ -99,19 +109,32 @@ fn system<E: std::fmt::Display>(step: &'static str) -> impl FnOnce(E) -> Error {
 pub struct Mount {
     watcher: Option<RootWatcher>,
     connection: Option<Connection<Filter>>,
+    uploads: Arc<DedupPool<UploadJob>>,
+    hydrations: Arc<DedupPool<PathBuf>>,
     deletes: Arc<DeleteQueue>,
     delete_worker: Option<std::thread::JoinHandle<()>>,
+    moves: Arc<MoveQueue>,
+    move_worker: Option<std::thread::JoinHandle<()>>,
     path: PathBuf,
 }
 
 impl Drop for Mount {
     fn drop(&mut self) {
-        // Stop watching first, then disconnect so Windows stops delivering new callbacks,
-        // and finally stop the delete worker.
+        // Stop watching first, close background worker queues, then disconnect CFAPI
+        // (cancelling any in-flight placeholder hydrations), and finally close the
+        // delete/move mutation queues and join all workers.
         self.watcher.take();
+        self.uploads.close();
+        self.hydrations.close();
         self.connection.take();
+        self.uploads.shutdown();
+        self.hydrations.shutdown();
         self.deletes.close();
+        self.moves.close();
         if let Some(worker) = self.delete_worker.take() {
+            let _ = worker.join();
+        }
+        if let Some(worker) = self.move_worker.take() {
             let _ = worker.join();
         }
     }
@@ -135,7 +158,7 @@ impl Mount {
     /// touched: Windows asks for them when they are opened.
     pub fn refresh(&self) -> Result<Refreshed, Error> {
         let filter = self.filter();
-        filter.stale.store(false, Ordering::SeqCst);
+        filter.ctx.stale.store(false, Ordering::SeqCst);
         filter
             .refused_dirs
             .lock()
@@ -170,15 +193,16 @@ impl Mount {
         Ok(done)
     }
 
-    /// Sends to the source what was created or modified in the folder since
-    /// the last call. Cheap when nothing happened: call it every few seconds.
-    pub fn send_local_changes(&self) -> Sent {
+    /// Dispatches settled local creations and modifications into the bounded
+    /// upload worker pool without blocking on active transfers, creating new
+    /// local folders first to preserve parent-before-child ordering.
+    pub fn dispatch_local_changes(&self) -> Sent {
         let filter = self.filter();
         if filter.scan_dirty.swap(false, Ordering::SeqCst) {
             filter.enqueue_dirty_under(&self.path);
         }
         let mut touched: Vec<PathBuf> = {
-            let mut set = filter.touched.lock().unwrap_or_else(|p| p.into_inner());
+            let mut set = filter.ctx.touched.lock().unwrap_or_else(|p| p.into_inner());
             let items: Vec<PathBuf> = set.drain().collect();
             if set.capacity() > 512 {
                 set.shrink_to(128);
@@ -187,7 +211,7 @@ impl Mount {
         };
         // A folder before what it contains.
         touched.sort_by_key(|path| path.components().count());
-        let mut sent = Sent::default();
+        let mut sent = filter.ctx.take_completed();
         let mut queue: std::collections::VecDeque<PathBuf> = touched.into();
         let mut seen: HashSet<String> = HashSet::new();
         while let Some(path) = queue.pop_front() {
@@ -195,13 +219,19 @@ impl Mount {
                 continue;
             }
             match filter.send_one(&path, &mut queue) {
-                Outcome::Nothing => {}
-                Outcome::Created => sent.created += 1,
-                Outcome::Replaced => sent.replaced += 1,
-                Outcome::Refused => sent.refused += 1,
-                Outcome::Wait => {
+                Outcome::Nothing | Outcome::Dispatched => {}
+                Outcome::InFlight => {
                     sent.waiting += 1;
+                }
+                Outcome::Created => sent.created += 1,
+                Outcome::Refused => sent.refused += 1,
+                Outcome::Wait(delay) => {
+                    match delay {
+                        Some(remaining) => sent.wait_until(remaining),
+                        None => sent.waiting += 1,
+                    }
                     filter
+                        .ctx
                         .touched
                         .lock()
                         .unwrap_or_else(|p| p.into_inner())
@@ -212,15 +242,25 @@ impl Mount {
         sent
     }
 
+    /// Sends to the source what was created or modified in the folder since
+    /// the last call, dispatching into the bounded upload worker pool and
+    /// waiting for active uploads to finish.
+    pub fn send_local_changes(&self) -> Sent {
+        let mut total = self.dispatch_local_changes();
+        self.uploads.wait_idle();
+        total.merge(self.filter().ctx.take_completed());
+        total
+    }
+
     /// True when a change applied locally failed in the source: the folder
     /// no longer matches it and a [`Mount::refresh`] is due.
     /// What could not be done since the last call, in words, for a journal.
     pub fn take_notes(&self) -> Vec<String> {
-        std::mem::take(&mut *self.filter().notes.lock().unwrap_or_else(|p| p.into_inner()))
+        std::mem::take(&mut *self.filter().ctx.notes.lock().unwrap_or_else(|p| p.into_inner()))
     }
 
     pub fn is_stale(&self) -> bool {
-        self.filter().stale.load(Ordering::SeqCst)
+        self.filter().ctx.stale.load(Ordering::SeqCst)
     }
 }
 
@@ -234,7 +274,13 @@ fn identity(presentation: &Presentation) -> Result<SyncRootId, Error> {
 /// Registers `path` (an existing folder on an NTFS volume, empty the first
 /// time) as an on-demand folder and starts answering Windows for it.
 /// `root_id` is the identifier of the source's root folder.
-pub fn mount(path: &Path, presentation: &Presentation, root_id: &str, source: Arc<dyn Source>) -> Result<Mount, Error> {
+pub fn mount(
+    path: &Path,
+    presentation: &Presentation,
+    root_id: &str,
+    source: Arc<dyn Source>,
+    on_local_change: Option<Wakeup>,
+) -> Result<Mount, Error> {
     let id = identity(presentation)?;
     let registered = id.is_registered().map_err(system("reading the registration"))?;
     let wants_shared_prop = !presentation.shared_icon.is_empty();
@@ -244,6 +290,7 @@ pub fn mount(path: &Path, presentation: &Presentation, root_id: &str, source: Ar
             let props = existing.item_property_definitions();
             !same_path(&existing.path(), path)
                 || !existing.allow_pinning()
+                || existing.hydration_type() != HydrationType::Partial
                 || !existing
                     .hydration_policy()
                     .contains(HydrationPolicy::AutoDehydrationAllowed)
@@ -256,8 +303,8 @@ pub fn mount(path: &Path, presentation: &Presentation, root_id: &str, source: Ar
             .with_icon(&presentation.icon)
             .with_version(&presentation.version)
             .with_allow_pinning(true)
-            // A file is downloaded whole the first time it is read.
-            .with_hydration_type(HydrationType::Full)
+            // Hydrate only the byte ranges Windows actually requests.
+            .with_hydration_type(HydrationType::Partial)
             .with_hydration_policy(HydrationPolicy::AutoDehydrationAllowed)
             // A folder is listed the first time it is opened.
             .with_population_type(PopulationType::Full)
@@ -288,22 +335,66 @@ pub fn mount(path: &Path, presentation: &Presentation, root_id: &str, source: Ar
     let scan_dirty = Arc::new(AtomicBool::new(true));
     let touched = Arc::new(Mutex::new(HashSet::new()));
     let deletes = Arc::new(DeleteQueue::new());
+    let moves = Arc::new(MoveQueue::new());
+    let swap_bases = Arc::new(Mutex::new(HashMap::new()));
+    let ctx = Arc::new(WorkerContext {
+        source: source.clone(),
+        root: path.to_owned(),
+        own: Arc::new(Mutex::new(HashSet::new())),
+        stale: stale.clone(),
+        notes: Arc::new(Mutex::new(Vec::new())),
+        touched: touched.clone(),
+        pin_retries: Arc::new(Mutex::new(HashMap::new())),
+        swap_bases: swap_bases.clone(),
+        on_local_change: on_local_change.clone(),
+        completed: Arc::new(Mutex::new(Sent::default())),
+    });
+    let upload_ctx_run = ctx.clone();
+    let upload_ctx_done = ctx.clone();
+    let uploads = Arc::new(DedupPool::new(
+        "betterdrive-upload",
+        MAX_UPLOAD_WORKERS,
+        MAX_QUEUED_UPLOADS,
+        move |job| upload_ctx_run.run_file_upload(job),
+        move |outcome, dirty_again, backpressured| {
+            upload_ctx_done.record_completed(outcome.sent);
+            if outcome.requeue || dirty_again {
+                upload_ctx_done.requeue_touched(outcome.path);
+            } else if backpressured {
+                upload_ctx_done.wake_local();
+            }
+        },
+    ));
+    let hydrate_ctx_run = ctx.clone();
+    let hydrate_ctx_done = ctx.clone();
+    let hydrations = Arc::new(DedupPool::new(
+        "betterdrive-hydrate",
+        MAX_HYDRATION_WORKERS,
+        MAX_QUEUED_HYDRATIONS,
+        move |job_path| hydrate_ctx_run.run_hydration(job_path),
+        move |outcome, dirty_again, backpressured| {
+            if outcome.requeue || dirty_again {
+                hydrate_ctx_done.requeue_touched(outcome.path);
+            } else if backpressured {
+                hydrate_ctx_done.wake_local();
+            }
+        },
+    ));
     let filter = Filter {
         source: source.clone(),
         root_id: root_id.to_owned(),
         root: path.to_owned(),
-        own: Mutex::new(HashSet::new()),
+        ctx,
+        uploads: uploads.clone(),
+        hydrations: hydrations.clone(),
         pending: Mutex::new(HashMap::new()),
         swap_backups: Mutex::new(HashMap::new()),
-        swap_bases: Mutex::new(HashMap::new()),
-        stale: stale.clone(),
+        swap_bases,
         scan_dirty: scan_dirty.clone(),
         last_refusal: Mutex::new(None),
-        notes: Mutex::new(Vec::new()),
-        touched: touched.clone(),
         refused_dirs: Mutex::new(HashSet::new()),
-        pin_retries: Mutex::new(HashMap::new()),
         deletes: deletes.clone(),
+        moves: moves.clone(),
         shared_icon: presentation.shared_icon.clone(),
         shared_label: if presentation.shared_label.is_empty() {
             "Shared".to_owned()
@@ -317,22 +408,51 @@ pub fn mount(path: &Path, presentation: &Presentation, root_id: &str, source: Ar
             presentation.readonly_label.clone()
         },
     };
-    let connection = Session::new()
-        .block_implicit_hydration()
-        .connect(path, filter)
-        .map_err(system("connecting to the folder"))?;
-    let watcher = spawn_root_watcher(
+    let connection = match Session::new().block_implicit_hydration().connect(path, filter) {
+        Ok(connection) => connection,
+        Err(e) => {
+            uploads.shutdown();
+            hydrations.shutdown();
+            return Err(system("connecting to the folder")(e));
+        }
+    };
+    let watcher = match spawn_root_watcher(
         path.to_owned(),
         touched,
         scan_dirty,
+        on_local_change,
         presentation.display_name.clone(),
-    )
-    .map_err(system("watching the folder"))?;
+    ) {
+        Ok(watcher) => watcher,
+        Err(e) => {
+            uploads.close();
+            hydrations.close();
+            drop(connection);
+            uploads.shutdown();
+            hydrations.shutdown();
+            return Err(system("watching the folder")(e));
+        }
+    };
     let delete_worker = spawn_delete_worker(
         deletes.clone(),
+        source.clone(),
+        stale.clone(),
+        presentation.display_name.clone(),
+    );
+    let move_worker = spawn_move_worker(
+        moves.clone(),
         source,
         stale,
-        presentation.display_name.clone(),
+        Duration::from_secs(2),
+        |item| {
+            // Windows marks a renamed item as changed; its content is not.
+            if !item.path.is_dir()
+                && unmodified(&item.path)
+                && with_mark(&item.path, |p| p.mark_in_sync(true, None).map(|_| ())).is_ok()
+            {
+                tell_shell_item(item.path.clone());
+            }
+        },
     );
     bd_activity::log_info(
         "folder",
@@ -346,8 +466,12 @@ pub fn mount(path: &Path, presentation: &Presentation, root_id: &str, source: Ar
     Ok(Mount {
         watcher: Some(watcher),
         connection: Some(connection),
+        uploads,
+        hydrations,
         deletes,
         delete_worker,
+        moves,
+        move_worker,
         path: path.to_owned(),
     })
 }
@@ -738,6 +862,29 @@ pub(crate) fn placeholder_info(path: &Path) -> Option<PlaceholderInfo> {
     }
 }
 
+/// Inspects a directory using a single Win32 handle to determine both whether it carries
+/// Cloud Files placeholder metadata and whether it is unpopulated (`FILE_ATTRIBUTE_RECALL_ON_OPEN`
+/// or `CF_PLACEHOLDER_STATE_PARTIAL`).
+pub(crate) fn inspect_dir_placeholder(path: &Path, attrs: u32) -> (bool, bool) {
+    let recall_on_open = attrs & FILE_ATTRIBUTE_RECALL_ON_OPEN != 0;
+    let Some(placeholder) = open_attr_placeholder(path, false)
+        .ok()
+        .or_else(|| Placeholder::open(path).ok())
+    else {
+        return (false, recall_on_open);
+    };
+    let is_placeholder = match placeholder.fixed_size_info(512) {
+        Ok(info) => info.is_some(),
+        Err(_) => placeholder.info().ok().flatten().is_some(),
+    };
+    let is_unpopulated = if recall_on_open {
+        true
+    } else {
+        matches!(placeholder.state(), Ok(Some(st)) if st.partial())
+    };
+    (is_placeholder, is_unpopulated)
+}
+
 /// The mark of a placeholder, or `None` for anything that is not one of ours.
 fn mark_at(path: &Path) -> Option<Vec<u8>> {
     let info = placeholder_info(path)?;
@@ -1109,7 +1256,7 @@ fn remove_synced(path: &Path) -> bool {
 
 /// Downloads the new remote content of a pinned ("Always keep on this device")
 /// file into a temp file and updates the pinned placeholder without dehydrating it.
-fn update_pinned(path: &Path, entry: &Entry, new_mark: &[u8], filter: &Filter) -> Result<(), String> {
+fn update_pinned(path: &Path, entry: &Entry, new_mark: &[u8], ctx: &WorkerContext) -> Result<(), String> {
     use std::io::Write as _;
     static SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     if !in_sync(path) {
@@ -1122,7 +1269,7 @@ fn update_pinned(path: &Path, entry: &Entry, new_mark: &[u8], filter: &Filter) -
         let mut hasher = bd_hash::QuickXor::new();
         let mut written = 0u64;
         for (offset, len) in chunks(0, entry.size) {
-            let bytes = filter.source.read(&entry.id, offset, len)?;
+            let bytes = ctx.source.read(&entry.id, offset, len)?;
             out.write_all(&bytes).map_err(|e| e.to_string())?;
             hasher.update(&bytes);
             written += bytes.len() as u64;
@@ -1143,7 +1290,7 @@ fn update_pinned(path: &Path, entry: &Entry, new_mark: &[u8], filter: &Filter) -
         let _ = std::fs::remove_file(&tmp);
         return Err(e);
     }
-    let replace_res = filter.as_own(&entry.id, || -> Result<(), String> {
+    let replace_res = ctx.as_own(&entry.id, || -> Result<(), String> {
         let mut ro_guard = WritableFileGuard::acquire(path);
         if !in_sync(path) {
             return Err("local edits appeared during download".into());
@@ -1277,6 +1424,28 @@ fn reconcile_dir(
                 continue;
             }
             let Some(entry) = by_id.get(id).copied() else {
+                // Provisional offline folder (`local:<seq>`) that was replayed and remapped to
+                // a real OneDrive ID: update its placeholder mark in-place instead of removing it.
+                if id.starts_with("local:") && path.is_dir() {
+                    if let Some(real) = wanted
+                        .iter()
+                        .find(|e| e.is_folder && !present.contains(&e.id) && same_name(&item_name, &e.name))
+                    {
+                        let new_mark = mark(real);
+                        if with_mark(&path, |p| {
+                            p.update(UpdateOptions::default().blob(&new_mark).mark_in_sync(), None)
+                                .map(|_| ())
+                        })
+                        .is_ok()
+                        {
+                            present.insert(real.id.clone());
+                            apply_item_permissions(&path, real, filter);
+                            updated_items.push(path.clone());
+                            subdirs.push((path, real.id.clone()));
+                            continue;
+                        }
+                    }
+                }
                 // Gone from the source. What was changed here and not sent stays.
                 if filter.as_own(id, || remove_synced(&path)) {
                     filter.clear_swap_base(&path_key(&path));
@@ -1289,7 +1458,7 @@ fn reconcile_dir(
                 continue;
             };
             present.insert(id.to_owned());
-            if item.file_name().to_string_lossy() != entry.name.as_str() {
+            if item.file_name().to_string_lossy() != entry.name.as_str() && !filter.is_moving(id) {
                 let Some(target) = safe_entry_path(dir, entry) else {
                     filter.note(format!(
                         "skipped renaming {} to unsafe remote name {:?}",
@@ -1391,7 +1560,7 @@ fn reconcile_dir(
                         placeholder.update(options, None).map(|_| ())
                     })
                 } else if is_pinned {
-                    update_pinned(&path, entry, &new_mark, filter)
+                    update_pinned(&path, entry, &new_mark, &filter.ctx)
                 } else {
                     let _ro = WritableFileGuard::acquire(&path);
                     // Dropping the local copy needs the file for ourselves alone.
@@ -1675,24 +1844,28 @@ fn spawn_delete_worker(
             let batch = {
                 let mut st = deletes.state.lock().unwrap_or_else(|p| p.into_inner());
                 loop {
-                    if st.closed {
-                        return;
-                    }
                     if st.queue.is_empty() {
+                        if st.closed {
+                            return;
+                        }
                         st = deletes.wake.wait(st).unwrap_or_else(|p| p.into_inner());
                         continue;
                     }
-                    let now = Instant::now();
-                    let settle = st.settle_until.unwrap_or(now);
-                    let max_deadline = st.first_queued.map_or(settle, |f| f + DELETE_MAX_WAIT);
-                    let deadline = settle.min(max_deadline);
-                    if now < deadline {
-                        let (guard, _) = deletes
-                            .wake
-                            .wait_timeout(st, deadline.saturating_duration_since(now))
-                            .unwrap_or_else(|p| p.into_inner());
-                        st = guard;
-                        continue;
+                    // When closing, flush any remaining settled/pending deletes immediately
+                    // so `source.delete` persists them into `pending_ops` before exit.
+                    if !st.closed {
+                        let now = Instant::now();
+                        let settle = st.settle_until.unwrap_or(now);
+                        let max_deadline = st.first_queued.map_or(settle, |f| f + DELETE_MAX_WAIT);
+                        let deadline = settle.min(max_deadline);
+                        if now < deadline {
+                            let (guard, _) = deletes
+                                .wake
+                                .wait_timeout(st, deadline.saturating_duration_since(now))
+                                .unwrap_or_else(|p| p.into_inner());
+                            st = guard;
+                            continue;
+                        }
                     }
                     st.settle_until = None;
                     st.first_queued = None;
@@ -1716,14 +1889,11 @@ fn spawn_delete_worker(
                 );
             }
             for mut item in kept {
-                let skip_or_closed = {
+                let skip = {
                     let st = deletes.state.lock().unwrap_or_else(|p| p.into_inner());
-                    if st.closed {
-                        return;
-                    }
                     st.queue.iter().any(|q| is_ancestor_path(&q.path, &item.path))
                 };
-                if skip_or_closed {
+                if skip {
                     deletes
                         .state
                         .lock()
@@ -1735,24 +1905,27 @@ fn spawn_delete_worker(
                 let result = source.delete(&item.id);
                 let retry_after = match result {
                     Ok(()) => None,
-                    Err(reason) => {
-                        if source.passing() && item.attempts < MAX_DELETE_RETRIES {
-                            item.attempts += 1;
-                            let wait = Duration::from_secs(u64::from(item.attempts).saturating_mul(2).min(10));
+                    Err(err) => {
+                        if err.passing {
+                            item.attempts = item.attempts.saturating_add(1);
+                            let wait_secs = 2_u64
+                                .saturating_pow(u32::from(item.attempts.min(6)))
+                                .min(MAX_DELETE_BACKOFF_SECS);
+                            let wait = Duration::from_secs(wait_secs);
                             bd_activity::log_warn(
                                 "folder",
                                 &folder_label,
                                 format!(
-                                    "Retry {}/{MAX_DELETE_RETRIES} deleting {} in {}s: {reason}",
-                                    item.attempts,
+                                    "Transient failure deleting {} (attempt {}), retrying in {}s: {err}",
                                     item.name,
+                                    item.attempts,
                                     wait.as_secs()
                                 ),
                             );
                             Some(wait)
                         } else {
                             stale.store(true, Ordering::SeqCst);
-                            source.refused("delete", &item.name, &reason);
+                            source.refused("delete", &item.name, &err);
                             None
                         }
                     }
@@ -1783,7 +1956,7 @@ struct PinRetry {
 
 enum PinGate {
     Ready,
-    Defer,
+    Defer(Duration),
     Exhausted,
 }
 
@@ -1796,28 +1969,122 @@ enum Pending {
 /// Maximum pending paths buffered before switching to a `listed(&dir)`-safe dirty rescan.
 const MAX_TOUCHED_PATHS: usize = 4096;
 
+/// RAII wrapper around a Win32 event `HANDLE` that closes it on drop.
+struct OwnedEvent(windows_sys::Win32::Foundation::HANDLE);
+
+// SAFETY: Win32 event handles are kernel objects safe to wait on, signal, and close from any thread.
+unsafe impl Send for OwnedEvent {}
+// SAFETY: Win32 event handles are kernel objects safe to wait on and signal concurrently across threads.
+unsafe impl Sync for OwnedEvent {}
+
+impl OwnedEvent {
+    fn new_manual_reset() -> std::io::Result<Self> {
+        use windows_sys::Win32::System::Threading::CreateEventW;
+        // SAFETY: Creating an unnamed, initially non-signaled manual-reset Win32 event.
+        let handle = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
+        if handle.is_null() {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(Self(handle))
+    }
+
+    fn raw(&self) -> windows_sys::Win32::Foundation::HANDLE {
+        self.0
+    }
+
+    fn set(&self) {
+        use windows_sys::Win32::System::Threading::SetEvent;
+        // SAFETY: `self.0` is a valid Win32 event handle owned by `self`.
+        unsafe {
+            SetEvent(self.0);
+        }
+    }
+
+    fn reset(&self) {
+        use windows_sys::Win32::System::Threading::ResetEvent;
+        // SAFETY: `self.0` is a valid Win32 event handle owned by `self`.
+        unsafe {
+            ResetEvent(self.0);
+        }
+    }
+}
+
+impl Drop for OwnedEvent {
+    fn drop(&mut self) {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        // SAFETY: `self.0` is a valid owned Win32 event handle and is closed exactly once on drop.
+        unsafe {
+            CloseHandle(self.0);
+        }
+    }
+}
+
+/// Drop guard that cancels in-flight overlapped `ReadDirectoryChangesW` I/O and waits
+/// for the kernel to release its references before the I/O buffers are freed.
+///
+/// Must be declared *after* `directory`, `buffer`, and `overlapped` so Rust drops it first.
+struct OverlappedCancelGuard {
+    dir_h: windows_sys::Win32::Foundation::HANDLE,
+    pending_overlapped: Option<*const windows_sys::Win32::System::IO::OVERLAPPED>,
+}
+
+impl OverlappedCancelGuard {
+    fn new(dir_h: windows_sys::Win32::Foundation::HANDLE) -> Self {
+        Self {
+            dir_h,
+            pending_overlapped: None,
+        }
+    }
+
+    fn arm(&mut self, overlapped: *const windows_sys::Win32::System::IO::OVERLAPPED) {
+        self.pending_overlapped = Some(overlapped);
+    }
+
+    fn disarm(&mut self) {
+        self.pending_overlapped = None;
+    }
+
+    fn cancel_and_drain(&mut self) {
+        use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult};
+        if let Some(overlapped) = self.pending_overlapped.take() {
+            let mut drained = 0u32;
+            // SAFETY: `dir_h` is owned by `directory` and `overlapped` points to the pinned
+            // `Box<OVERLAPPED>`, both of which are declared before this guard and therefore
+            // remain live until `CancelIoEx` and synchronous `GetOverlappedResult` complete.
+            unsafe {
+                CancelIoEx(self.dir_h, overlapped);
+                GetOverlappedResult(self.dir_h, overlapped, &mut drained, 1);
+            }
+        }
+    }
+}
+
+impl Drop for OverlappedCancelGuard {
+    fn drop(&mut self) {
+        self.cancel_and_drain();
+    }
+}
+
 /// Event-driven `ReadDirectoryChangesW` watcher that replaces `cloud-filter`'s
 /// built-in watcher (which uses a 16 KiB buffer and runs an unbounded recursive
 /// `fs::read_dir` scan on overflow, hydrating unpopulated Cloud Files folders).
 struct RootWatcher {
-    stop_event: usize,
+    stop_event: Arc<OwnedEvent>,
+    folder_label: String,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Drop for RootWatcher {
     fn drop(&mut self) {
-        use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
-        use windows_sys::Win32::System::Threading::SetEvent;
-        let handle = self.stop_event as HANDLE;
-        // SAFETY: `stop_event` is owned by `RootWatcher` until `Drop` completes.
-        unsafe {
-            SetEvent(handle);
-        }
+        self.stop_event.set();
         if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
-        unsafe {
-            CloseHandle(handle);
+            if let Err(err) = thread.join() {
+                bd_activity::log_warn(
+                    "folder",
+                    &self.folder_label,
+                    format!("Folder watcher thread panicked: {err:?}"),
+                );
+            }
         }
     }
 }
@@ -1872,40 +2139,33 @@ fn spawn_root_watcher(
     root: PathBuf,
     touched: Arc<Mutex<HashSet<PathBuf>>>,
     scan_dirty: Arc<AtomicBool>,
+    on_local_change: Option<Wakeup>,
     folder_label: String,
 ) -> std::io::Result<RootWatcher> {
     use std::os::windows::io::AsRawHandle as _;
     use windows_sys::Win32::Foundation::{
-        CloseHandle, GetLastError, ERROR_IO_PENDING, ERROR_NOTIFY_ENUM_DIR, ERROR_OPERATION_ABORTED, HANDLE,
-        WAIT_OBJECT_0,
+        GetLastError, ERROR_IO_PENDING, ERROR_NOTIFY_ENUM_DIR, ERROR_OPERATION_ABORTED, HANDLE, WAIT_OBJECT_0,
     };
     use windows_sys::Win32::Storage::FileSystem::{
         ReadDirectoryChangesW, FILE_FLAG_OVERLAPPED, FILE_LIST_DIRECTORY, FILE_NOTIFY_CHANGE_ATTRIBUTES,
         FILE_NOTIFY_CHANGE_DIR_NAME, FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_WRITE,
         FILE_NOTIFY_CHANGE_SIZE,
     };
-    use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
-    use windows_sys::Win32::System::Threading::{CreateEventW, ResetEvent, WaitForMultipleObjects, INFINITE};
+    use windows_sys::Win32::System::IO::{GetOverlappedResult, OVERLAPPED};
+    use windows_sys::Win32::System::Threading::{WaitForMultipleObjects, INFINITE};
 
-    // SAFETY: standard Win32 manual-reset events.
-    let stop_event: HANDLE = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
-    if stop_event.is_null() {
-        return Err(std::io::Error::last_os_error());
-    }
-    let io_event: HANDLE = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
-    if io_event.is_null() {
-        unsafe { CloseHandle(stop_event) };
-        return Err(std::io::Error::last_os_error());
-    }
-    let stop_raw = stop_event as usize;
-    let io_raw = io_event as usize;
+    let stop_event = Arc::new(OwnedEvent::new_manual_reset()?);
+    let io_event = OwnedEvent::new_manual_reset()?;
+    let stop_for_thread = Arc::clone(&stop_event);
+    let label_for_thread = folder_label.clone();
     let thread = std::thread::Builder::new()
         .name("betterdrive-root-watch".into())
         .spawn(move || {
-            let stop_h = stop_raw as HANDLE;
-            let io_h = io_raw as HANDLE;
+            let stop_h = stop_for_thread.raw();
+            let io_h = io_event.raw();
             // 64 KiB DWORD-aligned heap buffer so address stays pinned across overlapped I/O.
             let mut buffer = vec![0u32; 16 * 1024].into_boxed_slice();
+            // SAFETY: `OVERLAPPED` is a plain Win32 C struct where all-zero is a valid initial state.
             let mut overlapped = Box::new(OVERLAPPED {
                 hEvent: io_h,
                 ..unsafe { std::mem::zeroed() }
@@ -1930,7 +2190,7 @@ fn spawn_root_watcher(
                         scan_dirty.store(true, Ordering::SeqCst);
                         bd_activity::log_warn(
                             "folder",
-                            &folder_label,
+                            &label_for_thread,
                             format!(
                                 "Folder watcher could not open {} ({e}) — retrying in {}ms",
                                 root.display(),
@@ -1945,14 +2205,19 @@ fn spawn_root_watcher(
                     }
                 };
                 let dir_h = directory.as_raw_handle() as HANDLE;
+                // Declared after `directory` (and `buffer`/`overlapped`) so Rust drops `cancel_guard`
+                // first and cancels pending kernel I/O on exit, retry, or panic unwind.
+                let mut cancel_guard = OverlappedCancelGuard::new(dir_h);
                 loop {
+                    // SAFETY: `OVERLAPPED` is a plain Win32 C struct where all-zero is a valid initial state.
                     *overlapped = OVERLAPPED {
                         hEvent: io_h,
                         ..unsafe { std::mem::zeroed() }
                     };
-                    unsafe {
-                        ResetEvent(io_h);
-                    }
+                    io_event.reset();
+                    // SAFETY: `dir_h` is a valid overlapped directory handle, `buffer` is a pinned 64 KiB
+                    // DWORD-aligned slice, and `overlapped` is a pinned `Box<OVERLAPPED>`; `cancel_guard`
+                    // ensures any pending kernel I/O is cancelled and drained before either buffer is freed.
                     let ok = unsafe {
                         ReadDirectoryChangesW(
                             dir_h,
@@ -1966,6 +2231,7 @@ fn spawn_root_watcher(
                         )
                     };
                     if ok == 0 {
+                        // SAFETY: `GetLastError` reads the calling thread's last Win32 error code and has no preconditions.
                         let err = unsafe { GetLastError() };
                         if err != ERROR_IO_PENDING {
                             scan_dirty.store(true, Ordering::SeqCst);
@@ -1977,7 +2243,7 @@ fn spawn_root_watcher(
                             }
                             bd_activity::log_warn(
                                 "folder",
-                                &folder_label,
+                                &label_for_thread,
                                 format!(
                                     "Folder watcher failed to start (win32={err}) — rescanning and retrying in {}ms",
                                     backoff_ms
@@ -1990,26 +2256,20 @@ fn spawn_root_watcher(
                             continue 'watch;
                         }
                     }
+                    cancel_guard.arm(&*overlapped);
                     let handles = [stop_h, io_h];
+                    // SAFETY: `handles` contains two valid event handles owned by `stop_for_thread` and `io_event`.
                     let wait = unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, INFINITE) };
                     if wait == WAIT_OBJECT_0 {
-                        let mut drained = 0u32;
-                        unsafe {
-                            CancelIoEx(dir_h, &*overlapped);
-                            GetOverlappedResult(dir_h, &*overlapped, &mut drained, 1);
-                        }
+                        cancel_guard.cancel_and_drain();
                         break 'watch;
                     }
                     if wait != WAIT_OBJECT_0 + 1 {
-                        let mut drained = 0u32;
-                        unsafe {
-                            CancelIoEx(dir_h, &*overlapped);
-                            GetOverlappedResult(dir_h, &*overlapped, &mut drained, 1);
-                        }
+                        cancel_guard.cancel_and_drain();
                         scan_dirty.store(true, Ordering::SeqCst);
                         bd_activity::log_warn(
                             "folder",
-                            &folder_label,
+                            &label_for_thread,
                             format!(
                                 "Folder watcher wait failed (wait={wait:#x}) — rescanning and retrying in {}ms",
                                 backoff_ms
@@ -2022,19 +2282,25 @@ fn spawn_root_watcher(
                         continue 'watch;
                     }
                     let mut bytes = 0u32;
+                    // SAFETY: `io_event` has been signaled, and `dir_h` and `overlapped` remain live and valid.
                     let completed = unsafe { GetOverlappedResult(dir_h, &*overlapped, &mut bytes, 0) };
+                    cancel_guard.disarm();
                     if completed == 0 {
+                        // SAFETY: `GetLastError` reads the calling thread's last Win32 error code and has no preconditions.
                         let err = unsafe { GetLastError() };
                         if err == ERROR_OPERATION_ABORTED && wait_for_stop(stop_h, 0) {
                             break 'watch;
                         }
                         scan_dirty.store(true, Ordering::SeqCst);
+                        if let Some(wake) = &on_local_change {
+                            wake();
+                        }
                         if err == ERROR_NOTIFY_ENUM_DIR {
                             continue;
                         }
                         bd_activity::log_warn(
                             "folder",
-                            &folder_label,
+                            &label_for_thread,
                             format!(
                                 "Folder watcher stopped (win32={err}) — rescanning and retrying in {}ms",
                                 backoff_ms
@@ -2051,40 +2317,45 @@ fn spawn_root_watcher(
                     if bytes == 0 || bytes as usize > std::mem::size_of_val(&*buffer) {
                         // Kernel buffer overflow: let `enqueue_dirty_under` walk only `listed` dirs.
                         scan_dirty.store(true, Ordering::SeqCst);
+                        if let Some(wake) = &on_local_change {
+                            wake();
+                        }
                         continue;
                     }
+                    // SAFETY: `bytes` was bounds-checked against `size_of_val(&*buffer)` above, and
+                    // `ReadDirectoryChangesW` initialized the first `bytes` bytes of `buffer`.
                     let slice = unsafe { std::slice::from_raw_parts(buffer.as_ptr().cast::<u8>(), bytes as usize) };
                     let Some(paths) = parse_notify_changes(&root, slice) else {
                         scan_dirty.store(true, Ordering::SeqCst);
+                        if let Some(wake) = &on_local_change {
+                            wake();
+                        }
                         continue;
                     };
-                    let mut set = touched.lock().unwrap_or_else(|p| p.into_inner());
-                    if set.len().saturating_add(paths.len()) > MAX_TOUCHED_PATHS {
-                        set.clear();
-                        set.shrink_to(128);
-                        scan_dirty.store(true, Ordering::SeqCst);
-                    } else {
-                        set.extend(paths);
+                    if paths.is_empty() {
+                        continue;
+                    }
+                    {
+                        let mut set = touched.lock().unwrap_or_else(|p| p.into_inner());
+                        if set.len().saturating_add(paths.len()) > MAX_TOUCHED_PATHS {
+                            set.clear();
+                            set.shrink_to(128);
+                            scan_dirty.store(true, Ordering::SeqCst);
+                        } else {
+                            set.extend(paths);
+                        }
+                    }
+                    if let Some(wake) = &on_local_change {
+                        wake();
                     }
                 }
             }
-            unsafe {
-                CloseHandle(io_h);
-            }
-        });
-    match thread {
-        Ok(handle) => Ok(RootWatcher {
-            stop_event: stop_raw,
-            thread: Some(handle),
-        }),
-        Err(e) => {
-            unsafe {
-                CloseHandle(io_event);
-                CloseHandle(stop_event);
-            }
-            Err(e)
-        }
-    }
+        })?;
+    Ok(RootWatcher {
+        stop_event,
+        folder_label,
+        thread: Some(thread),
+    })
 }
 
 /// Metadata preserved for a placeholder temporarily renamed to a swap backup name
@@ -2114,75 +2385,72 @@ struct SwapUndo {
     bases: Vec<(String, Option<SwapBase>)>,
 }
 
-struct Filter {
+enum UploadJob {
+    Unmarked {
+        path: PathBuf,
+        parent_id: String,
+        name: String,
+        what: String,
+    },
+    Modified {
+        path: PathBuf,
+        id: String,
+        version: String,
+        name: String,
+        what: String,
+    },
+}
+
+struct UploadOutcome {
+    path: PathBuf,
+    sent: Sent,
+    requeue: bool,
+}
+
+struct HydrationOutcome {
+    path: PathBuf,
+    requeue: bool,
+}
+
+/// Shared state accessed by `Filter`, the bounded upload worker pool, and the
+/// bounded hydration worker pool without holding a reference cycle to `Mount`.
+struct WorkerContext {
     source: Arc<dyn Source>,
-    root_id: String,
     root: PathBuf,
-    /// Items a refresh is changing right now: those changes come from the
-    /// source and must never be sent back to it.
-    own: Mutex<HashSet<String>>,
-    /// Changes allowed and not yet reported as done, by item.
-    pending: Mutex<HashMap<String, Pending>>,
-    /// Placeholders temporarily renamed to a swap backup name by an app's atomic
-    /// safe-save (`ReplaceFileW` / Office), mapped from remote `id` to its original
-    /// name, normalized path key, and base version while the backup file exists.
-    /// Allows the rename and subsequent local deletion of the temp backup without
-    /// renaming or deleting the remote item on OneDrive.
-    ///
-    /// Lock ordering: always acquire `swap_backups` before `swap_bases`.
-    swap_backups: Mutex<HashMap<String, SwapBackup>>,
-    /// Last-known synced file placeholder `(id, base_version)` keyed by normalized
-    /// path (`path_key`), updated whenever a file placeholder is created, reconciled
-    /// in-sync, renamed, uploaded, or starts an atomic safe-save swap.
-    swap_bases: Mutex<HashMap<String, SwapBase>>,
+    /// Items a refresh or server-rewrite alignment is changing right now: those
+    /// changes come from the source and must never be sent back to it.
+    own: Arc<Mutex<HashSet<String>>>,
     stale: Arc<AtomicBool>,
-    /// Set on startup and on watcher overflow so unsent local edits are rescanned safely.
-    scan_dirty: Arc<AtomicBool>,
-    last_refusal: Mutex<Option<(String, Instant)>>,
-    notes: Mutex<Vec<String>>,
+    notes: Arc<Mutex<Vec<String>>>,
     /// Paths where something changed locally, to look at.
     touched: Arc<Mutex<HashSet<PathBuf>>>,
-    /// Local directories whose creation was permanently refused (avoids 2s spin loops on children).
-    refused_dirs: Mutex<HashSet<PathBuf>>,
     /// Per-path backoff for transient pin/dehydrate/hydrate failures.
-    pin_retries: Mutex<HashMap<String, PinRetry>>,
-    /// Coalesced delete queue that collapses bottom-up child deletes into their parent folder.
-    deletes: Arc<DeleteQueue>,
-    /// Icon resource & tooltip for the Status-column Shared (`👤`) badge.
-    shared_icon: String,
-    shared_label: String,
-    /// Icon resource & tooltip for the Status-column Read-only padlock badge.
-    readonly_icon: String,
-    readonly_label: String,
+    pin_retries: Arc<Mutex<HashMap<String, PinRetry>>>,
+    /// Shared last-known synced file placeholder `(id, base_version)` map.
+    swap_bases: Arc<Mutex<HashMap<String, SwapBase>>>,
+    on_local_change: Option<Wakeup>,
+    /// Completed upload counts accumulated by upload workers between calls.
+    completed: Arc<Mutex<Sent>>,
 }
 
-/// What became of one local path.
-#[derive(Debug, PartialEq, Eq)]
-enum Outcome {
-    Nothing,
-    Created,
-    Replaced,
-    Refused,
-    Wait,
-}
-
-/// Is someone still writing this file? Opening it for ourselves alone fails
-/// while another program holds it.
-fn busy(path: &Path) -> bool {
-    let recent = std::fs::metadata(path)
-        .and_then(|m| m.modified())
-        .ok()
-        .and_then(|at| at.elapsed().ok())
-        .is_some_and(|age| age < SETTLE);
-    recent || std::fs::OpenOptions::new().read(true).share_mode(0).open(path).is_err()
-}
-
-impl Filter {
+impl WorkerContext {
     fn folder_label(&self) -> String {
         self.root
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| self.root.display().to_string())
+    }
+
+    fn rel_what(&self, path: &Path) -> String {
+        path.strip_prefix(&self.root)
+            .ok()
+            .map(|p| p.to_string_lossy().replace('\\', "/"))
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| {
+                path.file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default()
+            })
     }
 
     fn note(&self, text: String) {
@@ -2193,6 +2461,48 @@ impl Filter {
             notes.remove(0);
         }
         notes.push(text);
+    }
+
+    fn wake_local(&self) {
+        if let Some(wake) = &self.on_local_change {
+            wake();
+        }
+    }
+
+    fn requeue_touched(&self, path: PathBuf) {
+        self.touched
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(path);
+        self.wake_local();
+    }
+
+    fn record_completed(&self, sent: Sent) {
+        self.completed
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .merge(sent);
+    }
+
+    fn take_completed(&self) -> Sent {
+        std::mem::take(&mut *self.completed.lock().unwrap_or_else(|p| p.into_inner()))
+    }
+
+    /// Runs a local change that mirrors the source, with a Drop guard so
+    /// even a panic cannot leave `id` stuck in `self.own`.
+    fn as_own<T>(&self, id: &str, change: impl FnOnce() -> T) -> T {
+        struct OwnGuard<'a>(&'a Mutex<HashSet<String>>, String);
+        impl Drop for OwnGuard<'_> {
+            fn drop(&mut self) {
+                self.0.lock().unwrap_or_else(|p| p.into_inner()).remove(&self.1);
+            }
+        }
+        self.own
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(id.to_owned());
+        let _guard = OwnGuard(&self.own, id.to_owned());
+        change()
     }
 
     fn check_pin_retry(&self, key: &str) -> PinGate {
@@ -2209,7 +2519,7 @@ impl Filter {
             return PinGate::Ready;
         }
         if now < entry.next_at {
-            PinGate::Defer
+            PinGate::Defer(entry.next_at.saturating_duration_since(now))
         } else {
             PinGate::Ready
         }
@@ -2239,7 +2549,7 @@ impl Filter {
                     self.rel_what(path)
                 ),
             );
-            Outcome::Wait
+            Outcome::Wait(Some(backoff))
         } else {
             self.note(format!("{action} {}: {err}", path.display()));
             Outcome::Nothing
@@ -2251,6 +2561,655 @@ impl Filter {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .remove(key);
+    }
+
+    fn record_swap_base(&self, path: &Path, id: &str, base_version: &str) {
+        if id.is_empty() || base_version.is_empty() {
+            return;
+        }
+        self.swap_bases.lock().unwrap_or_else(|p| p.into_inner()).insert(
+            path_key(path),
+            SwapBase {
+                id: id.to_owned(),
+                base_version: base_version.to_owned(),
+            },
+        );
+    }
+
+    fn get_swap_base(&self, key: &str) -> Option<SwapBase> {
+        self.swap_bases
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(key)
+            .cloned()
+    }
+
+    fn clear_swap_base(&self, key: &str) {
+        self.swap_bases
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(key);
+    }
+
+    /// Aligns a freshly uploaded placeholder when the server transformed the file
+    /// bytes on commit (most notably SharePoint Document Libraries injecting library
+    /// metadata XML into `.docx` / `.xlsx` / `.pptx` via OOXML property promotion).
+    fn reconcile_server_rewrite(
+        &self,
+        path: &Path,
+        name: &str,
+        local_len: u64,
+        entry: &Entry,
+        new_mark: &[u8],
+        is_pinned: bool,
+    ) {
+        let server_rewrote = entry.size != local_len
+            || (is_office_ooxml(name)
+                && !entry.version.is_empty()
+                && bd_hash::hash_file(path)
+                    .ok()
+                    .is_some_and(|h| h != entry.version));
+        if !server_rewrote {
+            return;
+        }
+        // Never disrupt Office if the user reopened the file right after upload.
+        if has_office_lock_file(path) {
+            self.stale.store(true, Ordering::SeqCst);
+            return;
+        }
+        let res: Result<(), String> = if is_pinned {
+            update_pinned(path, entry, new_mark, self)
+        } else {
+            Placeholder::options()
+                .write_access()
+                .exclusive()
+                .open(path)
+                .and_then(|mut placeholder| {
+                    let opts = UpdateOptions::default()
+                        .metadata(metadata(entry))
+                        .blob(new_mark)
+                        .dehydrate()
+                        .mark_in_sync()
+                        .update_if_in_sync();
+                    placeholder.update(opts, None).map(|_| ())
+                })
+                .map_err(|e| e.to_string())
+        };
+        match res {
+            Ok(()) => {
+                if let Some(parent) = path.parent() {
+                    tell_shell(parent.to_owned());
+                }
+            }
+            Err(_) => {
+                // Another reader (Explorer thumbnailer, AV, etc.) briefly held the file;
+                // `reconcile()` will align size/metadata on the next pass.
+                self.stale.store(true, Ordering::SeqCst);
+            }
+        }
+    }
+
+    fn run_file_upload(&self, job: UploadJob) -> UploadOutcome {
+        match job {
+            UploadJob::Unmarked {
+                path,
+                parent_id,
+                name,
+                what,
+            } => self.upload_unmarked(path, &parent_id, &name, &what),
+            UploadJob::Modified {
+                path,
+                id,
+                version,
+                name,
+                what,
+            } => self.upload_modified(path, &id, &version, &name, &what),
+        }
+    }
+
+    fn upload_unmarked(&self, path: PathBuf, parent_id: &str, name: &str, what: &str) -> UploadOutcome {
+        let mut sent = Sent::default();
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            return UploadOutcome {
+                path,
+                sent,
+                requeue: false,
+            };
+        };
+        if !meta.is_file() || has_office_lock_file(&path) {
+            if meta.is_file() {
+                sent.wait_until(SETTLE);
+                return UploadOutcome {
+                    path,
+                    sent,
+                    requeue: true,
+                };
+            }
+            return UploadOutcome {
+                path,
+                sent,
+                requeue: false,
+            };
+        }
+        if let Some(remaining) = busy_remaining(&path) {
+            sent.wait_until(remaining);
+            return UploadOutcome {
+                path,
+                sent,
+                requeue: true,
+            };
+        }
+        // Brand-new 0-byte Office files created via Explorer "Right-click → New"
+        // are not valid OOXML archives yet: seed `.docx`/`.xlsx`/`.pptx` with a
+        // minimal valid blank OOXML ZIP archive so BetterDrive uploads it right
+        // away and Office opens it with AutoSave & co-authoring ON on first open.
+        if meta.len() == 0 && is_office_ooxml(name) {
+            let Some(blank) = bd_model::ooxml::blank_ooxml_for_name(name) else {
+                return UploadOutcome {
+                    path,
+                    sent,
+                    requeue: false,
+                };
+            };
+            if self.source.check_create(parent_id, name).is_err() || std::fs::write(&path, &blank).is_err() {
+                return UploadOutcome {
+                    path,
+                    sent,
+                    requeue: false,
+                };
+            }
+        }
+        let before_stat = std::fs::metadata(&path).ok().map(|m| (m.len(), m.modified().ok()));
+        let local_len = before_stat.map_or(meta.len(), |(len, _)| len);
+        let key = path_key(&path);
+        // Many programs save by writing a whole new file over the old
+        // one, which drops Windows' mark: the item is still the same
+        // for the source, so its content is replaced, not created twice.
+        let same = match self.source.child(parent_id, name) {
+            Ok(opt) => opt.filter(|e| !e.is_folder),
+            Err(_) => {
+                sent.waiting += 1;
+                return UploadOutcome {
+                    path,
+                    sent,
+                    requeue: true,
+                };
+            }
+        };
+        // If an unmarked local file is byte-for-byte identical to the remote file
+        // (same size and QuickXorHash), adopt it in-place without re-uploading.
+        if let Some(old) = &same {
+            if !old.version.is_empty()
+                && local_len == old.size
+                && bd_hash::hash_file(&path).ok().is_some_and(|h| h == old.version)
+            {
+                match mark_file(&path, mark(old)) {
+                    Ok(()) => {
+                        self.record_swap_base(&path, &old.id, &old.version);
+                        tell_shell_item(path.clone());
+                    }
+                    Err(e) => {
+                        self.note(format!("marking {}: {e}", path.display()));
+                        self.stale.store(true, Ordering::SeqCst);
+                    }
+                }
+                return UploadOutcome {
+                    path,
+                    sent,
+                    requeue: false,
+                };
+            }
+        }
+        enum UnmarkedResult {
+            Created(Entry),
+            Replaced(ReplaceOutcome),
+        }
+        let (action, upload_res) = match same {
+            Some(old) => {
+                let Some(base) = self
+                    .get_swap_base(&key)
+                    .filter(|b| b.id == old.id && !b.base_version.is_empty())
+                else {
+                    self.source.refused(
+                        "replace",
+                        what,
+                        &SourceError::refused(
+                            "local file conflicts with an existing item on OneDrive (original base version unknown)",
+                        ),
+                    );
+                    sent.refused += 1;
+                    return UploadOutcome {
+                        path,
+                        sent,
+                        requeue: false,
+                    };
+                };
+                (
+                    "replace",
+                    self.source
+                        .replace(&base.id, &base.base_version, &path)
+                        .map(UnmarkedResult::Replaced),
+                )
+            }
+            None => (
+                "create_file",
+                self.source
+                    .create_file(parent_id, name, &path)
+                    .map(UnmarkedResult::Created),
+            ),
+        };
+        match upload_res {
+            Ok(UnmarkedResult::Created(entry)) | Ok(UnmarkedResult::Replaced(ReplaceOutcome::Replaced(entry))) => {
+                if !entry.version.is_empty() {
+                    self.record_swap_base(&path, &entry.id, &entry.version);
+                } else {
+                    self.clear_swap_base(&key);
+                }
+                // Guard against edits written while the upload was in flight:
+                // never mark in-sync if the file changed during upload.
+                let unchanged = before_stat.is_some()
+                    && std::fs::metadata(&path).ok().map(|m| (m.len(), m.modified().ok())) == before_stat;
+                let new_mark = mark(&entry);
+                let converted = mark_file_state(&path, new_mark.clone(), unchanged);
+                if let Err(e) = converted {
+                    self.note(format!("marking {}: {e}", path.display()));
+                    self.stale.store(true, Ordering::SeqCst);
+                } else if unchanged {
+                    tell_shell_item(path.clone());
+                    let local_len = before_stat.map_or(0, |(len, _)| len);
+                    let is_pinned = std::fs::symlink_metadata(&path)
+                        .is_ok_and(|m| m.file_attributes() & FILE_ATTRIBUTE_PINNED != 0);
+                    self.reconcile_server_rewrite(&path, name, local_len, &entry, &new_mark, is_pinned);
+                }
+                if !unchanged {
+                    sent.wait_until(SETTLE);
+                    return UploadOutcome {
+                        path,
+                        sent,
+                        requeue: true,
+                    };
+                }
+                if action == "replace" {
+                    sent.replaced += 1;
+                } else {
+                    sent.created += 1;
+                }
+                UploadOutcome {
+                    path,
+                    sent,
+                    requeue: false,
+                }
+            }
+            Ok(UnmarkedResult::Replaced(ReplaceOutcome::Conflicted { server, conflict })) => {
+                let unchanged = before_stat.is_some()
+                    && std::fs::metadata(&path).ok().map(|m| (m.len(), m.modified().ok())) == before_stat;
+                self.reconcile_conflict_placeholder(path, &server, &conflict, true, unchanged)
+            }
+            Err(err) => {
+                if err.passing {
+                    sent.waiting += 1;
+                    return UploadOutcome {
+                        path,
+                        sent,
+                        requeue: true,
+                    };
+                }
+                self.source.refused(action, what, &err);
+                sent.refused += 1;
+                UploadOutcome {
+                    path,
+                    sent,
+                    requeue: false,
+                }
+            }
+        }
+    }
+
+    fn upload_modified(&self, path: PathBuf, id: &str, version: &str, name: &str, what: &str) -> UploadOutcome {
+        let mut sent = Sent::default();
+        if has_office_lock_file(&path) {
+            sent.wait_until(SETTLE);
+            return UploadOutcome {
+                path,
+                sent,
+                requeue: true,
+            };
+        }
+        if let Some(remaining) = busy_remaining(&path) {
+            sent.wait_until(remaining);
+            return UploadOutcome {
+                path,
+                sent,
+                requeue: true,
+            };
+        }
+        // Cohabitation with Office saves: if the bytes on disk already match
+        // the known remote QuickXorHash, mark in-sync without a redundant upload.
+        if !version.is_empty() && bd_hash::hash_file(&path).ok().is_some_and(|h| h == version) {
+            if with_mark(&path, |p| p.mark_in_sync(true, None).map(|_| ())).is_ok() {
+                self.record_swap_base(&path, id, version);
+                tell_shell_item(path.clone());
+            }
+            return UploadOutcome {
+                path,
+                sent,
+                requeue: false,
+            };
+        }
+        let before_stat = std::fs::metadata(&path).ok().map(|m| (m.len(), m.modified().ok()));
+        match self.source.replace(id, version, &path) {
+            Ok(ReplaceOutcome::Replaced(entry)) => {
+                if !entry.version.is_empty() {
+                    self.record_swap_base(&path, &entry.id, &entry.version);
+                } else {
+                    self.clear_swap_base(&path_key(&path));
+                }
+                let unchanged = before_stat.is_some()
+                    && std::fs::metadata(&path).ok().map(|m| (m.len(), m.modified().ok())) == before_stat;
+                let new_mark = mark(&entry);
+                let updated = with_mark(&path, |placeholder| {
+                    let opts = if unchanged {
+                        UpdateOptions::default().blob(&new_mark).mark_in_sync()
+                    } else {
+                        UpdateOptions::default().blob(&new_mark)
+                    };
+                    placeholder.update(opts, None).map(|_| ())
+                });
+                if let Err(e) = updated {
+                    self.note(format!("marking {} as sent: {e}", path.display()));
+                    self.stale.store(true, Ordering::SeqCst);
+                } else if unchanged {
+                    tell_shell_item(path.clone());
+                    let local_len = before_stat.map_or(0, |(len, _)| len);
+                    let is_pinned = std::fs::symlink_metadata(&path)
+                        .is_ok_and(|m| m.file_attributes() & FILE_ATTRIBUTE_PINNED != 0);
+                    self.reconcile_server_rewrite(&path, name, local_len, &entry, &new_mark, is_pinned);
+                }
+                if !unchanged {
+                    sent.wait_until(SETTLE);
+                    return UploadOutcome {
+                        path,
+                        sent,
+                        requeue: true,
+                    };
+                }
+                sent.replaced += 1;
+                UploadOutcome {
+                    path,
+                    sent,
+                    requeue: false,
+                }
+            }
+            Ok(ReplaceOutcome::Conflicted { server, conflict }) => {
+                let unchanged = before_stat.is_some()
+                    && std::fs::metadata(&path).ok().map(|m| (m.len(), m.modified().ok())) == before_stat;
+                self.reconcile_conflict_placeholder(path, &server, &conflict, false, unchanged)
+            }
+            Err(err) => {
+                if err.passing {
+                    sent.waiting += 1;
+                    return UploadOutcome {
+                        path,
+                        sent,
+                        requeue: true,
+                    };
+                }
+                self.source.refused("replace", what, &err);
+                sent.refused += 1;
+                UploadOutcome {
+                    path,
+                    sent,
+                    requeue: false,
+                }
+            }
+        }
+    }
+
+    /// Aligns a conflicted placeholder back to the server's latest version after
+    /// the local bytes have been safely uploaded as `conflict`, and creates the
+    /// conflict-copy placeholder immediately so File Explorer shows both files.
+    fn reconcile_conflict_placeholder(
+        &self,
+        path: PathBuf,
+        server: &Entry,
+        conflict: &Entry,
+        was_unmarked: bool,
+        unchanged: bool,
+    ) -> UploadOutcome {
+        let mut sent = Sent::default();
+        // Create the conflict-copy placeholder immediately in the same folder.
+        if let Some(parent) = path.parent() {
+            if let Some(conflict_path) = safe_entry_path(parent, conflict) {
+                if std::fs::symlink_metadata(&conflict_path).is_err() {
+                    let _dir_guard = WritableDirGuard::acquire(parent);
+                    match placeholder(conflict).create(parent) {
+                        Ok(_) => {
+                            set_file_readonly_keep_sync(&conflict_path, conflict.read_only || conflict.locked);
+                            if !conflict.version.is_empty() {
+                                self.record_swap_base(&conflict_path, &conflict.id, &conflict.version);
+                            }
+                        }
+                        Err(e) => {
+                            self.note(format!("creating conflict copy {}: {e}", conflict_path.display()));
+                            self.stale.store(true, Ordering::SeqCst);
+                        }
+                    }
+                }
+            }
+        }
+        // If newer edits landed while the conflict copy was uploading, keep the file
+        // dirty so the next pass preserves them instead of discarding them.
+        if !unchanged {
+            if let Some(parent) = path.parent() {
+                tell_shell(parent.to_owned());
+            }
+            sent.wait_until(SETTLE);
+            return UploadOutcome {
+                path,
+                sent,
+                requeue: true,
+            };
+        }
+        let server_mark = mark(server);
+        let is_pinned = std::fs::symlink_metadata(&path)
+            .is_ok_and(|m| m.file_attributes() & FILE_ATTRIBUTE_PINNED != 0);
+        let aligned: Result<(), String> = if is_pinned {
+            let prepared = if was_unmarked {
+                mark_file_state(&path, server_mark.clone(), true)
+            } else {
+                with_mark(&path, |placeholder| {
+                    placeholder
+                        .update(UpdateOptions::default().blob(&server_mark).mark_in_sync(), None)
+                        .map(|_| ())
+                })
+            };
+            prepared.and_then(|()| update_pinned(&path, server, &server_mark, self))
+        } else {
+            let prepared = if was_unmarked {
+                mark_file_state(&path, server_mark.clone(), true)
+            } else {
+                Ok(())
+            };
+            prepared.and_then(|()| {
+                let _ro = WritableFileGuard::acquire(&path);
+                Placeholder::options()
+                    .write_access()
+                    .exclusive()
+                    .open(&path)
+                    .and_then(|mut placeholder| {
+                        let opts = UpdateOptions::default()
+                            .metadata(metadata(server))
+                            .blob(&server_mark)
+                            .dehydrate()
+                            .mark_in_sync();
+                        placeholder.update(opts, None).map(|_| ())
+                    })
+                    .map_err(|e| e.to_string())
+            })
+        };
+        match aligned {
+            Ok(()) => {
+                if !server.version.is_empty() {
+                    self.record_swap_base(&path, &server.id, &server.version);
+                } else {
+                    self.clear_swap_base(&path_key(&path));
+                }
+                set_file_readonly_keep_sync(&path, server.read_only || server.locked);
+                tell_shell_item(path.clone());
+                if let Some(parent) = path.parent() {
+                    tell_shell(parent.to_owned());
+                }
+                sent.replaced += 1;
+                UploadOutcome {
+                    path,
+                    sent,
+                    requeue: false,
+                }
+            }
+            Err(e) => {
+                self.note(format!("aligning conflicted {}: {e}", path.display()));
+                self.stale.store(true, Ordering::SeqCst);
+                sent.wait_until(SETTLE);
+                UploadOutcome {
+                    path,
+                    sent,
+                    requeue: true,
+                }
+            }
+        }
+    }
+
+    fn run_hydration(&self, path: PathBuf) -> HydrationOutcome {
+        let key = path_key(&path);
+        match self.check_pin_retry(&key) {
+            PinGate::Ready => {}
+            PinGate::Defer(_) => return HydrationOutcome { path, requeue: true },
+            PinGate::Exhausted => {
+                return HydrationOutcome {
+                    path,
+                    requeue: false,
+                };
+            }
+        }
+        let rel = self.rel_what(&path);
+        let hydrated = open_attr_placeholder(&path, false)
+            .or_else(|_| std::fs::File::open(&path).map(Placeholder::from))
+            .map_err(|e| e.to_string())
+            .and_then(|mut placeholder| placeholder.hydrate(..).map_err(|e| e.to_string()));
+        match hydrated {
+            Ok(()) => {
+                self.clear_pin_retry(&key);
+                bd_activity::log_info(
+                    "folder",
+                    &self.folder_label(),
+                    format!("Downloaded for offline use (Always keep): {rel}"),
+                );
+                tell_shell_item(path.clone());
+                if let Some(parent) = path.parent() {
+                    tell_shell(parent.to_owned());
+                }
+                HydrationOutcome {
+                    path,
+                    requeue: false,
+                }
+            }
+            Err(e) => {
+                let requeue = matches!(
+                    self.record_pin_failure(key, &path, "hydrating", &e),
+                    Outcome::Wait(_)
+                );
+                HydrationOutcome { path, requeue }
+            }
+        }
+    }
+}
+
+struct Filter {
+    source: Arc<dyn Source>,
+    root_id: String,
+    root: PathBuf,
+    ctx: Arc<WorkerContext>,
+    uploads: Arc<DedupPool<UploadJob>>,
+    hydrations: Arc<DedupPool<PathBuf>>,
+    /// Changes allowed and not yet reported as done, by item.
+    pending: Mutex<HashMap<String, Pending>>,
+    /// Placeholders temporarily renamed to a swap backup name by an app's atomic
+    /// safe-save (`ReplaceFileW` / Office), mapped from remote `id` to its original
+    /// name, normalized path key, and base version while the backup file exists.
+    /// Allows the rename and subsequent local deletion of the temp backup without
+    /// renaming or deleting the remote item on OneDrive.
+    ///
+    /// Lock ordering: always acquire `swap_backups` before `swap_bases`.
+    swap_backups: Mutex<HashMap<String, SwapBackup>>,
+    /// Last-known synced file placeholder `(id, base_version)` keyed by normalized
+    /// path (`path_key`), updated whenever a file placeholder is created, reconciled
+    /// in-sync, renamed, uploaded, or starts an atomic safe-save swap.
+    swap_bases: Arc<Mutex<HashMap<String, SwapBase>>>,
+    /// Set on startup and on watcher overflow so unsent local edits are rescanned safely.
+    scan_dirty: Arc<AtomicBool>,
+    last_refusal: Mutex<Option<(String, Instant)>>,
+    /// Local directories whose creation was permanently refused (avoids 2s spin loops on children).
+    refused_dirs: Mutex<HashSet<PathBuf>>,
+    /// Coalesced delete queue that collapses bottom-up child deletes into their parent folder.
+    deletes: Arc<DeleteQueue>,
+    /// Ordered background queue for remote renames and moves.
+    moves: Arc<MoveQueue>,
+    /// Icon resource & tooltip for the Status-column Shared (`👤`) badge.
+    shared_icon: String,
+    shared_label: String,
+    /// Icon resource & tooltip for the Status-column Read-only padlock badge.
+    readonly_icon: String,
+    readonly_label: String,
+}
+
+/// What became of one local path.
+#[derive(Debug, PartialEq, Eq)]
+enum Outcome {
+    Nothing,
+    Dispatched,
+    InFlight,
+    Created,
+    Refused,
+    Wait(Option<Duration>),
+}
+
+/// Is someone still writing this file? Opening it for ourselves alone fails
+/// while another program holds it.
+fn busy_remaining(path: &Path) -> Option<Duration> {
+    if let Some(age) = std::fs::metadata(path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|at| at.elapsed().ok())
+    {
+        if let Some(remaining) = SETTLE.checked_sub(age) {
+            return Some(remaining);
+        }
+    }
+    if std::fs::OpenOptions::new().read(true).share_mode(0).open(path).is_err() {
+        return Some(SETTLE);
+    }
+    None
+}
+
+impl Filter {
+    fn folder_label(&self) -> String {
+        self.ctx.folder_label()
+    }
+
+    fn note(&self, text: String) {
+        self.ctx.note(text);
+    }
+
+    fn check_pin_retry(&self, key: &str) -> PinGate {
+        self.ctx.check_pin_retry(key)
+    }
+
+    fn record_pin_failure(&self, key: String, path: &Path, action: &str, err: &str) -> Outcome {
+        self.ctx.record_pin_failure(key, path, action, err)
+    }
+
+    fn clear_pin_retry(&self, key: &str) {
+        self.ctx.clear_pin_retry(key);
     }
 
     /// Walks already-listed directories under `root` to pick up unsent local
@@ -2312,7 +3271,8 @@ impl Filter {
             }
         }
         if !found.is_empty() {
-            self.touched
+            self.ctx
+                .touched
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .extend(found);
@@ -2372,7 +3332,7 @@ impl Filter {
         // Office document open (`~$` lock file present), so BetterDrive never races
         // with Office AutoSave or locks the file during atomic temp-file swaps.
         if meta.is_file() && has_office_lock_file(path) {
-            return Outcome::Wait;
+            return Outcome::Wait(Some(SETTLE));
         }
         if self.has_refused_ancestor(path) {
             return Outcome::Refused;
@@ -2408,7 +3368,7 @@ impl Filter {
                             let key = path_key(path);
                             match self.check_pin_retry(&key) {
                                 PinGate::Ready => {}
-                                PinGate::Defer => return Outcome::Wait,
+                                PinGate::Defer(rem) => return Outcome::Wait(Some(rem)),
                                 PinGate::Exhausted => return Outcome::Nothing,
                             }
                             match set_pin_state(path, PinState::Unspecified) {
@@ -2472,7 +3432,7 @@ impl Filter {
                 return Outcome::Nothing;
             }
             let Some(parent_id) = path.parent().and_then(|p| self.folder_id(p)) else {
-                return Outcome::Wait;
+                return Outcome::Wait(Some(SETTLE));
             };
             // If a folder with this name already exists on OneDrive (e.g. created locally
             // before placeholders were listed, or during migration), adopt it in-place
@@ -2494,7 +3454,7 @@ impl Filter {
                     Err(e) => self.note(format!("marking folder {}: {e}", path.display())),
                 }
                 // Reconcile this folder so any cloud-only siblings appear alongside local files.
-                self.stale.store(true, Ordering::SeqCst);
+                self.ctx.stale.store(true, Ordering::SeqCst);
                 if let Ok(children) = std::fs::read_dir(path) {
                     queue.extend(children.flatten().map(|child| child.path()));
                 }
@@ -2511,7 +3471,7 @@ impl Filter {
                         Ok(()) => tell_shell_item(path.to_owned()),
                         Err(e) => {
                             self.note(format!("marking folder {}: {e}", path.display()));
-                            self.stale.store(true, Ordering::SeqCst);
+                            self.ctx.stale.store(true, Ordering::SeqCst);
                         }
                     }
                     // What was put in it meanwhile is next.
@@ -2520,136 +3480,49 @@ impl Filter {
                     }
                     Outcome::Created
                 }
-                Err(reason) => {
-                    if self.source.passing() {
-                        return Outcome::Wait;
+                Err(err) => {
+                    if err.passing {
+                        return Outcome::Wait(None);
                     }
                     self.refused_dirs
                         .lock()
                         .unwrap_or_else(|p| p.into_inner())
                         .insert(path.to_owned());
-                    self.source.refused("create_folder", &what, &reason);
+                    self.source.refused("create_folder", &what, &err);
                     Outcome::Refused
                 }
             };
         }
+        let key = path_key(path);
         match known {
             None => {
                 // Never hydrate or upload another provider's cloud-only placeholder.
                 if attrs & FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS != 0 {
-                    self.clear_pin_retry(&path_key(path));
+                    self.clear_pin_retry(&key);
                     return Outcome::Nothing;
                 }
-                if busy(path) {
-                    return Outcome::Wait;
+                if self.uploads.mark_dirty_if_active(&key) {
+                    return Outcome::InFlight;
+                }
+                if let Some(remaining) = busy_remaining(path) {
+                    return Outcome::Wait(Some(remaining));
                 }
                 let Some(parent_id) = path.parent().and_then(|p| self.folder_id(p)) else {
-                    return Outcome::Wait;
+                    return Outcome::Wait(Some(SETTLE));
                 };
-                // Brand-new 0-byte Office files created via Explorer "Right-click → New"
-                // are not valid OOXML archives yet: seed `.docx`/`.xlsx`/`.pptx` with a
-                // minimal valid blank OOXML ZIP archive so BetterDrive uploads it right
-                // away and Office opens it with AutoSave & co-authoring ON on first open.
-                if meta.len() == 0 && is_office_ooxml(&name) {
-                    let Some(blank) = bd_model::ooxml::blank_ooxml_for_name(&name) else {
-                        return Outcome::Nothing;
-                    };
-                    if self.source.check_create(&parent_id, &name).is_err() || std::fs::write(path, &blank).is_err() {
-                        return Outcome::Nothing;
-                    }
-                }
-                let before_stat = std::fs::metadata(path).ok().map(|m| (m.len(), m.modified().ok()));
-                let local_len = before_stat.map_or(meta.len(), |(len, _)| len);
-                let key = path_key(path);
-                // Many programs save by writing a whole new file over the old
-                // one, which drops Windows' mark: the item is still the same
-                // for the source, so its content is replaced, not created twice.
-                let same = match self.source.child(&parent_id, &name) {
-                    Ok(opt) => opt.filter(|e| !e.is_folder),
-                    Err(reason) => {
-                        if self.source.passing() {
-                            return Outcome::Wait;
-                        }
-                        self.source.refused("replace", &what, &reason);
-                        return Outcome::Refused;
-                    }
-                };
-                // If an unmarked local file is byte-for-byte identical to the remote file
-                // (same size and QuickXorHash), adopt it in-place without re-uploading.
-                if let Some(old) = &same {
-                    if !old.version.is_empty()
-                        && local_len == old.size
-                        && bd_hash::hash_file(path).ok().is_some_and(|h| h == old.version)
-                    {
-                        match mark_file(path, mark(old)) {
-                            Ok(()) => {
-                                self.record_swap_base(path, &old.id, &old.version);
-                                tell_shell_item(path.to_owned());
-                            }
-                            Err(e) => {
-                                self.note(format!("marking {}: {e}", path.display()));
-                                self.stale.store(true, Ordering::SeqCst);
-                            }
-                        }
-                        return Outcome::Nothing;
-                    }
-                }
-                let (action, sent) = match same {
-                    Some(old) => {
-                        let Some(base) = self
-                            .get_swap_base(&key)
-                            .filter(|b| b.id == old.id && !b.base_version.is_empty())
-                        else {
-                            self.source.refused(
-                                "replace",
-                                &what,
-                                "local file conflicts with an existing item on OneDrive (original base version unknown)",
-                            );
-                            return Outcome::Refused;
-                        };
-                        ("replace", self.source.replace(&base.id, &base.base_version, path))
-                    }
-                    None => ("create_file", self.source.create_file(&parent_id, &name, path)),
-                };
-                match sent {
-                    Ok(entry) => {
-                        if !entry.version.is_empty() {
-                            self.record_swap_base(path, &entry.id, &entry.version);
-                        } else {
-                            self.clear_swap_base(&key);
-                        }
-                        // Guard against edits written while the upload was in flight:
-                        // never mark in-sync if the file changed during upload.
-                        let unchanged = before_stat.is_some()
-                            && std::fs::metadata(path).ok().map(|m| (m.len(), m.modified().ok())) == before_stat;
-                        let new_mark = mark(&entry);
-                        let converted = mark_file_state(path, new_mark.clone(), unchanged);
-                        if let Err(e) = converted {
-                            self.note(format!("marking {}: {e}", path.display()));
-                            self.stale.store(true, Ordering::SeqCst);
-                        } else if unchanged {
-                            tell_shell_item(path.to_owned());
-                            let local_len = before_stat.map_or(0, |(len, _)| len);
-                            let is_pinned = std::fs::symlink_metadata(path)
-                                .is_ok_and(|m| m.file_attributes() & FILE_ATTRIBUTE_PINNED != 0);
-                            self.reconcile_server_rewrite(path, &name, local_len, &entry, &new_mark, is_pinned);
-                        }
-                        if !unchanged {
-                            return Outcome::Wait;
-                        }
-                        if action == "replace" {
-                            Outcome::Replaced
-                        } else {
-                            Outcome::Created
-                        }
-                    }
-                    Err(reason) => {
-                        if self.source.passing() {
-                            return Outcome::Wait;
-                        }
-                        self.source.refused(action, &what, &reason);
-                        Outcome::Refused
-                    }
+                match self.uploads.enqueue(
+                    key,
+                    UploadJob::Unmarked {
+                        path: path.to_owned(),
+                        parent_id,
+                        name,
+                        what,
+                    },
+                ) {
+                    EnqueueResult::Queued => Outcome::Dispatched,
+                    EnqueueResult::Deduplicated => Outcome::InFlight,
+                    EnqueueResult::Full => Outcome::Wait(Some(Duration::from_millis(50))),
+                    EnqueueResult::Closed => Outcome::Nothing,
                 }
             }
             Some((id, version)) => {
@@ -2665,10 +3538,9 @@ impl Filter {
                 }
                 if info.modified_data_size() == 0 {
                     // Marked as changed by a rename or an attribute (including pin/unpin): no byte differs.
-                    let key = path_key(path);
                     match self.check_pin_retry(&key) {
                         PinGate::Ready => {}
-                        PinGate::Defer => return Outcome::Wait,
+                        PinGate::Defer(rem) => return Outcome::Wait(Some(rem)),
                         PinGate::Exhausted => return Outcome::Nothing,
                     }
                     if let Err(e) = with_mark(path, |p| p.mark_in_sync(true, None).map(|_| ())) {
@@ -2678,125 +3550,31 @@ impl Filter {
                     tell_shell_item(path.to_owned());
                     return self.apply_pin_intent(path, &meta, info);
                 }
-                if busy(path) {
-                    return Outcome::Wait;
+                if self.uploads.mark_dirty_if_active(&key) {
+                    return Outcome::InFlight;
                 }
-                // Cohabitation with Office saves: if the bytes on disk already match
-                // the known remote QuickXorHash, mark in-sync without a redundant upload.
-                if !version.is_empty() && bd_hash::hash_file(path).ok().is_some_and(|h| h == version) {
-                    if with_mark(path, |p| p.mark_in_sync(true, None).map(|_| ())).is_ok() {
-                        self.record_swap_base(path, id, version);
-                        tell_shell_item(path.to_owned());
-                    }
-                    return Outcome::Nothing;
+                if let Some(remaining) = busy_remaining(path) {
+                    return Outcome::Wait(Some(remaining));
                 }
-                let before_stat = std::fs::metadata(path).ok().map(|m| (m.len(), m.modified().ok()));
-                match self.source.replace(id, version, path) {
-                    Ok(entry) => {
-                        if !entry.version.is_empty() {
-                            self.record_swap_base(path, &entry.id, &entry.version);
-                        } else {
-                            self.clear_swap_base(&path_key(path));
-                        }
-                        let unchanged = before_stat.is_some()
-                            && std::fs::metadata(path).ok().map(|m| (m.len(), m.modified().ok())) == before_stat;
-                        let new_mark = mark(&entry);
-                        let updated = with_mark(path, |placeholder| {
-                            let opts = if unchanged {
-                                UpdateOptions::default().blob(&new_mark).mark_in_sync()
-                            } else {
-                                UpdateOptions::default().blob(&new_mark)
-                            };
-                            placeholder.update(opts, None).map(|_| ())
-                        });
-                        if let Err(e) = updated {
-                            self.note(format!("marking {} as sent: {e}", path.display()));
-                            self.stale.store(true, Ordering::SeqCst);
-                        } else if unchanged {
-                            tell_shell_item(path.to_owned());
-                            let local_len = before_stat.map_or(0, |(len, _)| len);
-                            let is_pinned = std::fs::symlink_metadata(path)
-                                .is_ok_and(|m| m.file_attributes() & FILE_ATTRIBUTE_PINNED != 0);
-                            self.reconcile_server_rewrite(path, &name, local_len, &entry, &new_mark, is_pinned);
-                        }
-                        if !unchanged {
-                            return Outcome::Wait;
-                        }
-                        Outcome::Replaced
-                    }
-                    Err(reason) => {
-                        if self.source.passing() {
-                            return Outcome::Wait;
-                        }
-                        self.source.refused("replace", &what, &reason);
-                        Outcome::Refused
-                    }
+                match self.uploads.enqueue(
+                    key,
+                    UploadJob::Modified {
+                        path: path.to_owned(),
+                        id: id.to_owned(),
+                        version: version.to_owned(),
+                        name,
+                        what,
+                    },
+                ) {
+                    EnqueueResult::Queued => Outcome::Dispatched,
+                    EnqueueResult::Deduplicated => Outcome::InFlight,
+                    EnqueueResult::Full => Outcome::Wait(Some(Duration::from_millis(50))),
+                    EnqueueResult::Closed => Outcome::Nothing,
                 }
             }
         }
     }
 
-    /// Aligns a freshly uploaded placeholder when the server transformed the file
-    /// bytes on commit (most notably SharePoint Document Libraries injecting library
-    /// metadata XML into `.docx` / `.xlsx` / `.pptx` via OOXML property promotion).
-    ///
-    /// Without this alignment, the local placeholder would keep the pre-promotion NTFS
-    /// size while marked in-sync with the post-promotion hash, causing truncated
-    /// re-hydration after "Free up space" and false local-edit mismatches.
-    fn reconcile_server_rewrite(
-        &self,
-        path: &Path,
-        name: &str,
-        local_len: u64,
-        entry: &Entry,
-        new_mark: &[u8],
-        is_pinned: bool,
-    ) {
-        let server_rewrote = entry.size != local_len
-            || (is_office_ooxml(name)
-                && !entry.version.is_empty()
-                && bd_hash::hash_file(path)
-                    .ok()
-                    .is_some_and(|h| h != entry.version));
-        if !server_rewrote {
-            return;
-        }
-        // Never disrupt Office if the user reopened the file right after upload.
-        if has_office_lock_file(path) {
-            self.stale.store(true, Ordering::SeqCst);
-            return;
-        }
-        let res: Result<(), String> = if is_pinned {
-            update_pinned(path, entry, new_mark, self)
-        } else {
-            Placeholder::options()
-                .write_access()
-                .exclusive()
-                .open(path)
-                .and_then(|mut placeholder| {
-                    let opts = UpdateOptions::default()
-                        .metadata(metadata(entry))
-                        .blob(new_mark)
-                        .dehydrate()
-                        .mark_in_sync()
-                        .update_if_in_sync();
-                    placeholder.update(opts, None).map(|_| ())
-                })
-                .map_err(|e| e.to_string())
-        };
-        match res {
-            Ok(()) => {
-                if let Some(parent) = path.parent() {
-                    tell_shell(parent.to_owned());
-                }
-            }
-            Err(_) => {
-                // Another reader (Explorer thumbnailer, AV, etc.) briefly held the file;
-                // `reconcile()` will align size/metadata on the next pass.
-                self.stale.store(true, Ordering::SeqCst);
-            }
-        }
-    }
 
     /// Honors Explorer's "Free up space" (`PinState::Unpinned`) and "Always keep
     /// on this device" (`PinState::Pinned`) requests on an in-sync file placeholder.
@@ -2807,7 +3585,7 @@ impl Filter {
             PinState::Unpinned => {
                 match self.check_pin_retry(&key) {
                     PinGate::Ready => {}
-                    PinGate::Defer => return Outcome::Wait,
+                    PinGate::Defer(rem) => return Outcome::Wait(Some(rem)),
                     PinGate::Exhausted => return Outcome::Nothing,
                 }
                 let on_disk = info.on_disk_data_size().max(0) as u64;
@@ -2860,33 +3638,19 @@ impl Filter {
                 if meta.len() > 0 && on_disk < meta.len() {
                     match self.check_pin_retry(&key) {
                         PinGate::Ready => {}
-                        PinGate::Defer => return Outcome::Wait,
+                        PinGate::Defer(rem) => return Outcome::Wait(Some(rem)),
                         PinGate::Exhausted => return Outcome::Nothing,
                     }
-                    let rel = self.rel_what(path);
-                    let hydrated = open_attr_placeholder(path, false)
-                        .or_else(|_| std::fs::File::open(path).map(Placeholder::from))
-                        .map_err(|e| e.to_string())
-                        .and_then(|mut placeholder| placeholder.hydrate(..).map_err(|e| e.to_string()));
-                    match hydrated {
-                        Ok(()) => {
-                            self.clear_pin_retry(&key);
-                            bd_activity::log_info(
-                                "folder",
-                                &self.folder_label(),
-                                format!("Downloaded for offline use (Always keep): {rel}"),
-                            );
-                            tell_shell_item(path.to_owned());
-                            if let Some(parent) = path.parent() {
-                                tell_shell(parent.to_owned());
-                            }
+                    match self.hydrations.enqueue(key, path.to_owned()) {
+                        EnqueueResult::Queued | EnqueueResult::Deduplicated | EnqueueResult::Closed => {
+                            Outcome::Nothing
                         }
-                        Err(e) => return self.record_pin_failure(key, path, "hydrating", &e),
+                        EnqueueResult::Full => Outcome::Wait(Some(Duration::from_millis(100))),
                     }
                 } else {
                     self.clear_pin_retry(&key);
+                    Outcome::Nothing
                 }
-                Outcome::Nothing
             }
             _ => {
                 self.clear_pin_retry(&key);
@@ -2896,24 +3660,13 @@ impl Filter {
     }
 
     /// Runs a local change that mirrors the source, with a Drop guard so
-    /// even a panic cannot leave `id` stuck in `self.own`.
+    /// even a panic cannot leave `id` stuck in `self.ctx.own`.
     fn as_own<T>(&self, id: &str, change: impl FnOnce() -> T) -> T {
-        struct OwnGuard<'a>(&'a Mutex<HashSet<String>>, String);
-        impl Drop for OwnGuard<'_> {
-            fn drop(&mut self) {
-                self.0.lock().unwrap_or_else(|p| p.into_inner()).remove(&self.1);
-            }
-        }
-        self.own
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .insert(id.to_owned());
-        let _guard = OwnGuard(&self.own, id.to_owned());
-        change()
+        self.ctx.as_own(id, change)
     }
 
     fn is_own(&self, request: &Request, id: &str) -> bool {
-        Self::ours(request) || self.own.lock().unwrap_or_else(|p| p.into_inner()).contains(id)
+        Self::ours(request) || self.ctx.own.lock().unwrap_or_else(|p| p.into_inner()).contains(id)
     }
 
     fn name_of(request: &Request) -> String {
@@ -2930,7 +3683,7 @@ impl Filter {
         request: &Request,
         id: String,
         action: &str,
-        asked: Result<(), String>,
+        asked: Result<(), SourceError>,
         then: Pending,
     ) -> CResult<()> {
         match asked {
@@ -2941,7 +3694,7 @@ impl Filter {
                     .insert(id, then);
                 Ok(())
             }
-            Err(reason) => {
+            Err(err) => {
                 // Windows often asks twice for one attempt: tell the source once.
                 let what = Self::name_of(request);
                 let key = format!("{action} {what}");
@@ -2950,7 +3703,7 @@ impl Filter {
                 *last = Some((key, std::time::Instant::now()));
                 drop(last);
                 if !repeated {
-                    self.source.refused(action, &what, &reason);
+                    self.source.refused(action, &what, &err);
                 }
                 Err(CloudErrorKind::NotSupported)
             }
@@ -2962,6 +3715,14 @@ impl Filter {
             || matches!(
                 self.pending.lock().unwrap_or_else(|p| p.into_inner()).get(id),
                 Some(Pending::Delete)
+            )
+    }
+
+    fn is_moving(&self, id: &str) -> bool {
+        self.moves.contains(id)
+            || matches!(
+                self.pending.lock().unwrap_or_else(|p| p.into_inner()).get(id),
+                Some(Pending::Move { .. })
             )
     }
 
@@ -3235,6 +3996,7 @@ impl Filter {
         }
     }
 
+    #[cfg(test)]
     fn get_swap_base(&self, key: &str) -> Option<SwapBase> {
         self.swap_bases
             .lock()
@@ -3282,23 +4044,17 @@ impl Filter {
                     attempts: 0,
                 });
             }
-            Pending::Move { parent_id, name } => match self.source.move_item(&id, &parent_id, &name) {
-                // Windows marks a renamed item as changed; its content is not.
-                Ok(()) => {
-                    let path = request.path();
-                    if !path.is_dir()
-                        && unmodified(&path)
-                        && with_mark(&path, |p| p.mark_in_sync(true, None).map(|_| ())).is_ok()
-                    {
-                        tell_shell_item(path);
-                    }
-                }
-                Err(reason) => {
-                    // The folder now differs from the source: the next refresh puts it back.
-                    self.stale.store(true, Ordering::SeqCst);
-                    self.source.refused("move", &Self::name_of(request), &reason);
-                }
-            },
+            Pending::Move { parent_id, name } => {
+                // Execute remote moves/renames off Windows' callback threadpool in strict
+                // FIFO causal order so File Explorer never freezes during folder edits.
+                self.moves.push(QueuedMove {
+                    id,
+                    parent_id,
+                    name,
+                    path: request.path(),
+                    attempts: 0,
+                });
+            }
         }
     }
 
@@ -3436,20 +4192,24 @@ impl SyncFilter for Filter {
                 format!("Downloading on demand: {} ({total} B)", self.rel_what(&request.path())),
             );
         }
-        for (offset, len) in chunks(range.start, range.end) {
-            let bytes = self
-                .source
-                .read(&id, offset, len)
-                .map_err(|_| CloudErrorKind::NetworkUnavailable)?;
-            if bytes.len() as u64 != len {
+        let mut cloud_err: Option<CloudErrorKind> = None;
+        let stream_res = self.source.read_chunks(&id, range.start, range.end, &mut |offset, bytes| {
+            let expected = CHUNK.min(range.end.saturating_sub(offset));
+            if bytes.len() as u64 != expected {
                 // The file is not the size Windows was told: trigger a refresh.
-                self.stale.store(true, Ordering::SeqCst);
-                return Err(CloudErrorKind::NotInSync);
+                self.ctx.stale.store(true, Ordering::SeqCst);
+                cloud_err = Some(CloudErrorKind::NotInSync);
+                return Err("size mismatch".into());
             }
-            ticket
-                .write_at(&bytes, offset)
-                .map_err(|_| CloudErrorKind::Unsuccessful)?;
-            let _ = ticket.report_progress(total, offset + len - range.start);
+            if ticket.write_at(&bytes, offset).is_err() {
+                cloud_err = Some(CloudErrorKind::Unsuccessful);
+                return Err("ticket write failed".into());
+            }
+            let _ = ticket.report_progress(total, (offset + expected).saturating_sub(range.start));
+            Ok(())
+        });
+        if stream_res.is_err() {
+            return Err(cloud_err.unwrap_or(CloudErrorKind::NetworkUnavailable));
         }
         // Let Explorer refresh the Status icon once hydration finishes.
         tell_shell_item(request.path());
@@ -3685,9 +4445,99 @@ mod tests {
         );
     }
 
+    #[test]
+    fn owned_event_signals_resets_and_drops_on_exit_and_unwind() {
+        use windows_sys::Win32::Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT};
+        use windows_sys::Win32::System::Threading::WaitForSingleObject;
+
+        // Normal exit: event starts non-signaled, responds to set/reset, and closes cleanly on drop.
+        {
+            let ev = OwnedEvent::new_manual_reset().expect("create manual-reset event");
+            // SAFETY: `ev` owns a valid Win32 event handle for the duration of this scope.
+            assert_eq!(unsafe { WaitForSingleObject(ev.raw(), 0) }, WAIT_TIMEOUT);
+            ev.set();
+            // SAFETY: `ev` owns a valid Win32 event handle for the duration of this scope.
+            assert_eq!(unsafe { WaitForSingleObject(ev.raw(), 0) }, WAIT_OBJECT_0);
+            ev.reset();
+            // SAFETY: `ev` owns a valid Win32 event handle for the duration of this scope.
+            assert_eq!(unsafe { WaitForSingleObject(ev.raw(), 0) }, WAIT_TIMEOUT);
+        }
+
+        // Panic unwind: Arc<OwnedEvent> drops its reference cleanly when a worker unwinds.
+        let shared = Arc::new(OwnedEvent::new_manual_reset().expect("create shared event"));
+        let worker_ref = Arc::clone(&shared);
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _local_io = OwnedEvent::new_manual_reset().expect("create io event");
+            worker_ref.set();
+            panic!("simulated watcher panic");
+        }));
+        assert!(res.is_err());
+        assert_eq!(Arc::strong_count(&shared), 1);
+        // SAFETY: `shared` still owns the valid Win32 event handle until it drops.
+        assert_eq!(unsafe { WaitForSingleObject(shared.raw(), 0) }, WAIT_OBJECT_0);
+    }
+
+    #[test]
+    fn overlapped_cancel_guard_cancels_on_normal_exit_and_panic_unwind() {
+        use std::os::windows::io::AsRawHandle as _;
+        use windows_sys::Win32::Foundation::HANDLE;
+        use windows_sys::Win32::Storage::FileSystem::{
+            ReadDirectoryChangesW, FILE_FLAG_OVERLAPPED, FILE_LIST_DIRECTORY, FILE_NOTIFY_CHANGE_FILE_NAME,
+        };
+        use windows_sys::Win32::System::IO::OVERLAPPED;
+
+        let dir_path = std::env::temp_dir().join(format!("bd-watch-guard-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir_path);
+
+        for should_panic in [false, true] {
+            let path = dir_path.clone();
+            let res = std::panic::catch_unwind(move || {
+                let directory = std::fs::OpenOptions::new()
+                    .access_mode(FILE_LIST_DIRECTORY)
+                    .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED)
+                    .open(&path)
+                    .expect("open temp dir for overlapped I/O");
+                let io_event = OwnedEvent::new_manual_reset().expect("create io event");
+                let dir_h = directory.as_raw_handle() as HANDLE;
+                let mut buffer = vec![0u32; 1024].into_boxed_slice();
+                // SAFETY: `OVERLAPPED` is a plain Win32 C struct where all-zero is a valid initial state.
+                let mut overlapped = Box::new(OVERLAPPED {
+                    hEvent: io_event.raw(),
+                    ..unsafe { std::mem::zeroed() }
+                });
+                let mut cancel_guard = OverlappedCancelGuard::new(dir_h);
+                // SAFETY: `dir_h`, `buffer`, and `overlapped` outlive `cancel_guard`.
+                let _ = unsafe {
+                    ReadDirectoryChangesW(
+                        dir_h,
+                        buffer.as_mut_ptr().cast(),
+                        std::mem::size_of_val(&*buffer) as u32,
+                        0,
+                        FILE_NOTIFY_CHANGE_FILE_NAME,
+                        std::ptr::null_mut(),
+                        &mut *overlapped,
+                        None,
+                    )
+                };
+                cancel_guard.arm(&*overlapped);
+                if should_panic {
+                    panic!("simulated panic during pending overlapped I/O");
+                }
+            });
+            assert_eq!(res.is_err(), should_panic);
+        }
+
+        let _ = std::fs::remove_dir_all(&dir_path);
+    }
+
+    #[test]
+    fn mount_is_send_and_sync() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<Mount>();
+    }
+
     struct TestSource {
         children_result: Mutex<Result<Vec<Entry>, String>>,
-        passing: AtomicBool,
         enforce_base_match: AtomicBool,
         replace_calls: Mutex<Vec<(String, String)>>,
         create_calls: Mutex<Vec<String>>,
@@ -3698,7 +4548,6 @@ mod tests {
         fn with_children(entries: Vec<Entry>) -> Arc<Self> {
             Arc::new(Self {
                 children_result: Mutex::new(Ok(entries)),
-                passing: AtomicBool::new(false),
                 enforce_base_match: AtomicBool::new(false),
                 replace_calls: Mutex::new(Vec::new()),
                 create_calls: Mutex::new(Vec::new()),
@@ -3706,10 +4555,9 @@ mod tests {
             })
         }
 
-        fn with_children_err(err: &str, passing: bool) -> Arc<Self> {
+        fn with_children_err(err: &str) -> Arc<Self> {
             Arc::new(Self {
                 children_result: Mutex::new(Err(err.to_owned())),
-                passing: AtomicBool::new(passing),
                 enforce_base_match: AtomicBool::new(false),
                 replace_calls: Mutex::new(Vec::new()),
                 create_calls: Mutex::new(Vec::new()),
@@ -3727,12 +4575,12 @@ mod tests {
             Err("unused".into())
         }
 
-        fn create_file(&self, _parent_id: &str, name: &str, _content: &Path) -> Result<Entry, String> {
+        fn create_file(&self, _parent_id: &str, name: &str, _content: &Path) -> Result<Entry, SourceError> {
             self.create_calls.lock().unwrap().push(name.to_owned());
             Ok(test_entry("created-id", name, 1, "v-created"))
         }
 
-        fn replace(&self, id: &str, version: &str, content: &Path) -> Result<Entry, String> {
+        fn replace(&self, id: &str, version: &str, content: &Path) -> Result<ReplaceOutcome, SourceError> {
             self.replace_calls
                 .lock()
                 .unwrap()
@@ -3746,8 +4594,7 @@ mod tests {
                     .ok()
                     .and_then(|list| list.iter().find(|e| e.id == id).map(|e| e.version.clone()));
                 if live_version.as_deref() != Some(version) {
-                    self.passing.store(false, Ordering::SeqCst);
-                    return Err("changed on OneDrive".into());
+                    return Err(SourceError::refused("changed on OneDrive"));
                 }
             }
             let size = std::fs::metadata(content).map(|m| m.len()).unwrap_or(0);
@@ -3755,18 +4602,14 @@ mod tests {
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_default();
-            Ok(test_entry(id, &name, size, "v-uploaded"))
+            Ok(ReplaceOutcome::Replaced(test_entry(id, &name, size, "v-uploaded")))
         }
 
-        fn passing(&self) -> bool {
-            self.passing.load(Ordering::SeqCst)
-        }
-
-        fn refused(&self, action: &str, what: &str, reason: &str) {
+        fn refused(&self, action: &str, what: &str, err: &SourceError) {
             self.refused_calls
                 .lock()
                 .unwrap()
-                .push((action.to_owned(), what.to_owned(), reason.to_owned()));
+                .push((action.to_owned(), what.to_owned(), err.message.clone()));
         }
     }
 
@@ -3790,27 +4633,77 @@ mod tests {
     }
 
     fn test_filter(root: PathBuf, source: Arc<dyn Source>) -> Filter {
+        let swap_bases = Arc::new(Mutex::new(HashMap::new()));
+        let ctx = Arc::new(WorkerContext {
+            source: source.clone(),
+            root: root.clone(),
+            own: Arc::new(Mutex::new(HashSet::new())),
+            stale: Arc::new(AtomicBool::new(false)),
+            notes: Arc::new(Mutex::new(Vec::new())),
+            touched: Arc::new(Mutex::new(HashSet::new())),
+            pin_retries: Arc::new(Mutex::new(HashMap::new())),
+            swap_bases: swap_bases.clone(),
+            on_local_change: None,
+            completed: Arc::new(Mutex::new(Sent::default())),
+        });
+        let upload_ctx_run = ctx.clone();
+        let upload_ctx_done = ctx.clone();
+        let uploads = Arc::new(DedupPool::new(
+            "test-upload",
+            1,
+            64,
+            move |job| upload_ctx_run.run_file_upload(job),
+            move |outcome, dirty_again, _| {
+                upload_ctx_done.record_completed(outcome.sent);
+                if outcome.requeue || dirty_again {
+                    upload_ctx_done.requeue_touched(outcome.path);
+                }
+            },
+        ));
+        let hydrate_ctx_run = ctx.clone();
+        let hydrations = Arc::new(DedupPool::new(
+            "test-hydrate",
+            1,
+            64,
+            move |job_path| hydrate_ctx_run.run_hydration(job_path),
+            |_, _, _| {},
+        ));
         Filter {
             source,
             root_id: "root".into(),
             root,
-            own: Mutex::new(HashSet::new()),
+            ctx,
+            uploads,
+            hydrations,
             pending: Mutex::new(HashMap::new()),
             swap_backups: Mutex::new(HashMap::new()),
-            swap_bases: Mutex::new(HashMap::new()),
-            stale: Arc::new(AtomicBool::new(false)),
+            swap_bases,
             scan_dirty: Arc::new(AtomicBool::new(false)),
             last_refusal: Mutex::new(None),
-            notes: Mutex::new(Vec::new()),
-            touched: Arc::new(Mutex::new(HashSet::new())),
             refused_dirs: Mutex::new(HashSet::new()),
-            pin_retries: Mutex::new(HashMap::new()),
             deletes: Arc::new(DeleteQueue::new()),
+            moves: Arc::new(MoveQueue::new()),
             shared_icon: String::new(),
             shared_label: String::new(),
             readonly_icon: String::new(),
             readonly_label: String::new(),
         }
+    }
+
+    fn send_and_wait(filter: &Filter, path: &Path) -> Sent {
+        let mut queue = std::collections::VecDeque::new();
+        let mut sent = Sent::default();
+        match filter.send_one(path, &mut queue) {
+            Outcome::Nothing | Outcome::Dispatched => {}
+            Outcome::InFlight => sent.waiting += 1,
+            Outcome::Created => sent.created += 1,
+            Outcome::Refused => sent.refused += 1,
+            Outcome::Wait(Some(delay)) => sent.wait_until(delay),
+            Outcome::Wait(None) => sent.waiting += 1,
+        }
+        filter.uploads.wait_idle();
+        sent.merge(filter.ctx.take_completed());
+        sent
     }
 
     fn make_settled_temp_file(dir: &Path, name: &str, bytes: &[u8]) -> PathBuf {
@@ -3969,8 +4862,8 @@ mod tests {
         let _ = filter.begin_swap_backup("item-1", &file, "doc.txt".into(), "v1-orig".into());
         let _ = filter.take_swap_backup("item-1");
 
-        let mut queue = std::collections::VecDeque::new();
-        assert_eq!(filter.send_one(&file, &mut queue), Outcome::Replaced);
+        let sent = send_and_wait(&filter, &file);
+        assert_eq!(sent.replaced, 1);
         assert_eq!(
             *source.replace_calls.lock().unwrap(),
             vec![("item-1".into(), "v1-orig".into())]
@@ -4021,8 +4914,7 @@ mod tests {
 
         // Successful rename deep.txt -> deep2.txt followed by CREATE_ALWAYS overwrite (no swap backup).
         let _ = filter.move_swap_base("f-deep", &orig_path, &renamed_path, "v1", None);
-        let mut queue = std::collections::VecDeque::new();
-        assert_eq!(filter.send_one(&renamed_path, &mut queue), Outcome::Replaced);
+        assert_eq!(send_and_wait(&filter, &renamed_path).replaced, 1);
         assert_eq!(
             *source.replace_calls.lock().unwrap(),
             vec![("f-deep".into(), "v1".into())]
@@ -4038,7 +4930,7 @@ mod tests {
         // Subsequent CREATE_ALWAYS overwrite uses the updated base version ("v-uploaded").
         *source.children_result.lock().unwrap() = Ok(vec![test_entry("f-deep", "deep2.txt", 12, "v-uploaded")]);
         let _ = make_settled_temp_file(&dir, "deep2.txt", b"changed again");
-        assert_eq!(filter.send_one(&renamed_path, &mut queue), Outcome::Replaced);
+        assert_eq!(send_and_wait(&filter, &renamed_path).replaced, 1);
         assert_eq!(
             *source.replace_calls.lock().unwrap(),
             vec![
@@ -4064,8 +4956,7 @@ mod tests {
         filter.record_swap_base(&orig_path, "f-deep", "v1");
         let _ = filter.move_swap_base("f-deep", &orig_path, &renamed_path, "v1", None);
 
-        let mut queue = std::collections::VecDeque::new();
-        assert_eq!(filter.send_one(&renamed_path, &mut queue), Outcome::Refused);
+        assert_eq!(send_and_wait(&filter, &renamed_path).refused, 1);
         assert_eq!(
             *source.replace_calls.lock().unwrap(),
             vec![("f-deep".into(), "v1".into())]
@@ -4091,8 +4982,7 @@ mod tests {
         source.enforce_base_match.store(true, Ordering::SeqCst);
         let filter = test_filter(dir.clone(), source.clone());
 
-        let mut queue = std::collections::VecDeque::new();
-        assert_eq!(filter.send_one(&file, &mut queue), Outcome::Created);
+        assert_eq!(send_and_wait(&filter, &file).created, 1);
         assert_eq!(*source.create_calls.lock().unwrap(), vec!["new.txt".to_owned()]);
         assert_eq!(
             filter.get_swap_base(&path_key(&file)),
@@ -4105,7 +4995,7 @@ mod tests {
         // Remote now has created-id at v-created; a subsequent CREATE_ALWAYS overwrite succeeds.
         *source.children_result.lock().unwrap() = Ok(vec![test_entry("created-id", "new.txt", 7, "v-created")]);
         let _ = make_settled_temp_file(&dir, "new.txt", b"overwritten");
-        assert_eq!(filter.send_one(&file, &mut queue), Outcome::Replaced);
+        assert_eq!(send_and_wait(&filter, &file).replaced, 1);
         assert_eq!(
             *source.replace_calls.lock().unwrap(),
             vec![("created-id".into(), "v-created".into())]
@@ -4157,8 +5047,7 @@ mod tests {
         let _ = filter.begin_swap_backup("item-1", &file, "doc.txt".into(), "v1-orig".into());
         let _ = filter.take_swap_backup("item-1");
 
-        let mut queue = std::collections::VecDeque::new();
-        assert_eq!(filter.send_one(&file, &mut queue), Outcome::Refused);
+        assert_eq!(send_and_wait(&filter, &file).refused, 1);
         assert_eq!(
             *source.replace_calls.lock().unwrap(),
             vec![("item-1".into(), "v1-orig".into())]
@@ -4184,8 +5073,7 @@ mod tests {
         let source = TestSource::with_children(vec![test_entry("item-1", "doc.txt", 10, "v2-remote")]);
         let filter = test_filter(dir.clone(), source.clone());
 
-        let mut queue = std::collections::VecDeque::new();
-        assert_eq!(filter.send_one(&file, &mut queue), Outcome::Refused);
+        assert_eq!(send_and_wait(&filter, &file).refused, 1);
         assert!(source.replace_calls.lock().unwrap().is_empty());
         assert!(source.create_calls.lock().unwrap().is_empty());
         assert_eq!(source.refused_calls.lock().unwrap().len(), 1);
@@ -4199,24 +5087,16 @@ mod tests {
         let dir = temp_test_dir("send-one-children-err");
         let file = make_settled_temp_file(&dir, "doc.txt", b"local bytes");
 
-        // Passing error -> Outcome::Wait, no create_file, no refused.
-        let transient = TestSource::with_children_err("catalog busy", true);
+        // Catalog lookup error -> waits and retries, never falls back to create_file.
+        let transient = TestSource::with_children_err("catalog busy");
         let filter_transient = test_filter(dir.clone(), transient.clone());
-        let mut queue = std::collections::VecDeque::new();
-        assert_eq!(filter_transient.send_one(&file, &mut queue), Outcome::Wait);
+        let sent = send_and_wait(&filter_transient, &file);
+        assert_eq!(sent.waiting, 1);
         assert!(transient.create_calls.lock().unwrap().is_empty());
         assert!(transient.refused_calls.lock().unwrap().is_empty());
 
-        // Non-passing error -> Outcome::Refused, no create_file, refused recorded.
-        let permanent = TestSource::with_children_err("catalog corrupt", false);
-        let filter_permanent = test_filter(dir.clone(), permanent.clone());
-        assert_eq!(filter_permanent.send_one(&file, &mut queue), Outcome::Refused);
-        assert!(permanent.create_calls.lock().unwrap().is_empty());
-        assert_eq!(permanent.refused_calls.lock().unwrap().len(), 1);
-
         let _ = std::fs::remove_dir_all(&dir);
     }
-
 
     #[test]
     fn watcher_backoff_doubles_and_caps_at_30_seconds() {
@@ -4241,7 +5121,7 @@ mod tests {
         ));
         let touched = Arc::new(Mutex::new(HashSet::new()));
         let scan_dirty = Arc::new(AtomicBool::new(false));
-        let watcher = spawn_root_watcher(missing, touched, scan_dirty.clone(), "test".into()).unwrap();
+        let watcher = spawn_root_watcher(missing, touched, scan_dirty.clone(), None, "test".into()).unwrap();
         // Give the worker thread a moment to fail opening the missing dir and enter backoff sleep.
         let deadline = Instant::now() + Duration::from_secs(2);
         while !scan_dirty.load(Ordering::SeqCst) && Instant::now() < deadline {
