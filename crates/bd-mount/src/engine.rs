@@ -641,12 +641,6 @@ impl Source for Drive {
 
     fn child(&self, folder_id: &str, name: &str) -> Result<Option<Entry>, String> {
         let provider = self.locked()?;
-        let scope = self.scope();
-        let parent_in_scope = match scope {
-            write::WriteScope::All => true,
-            write::WriteScope::ReadOnly => false,
-            write::WriteScope::Folder(scope_id) => is_in_scope(provider.store(), self.drive_id, folder_id, scope_id),
-        };
         let is_root = folder_id == self.root_id;
         let prefs = is_root.then(bd_ffi::prefs::current);
         let is_hidden_root_folder = |item: &bd_provider::Item| {
@@ -654,28 +648,12 @@ impl Source for Drive {
                 .as_ref()
                 .is_some_and(|p| item.is_folder && p.hides(&item.id))
         };
-        let to_entry = |item: bd_provider::Item| {
-            let writable = match scope {
-                write::WriteScope::All => {
-                    if item.is_folder {
-                        item.perms.can_add()
-                    } else {
-                        item.perms.can_edit()
-                    }
-                }
-                write::WriteScope::ReadOnly => false,
-                write::WriteScope::Folder(scope_id) => {
-                    if item.is_folder {
-                        item.perms.can_add() && (parent_in_scope || item.id == scope_id)
-                    } else {
-                        item.perms.can_edit() && parent_in_scope
-                    }
-                }
-            };
-            entry_of(item, Some(writable))
-        };
         if let Some(item) = provider.child(folder_id, name).map_err(|e| e.to_string())? {
-            return Ok((!is_hidden_root_folder(&item)).then(|| to_entry(item)));
+            if is_hidden_root_folder(&item) {
+                return Ok(None);
+            }
+            let writable = self.item_writable(provider.store(), &item);
+            return Ok(Some(entry_of(item, Some(writable))));
         }
         if name.is_ascii() {
             return Ok(None);
@@ -691,7 +669,8 @@ impl Source for Drive {
                 .into_iter()
                 .find(|item| !is_hidden_root_folder(item) && item.name.to_lowercase() == wanted)
             {
-                return Ok(Some(to_entry(item)));
+                let writable = self.item_writable(provider.store(), &item);
+                return Ok(Some(entry_of(item, Some(writable))));
             }
             match page.next {
                 Some(next) => cursor = Some(next),
@@ -1395,7 +1374,7 @@ mod tests {
     }
 
     fn item(id: &str, parent_id: Option<&str>, name: &str, is_folder: bool) -> RemoteChange {
-        remote_item(id, parent_id, name, is_folder)
+        remote_item_pkg(id, parent_id, name, is_folder, false)
     }
 
     fn test_drive(changes: &[RemoteChange]) -> (tempfile::TempDir, tokio::runtime::Runtime, Drive) {
@@ -1660,26 +1639,6 @@ mod tests {
         bd_ffi::prefs::store(dir.path(), bd_ffi::prefs::Prefs::default()).unwrap();
     }
 
-
-    fn remote_item(id: &str, parent_id: Option<&str>, name: &str, is_folder: bool) -> RemoteChange {
-        RemoteChange::Upsert(RemoteItem {
-            id: id.into(),
-            parent_id: parent_id.map(str::to_owned),
-            name: name.into(),
-            is_folder,
-            size: if is_folder { 0 } else { 42 },
-            etag: Some(format!("etag-{id}")),
-            ctag: None,
-            quick_xor_hash: (!is_folder).then(|| format!("hash-{id}")),
-            modified: Some("2024-01-01T00:00:00Z".into()),
-            package: false,
-            shared: false,
-            checked_out_by: None,
-            remote_drive_id: None,
-            remote_item_id: None,
-        })
-    }
-
     fn build_drive(store: Store, drive_id: i64, write_folder: WriteFolder, fixed: Option<String>) -> (Drive, tokio::runtime::Runtime, tempfile::TempDir) {
         let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
         let dir = tempfile::tempdir().unwrap();
@@ -1706,21 +1665,21 @@ mod tests {
         let acc = store.upsert_account(AccountKind::Business, None, "user@example.com").unwrap();
         let drive_id = store.upsert_drive(acc, "drive-1").unwrap();
         let changes = vec![
-            remote_item("root", None, "root", true),
-            remote_item("root_file", Some("root"), "root.txt", false),
-            remote_item("outside_dir", Some("root"), "Outside", true),
-            remote_item("outside_file", Some("outside_dir"), "out.txt", false),
-            remote_item("scope_dir", Some("root"), "Scope", true),
-            remote_item("scope_file", Some("scope_dir"), "in_scope.txt", false),
-            remote_item("inside_dir", Some("scope_dir"), "Inside", true),
-            remote_item("inside_file", Some("inside_dir"), "editable.txt", false),
-            remote_item("inside_ro_file", Some("inside_dir"), "readonly.txt", false),
-            remote_item("inside_locked_other", Some("inside_dir"), "checked_out.txt", false),
-            remote_item("inside_locked_req", Some("inside_dir"), "force_checkout.txt", false),
-            remote_item("inside_add_only_dir", Some("inside_dir"), "AddOnly", true),
-            remote_item("inside_edit_only_dir", Some("inside_dir"), "EditOnly", true),
-            remote_item("inside_locked_dir", Some("inside_dir"), "LockedDir", true),
-            remote_item("inside_ro_dir", Some("inside_dir"), "ReadOnlyDir", true),
+            item("root", None, "root", true),
+            item("root_file", Some("root"), "root.txt", false),
+            item("outside_dir", Some("root"), "Outside", true),
+            item("outside_file", Some("outside_dir"), "out.txt", false),
+            item("scope_dir", Some("root"), "Scope", true),
+            item("scope_file", Some("scope_dir"), "in_scope.txt", false),
+            item("inside_dir", Some("scope_dir"), "Inside", true),
+            item("inside_file", Some("inside_dir"), "editable.txt", false),
+            item("inside_ro_file", Some("inside_dir"), "readonly.txt", false),
+            item("inside_locked_other", Some("inside_dir"), "checked_out.txt", false),
+            item("inside_locked_req", Some("inside_dir"), "force_checkout.txt", false),
+            item("inside_add_only_dir", Some("inside_dir"), "AddOnly", true),
+            item("inside_edit_only_dir", Some("inside_dir"), "EditOnly", true),
+            item("inside_locked_dir", Some("inside_dir"), "LockedDir", true),
+            item("inside_ro_dir", Some("inside_dir"), "ReadOnlyDir", true),
         ];
         store.apply_delta_page(drive_id, &changes, None, Some("delta")).unwrap();
 
@@ -1856,18 +1815,18 @@ mod tests {
             let acc = store.upsert_account(AccountKind::Business, None, "bench@example.com").unwrap();
             let drive_id = store.upsert_drive(acc, "drive-bench").unwrap();
             let mut changes = Vec::with_capacity(506);
-            changes.push(remote_item("root", None, "root", true));
+            changes.push(item("root", None, "root", true));
             let mut parent = "root".to_string();
             for depth in 1..=5 {
                 let id = format!("lvl-{depth}");
-                changes.push(remote_item(&id, Some(&parent), &format!("Level{depth}"), true));
+                changes.push(item(&id, Some(&parent), &format!("Level{depth}"), true));
                 parent = id;
             }
             for i in 0..200 {
-                changes.push(remote_item(&format!("sub-{i}"), Some(&parent), &format!("Sub{i}"), true));
+                changes.push(item(&format!("sub-{i}"), Some(&parent), &format!("Sub{i}"), true));
             }
             for i in 0..300 {
-                changes.push(remote_item(
+                changes.push(item(
                     &format!("file-{i}"),
                     Some(&parent),
                     &format!("file-{i}.txt"),
