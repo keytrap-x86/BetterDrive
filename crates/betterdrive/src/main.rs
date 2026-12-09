@@ -108,11 +108,13 @@ enum Command {
 fn data_dir(cli: &Cli) -> Result<PathBuf> {
     let dir = match &cli.data_dir {
         Some(d) => d.clone(),
-        None => dirs::data_local_dir()
-            .context("the user's data folder was not found")?
-            .join("BetterDrive"),
+        None => {
+            let base = dirs::data_local_dir().context("the user's data folder was not found")?;
+            std::fs::create_dir_all(&base).with_context(|| format!("creating {}", base.display()))?;
+            base.join("BetterDrive")
+        }
     };
-    std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+    bd_model::private_fs::create_private_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
     Ok(dir)
 }
 

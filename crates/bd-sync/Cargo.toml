@@ -18,5 +18,6 @@ unicode-normalization.workspace = true
 winapi-util = "0.1.11"
 
 [dev-dependencies]
+rusqlite.workspace = true
 tempfile = "3"
 tokio.workspace = true

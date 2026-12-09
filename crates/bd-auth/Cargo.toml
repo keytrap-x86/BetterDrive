@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 async-trait.workspace = true
+bd-model.workspace = true
 base64 = "0.22"
 getrandom = "0.2"
 reqwest.workspace = true
