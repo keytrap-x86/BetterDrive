@@ -945,7 +945,7 @@ impl<R: RemoteDrive> Engine<R> {
         let r = r_row.as_ref().filter(|r| !r.deleted);
         let l = l_row.as_ref().filter(|l| l.present);
 
-        let Some(s) = s else {
+        let Some(mut s) = s else {
             return match (r, l) {
                 (None, None) => {
                     if self.forget(r_row.as_ref(), None, l_row.as_ref())? {
@@ -1017,7 +1017,7 @@ impl<R: RemoteDrive> Engine<R> {
                     self.report.deleted_local += 1;
                     Ok(Outcome::Done)
                 } else {
-                    let Some(changed) = self.local_changed(l, &s)? else {
+                    let Some(changed) = self.local_changed(l, &mut s)? else {
                         // Vanished from disk since scan: wait for the next scan.
                         return Ok(Outcome::Deferred);
                     };
@@ -1170,7 +1170,7 @@ impl<R: RemoteDrive> Engine<R> {
 
         // 2. Content.
         let remote_changed = self.remote_changed(r, &s);
-        let Some(local_changed) = self.local_changed(&l, &s)? else {
+        let Some(local_changed) = self.local_changed(&l, &mut s)? else {
             // File disappeared from disk since the scan: defer until next scan.
             return Ok(Outcome::Deferred);
         };
@@ -1197,10 +1197,15 @@ impl<R: RemoteDrive> Engine<R> {
                 std::fs::rename(tmp.path(), &dest)?;
                 tmp.disarm();
                 let st = stat(&dest)?;
+                let hash = match &r.hash {
+                    Some(h) => Some(h.clone()),
+                    None => Some(bd_hash::hash_file(&dest)?),
+                };
                 self.store
-                    .local_set_stat(l.node_id, st.size, st.mtime_ns, st.file_id, r.hash.as_deref())?;
+                    .local_set_stat(l.node_id, st.size, st.mtime_ns, st.file_id, hash.as_deref())?;
                 l.size = st.size;
                 l.mtime_ns = st.mtime_ns;
+                l.hash = hash;
                 self.link(r, &l)?;
                 self.report.downloaded += 1;
                 Ok(Outcome::Done)
@@ -1496,6 +1501,14 @@ impl<R: RemoteDrive> Engine<R> {
             self.report.downloaded += 1;
         }
         let st = stat(&dest)?;
+        let hash = if r.is_folder {
+            None
+        } else {
+            match &r.hash {
+                Some(h) => Some(h.clone()),
+                None => Some(bd_hash::hash_file(&dest)?),
+            }
+        };
         let node = self.store.local_insert(
             self.drive,
             parent.node_id,
@@ -1504,7 +1517,7 @@ impl<R: RemoteDrive> Engine<R> {
             st.size,
             st.mtime_ns,
             st.file_id,
-            r.hash.as_deref(),
+            hash.as_deref(),
         )?;
         let Some(l) = self.store.local_get(node)? else {
             return Ok(Outcome::Deferred);
@@ -1590,14 +1603,22 @@ impl<R: RemoteDrive> Engine<R> {
     /// `Some(true)` if the local content differs from the last synced state,
     /// `Some(false)` if unchanged, or `None` if the file disappeared from disk
     /// since the scan.
-    fn local_changed(&mut self, l: &LocalRow, s: &SyncedRow) -> Result<Option<bool>> {
+    fn local_changed(&mut self, l: &LocalRow, s: &mut SyncedRow) -> Result<Option<bool>> {
         if l.is_folder {
             return Ok(Some(false));
         }
         let Some(hash) = self.local_hash(l)? else {
             return Ok(None);
         };
-        Ok(Some(Some(hash) != s.hash))
+        let Some(synced_hash) = &s.hash else {
+            if l.size != s.local_size || l.mtime_ns != s.local_mtime_ns {
+                return Ok(Some(true));
+            }
+            s.hash = Some(hash);
+            self.store.synced_put(self.drive, s)?;
+            return Ok(Some(false));
+        };
+        Ok(Some(&hash != synced_hash))
     }
 
     fn local_hash(&mut self, l: &LocalRow) -> Result<Option<String>> {
@@ -1629,6 +1650,11 @@ impl<R: RemoteDrive> Engine<R> {
     }
 
     fn link(&mut self, r: &RemoteRow, l: &LocalRow) -> Result<()> {
+        let hash = if r.is_folder {
+            None
+        } else {
+            r.hash.clone().or_else(|| l.hash.clone())
+        };
         self.store.synced_put(
             self.drive,
             &SyncedRow {
@@ -1637,7 +1663,7 @@ impl<R: RemoteDrive> Engine<R> {
                 parent_remote_id: r.parent_id.clone(),
                 name: r.name.clone(),
                 is_folder: r.is_folder,
-                hash: r.hash.clone(),
+                hash,
                 etag: r.etag.clone(),
                 local_size: l.size,
                 local_mtime_ns: l.mtime_ns,

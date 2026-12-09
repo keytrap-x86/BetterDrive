@@ -29,6 +29,7 @@ pub struct MemoryDrive {
     seq: u64,
     next_id: u64,
     page_size: usize,
+    omit_hashes: bool,
     /// Journal of the writes received through the RemoteDrive interface, for ordering tests.
     pub log: Vec<String>,
 }
@@ -61,12 +62,20 @@ impl MemoryDrive {
             seq: 1,
             next_id: 1,
             page_size: 50,
+            omit_hashes: false,
             log: Vec::new(),
         }
     }
 
     pub fn page_size(mut self, n: usize) -> Self {
         self.page_size = n.max(1);
+        self
+    }
+
+    /// Omit `quick_xor_hash` on file items, simulating SharePoint / OneDrive for
+    /// Business accounts that do not populate `file.hashes.quickXorHash`.
+    pub fn without_hashes(mut self) -> Self {
+        self.omit_hashes = true;
         self
     }
 
@@ -83,7 +92,11 @@ impl MemoryDrive {
             size: n.content.as_ref().map(|c| c.len() as u64).unwrap_or(0),
             etag: Some(Self::etag(id, n.version)),
             ctag: Some(format!("c{}", n.version)),
-            quick_xor_hash: n.content.as_ref().map(|c| bd_hash::hash_bytes(c)),
+            quick_xor_hash: if self.omit_hashes {
+                None
+            } else {
+                n.content.as_ref().map(|c| bd_hash::hash_bytes(c))
+            },
             modified: None,
             package: n.package,
             shared: false,
@@ -166,6 +179,13 @@ impl MemoryDrive {
             });
         }
         self.nodes.get_mut(id).unwrap().content = Some(content.to_vec());
+        self.bump(id);
+        Ok(())
+    }
+
+    /// Bumps an item's eTag/version without changing its content (e.g. a SharePoint metadata edit).
+    pub fn bump_etag(&mut self, id: &str) -> Result<()> {
+        self.live(id)?;
         self.bump(id);
         Ok(())
     }
@@ -343,8 +363,10 @@ impl RemoteDrive for MemoryDrive {
         if Self::etag(id, n.version) != if_match {
             return Err(GraphError::PreconditionFailed);
         }
+        let name = n.name.clone();
         let content = std::fs::read(src)?;
         self.write(id, &content)?;
+        self.log.push(format!("replace {name}"));
         Ok(self.to_item(id, &self.nodes[id]))
     }
 
