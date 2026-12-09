@@ -3219,6 +3219,55 @@ impl AppState {
         }
     }
 
+    /// Opens a synced Office document with native AutoSave (`ms-word:`, `ms-excel:`,
+    /// `ms-powerpoint:`), falling back cleanly to opening the local file or reporting an error.
+    pub fn open_office_item(&mut self, what: &str, cx: &mut Context<Self>) {
+        if !bd_model::names::is_safe_relative_path(what) {
+            return;
+        }
+        let name = what.rsplit('/').next().unwrap_or(what);
+        if bd_ffi::office_integration::core::office_uri_scheme(name).is_none() {
+            self.open_item(what, cx);
+            return;
+        }
+        let Some(bridge) = self.bridge.clone() else {
+            self.open_item(what, cx);
+            return;
+        };
+        let path = what.to_owned();
+        let req_path = path.clone();
+        let filename = name.to_owned();
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let reply = cx
+                .background_spawn(async move { call(&bridge, "web_url", json!({ "path": req_path })) })
+                .await;
+            let _ = this.update(cx, |this, cx| match reply {
+                Ok(reply) => match reply["url"].as_str().filter(|u| is_safe_https_url(u)) {
+                    Some(url) => {
+                        if let Some(office_uri) =
+                            bd_ffi::office_integration::core::build_office_open_uri(url, &filename)
+                        {
+                            if !this.host.open_office_item(&path, &office_uri, url) {
+                                cx.open_url(&office_uri);
+                            }
+                        } else {
+                            cx.open_url(url);
+                        }
+                    }
+                    None => this.open_item(&path, cx),
+                },
+                Err(e) => {
+                    if this.local_path(&path).is_some_and(|p| p.exists()) {
+                        this.open_item(&path, cx);
+                    } else {
+                        this.tell(Status::error(e), cx);
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
     /// Shows an item in the file manager.
     pub fn reveal_item(&mut self, what: &str, cx: &mut Context<Self>) {
         if !bd_model::names::is_safe_relative_path(what) {

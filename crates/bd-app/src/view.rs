@@ -506,12 +506,19 @@ impl ItemMenu {
                 s.copy_item_path(what, cx)
             }));
         }
+        let filename = self.what.rsplit('/').next().unwrap_or(self.what.as_ref());
+        let is_office = bd_ffi::office_integration::core::office_uri_scheme(filename).is_some();
         let mut menu = menu;
         if self.has_local {
+            menu = menu.item(entry(t!("item.open"), IconName::ExternalLink, |s, what, cx| {
+                s.open_item(what, cx)
+            }));
+            if is_office {
+                menu = menu.item(entry(t!("item.open_office"), IconName::ExternalLink, |s, what, cx| {
+                    s.open_office_item(what, cx)
+                }));
+            }
             menu = menu
-                .item(entry(t!("item.open"), IconName::ExternalLink, |s, what, cx| {
-                    s.open_item(what, cx)
-                }))
                 .item(entry(
                     t!("item.reveal", app = self.file_manager),
                     IconName::FolderOpen,
@@ -519,6 +526,12 @@ impl ItemMenu {
                 ))
                 .item(entry(t!("item.copy_path"), IconName::Copy, |s, what, cx| {
                     s.copy_item_path(what, cx)
+                }))
+                .separator();
+        } else if is_office {
+            menu = menu
+                .item(entry(t!("item.open_office"), IconName::ExternalLink, |s, what, cx| {
+                    s.open_office_item(what, cx)
                 }))
                 .separator();
         }

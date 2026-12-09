@@ -26,7 +26,7 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
     private var rootID: String?
     private var watcher: DispatchSourceTimer?
     private var reimportChecked = false
-    private static let reimportVersion = 1
+    private static let reimportVersion = 2
 
     required init(domain: NSFileProviderDomain) {
         self.domain = domain
@@ -486,6 +486,7 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
 }
 
 extension FileProviderExtension: NSFileProviderCustomAction {
+    private static let actionOpenWithAutoSave = "io.github.keytrap-x86.betterdrive.action.openWithAutoSave"
     private static let actionShare = "io.github.keytrap-x86.betterdrive.action.share"
     private static let actionCopyLink = "io.github.keytrap-x86.betterdrive.action.copyLink"
     private static let actionManageAccess = "io.github.keytrap-x86.betterdrive.action.manageAccess"
@@ -510,6 +511,16 @@ extension FileProviderExtension: NSFileProviderCustomAction {
                 let (engine, rootID) = try self.queue.sync { try self.ready() }
                 let id = self.engineID(first, rootID: rootID)
                 let rawAction = actionIdentifier.rawValue
+                if rawAction == Self.actionOpenWithAutoSave {
+                    self.performOpenWithAutoSave(
+                        engine: engine,
+                        itemIdentifier: first,
+                        itemID: id,
+                        progress: progress,
+                        completionHandler: completionHandler
+                    )
+                    return
+                }
                 if rawAction == Self.actionCopyLink {
                     let reply = try engine.call("share_link", ["id": id]) as? [String: Any]
                     guard let urlString = reply?["url"] as? String, urlString.hasPrefix("https://") else {
@@ -548,5 +559,109 @@ extension FileProviderExtension: NSFileProviderCustomAction {
             }
         }
         return progress
+    }
+
+    /// Resolves the cloud `https://` URL (offline via `bd_office_props_for_path`, then online via
+    /// `web_url`), constructs an `ms-word:` / `ms-excel:` / `ms-powerpoint:` URI, and launches
+    /// desktop Microsoft Office with AutoSave. Falls back gracefully if offline or Office is absent.
+    private func performOpenWithAutoSave(
+        engine: Engine,
+        itemIdentifier: NSFileProviderItemIdentifier,
+        itemID: String,
+        progress: Progress,
+        completionHandler: @escaping (Error?) -> Void
+    ) {
+        do {
+            let meta = try engine.call("item", ["id": itemID]) as? [String: Any]
+            let filename = meta?["name"] as? String ?? ""
+            guard OfficeURI.scheme(forFilename: filename) != nil else {
+                throw EngineError(code: "bad_request", message: "This file type does not support Office AutoSave.")
+            }
+
+            // 1. Try zero-network offline resolution via `bd_office_props_for_path`.
+            var remoteURL: String?
+            if let props = engine.officeProps(itemID: itemID),
+               let wopiSrc = props["wopiSrc"] as? String,
+               wopiSrc.hasPrefix("https://") {
+                remoteURL = wopiSrc
+            }
+
+            // 2. Fall back to Microsoft Graph `web_url` if offline metadata is unavailable.
+            if remoteURL == nil {
+                if let reply = try? engine.call("web_url", ["id": itemID]) as? [String: Any],
+                   let urlString = reply["url"] as? String,
+                   urlString.hasPrefix("https://") {
+                    remoteURL = urlString
+                }
+            }
+
+            // 3. If still unavailable (offline or unsynced item), fall back to the local file or report clearly.
+            guard let httpsURL = remoteURL,
+                  let officeURI = OfficeURI.buildOpenURI(remoteURL: httpsURL, filename: filename),
+                  let officeURL = OfficeURI.url(from: officeURI) else {
+                if let manager = NSFileProviderManager(for: self.domain) {
+                    let sem = DispatchSemaphore(value: 0)
+                    var localURL: URL?
+                    manager.getUserVisibleURL(for: itemIdentifier) { url, _ in
+                        localURL = url
+                        sem.signal()
+                    }
+                    _ = sem.wait(timeout: .now() + 5)
+                    if let localURL, FileManager.default.fileExists(atPath: localURL.path) {
+                        DispatchQueue.main.async {
+                            NSWorkspace.shared.open(localURL)
+                        }
+                        progress.completedUnitCount = 1
+                        completionHandler(nil)
+                        return
+                    }
+                }
+                throw EngineError(
+                    code: "network",
+                    message: "Unable to open with AutoSave: no cloud URL is available yet. Check your connection and make sure the file has finished syncing."
+                )
+            }
+
+            let webURL = URL(string: httpsURL)
+            DispatchQueue.main.async {
+                if NSWorkspace.shared.urlForApplication(toOpen: officeURL) != nil {
+                    NSWorkspace.shared.open(officeURL, configuration: NSWorkspace.OpenConfiguration()) { _, error in
+                        if let error {
+                            self.log.error("Office URI open failed: \(error.localizedDescription, privacy: .public)")
+                            if let webURL {
+                                DispatchQueue.main.async {
+                                    NSWorkspace.shared.open(webURL)
+                                }
+                                progress.completedUnitCount = 1
+                                completionHandler(nil)
+                            } else {
+                                completionHandler(error)
+                            }
+                        } else {
+                            progress.completedUnitCount = 1
+                            completionHandler(nil)
+                        }
+                    }
+                } else if let webURL {
+                    // Desktop Microsoft Office is not installed: open in Office on the web instead of failing.
+                    NSWorkspace.shared.open(webURL)
+                    progress.completedUnitCount = 1
+                    completionHandler(nil)
+                } else {
+                    completionHandler(
+                        NSError(
+                            domain: NSCocoaErrorDomain,
+                            code: NSFileReadUnknownError,
+                            userInfo: [
+                                NSLocalizedDescriptionKey: "Microsoft Office is not installed on this Mac."
+                            ]
+                        )
+                    )
+                }
+            }
+        } catch {
+            self.log.error("action openWithAutoSave: \(error.localizedDescription, privacy: .public)")
+            completionHandler(Enumerator.providerError(error))
+        }
     }
 }

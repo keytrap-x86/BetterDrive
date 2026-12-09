@@ -91,4 +91,29 @@ final class Engine: @unchecked Sendable {
         }
         return dict["ok"] ?? NSNull()
     }
+
+    /// Zero-network lookup of cached Office metadata (including `wopiSrc` remote URL)
+    /// via `bd_office_props_for_path`. Returns `nil` when offline metadata is unavailable.
+    func officeProps(mountPoint: String? = nil, localPath: String? = nil, itemID: String? = nil) -> [String: Any]? {
+        func withOptCString<R>(_ value: String?, _ body: (UnsafePointer<CChar>?) -> R) -> R {
+            if let value {
+                return value.withCString { body($0) }
+            }
+            return body(nil)
+        }
+        let raw: UnsafeMutablePointer<CChar>? = withOptCString(mountPoint) { cMount in
+            withOptCString(localPath) { cPath in
+                withOptCString(itemID) { cID in
+                    bd_office_props_for_path(handle, cMount, cPath, cID)
+                }
+            }
+        }
+        guard let raw else { return nil }
+        defer { bd_string_free(raw) }
+        let replyData = Data(bytesNoCopy: raw, count: strlen(raw), deallocator: .none)
+        guard let dict = try? JSONSerialization.jsonObject(with: replyData, options: [.fragmentsAllowed]) as? [String: Any],
+              let ok = dict["ok"] as? [String: Any]
+        else { return nil }
+        return ok
+    }
 }

@@ -43,9 +43,16 @@ extern "C" {
     );
     fn bd_host_ready();
     fn bd_host_onedrive(action: i32) -> i32;
+    fn bd_host_take_sync_links();
     fn bd_host_notify(title: *const c_char, body: *const c_char);
     fn bd_host_open_folder(domain_id: *const c_char);
     fn bd_host_open_item(domain_id: *const c_char, rel_path: *const c_char) -> i32;
+    fn bd_host_open_office_item(
+        domain_id: *const c_char,
+        rel_path: *const c_char,
+        office_uri: *const c_char,
+        web_url: *const c_char,
+    ) -> i32;
     fn bd_host_reveal_item(domain_id: *const c_char, rel_path: *const c_char) -> i32;
     fn bd_host_disk_usage(domain_id: *const c_char, files: *mut u64, bytes: *mut u64) -> i32;
     fn bd_host_available_disk_space() -> u64;
@@ -301,6 +308,16 @@ impl Host for MacHost {
         // SAFETY: `domain` and `rel` are valid NUL-terminated C strings living through the call.
         unsafe { bd_host_open_item(domain.as_ptr(), rel.as_ptr()) != 0 }
     }
+    fn open_office_item(&self, what: &str, office_uri: &str, web_url: &str) -> bool {
+        if !bd_model::names::is_safe_relative_path(what) {
+            return false;
+        }
+        let domain = self.domain_c();
+        let rel = c_string(what);
+        let uri = c_string(office_uri);
+        let web = c_string(web_url);
+        unsafe { bd_host_open_office_item(domain.as_ptr(), rel.as_ptr(), uri.as_ptr(), web.as_ptr()) != 0 }
+    }
     fn reveal_item(&self, what: &str) -> bool {
         if !bd_model::names::is_safe_relative_path(what) {
             return false;
@@ -471,6 +488,11 @@ impl Host for MacHost {
             }
         }
         Some(found)
+    }
+    fn take_sync_links(&self) {
+        if self.primary {
+            unsafe { bd_host_take_sync_links() }
+        }
     }
     fn stop_onedrive(&self) -> Result<(), String> {
         let marker = self.data_dir()?.join(STOPPED_FILE);
@@ -865,23 +887,34 @@ pub extern "C" fn bd_app_daemon_refresh() {
     cv.notify_all();
 }
 
-/// Saves a SharePoint "Sync" (`odopen://`) link for the UI process to open.
+/// Validates an incoming SharePoint "Sync" (`odopen://`) link, persists it for
+/// `take_link`, and dispatches `Command::ShowWindow` so `Accounts::open_link` runs.
+/// Returns `1` when the URL was a valid SharePoint sync link, `0` otherwise.
 #[no_mangle]
-pub extern "C" fn bd_app_daemon_leave_link(link: *const c_char) {
+pub extern "C" fn bd_app_open_link(link: *const c_char) -> i32 {
     if link.is_null() {
-        return;
+        return 0;
     }
     // SAFETY: Caller passes a valid null-terminated UTF-8 string from Swift.
     let Ok(raw) = unsafe { CStr::from_ptr(link) }.to_str() else {
-        return;
+        return 0;
     };
-    if bd_ffi::library::is_link(raw) {
-        // SAFETY: `bd_host_data_dir` takes no arguments and returns an owned C string freed by `take`.
-        let raw_root = unsafe { bd_host_data_dir() };
-        if let Some(root) = take(raw_root).map(PathBuf::from) {
-            bd_ffi::library::leave(&root, raw);
-        }
+    if !bd_ffi::library::is_link(raw) || bd_ffi::library::parse(raw).is_none() {
+        return 0;
     }
+    // SAFETY: `bd_host_data_dir` takes no arguments and returns an owned C string freed by `take`.
+    let Some(root) = take(unsafe { bd_host_data_dir() }).map(PathBuf::from) else {
+        return 0;
+    };
+    bd_ffi::library::leave(&root, raw);
+    crate::send(crate::Command::ShowWindow);
+    1
+}
+
+/// Saves a SharePoint "Sync" (`odopen://`) link for the UI process to open.
+#[no_mangle]
+pub extern "C" fn bd_app_daemon_leave_link(link: *const c_char) {
+    let _ = bd_app_open_link(link);
 }
 
 /// Stops the background daemon thread cleanly before the macOS host exits.

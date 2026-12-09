@@ -369,6 +369,12 @@ pub trait Host: Send + Sync + 'static {
     fn open_item(&self, _what: &str) -> bool {
         false
     }
+    /// Opens an Office document with native AutoSave via an `ms-word:` / `ms-excel:` /
+    /// `ms-powerpoint:` URI, falling back to `web_url` or the local file if needed.
+    /// False: the window falls back to opening `office_uri` directly.
+    fn open_office_item(&self, _what: &str, _office_uri: &str, _web_url: &str) -> bool {
+        false
+    }
     /// Reveals an item inside the synced folder in the file manager.
     /// False: the window falls back to revealing `local_path(what)`.
     fn reveal_item(&self, _what: &str) -> bool {
