@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use bd_cloudfiles::{Sent, Source};
+use bd_cloudfiles::{Sent, Source, Wakeup};
 use fuser::{BackgroundSession, Config, MountOption};
 
 use crate::cache::Cache;
@@ -43,7 +43,7 @@ fn is_broken(folder: &Path) -> bool {
     std::fs::metadata(folder).is_err_and(|e| e.raw_os_error() == Some(libc::ENOTCONN))
 }
 
-pub fn mount(options: &Options, source: Arc<dyn Source>) -> Result<Mount, String> {
+pub fn mount(options: &Options, source: Arc<dyn Source>, on_local_change: Option<Wakeup>) -> Result<Mount, String> {
     let folder = &options.folder;
     if is_broken(folder) {
         release(folder);
@@ -59,7 +59,7 @@ pub fn mount(options: &Options, source: Arc<dyn Source>) -> Result<Mount, String
     let cache = Cache::open(&options.data.join("contents")).map_err(|e| format!("opening the cache: {e}"))?;
     let aside = options.data.join("aside");
     std::fs::create_dir_all(&aside).map_err(|e| format!("creating {}: {e}", aside.display()))?;
-    let shared = Arc::new(Shared::new(source, &options.root_id, cache, aside));
+    let shared = Shared::new(source, &options.root_id, cache, aside, on_local_change);
     let mut config = Config::default();
     config.mount_options = vec![
         MountOption::FSName("betterdrive".into()),
@@ -71,6 +71,7 @@ pub fn mount(options: &Options, source: Arc<dyn Source>) -> Result<Mount, String
     // Several programs read at once, and a download must not hold a listing.
     config.n_threads = Some(8);
     let session = fuser::spawn_mount(Fs(shared.clone()), folder, &config).map_err(|e| {
+        shared.shutdown();
         if e.kind() == std::io::ErrorKind::NotFound {
             "FUSE is not installed: install the fuse3 package".to_owned()
         } else {
@@ -89,7 +90,15 @@ impl Mount {
         &self.folder
     }
 
-    /// Sends what was created or modified in the folder and has settled.
+    /// Dispatches settled creations and modifications into the bounded upload
+    /// worker pool without blocking on in-flight transfers. Returns completed
+    /// counts since the last call plus the earliest pending settle deadline.
+    pub fn dispatch_local_changes(&self) -> Sent {
+        self.shared.dispatch_local_changes()
+    }
+
+    /// Sends what was created or modified in the folder and has settled,
+    /// waiting for dispatched uploads in the bounded worker pool to finish.
     pub fn send_local_changes(&self) -> Sent {
         self.shared.send_local_changes()
     }
@@ -113,5 +122,6 @@ impl Drop for Mount {
                 release(&self.folder);
             }
         }
+        self.shared.shutdown();
     }
 }

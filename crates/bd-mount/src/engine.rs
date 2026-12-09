@@ -5,17 +5,17 @@ use std::time::Duration;
 use bd_auth::Authenticator;
 #[cfg(windows)]
 use bd_cloudfiles::Presentation;
-use bd_cloudfiles::{Entry, Source};
+use bd_cloudfiles::{Entry, Source, SourceError};
 use bd_ffi::write::{self, Guard, Op, Plan, WriteError};
 use bd_graph::{GraphClient, RemoteDrive};
 use bd_provider::Provider;
 use bd_store::Store;
 use bd_sync::observe_remote;
-use tokio::sync::Notify;
+use tokio::sync::{watch, Notify};
 
 /// The adapter of this system, serving the folder.
 #[cfg(windows)]
-type Mounted = bd_cloudfiles::Mount;
+type Mounted = Arc<bd_cloudfiles::Mount>;
 #[cfg(target_os = "linux")]
 type Mounted = Arc<bd_fuse::Mount>;
 
@@ -25,9 +25,14 @@ type Started = ();
 #[cfg(target_os = "linux")]
 type Started = Arc<bd_fuse::Mount>;
 
-thread_local! {
-    /// Code of the last refusal met on this thread.
-    static LAST: std::cell::Cell<&'static str> = const { std::cell::Cell::new("") };
+fn is_passing_code(code: &str) -> bool {
+    matches!(code, "network" | "not_signed_in" | "internal")
+}
+
+fn classify_write_error(e: WriteError) -> SourceError {
+    let code = bd_ffi::write_code(&e);
+    let message = e.to_string();
+    SourceError::new(code, message, is_passing_code(code))
 }
 
 /// Children are read from the database this many at a time.
@@ -83,7 +88,7 @@ pub struct Config {
 /// The folder being served. Dropping it (or [`Engine::stop`]) stops serving;
 /// the folder and its registration stay.
 pub struct Engine {
-    stop: Arc<Notify>,
+    stop: watch::Sender<bool>,
     nudge: Arc<Notify>,
     thread: Option<std::thread::JoinHandle<()>>,
     folder: PathBuf,
@@ -96,10 +101,10 @@ impl Engine {
     /// File Explorer can use it.
     pub fn start(config: Config) -> Result<Self, String> {
         let (ready, started) = std::sync::mpsc::channel();
-        let stop = Arc::new(Notify::new());
+        let (stop, stop_rx) = watch::channel(false);
         let nudge = Arc::new(Notify::new());
         let folder = config.folder.clone();
-        let (stop_in, nudge_in) = (stop.clone(), nudge.clone());
+        let nudge_in = nudge.clone();
         let thread = std::thread::Builder::new()
             .name("betterdrive-mount".into())
             .spawn(move || {
@@ -110,7 +115,7 @@ impl Engine {
                         return;
                     }
                 };
-                runtime.block_on(serve(config, ready, stop_in, nudge_in));
+                runtime.block_on(serve(config, ready, stop_rx, nudge_in));
             })
             .map_err(|e| e.to_string())?;
         match started.recv() {
@@ -147,7 +152,7 @@ impl Engine {
     }
 
     fn halt(&mut self) {
-        self.stop.notify_one();
+        let _ = self.stop.send(true);
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
@@ -193,15 +198,15 @@ impl Drive {
         }
     }
 
-    fn fail(&self, e: WriteError) -> String {
-        let code = bd_ffi::write_code(&e);
-        LAST.set(code);
-        e.to_string()
+    fn fail(&self, e: WriteError) -> SourceError {
+        classify_write_error(e)
     }
 
     /// Checks a change against permissions and any configured write scope, without any network call.
-    fn check(&self, op: Op) -> Result<Plan, String> {
-        let provider = self.locked()?;
+    fn check(&self, op: Op) -> Result<Plan, SourceError> {
+        let provider = self
+            .locked()
+            .map_err(|m| SourceError::new("internal", m, true))?;
         let guard = Guard {
             store: provider.store(),
             drive: self.drive_id,
@@ -257,10 +262,9 @@ impl Drive {
     }
 
     /// Checks, sends to OneDrive, records what OneDrive did.
-    fn send(&self, op: Op) -> Result<Option<Entry>, String> {
+    fn send(&self, op: Op) -> Result<Option<Entry>, SourceError> {
         if bd_ffi::prefs::sync(&self.data_dir).paused {
-            LAST.set("network");
-            return Err("sync is paused".into());
+            return Err(SourceError::new("network", "sync is paused", true));
         }
         let (kind, what, total, key) = self.describe(&op);
         let reactive_perm_target = match &op {
@@ -335,13 +339,15 @@ impl Drive {
                         );
                     }
                 }
-                let reason = self.fail(e);
-                doing.failed(&reason);
-                return Err(reason);
+                let err = self.fail(e);
+                doing.failed(&err.message);
+                return Err(err);
             }
         };
         doing.done();
-        let provider = self.locked()?;
+        let provider = self
+            .locked()
+            .map_err(|m| SourceError::new("internal", m, true))?;
         let guard = Guard {
             store: provider.store(),
             drive: self.drive_id,
@@ -350,12 +356,16 @@ impl Drive {
         let Some(item) = guard.record(done).map_err(|e| self.fail(e))? else {
             return Ok(None);
         };
-        let item = provider.item(&item.id).map_err(|e| e.to_string())?;
+        let item = provider
+            .item(&item.id)
+            .map_err(|e| SourceError::new("internal", e.to_string(), true))?;
         Ok(item.map(entry_of))
     }
 
-    fn write(&self, action: &'static str, op: Op) -> Result<Entry, String> {
-        let entry = self.send(op)?.ok_or("the item is not visible")?;
+    fn write(&self, action: &'static str, op: Op) -> Result<Entry, SourceError> {
+        let entry = self
+            .send(op)?
+            .ok_or_else(|| SourceError::new("internal", "the item is not visible", true))?;
         (self.on_event)(Event::Sent {
             action,
             what: entry.name.clone(),
@@ -438,7 +448,7 @@ impl Source for Drive {
         }
     }
 
-    fn check_delete(&self, id: &str) -> Result<(), String> {
+    fn check_delete(&self, id: &str) -> Result<(), SourceError> {
         self.check(Op::Delete {
             id: id.to_owned(),
             base: None,
@@ -447,7 +457,7 @@ impl Source for Drive {
         .map(|_| ())
     }
 
-    fn delete(&self, id: &str) -> Result<(), String> {
+    fn delete(&self, id: &str) -> Result<(), SourceError> {
         let what = self.name_of(id);
         match self.send(Op::Delete {
             id: id.to_owned(),
@@ -459,15 +469,12 @@ impl Source for Drive {
                 Ok(())
             }
             // Already deleted on OneDrive (e.g. its parent folder was just deleted recursively).
-            Err(_) if LAST.get() == "not_found" => {
-                LAST.set("");
-                Ok(())
-            }
+            Err(e) if e.code == "not_found" => Ok(()),
             Err(e) => Err(e),
         }
     }
 
-    fn check_move(&self, id: &str, parent_id: &str, name: &str) -> Result<(), String> {
+    fn check_move(&self, id: &str, parent_id: &str, name: &str) -> Result<(), SourceError> {
         self.check(Op::Move {
             id: id.to_owned(),
             parent: parent_id.to_owned(),
@@ -476,7 +483,7 @@ impl Source for Drive {
         .map(|_| ())
     }
 
-    fn move_item(&self, id: &str, parent_id: &str, name: &str) -> Result<(), String> {
+    fn move_item(&self, id: &str, parent_id: &str, name: &str) -> Result<(), SourceError> {
         self.send(Op::Move {
             id: id.to_owned(),
             parent: parent_id.to_owned(),
@@ -489,7 +496,7 @@ impl Source for Drive {
         Ok(())
     }
 
-    fn create_folder(&self, parent_id: &str, name: &str) -> Result<Entry, String> {
+    fn create_folder(&self, parent_id: &str, name: &str) -> Result<Entry, SourceError> {
         self.write(
             "create_folder",
             Op::CreateFolder {
@@ -499,7 +506,7 @@ impl Source for Drive {
         )
     }
 
-    fn create_file(&self, parent_id: &str, name: &str, content: &Path) -> Result<Entry, String> {
+    fn create_file(&self, parent_id: &str, name: &str, content: &Path) -> Result<Entry, SourceError> {
         let op = Op::CreateFile {
             parent: parent_id.to_owned(),
             name: name.to_owned(),
@@ -508,7 +515,7 @@ impl Source for Drive {
         self.write("create_file", op)
     }
 
-    fn replace(&self, id: &str, version: &str, content: &Path) -> Result<Entry, String> {
+    fn replace(&self, id: &str, version: &str, content: &Path) -> Result<Entry, SourceError> {
         // Require the version the local folder was based on to still match OneDrive
         // so concurrent remote edits are never silently overwritten.
         self.write(
@@ -521,7 +528,7 @@ impl Source for Drive {
         )
     }
 
-    fn check_create(&self, parent_id: &str, name: &str) -> Result<(), String> {
+    fn check_create(&self, parent_id: &str, name: &str) -> Result<(), SourceError> {
         self.check(Op::CreateFolder {
             parent: parent_id.to_owned(),
             name: name.to_owned(),
@@ -529,7 +536,7 @@ impl Source for Drive {
         .map(|_| ())
     }
 
-    fn check_replace(&self, id: &str) -> Result<(), String> {
+    fn check_replace(&self, id: &str) -> Result<(), SourceError> {
         let op = Op::Replace {
             id: id.to_owned(),
             src: PathBuf::new(),
@@ -542,16 +549,9 @@ impl Source for Drive {
         bd_ffi::write::stays_local(name)
     }
 
-    fn passing(&self) -> bool {
-        // No network, expired sign-in, busy database: the change waits.
-        matches!(LAST.get(), "network" | "not_signed_in" | "internal")
-    }
-
-    fn refused(&self, action: &str, what: &str, reason: &str) {
-        let code = match LAST.replace("") {
-            "" => "internal",
-            c => c,
-        };
+    fn refused(&self, action: &str, what: &str, err: &SourceError) {
+        let code = if err.code.is_empty() { "internal" } else { err.code };
+        let reason = err.message.as_str();
         // System and temporary files do not deserve an alert.
         if code != "ignored" {
             let kind = match action {
@@ -561,7 +561,7 @@ impl Source for Drive {
                 _ => bd_activity::Kind::Upload,
             };
             // Changes that only wait (no network…) were already told as failed.
-            if !matches!(code, "network" | "not_signed_in" | "internal") {
+            if !is_passing_code(code) {
                 bd_activity::note(&self.account, kind, what, bd_activity::Outcome::Refused, 0, reason);
             }
             bd_ffi::append_refusal(&self.data_dir.join(bd_ffi::REFUSALS_FILE), action, what, code, reason);
@@ -569,7 +569,7 @@ impl Source for Drive {
         (self.on_event)(Event::Refused {
             action: action.to_owned(),
             what: what.to_owned(),
-            reason: reason.to_owned(),
+            reason: err.message.clone(),
         });
     }
 }
@@ -668,7 +668,7 @@ struct Prepared {
 }
 
 /// Everything that can fail before the folder is served.
-fn prepare(config: &Config) -> Result<Prepared, String> {
+fn prepare(config: &Config, local_nudge: Arc<Notify>) -> Result<Prepared, String> {
     let db = config.data_dir.join("state.db");
     let store = Store::open(&db).map_err(|e| e.to_string())?;
     let (drive_id, account) = signed_in(&store)?;
@@ -710,22 +710,26 @@ fn prepare(config: &Config) -> Result<Prepared, String> {
         downloading: Mutex::new(Default::default()),
         account: config.data_dir.to_string_lossy().into_owned(),
     });
+    let wakeup: bd_cloudfiles::Wakeup = Arc::new(move || local_nudge.notify_one());
     #[cfg(windows)]
     let mounted = {
-        let mounted = bd_cloudfiles::mount(
-            &config.folder,
-            &presentation(
-                &registration_account(&config.data_dir, &account),
-                &config.icon,
-                &config
-                    .folder
-                    .file_name()
-                    .map_or(crate::DEFAULT_FOLDER_NAME.into(), |name| name.to_string_lossy()),
-            ),
-            &root.id,
-            drive.clone(),
-        )
-        .map_err(|e| e.to_string())?;
+        let mounted = Arc::new(
+            bd_cloudfiles::mount(
+                &config.folder,
+                &presentation(
+                    &registration_account(&config.data_dir, &account),
+                    &config.icon,
+                    &config
+                        .folder
+                        .file_name()
+                        .map_or(crate::DEFAULT_FOLDER_NAME.into(), |name| name.to_string_lossy()),
+                ),
+                &root.id,
+                drive.clone(),
+                Some(wakeup),
+            )
+            .map_err(|e| e.to_string())?,
+        );
         // Register native Microsoft Office co-authoring & AutoSave hook.
         // If an existing profile pre-dates `webUrl` caching in `account.json`,
         // fetch `drive_info()` once in the background and register right after.
@@ -762,7 +766,7 @@ fn prepare(config: &Config) -> Result<Prepared, String> {
             data: config.data_dir.join("folder"),
             root_id: root.id.clone(),
         };
-        let mounted = Arc::new(bd_fuse::mount(&options, drive.clone())?);
+        let mounted = Arc::new(bd_fuse::mount(&options, drive.clone(), Some(wakeup))?);
         // Remembered only AFTER mounting succeeds so `is_registered` never lies.
         let _ = std::fs::write(
             config.data_dir.join(FOLDER_FILE),
@@ -787,10 +791,60 @@ fn prepare(config: &Config) -> Result<Prepared, String> {
     })
 }
 
+/// Drives local-change dispatch on immediate wakeups, exact settle deadlines,
+/// and a fallback periodic tick, completely decoupled from remote polling/refresh.
+async fn run_local_loop<P, F, Fut>(
+    mut stop_rx: watch::Receiver<bool>,
+    local_nudge: Arc<Notify>,
+    fallback_tick: Duration,
+    mut is_paused: P,
+    mut dispatch: F,
+) where
+    P: FnMut() -> bool,
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = bd_cloudfiles::Sent>,
+{
+    let mut ticks = tokio::time::interval(fallback_tick);
+    ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut settle_deadline: Option<tokio::time::Instant> = None;
+
+    loop {
+        if *stop_rx.borrow() {
+            break;
+        }
+        tokio::select! {
+            biased;
+            res = stop_rx.changed() => {
+                if res.is_err() || *stop_rx.borrow() {
+                    break;
+                }
+            }
+            _ = local_nudge.notified() => {}
+            _ = async {
+                if let Some(deadline) = settle_deadline {
+                    tokio::time::sleep_until(deadline).await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {}
+            _ = ticks.tick() => {}
+        }
+        if *stop_rx.borrow() {
+            break;
+        }
+        if is_paused() {
+            settle_deadline = None;
+            continue;
+        }
+        let sent = dispatch().await;
+        settle_deadline = sent.next_ready_in.map(|d| tokio::time::Instant::now() + d);
+    }
+}
+
 async fn serve(
     config: Config,
     ready: std::sync::mpsc::Sender<Result<Started, String>>,
-    stop: Arc<Notify>,
+    stop_rx: watch::Receiver<bool>,
     nudge: Arc<Notify>,
 ) {
     let folder_label = config
@@ -798,15 +852,15 @@ async fn serve(
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| config.folder.display().to_string());
+    let local_nudge = Arc::new(Notify::new());
     let Prepared {
-        #[cfg_attr(target_os = "linux", allow(unused_variables))]
         drive,
         mounted,
         mut updates,
         mut delta,
         auth,
         drive_id,
-    } = match prepare(&config) {
+    } = match prepare(&config, local_nudge.clone()) {
         Ok(parts) => parts,
         Err(e) => {
             bd_activity::log_error("folder", &folder_label, format!("Could not start folder engine: {e}"));
@@ -819,8 +873,37 @@ async fn serve(
     let _ = ready.send(Ok(()));
     #[cfg(target_os = "linux")]
     let _ = ready.send(Ok(mounted.clone()));
-    let report = config.on_event.clone();
 
+    let local_data_dir = config.data_dir.clone();
+    let local_mounted = mounted.clone();
+    let local_stop = stop_rx.clone();
+    let local_nudge_for_task = local_nudge.clone();
+    let local_task = tokio::spawn(async move {
+        run_local_loop(
+            local_stop,
+            local_nudge_for_task,
+            TICK,
+            || bd_ffi::prefs::sync(&local_data_dir).paused,
+            || {
+                let m = local_mounted.clone();
+                async move {
+                    tokio::task::spawn_blocking(move || m.dispatch_local_changes())
+                        .await
+                        .unwrap_or_default()
+                }
+            },
+        )
+        .await;
+    });
+
+    let remote_mounted = mounted.clone();
+    let remote_data_dir = config.data_dir.clone();
+    #[cfg(windows)]
+    let remote_folder = config.folder.clone();
+    let remote_label = folder_label.clone();
+    let remote_poll = config.poll;
+    let report = config.on_event.clone();
+    let mut remote_stop = stop_rx;
     // The folder may be behind if OneDrive changed while nothing was serving it.
     let mut refresh = true;
     #[cfg(windows)]
@@ -832,16 +915,28 @@ async fn serve(
     let mut ticks = tokio::time::interval(TICK);
     ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut tick = 0u32;
-    let mut prefs = bd_ffi::prefs::sync(&config.data_dir);
+    let mut prefs = bd_ffi::prefs::sync(&remote_data_dir);
     loop {
+        if *remote_stop.borrow() {
+            break;
+        }
         tokio::select! {
-            _ = stop.notified() => break,
+            biased;
+            res = remote_stop.changed() => {
+                if res.is_err() || *remote_stop.borrow() {
+                    break;
+                }
+            }
             _ = nudge.notified() => {
                 refresh = true;
             }
             _ = ticks.tick() => {}
         }
-        let now = bd_ffi::prefs::sync(&config.data_dir);
+        if *remote_stop.borrow() {
+            break;
+        }
+        let now = bd_ffi::prefs::sync(&remote_data_dir);
+        let unpaused = prefs.paused && !now.paused;
         if now.hidden_folders != prefs.hidden_folders || now.paused != prefs.paused {
             refresh = true;
             #[cfg(windows)]
@@ -850,20 +945,21 @@ async fn serve(
             }
         }
         prefs = now;
+        if unpaused {
+            local_nudge.notify_one();
+        }
         if prefs.paused {
             continue;
         }
-        // What was created or modified in the folder goes first.
-        tokio::task::block_in_place(|| mounted.send_local_changes());
         tick += 1;
-        if config.poll && tick % POLL_EVERY == 1 {
+        if remote_poll && tick % POLL_EVERY == 1 {
             if let Some(updates) = updates.as_mut() {
                 match observe_remote(&mut delta, updates, drive_id, |_| {}).await {
                     Ok(scan) => {
                         refresh |= scan.upserted + scan.deleted > 0;
-                        if bd_ffi::library::load(&config.data_dir).is_some() {
+                        if bd_ffi::library::load(&remote_data_dir).is_some() {
                             if let Ok(changed) = bd_ffi::library::sync_permissions(
-                                &config.data_dir,
+                                &remote_data_dir,
                                 &auth,
                                 updates,
                                 drive_id,
@@ -876,7 +972,7 @@ async fn serve(
                         }
                     }
                     Err(e) => {
-                        bd_activity::log_error("sync", &folder_label, format!("OneDrive could not be read: {e}"));
+                        bd_activity::log_error("sync", &remote_label, format!("OneDrive could not be read: {e}"));
                         report(Event::Trouble(format!("OneDrive could not be read: {e}")));
                     }
                 }
@@ -885,7 +981,7 @@ async fn serve(
         #[cfg(windows)]
         {
             let skipped_due = retry_skipped_at.is_some_and(|at| tick >= at);
-            let stale = mounted.is_stale();
+            let stale = remote_mounted.is_stale();
             if !refresh && !stale && !skipped_due && !force_refresh {
                 continue;
             }
@@ -894,7 +990,12 @@ async fn serve(
                 None => drive.locked().ok().and_then(|p| p.store().change_anchor(drive_id).ok()),
             };
             // Skip redundant full folder walks when a nudge fired with no new remote changes.
-            if !force_refresh && !stale && !skipped_due && current_anchor.is_some() && current_anchor == last_reconciled_anchor {
+            if !force_refresh
+                && !stale
+                && !skipped_due
+                && current_anchor.is_some()
+                && current_anchor == last_reconciled_anchor
+            {
                 refresh = false;
                 continue;
             }
@@ -902,19 +1003,27 @@ async fn serve(
             force_refresh = false;
             retry_skipped_at = None;
             // The refresh walks the folder: keep it off the async threads.
-            let refresh_result = tokio::task::block_in_place(|| mounted.refresh());
+            let m = remote_mounted.clone();
+            let refresh_result = match tokio::task::spawn_blocking(move || m.refresh()).await {
+                Ok(res) => res,
+                Err(e) => Err(bd_cloudfiles::Error::Sync(e.to_string())),
+            };
             if let Ok(provider) = drive.locked() {
                 provider.store().shrink_memory();
             }
             match refresh_result {
                 Ok(done) => {
-                    let pending_pins = crate::take_pending_pins(&config.data_dir);
+                    let pending_pins = crate::take_pending_pins(&remote_data_dir);
                     if !pending_pins.is_empty() {
-                        let (restored, skipped) =
-                            tokio::task::block_in_place(|| bd_cloudfiles::takeover::restore_pin_states(&config.folder, &pending_pins));
+                        let pin_folder = remote_folder.clone();
+                        let (restored, skipped) = tokio::task::spawn_blocking(move || {
+                            bd_cloudfiles::takeover::restore_pin_states(&pin_folder, &pending_pins)
+                        })
+                        .await
+                        .unwrap_or((0, 0));
                         bd_activity::log_info(
                             "folder",
-                            &folder_label,
+                            &remote_label,
                             format!("Restored offline pin state on {restored} item(s) after takeover ({skipped} skipped)"),
                         );
                     }
@@ -929,7 +1038,7 @@ async fn serve(
                     }
                 }
                 Err(e) => {
-                    bd_activity::log_error("folder", &folder_label, format!("Folder refresh failed: {e}"));
+                    bd_activity::log_error("folder", &remote_label, format!("Folder refresh failed: {e}"));
                     report(Event::Trouble(format!("the folder could not be refreshed: {e}")));
                 }
             }
@@ -937,10 +1046,16 @@ async fn serve(
         #[cfg(target_os = "linux")]
         if std::mem::take(&mut refresh) {
             // Folders are listed from the database: forgetting what was listed is enough.
-            mounted.refresh();
+            remote_mounted.refresh();
+            if let Ok(provider) = drive.locked() {
+                provider.store().shrink_memory();
+            }
         }
     }
+
+    let _ = local_task.await;
     bd_activity::log_info("folder", &folder_label, "Folder engine stopped");
+    drop(remote_mounted);
     drop(mounted);
 }
 
@@ -991,10 +1106,211 @@ pub fn unregister(data_dir: &Path) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    use bd_cloudfiles::Sent;
+    use bd_ffi::write::WriteError;
+    use tokio::sync::{watch, Notify};
+
     #[test]
     fn graph_dates_become_unix_seconds() {
         assert_eq!(super::unix_seconds("2023-11-14T22:13:20Z"), Some(1_700_000_000));
         assert_eq!(super::unix_seconds("2023-11-14T22:13:20.123Z"), Some(1_700_000_000));
         assert_eq!(super::unix_seconds("yesterday"), None);
+    }
+
+    #[test]
+    fn classify_write_error_separates_passing_and_refused_concurrently() {
+        let handles: Vec<_> = (0..8)
+            .map(|i| {
+                std::thread::spawn(move || {
+                    for _ in 0..50 {
+                        if i % 2 == 0 {
+                            let err = super::classify_write_error(WriteError::NotSignedIn("expired".into()));
+                            assert_eq!(err.code, "not_signed_in");
+                            assert!(err.passing);
+                        } else {
+                            let err = super::classify_write_error(WriteError::AccessDenied("forbidden".into()));
+                            assert_eq!(err.code, "access_denied");
+                            assert!(!err.passing);
+                        }
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+        let not_found = super::classify_write_error(WriteError::NotFound("item-1".into()));
+        assert_eq!(not_found.code, "not_found");
+        assert!(!not_found.passing);
+        let changed = super::classify_write_error(WriteError::Changed);
+        assert_eq!(changed.code, "changed");
+        assert!(!changed.passing);
+    }
+
+    #[test]
+    fn local_loop_wakes_on_nudge_and_exact_settle_deadline() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let (stop_tx, stop_rx) = watch::channel(false);
+            let local_nudge = Arc::new(Notify::new());
+            let calls = Arc::new(AtomicUsize::new(0));
+            let done = Arc::new(Notify::new());
+
+            let calls_in = calls.clone();
+            let done_in = done.clone();
+            let nudge_in = local_nudge.clone();
+
+            let task = tokio::spawn(async move {
+                super::run_local_loop(
+                    stop_rx,
+                    nudge_in,
+                    // Long fallback tick ensures wakeups come from nudge + exact settle deadline.
+                    Duration::from_secs(60),
+                    || false,
+                    move || {
+                        let calls = calls_in.clone();
+                        let done = done_in.clone();
+                        async move {
+                            let n = calls.fetch_add(1, Ordering::SeqCst);
+                            match n {
+                                // Initial immediate tick from interval(60s): nothing pending yet.
+                                0 => Sent::default(),
+                                // Woken by local_nudge: file still settling for 80 ms.
+                                1 => Sent {
+                                    waiting: 1,
+                                    next_ready_in: Some(Duration::from_millis(80)),
+                                    ..Sent::default()
+                                },
+                                // Woken by exact settle deadline: upload dispatched & completed.
+                                _ => {
+                                    done.notify_one();
+                                    Sent {
+                                        created: 1,
+                                        ..Sent::default()
+                                    }
+                                }
+                            }
+                        }
+                    },
+                )
+                .await;
+            });
+
+            // Wait briefly for the initial tick (call 0) to complete.
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+            let started = Instant::now();
+            local_nudge.notify_one();
+            tokio::time::timeout(Duration::from_secs(2), done.notified())
+                .await
+                .expect("settle deadline should wake local loop without waiting for 60s tick");
+            let elapsed = started.elapsed();
+            assert!(
+                elapsed >= Duration::from_millis(60) && elapsed < Duration::from_millis(1500),
+                "expected wakeup near 80ms settle deadline, got {elapsed:?}"
+            );
+            assert!(calls.load(Ordering::SeqCst) >= 3);
+
+            let _ = stop_tx.send(true);
+            tokio::time::timeout(Duration::from_secs(2), task)
+                .await
+                .expect("local loop should exit cleanly on stop")
+                .unwrap();
+        });
+    }
+
+    #[test]
+    fn slow_local_dispatch_does_not_block_independent_remote_wakeup() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let (stop_tx, stop_rx) = watch::channel(false);
+            let local_nudge = Arc::new(Notify::new());
+            let remote_nudge = Arc::new(Notify::new());
+            let release_local = Arc::new(Notify::new());
+            let local_entered = Arc::new(Notify::new());
+            let remote_ran = Arc::new(AtomicUsize::new(0));
+
+            let release_in = release_local.clone();
+            let entered_in = local_entered.clone();
+            let local_nudge_in = local_nudge.clone();
+            let local_stop = stop_rx.clone();
+            let local_task = tokio::spawn(async move {
+                let first = Arc::new(std::sync::atomic::AtomicBool::new(true));
+                super::run_local_loop(
+                    local_stop,
+                    local_nudge_in,
+                    Duration::from_secs(60),
+                    || false,
+                    move || {
+                        let first = first.clone();
+                        let release = release_in.clone();
+                        let entered = entered_in.clone();
+                        async move {
+                            if first.swap(false, Ordering::SeqCst) {
+                                entered.notify_one();
+                                release.notified().await;
+                            }
+                            Sent::default()
+                        }
+                    },
+                )
+                .await;
+            });
+
+            // Wait until local loop is blocked inside its dispatch.
+            tokio::time::timeout(Duration::from_secs(2), local_entered.notified())
+                .await
+                .unwrap();
+
+            // Independent remote wakeup must proceed immediately without waiting on local_task.
+            let mut remote_stop = stop_rx;
+            let remote_ran_in = remote_ran.clone();
+            let remote_done = Arc::new(Notify::new());
+            let remote_done_in = remote_done.clone();
+            let remote_nudge_in = remote_nudge.clone();
+            let remote_task = tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        biased;
+                        res = remote_stop.changed() => {
+                            if res.is_err() || *remote_stop.borrow() {
+                                break;
+                            }
+                        }
+                        _ = remote_nudge_in.notified() => {
+                            remote_ran_in.fetch_add(1, Ordering::SeqCst);
+                            remote_done_in.notify_one();
+                        }
+                    }
+                }
+            });
+
+            remote_nudge.notify_one();
+            tokio::time::timeout(Duration::from_millis(500), remote_done.notified())
+                .await
+                .expect("remote loop should not be blocked by local dispatch");
+            assert_eq!(remote_ran.load(Ordering::SeqCst), 1);
+
+            let _ = stop_tx.send(true);
+            release_local.notify_one();
+            tokio::time::timeout(Duration::from_secs(2), async {
+                let _ = tokio::join!(local_task, remote_task);
+            })
+            .await
+            .expect("both loops should stop cleanly");
+        });
     }
 }
