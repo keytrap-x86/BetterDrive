@@ -856,18 +856,42 @@ impl Bridge {
                     .flatten()
                     .filter(|p| !p.is_empty())
                     .unwrap_or_else(|| item.name.clone());
-                let size = item.size;
+                let remote_row = inner
+                    .provider()?
+                    .store()
+                    .remote_get(inner.drive()?, &id)
+                    .ok()
+                    .flatten();
+                let size = remote_row.as_ref().map_or(item.size, |r| r.size);
+                let expected = bd_graph::DownloadExpectation {
+                    size: Some(size),
+                    quick_xor_hash: remote_row.as_ref().and_then(|r| r.hash.clone()),
+                    if_match: remote_row.as_ref().and_then(|r| r.etag.clone()),
+                };
                 // The download does not touch the database: release the lock during the network call.
                 drop(inner);
+                static FETCH_SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                let serial = FETCH_SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let file_name = dest
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "fetch".to_owned());
+                let tmp = dest.with_file_name(format!(".{file_name}.tmp-{}-{serial}", std::process::id()));
                 let mut graph = self.graph()?;
                 let account = self.data_dir.to_string_lossy().into_owned();
                 let doing = bd_activity::begin(&account, bd_activity::Kind::Download, &rel_path, size);
-                match self.runtime.block_on(graph.download(&id, &dest)) {
-                    Ok(()) => {
+                match self.runtime.block_on(graph.download(&id, &tmp, &expected)) {
+                    Ok(_receipt) => {
+                        if let Err(e) = std::fs::rename(&tmp, &dest) {
+                            let _ = std::fs::remove_file(&tmp);
+                            doing.failed(&e.to_string());
+                            return Err(Failure::new("internal", e));
+                        }
                         doing.done();
                         Ok(json!({ "dest": dest }))
                     }
                     Err(e) => {
+                        let _ = std::fs::remove_file(&tmp);
                         doing.failed(&e.to_string());
                         Err(match e {
                             bd_graph::GraphError::NotFound => Failure::new("not_found", e),

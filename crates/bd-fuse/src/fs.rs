@@ -238,6 +238,7 @@ impl Shared {
             size: 0,
             modified: None,
             version: String::new(),
+            hash: None,
             shared: false,
             read_only: false,
             locked: false,

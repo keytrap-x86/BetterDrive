@@ -817,6 +817,7 @@ name = "bd-fuse"
 version = "0.3.30"
 dependencies = [
  "bd-cloudfiles",
+ "bd-hash",
  "fuser",
  "libc",
 ]

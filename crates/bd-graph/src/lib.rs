@@ -47,6 +47,9 @@ pub enum GraphError {
     /// 507: OneDrive storage quota exceeded.
     #[error("storage quota exceeded (507): {0}")]
     QuotaExceeded(String),
+    /// Downloaded bytes failed size, range, or quickXorHash verification.
+    #[error("download integrity mismatch: {0}")]
+    IntegrityMismatch(String),
     #[error("io : {0}")]
     Io(#[from] std::io::Error),
     #[error("Graph response {status}: {body}")]
@@ -56,6 +59,21 @@ pub enum GraphError {
 }
 
 pub type Result<T> = std::result::Result<T, GraphError>;
+
+/// Expected metadata for a verified full-file download.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DownloadExpectation {
+    pub size: Option<u64>,
+    pub quick_xor_hash: Option<String>,
+    pub if_match: Option<String>,
+}
+
+/// Verified byte count and computed `quickXorHash` returned by a completed download.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DownloadReceipt {
+    pub bytes: u64,
+    pub quick_xor_hash: String,
+}
 
 /// Source of delta pages. `link` is `None` for a first enumeration,
 /// otherwise the stored `nextLink` or `deltaLink`.
@@ -69,7 +87,12 @@ pub trait DeltaSource: Send {
 /// Content always goes through a file, never through an in-memory buffer.
 #[async_trait]
 pub trait RemoteDrive: DeltaSource {
-    async fn download(&mut self, id: &str, dest: &std::path::Path) -> Result<()>;
+    async fn download(
+        &mut self,
+        id: &str,
+        dest: &std::path::Path,
+        expected: &DownloadExpectation,
+    ) -> Result<DownloadReceipt>;
 
     /// Creates a file. Fails with `NameConflict` if the name is already taken.
     async fn upload_new(&mut self, parent_id: &str, name: &str, src: &std::path::Path) -> Result<bd_model::RemoteItem>;

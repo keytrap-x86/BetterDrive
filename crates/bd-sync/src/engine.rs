@@ -14,7 +14,7 @@
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
-use bd_graph::{GraphError, RemoteDrive};
+use bd_graph::{DownloadExpectation, GraphError, RemoteDrive};
 use bd_model::RemoteItem;
 use bd_store::{LocalRow, RemoteRow, Store, SyncedRow};
 
@@ -1189,7 +1189,16 @@ impl<R: RemoteDrive> Engine<R> {
                 }
                 let dest = self.path_of(l.node_id)?;
                 let mut tmp = TempGuard::new(self.tmp_beside(&dest, &r.id));
-                self.remote.download(&r.id, tmp.path()).await?;
+                let expected = DownloadExpectation {
+                    size: Some(r.size),
+                    quick_xor_hash: r.hash.clone(),
+                    if_match: r.etag.clone(),
+                };
+                let receipt = match self.remote.download(&r.id, tmp.path(), &expected).await {
+                    Ok(receipt) => receipt,
+                    Err(GraphError::PreconditionFailed | GraphError::NotFound) => return Ok(Outcome::Deferred),
+                    Err(e) => return Err(e.into()),
+                };
                 // Re-verify after download: never clobber local edits made while downloading.
                 if !self.unchanged_on_disk(&l)? {
                     return Ok(Outcome::Deferred);
@@ -1197,11 +1206,16 @@ impl<R: RemoteDrive> Engine<R> {
                 std::fs::rename(tmp.path(), &dest)?;
                 tmp.disarm();
                 let st = stat(&dest)?;
-                self.store
-                    .local_set_stat(l.node_id, st.size, st.mtime_ns, st.file_id, r.hash.as_deref())?;
+                self.store.local_set_stat(
+                    l.node_id,
+                    st.size,
+                    st.mtime_ns,
+                    st.file_id,
+                    Some(receipt.quick_xor_hash.as_str()),
+                )?;
                 l.size = st.size;
                 l.mtime_ns = st.mtime_ns;
-                self.link(r, &l)?;
+                self.link_with_hash(r, &l, Some(receipt.quick_xor_hash))?;
                 self.report.downloaded += 1;
                 Ok(Outcome::Done)
             }
@@ -1451,6 +1465,7 @@ impl<R: RemoteDrive> Engine<R> {
             return Ok(Outcome::Blocked);
         }
         let dest = self.path_of(parent.node_id)?.join(&r.name);
+        let mut downloaded_hash: Option<String> = None;
         if r.is_folder {
             match std::fs::create_dir(&dest) {
                 Ok(()) => {}
@@ -1465,11 +1480,17 @@ impl<R: RemoteDrive> Engine<R> {
                 return Ok(Outcome::Deferred);
             }
             let mut tmp = TempGuard::new(self.tmp_beside(&dest, &r.id));
-            match self.remote.download(&r.id, tmp.path()).await {
-                Ok(()) => {}
-                Err(GraphError::NotFound) => return Ok(Outcome::Deferred),
+            let expected = DownloadExpectation {
+                size: Some(r.size),
+                quick_xor_hash: r.hash.clone(),
+                if_match: r.etag.clone(),
+            };
+            let receipt = match self.remote.download(&r.id, tmp.path(), &expected).await {
+                Ok(receipt) => receipt,
+                Err(GraphError::PreconditionFailed | GraphError::NotFound) => return Ok(Outcome::Deferred),
                 Err(e) => return Err(e.into()),
-            }
+            };
+            downloaded_hash = Some(receipt.quick_xor_hash);
             // Place without overwriting a file created during the download.
             #[cfg(unix)]
             match std::fs::hard_link(tmp.path(), &dest) {
@@ -1504,12 +1525,12 @@ impl<R: RemoteDrive> Engine<R> {
             st.size,
             st.mtime_ns,
             st.file_id,
-            r.hash.as_deref(),
+            downloaded_hash.as_deref(),
         )?;
         let Some(l) = self.store.local_get(node)? else {
             return Ok(Outcome::Deferred);
         };
-        self.link(r, &l)?;
+        self.link_with_hash(r, &l, downloaded_hash)?;
         Ok(Outcome::Done)
     }
 
@@ -1629,6 +1650,10 @@ impl<R: RemoteDrive> Engine<R> {
     }
 
     fn link(&mut self, r: &RemoteRow, l: &LocalRow) -> Result<()> {
+        self.link_with_hash(r, l, r.hash.clone())
+    }
+
+    fn link_with_hash(&mut self, r: &RemoteRow, l: &LocalRow, hash: Option<String>) -> Result<()> {
         self.store.synced_put(
             self.drive,
             &SyncedRow {
@@ -1637,7 +1662,7 @@ impl<R: RemoteDrive> Engine<R> {
                 parent_remote_id: r.parent_id.clone(),
                 name: r.name.clone(),
                 is_folder: r.is_folder,
-                hash: r.hash.clone(),
+                hash,
                 etag: r.etag.clone(),
                 local_size: l.size,
                 local_mtime_ns: l.mtime_ns,
