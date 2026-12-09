@@ -9,7 +9,7 @@
 use std::path::PathBuf;
 
 use bd_graph::{GraphError, RemoteDrive};
-use bd_model::names::{check_name, is_ignored, NameProblem};
+use bd_model::names::{check_name, NameProblem};
 use bd_model::RemoteItem;
 use bd_store::{RemoteRow, Store};
 
@@ -115,7 +115,7 @@ pub enum Op {
 /// Is this the name of a file that is never sent: system and temporary
 /// files (.DS_Store, ._x, ~$x…) and the person's exclusions?
 pub fn stays_local(name: &str) -> bool {
-    is_ignored(name) || name.starts_with("._") || crate::prefs::current().excludes(name)
+    bd_model::names::is_local_only(name) || crate::prefs::current().excludes(name)
 }
 
 /// A checked write, ready to go. Checking and recording touch the

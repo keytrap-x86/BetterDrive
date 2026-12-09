@@ -9,7 +9,7 @@ description = "Windows and Linux: serves the signed-in OneDrive as a folder from
 bd-ffi = { path = "../bd-ffi" }
 
 [target.'cfg(any(windows, target_os = "linux"))'.dependencies]
-bd-cloudfiles = { path = "../bd-cloudfiles" }
+bd-adapter-core.workspace = true
 bd-activity.workspace = true
 bd-model.workspace = true
 bd-provider.workspace = true
@@ -21,6 +21,9 @@ serde_json.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 chrono = { version = "0.4", default-features = false, features = ["std"] }
+
+[target.'cfg(windows)'.dependencies]
+bd-cloudfiles = { path = "../bd-cloudfiles" }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 bd-fuse = { path = "../bd-fuse" }

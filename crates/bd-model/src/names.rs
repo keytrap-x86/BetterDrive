@@ -154,6 +154,119 @@ fn is_numbered_device(stem: &str) -> bool {
         && b[3].is_ascii_digit()
 }
 
+/// Modern Microsoft Office OOXML extensions eligible for co-authoring, AutoSave,
+/// and Office lock-file handling.
+pub const OOXML_EXTENSIONS: &[&str] = &[
+    "docx", "docm", "dotx", "dotm", "xlsx", "xlsm", "xlsb", "xltx", "xltm", "pptx", "pptm", "ppsx", "ppsm", "potx",
+    "potm",
+];
+
+/// Returns `true` if `name` has a modern Microsoft Office OOXML extension (case-insensitive).
+pub fn is_ooxml_filename(name: &str) -> bool {
+    let Some(ext) = std::path::Path::new(name).extension().and_then(|e| e.to_str()) else {
+        return false;
+    };
+    OOXML_EXTENSIONS.iter().any(|allowed| ext.eq_ignore_ascii_case(allowed))
+}
+
+/// Returns `true` if `name` is an Office temp/lock artifact that must stay local
+/// and never participate in co-authoring or conflict generation.
+pub fn is_office_temp_file(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.starts_with("~$")
+        || lower.starts_with(".~")
+        || lower.ends_with(".tmp")
+        || lower.starts_with("~wrl")
+}
+
+/// Returns `true` if `name` is a non-temporary Office OOXML document eligible for co-authoring.
+pub fn is_coauth_supported_filename(name: &str) -> bool {
+    !name.is_empty() && !is_office_temp_file(name) && is_ooxml_filename(name)
+}
+
+/// Returns `true` when `target_name` looks like a temporary backup filename created by
+/// Windows `ReplaceFileW` or Microsoft Office's atomic safe-save (in addition to
+/// names already covered by [`is_ignored`], such as `*.tmp`, `*.$tmp`, `*.~tmp`).
+///
+/// Covers:
+/// - Excel's 8-hex-character extensionless backup names (e.g. `8F3A12B0`)
+/// - Office tilde-prefixed swap backups (e.g. `~WRL0002.tmp`, `~WRD0001`)
+pub fn is_atomic_swap_backup(source_name: &str, target_name: &str) -> bool {
+    if target_name.is_empty() {
+        return false;
+    }
+    if source_name.contains('.')
+        && target_name.len() == 8
+        && target_name.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return true;
+    }
+    if target_name.starts_with('~') && is_ooxml_filename(source_name) {
+        return true;
+    }
+    false
+}
+
+/// Returns `true` when `path` is a Microsoft Office OOXML document that currently has a
+/// sibling `~$` lock file in the same directory (meaning Word/Excel/PowerPoint has
+/// the file open and may be actively co-authoring / AutoSaving directly to SharePoint).
+pub fn has_office_lock_file(path: &std::path::Path) -> bool {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    if !is_ooxml_filename(name) {
+        return false;
+    }
+    let Some(dir) = path.parent() else {
+        return false;
+    };
+    // Excel and short Word/PowerPoint names always use `~$<filename>`.
+    if dir.join(format!("~${name}")).exists() {
+        return true;
+    }
+    // Word and PowerPoint strip 1 or 2 leading characters from longer stems
+    // (e.g. `presentation.pptx` → `~$esentation.pptx`).
+    let mut chars = name.chars();
+    for _ in 0..2 {
+        if chars.next().is_none() {
+            break;
+        }
+        let tail = chars.as_str();
+        if !tail.is_empty() && dir.join(format!("~${tail}")).exists() {
+            return true;
+        }
+    }
+    false
+}
+
+/// Returns `true` if `name` is a working/scratch file that editors or desktop
+/// environments create beside an edited file (lock files, swap files, atomic
+/// save staging files, trash/hidden FUSE artifacts). Such files stay local.
+pub fn is_scratch_file(name: &str) -> bool {
+    name.starts_with(".goutputstream-")
+        || name.starts_with(".~lock.")
+        || name.starts_with(".#")
+        || name.starts_with(".nfs")
+        || name.starts_with(".fuse_hidden")
+        || name.starts_with(".Trash-")
+        || name.starts_with(".trash-")
+        || name.ends_with('~')
+        || name.ends_with(".swp")
+        || name.ends_with(".swx")
+        || name.ends_with(".swo")
+        || name.ends_with(".part")
+        || name.ends_with(".crdownload")
+        || name.ends_with(".betterdrive-move")
+        || name == "4913"
+        || name == ".directory"
+}
+
+/// Returns `true` if `name` must always stay local regardless of user exclusion rules
+/// (ignored system/temporary/Office lock files and macOS AppleDouble `._*` sidecars).
+pub fn is_local_only(name: &str) -> bool {
+    is_ignored(name) || name.starts_with("._")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -229,5 +342,130 @@ mod tests {
         }
         assert!(!is_ignored("rapport.docx"));
         assert!(!is_ignored(".gitignore"));
+    }
+
+    #[test]
+    fn local_only_includes_apple_double_and_ignored() {
+        assert!(is_local_only("._report.docx"));
+        assert!(is_local_only(".DS_Store"));
+        assert!(is_local_only("~$budget.xlsx"));
+        assert!(!is_local_only("report.docx"));
+        assert!(!is_local_only(".gitignore"));
+    }
+
+    #[test]
+    fn ooxml_and_office_temp_and_coauth_predicates_match_expected_files() {
+        for ext in OOXML_EXTENSIONS {
+            let lower = format!("doc.{ext}");
+            let upper = format!("DOC.{}", ext.to_ascii_uppercase());
+            assert!(is_ooxml_filename(&lower), "{lower}");
+            assert!(is_ooxml_filename(&upper), "{upper}");
+            assert!(is_coauth_supported_filename(&lower), "{lower}");
+            assert!(is_coauth_supported_filename(&upper), "{upper}");
+        }
+        for non_ooxml in ["notes.txt", "README", ".docx", "archive.zip", "photo.png"] {
+            assert!(!is_ooxml_filename(non_ooxml), "{non_ooxml}");
+            assert!(!is_coauth_supported_filename(non_ooxml), "{non_ooxml}");
+        }
+        for temp in [
+            "~$Report.docx",
+            ".~lock.report.docx#",
+            "save.tmp",
+            "SAVE.TMP",
+            "~WRL0001.tmp",
+            "~wrl0002",
+        ] {
+            assert!(is_office_temp_file(temp), "{temp}");
+            assert!(!is_coauth_supported_filename(temp), "{temp}");
+        }
+        assert!(!is_office_temp_file("Report.docx"));
+        assert!(!is_coauth_supported_filename(""));
+    }
+
+    #[test]
+    fn atomic_swap_backups_are_recognised() {
+        assert!(is_atomic_swap_backup("Budget.xlsx", "8F3A12B0"));
+        assert!(is_atomic_swap_backup("Budget.xlsx", "a1b2c3d4"));
+        assert!(is_atomic_swap_backup("Doc.docx", "~WRL0002.tmp"));
+        assert!(is_atomic_swap_backup("Doc.docx", "~WRD0001"));
+        assert!(!is_atomic_swap_backup("Budget.xlsx", "Budget2.xlsx"));
+        assert!(!is_atomic_swap_backup("Budget.xlsx", "1234567"));
+        assert!(!is_atomic_swap_backup("README", "8F3A12B0"));
+        assert!(!is_atomic_swap_backup("notes.txt", "~notes.txt"));
+        assert!(!is_atomic_swap_backup("Budget.xlsx", ""));
+    }
+
+    #[test]
+    fn all_sixteen_scratch_patterns_match_with_parity() {
+        let scratch_samples = [
+            ".goutputstream-AB12CD",
+            ".~lock.report.odt#",
+            ".#notes.md",
+            ".nfs0000000001",
+            ".fuse_hidden000123",
+            ".Trash-1000",
+            ".trash-1000",
+            "notes.txt~",
+            ".notes.txt.swp",
+            ".notes.txt.swx",
+            ".notes.txt.swo",
+            "download.zip.part",
+            "archive.tar.gz.crdownload",
+            "file.docx.betterdrive-move",
+            "4913",
+            ".directory",
+        ];
+        assert_eq!(scratch_samples.len(), 16);
+        for name in scratch_samples {
+            assert!(is_scratch_file(name), "expected scratch: {name}");
+        }
+        for normal in [
+            "report.odt",
+            "swp",
+            "part",
+            "a~b.txt",
+            "49130",
+            ".gitignore",
+            "directory",
+            "notes.txt",
+        ] {
+            assert!(!is_scratch_file(normal), "expected non-scratch: {normal}");
+        }
+    }
+
+    #[test]
+    fn office_lock_file_detection_covers_exact_and_stripped_word_powerpoint_locks() {
+        let dir = std::env::temp_dir().join(format!("bd-model-office-lock-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Exact `~$<name>` lock (Excel and short names).
+        let budget = dir.join("Budget.xlsx");
+        std::fs::write(&budget, b"").unwrap();
+        assert!(!has_office_lock_file(&budget));
+        std::fs::write(dir.join("~$Budget.xlsx"), b"lock").unwrap();
+        assert!(has_office_lock_file(&budget));
+
+        // 1-char stripped lock.
+        let deck = dir.join("Q1Deck.pptx");
+        std::fs::write(&deck, b"").unwrap();
+        assert!(!has_office_lock_file(&deck));
+        std::fs::write(dir.join("~$1Deck.pptx"), b"lock").unwrap();
+        assert!(has_office_lock_file(&deck));
+
+        // 2-char stripped lock (Word/PowerPoint long names).
+        let pres = dir.join("presentation.pptx");
+        std::fs::write(&pres, b"").unwrap();
+        assert!(!has_office_lock_file(&pres));
+        std::fs::write(dir.join("~$esentation.pptx"), b"lock").unwrap();
+        assert!(has_office_lock_file(&pres));
+
+        // Non-OOXML files are never treated as Office-locked even with a `~$` sibling.
+        let note = dir.join("notes.txt");
+        std::fs::write(&note, b"").unwrap();
+        std::fs::write(dir.join("~$notes.txt"), b"lock").unwrap();
+        assert!(!has_office_lock_file(&note));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

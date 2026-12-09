@@ -20,4 +20,5 @@ dirs = "5"
 memory-stats = "1"
 
 [target.'cfg(any(windows, target_os = "linux"))'.dependencies]
+bd-ffi = { path = "../bd-ffi" }
 bd-mount = { path = "../bd-mount" }

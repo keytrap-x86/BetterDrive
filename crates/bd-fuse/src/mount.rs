@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use bd_cloudfiles::{Sent, Source};
+use bd_adapter_core::{Sent, Source};
 use fuser::{BackgroundSession, Config, MountOption};
 
 use crate::cache::Cache;

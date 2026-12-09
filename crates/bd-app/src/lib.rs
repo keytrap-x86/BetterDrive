@@ -13,6 +13,8 @@ mod linux;
 #[cfg(all(target_os = "macos", feature = "mac-host"))]
 mod mac;
 pub(crate) mod motion;
+#[cfg(any(windows, target_os = "linux"))]
+mod mounted_host;
 #[cfg(target_os = "linux")]
 mod onedrive_linux;
 #[cfg(windows)]

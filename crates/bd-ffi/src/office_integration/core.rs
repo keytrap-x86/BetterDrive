@@ -443,23 +443,18 @@ pub fn extract_jwt_oid_for_data_dir(data_dir: &Path, lib: Option<&crate::library
     if let Some(oid) = extract_jwt_oid_from_dir(data_dir) {
         return Some(oid);
     }
-    // SharePoint libraries live under `<root>/accounts/<N>` and share the token of their
-    // parent account profile (`account_profile = Some(1)` → `<root>`, `Some(k)` → `<root>/accounts/<k>`).
-    if let Some(parent) = data_dir.parent().filter(|p| p.file_name().is_some_and(|n| n == "accounts")) {
-        if let Some(root) = parent.parent() {
-            if let Some(profile) = lib.and_then(|l| l.account_profile) {
-                let owner_dir = if profile <= 1 {
-                    root.to_path_buf()
-                } else {
-                    parent.join(profile.to_string())
-                };
-                if let Some(oid) = extract_jwt_oid_from_dir(&owner_dir) {
-                    return Some(oid);
-                }
-            }
-            if let Some(oid) = extract_jwt_oid_from_dir(root) {
+    // SharePoint libraries live in a profile sub-folder and share the token of their
+    // parent account profile (`account_profile = Some(1)` → root, `Some(k)` → profile k).
+    let root = crate::profiles::shared_dir(data_dir);
+    if root != data_dir {
+        if let Some(profile) = lib.and_then(|l| l.account_profile) {
+            let owner_dir = crate::profiles::dir_for_number(&root, profile);
+            if let Some(oid) = extract_jwt_oid_from_dir(&owner_dir) {
                 return Some(oid);
             }
+        }
+        if let Some(oid) = extract_jwt_oid_from_dir(&root) {
+            return Some(oid);
         }
     }
     None
@@ -516,32 +511,15 @@ impl SyncedFileHash {
     }
 }
 
-/// File extensions that support Microsoft Office real-time co-authoring & AutoSave.
-const COAUTH_EXTENSIONS: &[&str] = &[
-    "docx", "docm", "dotx", "dotm", "xlsx", "xlsm", "xlsb", "xltx", "xltm", "pptx", "pptm", "ppsx", "ppsm", "potx",
-    "potm",
-];
-
 /// Returns `true` if `name` is an Office temp/lock artifact that must stay local
 /// and never participate in co-authoring or conflict generation.
 pub fn is_office_temp_file(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    lower.starts_with("~$")
-        || lower.starts_with(".~")
-        || lower.ends_with(".tmp")
-        || lower.starts_with("~wrl")
-        || (lower.starts_with('~') && lower.ends_with(".tmp"))
+    bd_model::names::is_office_temp_file(name)
 }
 
 /// Returns `true` if `name` is a non-temporary Office document format eligible for co-authoring.
 pub fn is_coauth_supported_filename(name: &str) -> bool {
-    if name.is_empty() || is_office_temp_file(name) {
-        return false;
-    }
-    let Some(ext) = Path::new(name).extension().and_then(|e| e.to_str()) else {
-        return false;
-    };
-    COAUTH_EXTENSIONS.iter().any(|allowed| ext.eq_ignore_ascii_case(allowed))
+    bd_model::names::is_coauth_supported_filename(name)
 }
 
 /// Computes the raw digest bytes of `data` using `algorithm`.

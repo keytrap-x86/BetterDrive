@@ -1,0 +1,255 @@
+//! Platform-neutral adapter contracts shared across OS mount adapters.
+//!
+//! Each OS adapter (`bd-cloudfiles` on Windows, `bd-fuse` on Linux) serves a
+//! drive from a [`Source`] that enumerates folder children, reads file byte
+//! ranges on demand, and applies local writes.
+
+/// A child of a folder, as the source describes it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Entry {
+    /// Identifier of the item in the source. Stored in the placeholder/cache, and
+    /// handed back to [`Source::children`] and [`Source::read`].
+    pub id: String,
+    pub name: String,
+    pub is_folder: bool,
+    pub size: u64,
+    /// Last modification, in seconds since the Unix epoch.
+    pub modified: Option<i64>,
+    /// Changes when the content changes: a file whose version differs from
+    /// the one seen before is downloaded again the next time it is read.
+    pub version: String,
+    /// True when the item is shared on OneDrive/SharePoint (renders the
+    /// native Shared icon badge in Explorer / Finder).
+    pub shared: bool,
+    /// True when the signed-in user does not have write/add permission on this item.
+    pub read_only: bool,
+    /// True when blocked by a SharePoint checkout lock or library `ForceCheckout` policy.
+    pub locked: bool,
+    /// True when the user can create children inside this folder (`AddListItems`).
+    pub can_add: bool,
+    /// True when the user can edit, rename, or move this item (`EditListItems`).
+    pub can_edit: bool,
+    /// True when the user can delete this item (`DeleteListItems`).
+    pub can_delete: bool,
+}
+
+/// What `Mount::send_local_changes` sent to the source.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Sent {
+    pub created: usize,
+    pub replaced: usize,
+    /// Refused by the source; the items stay local.
+    pub refused: usize,
+    /// Still being written or in use: tried again at the next call.
+    pub waiting: usize,
+}
+
+/// What `Mount::refresh` changed in the folder.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Refreshed {
+    pub created: usize,
+    pub updated: usize,
+    pub renamed: usize,
+    pub removed: usize,
+    /// Items left as they were because the OS refused the change (file in use…).
+    pub skipped: usize,
+}
+
+/// Where the tree and the contents come from. Called from adapter worker
+/// threads, several at a time.
+pub trait Source: Send + Sync + 'static {
+    /// Every child of a folder.
+    fn children(&self, folder_id: &str) -> Result<Vec<Entry>, String>;
+    /// Optional metadata & permissions for the drive root folder itself.
+    fn root_entry(&self) -> Option<Entry> {
+        None
+    }
+    /// `len` bytes of a file starting at `offset` (fewer only at its end).
+    fn read(&self, file_id: &str, offset: u64, len: u64) -> Result<Vec<u8>, String>;
+
+    /// May this item be deleted? Asked before the OS deletes it locally;
+    /// an error is a refusal and nothing happens.
+    fn check_delete(&self, _id: &str) -> Result<(), String> {
+        Err("read-only".into())
+    }
+    /// The item was deleted locally: delete it in the source.
+    fn delete(&self, _id: &str) -> Result<(), String> {
+        Err("read-only".into())
+    }
+    /// May this item take this name in this folder? Asked before the OS
+    /// renames or moves it locally.
+    fn check_move(&self, _id: &str, _parent_id: &str, _name: &str) -> Result<(), String> {
+        Err("read-only".into())
+    }
+    /// The item was renamed or moved locally: do the same in the source.
+    fn move_item(&self, _id: &str, _parent_id: &str, _name: &str) -> Result<(), String> {
+        Err("read-only".into())
+    }
+    /// A folder was created locally: create it in the source.
+    fn create_folder(&self, _parent_id: &str, _name: &str) -> Result<Entry, String> {
+        Err("read-only".into())
+    }
+    /// A file was created locally: send it to the source. Never overwrites.
+    fn create_file(&self, _parent_id: &str, _name: &str, _content: &std::path::Path) -> Result<Entry, String> {
+        Err("read-only".into())
+    }
+    /// A file was modified locally: send its new content, if the source
+    /// still holds the version the change started from.
+    fn replace(&self, _id: &str, _version: &str, _content: &std::path::Path) -> Result<Entry, String> {
+        Err("read-only".into())
+    }
+    /// May a file or folder with this name be created in this folder? For
+    /// adapters that can refuse a creation before it happens.
+    fn check_create(&self, _parent_id: &str, _name: &str) -> Result<(), String> {
+        Err("read-only".into())
+    }
+    /// May this file receive new content?
+    fn check_replace(&self, _id: &str) -> Result<(), String> {
+        Err("read-only".into())
+    }
+    /// Is this the name of a file that stays on this computer and is never
+    /// sent (system and temporary files, the person's exclusions)?
+    fn stays_local(&self, _name: &str) -> bool {
+        false
+    }
+    /// Was the last error of this thread's last call a passing trouble (no
+    /// network…), worth trying again later, rather than a refusal?
+    fn passing(&self) -> bool {
+        false
+    }
+    /// Told when a change is refused, or fails after the OS applied it.
+    fn refused(&self, _action: &str, _what: &str, _reason: &str) {}
+}
+
+/// The size of one transfer chunk. A multiple of 4 KiB, as required by Windows Cloud Files.
+pub const CHUNK: u64 = 1024 * 1024;
+
+/// Splits a byte range into chunks handed to an adapter one at a time.
+pub fn chunks(start: u64, end: u64) -> impl Iterator<Item = (u64, u64)> {
+    let mut at = start;
+    std::iter::from_fn(move || {
+        (at < end).then(|| {
+            let len = CHUNK.min(end - at);
+            at += len;
+            (at - len, len)
+        })
+    })
+}
+
+/// A file is left alone until it has not been written for this long.
+pub const SETTLE: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Reads every file under `root` to its end, which downloads the ones kept
+/// online only. On Windows, must run in another process than the one serving
+/// the folder: Windows does not call a provider for its own reads. Returns
+/// files and bytes read.
+pub fn read_everything(root: &std::path::Path) -> (u64, u64) {
+    let never = std::sync::atomic::AtomicBool::new(false);
+    read_everything_with_progress(root, &never, |_, _, _| {})
+}
+
+/// Like [`read_everything`], stopping promptly between chunks/files when `cancel` becomes `true`.
+pub fn read_everything_cancellable(
+    root: &std::path::Path,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> (u64, u64) {
+    read_everything_with_progress(root, cancel, |_, _, _| {})
+}
+
+/// Like [`read_everything_cancellable`], reporting `(files_done, bytes_done, current_file_name)`
+/// as files and chunks are read.
+pub fn read_everything_with_progress(
+    root: &std::path::Path,
+    cancel: &std::sync::atomic::AtomicBool,
+    mut on_progress: impl FnMut(u64, u64, &str),
+) -> (u64, u64) {
+    use std::io::Read as _;
+    use std::sync::atomic::Ordering;
+    let mut done = (0u64, 0u64);
+    let mut folders = vec![root.to_owned()];
+    let mut buffer = vec![0u8; 1 << 20];
+    while let Some(dir) = folders.pop() {
+        if cancel.load(Ordering::Relaxed) {
+            break;
+        }
+        let Ok(children) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for child in children.flatten() {
+            if cancel.load(Ordering::Relaxed) {
+                return done;
+            }
+            let Ok(ft) = child.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() {
+                continue;
+            }
+            let path = child.path();
+            if ft.is_dir() {
+                folders.push(path);
+                continue;
+            }
+            let name = path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            on_progress(done.0, done.1, &name);
+            let Ok(mut file) = std::fs::File::open(&path) else {
+                continue;
+            };
+            let mut read = 0u64;
+            loop {
+                if cancel.load(Ordering::Relaxed) {
+                    done.1 += read;
+                    return done;
+                }
+                match file.read(&mut buffer) {
+                    Ok(0) => {
+                        done.0 += 1;
+                        done.1 += read;
+                        on_progress(done.0, done.1, &name);
+                        break;
+                    }
+                    Ok(n) => {
+                        read += n as u64;
+                        on_progress(done.0, done.1 + read, &name);
+                    }
+                    Err(_) => break,
+                }
+            }
+        }
+    }
+    done
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_range_is_cut_into_aligned_pieces() {
+        assert_eq!(chunks(0, 0).count(), 0);
+        assert_eq!(chunks(0, 10).collect::<Vec<_>>(), [(0, 10)]);
+        assert_eq!(
+            chunks(4096, CHUNK * 2 + 4096 + 5).collect::<Vec<_>>(),
+            [(4096, CHUNK), (4096 + CHUNK, CHUNK), (4096 + 2 * CHUNK, 5)]
+        );
+    }
+
+    #[test]
+    fn read_everything_cancellable_stops_when_cancelled() {
+        let dir = std::env::temp_dir().join(format!("bd-adapter-core-cancel-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.bin"), vec![1u8; 64]).unwrap();
+
+        let cancel = std::sync::atomic::AtomicBool::new(true);
+        assert_eq!(read_everything_cancellable(&dir, &cancel), (0, 0));
+
+        let active = std::sync::atomic::AtomicBool::new(false);
+        assert_eq!(read_everything_cancellable(&dir, &active), (1, 64));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

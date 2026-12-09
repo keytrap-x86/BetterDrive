@@ -2,10 +2,10 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use bd_adapter_core::{Entry, Source};
 use bd_auth::Authenticator;
 #[cfg(windows)]
 use bd_cloudfiles::Presentation;
-use bd_cloudfiles::{Entry, Source};
 use bd_ffi::write::{self, Guard, Op, Plan, WriteError};
 use bd_graph::{GraphClient, RemoteDrive};
 use bd_provider::Provider;
@@ -60,7 +60,7 @@ pub enum Event {
         reason: String,
     },
     /// The folder was brought in line with OneDrive.
-    Refreshed(bd_cloudfiles::Refreshed),
+    Refreshed(bd_adapter_core::Refreshed),
     /// OneDrive could not be read or the folder could not be refreshed.
     Trouble(String),
 }

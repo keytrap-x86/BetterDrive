@@ -6,6 +6,7 @@ license.workspace = true
 description = "Windows adapter: the OneDrive tree as on-demand files in File Explorer (Cloud Files API)"
 
 [dependencies]
+bd-adapter-core.workspace = true
 serde.workspace = true
 
 [target.'cfg(windows)'.dependencies]

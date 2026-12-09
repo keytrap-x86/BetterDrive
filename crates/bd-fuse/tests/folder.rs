@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use bd_cloudfiles::{Entry, Sent, Source, CHUNK, SETTLE};
+use bd_adapter_core::{Entry, Sent, Source, CHUNK, SETTLE};
 use bd_fuse::{mount, Mount, Options};
 
 struct Item {

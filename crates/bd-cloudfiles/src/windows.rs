@@ -7,6 +7,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
+use bd_model::names::{
+    has_office_lock_file, is_atomic_swap_backup, is_ooxml_filename as is_office_ooxml,
+};
 use cloud_filter::error::{CResult, CloudErrorKind};
 use cloud_filter::ext::FileExt as _;
 use cloud_filter::filter::{info, ticket, Request, StateWatchEvent, SyncFilter};
@@ -1832,88 +1835,8 @@ enum Outcome {
     Wait,
 }
 
-/// True for modern Microsoft Office OOXML document extensions.
-fn is_office_ooxml(name: &str) -> bool {
-    let Some((_, ext)) = name.rsplit_once('.') else {
-        return false;
-    };
-    matches!(
-        ext.to_ascii_lowercase().as_str(),
-        "docx"
-            | "docm"
-            | "dotx"
-            | "dotm"
-            | "xlsx"
-            | "xlsm"
-            | "xlsb"
-            | "xltx"
-            | "xltm"
-            | "pptx"
-            | "pptm"
-            | "ppsx"
-            | "ppsm"
-            | "potx"
-            | "potm"
-    )
-}
-
-/// True when `target_name` looks like a temporary backup filename created by
-/// Windows `ReplaceFileW` or Microsoft Office's atomic safe-save (in addition to
-/// names already covered by `Source::stays_local`, such as `*.tmp`, `*.$tmp`, `*.~tmp`).
-///
-/// Covers:
-/// - Excel's 8-hex-character extensionless backup names (e.g. `8F3A12B0`)
-/// - Office tilde-prefixed swap backups (e.g. `~WRL0002.tmp`, `~WRD0001`)
-fn is_atomic_swap_backup(source_name: &str, target_name: &str) -> bool {
-    if target_name.is_empty() {
-        return false;
-    }
-    if source_name.contains('.')
-        && target_name.len() == 8
-        && target_name.bytes().all(|b| b.is_ascii_hexdigit())
-    {
-        return true;
-    }
-    if target_name.starts_with('~') && is_office_ooxml(source_name) {
-        return true;
-    }
-    false
-}
-
 /// Is someone still writing this file? Opening it for ourselves alone fails
 /// while another program holds it.
-/// Returns `true` when `path` is a Microsoft Office document that currently has a
-/// sibling `~$` lock file in the same directory (meaning Word/Excel/PowerPoint has
-/// the file open and may be actively co-authoring / AutoSaving directly to SharePoint).
-fn has_office_lock_file(path: &Path) -> bool {
-    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-        return false;
-    };
-    if !is_office_ooxml(name) {
-        return false;
-    }
-    let Some(dir) = path.parent() else {
-        return false;
-    };
-    // Excel and short Word/PowerPoint names always use `~$<filename>`.
-    if dir.join(format!("~${name}")).exists() {
-        return true;
-    }
-    // Word and PowerPoint strip 1 or 2 leading characters from longer stems
-    // (e.g. `presentation.pptx` → `~$esentation.pptx`).
-    let mut chars = name.chars();
-    for _ in 0..2 {
-        if chars.next().is_none() {
-            break;
-        }
-        let tail = chars.as_str();
-        if !tail.is_empty() && dir.join(format!("~${tail}")).exists() {
-            return true;
-        }
-    }
-    false
-}
-
 fn busy(path: &Path) -> bool {
     let recent = std::fs::metadata(path)
         .and_then(|m| m.modified())

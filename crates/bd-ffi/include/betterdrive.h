@@ -31,6 +31,13 @@ void bd_string_free(char *s);
 // Always returns a heap-allocated string that must be released with `bd_string_free`.
 char *bd_last_error(void);
 
+// Canonical profile-path and File Provider domain-ID helpers (matching `bd_ffi::profiles`).
+// All returned strings must be released with `bd_string_free`.
+char *bd_primary_domain_id(void);
+char *bd_domain_id_for_profile(const char *data_dir);
+char *bd_profile_dir_for_domain(const char *root_dir, const char *domain_id);
+char *bd_domain_default_display_name(const char *domain_id);
+
 #ifdef __APPLE__
 // Zero-network Office co-authoring metadata lookup for the macOS File Provider
 // XPC service (`com.microsoft.office.CoauthoringService.v1`).

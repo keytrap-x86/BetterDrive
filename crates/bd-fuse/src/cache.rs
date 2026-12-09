@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use bd_cloudfiles::{Entry, Source, CHUNK};
+use bd_adapter_core::{Entry, Source, CHUNK};
 
 /// What a modified file needs to be sent, or to be set aside on a conflict.
 #[derive(Debug, Clone, PartialEq, Eq)]
