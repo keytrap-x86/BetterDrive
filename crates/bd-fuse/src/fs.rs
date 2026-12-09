@@ -1746,7 +1746,7 @@ mod tests {
         fn read(&self, _file_id: &str, _offset: u64, _len: u64) -> Result<Vec<u8>, String> {
             Ok(Vec::new())
         }
-        fn check_create(&self, _folder_id: &str, _name: &str) -> Result<(), String> {
+        fn check_create(&self, _parent_id: &str, _name: &str) -> Result<(), String> {
             Ok(())
         }
     }
