@@ -27,6 +27,11 @@ struct EngineItem: Decodable, Sendable {
     let shared: Bool?
 }
 
+struct EngineMatchChildResponse: Decodable, Sendable {
+    let item: EngineItem
+    let matches: Bool
+}
+
 struct EngineChildrenResponse: Decodable, Sendable {
     let items: [EngineItem]
     let next: Int64?
@@ -91,6 +96,14 @@ private struct ChildRequest: Encodable {
     let name: String
 }
 
+private struct MatchChildRequest: Encodable {
+    let op = "match_child"
+    let parent: String
+    let name: String
+    let folder: Bool
+    let src: String?
+}
+
 private struct ChildrenRequest: Encodable {
     let op = "children"
     let parent: String
@@ -133,6 +146,7 @@ private struct MoveRequest: Encodable {
     let id: String
     let parent: String
     let name: String
+    let base: String?
 }
 
 private struct ReplaceRequest: Encodable {
@@ -270,6 +284,13 @@ final class Engine: @unchecked Sendable {
         try invokeOptional(ChildRequest(parent: parent, name: name), as: EngineItem.self)
     }
 
+    func matchChild(parent: String, name: String, folder: Bool, src: String?) throws -> EngineMatchChildResponse? {
+        try invokeOptional(
+            MatchChildRequest(parent: parent, name: name, folder: folder, src: src),
+            as: EngineMatchChildResponse.self
+        )
+    }
+
     func children(parent: String, cursor: Int64?, limit: Int = 500) throws -> EngineChildrenResponse {
         try invoke(ChildrenRequest(parent: parent, cursor: cursor, limit: limit), as: EngineChildrenResponse.self)
     }
@@ -302,8 +323,8 @@ final class Engine: @unchecked Sendable {
         try invoke(CreateFileRequest(parent: parent, name: name, src: src), as: EngineItem.self)
     }
 
-    func move(id: String, parent: String, name: String) throws -> EngineItem {
-        try invoke(MoveRequest(id: id, parent: parent, name: name), as: EngineItem.self)
+    func move(id: String, parent: String, name: String, base: String? = nil) throws -> EngineItem {
+        try invoke(MoveRequest(id: id, parent: parent, name: name, base: base), as: EngineItem.self)
     }
 
     func replace(id: String, src: String, base: String?) throws -> EngineItem {

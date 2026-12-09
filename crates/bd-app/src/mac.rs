@@ -275,12 +275,18 @@ impl Host for MacHost {
         true
     }
     fn open_item(&self, what: &str) -> bool {
+        if !bd_model::names::is_safe_relative_path(what) {
+            return false;
+        }
         let Some(host) = host_vtable() else { return false };
         let domain = self.domain_c();
         let rel = c_string(what);
         unsafe { (host.open_item)(domain.as_ptr(), rel.as_ptr()) }
     }
     fn reveal_item(&self, what: &str) -> bool {
+        if !bd_model::names::is_safe_relative_path(what) {
+            return false;
+        }
         let Some(host) = host_vtable() else { return false };
         let domain = self.domain_c();
         let rel = c_string(what);

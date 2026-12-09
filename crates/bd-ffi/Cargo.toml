@@ -36,4 +36,5 @@ winreg = "0.56"
 cbindgen.workspace = true
 
 [dev-dependencies]
+async-trait.workspace = true
 tempfile = "3"

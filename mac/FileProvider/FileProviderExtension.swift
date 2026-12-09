@@ -151,6 +151,18 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
         return Enumerator.providerError(error)
     }
 
+    /// Refreshes remote state and signals Finder's working set after a `"changed"` conflict
+    /// so the newer server version appears immediately. Best-effort: refresh failures are
+    /// logged and never mask the original conflict error.
+    private func refreshAfterConflict(_ engine: Engine) {
+        do {
+            _ = try engine.refresh()
+        } catch {
+            log.error("conflict refresh failed: \(error.localizedDescription, privacy: .public)")
+        }
+        NSFileProviderManager(for: domain)?.signalEnumerator(for: .workingSet) { _ in }
+    }
+
     private func engineID(_ identifier: NSFileProviderItemIdentifier, rootID: String) -> String {
         identifier == .rootContainer ? rootID : identifier.rawValue
     }
@@ -272,28 +284,31 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
             do {
                 let (engine, rootID) = try self.queue.sync { try self.ready() }
                 let parentID = self.engineID(parent, rootID: rootID)
-                // When macOS retries with `.mayAlreadyExist`, return the existing item
-                // instead of uploading a 0-byte ghost or failing with a collision.
+                let isFolder = type == .folder || (type.conforms(to: .directory) && !type.conforms(to: .package))
+                if !isFolder && (type == .symbolicLink || type == .aliasFile || type.conforms(to: .package)) {
+                    // Links and packages (apps, libraries…): not synced.
+                    completionHandler(nil, [], false, NSFileProviderError(.excludedFromSync))
+                    return
+                }
+                // When macOS retries with `.mayAlreadyExist`, adopt an existing remote child
+                // only when its kind, size, and QuickXorHash match the local item; otherwise
+                // report a filename collision instead of silently discarding local content.
                 if options.contains(.mayAlreadyExist) {
-                    if let existing = try? engine.child(parent: parentID, name: name) {
-                        let item = Item(engineItem: existing, rootID: rootID)
-                        progress.completedUnitCount = progress.totalUnitCount
-                        completionHandler(item, [], false, nil)
-                        return
-                    }
-                    if url == nil && type != .folder && !type.conforms(to: .directory) {
-                        completionHandler(nil, [], false, NSFileProviderError(.serverUnreachable))
+                    if let match = try engine.matchChild(parent: parentID, name: name, folder: isFolder, src: url?.path) {
+                        let item = Item(engineItem: match.item, rootID: rootID)
+                        if match.matches {
+                            progress.completedUnitCount = progress.totalUnitCount
+                            completionHandler(item, [], false, nil)
+                        } else {
+                            completionHandler(nil, [], false, NSError.fileProviderErrorForCollision(with: item))
+                        }
                         return
                     }
                 }
                 let created: EngineItem
                 do {
-                    if type == .folder || type.conforms(to: .directory) && !type.conforms(to: .package) {
+                    if isFolder {
                         created = try engine.createFolder(parent: parentID, name: name)
-                    } else if type == .symbolicLink || type == .aliasFile || type.conforms(to: .package) {
-                        // Links and packages (apps, libraries…): not synced.
-                        completionHandler(nil, [], false, NSFileProviderError(.excludedFromSync))
-                        return
                     } else {
                         let source: URL
                         if let url {
@@ -342,33 +357,57 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
                 completionHandler(nil, [], false, CocoaError(.userCancelled))
                 return
             }
+            var tempEmpty: URL?
+            defer {
+                if let tempEmpty { try? FileManager.default.removeItem(at: tempEmpty) }
+            }
             do {
                 let (engine, rootID) = try self.queue.sync { try self.ready() }
                 let id = self.engineID(identifier, rootID: rootID)
                 let targetParentID = self.engineID(parent, rootID: rootID)
                 var updated: EngineItem?
-                var moved = false
+                var currentBase = Item.engineVersion(of: version).flatMap { $0.isEmpty ? nil : $0 }
                 if changedFields.contains(.parentItemIdentifier) || changedFields.contains(.filename) {
                     if parent == .trashContainer {
                         completionHandler(nil, [], false, self.refused("BetterDrive has no local trash."))
                         return
                     }
                     do {
-                        updated = try engine.move(id: id, parent: targetParentID, name: name)
+                        updated = try engine.move(id: id, parent: targetParentID, name: name, base: currentBase)
                     } catch {
                         self.log.error("modify \(name, privacy: .public): \(error.localizedDescription, privacy: .public)")
                         completionHandler(nil, [], false, self.collisionAwareError(error, engine: engine, parentID: targetParentID, name: name, rootID: rootID))
                         return
                     }
-                    moved = true
-                }
-                if changedFields.contains(.contents), let newContents {
-                    if let size = (try? newContents.resourceValues(forKeys: [.fileSizeKey]).fileSize), size > 0 {
-                        progress.totalUnitCount = Int64(size)
+                    if let movedVersion = updated?.version, !movedVersion.isEmpty {
+                        currentBase = movedVersion
                     }
-                    // After a move, the version changed because of us: stop comparing it.
-                    let base = moved ? nil : Item.engineVersion(of: version)
-                    updated = try engine.replace(id: id, src: newContents.path, base: base)
+                }
+                if changedFields.contains(.contents) {
+                    let source: URL
+                    if let newContents {
+                        if let size = (try? newContents.resourceValues(forKeys: [.fileSizeKey]).fileSize), size > 0 {
+                            progress.totalUnitCount = Int64(size)
+                        }
+                        source = newContents
+                    } else {
+                        // Zero-byte truncation: macOS provides no contents URL.
+                        guard let manager = NSFileProviderManager(for: self.domain) else {
+                            throw EngineError(code: "internal", message: "domain not found")
+                        }
+                        let empty = try manager.temporaryDirectoryURL().appendingPathComponent(UUID().uuidString)
+                        try Data().write(to: empty)
+                        tempEmpty = empty
+                        source = empty
+                    }
+                    do {
+                        updated = try engine.replace(id: id, src: source.path, base: currentBase)
+                    } catch let error as EngineError where error.code == "changed" {
+                        self.log.error("modify \(name, privacy: .public): \(error.localizedDescription, privacy: .public)")
+                        self.refreshAfterConflict(engine)
+                        completionHandler(nil, [], false, Enumerator.providerError(error))
+                        return
+                    }
                 }
                 // Other fields (tags, last opened date…) do not go to OneDrive.
                 let current = try updated ?? engine.item(id: id)
@@ -399,11 +438,18 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
             do {
                 let (engine, rootID) = try self.queue.sync { try self.ready() }
                 let base = Item.engineVersion(of: version).flatMap { $0.isEmpty ? nil : $0 }
-                try engine.delete(
-                    id: self.engineID(identifier, rootID: rootID),
-                    base: base,
-                    recursive: options.contains(.recursive)
-                )
+                do {
+                    try engine.delete(
+                        id: self.engineID(identifier, rootID: rootID),
+                        base: base,
+                        recursive: options.contains(.recursive)
+                    )
+                } catch let error as EngineError where error.code == "changed" {
+                    self.log.error("delete: \(error.localizedDescription, privacy: .public)")
+                    self.refreshAfterConflict(engine)
+                    completionHandler(Enumerator.providerError(error))
+                    return
+                }
                 progress.completedUnitCount = 1
                 completionHandler(nil)
             } catch let error as EngineError where error.code == "not_found" {
