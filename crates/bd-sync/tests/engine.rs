@@ -1034,3 +1034,188 @@ async fn big_flat_folder_preview_timing() {
     h.sync().await;
     eprintln!("synchro (adoption) : {:.2} s", t.elapsed().as_secs_f64());
 }
+
+type UploadHook = Box<dyn FnOnce(&Path) + Send>;
+
+/// Wrapper around `MemoryDrive` that can inject concurrent local edits during
+/// upload (while stripping `quick_xor_hash` from the upload response) or
+/// simulate `GraphError::LocalFileChanged`.
+struct FaultyUploadDrive {
+    inner: MemoryDrive,
+    strip_upload_hash: bool,
+    on_first_upload: Option<UploadHook>,
+    fail_upload_changed: bool,
+}
+
+#[async_trait::async_trait]
+impl bd_graph::DeltaSource for FaultyUploadDrive {
+    async fn delta_page(&mut self, link: Option<&str>) -> bd_graph::Result<bd_model::DeltaPage> {
+        self.inner.delta_page(link).await
+    }
+}
+
+#[async_trait::async_trait]
+impl bd_graph::RemoteDrive for FaultyUploadDrive {
+    async fn download(&mut self, id: &str, dest: &Path) -> bd_graph::Result<()> {
+        self.inner.download(id, dest).await
+    }
+
+    async fn upload_new(&mut self, parent_id: &str, name: &str, src: &Path) -> bd_graph::Result<bd_model::RemoteItem> {
+        if self.fail_upload_changed {
+            return Err(bd_graph::GraphError::LocalFileChanged);
+        }
+        let mut item = self.inner.upload_new(parent_id, name, src).await?;
+        if let Some(hook) = self.on_first_upload.take() {
+            hook(src);
+        }
+        if self.strip_upload_hash {
+            item.quick_xor_hash = None;
+        }
+        Ok(item)
+    }
+
+    async fn upload_replace(
+        &mut self,
+        id: &str,
+        if_match: &str,
+        src: &Path,
+    ) -> bd_graph::Result<bd_model::RemoteItem> {
+        if self.fail_upload_changed {
+            return Err(bd_graph::GraphError::LocalFileChanged);
+        }
+        let mut item = self.inner.upload_replace(id, if_match, src).await?;
+        if let Some(hook) = self.on_first_upload.take() {
+            hook(src);
+        }
+        if self.strip_upload_hash {
+            item.quick_xor_hash = None;
+        }
+        Ok(item)
+    }
+
+    async fn create_folder(&mut self, parent_id: &str, name: &str) -> bd_graph::Result<bd_model::RemoteItem> {
+        self.inner.create_folder(parent_id, name).await
+    }
+
+    async fn move_item(
+        &mut self,
+        id: &str,
+        new_parent_id: &str,
+        new_name: &str,
+    ) -> bd_graph::Result<bd_model::RemoteItem> {
+        self.inner.move_item(id, new_parent_id, new_name).await
+    }
+
+    async fn delete(&mut self, id: &str, if_match: Option<&str>) -> bd_graph::Result<()> {
+        self.inner.delete(id, if_match).await
+    }
+
+    async fn has_children(&mut self, id: &str) -> bd_graph::Result<bool> {
+        self.inner.has_children(id).await
+    }
+}
+
+#[tokio::test]
+async fn concurrent_edit_during_upload_without_response_hash_preserves_v2_and_uploads_next_pass() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("OneDrive");
+    let trash = tmp.path().join("trash");
+    std::fs::create_dir_all(&root).unwrap();
+
+    let file_path = root.join("doc.txt");
+    std::fs::write(&file_path, b"version 1").unwrap();
+    let t1 = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_010);
+    std::fs::File::options()
+        .write(true)
+        .open(&file_path)
+        .unwrap()
+        .set_modified(t1)
+        .unwrap();
+
+    let remote = FaultyUploadDrive {
+        inner: MemoryDrive::new(),
+        strip_upload_hash: true,
+        on_first_upload: Some(Box::new(|src: &Path| {
+            // Simulate user saving version 2 right as version 1 finishes uploading.
+            std::fs::write(src, b"version 2 newer edit").unwrap();
+            let t2 = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_020);
+            std::fs::File::options()
+                .write(true)
+                .open(src)
+                .unwrap()
+                .set_modified(t2)
+                .unwrap();
+        })),
+        fail_upload_changed: false,
+    };
+
+    let store = Store::open_in_memory().unwrap();
+    let acc = store
+        .upsert_account(AccountKind::Personal, None, "test@example.invalid")
+        .unwrap();
+    let drive = store.upsert_drive(acc, "drive").unwrap();
+    let mut engine = Engine::new(store, remote, drive, &root, &trash, "PC");
+
+    // Pass 1: uploads v1, detects disk changed to v2, keeps local node dirty.
+    let r1 = engine.sync_once().await.unwrap();
+    assert_eq!(r1.uploaded, 1);
+    assert_eq!(r1.deferred, 1);
+    assert_eq!(std::fs::read(&file_path).unwrap(), b"version 2 newer edit");
+    assert_eq!(
+        engine.remote.inner.snapshot().get("doc.txt").and_then(|v| v.as_deref()),
+        Some(&b"version 1"[..])
+    );
+
+    // Pass 2: delta brings v1 from server; engine must NOT overwrite v2 on disk,
+    // and must upload v2 cleanly.
+    let r2 = engine.sync_once().await.unwrap();
+    assert_eq!(r2.downloaded, 0, "v2 on disk must never be overwritten by v1");
+    assert_eq!(r2.uploaded, 1);
+    assert_eq!(r2.deferred, 0);
+    assert_eq!(std::fs::read(&file_path).unwrap(), b"version 2 newer edit");
+    assert_eq!(
+        engine.remote.inner.snapshot().get("doc.txt").and_then(|v| v.as_deref()),
+        Some(&b"version 2 newer edit"[..])
+    );
+}
+
+#[tokio::test]
+async fn local_file_changed_during_upload_defers_and_uploads_next_pass() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("OneDrive");
+    let trash = tmp.path().join("trash");
+    std::fs::create_dir_all(&root).unwrap();
+
+    let file_path = root.join("draft.txt");
+    std::fs::write(&file_path, b"settled content").unwrap();
+
+    let remote = FaultyUploadDrive {
+        inner: MemoryDrive::new(),
+        strip_upload_hash: false,
+        on_first_upload: None,
+        fail_upload_changed: true,
+    };
+
+    let store = Store::open_in_memory().unwrap();
+    let acc = store
+        .upsert_account(AccountKind::Personal, None, "test@example.invalid")
+        .unwrap();
+    let drive = store.upsert_drive(acc, "drive").unwrap();
+    let mut engine = Engine::new(store, remote, drive, &root, &trash, "PC");
+
+    // First pass sees LocalFileChanged -> defers without error or marking synced.
+    let r1 = engine.sync_once().await.unwrap();
+    assert_eq!(r1.uploaded, 0);
+    assert_eq!(r1.deferred, 1);
+    assert!(!engine.remote.inner.snapshot().contains_key("draft.txt"));
+
+    // Once the local file settles, the second pass uploads cleanly.
+    engine.remote.fail_upload_changed = false;
+    let r2 = engine.sync_once().await.unwrap();
+    assert_eq!(r2.uploaded, 1);
+    assert_eq!(r2.deferred, 0);
+    assert_eq!(
+        engine.remote.inner.snapshot().get("draft.txt").and_then(|v| v.as_deref()),
+        Some(&b"settled content"[..])
+    );
+}

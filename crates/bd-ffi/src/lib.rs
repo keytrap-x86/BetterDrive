@@ -1218,7 +1218,7 @@ impl Bridge {
             if !matches!(e, write::WriteError::Ignored(_)) {
                 let code = write_code(e);
                 self.note_refusal(action, &what, code, &e.to_string());
-                if !matches!(code, "network" | "not_signed_in" | "internal") {
+                if !matches!(code, "network" | "not_signed_in" | "internal" | "local_file_changed") {
                     let account = self.data_dir.to_string_lossy().into_owned();
                     bd_activity::note(
                         &account,
@@ -1896,6 +1896,7 @@ pub fn write_code(e: &write::WriteError) -> &'static str {
         W::NotFound(_) => "not_found",
         W::NameTaken => "name_taken",
         W::Changed => "changed",
+        W::LocalFileChanged => "local_file_changed",
         W::NotAFolder(_) | W::Cycle => "bad_request",
         W::NotEmpty => "not_empty",
         W::Ignored(_) => "ignored",

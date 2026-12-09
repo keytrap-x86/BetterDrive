@@ -49,6 +49,8 @@ pub enum WriteError {
     NameTaken,
     #[error("the item changed on OneDrive since the known version")]
     Changed,
+    #[error("the local file changed during upload")]
+    LocalFileChanged,
     #[error("“{0}” is not a folder")]
     NotAFolder(String),
     #[error("a folder cannot be moved into itself")]
@@ -66,6 +68,7 @@ impl From<GraphError> for WriteError {
         match e {
             GraphError::NameConflict => WriteError::NameTaken,
             GraphError::PreconditionFailed => WriteError::Changed,
+            GraphError::LocalFileChanged => WriteError::LocalFileChanged,
             GraphError::AccessDenied(msg) => WriteError::AccessDenied(msg),
             GraphError::Locked(msg) => WriteError::Locked(msg),
             GraphError::QuotaExceeded(msg) => WriteError::QuotaExceeded(msg),
@@ -741,5 +744,12 @@ mod tests {
             w.writer().move_item(&d.id, &e.id, "D").await,
             Err(WriteError::Cycle)
         ));
+    }
+
+    #[test]
+    fn local_file_changed_maps_to_transient_write_error() {
+        let err = WriteError::from(GraphError::LocalFileChanged);
+        assert!(matches!(err, WriteError::LocalFileChanged));
+        assert_eq!(crate::write_code(&err), "local_file_changed");
     }
 }
