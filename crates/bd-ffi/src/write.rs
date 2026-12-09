@@ -154,6 +154,61 @@ struct CrossDriveTarget {
     local_item_id: Option<String>,
 }
 
+impl Op {
+    /// True for structural mutations that can be queued durably in `pending_ops`.
+    pub fn is_structural(&self) -> bool {
+        matches!(self, Op::CreateFolder { .. } | Op::Move { .. } | Op::Delete { .. })
+    }
+
+    /// Resolves any already-remapped provisional IDs (`local:<seq>` -> real OneDrive ID)
+    /// stored in `pending_id_remaps`.
+    pub fn resolve_ids(&mut self, store: &Store, drive: i64) -> std::result::Result<(), bd_store::StoreError> {
+        match self {
+            Op::CreateFolder { parent, .. } | Op::CreateFile { parent, .. } => {
+                *parent = store.resolve_id(drive, parent)?;
+            }
+            Op::Replace { id, .. } | Op::Delete { id, .. } => {
+                *id = store.resolve_id(drive, id)?;
+            }
+            Op::Move { id, parent, .. } => {
+                *id = store.resolve_id(drive, id)?;
+                *parent = store.resolve_id(drive, parent)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Returns `true` when a `GraphError` is transient (offline, timeout, 5xx, throttling,
+/// or transient token refresh failure) and should be queued / retried rather than refused.
+pub fn is_transient_graph_error(e: &GraphError) -> bool {
+    match e {
+        GraphError::Http(_) | GraphError::Throttled { .. } | GraphError::Io(_) => true,
+        GraphError::Status { status, .. } => *status >= 500 || *status == 408 || *status == 429,
+        GraphError::Auth(auth_err) => !auth_err.is_permanent_rejection(),
+        GraphError::DeltaTokenExpired
+        | GraphError::PreconditionFailed
+        | GraphError::NameConflict
+        | GraphError::NotFound
+        | GraphError::AccessDenied(_)
+        | GraphError::Locked(_)
+        | GraphError::QuotaExceeded(_)
+        | GraphError::Decode(_)
+        | GraphError::LocalFileChanged
+        | GraphError::IntegrityMismatch(_)
+        | GraphError::ChangeTokenExpired
+        | GraphError::Cancelled => false,
+    }
+}
+
+/// Returns `true` when a `WriteError` is transient and safe to queue into `pending_ops`.
+pub fn is_transient_write_error(e: &WriteError) -> bool {
+    match e {
+        WriteError::Remote(g) => is_transient_graph_error(g),
+        _ => false,
+    }
+}
+
 /// A checked write, ready to go. Checking and recording touch the
 /// database; sending does not need it: several uploads can therefore
 /// happen at the same time.
@@ -170,6 +225,20 @@ pub struct Plan {
     is_folder: bool,
     /// Present when this write must be sent to another drive (mounted share or file shortcut).
     cross_drive: Option<CrossDriveTarget>,
+}
+
+impl Plan {
+    pub fn op(&self) -> &Op {
+        &self.op
+    }
+
+    pub fn if_match(&self) -> Option<&str> {
+        self.if_match.as_deref()
+    }
+
+    pub fn is_folder(&self) -> bool {
+        self.is_folder
+    }
 }
 
 /// What the server did.
@@ -409,7 +478,7 @@ impl Guard<'_> {
         if matches!(self.scope, WriteScope::ReadOnly) {
             return Err(WriteError::ReadOnly);
         }
-        let row = self.store.remote_get(self.drive, id)?.filter(|r| !r.deleted);
+        let row = self.store.effective_get(self.drive, id)?.filter(|r| !r.deleted);
         let row = row.ok_or_else(|| WriteError::NotFound(id.to_owned()))?;
         if let Some(mid) = row.mount_id {
             if self.store.is_mount_inaccessible(mid)? {
@@ -432,7 +501,7 @@ impl Guard<'_> {
                     let Some(parent) = cur.parent_id.as_deref() else {
                         return Ok(row);
                     };
-                    match self.store.remote_get(self.drive, parent)? {
+                    match self.store.effective_get(self.drive, parent)? {
                         Some(p) if !p.deleted && !p.package => cur = p,
                         _ => return Err(out()),
                     }
@@ -452,7 +521,7 @@ impl Guard<'_> {
                     let Some(parent) = cur.parent_id.as_deref() else {
                         return Err(out());
                     };
-                    match self.store.remote_get(self.drive, parent)? {
+                    match self.store.effective_get(self.drive, parent)? {
                         Some(p) if !p.deleted && !p.package => cur = p,
                         _ => return Err(out()),
                     }
@@ -478,7 +547,7 @@ impl Guard<'_> {
         if let Some(p) = check_name(name) {
             return Err(WriteError::BadName(p));
         }
-        if let Some(parent_path) = self.store.path_of(self.drive, parent)? {
+        if let Some(parent_path) = self.store.effective_path_of(self.drive, parent)? {
             let rel_path = if parent_path.is_empty() {
                 name.to_owned()
             } else {
@@ -493,7 +562,7 @@ impl Guard<'_> {
                 return Err(WriteError::BadName(p));
             }
         }
-        match self.store.remote_child(self.drive, parent, name)? {
+        match self.store.effective_child(self.drive, parent, name)? {
             Some(other) if Some(other.id.as_str()) != except => Err(WriteError::NameTaken),
             _ => Ok(()),
         }
@@ -642,7 +711,7 @@ impl Guard<'_> {
                             return Err(WriteError::Cycle);
                         }
                         steps += 1;
-                        cur = self.store.remote_get(self.drive, &c)?.and_then(|r| r.parent_id);
+                        cur = self.store.effective_get(self.drive, &c)?.and_then(|r| r.parent_id);
                     }
                 } else {
                     if let Some(b) = base.as_deref() {
@@ -690,7 +759,7 @@ impl Guard<'_> {
                 }
                 is_folder = row.is_folder;
                 if row.is_folder {
-                    if !*recursive && self.store.remote_has_live_children(self.drive, id)? {
+                    if !*recursive && self.store.effective_has_live_children(self.drive, id)? {
                         return Err(WriteError::NotEmpty);
                     }
                 } else {

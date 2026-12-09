@@ -445,7 +445,7 @@ impl Drive {
         let path = self
             .locked()
             .ok()
-            .and_then(|p| p.store().path_of(self.drive_id, id).ok().flatten());
+            .and_then(|p| p.store().effective_path_of(self.drive_id, id).ok().flatten());
         path.unwrap_or_else(|| id.to_owned())
     }
 
@@ -472,10 +472,30 @@ impl Drive {
     }
 
     /// Checks, sends to OneDrive, records what OneDrive did.
-    fn send(&self, op: Op) -> Result<Option<Entry>, String> {
-        if bd_ffi::prefs::sync(&self.data_dir).paused {
+    /// Structural mutations (`CreateFolder`, `Move`, `Delete`) are durably queued
+    /// in `pending_ops` when sync is paused, when referencing a provisional ID or
+    /// pending item, or when a transient Graph/network error occurs.
+    fn send(&self, mut op: Op) -> Result<Option<Entry>, String> {
+        let paused = bd_ffi::prefs::sync(&self.data_dir).paused;
+        let structural = op.is_structural();
+        if paused && !structural {
             LAST.set("network");
             return Err("sync is paused".into());
+        }
+        // Resolve any already-remapped provisional IDs before guard checks or Graph calls.
+        if let Ok(provider) = self.locked() {
+            let _ = op.resolve_ids(provider.store(), self.drive_id);
+        }
+        if !structural {
+            let waits_for_provisional = match &op {
+                Op::CreateFile { parent, .. } => bd_store::is_provisional_id(parent),
+                Op::Replace { id, .. } => bd_store::is_provisional_id(id),
+                _ => false,
+            };
+            if waits_for_provisional {
+                LAST.set("network");
+                return Err("parent folder pending sync".into());
+            }
         }
         let (kind, what, total, key) = self.describe(&op);
         let reactive_perm_target = match &op {
@@ -488,7 +508,7 @@ impl Drive {
                 let same_parent = self
                     .locked()
                     .ok()
-                    .and_then(|p| p.store().remote_get(self.drive_id, id).ok().flatten())
+                    .and_then(|p| p.store().effective_get(self.drive_id, id).ok().flatten())
                     .is_some_and(|r| r.parent_id.as_deref() == Some(parent.as_str()));
                 same_parent.then(|| (id.clone(), bd_model::ItemPermissions::EDIT))
             }
@@ -498,11 +518,54 @@ impl Drive {
             _ => None,
         };
         let plan = self.check(op)?;
+        if structural {
+            let must_queue = if paused {
+                true
+            } else {
+                let provider = self.locked()?;
+                bd_ffi::outbox::must_queue_structural(provider.store(), self.drive_id, plan.op())
+                    .map_err(|e| e.to_string())?
+            };
+            if must_queue {
+                let provider = self.locked()?;
+                let queued = bd_ffi::outbox::enqueue_structural(provider.store(), self.drive_id, &plan)
+                    .map_err(|e| self.fail(e))?;
+                return match queued {
+                    Some(item) => Ok(provider.item(&item.id).map_err(|e| e.to_string())?.map(|item| {
+                        let writable = Some(self.item_writable(provider.store(), &item));
+                        entry_of(item, writable)
+                    })),
+                    None => Ok(None),
+                };
+            }
+        }
+        let fallback_op = structural.then(|| plan.op().clone());
         let doing = bd_activity::begin(&self.account, kind, &what, total).keyed(&key);
         // The lock is not held during the network call.
         let done = match self.runtime.block_on(plan.run(&mut self.graph.clone())) {
             Ok(done) => done,
             Err(e) => {
+                if write::is_transient_write_error(&e) {
+                    if let Some(fb_op) = fallback_op {
+                        let provider = self.locked()?;
+                        let guard = Guard {
+                            store: provider.store(),
+                            drive: self.drive_id,
+                            scope: self.scope(),
+                        };
+                        let fb_plan = guard.check(fb_op).map_err(|e| self.fail(e))?;
+                        let queued = bd_ffi::outbox::enqueue_structural(provider.store(), self.drive_id, &fb_plan)
+                            .map_err(|e| self.fail(e))?;
+                        doing.done();
+                        return match queued {
+                            Some(item) => Ok(provider.item(&item.id).map_err(|e| e.to_string())?.map(|item| {
+                                let writable = Some(self.item_writable(provider.store(), &item));
+                                entry_of(item, writable)
+                            })),
+                            None => Ok(None),
+                        };
+                    }
+                }
                 if matches!(e, WriteError::AccessDenied(_)) {
                     if let (Some((target, bit)), Ok(provider)) = (reactive_perm_target, self.locked()) {
                         let _ = provider.store().remote_clear_perm_bit(self.drive_id, &target, bit);
@@ -918,7 +981,7 @@ impl Source for Drive {
 fn is_in_scope(store: &Store, drive_id: i64, id: &str, scope_id: &str) -> bool {
     let mut cur = id.to_owned();
     for _ in 0..4096 {
-        let Ok(Some(row)) = store.remote_get(drive_id, &cur) else {
+        let Ok(Some(row)) = store.effective_get(drive_id, &cur) else {
             return false;
         };
         if row.deleted || row.package {
@@ -1041,7 +1104,7 @@ fn signed_in(store: &Store) -> Result<(i64, String), String> {
 struct Prepared {
     drive: Arc<Drive>,
     mounted: Mounted,
-    updates: Option<Store>,
+    updates: Store,
     delta: GraphClient,
     auth: Arc<Authenticator>,
     drive_id: i64,
@@ -1152,13 +1215,9 @@ fn prepare(config: &Config) -> Result<Prepared, String> {
         );
         mounted
     };
-    // Only open a second SQLite connection when this engine polls OneDrive itself;
-    // when the host app owns delta polling (`poll: false`), `drive.provider` suffices.
-    let updates = if config.poll {
-        Some(Store::open(&db).map_err(|e| e.to_string())?)
-    } else {
-        None
-    };
+    // Dedicated SQLite WAL connection for background outbox replay and (when `config.poll`
+    // is true) delta polling, so `drive.provider` is never locked across network I/O.
+    let updates = Store::open(&db).map_err(|e| e.to_string())?;
     Ok(Prepared {
         drive,
         mounted,
@@ -1235,45 +1294,66 @@ async fn serve(
         if prefs.paused {
             continue;
         }
+        // Drain queued offline structural mutations in causal order before uploading
+        // local file contents or polling delta, so newly-created offline folders get
+        // real OneDrive IDs before child uploads run.
+        if updates.has_pending_ops(drive_id).unwrap_or(false) {
+            let account = config.data_dir.to_string_lossy().into_owned();
+            let replay = bd_ffi::outbox::replay_due(
+                &updates,
+                drive_id,
+                &mut delta,
+                bd_ffi::outbox::ReplayContext {
+                    data_dir: Some(&config.data_dir),
+                    account: Some(&account),
+                },
+            )
+            .await;
+            if replay.changed() {
+                refresh = true;
+                #[cfg(windows)]
+                {
+                    force_refresh = true;
+                }
+            }
+        }
         // What was created or modified in the folder goes first.
         tokio::task::block_in_place(|| mounted.send_local_changes());
         tick += 1;
         if config.poll && tick % POLL_EVERY == 1 {
-            if let Some(updates) = updates.as_mut() {
-                match observe_remote(&mut delta, updates, drive_id, |_| {}).await {
-                    Ok(scan) => {
-                        if scan.upserted + scan.deleted > 0 {
+            match observe_remote(&mut delta, &mut updates, drive_id, |_| {}).await {
+                Ok(scan) => {
+                    if scan.upserted + scan.deleted > 0 {
+                        drive.clear_downloading();
+                        refresh = true;
+                    }
+                    if let Ok(mount_scan) =
+                        bd_sync::observe_mounts(&mut delta, &mut updates, drive_id, |_| {}).await
+                    {
+                        if mount_scan.upserted + mount_scan.deleted > 0 {
                             drive.clear_downloading();
                             refresh = true;
                         }
-                        if let Ok(mount_scan) =
-                            bd_sync::observe_mounts(&mut delta, updates, drive_id, |_| {}).await
+                    }
+                    if bd_ffi::library::load(&config.data_dir).is_some() {
+                        if let Ok(bd_ffi::library::PermsSyncOutcome::Completed { changed }) =
+                            bd_ffi::library::sync_permissions_or_schedule(
+                                &config.data_dir,
+                                &auth,
+                                &updates,
+                                drive_id,
+                                false,
+                                Some(nudge.clone()),
+                            )
+                            .await
                         {
-                            if mount_scan.upserted + mount_scan.deleted > 0 {
-                                drive.clear_downloading();
-                                refresh = true;
-                            }
-                        }
-                        if bd_ffi::library::load(&config.data_dir).is_some() {
-                            if let Ok(bd_ffi::library::PermsSyncOutcome::Completed { changed }) =
-                                bd_ffi::library::sync_permissions_or_schedule(
-                                    &config.data_dir,
-                                    &auth,
-                                    updates,
-                                    drive_id,
-                                    false,
-                                    Some(nudge.clone()),
-                                )
-                                .await
-                            {
-                                refresh |= changed > 0;
-                            }
+                            refresh |= changed > 0;
                         }
                     }
-                    Err(e) => {
-                        bd_activity::log_error("sync", &folder_label, format!("OneDrive could not be read: {e}"));
-                        report(Event::Trouble(format!("OneDrive could not be read: {e}")));
-                    }
+                }
+                Err(e) => {
+                    bd_activity::log_error("sync", &folder_label, format!("OneDrive could not be read: {e}"));
+                    report(Event::Trouble(format!("OneDrive could not be read: {e}")));
                 }
             }
         }
@@ -1284,10 +1364,7 @@ async fn serve(
             if !refresh && !stale && !skipped_due && !force_refresh {
                 continue;
             }
-            let current_anchor = match updates.as_ref() {
-                Some(updates) => updates.change_anchor(drive_id).ok(),
-                None => drive.locked().ok().and_then(|p| p.store().change_anchor(drive_id).ok()),
-            };
+            let current_anchor = updates.change_anchor(drive_id).ok();
             // Skip redundant full folder walks when a nudge fired with no new remote changes.
             if !force_refresh && !stale && !skipped_due && current_anchor.is_some() && current_anchor == last_reconciled_anchor {
                 refresh = false;
@@ -1752,6 +1829,7 @@ mod tests {
         // Restore default prefs so global process state is clean for other tests.
         bd_ffi::prefs::store(dir.path(), bd_ffi::prefs::Prefs::default()).unwrap();
     }
+
 
     fn build_drive(store: Store, drive_id: i64, write_folder: WriteFolder, fixed: Option<String>) -> (Drive, tokio::runtime::Runtime, tempfile::TempDir) {
         let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();

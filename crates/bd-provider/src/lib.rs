@@ -130,8 +130,16 @@ impl Provider {
     /// An item by its identifier; `None` if unknown, deleted or hidden.
     pub fn item(&self, id: &str) -> Result<Option<Item>> {
         self.sync_package_cache()?;
-        match self.store.remote_get(self.drive, id)? {
-            Some(r) if !r.deleted && !self.hidden(&r)? => Ok(Some(to_item(r))),
+        let overlay = self.store.pending_overlay(self.drive)?;
+        let resolved = self.store.resolve_id(self.drive, id)?;
+        let row = if overlay.is_empty() {
+            self.store.remote_get(self.drive, &resolved)?
+        } else {
+            self.store
+                .effective_get_with_overlay(self.drive, &resolved, &overlay)?
+        };
+        match row {
+            Some(r) if !r.deleted && !self.hidden_with_overlay(&r, &overlay)? => Ok(Some(to_item(r))),
             _ => Ok(None),
         }
     }
@@ -139,8 +147,15 @@ impl Provider {
     /// A folder's child by name (ASCII case-insensitive); `None` if unknown, deleted or hidden.
     pub fn child(&self, parent_id: &str, name: &str) -> Result<Option<Item>> {
         self.sync_package_cache()?;
-        match self.store.remote_child(self.drive, parent_id, name)? {
-            Some(r) if !self.hidden(&r)? => Ok(Some(to_item(r))),
+        let overlay = self.store.pending_overlay(self.drive)?;
+        let row = if overlay.is_empty() {
+            self.store.remote_child(self.drive, parent_id, name)?
+        } else {
+            let parent_id = self.store.resolve_id(self.drive, parent_id)?;
+            self.store.effective_child(self.drive, &parent_id, name)?
+        };
+        match row {
+            Some(r) if !r.deleted && !self.hidden_with_overlay(&r, &overlay)? => Ok(Some(to_item(r))),
             _ => Ok(None),
         }
     }
@@ -155,17 +170,30 @@ impl Provider {
             });
         }
         self.sync_package_cache()?;
-        // If the parent itself is a OneNote package (or inside one) or an inaccessible shared mount,
+        let parent_id = self.store.resolve_id(self.drive, parent_id)?;
+        let overlay = self.store.pending_overlay(self.drive)?;
+        // If the parent itself is deleted or a OneNote package (or inside one) or an inaccessible shared mount,
         // none of its children are shown.
-        if let Some(parent) = self.store.remote_get(self.drive, parent_id)? {
-            if self.hidden(&parent)? {
+        let parent_row = if overlay.is_empty() {
+            self.store.remote_get(self.drive, &parent_id)?
+        } else {
+            self.store
+                .effective_get_with_overlay(self.drive, &parent_id, &overlay)?
+        };
+        if let Some(parent) = parent_row {
+            if parent.deleted || self.hidden_with_overlay(&parent, &overlay)? {
                 return Ok(Page {
                     items: Vec::new(),
                     next: None,
                 });
             }
+        } else if !overlay.is_empty() && overlay.is_explicitly_deleted(&parent_id) {
+            return Ok(Page {
+                items: Vec::new(),
+                next: None,
+            });
         }
-        if let Some(mount) = self.store.get_mount_by_anchor(self.drive, parent_id)? {
+        if let Some(mount) = self.store.get_mount_by_anchor(self.drive, &parent_id)? {
             if mount.inaccessible {
                 return Ok(Page {
                     items: Vec::new(),
@@ -178,16 +206,36 @@ impl Provider {
         loop {
             let mut rows = self
                 .store
-                .remote_children_page(self.drive, parent_id, after, fetch_limit)?;
+                .remote_children_page(self.drive, &parent_id, after, fetch_limit)?;
             let has_more = rows.len() > limit as usize;
             if has_more {
                 rows.truncate(limit as usize);
             }
             let next = has_more.then(|| rows.last().map(|r| r.local_id)).flatten();
             let mut items = Vec::with_capacity(rows.len());
-            for r in rows {
-                if !self.hidden(&r)? {
-                    items.push(to_item(r));
+            if overlay.is_empty() {
+                for r in rows {
+                    if !self.hidden_with_overlay(&r, &overlay)? {
+                        items.push(to_item(r));
+                    }
+                }
+            } else {
+                for r in rows {
+                    if let Some(eff) = self.store.effective_get_with_overlay(self.drive, &r.id, &overlay)? {
+                        if !eff.deleted
+                            && eff.parent_id.as_deref() == Some(parent_id.as_str())
+                            && !self.hidden_with_overlay(&eff, &overlay)?
+                        {
+                            items.push(to_item(eff));
+                        }
+                    }
+                }
+                if next.is_none() {
+                    for add in self.store.overlay_additions_in(self.drive, &parent_id, &overlay)? {
+                        if !self.hidden_with_overlay(&add, &overlay)? {
+                            items.push(to_item(add));
+                        }
+                    }
                 }
             }
             // Never return an empty page with `next: Some(...)` if filtering hid every row.
@@ -203,7 +251,8 @@ impl Provider {
         Ok(self.store.change_anchor(self.drive)?)
     }
 
-    /// Remote changes recorded after `anchor`, optionally scoped to a single `parent` folder.
+    /// Remote changes recorded after `anchor`, with the optimistic `pending_ops` overlay applied
+    /// and optionally scoped to a single `parent` folder.
     /// When `parent` is `Some`, only items updated/deleted in `parent` or moved out of `parent`
     /// are returned (moved-out items appear in `deleted`), and `anchor` advances to the current
     /// drive anchor when no further pages remain.
@@ -218,16 +267,87 @@ impl Provider {
         }
         // A folder may have become visible or hidden in the meantime.
         self.packages.borrow_mut().clear();
+        let resolved_parent = match parent {
+            Some(p) => Some(self.store.resolve_id(self.drive, p)?),
+            None => None,
+        };
+        let parent_ref = resolved_parent.as_deref();
         let fetch_limit = limit.saturating_add(1);
-        let mut rows = match parent {
+        let overlay = self.store.pending_overlay(self.drive)?;
+        let remaps = self.store.pending_id_remaps_since(self.drive, anchor)?;
+        let mut rows = match parent_ref {
             Some(parent_id) => self
                 .store
                 .remote_changes_since_in_parent(self.drive, parent_id, anchor, fetch_limit)?,
             None => self.store.remote_changes_since(self.drive, anchor, fetch_limit)?,
         };
-        let more = rows.len() > limit as usize;
-        if more {
-            rows.truncate(limit as usize);
+        if overlay.is_empty() && remaps.is_empty() {
+            let more = rows.len() > limit as usize;
+            if more {
+                rows.truncate(limit as usize);
+            }
+            let mut out = Changes {
+                updated: Vec::new(),
+                deleted: Vec::new(),
+                anchor,
+                more,
+            };
+            for (seq, r) in rows {
+                out.anchor = seq;
+                let moved_out = parent_ref.is_some_and(|p| r.parent_id.as_deref() != Some(p));
+                if r.deleted || moved_out {
+                    out.deleted.push(r.id);
+                } else if r.parent_id.is_some() && !self.hidden_with_overlay(&r, &overlay)? {
+                    out.updated.push(to_item(r));
+                }
+            }
+            if parent_ref.is_some() && !more {
+                let current = self.store.change_anchor(self.drive)?;
+                out.anchor = out.anchor.max(current);
+            }
+            return Ok(out);
+        }
+
+        enum ChangeEv {
+            Item(String),
+            RemapDeleted(String),
+        }
+        let remote_had_more = rows.len() > limit as usize;
+        let mut events: Vec<(i64, ChangeEv)> = Vec::new();
+        for (seq, r) in rows {
+            events.push((seq, ChangeEv::Item(r.id)));
+        }
+        for op in self.store.pending_ops_since(self.drive, anchor)? {
+            let relevant = match parent_ref {
+                None => true,
+                Some(p) => {
+                    op.parent_id.as_deref() == Some(p)
+                        || self
+                            .store
+                            .remote_get(self.drive, &op.target_id)?
+                            .is_some_and(|r| r.parent_id.as_deref() == Some(p))
+                }
+            };
+            if relevant {
+                events.push((op.change_seq, ChangeEv::Item(op.target_id)));
+            }
+        }
+        for remap in remaps {
+            let relevant = match parent_ref {
+                None => true,
+                Some(p) => self
+                    .store
+                    .effective_get_with_overlay(self.drive, &remap.remote_id, &overlay)?
+                    .is_none_or(|r| r.parent_id.as_deref() == Some(p)),
+            };
+            if relevant {
+                events.push((remap.change_seq, ChangeEv::RemapDeleted(remap.local_id)));
+            }
+        }
+        events.sort_by_key(|(seq, _)| *seq);
+        let more = remote_had_more || events.len() > limit as usize;
+        if events.len() > limit as usize {
+            events.truncate(limit as usize);
         }
         let mut out = Changes {
             updated: Vec::new(),
@@ -235,23 +355,35 @@ impl Provider {
             anchor,
             more,
         };
-        for (seq, r) in rows {
+        for (seq, ev) in events {
             out.anchor = seq;
-            let moved_out = parent.is_some_and(|p| r.parent_id.as_deref() != Some(p));
-            if r.deleted || moved_out {
-                out.deleted.push(r.id);
-            } else if r.parent_id.is_some() && !self.hidden(&r)? {
-                out.updated.push(to_item(r));
+            match ev {
+                ChangeEv::RemapDeleted(local_id) => {
+                    out.deleted.push(local_id);
+                }
+                ChangeEv::Item(id) => {
+                    let eff = self.store.effective_get_with_overlay(self.drive, &id, &overlay)?;
+                    match eff {
+                        None => out.deleted.push(id),
+                        Some(r) if r.deleted || parent_ref.is_some_and(|p| r.parent_id.as_deref() != Some(p)) => {
+                            out.deleted.push(r.id);
+                        }
+                        Some(r) if r.parent_id.is_some() && !self.hidden_with_overlay(&r, &overlay)? => {
+                            out.updated.push(to_item(r));
+                        }
+                        Some(_) => {}
+                    }
+                }
             }
         }
-        if parent.is_some() && !more {
+        if parent_ref.is_some() && !more {
             let current = self.store.change_anchor(self.drive)?;
             out.anchor = out.anchor.max(current);
         }
         Ok(out)
     }
 
-    fn hidden(&self, r: &RemoteRow) -> Result<bool> {
+    fn hidden_with_overlay(&self, r: &RemoteRow, overlay: &bd_store::PendingOverlay) -> Result<bool> {
         if r.package || (r.parent_id.is_some() && !bd_model::names::is_safe_filename(&r.name)) {
             return Ok(true);
         }
@@ -264,11 +396,21 @@ impl Provider {
         let mut cur = r.parent_id.clone();
         let mut found = false;
         while let Some(id) = cur {
-            if let Some(&known) = self.packages.borrow().get(&id) {
-                found = known;
-                break;
+            if overlay.is_empty() {
+                if let Some(&known) = self.packages.borrow().get(&id) {
+                    found = known;
+                    break;
+                }
             }
-            let Some(p) = self.store.remote_get(self.drive, &id)? else {
+            let p = if overlay.is_empty() {
+                self.store.remote_get(self.drive, &id)?
+            } else {
+                self.store.effective_get_with_overlay(self.drive, &id, overlay)?
+            };
+            let Some(p) = p else {
+                if !overlay.is_empty() && overlay.is_explicitly_deleted(&id) {
+                    found = true;
+                }
                 break;
             };
             chain.push(id);
@@ -281,9 +423,11 @@ impl Provider {
             }
             cur = p.parent_id;
         }
-        let mut cache = self.packages.borrow_mut();
-        for id in chain {
-            cache.insert(id, found);
+        if overlay.is_empty() {
+            let mut cache = self.packages.borrow_mut();
+            for id in chain {
+                cache.insert(id, found);
+            }
         }
         Ok(found)
     }
@@ -540,6 +684,72 @@ mod tests {
             .unwrap();
         assert!(p.children("SC1", None, 100).unwrap().items.is_empty());
         assert!(p.item(&children[0].id).unwrap().is_none());
+    }
+
+    #[test]
+    fn optimistic_overlay_projects_creates_moves_deletes_and_id_remaps() {
+        let (_dir, p) = provider(&[
+            item("R", None, "root", true, false),
+            item("D", Some("R"), "Docs", true, false),
+            item("A", Some("D"), "a.txt", false, false),
+            item("B", Some("D"), "b.txt", false, false),
+        ]);
+        let before = p.anchor().unwrap();
+
+        // Offline create folder, move A into it, delete B.
+        let created = p.store.enqueue_create_folder(p.drive, "R", "Offline", None).unwrap();
+        let local_id = created.target_id.clone();
+        p.store
+            .enqueue_move(p.drive, "A", &local_id, "a-moved.txt", Some(created.seq))
+            .unwrap();
+        p.store.enqueue_delete(p.drive, "B", None, true, None).unwrap();
+
+        // item() reflects all three mutations.
+        let folder = p.item(&local_id).unwrap().unwrap();
+        assert_eq!(folder.name, "Offline");
+        assert!(folder.is_folder);
+        let moved = p.item("A").unwrap().unwrap();
+        assert_eq!(moved.parent_id.as_deref(), Some(local_id.as_str()));
+        assert_eq!(moved.name, "a-moved.txt");
+        assert!(p.item("B").unwrap().is_none(), "queued delete must hide item");
+
+        // children() reflects all three mutations without reverting or resurrecting.
+        assert_eq!(names(&p.children("R", None, 100).unwrap().items), vec!["Docs", "Offline"]);
+        assert!(p.children("D", None, 100).unwrap().items.is_empty());
+        assert_eq!(names(&p.children(&local_id, None, 100).unwrap().items), vec!["a-moved.txt"]);
+
+        // changes_since() emits queued create, move, and delete.
+        let changes = p.changes_since(before, 100, None).unwrap();
+        assert!(changes.updated.iter().any(|i| i.id == local_id && i.name == "Offline"));
+        assert!(changes.updated.iter().any(|i| i.id == "A" && i.name == "a-moved.txt"));
+        assert!(changes.deleted.contains(&"B".to_owned()));
+
+        // Completing create_folder remaps local_id -> real_id and emits local_id deletion.
+        let after_queue = changes.anchor;
+        let real_folder = RemoteItem {
+            id: "REAL_OFFLINE".into(),
+            parent_id: Some("R".into()),
+            name: "Offline".into(),
+            is_folder: true,
+            size: 0,
+            etag: Some("e-real".into()),
+            ctag: None,
+            quick_xor_hash: None,
+            modified: None,
+            package: false,
+            shared: false,
+            checked_out_by: None,
+            remote_drive_id: None,
+            remote_item_id: None,
+        };
+        p.store
+            .complete_pending_create_folder(p.drive, created.seq, &local_id, &real_folder)
+            .unwrap();
+        assert_eq!(p.item(&local_id).unwrap().unwrap().id, "REAL_OFFLINE");
+        assert_eq!(names(&p.children("REAL_OFFLINE", None, 100).unwrap().items), vec!["a-moved.txt"]);
+        let remap_changes = p.changes_since(after_queue, 100, None).unwrap();
+        assert!(remap_changes.deleted.contains(&local_id));
+        assert!(remap_changes.updated.iter().any(|i| i.id == "REAL_OFFLINE"));
     }
 
     #[test]

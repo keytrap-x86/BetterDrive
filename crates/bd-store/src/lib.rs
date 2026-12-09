@@ -19,12 +19,16 @@ pub enum StoreError {
 
 pub type Result<T> = std::result::Result<T, StoreError>;
 
-const SCHEMA_VERSION: i64 = 14;
+const SCHEMA_VERSION: i64 = 15;
 
 mod mounts;
+pub mod outbox;
 mod trees;
 pub use mounts::{
     mount_item_id, MountSourceKind, MountSyncMode, SharedMountRow, SHARED_WITH_ME_ROOT_ID,
+};
+pub use outbox::{
+    is_provisional_id, provisional_seq, IdRemap, PendingOp, PendingOpKind, PendingOverlay, PROVISIONAL_PREFIX,
 };
 pub use trees::{clean_name, DrivePermsState, LocalRow, RemoteRow, SyncedRow};
 
@@ -240,7 +244,7 @@ impl Store {
         conn.pragma_update(None, "cache_size", -1024)?;
         let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         // Migrations in order: a database at version N gets steps N.. .
-        let steps: [&str; 14] = [
+        let steps: [&str; 15] = [
             SCHEMA_V1,
             trees::SCHEMA_V2,
             trees::SCHEMA_V3,
@@ -255,6 +259,7 @@ impl Store {
             trees::SCHEMA_V12,
             trees::SCHEMA_V13,
             mounts::SCHEMA_V14,
+            outbox::SCHEMA_V15,
         ];
         if !(0..=SCHEMA_VERSION).contains(&version) {
             return Err(StoreError::SchemaTooNew(version));
@@ -279,7 +284,16 @@ impl Store {
     pub fn forget_everything(&self) -> Result<()> {
         self.immediate_tx(|conn| {
             // Delete in child-to-parent order so foreign_keys remains ON and rollback is safe.
-            for table in ["synced", "local_nodes", "shared_mounts", "items", "drives", "accounts"] {
+            for table in [
+                "pending_ops",
+                "pending_id_remaps",
+                "shared_mounts",
+                "synced",
+                "local_nodes",
+                "items",
+                "drives",
+                "accounts",
+            ] {
                 conn.execute(&format!("DELETE FROM \"{table}\""), [])?;
             }
             Ok(())
@@ -393,6 +407,11 @@ impl Store {
         } else {
             ItemPermissions::FULL
         };
+        let pending_targets: std::collections::HashSet<String> = {
+            let mut sel = tx.prepare_cached("SELECT DISTINCT target_id FROM pending_ops WHERE drive_id = ?1")?;
+            let rows = sel.query_map([drive_id], |r| r.get::<_, String>(0))?;
+            rows.collect::<rusqlite::Result<_>>()?
+        };
         {
             // On INSERT of a brand-new item, inherit the parent folder's permissions (or drive default)
             // so new items inside read-only SharePoint folders are immediately protected before the next
@@ -429,10 +448,14 @@ impl Store {
                  WHERE drive_id = ?1 AND remote_id = ?2 AND remote_deleted = 0",
             )?;
             // An item can appear several times in the feed: applying in order
-            // guarantees that the last occurrence wins.
+            // guarantees that the last occurrence wins. Hold delta reconciliation for
+            // items with active `pending_ops` entries until replay completes or resolves.
             for change in changes {
                 match change {
                     RemoteChange::Upsert(it) => {
+                        if pending_targets.contains(&it.id) {
+                            continue;
+                        }
                         let old_parent: Option<String> = prev_parent
                             .query_row(params![drive_id, it.id], |r| r.get(0))
                             .optional()?
@@ -516,6 +539,9 @@ impl Store {
                         }
                     }
                     RemoteChange::Deleted { id } => {
+                        if pending_targets.contains(id) {
+                            continue;
+                        }
                         delete_mount.execute(params![drive_id, id])?;
                         let is_folder: Option<bool> = tx
                             .prepare_cached(
@@ -614,6 +640,7 @@ impl Store {
                          WHERE drive_id = ?1 AND remote_deleted = 0
                            AND remote_epoch < ?2 AND remote_parent_id IS NOT NULL
                            AND mount_id IS NULL AND remote_id NOT LIKE 'bd:%'
+                           AND remote_id NOT IN (SELECT target_id FROM pending_ops WHERE drive_id = ?1)
                          ORDER BY remote_epoch, local_id LIMIT ?3",
                     )?;
                     let rows = sel.query_map(params![drive_id, epoch, CHUNK], |r| r.get(0))?;
@@ -1465,8 +1492,8 @@ mod tests {
     }
 
     #[test]
-    fn incremental_migrations_from_v1_through_v13_preserve_data_and_apply_side_effects() {
-        let steps: [&str; 13] = [
+    fn incremental_migrations_from_v1_through_v14_preserve_data_and_apply_side_effects() {
+        let steps: [&str; 14] = [
             SCHEMA_V1,
             trees::SCHEMA_V2,
             trees::SCHEMA_V3,
@@ -1480,6 +1507,7 @@ mod tests {
             trees::SCHEMA_V11,
             trees::SCHEMA_V12,
             trees::SCHEMA_V13,
+            mounts::SCHEMA_V14,
         ];
 
         for start_ver in 1..SCHEMA_VERSION {
