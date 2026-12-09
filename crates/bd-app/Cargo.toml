@@ -19,6 +19,7 @@ mac-host = []
 
 [dependencies]
 bd-activity.workspace = true
+bd-auth.workspace = true
 bd-ffi.workspace = true
 bd-hash.workspace = true
 bd-model.workspace = true
@@ -72,6 +73,7 @@ section = "net"
 priority = "optional"
 depends = "$auto, fuse3, libvulkan1"
 extended-description = "A light OneDrive client: the drive appears as a folder whose files are downloaded when they are opened."
+conf-files = ["/etc/betterdrive/policy.toml"]
 assets = [
     ["target/release/betterdrive-app", "usr/bin/betterdrive-app", "755"],
     ["target/release/betterdrive", "usr/bin/betterdrive", "755"],
@@ -87,4 +89,5 @@ assets = [
     ["../../linux/file-managers/nemo/betterdrive-free-file.nemo_action", "usr/share/nemo/actions/betterdrive-free-file.nemo_action", "644"],
     ["../../linux/file-managers/nautilus/betterdrive_nautilus.py", "usr/share/nautilus-python/extensions/betterdrive_nautilus.py", "644"],
     ["../../linux/file-managers/nemo/betterdrive_nemo.py", "usr/share/nemo-python/extensions/betterdrive_nemo.py", "644"],
+    ["../../linux/policy.toml", "etc/betterdrive/policy.toml", "644"],
 ]

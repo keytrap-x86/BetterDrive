@@ -328,7 +328,15 @@ impl Host for WindowsHost {
         Ok(self.data_dir.clone())
     }
     fn client_id(&self) -> String {
-        std::env::var("BD_CLIENT_ID").unwrap_or_else(|_| crate::CLIENT_ID.to_owned())
+        self.policy().client_id
+    }
+    fn policy(&self) -> bd_auth::policy::EnterprisePolicy {
+        let os = bd_auth::policy::load_windows_policy();
+        let env = bd_auth::policy::load_env_policy();
+        bd_auth::policy::resolve_from_layers(os, env, crate::CLIENT_ID).unwrap_or_else(|e| {
+            eprintln!("BetterDrive: invalid enterprise policy: {e}");
+            bd_auth::policy::EnterprisePolicy::default()
+        })
     }
     fn version(&self) -> String {
         env!("CARGO_PKG_VERSION").to_owned()

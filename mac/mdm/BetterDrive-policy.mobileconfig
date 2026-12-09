@@ -1,0 +1,59 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Sample macOS MDM Configuration Profile for BetterDrive.
+  Deploy via Jamf Pro, Kandji, Microsoft Intune, or Apple Configurator.
+  macOS writes this payload to /Library/Managed Preferences/io.github.keytrap-x86.betterdrive.plist,
+  which BetterDrive reads via UserDefaults.standard before Info.plist without modifying the signed app bundle.
+-->
+<plist version="1.0">
+<dict>
+    <key>PayloadContent</key>
+    <array>
+        <dict>
+            <key>PayloadType</key>
+            <string>io.github.keytrap-x86.betterdrive</string>
+            <key>PayloadVersion</key>
+            <integer>1</integer>
+            <key>PayloadIdentifier</key>
+            <string>io.github.keytrap-x86.betterdrive.policy.payload</string>
+            <key>PayloadUUID</key>
+            <string>7C9D3A1B-4E12-4F8B-9D21-6E0C5A8F1001</string>
+            <key>PayloadDisplayName</key>
+            <string>BetterDrive Enterprise Policy</string>
+            <key>PayloadDescription</key>
+            <string>Configures Microsoft Entra ID tenant, client ID, and sovereign cloud endpoints for BetterDrive.</string>
+            <key>BDClientID</key>
+            <string>00000000-0000-0000-0000-000000000000</string>
+            <key>BDTenantID</key>
+            <string>contoso.onmicrosoft.com</string>
+            <key>BDCloud</key>
+            <string>commercial</string>
+            <!-- Optional custom HTTPS overrides (omit when using BDCloud + BDTenantID):
+            <key>BDAuthorityURL</key>
+            <string>https://login.microsoftonline.us/contoso.onmicrosoft.com/oauth2/v2.0</string>
+            <key>BDGraphBaseURL</key>
+            <string>https://graph.microsoft.us/v1.0</string>
+            -->
+        </dict>
+    </array>
+    <key>PayloadDisplayName</key>
+    <string>BetterDrive Enterprise Configuration</string>
+    <key>PayloadDescription</key>
+    <string>Managed Entra ID authentication and cloud endpoint settings for BetterDrive.</string>
+    <key>PayloadIdentifier</key>
+    <string>io.github.keytrap-x86.betterdrive.policy</string>
+    <key>PayloadOrganization</key>
+    <string>Your Organization</string>
+    <key>PayloadRemovalDisallowed</key>
+    <false/>
+    <key>PayloadScope</key>
+    <string>System</string>
+    <key>PayloadType</key>
+    <string>Configuration</string>
+    <key>PayloadUUID</key>
+    <string>7C9D3A1B-4E12-4F8B-9D21-6E0C5A8F1000</string>
+    <key>PayloadVersion</key>
+    <integer>1</integer>
+</dict>
+</plist>

@@ -737,6 +737,7 @@ name = "bd-app"
 version = "0.3.33"
 dependencies = [
  "bd-activity",
+ "bd-auth",
  "bd-cloudfiles",
  "bd-ffi",
  "bd-fuse",
@@ -777,10 +778,13 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "tempfile",
  "thiserror 2.0.21",
  "tokio",
+ "toml 0.8.23",
  "tracing",
  "url",
+ "winreg",
 ]
 
 [[package]]

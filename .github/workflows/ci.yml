@@ -204,7 +204,7 @@ jobs:
           version=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "bd-app") | .version')
           mkdir -p target/archive/BetterDrive target/dist
           cp target/release/betterdrive-app target/release/betterdrive target/archive/BetterDrive/
-          cp linux/betterdrive.desktop linux/install.sh linux/README.md target/archive/BetterDrive/
+          cp linux/betterdrive.desktop linux/install.sh linux/README.md linux/policy.toml target/archive/BetterDrive/
           cp -R linux/file-managers target/archive/BetterDrive/
           cp docs/icon.png target/archive/BetterDrive/betterdrive.png
           strip target/archive/BetterDrive/betterdrive-app target/archive/BetterDrive/betterdrive

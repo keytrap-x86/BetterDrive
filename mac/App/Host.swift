@@ -113,7 +113,33 @@ final class HostServices: NSObject, UNUserNotificationCenterDelegate {
         "\(info["CFBundleShortVersionString"] as? String ?? "?") (\(info["CFBundleVersion"] as? String ?? "?"))"
     }
 
-    var clientID: String { info["BDClientID"] as? String ?? "" }
+    /// Reads a non-empty managed or user preference string from `UserDefaults.standard`
+    /// (MDM configuration profiles installed in `/Library/Managed Preferences/` take
+    /// automatic precedence over user defaults without modifying the signed app bundle).
+    private func managedString(_ key: String) -> String {
+        guard let value = UserDefaults.standard.string(forKey: key)?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+            !value.isEmpty
+        else {
+            return ""
+        }
+        return value
+    }
+
+    var managedClientID: String { managedString("BDClientID") }
+
+    var clientID: String {
+        let managed = managedClientID
+        if !managed.isEmpty {
+            return managed
+        }
+        return info["BDClientID"] as? String ?? ""
+    }
+
+    var tenantID: String { managedString("BDTenantID") }
+    var cloud: String { managedString("BDCloud") }
+    var authorityURL: String { managedString("BDAuthorityURL") }
+    var graphBaseURL: String { managedString("BDGraphBaseURL") }
 
     // MARK: Finder folders (per-account File Provider domains)
 
@@ -1659,6 +1685,11 @@ func bd_host_info(_ key: UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>? 
     let host = HostServices.shared
     switch String(cString: key) {
     case "client_id": return strdup(host.clientID)
+    case "client_id_managed": return strdup(host.managedClientID)
+    case "tenant_id": return strdup(host.tenantID)
+    case "cloud": return strdup(host.cloud)
+    case "authority_url": return strdup(host.authorityURL)
+    case "graph_base_url": return strdup(host.graphBaseURL)
     case "version": return strdup(host.version)
     case "updates": return strdup(host.updatesAvailable ? "1" : "0")
     default: return nil

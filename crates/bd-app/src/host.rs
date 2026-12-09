@@ -329,6 +329,10 @@ pub trait Host: Send + Sync + 'static {
     fn data_dir(&self) -> Result<PathBuf, String>;
     /// Application ID at Microsoft (public).
     fn client_id(&self) -> String;
+    /// Effective enterprise policy (OS managed policy -> env -> built-in defaults).
+    fn policy(&self) -> bd_auth::policy::EnterprisePolicy {
+        bd_auth::policy::EnterprisePolicy::load_or_default()
+    }
     fn version(&self) -> String;
     /// Name of the system's file manager, as shown to the person.
     fn file_manager(&self) -> &'static str;

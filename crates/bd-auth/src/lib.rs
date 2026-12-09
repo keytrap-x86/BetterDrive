@@ -22,6 +22,8 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Mutex;
 use url::Url;
 
+pub mod policy;
+
 pub const DEFAULT_AUTHORITY: &str = "https://login.microsoftonline.com/common/oauth2/v2.0";
 
 /// `Files.ReadWrite` covers the signed-in user's own OneDrive (`/me/drive`)
@@ -54,11 +56,86 @@ pub enum AuthError {
     NotLoggedIn,
 }
 
+/// Structured classification of Microsoft Entra ID OAuth rejection errors so
+/// UI layers can render actionable, localized guidance.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuthRejectionKind {
+    /// Tenant requires an IT administrator to grant consent (`consent_required`,
+    /// `AADSTS65001`, `AADSTS90094`, `AADSTS900941`).
+    AdminConsentRequired,
+    /// Blocked by Conditional Access, device compliance, or MFA policy
+    /// (`AADSTS53000`, `AADSTS53001`, `AADSTS53002`, `AADSTS53003`, `AADSTS50076`, `AADSTS50079`).
+    ConditionalAccess,
+    /// Application is not allowed in the user's tenant or misconfigured
+    /// (`unauthorized_client`, `invalid_client`, `AADSTS50020`, `AADSTS700016`, `AADSTS7000112`, `AADSTS650057`).
+    UnauthorizedClient,
+    /// User declined consent or access was denied (`access_denied`, `authorization_declined`, `AADSTS65004`).
+    AccessDenied,
+    /// Sign-in or device code timed out / expired.
+    Expired,
+    /// Unclassified rejection.
+    Other,
+}
+
+/// Classifies an Entra ID OAuth `error` code and `error_description` into a
+/// structured [`AuthRejectionKind`].
+pub fn classify_rejection(code: &str, description: &str) -> AuthRejectionKind {
+    let code_lc = code.trim().to_ascii_lowercase();
+    let desc_uc = description.to_ascii_uppercase();
+
+    // Check specific Entra ID AADSTS codes in the description first because
+    // Entra often pairs them with a generic OAuth code like `invalid_grant` or `access_denied`.
+    if desc_uc.contains("AADSTS90094")
+        || desc_uc.contains("AADSTS65001")
+        || code_lc == "consent_required"
+    {
+        return AuthRejectionKind::AdminConsentRequired;
+    }
+    if desc_uc.contains("AADSTS53000")
+        || desc_uc.contains("AADSTS53001")
+        || desc_uc.contains("AADSTS53002")
+        || desc_uc.contains("AADSTS53003")
+        || desc_uc.contains("AADSTS50076")
+        || desc_uc.contains("AADSTS50079")
+        || desc_uc.contains("CONDITIONAL ACCESS")
+    {
+        return AuthRejectionKind::ConditionalAccess;
+    }
+    if desc_uc.contains("AADSTS50020")
+        || desc_uc.contains("AADSTS700016")
+        || desc_uc.contains("AADSTS7000112")
+        || desc_uc.contains("AADSTS650057")
+        || code_lc == "unauthorized_client"
+        || code_lc == "invalid_client"
+    {
+        return AuthRejectionKind::UnauthorizedClient;
+    }
+    if desc_uc.contains("AADSTS65004")
+        || code_lc == "access_denied"
+        || code_lc == "authorization_declined"
+    {
+        return AuthRejectionKind::AccessDenied;
+    }
+    if code_lc == "expired_token" {
+        return AuthRejectionKind::Expired;
+    }
+    AuthRejectionKind::Other
+}
+
 impl AuthError {
     /// True when the stored credentials are definitively invalid and the user
     /// must sign in again (as opposed to a transient network/5xx/429 glitch).
     pub fn is_permanent_rejection(&self) -> bool {
         matches!(self, AuthError::NotLoggedIn | AuthError::Rejected { .. })
+    }
+
+    /// Classifies rejection/expiry errors into a structured [`AuthRejectionKind`].
+    pub fn rejection_kind(&self) -> Option<AuthRejectionKind> {
+        match self {
+            AuthError::Rejected { code, description } => Some(classify_rejection(code, description)),
+            AuthError::DeviceCodeExpired | AuthError::LoginExpired => Some(AuthRejectionKind::Expired),
+            _ => None,
+        }
     }
 }
 
@@ -231,10 +308,22 @@ fn lock_token_file(cache_path: &Path) -> std::io::Result<std::fs::File> {
     Ok(file)
 }
 
+const GRAPH_SCOPE_HOSTS: [&str; 4] = [
+    "graph.microsoft.com/",
+    "graph.microsoft.us/",
+    "dod-graph.microsoft.us/",
+    "microsoftgraph.chinacloudapi.cn/",
+];
+
 fn normalize_graph_scope(scope: &str) -> &str {
-    for prefix in ["https://graph.microsoft.com/", "http://graph.microsoft.com/"] {
-        if scope.len() > prefix.len() && scope[..prefix.len()].eq_ignore_ascii_case(prefix) {
-            return &scope[prefix.len()..];
+    for scheme in ["https://", "http://"] {
+        if scope.len() > scheme.len() && scope[..scheme.len()].eq_ignore_ascii_case(scheme) {
+            let rest = &scope[scheme.len()..];
+            for host in GRAPH_SCOPE_HOSTS {
+                if rest.len() > host.len() && rest[..host.len()].eq_ignore_ascii_case(host) {
+                    return &rest[host.len()..];
+                }
+            }
         }
     }
     scope
@@ -245,7 +334,8 @@ fn is_graph_scope(scope: &str) -> bool {
         .strip_prefix("https://")
         .or_else(|| scope.strip_prefix("http://"))
     {
-        rest.to_ascii_lowercase().starts_with("graph.microsoft.com/")
+        let lower = rest.to_ascii_lowercase();
+        GRAPH_SCOPE_HOSTS.iter().any(|host| lower.starts_with(host))
     } else {
         !scope.contains("://")
     }
@@ -337,6 +427,16 @@ impl Authenticator {
             scoped_blocked_until: std::sync::Mutex::new(HashMap::new()),
             refresh_lock: Mutex::new(()),
         }
+    }
+
+    /// Creates an [`Authenticator`] configured with the OAuth authority from `policy`.
+    pub fn from_policy(cache_path: impl Into<PathBuf>, policy: &policy::EnterprisePolicy) -> Self {
+        Self::with_authority(cache_path, &policy.authority_url)
+    }
+
+    /// Configured OAuth 2.0 v2.0 authority URL.
+    pub fn authority(&self) -> &str {
+        &self.authority
     }
 
     /// Requires at least `scopes` (e.g. `SHAREPOINT_SCOPES`) whenever refreshing
@@ -2197,6 +2297,53 @@ mod tests {
             .collect();
         assert!(!params.contains_key("login_hint"));
         assert_eq!(params.get("prompt").map(String::as_str), Some("select_account"));
+    }
+
+    #[test]
+    fn classifies_entra_id_rejection_codes() {
+        assert_eq!(
+            classify_rejection("consent_required", "AADSTS65001: The user or administrator has not consented"),
+            AuthRejectionKind::AdminConsentRequired
+        );
+        assert_eq!(
+            classify_rejection("access_denied", "AADSTS90094: Admin approval required"),
+            AuthRejectionKind::AdminConsentRequired
+        );
+        assert_eq!(
+            classify_rejection("invalid_grant", "AADSTS53003: Access has been blocked by Conditional Access policies"),
+            AuthRejectionKind::ConditionalAccess
+        );
+        assert_eq!(
+            classify_rejection("unauthorized_client", "AADSTS700016: Application not found in directory"),
+            AuthRejectionKind::UnauthorizedClient
+        );
+        assert_eq!(
+            classify_rejection("access_denied", "User cancelled"),
+            AuthRejectionKind::AccessDenied
+        );
+        assert_eq!(
+            classify_rejection("expired_token", "code expired"),
+            AuthRejectionKind::Expired
+        );
+        assert_eq!(
+            classify_rejection("server_error", "unexpected"),
+            AuthRejectionKind::Other
+        );
+    }
+
+    #[test]
+    fn recognizes_sovereign_graph_scope_hosts() {
+        assert!(is_graph_scope("https://graph.microsoft.us/Files.ReadWrite"));
+        assert!(is_graph_scope("https://dod-graph.microsoft.us/User.Read"));
+        assert!(is_graph_scope("https://microsoftgraph.chinacloudapi.cn/Files.ReadWrite.All"));
+        assert_eq!(
+            normalize_graph_scope("https://graph.microsoft.us/Files.ReadWrite"),
+            "Files.ReadWrite"
+        );
+        assert_eq!(
+            normalize_graph_scope("https://microsoftgraph.chinacloudapi.cn/User.Read"),
+            "User.Read"
+        );
     }
 
     #[tokio::test]

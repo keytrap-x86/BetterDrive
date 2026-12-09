@@ -252,7 +252,26 @@ impl Host for MacHost {
             .ok_or_else(|| t!("error.no_data_dir").into_owned())
     }
     fn client_id(&self) -> String {
-        info("client_id")
+        self.policy().client_id
+    }
+    fn policy(&self) -> bd_auth::policy::EnterprisePolicy {
+        let opt = |key: &str| {
+            let v = info(key);
+            let trimmed = v.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+        };
+        let os_layer = bd_auth::policy::PolicyLayer {
+            client_id: opt("client_id_managed"),
+            tenant_id: opt("tenant_id"),
+            cloud: opt("cloud"),
+            authority_url: opt("authority_url"),
+            graph_base_url: opt("graph_base_url"),
+        };
+        bd_auth::policy::set_os_policy_override(os_layer.clone());
+        let bundle_client_id = opt("client_id").unwrap_or_else(|| crate::CLIENT_ID.to_owned());
+        let env = bd_auth::policy::load_env_policy();
+        bd_auth::policy::resolve_from_layers(os_layer, env, &bundle_client_id)
+            .unwrap_or_else(|_| bd_auth::policy::EnterprisePolicy::default())
     }
     fn version(&self) -> String {
         info("version")

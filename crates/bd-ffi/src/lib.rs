@@ -107,6 +107,8 @@ fn shared_update_http() -> Result<reqwest::Client, reqwest::Error> {
 pub struct Bridge {
     inner: Mutex<Inner>,
     runtime: &'static tokio::runtime::Runtime,
+    /// Enterprise policy (client_id, tenant_id, OAuth authority, Graph base URL).
+    policy: bd_auth::policy::EnterprisePolicy,
     /// One for the whole bridge: the access token is kept in memory and shared
     /// between transfers, instead of being requested again on every call.
     auth: Arc<Authenticator>,
@@ -408,6 +410,12 @@ type Reply = Result<Value, Failure>;
 impl Bridge {
     /// `data_dir` holds `state.db` and `token.json`, as for the command-line tool.
     pub fn open(data_dir: &Path) -> Result<Self, String> {
+        let policy = bd_auth::policy::EnterprisePolicy::load().map_err(|e| e.to_string())?;
+        Self::open_with_policy(data_dir, policy)
+    }
+
+    /// Opens a bridge with an explicit [`bd_auth::policy::EnterprisePolicy`].
+    pub fn open_with_policy(data_dir: &Path, policy: bd_auth::policy::EnterprisePolicy) -> Result<Self, String> {
         let store = Store::open(&data_dir.join("state.db")).map_err(|e| e.to_string())?;
         let mut drive = store
             .list_drives()
@@ -451,13 +459,14 @@ impl Bridge {
         bd_activity::open(&profiles::shared_dir(data_dir));
         // Clean up any legacy write-scope file left over from earlier read-only-by-default versions.
         let _ = std::fs::remove_file(data_dir.join(WRITE_SCOPE_FILE));
-        let mut auth = Authenticator::new(token_path);
+        let mut auth = Authenticator::from_policy(token_path, &policy);
         if library::needs_sharepoint_scopes(data_dir) {
             auth = auth.with_required_scopes(SHAREPOINT_SCOPES);
         }
         Ok(Self {
             inner: Mutex::new(inner),
             runtime,
+            policy,
             auth: Arc::new(auth),
             graph: Mutex::new(None),
             refresh_provider: Mutex::new(None),
@@ -514,6 +523,11 @@ impl Bridge {
     /// The data folder this bridge was opened on.
     pub fn data_dir(&self) -> &Path {
         &self.data_dir
+    }
+
+    /// The resolved enterprise policy used by this bridge.
+    pub fn policy(&self) -> &bd_auth::policy::EnterprisePolicy {
+        &self.policy
     }
 
     /// Releases cached SQLite pages across all connections held by this bridge.
@@ -1585,6 +1599,11 @@ impl Bridge {
         mode: Option<String>,
         login_hint: Option<String>,
     ) -> Reply {
+        let client_id = if client_id.trim().is_empty() {
+            self.policy.client_id.clone()
+        } else {
+            client_id
+        };
         let auth = &self.auth;
         let default_scopes = if library::needs_sharepoint_scopes(&self.data_dir) {
             SHAREPOINT_SCOPES
@@ -1611,7 +1630,7 @@ impl Bridge {
                     let code = self
                         .runtime
                         .block_on(auth.begin_device_login(&client_id, requested))
-                        .map_err(|e| Failure::new("network", e))?;
+                        .map_err(auth_failure)?;
                     let reply = json!({
                         "uri": code.verification_uri,
                         "code": code.user_code,
@@ -1625,7 +1644,7 @@ impl Bridge {
             let code = self
                 .runtime
                 .block_on(auth.begin_device_login(&client_id, requested))
-                .map_err(|e| Failure::new("network", e))?;
+                .map_err(auth_failure)?;
             let reply = json!({
                 "uri": code.verification_uri,
                 "code": code.user_code,
@@ -1700,10 +1719,7 @@ impl Bridge {
         if let Ok(mut active) = self.active_login_cancel.lock() {
             *active = None;
         }
-        finished.map_err(|e| match e {
-            bd_auth::AuthError::Cancelled => Failure::new("cancelled", e),
-            other => Failure::new("sign_in_failed", other),
-        })?;
+        finished.map_err(auth_failure)?;
         self.clear_needs_sign_in();
         let graph = self.graph()?;
         // Check existing account before attaching: if re-authenticating an already linked
@@ -1983,7 +1999,8 @@ impl Bridge {
         if let Some(existing) = cached.as_ref() {
             return Ok(existing.clone());
         }
-        let client = GraphClient::new(self.auth.clone()).map_err(|e| Failure::new("internal", e))?;
+        let client = GraphClient::from_policy(self.auth.clone(), &self.policy)
+            .map_err(|e| Failure::new("internal", e))?;
         *cached = Some(client.clone());
         Ok(client)
     }
@@ -2380,6 +2397,24 @@ pub fn write_code(e: &write::WriteError) -> &'static str {
         W::Remote(_) => "rejected",
         W::Store(_) => "internal",
     }
+}
+
+fn auth_failure(e: bd_auth::AuthError) -> Failure {
+    use bd_auth::AuthRejectionKind as K;
+    let code = match &e {
+        bd_auth::AuthError::Cancelled => "cancelled",
+        bd_auth::AuthError::Http(_) | bd_auth::AuthError::Transient { .. } => "network",
+        other => match other.rejection_kind() {
+            Some(K::AdminConsentRequired) => "auth_admin_consent",
+            Some(K::ConditionalAccess) => "auth_conditional_access",
+            Some(K::UnauthorizedClient) => "auth_unauthorized_client",
+            Some(K::AccessDenied) => "auth_access_denied",
+            Some(K::Expired) => "auth_expired",
+            Some(K::Other) => "auth_rejected",
+            None => "sign_in_failed",
+        },
+    };
+    Failure::new(code, e)
 }
 
 fn provider_failure(e: ProviderError) -> Failure {
@@ -3235,6 +3270,53 @@ mod tests {
     }
 
     #[test]
+    fn bridge_open_with_sovereign_policy_routes_login_to_tenant_authority() {
+        let dir = tempfile::tempdir().unwrap();
+        let os = bd_auth::policy::PolicyLayer {
+            client_id: Some("ent-client-123".into()),
+            tenant_id: Some("contoso.us".into()),
+            cloud: Some("us-gov-gcc-high".into()),
+            ..Default::default()
+        };
+        let policy = bd_auth::policy::resolve_from_layers(
+            os,
+            bd_auth::policy::PolicyLayer::default(),
+            bd_auth::policy::DEFAULT_CLIENT_ID,
+        )
+        .unwrap();
+        let b = Bridge::open_with_policy(dir.path(), policy).unwrap();
+        let begin = ask(&b, json!({"op": "login_begin", "client_id": ""}))["ok"].clone();
+        let uri = begin["uri"].as_str().unwrap();
+        assert!(
+            uri.starts_with("https://login.microsoftonline.us/contoso.us/oauth2/v2.0/authorize?"),
+            "{uri}"
+        );
+        assert!(uri.contains("client_id=ent-client-123"), "{uri}");
+        let _ = ask(&b, json!({"op": "login_cancel"}));
+    }
+
+    #[test]
+    fn auth_failure_maps_entra_id_rejections_to_structured_codes() {
+        let admin = auth_failure(bd_auth::AuthError::Rejected {
+            code: "consent_required".into(),
+            description: "AADSTS65001".into(),
+        });
+        assert_eq!(admin.code, "auth_admin_consent");
+        let ca = auth_failure(bd_auth::AuthError::Rejected {
+            code: "invalid_grant".into(),
+            description: "AADSTS53003 Conditional Access".into(),
+        });
+        assert_eq!(ca.code, "auth_conditional_access");
+        let unauth = auth_failure(bd_auth::AuthError::Rejected {
+            code: "unauthorized_client".into(),
+            description: "AADSTS700016".into(),
+        });
+        assert_eq!(unauth.code, "auth_unauthorized_client");
+        let expired = auth_failure(bd_auth::AuthError::DeviceCodeExpired);
+        assert_eq!(expired.code, "auth_expired");
+    }
+
+    #[test]
     fn match_child_verifies_kind_size_and_quick_xor_hash() {
         let dir = tempfile::tempdir().unwrap();
         let mut store = Store::open(&dir.path().join("state.db")).unwrap();
@@ -3393,7 +3475,6 @@ mod tests {
         assert_eq!(res["code"], "changed");
     }
 
-
     #[test]
     fn validated_release_page_enforces_https_github_host() {
         assert_eq!(
@@ -3434,7 +3515,6 @@ mod tests {
             assert!(!is_valid_https_url(bad), "expected {bad:?} to be rejected");
         }
     }
-
 
     #[test]
     fn library_drive_rejects_untrusted_hosts_before_scope_escalation() {

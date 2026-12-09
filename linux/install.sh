@@ -1,17 +1,27 @@
 #!/bin/sh
-# Installs BetterDrive for the current user, without administrator rights.
-# Run it from the unpacked archive: ./install.sh   (./install.sh --remove undoes it)
+# Installs BetterDrive for the current user (default, no administrator rights)
+# or machine-wide with --system (requires root; preserves /etc/betterdrive/policy.toml).
+#
+# Usage (from the unpacked archive):
+#   ./install.sh                    per-user install
+#   ./install.sh --remove           per-user uninstall
+#   sudo ./install.sh --system      machine-wide install to /usr/local
+#   sudo ./install.sh --system --remove
 set -eu
 
 here=$(cd "$(dirname "$0")" && pwd)
-bin="$HOME/.local/bin"
-data_home="${XDG_DATA_HOME:-$HOME/.local/share}"
-apps="$data_home/applications"
-icons="$data_home/icons/hicolor/256x256/apps"
-dolphin_menus="$data_home/kio/servicemenus"
-nemo_actions="$data_home/nemo/actions"
-nemo_ext="$data_home/nemo-python/extensions"
-nautilus_ext="$data_home/nautilus-python/extensions"
+system=0
+remove=0
+for arg in "$@"; do
+    case "$arg" in
+        --system) system=1 ;;
+        --remove) remove=1 ;;
+        *)
+            echo "usage: $0 [--system] [--remove]" >&2
+            exit 2
+            ;;
+    esac
+done
 
 rewrite_exec() {
     awk -v exec_path="$bin/betterdrive-app" '
@@ -24,12 +34,30 @@ rewrite_exec() {
     ' "$1" > "$2"
 }
 
-if [ "${1:-}" = "--remove" ]; then
-    if [ -x "$bin/betterdrive" ]; then
+if [ "$system" = "1" ]; then
+    bin="/usr/local/bin"
+    data_home="/usr/share"
+    policy_dir="/etc/betterdrive"
+else
+    bin="$HOME/.local/bin"
+    data_home="${XDG_DATA_HOME:-$HOME/.local/share}"
+    policy_dir=""
+fi
+apps="$data_home/applications"
+icons="$data_home/icons/hicolor/256x256/apps"
+dolphin_menus="$data_home/kio/servicemenus"
+nemo_actions="$data_home/nemo/actions"
+nemo_ext="$data_home/nemo-python/extensions"
+nautilus_ext="$data_home/nautilus-python/extensions"
+
+if [ "$remove" = "1" ]; then
+    if [ "$system" = "0" ] && [ -x "$bin/betterdrive" ]; then
         "$bin/betterdrive" unmount --all >/dev/null 2>&1 || true
     fi
     rm -f "$bin/betterdrive-app" "$bin/betterdrive" "$apps/betterdrive.desktop" "$icons/betterdrive.png"
-    rm -f "${XDG_CONFIG_HOME:-$HOME/.config}/autostart/betterdrive.desktop"
+    if [ "$system" = "0" ]; then
+        rm -f "${XDG_CONFIG_HOME:-$HOME/.config}/autostart/betterdrive.desktop"
+    fi
     rm -f "$dolphin_menus/betterdrive.desktop"
     rm -f \
         "$nemo_actions/betterdrive-share.nemo_action" \
@@ -41,8 +69,12 @@ if [ "${1:-}" = "--remove" ]; then
     rm -f "$nautilus_ext/betterdrive_nautilus.py" "$nautilus_ext/__pycache__"/betterdrive_nautilus*.pyc
     rm -f "$nemo_ext/betterdrive_nemo.py" "$nemo_ext/__pycache__"/betterdrive_nemo*.pyc
     command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database "$apps" >/dev/null 2>&1 || true
-    echo "BetterDrive is removed. Your OneDrive is untouched; the data folder stays in"
-    echo "$data_home/BetterDrive (delete it to forget the sign-in)."
+    echo "BetterDrive is removed. Your OneDrive is untouched."
+    if [ "$system" = "1" ]; then
+        echo "Enterprise policy in /etc/betterdrive/ (if present) was preserved."
+    else
+        echo "The data folder stays in $data_home/BetterDrive (delete it to forget the sign-in)."
+    fi
     exit 0
 fi
 
@@ -76,6 +108,13 @@ if [ -d "$here/file-managers" ]; then
     fi
 fi
 
+if [ "$system" = "1" ]; then
+    mkdir -p "$policy_dir"
+    # Never overwrite an administrator-managed /etc/betterdrive/policy.toml.
+    if [ ! -f "$policy_dir/policy.toml" ] && [ -f "$here/policy.toml" ]; then
+        install -m 644 "$here/policy.toml" "$policy_dir/policy.toml"
+    fi
+fi
 command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database "$apps" >/dev/null 2>&1 || true
 
 echo "BetterDrive is installed: open it from the applications menu, or run $bin/betterdrive-app"

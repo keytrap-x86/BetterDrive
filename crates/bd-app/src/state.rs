@@ -891,7 +891,7 @@ impl AppState {
         }
         let shared_dir = data_dir.as_deref().ok().map(bd_ffi::profiles::shared_dir);
         let (bridge, data_path, open_error) = match data_dir {
-            Ok(dir) => match Bridge::open(&dir) {
+            Ok(dir) => match Bridge::open_with_policy(&dir, host.policy()) {
                 Ok(bridge) => (Some(Arc::new(bridge)), dir.display().to_string(), None),
                 Err(e) => (None, dir.display().to_string(), Some(e)),
             },
@@ -1824,25 +1824,41 @@ impl AppState {
     /// pre-filling `login_hint` when a detected OneDrive account email is known.
     pub fn sign_in(&mut self, cx: &mut Context<Self>) {
         let hint = self.preferred_login_hint();
-        self.sign_in_with_hint(None, hint.as_deref(), cx);
+        self.sign_in_with_options(None, None, hint.as_deref(), cx);
     }
 
     /// Browser PKCE sign-in forcing `prompt=select_account` (no `login_hint`) so the user
     /// can choose a different Microsoft account.
     pub fn sign_in_different_account(&mut self, cx: &mut Context<Self>) {
-        self.sign_in_with_hint(None, None, cx);
+        self.sign_in_with_options(None, None, None, cx);
+    }
+
+    /// Explicit device-code sign-in fallback for restricted networks or locked-down browsers.
+    pub fn sign_in_with_device_code(&mut self, cx: &mut Context<Self>) {
+        let hint = self.preferred_login_hint();
+        self.sign_in_with_options(None, Some("device_code"), hint.as_deref(), cx);
     }
 
     /// Sign-in requesting optional custom OAuth scopes (e.g. incremental SharePoint consent).
     pub fn sign_in_with_scopes(&mut self, scopes: Option<&str>, cx: &mut Context<Self>) {
         let hint = self.preferred_login_hint();
-        self.sign_in_with_hint(scopes, hint.as_deref(), cx);
+        self.sign_in_with_options(scopes, None, hint.as_deref(), cx);
     }
 
     /// Sign-in requesting optional custom OAuth scopes and optional `login_hint`.
     pub fn sign_in_with_hint(
         &mut self,
         scopes: Option<&str>,
+        login_hint: Option<&str>,
+        cx: &mut Context<Self>,
+    ) {
+        self.sign_in_with_options(scopes, None, login_hint, cx);
+    }
+
+    fn sign_in_with_options(
+        &mut self,
+        scopes: Option<&str>,
+        mode: Option<&str>,
         login_hint: Option<&str>,
         cx: &mut Context<Self>,
     ) {
@@ -1875,6 +1891,7 @@ impl AppState {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
+        let mode = mode.map(str::to_owned);
         cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
             let engine = bridge.clone();
             let mut params = json!({ "client_id": client_id });
@@ -1884,8 +1901,14 @@ impl AppState {
             if let Some(h) = login_hint {
                 params["login_hint"] = json!(h);
             }
+            if let Some(m) = mode {
+                params["mode"] = json!(m);
+            }
             let begin = cx
-                .background_spawn(async move { call(&engine, "login_begin", params) })
+                .background_spawn(async move {
+                    call_detailed(&engine, "login_begin", params)
+                        .map_err(|(code, message)| format_sign_in_error(&code, &message))
+                })
                 .await;
             let mut restore_after_error = false;
             let outcome: Result<Option<(u64, u64)>, String> = match begin {
@@ -1944,7 +1967,10 @@ impl AppState {
                     }
                     let engine = bridge.clone();
                     let finish = cx
-                        .background_spawn(async move { call(&engine, "login_finish", json!({})) })
+                        .background_spawn(async move {
+                            call_detailed(&engine, "login_finish", json!({}))
+                                .map_err(|(code, message)| format_sign_in_error(&code, &message))
+                        })
                         .await;
                     let still_active = this.update(cx, |this, _| this.login_gen == gen).unwrap_or(false);
                     if !still_active {
@@ -4483,6 +4509,42 @@ fn apply_selective_sync_exclusions(
     added
 }
 
+/// Maps structured `bd-ffi` / Entra ID rejection codes into actionable, localized
+/// guidance in English or French instead of raw OAuth error payloads.
+pub(crate) fn format_sign_in_error(code: &str, raw_message: &str) -> String {
+    let locale = rust_i18n::locale();
+    format_sign_in_error_in_locale(code, raw_message, &locale)
+}
+
+fn format_sign_in_error_in_locale(code: &str, raw_message: &str, locale: &str) -> String {
+    match code {
+        "auth_admin_consent" => t!("error.auth_admin_consent", locale = locale).into_owned(),
+        "auth_conditional_access" => t!("error.auth_conditional_access", locale = locale).into_owned(),
+        "auth_unauthorized_client" => t!("error.auth_unauthorized_client", locale = locale).into_owned(),
+        "auth_access_denied" => t!("error.auth_access_denied", locale = locale).into_owned(),
+        "auth_expired" => t!("error.auth_expired", locale = locale).into_owned(),
+        "auth_rejected" => t!("error.auth_rejected", locale = locale, detail = raw_message).into_owned(),
+        _ => match bd_auth::classify_rejection(code, raw_message) {
+            bd_auth::AuthRejectionKind::AdminConsentRequired => {
+                t!("error.auth_admin_consent", locale = locale).into_owned()
+            }
+            bd_auth::AuthRejectionKind::ConditionalAccess => {
+                t!("error.auth_conditional_access", locale = locale).into_owned()
+            }
+            bd_auth::AuthRejectionKind::UnauthorizedClient => {
+                t!("error.auth_unauthorized_client", locale = locale).into_owned()
+            }
+            bd_auth::AuthRejectionKind::AccessDenied => {
+                t!("error.auth_access_denied", locale = locale).into_owned()
+            }
+            bd_auth::AuthRejectionKind::Expired => {
+                t!("error.auth_expired", locale = locale).into_owned()
+            }
+            bd_auth::AuthRejectionKind::Other => raw_message.to_owned(),
+        },
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::{Path, PathBuf};
@@ -5190,6 +5252,40 @@ mod tests {
     }
 
     #[test]
+    fn entra_id_sign_in_errors_map_to_localized_guidance() {
+        use super::format_sign_in_error_in_locale;
+        let admin_en = format_sign_in_error_in_locale(
+            "auth_admin_consent",
+            "sign-in refused by Microsoft: consent_required: AADSTS65001",
+            "en",
+        );
+        assert!(admin_en.contains("IT administrator"), "got: {admin_en}");
+        let ca_en = format_sign_in_error_in_locale(
+            "auth_conditional_access",
+            "sign-in refused by Microsoft: invalid_grant: AADSTS53003",
+            "en",
+        );
+        assert!(ca_en.contains("Conditional Access"), "got: {ca_en}");
+        let unauth_en = format_sign_in_error_in_locale(
+            "auth_unauthorized_client",
+            "sign-in refused by Microsoft: unauthorized_client: AADSTS700016",
+            "en",
+        );
+        assert!(unauth_en.contains("Entra ID"), "got: {unauth_en}");
+        let fallback_ca = format_sign_in_error_in_locale(
+            "sign_in_failed",
+            "sign-in refused by Microsoft: invalid_grant: AADSTS53003 blocked",
+            "en",
+        );
+        assert_eq!(fallback_ca, ca_en);
+
+        let admin_fr = format_sign_in_error_in_locale("auth_admin_consent", "AADSTS90094", "fr");
+        assert!(admin_fr.contains("administrateur"), "got: {admin_fr}");
+        let ca_fr = format_sign_in_error_in_locale("auth_conditional_access", "AADSTS53000", "fr");
+        assert!(ca_fr.contains("accès conditionnel"), "got: {ca_fr}");
+    }
+
+    #[test]
     fn migration_outcome_formats_full_migration_with_and_without_copied_files() {
         let no_copies = Ok(MigrationReport {
             migrated: vec!["Desktop".into(), "Documents".into()],
@@ -5397,7 +5493,6 @@ mod tests {
         assert!(!many_msg.contains("d.pdf"));
         assert!(many_msg.contains("+2"));
     }
-
 
     #[test]
     fn open_url_guard_allows_only_https_with_host() {
