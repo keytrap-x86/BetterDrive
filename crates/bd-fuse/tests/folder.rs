@@ -11,8 +11,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use bd_cloudfiles::{Entry, Sent, Source, CHUNK, SETTLE};
+use bd_cloudfiles::{Entry, Sent, Source, CHUNK};
 use bd_fuse::{mount, Mount, Options};
+
+const TEST_SETTLE: Duration = Duration::from_millis(50);
 
 struct Item {
     entry: Entry,
@@ -237,7 +239,7 @@ fn denied<T: std::fmt::Debug>(result: std::io::Result<T>) -> bool {
 
 /// Lets what was written settle, then sends it.
 fn settle_and_send(mount: &Mount) -> Sent {
-    std::thread::sleep(SETTLE + Duration::from_millis(300));
+    std::thread::sleep(TEST_SETTLE + Duration::from_millis(30));
     mount.send_local_changes()
 }
 
@@ -258,6 +260,7 @@ fn start(base: &Path, drive: &Arc<Drive>) -> Result<Mount, String> {
         folder: base.join("root"),
         data: base.join("data"),
         root_id: "root".into(),
+        settle: Some(TEST_SETTLE),
     };
     mount(&options, drive.clone())
 }
