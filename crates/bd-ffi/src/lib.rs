@@ -1762,7 +1762,24 @@ impl Bridge {
     /// offline and by the other processes.
     fn account(&self, cached: bool) -> Reply {
         let path = self.data_dir.join(ACCOUNT_FILE);
-        let stored = || -> Option<Value> { serde_json::from_slice(&std::fs::read(&path).ok()?).ok() };
+        let stored = || -> Option<Value> {
+            let mut val: Value = serde_json::from_slice(&std::fs::read(&path).ok()?).ok()?;
+            if let Some(obj) = val.as_object_mut() {
+                let missing_tid = obj
+                    .get("tenantId")
+                    .and_then(|v| v.as_str())
+                    .is_none_or(|s| s.trim().is_empty());
+                if missing_tid {
+                    let library = library::load(&self.data_dir);
+                    if let Some(tid) =
+                        office_integration::core::extract_jwt_tid_for_data_dir(&self.data_dir, library.as_ref())
+                    {
+                        obj.insert("tenantId".into(), Value::String(tid));
+                    }
+                }
+            }
+            Some(val)
+        };
         if cached {
             return Ok(stored().unwrap_or(Value::Null));
         }
@@ -1772,6 +1789,8 @@ impl Bridge {
                 // A library has no owner of its own: it is shown by its title
                 // and the account it is read as.
                 let library = library::load(&self.data_dir);
+                let tenant_id =
+                    office_integration::core::extract_jwt_tid_for_data_dir(&self.data_dir, library.as_ref());
                 let (name, email) = match library {
                     Some(library) => (library.title, library.email),
                     None => (info.name, info.email),
@@ -1782,6 +1801,7 @@ impl Bridge {
                     "email": email,
                     "driveType": info.drive_type,
                     "webUrl": info.web_url,
+                    "tenantId": tenant_id,
                     "quotaTotal": info.quota_total,
                     "quotaUsed": info.quota_used,
                     "quotaState": info.quota_state,

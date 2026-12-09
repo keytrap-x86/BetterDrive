@@ -144,6 +144,9 @@ pub struct Account {
     pub name: SharedString,
     pub email: SharedString,
     pub personal: bool,
+    pub drive_id: Option<String>,
+    pub web_url: Option<String>,
+    pub tenant_id: Option<String>,
     pub quota_total: u64,
     pub quota_used: u64,
 }
@@ -151,10 +154,20 @@ pub struct Account {
 impl Account {
     fn from_json(value: &Value) -> Option<Self> {
         let text = |name: &str| SharedString::from(value[name].as_str().unwrap_or_default().to_string());
+        let opt_text = |name: &str| {
+            value[name]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        };
         value.is_object().then(|| Self {
             name: text("name"),
             email: text("email"),
             personal: value["driveType"].as_str() == Some("personal"),
+            drive_id: opt_text("driveId"),
+            web_url: opt_text("webUrl"),
+            tenant_id: opt_text("tenantId"),
             quota_total: value["quotaTotal"].as_u64().unwrap_or(0),
             quota_used: value["quotaUsed"].as_u64().unwrap_or(0),
         })
@@ -1256,6 +1269,7 @@ impl AppState {
                 personal: !second,
                 quota_total: 1_099_511_627_776,
                 quota_used: 372_530_000_000,
+                ..Account::default()
             }),
             prefs: Prefs {
                 exclude: vec!["*.tmp".into(), "*.lnk".into(), "Thumbs.db".into()],
@@ -2714,50 +2728,13 @@ impl AppState {
     /// Returns the detected OneDrive root folder that matches the signed-in account
     /// and is eligible for safe in-place takeover, if any.
     pub fn matching_takeover_drive(&self) -> Option<crate::host::DetectedDrive> {
-        if self.secondary || self.library || !self.supports_in_place_takeover {
-            return None;
-        }
-        let found = self.onedrive.as_ref()?;
-        let candidates: Vec<&crate::host::DetectedDrive> = found
-            .drives
-            .iter()
-            .filter(|d| {
-                d.can_take_over_in_place && d.kind != Some(crate::host::DetectedDriveKind::SharePointLibrary)
-            })
-            .collect();
-        if candidates.is_empty() {
-            return None;
-        }
-        if let Some(account) = &self.account {
-            let wanted_kind = if account.personal {
-                crate::host::DetectedDriveKind::Personal
-            } else {
-                crate::host::DetectedDriveKind::Business
-            };
-            if !account.email.is_empty() {
-                if let Some(exact) = candidates.iter().find(|d| {
-                    d.email
-                        .as_deref()
-                        .is_some_and(|e| e.eq_ignore_ascii_case(account.email.as_ref()))
-                        && d.kind.is_none_or(|k| k == wanted_kind)
-                }) {
-                    return Some((*exact).clone());
-                }
-            }
-            let same_kind: Vec<_> = candidates
-                .iter()
-                .filter(|d| d.kind == Some(wanted_kind))
-                .copied()
-                .collect();
-            if same_kind.len() == 1 {
-                return Some(same_kind[0].clone());
-            }
-        }
-        // Single detected root with no email metadata (e.g. Linux `onedrive` CLI).
-        if candidates.len() == 1 && candidates[0].email.is_none() {
-            return Some(candidates[0].clone());
-        }
-        None
+        select_matching_takeover_drive(
+            self.account.as_ref(),
+            self.onedrive.as_ref(),
+            self.secondary,
+            self.library,
+            self.supports_in_place_takeover,
+        )
     }
 
     pub fn toggle_setup(&mut self, change: impl FnOnce(&mut SetupChoices), cx: &mut Context<Self>) {
@@ -2894,36 +2871,33 @@ impl AppState {
                             stats["files"].as_u64().unwrap_or(0) + stats["folders"].as_u64().unwrap_or(0);
                     }
                 }
-                let mut takeover_notice: Option<String> = None;
-                if let Some(drive) = takeover_drive {
-                    // In-place takeover is explicit: if it fails, surface the error directly
-                    // instead of silently creating a duplicate side-by-side folder, while still
-                    // syncing host takeover/folder state back into AppState for recovery controls.
-                    let takeover_result = host
-                        .data_dir()
-                        .and_then(|account_data_dir| host.take_over_onedrive_folder(&drive.folder, &account_data_dir));
-                    match takeover_result {
-                        Ok(summary) => {
-                            takeover_notice = Some(
-                                t!(
-                                    "status.takeover_done",
-                                    folder = drive.label,
-                                    size = human_size(summary.hydrated_kept_bytes),
-                                    pins = summary.pins_restored
-                                )
-                                .into_owned(),
-                            );
-                        }
-                        Err(error) => {
-                            return Ok(SetupOutcome::TakeoverFailed {
-                                error,
-                                host_state: HostTakeoverSnapshot::capture(host.as_ref()),
-                            });
-                        }
+                // Re-fetch account metadata from Graph and re-verify identity before any in-place takeover.
+                let loaded_account = call(&bridge, "account", json!({}))
+                    .ok()
+                    .and_then(|v| Account::from_json(&v));
+                let takeover_verified = takeover_drive
+                    .as_ref()
+                    .is_some_and(|drive| loaded_account.as_ref().is_some_and(|acc| drive_matches_account(drive, acc)));
+                let takeover_notice = match apply_setup_folder(
+                    host.as_ref(),
+                    choices.folder,
+                    takeover_drive.as_ref(),
+                    loaded_account.as_ref(),
+                ) {
+                    Ok(notice) => notice,
+                    Err(error) if takeover_verified => {
+                        return Ok(SetupOutcome::TakeoverFailed {
+                            error,
+                            host_state: HostTakeoverSnapshot::capture(host.as_ref()),
+                        });
                     }
-                } else if choices.folder {
-                    host.set_folder(true)?;
-                }
+                    Err(error) => return Err(error),
+                };
+                let effective_email = loaded_account
+                    .as_ref()
+                    .map(|a| a.email.to_string())
+                    .filter(|e| !e.is_empty())
+                    .or(account_email);
                 // Migrate Windows profile folders AFTER the BetterDrive folder is ready
                 // and BEFORE stopping OneDrive so Explorer stops touching OneDrive's root.
                 let migrate_result: Option<Result<MigrationReport, String>> = if migrate_folders {
@@ -2931,7 +2905,7 @@ impl AppState {
                         (Ok(account_data_dir), Some(folder)) => Some(host.migrate_profile_folders(
                             &account_data_dir,
                             &folder,
-                            account_email.as_deref(),
+                            effective_email.as_deref(),
                         )),
                         _ => Some(Err(t!("error.folder_unavailable").into_owned())),
                     }
@@ -2953,6 +2927,7 @@ impl AppState {
                 let migrated_folders = host.migrated_folders();
                 Ok(SetupOutcome::Completed {
                     launch,
+                    loaded_account,
                     prefs: serde_json::from_value::<Prefs>(saved).unwrap_or_default(),
                     host_state,
                     migrated_folders,
@@ -2980,6 +2955,7 @@ impl AppState {
         match outcome {
             SetupOutcome::Completed {
                 launch,
+                loaded_account,
                 prefs,
                 host_state,
                 migrated_folders,
@@ -2991,6 +2967,9 @@ impl AppState {
             } => {
                 self.settings.onboarded = true;
                 self.settings.save();
+                if let Some(account) = loaded_account {
+                    self.account = Some(account);
+                }
                 self.launch_at_login = launch;
                 self.prefs = prefs;
                 self.sync_host_takeover_state(host_state);
@@ -3721,6 +3700,7 @@ impl HostTakeoverSnapshot {
 enum SetupOutcome {
     Completed {
         launch: bool,
+        loaded_account: Option<Account>,
         prefs: Prefs,
         host_state: HostTakeoverSnapshot,
         migrated_folders: Vec<String>,
@@ -3736,17 +3716,291 @@ enum SetupOutcome {
     },
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MatchState {
+    Matched,
+    Conflicted,
+    Absent,
+}
+
+fn normalize_guid(raw: &str) -> Option<String> {
+    let cleaned = raw
+        .trim()
+        .trim_start_matches('{')
+        .trim_end_matches('}')
+        .trim()
+        .to_ascii_lowercase();
+    (!cleaned.is_empty()).then_some(cleaned)
+}
+
+fn normalize_personal_cid_opt(raw: &str) -> Option<String> {
+    let cid = bd_ffi::office_integration::core::normalize_personal_cid(raw);
+    (!cid.is_empty()).then_some(cid)
+}
+
+fn extract_query_param<'a>(query: &'a str, key: &str) -> Option<&'a str> {
+    query.split('&').find_map(|pair| {
+        let (k, v) = pair.split_once('=')?;
+        (k.eq_ignore_ascii_case(key) && !v.trim().is_empty()).then_some(v.trim())
+    })
+}
+
+/// Normalizes a OneDrive `webUrl` / `UrlNamespace` / `ServiceEndpointUri` for strict
+/// Graph-to-local identity comparison.
+///
+/// Handles trailing slashes, case differences, percent-encoding, legacy `d.docs.live.net`
+/// vs `my.microsoftpersonalcontent.com` vs `onedrive.live.com?cid=...` personal namespaces,
+/// and SharePoint `/personal/<user>/Documents` vs `/personal/<user>` vs `/_api` suffixes.
+fn normalize_web_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let without_frag = trimmed.split('#').next().unwrap_or(trimmed).trim();
+    let (before_query, query) = match without_frag.split_once('?') {
+        Some((base, q)) => (base, Some(q)),
+        None => (without_frag, None),
+    };
+    let rest = before_query
+        .strip_prefix("https://")
+        .or_else(|| before_query.strip_prefix("HTTPS://"))
+        .or_else(|| before_query.strip_prefix("http://"))
+        .or_else(|| before_query.strip_prefix("HTTP://"))
+        .or_else(|| {
+            let (scheme, after) = before_query.split_once("://")?;
+            (scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("http")).then_some(after)
+        })?;
+    let (host_raw, path_raw) = match rest.split_once('/') {
+        Some((h, p)) => (h, p),
+        None => (rest, ""),
+    };
+    let host = host_raw.trim().to_ascii_lowercase();
+    if host.is_empty() {
+        return None;
+    }
+
+    if host == "d.docs.live.net" {
+        let first_seg = path_raw.split('/').find(|s| !s.is_empty())?;
+        let cid = normalize_personal_cid_opt(first_seg)?;
+        return Some(format!("https://d.docs.live.net/{cid}"));
+    }
+
+    if host == "my.microsoftpersonalcontent.com" {
+        let mut segs = path_raw.split('/').filter(|s| !s.is_empty());
+        let first = segs.next()?;
+        if first.eq_ignore_ascii_case("personal") {
+            let cid_seg = segs.next()?;
+            let cid = normalize_personal_cid_opt(cid_seg)?;
+            return Some(format!("https://d.docs.live.net/{cid}"));
+        }
+    }
+
+    if host == "onedrive.live.com" {
+        let cid_raw = extract_query_param(query?, "cid")?;
+        let cid = normalize_personal_cid_opt(cid_raw)?;
+        return Some(format!("https://d.docs.live.net/{cid}"));
+    }
+
+    let decoded = bd_ffi::office_integration::core::normalize_url_namespace(before_query);
+    let mut normalized = decoded.trim_end_matches('/').to_ascii_lowercase();
+    if let Some(after_scheme) = normalized.strip_prefix("http://") {
+        normalized = format!("https://{after_scheme}");
+    }
+    for suffix in ["/_api/v2.0", "/_api"] {
+        if let Some(stripped) = normalized.strip_suffix(suffix) {
+            normalized = stripped.to_owned();
+            break;
+        }
+    }
+    if let Some(after_host) = normalized.strip_prefix(&format!("https://{host}/")) {
+        let segs: Vec<&str> = after_host.split('/').filter(|s| !s.is_empty()).collect();
+        if segs.len() == 3 && segs[0] == "personal" && segs[2] == "documents" {
+            normalized = format!("https://{host}/personal/{}", segs[1]);
+        }
+    }
+    (!normalized.is_empty()).then_some(normalized)
+}
+
+fn personal_cid_from_web_url(raw: &str) -> Option<String> {
+    let normalized = normalize_web_url(raw)?;
+    normalized
+        .strip_prefix("https://d.docs.live.net/")
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+fn drive_matches_account(drive: &crate::host::DetectedDrive, account: &Account) -> bool {
+    if !drive.can_take_over_in_place || drive.kind == Some(crate::host::DetectedDriveKind::SharePointLibrary) {
+        return false;
+    }
+    let wanted_kind = if account.personal {
+        crate::host::DetectedDriveKind::Personal
+    } else {
+        crate::host::DetectedDriveKind::Business
+    };
+    if drive.kind.is_some_and(|k| k != wanted_kind) {
+        return false;
+    }
+
+    let drive_id_match = match (
+        account.drive_id.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+        drive.drive_id.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+    ) {
+        (Some(a), Some(d)) => {
+            let equal = if account.personal {
+                normalize_personal_cid_opt(a) == normalize_personal_cid_opt(d)
+            } else {
+                a == d
+            };
+            if equal {
+                MatchState::Matched
+            } else {
+                MatchState::Conflicted
+            }
+        }
+        _ => MatchState::Absent,
+    };
+
+    let cid_match = if account.personal {
+        let acc_cid = account
+            .drive_id
+            .as_deref()
+            .and_then(normalize_personal_cid_opt)
+            .or_else(|| account.web_url.as_deref().and_then(personal_cid_from_web_url));
+        let drv_cid = drive.cid.as_deref().and_then(normalize_personal_cid_opt);
+        match (acc_cid, drv_cid) {
+            (Some(a), Some(d)) if a == d => MatchState::Matched,
+            (Some(_), Some(_)) => MatchState::Conflicted,
+            _ => MatchState::Absent,
+        }
+    } else {
+        MatchState::Absent
+    };
+
+    let tenant_match = match (
+        account.tenant_id.as_deref().and_then(normalize_guid),
+        drive.tenant_id.as_deref().and_then(normalize_guid),
+    ) {
+        (Some(a), Some(d)) if a == d => MatchState::Matched,
+        (Some(_), Some(_)) => MatchState::Conflicted,
+        _ => MatchState::Absent,
+    };
+
+    let web_url_match = match (
+        account.web_url.as_deref().and_then(normalize_web_url),
+        drive.web_url.as_deref().and_then(normalize_web_url),
+    ) {
+        (Some(a), Some(d)) if a == d => MatchState::Matched,
+        (Some(_), Some(_)) => MatchState::Conflicted,
+        _ => MatchState::Absent,
+    };
+
+    let email_match = match (
+        Some(account.email.trim()).filter(|s| !s.is_empty()),
+        drive.email.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+    ) {
+        (Some(a), Some(d)) if a.eq_ignore_ascii_case(d) => MatchState::Matched,
+        (Some(_), Some(_)) => MatchState::Conflicted,
+        _ => MatchState::Absent,
+    };
+
+    if matches!(drive_id_match, MatchState::Conflicted)
+        || matches!(cid_match, MatchState::Conflicted)
+        || matches!(tenant_match, MatchState::Conflicted)
+        || matches!(web_url_match, MatchState::Conflicted)
+    {
+        return false;
+    }
+
+    // A differing email rejects the candidate unless Business tenant_id + web_url both match
+    // (covering UPN vs. email alias differences).
+    let business_alias_verified = !account.personal
+        && matches!(tenant_match, MatchState::Matched)
+        && matches!(web_url_match, MatchState::Matched);
+    if matches!(email_match, MatchState::Conflicted) && !business_alias_verified {
+        return false;
+    }
+
+    // Fail closed: require at least one strong user-level identifier match.
+    // (`tenant_id` alone is shared across all users in a tenant and is never sufficient.)
+    matches!(drive_id_match, MatchState::Matched)
+        || matches!(cid_match, MatchState::Matched)
+        || matches!(web_url_match, MatchState::Matched)
+        || matches!(email_match, MatchState::Matched)
+}
+
+/// Selects the unique detected OneDrive root that passes strict Graph-to-local identity
+/// verification against `account`. Fails closed (`None`) when `account` is absent or when
+/// local identity metadata is missing, unreadable, or conflicting.
+pub(crate) fn select_matching_takeover_drive(
+    account: Option<&Account>,
+    found: Option<&OneDriveFound>,
+    secondary: bool,
+    library: bool,
+    supports_in_place_takeover: bool,
+) -> Option<crate::host::DetectedDrive> {
+    if secondary || library || !supports_in_place_takeover {
+        return None;
+    }
+    let account = account?;
+    let found = found?;
+    found
+        .drives
+        .iter()
+        .find(|d| drive_matches_account(d, account))
+        .cloned()
+}
+
+/// Executes the folder setup step of `finish_setup`, re-verifying the takeover candidate
+/// against freshly loaded Graph `account` metadata before calling `host.take_over_onedrive_folder`.
+fn apply_setup_folder(
+    host: &dyn Host,
+    enable_folder: bool,
+    takeover_candidate: Option<&crate::host::DetectedDrive>,
+    loaded_account: Option<&Account>,
+) -> Result<Option<String>, String> {
+    let verified_drive = takeover_candidate
+        .filter(|drive| loaded_account.is_some_and(|acc| drive_matches_account(drive, acc)));
+    if let Some(drive) = verified_drive {
+        // In-place takeover is explicit: if it fails, surface the error directly
+        // instead of silently creating a duplicate side-by-side folder.
+        let account_data_dir = host.data_dir()?;
+        let summary = host.take_over_onedrive_folder(&drive.folder, &account_data_dir)?;
+        Ok(Some(
+            t!(
+                "status.takeover_done",
+                folder = drive.label,
+                size = human_size(summary.hydrated_kept_bytes),
+                pins = summary.pins_restored
+            )
+            .into_owned(),
+        ))
+    } else if enable_folder {
+        host.set_folder(true)?;
+        Ok(None)
+    } else {
+        Ok(None)
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
 
+    use serde_json::json;
+
     use super::{
-        clean_reason_detail, format_migration_outcome, format_profile_folders, profile_folder_label,
-        resolve_local_path, should_stop_onedrive, AppState, DiskUsage, DownloadCheck, DownloadEstimate, FolderList,
-        HostTakeoverSnapshot, MigrationOutcome, SetupChoices, SetupOutcome, Status,
+        apply_setup_folder, clean_reason_detail, format_migration_outcome, format_profile_folders, normalize_web_url,
+        profile_folder_label, resolve_local_path, select_matching_takeover_drive, should_stop_onedrive, Account,
+        AppState, DiskUsage, DownloadCheck, DownloadEstimate, FolderList, HostTakeoverSnapshot, MigrationOutcome,
+        SetupChoices, SetupOutcome, Status,
     };
-    use crate::host::{FolderConfigSnapshot, Host, MigrationReport, OneDriveFound, TaskProgressSnapshot};
+    use crate::host::{
+        DetectedDrive, DetectedDriveKind, FolderConfigSnapshot, Host, MigrationReport, OneDriveFound,
+        TakeoverSummary, TaskProgressSnapshot,
+    };
     use crate::settings::Settings;
     use bd_ffi::prefs::Prefs;
     use rust_i18n::t;
@@ -3903,6 +4157,384 @@ mod tests {
             paused_notice: None,
             shared_dir: None,
         }
+    }
+
+    fn found_with(drives: Vec<DetectedDrive>) -> OneDriveFound {
+        OneDriveFound {
+            drives,
+            ..OneDriveFound::default()
+        }
+    }
+
+    #[test]
+    fn account_from_json_parses_identity_fields() {
+        let acc = Account::from_json(&json!({
+            "name": "Alice",
+            "email": "alice@contoso.com",
+            "driveType": "business",
+            "driveId": "b!drive-123",
+            "webUrl": "https://contoso-my.sharepoint.com/personal/alice_contoso_com/Documents",
+            "tenantId": "72f988bf-86f1-41af-91ab-2d7cd011db47",
+            "quotaTotal": 1000,
+            "quotaUsed": 250,
+        }))
+        .unwrap();
+        assert!(!acc.personal);
+        assert_eq!(acc.drive_id.as_deref(), Some("b!drive-123"));
+        assert_eq!(
+            acc.web_url.as_deref(),
+            Some("https://contoso-my.sharepoint.com/personal/alice_contoso_com/Documents")
+        );
+        assert_eq!(
+            acc.tenant_id.as_deref(),
+            Some("72f988bf-86f1-41af-91ab-2d7cd011db47")
+        );
+    }
+
+    #[test]
+    fn matching_takeover_drive_fails_closed_when_account_is_none() {
+        let drive = DetectedDrive {
+            kind: Some(DetectedDriveKind::Personal),
+            label: "OneDrive".into(),
+            email: Some("alice@outlook.com".into()),
+            cid: Some("0123456789abcdef".into()),
+            folder: PathBuf::from("/tmp/OneDrive"),
+            can_take_over_in_place: true,
+            ..DetectedDrive::default()
+        };
+        let found = found_with(vec![drive]);
+        assert!(select_matching_takeover_drive(None, Some(&found), false, false, true).is_none());
+    }
+
+    #[test]
+    fn matching_takeover_drive_rejects_mismatched_email_without_tenant_and_web_url_match() {
+        let account = Account {
+            email: "alice@contoso.com".into(),
+            personal: false,
+            tenant_id: Some("72f988bf-86f1-41af-91ab-2d7cd011db47".into()),
+            web_url: Some("https://contoso-my.sharepoint.com/personal/alice_contoso_com/Documents".into()),
+            ..Account::default()
+        };
+        // Same tenant, different email, no web_url on local drive -> reject.
+        let no_url_drive = DetectedDrive {
+            kind: Some(DetectedDriveKind::Business),
+            label: "OneDrive - Contoso".into(),
+            email: Some("bob@contoso.com".into()),
+            tenant_id: Some("72F988BF-86F1-41AF-91AB-2D7CD011DB47".into()),
+            folder: PathBuf::from("/tmp/OneDrive - Contoso"),
+            can_take_over_in_place: true,
+            ..DetectedDrive::default()
+        };
+        assert!(select_matching_takeover_drive(
+            Some(&account),
+            Some(&found_with(vec![no_url_drive])),
+            false,
+            false,
+            true,
+        )
+        .is_none());
+
+        // Same tenant, no email, no web_url -> tenant_id alone must fail closed.
+        let tenant_only = DetectedDrive {
+            kind: Some(DetectedDriveKind::Business),
+            label: "OneDrive - Contoso".into(),
+            tenant_id: Some("72f988bf-86f1-41af-91ab-2d7cd011db47".into()),
+            folder: PathBuf::from("/tmp/OneDrive - Contoso"),
+            can_take_over_in_place: true,
+            ..DetectedDrive::default()
+        };
+        assert!(select_matching_takeover_drive(
+            Some(&account),
+            Some(&found_with(vec![tenant_only])),
+            false,
+            false,
+            true,
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn matching_takeover_drive_rejects_conflicting_cid_or_tenant_id() {
+        // Conflicting CID even when email matches.
+        let personal_acc = Account {
+            email: "alice@outlook.com".into(),
+            personal: true,
+            drive_id: Some("aaaaaaaaaaaaaaaa".into()),
+            ..Account::default()
+        };
+        let conflicting_cid = DetectedDrive {
+            kind: Some(DetectedDriveKind::Personal),
+            label: "OneDrive".into(),
+            email: Some("alice@outlook.com".into()),
+            cid: Some("bbbbbbbbbbbbbbbb".into()),
+            folder: PathBuf::from("/tmp/OneDrive"),
+            can_take_over_in_place: true,
+            ..DetectedDrive::default()
+        };
+        assert!(select_matching_takeover_drive(
+            Some(&personal_acc),
+            Some(&found_with(vec![conflicting_cid])),
+            false,
+            false,
+            true,
+        )
+        .is_none());
+
+        // Conflicting tenant_id even when email matches.
+        let biz_acc = Account {
+            email: "alice@contoso.com".into(),
+            personal: false,
+            tenant_id: Some("11111111-1111-1111-1111-111111111111".into()),
+            web_url: Some("https://contoso-my.sharepoint.com/personal/alice_contoso_com/Documents".into()),
+            ..Account::default()
+        };
+        let conflicting_tenant = DetectedDrive {
+            kind: Some(DetectedDriveKind::Business),
+            label: "OneDrive - Contoso".into(),
+            email: Some("alice@contoso.com".into()),
+            tenant_id: Some("22222222-2222-2222-2222-222222222222".into()),
+            web_url: Some("https://contoso-my.sharepoint.com/personal/alice_contoso_com/Documents/".into()),
+            folder: PathBuf::from("/tmp/OneDrive - Contoso"),
+            can_take_over_in_place: true,
+            ..DetectedDrive::default()
+        };
+        assert!(select_matching_takeover_drive(
+            Some(&biz_acc),
+            Some(&found_with(vec![conflicting_tenant])),
+            false,
+            false,
+            true,
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn matching_takeover_drive_matches_windows_business_with_email_alias_via_tenant_and_web_url() {
+        let account = Account {
+            email: "alice.smith@contoso.com".into(),
+            personal: false,
+            drive_id: Some("b!business-drive-id".into()),
+            tenant_id: Some("72f988bf-86f1-41af-91ab-2d7cd011db47".into()),
+            web_url: Some("https://Contoso-My.SharePoint.com/personal/alice_contoso_com/Documents".into()),
+            ..Account::default()
+        };
+        let local_drive = DetectedDrive {
+            kind: Some(DetectedDriveKind::Business),
+            label: "OneDrive - Contoso".into(),
+            email: Some("alice@contoso.onmicrosoft.com".into()),
+            tenant_id: Some("{72F988BF-86F1-41AF-91AB-2D7CD011DB47}".into()),
+            // Business registry Cid is Entra OID, not Graph driveId; must not conflict.
+            cid: Some("88203ce3-4a08-4099-8d14-79d9ff58d50c".into()),
+            web_url: Some("https://contoso-my.sharepoint.com/personal/alice_contoso_com/Documents/".into()),
+            folder: PathBuf::from(r"C:\Users\alice\OneDrive - Contoso"),
+            can_take_over_in_place: true,
+            ..DetectedDrive::default()
+        };
+        assert_eq!(
+            select_matching_takeover_drive(
+                Some(&account),
+                Some(&found_with(vec![local_drive.clone()])),
+                false,
+                false,
+                true,
+            ),
+            Some(local_drive)
+        );
+    }
+
+    #[test]
+    fn matching_takeover_drive_windows_personal_matches_cid_or_web_url_and_rejects_other_account() {
+        // Match via zero-padded normalized CID (15-char lowercase vs 16-char uppercase).
+        let account = Account {
+            email: "alice@outlook.com".into(),
+            personal: true,
+            drive_id: Some("1234567890abcde".into()),
+            web_url: Some("https://my.microsoftpersonalcontent.com/personal/01234567890ABCDE/Documents".into()),
+            ..Account::default()
+        };
+        let cid_drive = DetectedDrive {
+            kind: Some(DetectedDriveKind::Personal),
+            label: "OneDrive".into(),
+            cid: Some("01234567890ABCDE".into()),
+            folder: PathBuf::from(r"C:\Users\alice\OneDrive"),
+            can_take_over_in_place: true,
+            ..DetectedDrive::default()
+        };
+        assert_eq!(
+            select_matching_takeover_drive(
+                Some(&account),
+                Some(&found_with(vec![cid_drive.clone()])),
+                false,
+                false,
+                true,
+            ),
+            Some(cid_drive)
+        );
+
+        // Match via legacy d.docs.live.net vs modern my.microsoftpersonalcontent.com web_url.
+        let legacy_url_drive = DetectedDrive {
+            kind: Some(DetectedDriveKind::Personal),
+            label: "OneDrive".into(),
+            web_url: Some("https://D.DOCS.LIVE.NET/1234567890abcde/".into()),
+            folder: PathBuf::from(r"C:\Users\alice\OneDrive"),
+            can_take_over_in_place: true,
+            ..DetectedDrive::default()
+        };
+        assert_eq!(
+            normalize_web_url("https://my.microsoftpersonalcontent.com/personal/01234567890ABCDE/Documents"),
+            normalize_web_url("https://D.DOCS.LIVE.NET/1234567890abcde/")
+        );
+        assert_eq!(
+            select_matching_takeover_drive(
+                Some(&account),
+                Some(&found_with(vec![legacy_url_drive.clone()])),
+                false,
+                false,
+                true,
+            ),
+            Some(legacy_url_drive)
+        );
+
+        // Reject a different personal account even when only one local drive exists.
+        let other_personal = DetectedDrive {
+            kind: Some(DetectedDriveKind::Personal),
+            label: "OneDrive".into(),
+            email: Some("bob@outlook.com".into()),
+            cid: Some("fedcba9876543210".into()),
+            folder: PathBuf::from(r"C:\Users\bob\OneDrive"),
+            can_take_over_in_place: true,
+            ..DetectedDrive::default()
+        };
+        assert!(select_matching_takeover_drive(
+            Some(&account),
+            Some(&found_with(vec![other_personal])),
+            false,
+            false,
+            true,
+        )
+        .is_none());
+
+        // Reject single local personal drive with no identity metadata at all (fail closed).
+        let anonymous_personal = DetectedDrive {
+            kind: Some(DetectedDriveKind::Personal),
+            label: "OneDrive".into(),
+            folder: PathBuf::from(r"C:\Users\unknown\OneDrive"),
+            can_take_over_in_place: true,
+            ..DetectedDrive::default()
+        };
+        assert!(select_matching_takeover_drive(
+            Some(&account),
+            Some(&found_with(vec![anonymous_personal])),
+            false,
+            false,
+            true,
+        )
+        .is_none());
+    }
+
+    struct RecordingHost {
+        takeover_called: AtomicBool,
+        set_folder_called: AtomicBool,
+    }
+
+    impl RecordingHost {
+        fn new() -> Self {
+            Self {
+                takeover_called: AtomicBool::new(false),
+                set_folder_called: AtomicBool::new(false),
+            }
+        }
+    }
+
+    impl Host for RecordingHost {
+        fn data_dir(&self) -> Result<PathBuf, String> {
+            Ok(PathBuf::from("/tmp/bd-test-data"))
+        }
+        fn client_id(&self) -> String {
+            "test-client".into()
+        }
+        fn version(&self) -> String {
+            "0.0.0-test".into()
+        }
+        fn file_manager(&self) -> &'static str {
+            "Files"
+        }
+        fn folder_enabled(&self) -> Option<bool> {
+            Some(false)
+        }
+        fn set_folder(&self, _enabled: bool) -> Result<(), String> {
+            self.set_folder_called.store(true, Ordering::SeqCst);
+            Ok(())
+        }
+        fn signal(&self) {}
+        fn updates_available(&self) -> bool {
+            false
+        }
+        fn check_updates(&self) {}
+        fn launch_at_login(&self) -> bool {
+            false
+        }
+        fn set_launch_at_login(&self, wanted: bool) -> Result<bool, String> {
+            Ok(wanted)
+        }
+        fn set_menu(&self, _summary: &str, _alert: bool) {}
+        fn take_over_onedrive_folder(
+            &self,
+            onedrive_folder: &Path,
+            _account_data_dir: &Path,
+        ) -> Result<TakeoverSummary, String> {
+            self.takeover_called.store(true, Ordering::SeqCst);
+            Ok(TakeoverSummary {
+                folder: onedrive_folder.to_path_buf(),
+                ..TakeoverSummary::default()
+            })
+        }
+    }
+
+    #[test]
+    fn finish_setup_never_calls_take_over_without_verified_identity_match() {
+        let candidate = DetectedDrive {
+            kind: Some(DetectedDriveKind::Personal),
+            label: "OneDrive".into(),
+            email: Some("alice@outlook.com".into()),
+            cid: Some("0123456789abcdef".into()),
+            folder: PathBuf::from("/tmp/OneDrive"),
+            can_take_over_in_place: true,
+            ..DetectedDrive::default()
+        };
+
+        // 1. Account metadata failed to load (None) -> never calls take_over_onedrive_folder.
+        let host_none = RecordingHost::new();
+        let notice = apply_setup_folder(&host_none, true, Some(&candidate), None).unwrap();
+        assert!(notice.is_none());
+        assert!(!host_none.takeover_called.load(Ordering::SeqCst));
+        assert!(host_none.set_folder_called.load(Ordering::SeqCst));
+
+        // 2. Loaded account belongs to a different CID -> never calls take_over_onedrive_folder.
+        let wrong_account = Account {
+            email: "bob@outlook.com".into(),
+            personal: true,
+            drive_id: Some("fedcba9876543210".into()),
+            ..Account::default()
+        };
+        let host_wrong = RecordingHost::new();
+        let notice = apply_setup_folder(&host_wrong, true, Some(&candidate), Some(&wrong_account)).unwrap();
+        assert!(notice.is_none());
+        assert!(!host_wrong.takeover_called.load(Ordering::SeqCst));
+        assert!(host_wrong.set_folder_called.load(Ordering::SeqCst));
+
+        // 3. Loaded account matches CID -> calls take_over_onedrive_folder and skips set_folder.
+        let matching_account = Account {
+            email: "alice@outlook.com".into(),
+            personal: true,
+            drive_id: Some("123456789abcdef".into()),
+            ..Account::default()
+        };
+        let host_ok = RecordingHost::new();
+        let notice = apply_setup_folder(&host_ok, true, Some(&candidate), Some(&matching_account)).unwrap();
+        assert!(notice.is_some());
+        assert!(host_ok.takeover_called.load(Ordering::SeqCst));
+        assert!(!host_ok.set_folder_called.load(Ordering::SeqCst));
     }
 
     #[test]

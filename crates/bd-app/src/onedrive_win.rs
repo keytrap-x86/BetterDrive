@@ -742,6 +742,7 @@ fn build_detected_drive(
         email,
         tenant_id,
         cid,
+        drive_id: None,
         web_url,
         folder,
         sync_root_id,
