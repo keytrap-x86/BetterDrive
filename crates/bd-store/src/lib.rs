@@ -1902,6 +1902,7 @@ mod tests {
         }
     }
 
+    #[test]
     fn local_finish_scan_repairs_stranded_unlinked_clean_nodes() {
         let s = Store::open_in_memory().unwrap();
         let acc = s.upsert_account(AccountKind::Personal, None, "u@example.com").unwrap();

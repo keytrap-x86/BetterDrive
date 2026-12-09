@@ -1235,6 +1235,7 @@ async fn hashless_legacy_null_baseline_recovers_and_backfills_without_false_edit
     let tree = h.local_tree();
     assert_eq!(tree["edit.txt"].as_deref(), Some(&b"new"[..]));
     assert_eq!(tree["local_mod.txt"].as_deref(), Some(&b"modified locally"[..]));
+}
 
 #[tokio::test]
 async fn fault_injection_push_new_rolls_back_deleted_parent_unlink() {
