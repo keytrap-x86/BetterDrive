@@ -50,7 +50,7 @@ use bd_auth::{Authenticator, BrowserLogin, DeviceCode, DEFAULT_SCOPES};
 use bd_graph::{GraphClient, RemoteDrive};
 use bd_provider::{Item, Provider, ProviderError};
 use bd_store::Store;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 enum PendingLoginFlow {
@@ -354,6 +354,7 @@ enum Request {
     SignOut,
 }
 
+#[derive(Debug)]
 struct Failure {
     code: &'static str,
     message: String,
@@ -1593,37 +1594,22 @@ impl Bridge {
     }
 
     /// Asks GitHub for the latest release: its version, its page and its
-    /// files. Nothing about this computer or the account is sent.
+    /// files. Fetches the static `latest.json` release asset first (with ETag
+    /// caching) to avoid GitHub REST API rate limits, falling back to the REST
+    /// API only when `latest.json` returns HTTP 404 for older releases.
+    /// Nothing about this computer or the account is sent.
     fn latest_release(&self, repo: &str) -> Reply {
         if !valid_repo(repo) {
             return Err(Failure::new("bad_request", "invalid repository name"));
         }
-        let url = format!("https://api.github.com/repos/{repo}/releases/latest");
-        let fetched: Result<Value, reqwest::Error> = self.runtime.block_on(async {
-            shared_update_http()?
-                .get(&url)
-                .timeout(std::time::Duration::from_secs(20))
-                .header("Accept", "application/vnd.github+json")
-                .send()
-                .await?
-                .error_for_status()?
-                .json()
-                .await
-        });
-        let release = fetched.map_err(|e| Failure::new("network", e))?;
-        let assets: Vec<Value> = release["assets"]
-            .as_array()
-            .map(|list| {
-                list.iter()
-                    .map(|a| json!({ "name": a["name"], "url": a["browser_download_url"], "digest": a["digest"] }))
-                    .collect()
-            })
-            .unwrap_or_default();
-        Ok(json!({
-            "version": release["tag_name"].as_str().unwrap_or_default().trim_start_matches('v'),
-            "page": release["html_url"],
-            "assets": assets,
-        }))
+        let client = shared_update_http().map_err(|e| Failure::new("network", e))?;
+        let manifest_url = format!("https://github.com/{repo}/releases/latest/download/latest.json");
+        let api_url = format!("https://api.github.com/repos/{repo}/releases/latest");
+        let cache_path = profiles::shared_dir(&self.data_dir)
+            .join("updates")
+            .join(LATEST_RELEASE_CACHE_FILE);
+        self.runtime
+            .block_on(fetch_latest_release(&client, repo, &manifest_url, &api_url, &cache_path))
     }
 
     /// Fetches one file of a release of `repo` into `updates/` of the app's
@@ -1641,10 +1627,7 @@ impl Bridge {
             && !name.starts_with('.');
         let wanted = digest.strip_prefix("sha256:").unwrap_or_default().to_lowercase();
         let valid_digest = wanted.len() == 64 && wanted.bytes().all(|b| b.is_ascii_hexdigit());
-        let expected_prefix = format!("https://github.com/{}/releases/download/", repo.to_lowercase());
-        let from_releases = valid_repo(repo)
-            && url.to_lowercase().starts_with(&expected_prefix)
-            && !url.contains("..");
+        let from_releases = valid_repo(repo) && valid_release_asset_url(repo, url);
         if !from_releases || !plain_name || !valid_digest {
             return Err(Failure::new("bad_request", "not a checkable file of the releases"));
         }
@@ -1700,14 +1683,8 @@ impl Bridge {
             let _ = std::fs::remove_file(&tmp);
             return Err(Failure::new("internal", e));
         }
-        // Clean up any older update files in the same directory.
-        if let Ok(entries) = std::fs::read_dir(&dir) {
-            for entry in entries.flatten() {
-                if entry.path() != path {
-                    let _ = std::fs::remove_file(entry.path());
-                }
-            }
-        }
+        // Clean up any older update files and unpacked folders in the same directory.
+        cleanup_updates_dir(&dir, &path);
         Ok(json!({ "path": path }))
     }
 
@@ -1815,6 +1792,188 @@ fn attach_info(
         Err(e) => {
             *inner = Inner::NoAccount(store);
             Err(Failure::new("internal", e))
+        }
+    }
+}
+
+const LATEST_RELEASE_CACHE_FILE: &str = "latest_release_cache.json";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct LatestReleaseCache {
+    repo: String,
+    source: String,
+    etag: Option<String>,
+    payload: Value,
+}
+
+fn valid_release_asset_url(repo: &str, url: &str) -> bool {
+    let expected_prefix = format!("https://github.com/{}/releases/download/", repo.to_lowercase());
+    url.to_lowercase().starts_with(&expected_prefix) && !url.contains("..")
+}
+
+fn read_latest_release_cache(path: &Path, repo: &str, source: &str) -> Option<LatestReleaseCache> {
+    let bytes = std::fs::read(path).ok()?;
+    let cached: LatestReleaseCache = serde_json::from_slice(&bytes).ok()?;
+    if cached.repo.eq_ignore_ascii_case(repo) && cached.source == source {
+        Some(cached)
+    } else {
+        None
+    }
+}
+
+fn write_latest_release_cache(path: &Path, entry: &LatestReleaseCache) {
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(bytes) = serde_json::to_vec(entry) {
+        let _ = write_atomic_file(path, &bytes);
+    }
+}
+
+fn parse_manifest_release(repo: &str, body: &Value) -> Result<Value, Failure> {
+    let version = body["version"]
+        .as_str()
+        .unwrap_or_default()
+        .trim_start_matches('v');
+    let raw_assets = match body.get("assets") {
+        Some(Value::Array(list)) => list.as_slice(),
+        Some(Value::Null) | None => &[],
+        Some(_) => return Err(Failure::new("network", "invalid release manifest assets")),
+    };
+    let mut assets = Vec::with_capacity(raw_assets.len());
+    for asset in raw_assets {
+        let url = asset["url"]
+            .as_str()
+            .ok_or_else(|| Failure::new("network", "release manifest asset missing url"))?;
+        if !valid_release_asset_url(repo, url) {
+            return Err(Failure::new("network", "invalid release manifest asset url"));
+        }
+        assets.push(json!({
+            "name": asset["name"],
+            "url": url,
+            "digest": asset["digest"],
+        }));
+    }
+    Ok(json!({
+        "version": version,
+        "page": body["page"],
+        "assets": assets,
+    }))
+}
+
+fn parse_api_release(release: &Value) -> Value {
+    let assets: Vec<Value> = release["assets"]
+        .as_array()
+        .map(|list| {
+            list.iter()
+                .map(|a| json!({ "name": a["name"], "url": a["browser_download_url"], "digest": a["digest"] }))
+                .collect()
+        })
+        .unwrap_or_default();
+    json!({
+        "version": release["tag_name"].as_str().unwrap_or_default().trim_start_matches('v'),
+        "page": release["html_url"],
+        "assets": assets,
+    })
+}
+
+async fn fetch_latest_release(
+    client: &reqwest::Client,
+    repo: &str,
+    manifest_url: &str,
+    api_url: &str,
+    cache_path: &Path,
+) -> Reply {
+    let manifest_cache = read_latest_release_cache(cache_path, repo, "manifest");
+    let mut req = client
+        .get(manifest_url)
+        .timeout(std::time::Duration::from_secs(20));
+    if let Some(etag) = manifest_cache.as_ref().and_then(|c| c.etag.as_deref()) {
+        req = req.header(reqwest::header::IF_NONE_MATCH, etag);
+    }
+    let resp = req.send().await.map_err(|e| Failure::new("network", e))?;
+    if resp.status() == reqwest::StatusCode::NOT_MODIFIED {
+        if let Some(cached) = manifest_cache {
+            return parse_manifest_release(repo, &cached.payload);
+        }
+        return Err(Failure::new("network", "unexpected 304 without cached release manifest"));
+    }
+    if resp.status() != reqwest::StatusCode::NOT_FOUND {
+        let resp = resp.error_for_status().map_err(|e| Failure::new("network", e))?;
+        let etag = resp
+            .headers()
+            .get(reqwest::header::ETAG)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned);
+        let body: Value = resp.json().await.map_err(|e| Failure::new("network", e))?;
+        let payload = parse_manifest_release(repo, &body)?;
+        write_latest_release_cache(
+            cache_path,
+            &LatestReleaseCache {
+                repo: repo.to_owned(),
+                source: "manifest".to_owned(),
+                etag,
+                payload: payload.clone(),
+            },
+        );
+        return Ok(payload);
+    }
+
+    // Older releases published before `latest.json` return HTTP 404: fall back
+    // to the GitHub REST API with conditional ETag caching.
+    let api_cache = read_latest_release_cache(cache_path, repo, "api");
+    let mut api_req = client
+        .get(api_url)
+        .timeout(std::time::Duration::from_secs(20))
+        .header("Accept", "application/vnd.github+json");
+    if let Some(etag) = api_cache.as_ref().and_then(|c| c.etag.as_deref()) {
+        api_req = api_req.header(reqwest::header::IF_NONE_MATCH, etag);
+    }
+    let api_resp = api_req.send().await.map_err(|e| Failure::new("network", e))?;
+    if api_resp.status() == reqwest::StatusCode::NOT_MODIFIED {
+        if let Some(cached) = api_cache {
+            return Ok(cached.payload);
+        }
+        return Err(Failure::new("network", "unexpected 304 without cached release response"));
+    }
+    let api_resp = api_resp.error_for_status().map_err(|e| Failure::new("network", e))?;
+    let etag = api_resp
+        .headers()
+        .get(reqwest::header::ETAG)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
+    let release: Value = api_resp.json().await.map_err(|e| Failure::new("network", e))?;
+    let payload = parse_api_release(&release);
+    write_latest_release_cache(
+        cache_path,
+        &LatestReleaseCache {
+            repo: repo.to_owned(),
+            source: "api".to_owned(),
+            etag,
+            payload: payload.clone(),
+        },
+    );
+    Ok(payload)
+}
+
+fn cleanup_updates_dir(dir: &Path, keep: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let entry_path = entry.path();
+        if entry_path == keep || entry.file_name() == LATEST_RELEASE_CACHE_FILE {
+            continue;
+        }
+        // `DirEntry::file_type()` does not follow symlinks, so a symlink to a
+        // directory is unlinked with `remove_file` instead of recursively deleted.
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if file_type.is_dir() {
+            let _ = std::fs::remove_dir_all(&entry_path);
+        } else {
+            let _ = std::fs::remove_file(&entry_path);
         }
     }
 }
@@ -2452,5 +2611,315 @@ mod tests {
         });
         std::fs::write(root_path.join("token.json"), token_v2.to_string()).unwrap();
         assert_eq!(ask(&healed, json!({"op": "status"}))["ok"]["signedIn"], true);
+    }
+
+    async fn spawn_mock_http<F>(handler: F) -> (String, tokio::task::JoinHandle<()>)
+    where
+        F: Fn(String, String) -> (u16, Vec<(String, String)>, String) + Send + Sync + 'static,
+    {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handler = Arc::new(handler);
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let handler = handler.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 8192];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("/")
+                        .to_owned();
+                    let (status, headers, body) = handler(path, req);
+                    let reason = match status {
+                        200 => "OK",
+                        304 => "Not Modified",
+                        404 => "Not Found",
+                        500 => "Internal Server Error",
+                        _ => "Status",
+                    };
+                    let mut resp = format!(
+                        "HTTP/1.1 {status} {reason}\r\nContent-Length: {}\r\nConnection: close\r\n",
+                        body.len()
+                    );
+                    for (k, v) in headers {
+                        resp.push_str(&format!("{k}: {v}\r\n"));
+                    }
+                    resp.push_str("\r\n");
+                    resp.push_str(&body);
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+        (format!("http://{addr}"), handle)
+    }
+
+    #[test]
+    fn latest_release_parses_static_manifest_and_reuses_etag_304() {
+        let rt = shared_runtime().unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let cache_path = tmp.path().join("updates").join(LATEST_RELEASE_CACHE_FILE);
+        let repo = "keytrap-x86/BetterDrive";
+        let manifest_body = json!({
+            "version": "0.4.0",
+            "page": "https://github.com/keytrap-x86/BetterDrive/releases/tag/v0.4.0",
+            "assets": [{
+                "name": "BetterDrive-0.4.0-linux-x86_64.tar.gz",
+                "url": "https://github.com/keytrap-x86/BetterDrive/releases/download/v0.4.0/BetterDrive-0.4.0-linux-x86_64.tar.gz",
+                "digest": "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+            }]
+        })
+        .to_string();
+        let hits = Arc::new(AtomicU64::new(0));
+        let hits_srv = hits.clone();
+        let body_srv = manifest_body.clone();
+
+        rt.block_on(async {
+            let (base, server) = spawn_mock_http(move |path, req| {
+                assert_eq!(path, "/latest.json");
+                let call_no = hits_srv.fetch_add(1, Ordering::SeqCst);
+                let has_if_none_match = req
+                    .lines()
+                    .any(|l| l.to_ascii_lowercase().starts_with("if-none-match:") && l.contains("\"v0.4.0-etag\""));
+                if call_no == 0 {
+                    assert!(!has_if_none_match);
+                    (
+                        200,
+                        vec![
+                            ("Content-Type".into(), "application/json".into()),
+                            ("ETag".into(), "\"v0.4.0-etag\"".into()),
+                        ],
+                        body_srv.clone(),
+                    )
+                } else {
+                    assert!(has_if_none_match, "expected If-None-Match header, got:\n{req}");
+                    (304, vec![], String::new())
+                }
+            })
+            .await;
+
+            let client = reqwest::Client::new();
+            let manifest_url = format!("{base}/latest.json");
+            let api_url = format!("{base}/api/latest");
+
+            let first = fetch_latest_release(&client, repo, &manifest_url, &api_url, &cache_path)
+                .await
+                .unwrap();
+            assert_eq!(first["version"], "0.4.0");
+            assert_eq!(
+                first["assets"][0]["name"],
+                "BetterDrive-0.4.0-linux-x86_64.tar.gz"
+            );
+            assert!(cache_path.is_file());
+
+            let second = fetch_latest_release(&client, repo, &manifest_url, &api_url, &cache_path)
+                .await
+                .unwrap();
+            assert_eq!(second, first);
+            assert_eq!(hits.load(Ordering::SeqCst), 2);
+            server.abort();
+        });
+    }
+
+    #[test]
+    fn latest_release_rejects_invalid_manifest_asset_urls() {
+        let repo = "keytrap-x86/BetterDrive";
+        let valid = json!({
+            "version": "0.4.0",
+            "page": "https://github.com/keytrap-x86/BetterDrive/releases/tag/v0.4.0",
+            "assets": [{
+                "name": "BetterDrive-0.4.0-setup.exe",
+                "url": "https://github.com/keytrap-x86/BetterDrive/releases/download/v0.4.0/BetterDrive-0.4.0-setup.exe",
+                "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            }]
+        });
+        assert!(parse_manifest_release(repo, &valid).is_ok());
+
+        for bad_url in [
+            "https://evil.example.com/BetterDrive-0.4.0-setup.exe",
+            "https://github.com/other-owner/BetterDrive/releases/download/v0.4.0/setup.exe",
+            "https://github.com/keytrap-x86/BetterDrive/releases/download/v0.4.0/../../evil.exe",
+            "http://github.com/keytrap-x86/BetterDrive/releases/download/v0.4.0/setup.exe",
+        ] {
+            let bad = json!({
+                "version": "0.4.0",
+                "page": "https://github.com/keytrap-x86/BetterDrive/releases/tag/v0.4.0",
+                "assets": [{
+                    "name": "setup.exe",
+                    "url": bad_url,
+                    "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                }]
+            });
+            assert!(
+                parse_manifest_release(repo, &bad).is_err(),
+                "expected rejection for {bad_url}"
+            );
+        }
+    }
+
+    #[test]
+    fn latest_release_falls_back_to_api_on_404_and_reuses_api_etag_304() {
+        let rt = shared_runtime().unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let cache_path = tmp.path().join("updates").join(LATEST_RELEASE_CACHE_FILE);
+        let repo = "keytrap-x86/BetterDrive";
+        let api_body = json!({
+            "tag_name": "v0.3.30",
+            "html_url": "https://github.com/keytrap-x86/BetterDrive/releases/tag/v0.3.30",
+            "assets": [{
+                "name": "BetterDrive-0.3.30-linux-x86_64.tar.gz",
+                "browser_download_url": "https://github.com/keytrap-x86/BetterDrive/releases/download/v0.3.30/BetterDrive-0.3.30-linux-x86_64.tar.gz",
+                "digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+            }]
+        })
+        .to_string();
+        let api_hits = Arc::new(AtomicU64::new(0));
+        let api_hits_srv = api_hits.clone();
+
+        rt.block_on(async {
+            let (base, server) = spawn_mock_http(move |path, req| match path.as_str() {
+                "/latest.json" => {
+                    // API ETag must not be sent to the manifest endpoint.
+                    assert!(
+                        !req.to_ascii_lowercase().contains("if-none-match:"),
+                        "unexpected If-None-Match on manifest:\n{req}"
+                    );
+                    (404, vec![], "Not Found".into())
+                }
+                "/api/latest" => {
+                    let n = api_hits_srv.fetch_add(1, Ordering::SeqCst);
+                    let has_etag = req
+                        .lines()
+                        .any(|l| l.to_ascii_lowercase().starts_with("if-none-match:") && l.contains("\"api-etag-1\""));
+                    if n == 0 {
+                        assert!(!has_etag);
+                        (
+                            200,
+                            vec![
+                                ("Content-Type".into(), "application/json".into()),
+                                ("ETag".into(), "\"api-etag-1\"".into()),
+                            ],
+                            api_body.clone(),
+                        )
+                    } else {
+                        assert!(has_etag, "expected API If-None-Match header:\n{req}");
+                        (304, vec![], String::new())
+                    }
+                }
+                other => panic!("unexpected path: {other}"),
+            })
+            .await;
+
+            let client = reqwest::Client::new();
+            let manifest_url = format!("{base}/latest.json");
+            let api_url = format!("{base}/api/latest");
+
+            let first = fetch_latest_release(&client, repo, &manifest_url, &api_url, &cache_path)
+                .await
+                .unwrap();
+            assert_eq!(first["version"], "0.3.30");
+            assert_eq!(
+                first["page"],
+                "https://github.com/keytrap-x86/BetterDrive/releases/tag/v0.3.30"
+            );
+            assert_eq!(
+                first["assets"][0]["url"],
+                "https://github.com/keytrap-x86/BetterDrive/releases/download/v0.3.30/BetterDrive-0.3.30-linux-x86_64.tar.gz"
+            );
+
+            let second = fetch_latest_release(&client, repo, &manifest_url, &api_url, &cache_path)
+                .await
+                .unwrap();
+            assert_eq!(second, first);
+            assert_eq!(api_hits.load(Ordering::SeqCst), 2);
+            server.abort();
+        });
+    }
+
+    #[test]
+    fn latest_release_does_not_fallback_on_non_404_manifest_error() {
+        let rt = shared_runtime().unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let cache_path = tmp.path().join("updates").join(LATEST_RELEASE_CACHE_FILE);
+        let api_called = Arc::new(AtomicBool::new(false));
+        let api_called_srv = api_called.clone();
+
+        rt.block_on(async {
+            let (base, server) = spawn_mock_http(move |path, _req| match path.as_str() {
+                "/latest.json" => (500, vec![], "Internal Server Error".into()),
+                "/api/latest" => {
+                    api_called_srv.store(true, Ordering::SeqCst);
+                    (200, vec![], "{}".into())
+                }
+                other => panic!("unexpected path: {other}"),
+            })
+            .await;
+
+            let client = reqwest::Client::new();
+            let res = fetch_latest_release(
+                &client,
+                "keytrap-x86/BetterDrive",
+                &format!("{base}/latest.json"),
+                &format!("{base}/api/latest"),
+                &cache_path,
+            )
+            .await;
+            assert!(res.is_err());
+            assert!(!api_called.load(Ordering::SeqCst));
+            server.abort();
+        });
+    }
+
+    #[test]
+    fn cleanup_updates_dir_removes_directories_and_preserves_cache_and_new_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let updates = tmp.path().join("updates");
+        std::fs::create_dir_all(updates.join("unpacked").join("BetterDrive")).unwrap();
+        std::fs::write(
+            updates.join("unpacked").join("BetterDrive").join("install.sh"),
+            b"#!/bin/sh\n",
+        )
+        .unwrap();
+
+        let new_file = updates.join("BetterDrive-0.4.0-linux-x86_64.tar.gz");
+        let old_file = updates.join("BetterDrive-0.3.30-linux-x86_64.tar.gz");
+        let cache_file = updates.join(LATEST_RELEASE_CACHE_FILE);
+        std::fs::write(&new_file, b"new").unwrap();
+        std::fs::write(&old_file, b"old").unwrap();
+        std::fs::write(&cache_file, b"{}").unwrap();
+
+        #[cfg(unix)]
+        let external_dir = tmp.path().join("external_target");
+        #[cfg(unix)]
+        let symlink_path = updates.join("dir_symlink");
+        #[cfg(unix)]
+        {
+            std::fs::create_dir_all(&external_dir).unwrap();
+            std::fs::write(external_dir.join("keep.txt"), b"important").unwrap();
+            std::os::unix::fs::symlink(&external_dir, &symlink_path).unwrap();
+        }
+
+        cleanup_updates_dir(&updates, &new_file);
+
+        assert!(new_file.is_file());
+        assert!(cache_file.is_file());
+        assert!(!old_file.exists());
+        assert!(!updates.join("unpacked").exists());
+        #[cfg(unix)]
+        {
+            assert!(symlink_path.symlink_metadata().is_err());
+            assert!(external_dir.join("keep.txt").is_file());
+        }
     }
 }

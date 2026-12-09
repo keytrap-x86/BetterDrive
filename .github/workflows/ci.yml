@@ -208,8 +208,24 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
         run: |
           sh .github/release-notes.sh "${TAG#v}" > notes.md
+          rm -f dist/latest.json
+          assets="[]"
+          for f in dist/*; do
+            [ -f "$f" ] || continue
+            name=$(basename "$f")
+            digest="sha256:$(sha256sum "$f" | awk '{print $1}')"
+            url="https://github.com/${REPO}/releases/download/${TAG}/${name}"
+            assets=$(jq -n --argjson arr "$assets" --arg name "$name" --arg url "$url" --arg digest "$digest" \
+              '$arr + [{name: $name, url: $url, digest: $digest}]')
+          done
+          jq -n \
+            --arg version "${TAG#v}" \
+            --arg page "https://github.com/${REPO}/releases/tag/${TAG}" \
+            --argjson assets "$assets" \
+            '{version: $version, page: $page, assets: $assets}' > dist/latest.json
           ls -l dist
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" dist/* --clobber

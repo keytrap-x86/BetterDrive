@@ -608,14 +608,18 @@ impl Host for LinuxHost {
             Ok(status) => Err(format!("{command:?}: {status}")),
             Err(e) => Err(e.to_string()),
         };
-        run(std::process::Command::new("tar")
+        let install_res = run(std::process::Command::new("tar")
             .arg("-xzf")
             .arg(file)
             .arg("-C")
-            .arg(&dir))?;
-        run(std::process::Command::new("sh")
-            .arg(dir.join("BetterDrive").join("install.sh"))
-            .stdout(std::process::Stdio::null()))?;
+            .arg(&dir))
+            .and_then(|()| {
+                run(std::process::Command::new("sh")
+                    .arg(dir.join("BetterDrive").join("install.sh"))
+                    .stdout(std::process::Stdio::null()))
+            });
+        let _ = std::fs::remove_dir_all(&dir);
+        install_res?;
         // Wait for this process to exit cleanly (releasing FUSE & socket) before relaunching.
         // Uses strictly POSIX `sleep 1` (dash/ash compatible) and detaches via `setsid` if present.
         let pid = std::process::id().to_string();
