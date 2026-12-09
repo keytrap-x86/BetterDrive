@@ -132,6 +132,15 @@ impl Provider {
         }
     }
 
+    /// A folder's child by name (ASCII case-insensitive); `None` if unknown, deleted or hidden.
+    pub fn child(&self, parent_id: &str, name: &str) -> Result<Option<Item>> {
+        self.sync_package_cache()?;
+        match self.store.remote_child(self.drive, parent_id, name)? {
+            Some(r) if !self.hidden(&r)? => Ok(Some(to_item(r))),
+            _ => Ok(None),
+        }
+    }
+
     /// A folder's children, page by page. `cursor` is `None` at first,
     /// then the `next` of the previous page.
     pub fn children(&self, parent_id: &str, cursor: Option<i64>, limit: u32) -> Result<Page> {
@@ -379,5 +388,108 @@ mod tests {
         assert!(!rest.more);
         assert_eq!(rest.anchor, p.anchor().unwrap());
         assert!(p.changes_since(rest.anchor, 2).unwrap().updated.is_empty());
+    }
+
+    #[test]
+    fn child_lookup_handles_case_missing_deleted_and_onenote() {
+        let (_dir, mut p) = provider(&[
+            item("R", None, "root", true, false),
+            item("D", Some("R"), "Documents", true, false),
+            item("A", Some("D"), "Report.docx", false, false),
+            item("B", Some("D"), "Deleted.txt", false, false),
+            item("F", Some("D"), "OldFolder", true, false),
+            item("G", Some("F"), "inside.txt", false, false),
+            item("N", Some("D"), "Notebook", true, true),
+            item("S", Some("N"), "Section.one", false, false),
+        ]);
+        let drive = p.drive;
+        p.store
+            .apply_delta_page(
+                drive,
+                &[
+                    RemoteChange::Deleted { id: "B".into() },
+                    RemoteChange::Deleted { id: "F".into() },
+                ],
+                None,
+                Some("fin2"),
+            )
+            .unwrap();
+
+        // Exact and ASCII case-insensitive match
+        assert_eq!(p.child("D", "Report.docx").unwrap().unwrap().id, "A");
+        assert_eq!(p.child("D", "report.DOCX").unwrap().unwrap().id, "A");
+        assert_eq!(p.child("R", "DOCUMENTS").unwrap().unwrap().id, "D");
+
+        // Missing name
+        assert!(p.child("D", "missing.txt").unwrap().is_none());
+
+        // Deleted item and item inside a deleted parent folder
+        assert!(p.child("D", "Deleted.txt").unwrap().is_none());
+        assert!(p.child("D", "OldFolder").unwrap().is_none());
+        assert!(p.child("F", "inside.txt").unwrap().is_none());
+
+        // OneNote package and items inside it are hidden
+        assert!(p.child("D", "Notebook").unwrap().is_none());
+        assert!(p.child("N", "Section.one").unwrap().is_none());
+    }
+
+    #[test]
+    fn child_lookup_matches_full_scan_and_benchmarks_5000_siblings() {
+        let mut changes = Vec::with_capacity(5_002);
+        changes.push(item("R", None, "root", true, false));
+        changes.push(item("D", Some("R"), "Photos", true, false));
+        for i in 0..5_000 {
+            let id = format!("F{i:04}");
+            let name = format!("Photo_{i:04}.jpg");
+            changes.push(item(&id, Some("D"), &name, false, false));
+        }
+        let (_dir, p) = provider(&changes);
+
+        let queries: Vec<String> = (0..200)
+            .map(|i| {
+                if i % 4 == 0 {
+                    format!("missing_{i:04}.jpg")
+                } else {
+                    format!("photo_{:04}.JPG", (i * 25) % 5_000)
+                }
+            })
+            .collect();
+
+        let scan_start = std::time::Instant::now();
+        let mut scan_results = Vec::with_capacity(queries.len());
+        for name in &queries {
+            let mut cursor = None;
+            let mut found = None;
+            loop {
+                let page = p.children("D", cursor, 500).unwrap();
+                if let Some(hit) = page
+                    .items
+                    .into_iter()
+                    .find(|e| e.name.to_lowercase() == name.to_lowercase())
+                {
+                    found = Some(hit.id);
+                    break;
+                }
+                match page.next {
+                    Some(next) => cursor = Some(next),
+                    None => break,
+                }
+            }
+            scan_results.push(found);
+        }
+        let scan_elapsed = scan_start.elapsed();
+
+        let indexed_start = std::time::Instant::now();
+        let mut indexed_results = Vec::with_capacity(queries.len());
+        for name in &queries {
+            indexed_results.push(p.child("D", name).unwrap().map(|i| i.id));
+        }
+        let indexed_elapsed = indexed_start.elapsed();
+
+        eprintln!(
+            "5000 siblings x 200 lookups: full scan = {:?}, indexed Provider::child = {:?}",
+            scan_elapsed, indexed_elapsed
+        );
+        assert_eq!(indexed_results, scan_results);
     }
 }
