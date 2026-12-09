@@ -403,6 +403,41 @@ impl Source for Drive {
         }
     }
 
+    fn child(&self, folder_id: &str, name: &str) -> Result<Option<Entry>, String> {
+        let provider = self.locked()?;
+        let is_root = folder_id == self.root_id;
+        let prefs = is_root.then(bd_ffi::prefs::current);
+        let is_hidden_root_folder = |item: &bd_provider::Item| {
+            prefs
+                .as_ref()
+                .is_some_and(|p| item.is_folder && p.hides(&item.id))
+        };
+        if let Some(item) = provider.child(folder_id, name).map_err(|e| e.to_string())? {
+            return Ok((!is_hidden_root_folder(&item)).then(|| entry_of(item)));
+        }
+        if name.is_ascii() {
+            return Ok(None);
+        }
+        // SQLite's `COLLATE NOCASE` folds ASCII only; fall back to a full
+        // Unicode case-folded scan only when a non-ASCII lookup misses.
+        let wanted = name.to_lowercase();
+        let mut cursor = None;
+        loop {
+            let page = provider.children(folder_id, cursor, PAGE).map_err(|e| e.to_string())?;
+            if let Some(item) = page
+                .items
+                .into_iter()
+                .find(|item| !is_hidden_root_folder(item) && item.name.to_lowercase() == wanted)
+            {
+                return Ok(Some(entry_of(item)));
+            }
+            match page.next {
+                Some(next) => cursor = Some(next),
+                None => return Ok(None),
+            }
+        }
+    }
+
     fn read(&self, file_id: &str, offset: u64, len: u64) -> Result<Vec<u8>, String> {
         // Called from one of Windows' threads, never from the runtime's.
         let (what, size, etag) = self.file(file_id);
@@ -987,10 +1022,106 @@ pub fn unregister(data_dir: &Path) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use bd_model::{AccountKind, RemoteChange, RemoteItem};
+
+    fn remote_item(id: &str, parent: Option<&str>, name: &str, folder: bool, package: bool) -> RemoteChange {
+        RemoteChange::Upsert(RemoteItem {
+            id: id.into(),
+            parent_id: parent.map(Into::into),
+            name: name.into(),
+            is_folder: folder,
+            size: if folder { 0 } else { 42 },
+            etag: Some(format!("e-{id}")),
+            ctag: None,
+            quick_xor_hash: (!folder).then(|| format!("h-{id}")),
+            modified: Some("2026-12-05T10:00:00Z".into()),
+            package,
+            shared: false,
+            checked_out_by: None,
+        })
+    }
+
+    fn test_drive(changes: &[RemoteChange]) -> (tempfile::TempDir, tokio::runtime::Runtime, Drive) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(&dir.path().join("state.db")).unwrap();
+        let acc = store
+            .upsert_account(AccountKind::Personal, None, "test@example.invalid")
+            .unwrap();
+        let drive_id = store.upsert_drive(acc, "d").unwrap();
+        store.apply_delta_page(drive_id, changes, None, Some("fin")).unwrap();
+        let provider = Provider::new(store, drive_id);
+        let root_id = provider.root().unwrap().id;
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let auth = Arc::new(Authenticator::new(dir.path().join("token.json")));
+        let graph = GraphClient::new(auth).unwrap();
+        let drive = Drive {
+            provider: Mutex::new(provider),
+            graph,
+            runtime: rt.handle().clone(),
+            drive_id,
+            root_id,
+            write_folder: WriteFolder::All,
+            fixed: None,
+            data_dir: dir.path().to_path_buf(),
+            on_event: Arc::new(|_| {}),
+            downloading: Mutex::new(Default::default()),
+            account: "test".into(),
+        };
+        (dir, rt, drive)
+    }
+
     #[test]
     fn graph_dates_become_unix_seconds() {
         assert_eq!(super::unix_seconds("2023-11-14T22:13:20Z"), Some(1_700_000_000));
         assert_eq!(super::unix_seconds("2023-11-14T22:13:20.123Z"), Some(1_700_000_000));
         assert_eq!(super::unix_seconds("yesterday"), None);
+    }
+
+    #[test]
+    fn drive_child_handles_indexed_lookup_hidden_root_folders_and_non_ascii_fallback() {
+        let (dir, _rt, drive) = test_drive(&[
+            remote_item("R", None, "root", true, false),
+            remote_item("D", Some("R"), "Documents", true, false),
+            remote_item("H", Some("R"), "HiddenRoot", true, false),
+            remote_item("HC", Some("R"), "Café", true, false),
+            remote_item("A", Some("D"), "Report.docx", false, false),
+            remote_item("U", Some("D"), "résumé.txt", false, false),
+            remote_item("N", Some("D"), "Notebook", true, true),
+            remote_item("S", Some("N"), "Section.one", false, false),
+        ]);
+
+        // Configure hidden root folders and ensure we restore default prefs at the end.
+        bd_ffi::prefs::store(
+            dir.path(),
+            bd_ffi::prefs::Prefs {
+                hidden_folders: vec!["H".into(), "HC".into()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        // Direct indexed ASCII case-insensitive lookup
+        assert_eq!(drive.child("D", "report.DOCX").unwrap().unwrap().id, "A");
+        assert_eq!(drive.child("R", "documents").unwrap().unwrap().id, "D");
+        assert!(drive.child("D", "missing.txt").unwrap().is_none());
+
+        // Hidden root folders are filtered out (both direct ASCII and non-ASCII fallback)
+        assert!(drive.child("R", "HiddenRoot").unwrap().is_none());
+        assert!(drive.child("R", "hiddenroot").unwrap().is_none());
+        assert!(drive.child("R", "Café").unwrap().is_none());
+        assert!(drive.child("R", "CAFÉ").unwrap().is_none());
+
+        // Non-ASCII exact match and case-folded fallback
+        assert_eq!(drive.child("D", "résumé.txt").unwrap().unwrap().id, "U");
+        assert_eq!(drive.child("D", "RÉSUMÉ.TXT").unwrap().unwrap().id, "U");
+        assert!(drive.child("D", "NOËL.TXT").unwrap().is_none());
+
+        // OneNote packages and their children stay hidden
+        assert!(drive.child("D", "Notebook").unwrap().is_none());
+        assert!(drive.child("N", "Section.one").unwrap().is_none());
+
+        // Restore default prefs so global process state is clean for other tests.
+        bd_ffi::prefs::store(dir.path(), bd_ffi::prefs::Prefs::default()).unwrap();
     }
 }

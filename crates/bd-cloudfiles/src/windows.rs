@@ -2229,9 +2229,10 @@ impl Filter {
             // instead of failing with name_taken.
             let existing = self
                 .source
-                .children(&parent_id)
+                .child(&parent_id, &name)
                 .ok()
-                .and_then(|list| list.into_iter().find(|e| e.is_folder && same_name(&e.name, &name)));
+                .flatten()
+                .filter(|e| e.is_folder);
             if let Some(entry) = existing {
                 let converted = Placeholder::options().write_access().open(path).and_then(|mut placeholder| {
                     placeholder
@@ -2309,9 +2310,10 @@ impl Filter {
                 // for the source, so its content is replaced, not created twice.
                 let same = self
                     .source
-                    .children(&parent_id)
+                    .child(&parent_id, &name)
                     .ok()
-                    .and_then(|list| list.into_iter().find(|e| !e.is_folder && same_name(&e.name, &name)));
+                    .flatten()
+                    .filter(|e| !e.is_folder);
                 // If an unmarked local file is byte-for-byte identical to the remote file
                 // (same size and QuickXorHash), adopt it in-place without re-uploading.
                 if let Some(old) = &same {
