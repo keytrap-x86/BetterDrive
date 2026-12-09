@@ -339,6 +339,8 @@ pub struct AppState {
     pub status: Status,
     pub busy: bool,
     pub signed_in: bool,
+    /// Incremented after a successful sign-in so sibling spaces sharing `token.json` can recover.
+    pub(crate) sign_in_seq: u64,
     /// Code to type on the Microsoft page during sign-in.
     pub login_code: Option<SharedString>,
     /// Verification URL for the active device-code sign-in.
@@ -475,11 +477,15 @@ fn now() -> SharedString {
 /// After a sign-in: if another account of this computer is the same one,
 /// signs out again and says so.
 fn refuse_duplicate(bridge: &Bridge) -> Result<(), String> {
+    let own = bridge.data_dir().to_owned();
+    // A SharePoint library intentionally shares its Microsoft account with its owning OneDrive profile.
+    if bd_ffi::library::load(&own).is_some() {
+        return Ok(());
+    }
     let Ok(account) = call(bridge, "account", json!({})) else {
         return Ok(());
     };
     let email = account["email"].as_str().unwrap_or_default().to_lowercase();
-    let own = bridge.data_dir().to_owned();
     let known = |dir: &std::path::PathBuf| {
         std::fs::read(dir.join("account.json"))
             .ok()
@@ -680,6 +686,7 @@ impl AppState {
             status: Status::info(t!("status.ready")),
             busy: false,
             signed_in: false,
+            sign_in_seq: 0,
             login_code: None,
             login_uri: None,
             login_gen: 0,
@@ -1058,6 +1065,7 @@ impl AppState {
             status: Status::info(read_summary((66_923, 0))),
             busy: false,
             signed_in: !matches!(std::env::var("BD_SETUP").as_deref(), Ok("1" | "signin")),
+            sign_in_seq: 0,
             login_code: None,
             login_uri: None,
             login_gen: 0,
@@ -1417,6 +1425,44 @@ impl AppState {
         }
     }
 
+    /// Re-checks auth status when a sibling space sharing `token.json` just signed in,
+    /// clearing an expired state automatically without requiring a second sign-in.
+    pub(crate) fn check_recovered_auth(&mut self, cx: &mut Context<Self>) {
+        if self.signed_in || self.busy || self.unlinked || !self.settings.onboarded {
+            return;
+        }
+        let Some(bridge) = self.bridge.clone() else {
+            return;
+        };
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let recovered = cx
+                .background_spawn(async move {
+                    call(&bridge, "status", json!({}))
+                        .ok()
+                        .is_some_and(|reply| {
+                            reply["signedIn"].as_bool().unwrap_or(false)
+                                && reply["ready"].as_bool().unwrap_or(false)
+                        })
+                })
+                .await;
+            if recovered {
+                let _ = this.update(cx, |this, cx| {
+                    if !this.signed_in && !this.unlinked {
+                        this.signed_in = true;
+                        this.status = this.idle_status();
+                        this.update_menu();
+                        this.load_account(cx);
+                        if !this.prefs.paused && !this.busy {
+                            this.refresh(cx);
+                        }
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
     /// Reads the journal of refused writes (a small file, no network).
     fn load_refusals(&mut self) {
         let Some(bridge) = self.bridge.clone() else {
@@ -1576,6 +1622,30 @@ impl AppState {
         cx.open_url(uri);
     }
 
+    /// Best human-readable identifier of the Microsoft account expected for this space.
+    fn sign_in_account_label(&self) -> Option<String> {
+        if let Some(email) = self
+            .account
+            .as_ref()
+            .map(|a| a.email.trim())
+            .filter(|e| !e.is_empty())
+        {
+            return Some(email.to_owned());
+        }
+        if let Ok(dir) = self.host.data_dir() {
+            if let Some(lib) = bd_ffi::library::load(&dir) {
+                if !lib.email.trim().is_empty() {
+                    return Some(lib.email);
+                }
+            }
+        }
+        self.account
+            .as_ref()
+            .map(|a| a.name.trim())
+            .filter(|n| !n.is_empty())
+            .map(str::to_owned)
+    }
+
     /// Browser PKCE sign-in (falling back to device code if loopback binding is unavailable).
     pub fn sign_in(&mut self, cx: &mut Context<Self>) {
         self.sign_in_with_scopes(None, cx);
@@ -1623,10 +1693,10 @@ impl AppState {
                 Ok(begin) => {
                     let code = begin["code"].as_str().unwrap_or("").to_string();
                     let uri = begin["uri"].as_str().unwrap_or("").to_string();
-                    let active = this
+                    let reconnect_notice = this
                         .update(cx, |this, cx| {
                             if this.login_gen != gen {
-                                return false;
+                                return None;
                             }
                             if !code.is_empty() {
                                 cx.write_to_clipboard(ClipboardItem::new_string(code.clone()));
@@ -1642,12 +1712,35 @@ impl AppState {
                                 this.login_code = None;
                                 this.status = Status::info(t!("status.waiting_browser"));
                             }
+                            let toast = if this.settings.onboarded && this.login_uri.is_some() {
+                                let title = t!("notify.reconnect_title").into_owned();
+                                let body = match (this.sign_in_account_label(), code.is_empty()) {
+                                    (Some(account), true) => {
+                                        t!("notify.reconnect_body_account", account = account).into_owned()
+                                    }
+                                    (Some(account), false) => {
+                                        t!("notify.reconnect_body_code", account = account, code = code).into_owned()
+                                    }
+                                    (None, _) => t!("notify.reconnect_body").into_owned(),
+                                };
+                                Some((title, body))
+                            } else {
+                                None
+                            };
                             cx.notify();
-                            true
+                            Some(toast)
                         })
-                        .unwrap_or(false);
-                    if !active {
+                        .ok()
+                        .flatten();
+                    let Some(reconnect_notice) = reconnect_notice else {
                         return;
+                    };
+                    if let Some((title, body)) = reconnect_notice {
+                        let notify_host = host.clone();
+                        cx.background_spawn(async move {
+                            notify_host.notify(&title, &body);
+                        })
+                        .detach();
                     }
                     let engine = bridge.clone();
                     let finish = cx
@@ -1683,6 +1776,7 @@ impl AppState {
                                     this.login_code = None;
                                     this.login_uri = None;
                                     this.signed_in = true;
+                                    this.sign_in_seq = this.sign_in_seq.wrapping_add(1);
                                     let read_now = this.settings.onboarded;
                                     if read_now {
                                         this.status = Status::info(t!("status.first_read"));
@@ -2630,7 +2724,14 @@ impl AppState {
                     host.launch_at_login()
                 };
                 // Phase 2: enumerate the full remote tree into SQLite while OneDrive is still untouched.
-                call(&bridge, "refresh", json!({}))?;
+                let first_read = call(&bridge, "refresh", json!({}))?;
+                let mut synced_items = first_read["upserted"].as_u64().unwrap_or(0);
+                if synced_items == 0 {
+                    if let Ok(stats) = call(&bridge, "drive_stats", json!({})) {
+                        synced_items =
+                            stats["files"].as_u64().unwrap_or(0) + stats["folders"].as_u64().unwrap_or(0);
+                    }
+                }
                 let mut takeover_notice: Option<String> = None;
                 if let Some(drive) = takeover_drive {
                     // In-place takeover is explicit: if it fails, surface the error directly
@@ -2690,6 +2791,7 @@ impl AppState {
                     migrated_folders,
                     takeover_notice,
                     setup_err: migrate_err.or(onedrive_err),
+                    synced_items,
                 })
             },
             |this, outcome| this.apply_setup_outcome(outcome),
@@ -2714,6 +2816,7 @@ impl AppState {
                 migrated_folders,
                 takeover_notice,
                 setup_err,
+                synced_items,
             } => {
                 self.settings.onboarded = true;
                 self.settings.save();
@@ -2730,6 +2833,33 @@ impl AppState {
                 } else if let Some(msg) = takeover_notice {
                     self.notice = Some(Status::info(msg));
                 }
+                let notify_title = if self.library {
+                    let name = self
+                        .folder_name
+                        .as_deref()
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| {
+                            self.account
+                                .as_ref()
+                                .map(|a| a.name.as_ref())
+                                .filter(|s| !s.is_empty())
+                        })
+                        .unwrap_or("SharePoint");
+                    t!("notify.first_sync_library_title", name = name).into_owned()
+                } else {
+                    t!("notify.first_sync_title").into_owned()
+                };
+                let notify_body = if synced_items > 0 {
+                    t!(
+                        "notify.first_sync_body",
+                        items = group_thousands(synced_items),
+                        app = self.file_manager()
+                    )
+                    .into_owned()
+                } else {
+                    t!("notify.first_sync_body_empty", app = self.file_manager()).into_owned()
+                };
+                self.host.notify(&notify_title, &notify_body);
                 Status::info(self.idle_status().text.to_string())
             }
             SetupOutcome::TakeoverFailed { error, host_state } => {
@@ -3399,6 +3529,7 @@ enum SetupOutcome {
         migrated_folders: Vec<String>,
         takeover_notice: Option<String>,
         setup_err: Option<String>,
+        synced_items: u64,
     },
     TakeoverFailed {
         error: String,
@@ -3484,6 +3615,7 @@ mod tests {
             status: Status::info("idle"),
             busy: false,
             signed_in: true,
+            sign_in_seq: 0,
             login_code: None,
             login_uri: None,
             login_gen: 0,

@@ -154,6 +154,26 @@ pub fn token_path(data_dir: &Path) -> PathBuf {
     data_dir.join("token.json")
 }
 
+/// Returns `true` if `data_dir` is a SharePoint library or is an account profile
+/// that owns at least one SharePoint library (sharing its `token.json`).
+pub fn needs_sharepoint_scopes(data_dir: &Path) -> bool {
+    if load(data_dir).is_some() {
+        return true;
+    }
+    let shared = profiles::shared_dir(data_dir);
+    let own_token = data_dir.join("token.json");
+    let own_num = profiles::number(data_dir);
+    profiles::all(&shared).into_iter().any(|dir| {
+        if dir == data_dir {
+            return false;
+        }
+        let Some(lib) = load(&dir) else {
+            return false;
+        };
+        lib.account_profile == Some(own_num) || token_path(&dir) == own_token
+    })
+}
+
 /// The data folder that already serves this library, if one does.
 pub fn find(root: &Path, list_id: &str) -> Option<PathBuf> {
     profiles::all(root)
@@ -398,6 +418,10 @@ mod tests {
         assert_eq!(load(&dir), Some(expected));
         assert_eq!(token_path(&dir), root.join("token.json"));
         assert!(!dir.join("token.json").exists(), "library shares parent token.json");
+        assert!(needs_sharepoint_scopes(&dir));
+        assert!(needs_sharepoint_scopes(root));
+        let other = profiles::add(root).unwrap();
+        assert!(!needs_sharepoint_scopes(&other));
         assert!(load(root).is_none());
         assert_eq!(find(root, &library.list_id), Some(dir.clone()));
         let store = Store::open(&dir.join("state.db")).unwrap();
