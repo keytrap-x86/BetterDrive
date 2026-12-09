@@ -17,6 +17,7 @@ struct Harness {
     _tmp: tempfile::TempDir,
     root: PathBuf,
     trash: PathBuf,
+    db_path: Option<PathBuf>,
     drive: i64,
     engine: Engine<MemoryDrive>,
     clock: u64,
@@ -24,6 +25,14 @@ struct Harness {
 
 impl Harness {
     fn new() -> Self {
+        Self::with_remote(MemoryDrive::new().page_size(7))
+    }
+
+    fn without_hashes() -> Self {
+        Self::with_remote(MemoryDrive::new().page_size(7).without_hashes())
+    }
+
+    fn with_remote(remote: MemoryDrive) -> Self {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().join("OneDrive");
         let trash = tmp.path().join("trash");
@@ -33,15 +42,45 @@ impl Harness {
             .upsert_account(AccountKind::Personal, None, "test@example.invalid")
             .unwrap();
         let drive = store.upsert_drive(acc, "drive").unwrap();
+        let engine = Engine::new(store, remote, drive, &root, &trash, "PC");
+        Self {
+            _tmp: tmp,
+            root,
+            trash,
+            db_path: None,
+            drive,
+            engine,
+            clock: 0,
+        }
+    }
+
+    fn new_file_backed() -> Self {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("OneDrive");
+        let trash = tmp.path().join("trash");
+        let db_path = tmp.path().join("state.db");
+        std::fs::create_dir_all(&root).unwrap();
+        let store = Store::open(&db_path).unwrap();
+        let acc = store
+            .upsert_account(AccountKind::Personal, None, "test@example.invalid")
+            .unwrap();
+        let drive = store.upsert_drive(acc, "drive").unwrap();
         let engine = Engine::new(store, MemoryDrive::new().page_size(7), drive, &root, &trash, "PC");
         Self {
             _tmp: tmp,
             root,
             trash,
+            db_path: Some(db_path),
             drive,
             engine,
             clock: 0,
         }
+    }
+
+    fn exec_sql(&self, sql: &str) {
+        let db_path = self.db_path.as_ref().expect("requires file-backed harness");
+        let conn = rusqlite::Connection::open(db_path).unwrap();
+        conn.execute_batch(sql).unwrap();
     }
 
     fn remote(&mut self) -> &mut MemoryDrive {
@@ -1281,4 +1320,862 @@ async fn preview_and_sync_agree_on_touched_files_and_identical_concurrent_edits(
     let r = h.sync().await;
     assert_eq!((r.uploaded, r.conflicts, r.downloaded, r.deleted_local), (0, 0, 0, 1));
     h.assert_same();
+}
+
+// ----- Accounts where Microsoft Graph omits quickXorHash (SharePoint / OneDrive for Business) -----
+
+#[tokio::test]
+async fn hashless_download_populates_local_and_synced_hashes_but_not_folders() {
+    let mut h = Harness::without_hashes();
+    let docs = h.remote().put_folder(ROOT, "Docs").unwrap();
+    let note = h.remote().put_file(&docs, "note.txt", b"hello sharepoint").unwrap();
+
+    let r = h.sync().await;
+    assert_eq!((r.downloaded, r.folders_created_local), (1, 1));
+    h.assert_same();
+
+    let expected = Some(bd_hash::hash_bytes(b"hello sharepoint"));
+    assert_eq!(h.engine.store.remote_get(h.drive, &note).unwrap().unwrap().hash, None);
+
+    let file_synced = h.engine.store.synced_by_remote(h.drive, &note).unwrap().unwrap();
+    let file_local = h.engine.store.local_get(file_synced.node_id).unwrap().unwrap();
+    assert_eq!(file_synced.hash, expected);
+    assert_eq!(file_local.hash, expected);
+
+    let folder_synced = h.engine.store.synced_by_remote(h.drive, &docs).unwrap().unwrap();
+    let folder_local = h.engine.store.local_get(folder_synced.node_id).unwrap().unwrap();
+    assert_eq!(folder_synced.hash, None);
+    assert_eq!(folder_local.hash, None);
+}
+
+#[tokio::test]
+async fn hashless_remote_deletion_trashes_local_file_without_resurrection() {
+    let mut h = Harness::without_hashes();
+    let a = h.remote().put_file(ROOT, "a.txt", b"v1").unwrap();
+    h.sync().await;
+
+    h.remote().remove(&a).unwrap();
+    h.remote().log.clear();
+    let r = h.sync().await;
+
+    assert_eq!(r.deleted_local, 1);
+    assert_eq!(r.uploaded, 0);
+    assert!(h.remote().log.is_empty(), "unexpected remote writes: {:?}", h.remote().log);
+    h.assert_same();
+    assert!(
+        h.trash_contents().contains(b"v1".as_slice()),
+        "deleted file must be moved to local trash"
+    );
+}
+
+#[tokio::test]
+async fn hashless_remote_edit_updates_in_place_without_conflict_copies() {
+    let mut h = Harness::without_hashes();
+    let report = h.remote().put_file(ROOT, "report.txt", b"v1").unwrap();
+    h.sync().await;
+
+    h.remote().write(&report, b"v2 updated").unwrap();
+    h.remote().log.clear();
+    let r = h.sync().await;
+
+    assert_eq!((r.downloaded, r.uploaded, r.conflicts), (1, 0, 0));
+    assert!(h.remote().log.is_empty(), "unexpected remote writes: {:?}", h.remote().log);
+    h.assert_same();
+    let tree = h.local_tree();
+    assert_eq!(tree.len(), 1, "no conflict copy should be created: {:?}", keys(&tree));
+    assert_eq!(tree["report.txt"].as_deref(), Some(&b"v2 updated"[..]));
+
+    let expected = Some(bd_hash::hash_bytes(b"v2 updated"));
+    let synced = h.engine.store.synced_by_remote(h.drive, &report).unwrap().unwrap();
+    let local = h.engine.store.local_get(synced.node_id).unwrap().unwrap();
+    assert_eq!(synced.hash, expected);
+    assert_eq!(local.hash, expected);
+}
+
+#[tokio::test]
+async fn hashless_metadata_etag_update_does_not_upload_replace() {
+    let mut h = Harness::without_hashes();
+    let meta = h.remote().put_file(ROOT, "meta.txt", b"unchanged content").unwrap();
+    h.sync().await;
+
+    h.remote().bump_etag(&meta).unwrap();
+    h.remote().log.clear();
+    let r = h.sync().await;
+
+    assert_eq!((r.uploaded, r.conflicts), (0, 0));
+    assert!(
+        h.remote().log.is_empty(),
+        "metadata eTag update must not trigger upload_replace: {:?}",
+        h.remote().log
+    );
+    h.assert_same();
+    let synced = h.engine.store.synced_by_remote(h.drive, &meta).unwrap().unwrap();
+    assert_eq!(synced.hash, Some(bd_hash::hash_bytes(b"unchanged content")));
+}
+
+#[tokio::test]
+async fn hashless_local_move_does_not_upload_replace() {
+    let mut h = Harness::without_hashes();
+    let docs = h.remote().put_folder(ROOT, "Docs").unwrap();
+    h.remote().put_file(&docs, "a.txt", b"payload").unwrap();
+    h.sync().await;
+
+    std::fs::rename(h.root.join("Docs/a.txt"), h.root.join("Docs/b.txt")).unwrap();
+    h.remote().log.clear();
+    let r = h.sync().await;
+
+    assert_eq!((r.moved_remote, r.uploaded, r.conflicts), (1, 0, 0));
+    assert_eq!(
+        h.remote().log,
+        vec!["move b.txt"],
+        "local move must not trigger upload_replace"
+    );
+    h.assert_same();
+}
+
+#[tokio::test]
+async fn hashless_legacy_null_baseline_recovers_and_backfills_without_false_edits() {
+    let mut h = Harness::without_hashes();
+    let keep = h.remote().put_file(ROOT, "keep.txt", b"keep").unwrap();
+    let del = h.remote().put_file(ROOT, "del.txt", b"del").unwrap();
+    let edit = h.remote().put_file(ROOT, "edit.txt", b"old").unwrap();
+    let local_mod = h.remote().put_file(ROOT, "local_mod.txt", b"orig").unwrap();
+    h.sync().await;
+
+    // Simulate legacy rows from before local hash baselines were persisted on download.
+    for id in [&keep, &del, &edit, &local_mod] {
+        let mut s = h.engine.store.synced_by_remote(h.drive, id).unwrap().unwrap();
+        let l = h.engine.store.local_get(s.node_id).unwrap().unwrap();
+        s.hash = None;
+        h.engine.store.synced_put(h.drive, &s).unwrap();
+        h.engine
+            .store
+            .local_set_stat(l.node_id, l.size, l.mtime_ns, l.file_id, None)
+            .unwrap();
+    }
+
+    // 1. Untouched file forced through reconciliation backfills synced.hash and local_nodes.hash.
+    let keep_node = h.engine.store.synced_by_remote(h.drive, &keep).unwrap().unwrap().node_id;
+    h.engine.store.local_set_dirty(keep_node, true).unwrap();
+    // 2. Remote delete of untouched legacy file trashes locally instead of resurrecting.
+    h.remote().remove(&del).unwrap();
+    // 3. Remote edit of untouched legacy file downloads cleanly without conflict copy.
+    h.remote().write(&edit, b"new").unwrap();
+    // 4. Real local edit on a legacy row is still detected via (size, mtime_ns) and uploaded.
+    h.write_local("local_mod.txt", b"modified locally");
+
+    h.remote().log.clear();
+    let r = h.sync().await;
+
+    assert_eq!((r.deleted_local, r.downloaded, r.uploaded, r.conflicts), (1, 1, 1, 0));
+    assert_eq!(h.remote().log, vec!["replace local_mod.txt"]);
+    h.assert_same();
+    assert!(h.trash_contents().contains(b"del".as_slice()));
+
+    let keep_synced = h.engine.store.synced_by_remote(h.drive, &keep).unwrap().unwrap();
+    let keep_local = h.engine.store.local_get(keep_synced.node_id).unwrap().unwrap();
+    let expected_keep = Some(bd_hash::hash_bytes(b"keep"));
+    assert_eq!(keep_synced.hash, expected_keep);
+    assert_eq!(keep_local.hash, expected_keep);
+
+    let tree = h.local_tree();
+    assert_eq!(tree["edit.txt"].as_deref(), Some(&b"new"[..]));
+    assert_eq!(tree["local_mod.txt"].as_deref(), Some(&b"modified locally"[..]));
+}
+
+#[tokio::test]
+async fn fault_injection_push_new_rolls_back_deleted_parent_unlink() {
+    let mut h = Harness::new_file_backed();
+    h.write_local("Docs/a.txt", b"initial");
+    h.sync().await;
+    h.assert_same();
+
+    let root_node = h.engine.store.local_root(h.drive).unwrap();
+    let docs_node = h.engine.store.local_child(h.drive, root_node, "Docs").unwrap().unwrap();
+    let docs_sync = h.engine.store.synced_by_node(docs_node.node_id).unwrap().unwrap();
+
+    // Remote deletes Docs; local adds a new file inside Docs.
+    h.remote().remove(&docs_sync.remote_id).unwrap();
+    h.write_local("Docs/new.txt", b"fresh local content");
+
+    // Inject a SQLite error on the 3rd statement of push_new's deleted-parent unlink
+    // (`local_set_dirty(parent, true)`), after `synced_forget` and `remote_forget`.
+    h.exec_sql(&format!(
+        "CREATE TRIGGER fail_push_new_dirty
+         BEFORE UPDATE OF dirty ON local_nodes
+         WHEN NEW.node_id = {} AND NEW.dirty = 1
+         BEGIN
+             SELECT RAISE(ABORT, 'injected push_new fault');
+         END;",
+        docs_node.node_id
+    ));
+
+    let err = h.engine.sync_once().await.unwrap_err();
+    assert!(
+        matches!(err, bd_sync::SyncError::Store(_)),
+        "expected injected SQLite error, got {err}"
+    );
+
+    // Full rollback: Docs must still be linked in `synced` and present in `items` (zero stranding).
+    assert!(
+        h.engine.store.synced_by_node(docs_node.node_id).unwrap().is_some(),
+        "synced_forget must have rolled back"
+    );
+    assert!(
+        h.engine.store.remote_get(h.drive, &docs_sync.remote_id).unwrap().is_some(),
+        "remote_forget must have rolled back"
+    );
+
+    // Clear the fault and verify full convergence.
+    h.exec_sql("DROP TRIGGER fail_push_new_dirty;");
+    h.sync().await;
+    h.assert_same();
+    assert_eq!(
+        h.local_tree().get("Docs/new.txt").and_then(|v| v.as_deref()),
+        Some(b"fresh local content".as_slice())
+    );
+}
+
+#[tokio::test]
+async fn fault_injection_push_move_rolls_back_deleted_parent_unlink() {
+    let mut h = Harness::new_file_backed();
+    h.write_local("Dest/keep.txt", b"keep");
+    h.write_local("Src/move_me.txt", b"payload");
+    h.sync().await;
+    h.assert_same();
+
+    let root_node = h.engine.store.local_root(h.drive).unwrap();
+    let dest_node = h.engine.store.local_child(h.drive, root_node, "Dest").unwrap().unwrap();
+    let dest_sync = h.engine.store.synced_by_node(dest_node.node_id).unwrap().unwrap();
+
+    // Remote deletes Dest; local moves Src/move_me.txt into Dest/move_me.txt.
+    h.remote().remove(&dest_sync.remote_id).unwrap();
+    std::fs::rename(h.root.join("Src/move_me.txt"), h.root.join("Dest/move_me.txt")).unwrap();
+
+    // Inject a SQLite error on the 3rd statement of push_move's deleted-parent unlink
+    // (`local_set_dirty(parent, true)`), after `synced_forget` and `remote_forget`.
+    h.exec_sql(&format!(
+        "CREATE TRIGGER fail_push_move_dirty
+         BEFORE UPDATE OF dirty ON local_nodes
+         WHEN NEW.node_id = {} AND NEW.dirty = 1
+         BEGIN
+             SELECT RAISE(ABORT, 'injected push_move fault');
+         END;",
+        dest_node.node_id
+    ));
+
+    let err = h.engine.sync_once().await.unwrap_err();
+    assert!(
+        matches!(err, bd_sync::SyncError::Store(_)),
+        "expected injected SQLite error, got {err}"
+    );
+
+    // Full rollback: Dest must remain linked in `synced` and present in `items`.
+    assert!(
+        h.engine.store.synced_by_node(dest_node.node_id).unwrap().is_some(),
+        "synced_forget must have rolled back"
+    );
+    assert!(
+        h.engine.store.remote_get(h.drive, &dest_sync.remote_id).unwrap().is_some(),
+        "remote_forget must have rolled back"
+    );
+
+    // Clear the fault and verify full convergence.
+    h.exec_sql("DROP TRIGGER fail_push_move_dirty;");
+    h.sync().await;
+    h.assert_same();
+    assert_eq!(
+        h.local_tree().get("Dest/move_me.txt").and_then(|v| v.as_deref()),
+        Some(b"payload".as_slice())
+    );
+}
+
+#[tokio::test]
+async fn fault_injection_after_upload_rolls_back_all_three_tables() {
+    let mut h = Harness::new_file_backed();
+    h.sync().await;
+
+    h.write_local("upload.txt", b"hello atomic upload");
+
+    // Inject a SQLite error on the final statement inside `after_upload` -> `link_item`
+    // (`local_set_dirty(node_id, false)`), after `remote_put`, `local_set_hash`, and `synced_put`.
+    h.exec_sql(
+        "CREATE TRIGGER fail_after_upload_clean
+         BEFORE UPDATE OF dirty ON local_nodes
+         WHEN NEW.name = 'upload.txt' AND NEW.dirty = 0
+         BEGIN
+             SELECT RAISE(ABORT, 'injected after_upload fault');
+         END;",
+    );
+
+    let err = h.engine.sync_once().await.unwrap_err();
+    assert!(
+        matches!(err, bd_sync::SyncError::Store(_)),
+        "expected injected SQLite error, got {err}"
+    );
+
+    let root_node = h.engine.store.local_root(h.drive).unwrap();
+    let local_row = h
+        .engine
+        .store
+        .local_child(h.drive, root_node, "upload.txt")
+        .unwrap()
+        .unwrap();
+
+    // Full rollback: no `synced` row, no `items` row for upload.txt, and local node stays dirty.
+    assert!(
+        h.engine.store.synced_by_node(local_row.node_id).unwrap().is_none(),
+        "synced_put must have rolled back"
+    );
+    let remote_root = h.engine.store.remote_root(h.drive).unwrap().unwrap();
+    assert!(
+        h.engine
+            .store
+            .remote_child(h.drive, &remote_root, "upload.txt")
+            .unwrap()
+            .is_none(),
+        "remote_put must have rolled back"
+    );
+    let dirty_ids: Vec<i64> = h
+        .engine
+        .store
+        .dirty_local(h.drive, 0, 100)
+        .unwrap()
+        .into_iter()
+        .map(|n| n.node_id)
+        .collect();
+    assert!(
+        dirty_ids.contains(&local_row.node_id),
+        "upload.txt must remain dirty after rollback"
+    );
+
+    // Clear the fault and verify convergence.
+    h.exec_sql("DROP TRIGGER fail_after_upload_clean;");
+    h.sync().await;
+    h.assert_same();
+    assert_eq!(
+        h.local_tree().get("upload.txt").and_then(|v| v.as_deref()),
+        Some(b"hello atomic upload".as_slice())
+    );
+}
+
+#[tokio::test]
+async fn fault_injection_materialize_rolls_back_local_insert_and_link() {
+    let mut h = Harness::new_file_backed();
+    h.sync().await;
+
+    let remote_dir = h.remote().put_folder(ROOT, "RemoteDir").unwrap();
+
+    // Inject a SQLite error during `materialize` -> `link` -> `synced_put`,
+    // after `local_insert` has already inserted the clean local_nodes row.
+    h.exec_sql(
+        "CREATE TRIGGER fail_materialize_synced_put
+         BEFORE INSERT ON synced
+         WHEN NEW.name = 'RemoteDir'
+         BEGIN
+             SELECT RAISE(ABORT, 'injected materialize fault');
+         END;",
+    );
+
+    let err = h.engine.sync_once().await.unwrap_err();
+    assert!(
+        matches!(err, bd_sync::SyncError::Store(_)),
+        "expected injected SQLite error, got {err}"
+    );
+
+    let root_node = h.engine.store.local_root(h.drive).unwrap();
+    // Full rollback: `local_insert` rolled back (no unlinked clean folder left in local_nodes),
+    // no `synced` row, and remote item remains dirty.
+    assert!(
+        h.engine
+            .store
+            .local_child(h.drive, root_node, "RemoteDir")
+            .unwrap()
+            .is_none(),
+        "local_insert must have rolled back"
+    );
+    assert!(
+        h.engine
+            .store
+            .synced_by_remote(h.drive, &remote_dir)
+            .unwrap()
+            .is_none(),
+        "synced_put must have rolled back"
+    );
+    assert!(
+        h.engine.store.remote_is_dirty(h.drive, &remote_dir).unwrap(),
+        "remote item must remain dirty after rollback"
+    );
+
+    // Clear the fault and verify convergence.
+    h.exec_sql("DROP TRIGGER fail_materialize_synced_put;");
+    h.sync().await;
+    h.assert_same();
+    assert!(h.root.join("RemoteDir").is_dir());
+}
+
+#[tokio::test]
+async fn pre_stranded_folder_recovers_automatically_on_next_sync() {
+    let mut h = Harness::new_file_backed();
+    h.write_local("Stranded/child.txt", b"must not be stranded");
+    h.sync().await;
+    h.assert_same();
+
+    let root_node = h.engine.store.local_root(h.drive).unwrap();
+    let folder = h
+        .engine
+        .store
+        .local_child(h.drive, root_node, "Stranded")
+        .unwrap()
+        .unwrap();
+    let child = h
+        .engine
+        .store
+        .local_child(h.drive, folder.node_id, "child.txt")
+        .unwrap()
+        .unwrap();
+    let folder_sync = h.engine.store.synced_by_node(folder.node_id).unwrap().unwrap();
+    let child_sync = h.engine.store.synced_by_node(child.node_id).unwrap().unwrap();
+
+    // Simulate a pre-existing crash from an older version:
+    // Remote folder is gone, and SQLite has Stranded as present = 1, dirty = 0, with no `synced` row.
+    h.remote().remove(&folder_sync.remote_id).unwrap();
+    h.engine.store.synced_forget(h.drive, &folder_sync.remote_id).unwrap();
+    h.engine.store.synced_forget(h.drive, &child_sync.remote_id).unwrap();
+    h.engine.store.remote_forget(h.drive, &folder_sync.remote_id).unwrap();
+    h.engine.store.remote_forget(h.drive, &child_sync.remote_id).unwrap();
+    h.engine.store.local_set_dirty(folder.node_id, false).unwrap();
+    h.engine.store.local_set_dirty(child.node_id, false).unwrap();
+
+    // Confirm pre-stranded state before sync.
+    assert!(h.engine.store.synced_by_node(folder.node_id).unwrap().is_none());
+    assert!(h.engine.store.dirty_local(h.drive, 0, 100).unwrap().is_empty());
+
+    // Next sync must detect the stranded folder and its child during scan_local -> local_finish_scan
+    // and upload both to OneDrive.
+    h.sync().await;
+    h.assert_same();
+    assert!(
+        h.engine.store.synced_by_node(folder.node_id).unwrap().is_some(),
+        "Stranded folder should be re-synced"
+    );
+    assert!(
+        h.engine.store.synced_by_node(child.node_id).unwrap().is_some(),
+        "Stranded child should be re-synced"
+    );
+    assert_eq!(
+        h.engine.remote.snapshot().get("Stranded/child.txt").and_then(|v| v.as_deref()),
+        Some(b"must not be stranded".as_slice())
+    );
+}
+
+type UploadHook = Box<dyn FnOnce(&Path) + Send>;
+
+/// Wrapper around `MemoryDrive` that can inject concurrent local edits during
+/// upload (while stripping `quick_xor_hash` from the upload response) or
+/// simulate `GraphError::LocalFileChanged`.
+struct FaultyUploadDrive {
+    inner: MemoryDrive,
+    strip_upload_hash: bool,
+    on_first_upload: Option<UploadHook>,
+    fail_upload_changed: bool,
+}
+
+#[async_trait::async_trait]
+impl bd_graph::DeltaSource for FaultyUploadDrive {
+    async fn delta_page(&mut self, link: Option<&str>) -> bd_graph::Result<bd_model::DeltaPage> {
+        self.inner.delta_page(link).await
+    }
+}
+
+#[async_trait::async_trait]
+impl bd_graph::RemoteDrive for FaultyUploadDrive {
+    async fn download(
+        &mut self,
+        id: &str,
+        dest: &Path,
+        expected: &bd_graph::DownloadExpectation,
+    ) -> bd_graph::Result<bd_graph::DownloadReceipt> {
+        self.inner.download(id, dest, expected).await
+    }
+
+    async fn upload_new(&mut self, parent_id: &str, name: &str, src: &Path) -> bd_graph::Result<bd_model::RemoteItem> {
+        if self.fail_upload_changed {
+            return Err(bd_graph::GraphError::LocalFileChanged);
+        }
+        let mut item = self.inner.upload_new(parent_id, name, src).await?;
+        if let Some(hook) = self.on_first_upload.take() {
+            hook(src);
+        }
+        if self.strip_upload_hash {
+            item.quick_xor_hash = None;
+        }
+        Ok(item)
+    }
+
+    async fn upload_replace(
+        &mut self,
+        id: &str,
+        if_match: &str,
+        src: &Path,
+    ) -> bd_graph::Result<bd_model::RemoteItem> {
+        if self.fail_upload_changed {
+            return Err(bd_graph::GraphError::LocalFileChanged);
+        }
+        let mut item = self.inner.upload_replace(id, if_match, src).await?;
+        if let Some(hook) = self.on_first_upload.take() {
+            hook(src);
+        }
+        if self.strip_upload_hash {
+            item.quick_xor_hash = None;
+        }
+        Ok(item)
+    }
+
+    async fn create_folder(&mut self, parent_id: &str, name: &str) -> bd_graph::Result<bd_model::RemoteItem> {
+        self.inner.create_folder(parent_id, name).await
+    }
+
+    async fn move_item(
+        &mut self,
+        id: &str,
+        new_parent_id: &str,
+        new_name: &str,
+        if_match: Option<&str>,
+    ) -> bd_graph::Result<bd_model::RemoteItem> {
+        self.inner.move_item(id, new_parent_id, new_name, if_match).await
+    }
+
+    async fn delete(&mut self, id: &str, if_match: Option<&str>) -> bd_graph::Result<()> {
+        self.inner.delete(id, if_match).await
+    }
+
+    async fn has_children(&mut self, id: &str) -> bd_graph::Result<bool> {
+        self.inner.has_children(id).await
+    }
+
+    async fn get_item(&mut self, id: &str) -> bd_graph::Result<bd_model::RemoteItem> {
+        self.inner.get_item(id).await
+    }
+}
+
+#[tokio::test]
+async fn concurrent_edit_during_upload_without_response_hash_preserves_v2_and_uploads_next_pass() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("OneDrive");
+    let trash = tmp.path().join("trash");
+    std::fs::create_dir_all(&root).unwrap();
+
+    let file_path = root.join("doc.txt");
+    std::fs::write(&file_path, b"version 1").unwrap();
+    let t1 = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_010);
+    std::fs::File::options()
+        .write(true)
+        .open(&file_path)
+        .unwrap()
+        .set_modified(t1)
+        .unwrap();
+
+    let remote = FaultyUploadDrive {
+        inner: MemoryDrive::new(),
+        strip_upload_hash: true,
+        on_first_upload: Some(Box::new(|src: &Path| {
+            // Simulate user saving version 2 right as version 1 finishes uploading.
+            std::fs::write(src, b"version 2 newer edit").unwrap();
+            let t2 = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_020);
+            std::fs::File::options()
+                .write(true)
+                .open(src)
+                .unwrap()
+                .set_modified(t2)
+                .unwrap();
+        })),
+        fail_upload_changed: false,
+    };
+
+    let store = Store::open_in_memory().unwrap();
+    let acc = store
+        .upsert_account(AccountKind::Personal, None, "test@example.invalid")
+        .unwrap();
+    let drive = store.upsert_drive(acc, "drive").unwrap();
+    let mut engine = Engine::new(store, remote, drive, &root, &trash, "PC");
+
+    // Pass 1: uploads v1, detects disk changed to v2, keeps local node dirty.
+    let r1 = engine.sync_once().await.unwrap();
+    assert_eq!(r1.uploaded, 1);
+    assert_eq!(r1.deferred, 1);
+    assert_eq!(std::fs::read(&file_path).unwrap(), b"version 2 newer edit");
+    assert_eq!(
+        engine.remote.inner.snapshot().get("doc.txt").and_then(|v| v.as_deref()),
+        Some(&b"version 1"[..])
+    );
+
+    // Pass 2: delta brings v1 from server; engine must NOT overwrite v2 on disk,
+    // and must upload v2 cleanly.
+    let r2 = engine.sync_once().await.unwrap();
+    assert_eq!(r2.downloaded, 0, "v2 on disk must never be overwritten by v1");
+    assert_eq!(r2.uploaded, 1);
+    assert_eq!(r2.deferred, 0);
+    assert_eq!(std::fs::read(&file_path).unwrap(), b"version 2 newer edit");
+    assert_eq!(
+        engine.remote.inner.snapshot().get("doc.txt").and_then(|v| v.as_deref()),
+        Some(&b"version 2 newer edit"[..])
+    );
+}
+
+#[tokio::test]
+async fn local_file_changed_during_upload_defers_and_uploads_next_pass() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("OneDrive");
+    let trash = tmp.path().join("trash");
+    std::fs::create_dir_all(&root).unwrap();
+
+    let file_path = root.join("draft.txt");
+    std::fs::write(&file_path, b"settled content").unwrap();
+
+    let remote = FaultyUploadDrive {
+        inner: MemoryDrive::new(),
+        strip_upload_hash: false,
+        on_first_upload: None,
+        fail_upload_changed: true,
+    };
+
+    let store = Store::open_in_memory().unwrap();
+    let acc = store
+        .upsert_account(AccountKind::Personal, None, "test@example.invalid")
+        .unwrap();
+    let drive = store.upsert_drive(acc, "drive").unwrap();
+    let mut engine = Engine::new(store, remote, drive, &root, &trash, "PC");
+
+    // First pass sees LocalFileChanged -> defers without error or marking synced.
+    let r1 = engine.sync_once().await.unwrap();
+    assert_eq!(r1.uploaded, 0);
+    assert_eq!(r1.deferred, 1);
+    assert!(!engine.remote.inner.snapshot().contains_key("draft.txt"));
+
+    // Once the local file settles, the second pass uploads cleanly.
+    engine.remote.fail_upload_changed = false;
+    let r2 = engine.sync_once().await.unwrap();
+    assert_eq!(r2.uploaded, 1);
+    assert_eq!(r2.deferred, 0);
+    assert_eq!(
+        engine.remote.inner.snapshot().get("draft.txt").and_then(|v| v.as_deref()),
+        Some(&b"settled content"[..])
+    );
+}
+
+enum DownloadFault {
+    None,
+    IntegrityMismatch,
+    PreconditionFailed,
+}
+
+struct FaultyDrive {
+    inner: MemoryDrive,
+    fault: DownloadFault,
+    strip_delta_hashes: bool,
+    last_expectation: Option<bd_graph::DownloadExpectation>,
+}
+
+impl FaultyDrive {
+    fn new() -> Self {
+        Self {
+            inner: MemoryDrive::new().page_size(7),
+            fault: DownloadFault::None,
+            strip_delta_hashes: false,
+            last_expectation: None,
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl bd_graph::DeltaSource for FaultyDrive {
+    async fn delta_page(&mut self, link: Option<&str>) -> bd_graph::Result<bd_model::DeltaPage> {
+        let mut page = self.inner.delta_page(link).await?;
+        if self.strip_delta_hashes {
+            for change in &mut page.changes {
+                if let bd_model::RemoteChange::Upsert(item) = change {
+                    item.quick_xor_hash = None;
+                }
+            }
+        }
+        Ok(page)
+    }
+}
+
+#[async_trait::async_trait]
+impl bd_graph::RemoteDrive for FaultyDrive {
+    async fn download(
+        &mut self,
+        id: &str,
+        dest: &Path,
+        expected: &bd_graph::DownloadExpectation,
+    ) -> bd_graph::Result<bd_graph::DownloadReceipt> {
+        self.last_expectation = Some(expected.clone());
+        match self.fault {
+            DownloadFault::None => self.inner.download(id, dest, expected).await,
+            DownloadFault::IntegrityMismatch => Err(bd_graph::GraphError::IntegrityMismatch(
+                "simulated corrupted stream".into(),
+            )),
+            DownloadFault::PreconditionFailed => Err(bd_graph::GraphError::PreconditionFailed),
+        }
+    }
+
+    async fn upload_new(&mut self, parent_id: &str, name: &str, src: &Path) -> bd_graph::Result<bd_model::RemoteItem> {
+        self.inner.upload_new(parent_id, name, src).await
+    }
+
+    async fn upload_replace(
+        &mut self,
+        id: &str,
+        if_match: &str,
+        src: &Path,
+    ) -> bd_graph::Result<bd_model::RemoteItem> {
+        self.inner.upload_replace(id, if_match, src).await
+    }
+
+    async fn create_folder(&mut self, parent_id: &str, name: &str) -> bd_graph::Result<bd_model::RemoteItem> {
+        self.inner.create_folder(parent_id, name).await
+    }
+
+    async fn move_item(
+        &mut self,
+        id: &str,
+        new_parent_id: &str,
+        new_name: &str,
+        if_match: Option<&str>,
+    ) -> bd_graph::Result<bd_model::RemoteItem> {
+        self.inner.move_item(id, new_parent_id, new_name, if_match).await
+    }
+
+    async fn delete(&mut self, id: &str, if_match: Option<&str>) -> bd_graph::Result<()> {
+        self.inner.delete(id, if_match).await
+    }
+
+    async fn has_children(&mut self, id: &str) -> bd_graph::Result<bool> {
+        self.inner.has_children(id).await
+    }
+
+    async fn get_item(&mut self, id: &str) -> bd_graph::Result<bd_model::RemoteItem> {
+        self.inner.get_item(id).await
+    }
+}
+
+fn faulty_engine() -> (tempfile::TempDir, PathBuf, i64, Engine<FaultyDrive>) {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("OneDrive");
+    let trash = tmp.path().join("trash");
+    std::fs::create_dir_all(&root).unwrap();
+    let store = Store::open_in_memory().unwrap();
+    let acc = store
+        .upsert_account(AccountKind::Personal, None, "test@example.invalid")
+        .unwrap();
+    let drive = store.upsert_drive(acc, "drive").unwrap();
+    let engine = Engine::new(store, FaultyDrive::new(), drive, &root, &trash, "PC");
+    (tmp, root, drive, engine)
+}
+
+#[tokio::test]
+async fn corrupted_download_never_commits_file_or_stamps_remote_hash() {
+    let (_tmp, root, drive, mut engine) = faulty_engine();
+    let id = engine.remote.inner.put_file(ROOT, "report.txt", b"v1 authentic").unwrap();
+
+    // 1. Materialize path: corrupted download fails without creating dest or synced row.
+    engine.remote.fault = DownloadFault::IntegrityMismatch;
+    let err = engine.sync_once().await.unwrap_err();
+    assert!(
+        matches!(err, bd_sync::SyncError::Graph(bd_graph::GraphError::IntegrityMismatch(_))),
+        "unexpected error: {err}"
+    );
+    assert!(!root.join("report.txt").exists(), "corrupted file must not be placed on disk");
+    assert!(
+        engine.store.synced_by_remote(drive, &id).unwrap().is_none(),
+        "corrupted download must not create a synced record"
+    );
+    let exp = engine.remote.last_expectation.clone().unwrap();
+    assert_eq!(exp.size, Some(b"v1 authentic".len() as u64));
+    assert_eq!(exp.quick_xor_hash.as_deref(), Some(bd_hash::hash_bytes(b"v1 authentic").as_str()));
+    assert!(exp.if_match.is_some());
+
+    // Recover and sync v1 cleanly.
+    engine.remote.fault = DownloadFault::None;
+    let rep = engine.sync_once().await.unwrap();
+    assert_eq!(rep.downloaded, 1);
+    assert_eq!(std::fs::read(root.join("report.txt")).unwrap(), b"v1 authentic");
+
+    // 2. resolve_both_present path: remote updates to v2, download fails with IntegrityMismatch.
+    engine.remote.inner.write(&id, b"v2 updated content").unwrap();
+    engine.remote.fault = DownloadFault::IntegrityMismatch;
+    let err = engine.sync_once().await.unwrap_err();
+    assert!(
+        matches!(err, bd_sync::SyncError::Graph(bd_graph::GraphError::IntegrityMismatch(_))),
+        "unexpected error: {err}"
+    );
+    assert_eq!(
+        std::fs::read(root.join("report.txt")).unwrap(),
+        b"v1 authentic",
+        "existing local file must remain intact on integrity failure"
+    );
+    let synced = engine.store.synced_by_remote(drive, &id).unwrap().unwrap();
+    assert_eq!(
+        synced.hash.as_deref(),
+        Some(bd_hash::hash_bytes(b"v1 authentic").as_str()),
+        "synced hash must not advance to v2 on failed download"
+    );
+}
+
+#[tokio::test]
+async fn precondition_failed_during_download_defers_cleanly() {
+    let (_tmp, root, _drive, mut engine) = faulty_engine();
+    let id = engine.remote.inner.put_file(ROOT, "doc.txt", b"v1").unwrap();
+
+    // 1. Materialize path: 412 Precondition Failed defers cleanly instead of erroring.
+    engine.remote.fault = DownloadFault::PreconditionFailed;
+    let rep = engine.sync_once().await.unwrap();
+    assert_eq!(rep.downloaded, 0);
+    assert!(rep.deferred > 0);
+    assert!(!root.join("doc.txt").exists());
+
+    // Once the server version stabilizes, sync downloads it cleanly.
+    engine.remote.fault = DownloadFault::None;
+    let rep = engine.sync_once().await.unwrap();
+    assert_eq!(rep.downloaded, 1);
+    assert_eq!(std::fs::read(root.join("doc.txt")).unwrap(), b"v1");
+
+    // 2. resolve_both_present path: remote updates to v2, 412 defers cleanly and preserves v1.
+    engine.remote.inner.write(&id, b"v2").unwrap();
+    engine.remote.fault = DownloadFault::PreconditionFailed;
+    let rep = engine.sync_once().await.unwrap();
+    assert_eq!(rep.downloaded, 0);
+    assert!(rep.deferred > 0);
+    assert_eq!(std::fs::read(root.join("doc.txt")).unwrap(), b"v1");
+
+    engine.remote.fault = DownloadFault::None;
+    let rep = engine.sync_once().await.unwrap();
+    assert_eq!(rep.downloaded, 1);
+    assert_eq!(std::fs::read(root.join("doc.txt")).unwrap(), b"v2");
+}
+
+#[tokio::test]
+async fn download_without_remote_hash_persists_computed_receipt_hash() {
+    let (_tmp, root, drive, mut engine) = faulty_engine();
+    engine.remote.strip_delta_hashes = true;
+    let payload = b"omitted remote hash payload";
+    let id = engine.remote.inner.put_file(ROOT, "nohash.bin", payload).unwrap();
+
+    let rep = engine.sync_once().await.unwrap();
+    assert_eq!(rep.downloaded, 1);
+    assert_eq!(std::fs::read(root.join("nohash.bin")).unwrap(), payload);
+
+    let synced = engine.store.synced_by_remote(drive, &id).unwrap().unwrap();
+    let expected_hash = bd_hash::hash_bytes(payload);
+    assert_eq!(synced.hash.as_deref(), Some(expected_hash.as_str()));
+
+    let local = engine.store.local_get(synced.node_id).unwrap().unwrap();
+    assert_eq!(local.hash.as_deref(), Some(expected_hash.as_str()));
+
+    // Subsequent sync should be a no-op.
+    let rep2 = engine.sync_once().await.unwrap();
+    assert_eq!(rep2.downloaded, 0);
+    assert_eq!(rep2.uploaded, 0);
 }

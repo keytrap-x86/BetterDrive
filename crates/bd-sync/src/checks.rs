@@ -213,16 +213,36 @@ pub(crate) fn remote_changed(r: &RemoteRow, s: &SyncedRow) -> bool {
 }
 
 /// `Some(true)` if the local content differs from the last synced state,
-/// `Some(false)` if unchanged, or `None` if the file disappeared from disk
-/// since the scan.
-pub(crate) fn local_changed(store: &Store, root: &Path, l: &LocalRow, s: &SyncedRow) -> Result<Option<bool>> {
+/// `Some(false)` if unchanged, or `None` if the file disappeared or changed
+/// on disk since the scan.
+pub(crate) fn local_changed(
+    store: &Store,
+    drive: i64,
+    root: &Path,
+    l: &LocalRow,
+    s: &mut SyncedRow,
+    backfill_synced: bool,
+) -> Result<Option<bool>> {
     if l.is_folder {
         return Ok(Some(false));
+    }
+    if !unchanged_on_disk(store, root, l)? {
+        return Ok(None);
     }
     let Some(hash) = local_hash(store, root, l)? else {
         return Ok(None);
     };
-    Ok(Some(Some(hash) != s.hash))
+    let Some(synced_hash) = &s.hash else {
+        if l.size != s.local_size || l.mtime_ns != s.local_mtime_ns {
+            return Ok(Some(true));
+        }
+        if backfill_synced {
+            s.hash = Some(hash);
+            store.synced_put(drive, s)?;
+        }
+        return Ok(Some(false));
+    };
+    Ok(Some(&hash != synced_hash))
 }
 
 pub(crate) fn local_hash(store: &Store, root: &Path, l: &LocalRow) -> Result<Option<String>> {

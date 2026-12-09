@@ -106,7 +106,7 @@ pub(crate) trait PlannerFacts {
     fn name_block(&self, l: &LocalRow) -> Result<Option<(String, NameProblem)>>;
     fn is_package_shortcut(&self, l: &LocalRow) -> Result<bool>;
     fn local_hash(&mut self, l: &LocalRow) -> Result<Option<String>>;
-    fn local_changed(&mut self, l: &LocalRow, s: &SyncedRow) -> Result<Option<bool>>;
+    fn local_changed(&mut self, l: &LocalRow, s: &mut SyncedRow) -> Result<Option<bool>>;
 }
 
 /// `PlannerFacts` backed by the local `Store` and filesystem root.
@@ -163,15 +163,22 @@ impl PlannerFacts for StoreFacts<'_> {
         checks::local_hash(self.store, self.root, l)
     }
 
-    fn local_changed(&mut self, l: &LocalRow, s: &SyncedRow) -> Result<Option<bool>> {
-        checks::local_changed(self.store, self.root, l, s)
+    fn local_changed(&mut self, l: &LocalRow, s: &mut SyncedRow) -> Result<Option<bool>> {
+        checks::local_changed(
+            self.store,
+            self.drive,
+            self.root,
+            l,
+            s,
+            self.mode == CompareMode::VerifyHash,
+        )
     }
 }
 
 /// Evaluates the three-tree state `(R, S, L)` and returns a typed `Decision`.
 pub(crate) fn plan_three_tree(
     r_row: Option<&RemoteRow>,
-    s: Option<&SyncedRow>,
+    s: Option<&mut SyncedRow>,
     l_row: Option<&LocalRow>,
     facts: &mut impl PlannerFacts,
 ) -> Result<Decision> {
@@ -256,7 +263,7 @@ pub(crate) fn plan_three_tree(
 
 fn plan_both_present(
     r: &RemoteRow,
-    s: &SyncedRow,
+    s: &mut SyncedRow,
     l: &LocalRow,
     facts: &mut impl PlannerFacts,
 ) -> Result<Decision> {
@@ -386,7 +393,7 @@ mod tests {
         fn local_hash(&mut self, _: &LocalRow) -> Result<Option<String>> {
             Ok(self.hash.clone())
         }
-        fn local_changed(&mut self, _: &LocalRow, _: &SyncedRow) -> Result<Option<bool>> {
+        fn local_changed(&mut self, _: &LocalRow, _: &mut SyncedRow) -> Result<Option<bool>> {
             Ok(self.local_changed)
         }
     }
@@ -459,18 +466,18 @@ mod tests {
     fn type_replacement_on_remote_delete_produces_replace_decision() {
         let mut r = remote("x", false);
         r.deleted = true;
-        let s = synced("x", false);
+        let mut s = synced("x", false);
         let l = local("x", true);
         let mut f = StubFacts::default();
         assert_eq!(
-            plan_three_tree(Some(&r), Some(&s), Some(&l), &mut f).unwrap(),
+            plan_three_tree(Some(&r), Some(&mut s), Some(&l), &mut f).unwrap(),
             Decision::ReplaceDeletedWithLocal { is_folder: true }
         );
     }
 
     #[test]
     fn local_delete_respects_remote_deleted_and_remote_changed() {
-        let s = synced("a.txt", false);
+        let mut s = synced("a.txt", false);
         let mut l = local("a.txt", false);
         l.present = false;
         let mut f = StubFacts::default();
@@ -478,14 +485,14 @@ mod tests {
         let mut r_del = remote("a.txt", false);
         r_del.deleted = true;
         assert_eq!(
-            plan_three_tree(Some(&r_del), Some(&s), Some(&l), &mut f).unwrap(),
+            plan_three_tree(Some(&r_del), Some(&mut s), Some(&l), &mut f).unwrap(),
             Decision::Forget
         );
 
         let mut r_mod = remote("a.txt", false);
         r_mod.hash = Some("h2".into());
         assert_eq!(
-            plan_three_tree(Some(&r_mod), Some(&s), Some(&l), &mut f).unwrap(),
+            plan_three_tree(Some(&r_mod), Some(&mut s), Some(&l), &mut f).unwrap(),
             Decision::RestoreModifiedRemote
         );
     }
@@ -493,7 +500,7 @@ mod tests {
     #[test]
     fn parked_and_cyclic_moves_replay_locally_instead_of_pushing() {
         let r = remote("A", true);
-        let s = synced("A", true);
+        let mut s = synced("A", true);
         let mut l = local("A", true);
         l.parent_node = Some(99);
 
@@ -502,7 +509,7 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            plan_three_tree(Some(&r), Some(&s), Some(&l), &mut f_cycle).unwrap(),
+            plan_three_tree(Some(&r), Some(&mut s), Some(&l), &mut f_cycle).unwrap(),
             Decision::BothPresent {
                 move_decision: MoveDecision::ReplayLocal,
                 content_decision: ContentDecision::None,
@@ -512,7 +519,7 @@ mod tests {
         l.parked = true;
         let mut f_parked = StubFacts::default();
         assert_eq!(
-            plan_three_tree(Some(&r), Some(&s), Some(&l), &mut f_parked).unwrap(),
+            plan_three_tree(Some(&r), Some(&mut s), Some(&l), &mut f_parked).unwrap(),
             Decision::BothPresent {
                 move_decision: MoveDecision::ReplayLocal,
                 content_decision: ContentDecision::None,
@@ -523,7 +530,7 @@ mod tests {
     #[test]
     fn identical_concurrent_edits_and_touched_files_are_not_conflicts_or_uploads() {
         let mut r = remote("a.txt", false);
-        let s = synced("a.txt", false);
+        let mut s = synced("a.txt", false);
         let l = local("a.txt", false);
 
         // Touched file: local_changed is false despite mtime change.
@@ -532,7 +539,7 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            plan_three_tree(Some(&r), Some(&s), Some(&l), &mut f_touched).unwrap(),
+            plan_three_tree(Some(&r), Some(&mut s), Some(&l), &mut f_touched).unwrap(),
             Decision::BothPresent {
                 move_decision: MoveDecision::None,
                 content_decision: ContentDecision::None,
@@ -547,7 +554,7 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            plan_three_tree(Some(&r), Some(&s), Some(&l), &mut f_same).unwrap(),
+            plan_three_tree(Some(&r), Some(&mut s), Some(&l), &mut f_same).unwrap(),
             Decision::BothPresent {
                 move_decision: MoveDecision::None,
                 content_decision: ContentDecision::AdoptIdentical,

@@ -109,7 +109,7 @@ impl<R: RemoteDrive> Engine<R> {
                 if !r.deleted && !names::is_safe_filename(&r.name) {
                     continue;
                 }
-                let s = self.store.synced_by_remote(self.drive, &r.id)?;
+                let mut s = self.store.synced_by_remote(self.drive, &r.id)?;
                 if s.is_none()
                     && !r.deleted
                     && checks::in_package(&self.store, self.drive, &mut self.package_cache, &r)?
@@ -125,7 +125,7 @@ impl<R: RemoteDrive> Engine<R> {
                     },
                 };
                 let mut facts = StoreFacts::new(&self.store, &self.root, self.drive, CompareMode::DeferToCompare);
-                let decision = plan_three_tree(Some(&r), s.as_ref(), l.as_ref(), &mut facts)?;
+                let decision = plan_three_tree(Some(&r), s.as_mut(), l.as_ref(), &mut facts)?;
                 self.record_decision(&mut plan, Some(&r), l.as_ref(), decision)?;
             }
         }
@@ -138,7 +138,7 @@ impl<R: RemoteDrive> Engine<R> {
             for l in batch {
                 let Some(parent) = l.parent_node else { continue };
                 match self.store.synced_by_node(l.node_id)? {
-                    Some(s) => {
+                    Some(mut s) => {
                         // Already counted in the previous loop if the server moved too.
                         if self.store.remote_is_dirty(self.drive, &s.remote_id)? {
                             continue;
@@ -148,7 +148,7 @@ impl<R: RemoteDrive> Engine<R> {
                         };
                         let mut facts =
                             StoreFacts::new(&self.store, &self.root, self.drive, CompareMode::DeferToCompare);
-                        let decision = plan_three_tree(Some(&r), Some(&s), Some(&l), &mut facts)?;
+                        let decision = plan_three_tree(Some(&r), Some(&mut s), Some(&l), &mut facts)?;
                         self.record_decision(&mut plan, Some(&r), Some(&l), decision)?;
                     }
                     None if !l.present => {}
