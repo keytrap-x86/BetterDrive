@@ -1676,10 +1676,28 @@ impl MainView {
 
         let using_takeover = choices.folder && choices.take_over_in_place && takeover_drive.is_some();
         let replaceable = found.as_ref().filter(|f| !secondary && (f.running || f.autostart));
+        let signed_in_email = account
+            .as_ref()
+            .map(|a| a.email.as_ref())
+            .filter(|e| !e.is_empty());
+        let signed_in_personal = account.as_ref().map(|a| a.personal);
+        let hidden_import_count = found
+            .as_ref()
+            .filter(|_| !secondary)
+            .map(|f| {
+                f.selective_sync_exclusions_for(signed_in_email, signed_in_personal)
+                    .len()
+            })
+            .unwrap_or(0);
         let importable = found
             .as_ref()
             .filter(|_| !secondary)
-            .filter(|f| f.download_limit_kbps > 0 || f.upload_limit_kbps > 0 || !f.exclude.is_empty());
+            .filter(|f| {
+                f.download_limit_kbps > 0
+                    || f.upload_limit_kbps > 0
+                    || !f.exclude.is_empty()
+                    || hidden_import_count > 0
+            });
         let can_migrate_setup = !using_takeover
             && supports_profile_migration
             && !secondary
@@ -2715,6 +2733,9 @@ impl MainView {
                     }
                     if !found.exclude.is_empty() {
                         parts.push(t!("setup.import_exclude", count = found.exclude.len()).into_owned());
+                    }
+                    if hidden_import_count > 0 {
+                        parts.push(t!("setup.import_hidden", count = hidden_import_count).into_owned());
                     }
                     let view = cx.entity().clone();
                     summary = summary.child(divider(palette)).child(

@@ -364,6 +364,7 @@ setup:
   import_download: "limite de téléchargement %{limit} Ko/s"
   import_upload: "limite d'envoi %{limit} Ko/s"
   import_exclude: "noms exclus : %{count}"
+  import_hidden: "dossiers masqués : %{count}"
   finish: "Démarrer la synchronisation"
   start_detail: "BetterDrive lit la liste de vos fichiers OneDrive. Un fichier n’est téléchargé que lorsque vous l’ouvrez."
 wizard:

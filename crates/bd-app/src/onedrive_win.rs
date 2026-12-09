@@ -37,6 +37,7 @@ use winreg::RegKey;
 
 use crate::host::{
     DetectedDrive, DetectedDriveKind, MigrationReport, OneDriveDiscovery, OneDriveFound, ProfileFolder,
+    SelectiveSyncExclusion,
 };
 
 /// Passed by the uninstaller: revert active takeovers, restore migrated Known
@@ -894,21 +895,28 @@ fn find_with_scope(scope: OneDriveDiscovery) -> Option<OneDriveFound> {
             }
         }
     }
-    // Settings set by policy: evaluate HKCU first so machine policy (HKLM) takes precedence.
-    for root in [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE] {
+    // 1. Read user-level OneDrive `.ini` settings (strictly read-only) for bandwidth
+    //    preferences and per-account selective sync folder exclusions.
+    let (ini_limits, selective_sync_exclusions) = dirs::data_local_dir()
+        .map(|d| d.join(r"Microsoft\OneDrive\settings"))
+        .map(|settings_dir| scan_onedrive_settings_dir(&settings_dir, &accounts_raw))
+        .unwrap_or_default();
+    found.selective_sync_exclusions = selective_sync_exclusions;
+
+    // 2. Read user bandwidth limits from HKCU\Software\Microsoft\OneDrive before Group Policy.
+    let hkcu_user = hkcu
+        .open_subkey_with_flags(ONEDRIVE_KEY, KEY_READ)
+        .map(|key| read_bandwidth_limits_from_key(&key))
+        .unwrap_or_default();
+
+    // 3. Read Group Policy settings (HKCU then HKLM so HKLM overrides HKCU, and both
+    //    override HKCU user settings when present and nonzero).
+    let mut policy_limits = [BandwidthLimits::default(); 2];
+    for (idx, root) in [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE].into_iter().enumerate() {
         let Ok(policy) = RegKey::predef(root).open_subkey_with_flags(POLICY_KEY, KEY_READ) else {
             continue;
         };
-        if let Ok(limit) = policy.get_value::<u32, _>("DownloadBandwidthLimit") {
-            if limit > 0 {
-                found.download_limit_kbps = u64::from(limit);
-            }
-        }
-        if let Ok(limit) = policy.get_value::<u32, _>("UploadBandwidthLimit") {
-            if limit > 0 {
-                found.upload_limit_kbps = u64::from(limit);
-            }
-        }
+        policy_limits[idx] = read_bandwidth_limits_from_key(&policy);
         if let Ok(list) = policy.open_subkey_with_flags("EnableODIgnoreListFromGPO", KEY_READ) {
             for (_, value) in list.enum_values().flatten() {
                 let pattern = value.to_string().trim_matches('"').to_owned();
@@ -918,7 +926,375 @@ fn find_with_scope(scope: OneDriveDiscovery) -> Option<OneDriveFound> {
             }
         }
     }
+
+    let limits = merge_bandwidth_limits(ini_limits, hkcu_user, policy_limits[0], policy_limits[1]);
+    found.download_limit_kbps = limits.download_kbps;
+    found.upload_limit_kbps = limits.upload_kbps;
     Some(found)
+}
+
+const MAX_INI_BYTES: u64 = 4 * 1024 * 1024;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct BandwidthLimits {
+    download_kbps: u64,
+    upload_kbps: u64,
+}
+
+fn read_bandwidth_limits_from_key(key: &RegKey) -> BandwidthLimits {
+    let download_kbps = key
+        .get_value::<u32, _>("DownloadBandwidthLimit")
+        .ok()
+        .filter(|&v| v > 0)
+        .map(u64::from)
+        .unwrap_or(0);
+    let upload_kbps = key
+        .get_value::<u32, _>("UploadBandwidthLimit")
+        .ok()
+        .filter(|&v| v > 0)
+        .map(u64::from)
+        .unwrap_or(0);
+    BandwidthLimits {
+        download_kbps,
+        upload_kbps,
+    }
+}
+
+/// Combines bandwidth limits in ascending precedence order:
+/// `.ini` user < `HKCU` user registry < `HKCU` Group Policy < `HKLM` Group Policy.
+/// Zero values mean unset/unlimited and do not override a nonzero lower-precedence value.
+fn merge_bandwidth_limits(
+    ini_user: BandwidthLimits,
+    hkcu_user: BandwidthLimits,
+    hkcu_policy: BandwidthLimits,
+    hklm_policy: BandwidthLimits,
+) -> BandwidthLimits {
+    let mut out = BandwidthLimits::default();
+    for layer in [ini_user, hkcu_user, hkcu_policy, hklm_policy] {
+        if layer.download_kbps > 0 {
+            out.download_kbps = layer.download_kbps;
+        }
+        if layer.upload_kbps > 0 {
+            out.upload_kbps = layer.upload_kbps;
+        }
+    }
+    out
+}
+
+/// Decodes OneDrive `.ini` bytes which may be UTF-16LE (with or without BOM),
+/// UTF-16BE (with BOM), or UTF-8 (with or without BOM). Never fails.
+fn decode_ini_bytes(bytes: &[u8]) -> String {
+    if bytes.is_empty() {
+        return String::new();
+    }
+    if bytes.starts_with(&[0xFF, 0xFE]) {
+        let units: Vec<u16> = bytes[2..]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&pair| u16::from_le_bytes(pair))
+            .collect();
+        return String::from_utf16_lossy(&units);
+    }
+    if bytes.starts_with(&[0xFE, 0xFF]) {
+        let units: Vec<u16> = bytes[2..]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&pair| u16::from_be_bytes(pair))
+            .collect();
+        return String::from_utf16_lossy(&units);
+    }
+    if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        return String::from_utf8_lossy(&bytes[3..]).into_owned();
+    }
+    // Heuristic for BOM-less UTF-16LE ASCII/Latin text: most pairs in the prefix
+    // have a nonzero low byte and a zero high byte.
+    let sample_pairs = bytes.as_chunks::<2>().0.iter().take(32);
+    let mut total = 0usize;
+    let mut utf16le_like = 0usize;
+    for &pair in sample_pairs {
+        total += 1;
+        if pair[0] != 0 && pair[1] == 0 {
+            utf16le_like += 1;
+        }
+    }
+    if total >= 2 && utf16le_like * 2 >= total {
+        let units: Vec<u16> = bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&pair| u16::from_le_bytes(pair))
+            .collect();
+        return String::from_utf16_lossy(&units);
+    }
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct ParsedOneDriveIni {
+    limits: BandwidthLimits,
+    email: Option<String>,
+    /// `(item_id, relative_path)` pairs for unselected (selective-sync excluded) folders.
+    exclusions: Vec<(Option<String>, Option<String>)>,
+}
+
+fn normalize_relative_folder(raw: &str) -> Option<String> {
+    let cleaned = raw
+        .trim()
+        .trim_matches('"')
+        .replace('\\', "/")
+        .trim_matches('/')
+        .trim()
+        .to_owned();
+    (!cleaned.is_empty()).then_some(cleaned)
+}
+
+fn looks_like_onedrive_item_id(token: &str) -> bool {
+    let t = token.trim();
+    if t.is_empty() || t.contains(['/', '\\', ' ', '\t', '"']) {
+        return false;
+    }
+    // Personal OneDrive IDs have `<cid>!<num>` or `!<num>` format.
+    if let Some((_, suffix)) = t.split_once('!') {
+        return !suffix.is_empty()
+            && t.chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '!' | '-' | '_'));
+    }
+    // Business / Graph item IDs are long opaque ASCII alphanumeric strings (typically >= 20 chars).
+    t.len() >= 20
+        && t.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+        && t.chars().any(|c| c.is_ascii_digit())
+}
+
+fn parse_selective_sync_entry(raw: &str) -> Option<(Option<String>, Option<String>)> {
+    let entry = raw.trim();
+    if entry.is_empty() {
+        return None;
+    }
+    if let (Some(first), Some(last)) = (entry.find('"'), entry.rfind('"')) {
+        if first < last {
+            let path = normalize_relative_folder(&entry[first + 1..last]);
+            let prefix = entry[..first].trim();
+            let item_id = prefix
+                .split_whitespace()
+                .rev()
+                .find(|tok| looks_like_onedrive_item_id(tok))
+                .map(str::to_owned);
+            return (item_id.is_some() || path.is_some()).then_some((item_id, path));
+        }
+        // Unclosed quote: recover as path if non-empty.
+        let path = normalize_relative_folder(entry);
+        return path.map(|p| (None, Some(p)));
+    }
+    if entry.contains(['/', '\\']) {
+        let path = normalize_relative_folder(entry);
+        return path.map(|p| (None, Some(p)));
+    }
+    let tokens: Vec<&str> = entry.split_whitespace().collect();
+    match tokens.as_slice() {
+        [] => None,
+        [single] => {
+            if looks_like_onedrive_item_id(single) {
+                Some((Some((*single).to_owned()), None))
+            } else {
+                normalize_relative_folder(single).map(|p| (None, Some(p)))
+            }
+        }
+        _ => {
+            // Structured unquoted form like `<index> <item_id>` vs plain folder name with spaces.
+            if let Some(id) = tokens
+                .iter()
+                .rev()
+                .find(|tok| looks_like_onedrive_item_id(tok))
+            {
+                Some((Some((*id).to_owned()), None))
+            } else {
+                normalize_relative_folder(entry).map(|p| (None, Some(p)))
+            }
+        }
+    }
+}
+
+fn parse_onedrive_ini(text: &str) -> ParsedOneDriveIni {
+    let mut parsed = ParsedOneDriveIni::default();
+    for line in text.lines() {
+        let trimmed = line.trim().trim_start_matches('\u{FEFF}');
+        if trimmed.is_empty()
+            || trimmed.starts_with(';')
+            || trimmed.starts_with('#')
+            || trimmed.starts_with('[')
+        {
+            continue;
+        }
+        let Some((raw_key, raw_val)) = trimmed.split_once('=') else {
+            continue;
+        };
+        let key = raw_key.trim().to_ascii_lowercase();
+        let val = raw_val.trim();
+        if val.is_empty() {
+            continue;
+        }
+        match key.as_str() {
+            "downloadbandwidthlimit" | "bandwidthlimitdownload" | "downloadratelimit" => {
+                if let Ok(limit) = val.trim_matches('"').trim().parse::<u64>() {
+                    if limit > 0 {
+                        parsed.limits.download_kbps = limit;
+                    }
+                }
+            }
+            "uploadbandwidthlimit" | "bandwidthlimitupload" | "uploadratelimit" => {
+                if let Ok(limit) = val.trim_matches('"').trim().parse::<u64>() {
+                    if limit > 0 {
+                        parsed.limits.upload_kbps = limit;
+                    }
+                }
+            }
+            "useremail" | "email" => {
+                let email = val.trim_matches('"').trim();
+                if !email.is_empty() && email.contains('@') && parsed.email.is_none() {
+                    parsed.email = Some(email.to_owned());
+                }
+            }
+            "unselectedfolder" | "excludedfolder" => {
+                if let Some(item) = parse_selective_sync_entry(val) {
+                    parsed.exclusions.push(item);
+                }
+            }
+            "unselectedfolders" | "excludedfolders" | "selectivesyncexclude" => {
+                for part in val.split([';', ',']) {
+                    if let Some(item) = parse_selective_sync_entry(part) {
+                        parsed.exclusions.push(item);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    parsed
+}
+
+fn read_ini_file_readonly(path: &Path) -> Option<ParsedOneDriveIni> {
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_INI_BYTES {
+        return None;
+    }
+    let bytes = std::fs::read(path).ok()?;
+    Some(parse_onedrive_ini(&decode_ini_bytes(&bytes)))
+}
+
+fn same_exclusion(a: &SelectiveSyncExclusion, b: &SelectiveSyncExclusion) -> bool {
+    let opt_eq_ci = |x: Option<&str>, y: Option<&str>| match (x, y) {
+        (Some(l), Some(r)) => l.eq_ignore_ascii_case(r),
+        (None, None) => true,
+        _ => false,
+    };
+    a.account_kind == b.account_kind
+        && opt_eq_ci(a.account_email.as_deref(), b.account_email.as_deref())
+        && a.item_id == b.item_id
+        && opt_eq_ci(a.relative_path.as_deref(), b.relative_path.as_deref())
+}
+
+/// Strictly read-only scan of `%LOCALAPPDATA%\Microsoft\OneDrive\settings\` for
+/// `Personal` and `Business*` `.ini` files. Missing or malformed files are skipped.
+fn scan_onedrive_settings_dir(
+    settings_dir: &Path,
+    accounts: &[RawOneDriveAccount],
+) -> (BandwidthLimits, Vec<SelectiveSyncExclusion>) {
+    let mut limits = BandwidthLimits::default();
+    let mut exclusions: Vec<SelectiveSyncExclusion> = Vec::new();
+    if !settings_dir.is_dir() {
+        return (limits, exclusions);
+    }
+
+    // Optional top-level global.ini for user bandwidth limits.
+    if let Some(global) = read_ini_file_readonly(&settings_dir.join("global.ini")) {
+        if global.limits.download_kbps > 0 {
+            limits.download_kbps = global.limits.download_kbps;
+        }
+        if global.limits.upload_kbps > 0 {
+            limits.upload_kbps = global.limits.upload_kbps;
+        }
+    }
+
+    let Ok(entries) = std::fs::read_dir(settings_dir) else {
+        return (limits, exclusions);
+    };
+    let mut account_dirs: Vec<(String, PathBuf, DetectedDriveKind)> = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let lower = name.to_ascii_lowercase();
+        let kind = if lower == "personal" {
+            DetectedDriveKind::Personal
+        } else if lower.starts_with("business") {
+            DetectedDriveKind::Business
+        } else {
+            continue;
+        };
+        account_dirs.push((name, path, kind));
+    }
+    account_dirs.sort_by_key(|a| a.0.to_ascii_lowercase());
+
+    for (dir_name, dir_path, kind) in account_dirs {
+        let reg_email = accounts
+            .iter()
+            .find(|a| a.key_name.eq_ignore_ascii_case(&dir_name))
+            .and_then(|a| a.email.clone());
+
+        let Ok(files) = std::fs::read_dir(&dir_path) else {
+            continue;
+        };
+        let mut ini_paths: Vec<PathBuf> = files
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.is_file()
+                    && p.extension()
+                        .and_then(|ext| ext.to_str())
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("ini"))
+            })
+            .collect();
+        ini_paths.sort();
+
+        let mut dir_parsed = Vec::new();
+        let mut ini_email: Option<String> = None;
+        for ini_path in ini_paths {
+            let Some(parsed) = read_ini_file_readonly(&ini_path) else {
+                continue;
+            };
+            if parsed.limits.download_kbps > 0 {
+                limits.download_kbps = parsed.limits.download_kbps;
+            }
+            if parsed.limits.upload_kbps > 0 {
+                limits.upload_kbps = parsed.limits.upload_kbps;
+            }
+            if ini_email.is_none() {
+                ini_email = parsed.email.clone();
+            }
+            dir_parsed.push(parsed);
+        }
+
+        let account_email = reg_email.or(ini_email);
+        for parsed in dir_parsed {
+            for (item_id, relative_path) in parsed.exclusions {
+                let candidate = SelectiveSyncExclusion {
+                    account_email: account_email.clone(),
+                    account_kind: Some(kind),
+                    item_id,
+                    relative_path,
+                };
+                if !exclusions.iter().any(|existing| same_exclusion(existing, &candidate)) {
+                    exclusions.push(candidate);
+                }
+            }
+        }
+    }
+
+    (limits, exclusions)
 }
 
 pub fn stopped(data_dir: &Path) -> bool {
@@ -2462,5 +2838,185 @@ mod tests {
         );
         assert!(!takeover_active(root.path()));
         assert!(!takeover_active(&second));
+    }
+
+    #[test]
+    fn decodes_utf16le_bom_bomless_and_utf8_ini() {
+        let text = "DownloadBandwidthLimit = 512\r\nunselectedFolder = 1234567890ABCDEF!104 \"Archive\"\r\n";
+
+        // UTF-8 plain and with BOM
+        assert_eq!(decode_ini_bytes(text.as_bytes()), text);
+        let mut utf8_bom = vec![0xEF, 0xBB, 0xBF];
+        utf8_bom.extend_from_slice(text.as_bytes());
+        assert_eq!(decode_ini_bytes(&utf8_bom), text);
+
+        // UTF-16LE with BOM and without BOM
+        let mut utf16le = vec![0xFF, 0xFE];
+        for unit in text.encode_utf16() {
+            utf16le.extend_from_slice(&unit.to_le_bytes());
+        }
+        assert_eq!(decode_ini_bytes(&utf16le), text);
+        assert_eq!(decode_ini_bytes(&utf16le[2..]), text);
+
+        // Truncated odd byte never panics
+        let mut truncated = utf16le.clone();
+        truncated.push(0xAA);
+        assert!(decode_ini_bytes(&truncated).contains("DownloadBandwidthLimit = 512"));
+    }
+
+    #[test]
+    fn parses_utf16le_and_utf8_onedrive_ini_limits_and_unselected_folders() {
+        let utf8_ini = r#"
+; comment line
+[General]
+DownloadBandwidthLimit = 750
+UploadBandwidthLimit = 300
+unselectedFolder = 1234567890ABCDEF!104 "Archive"
+unselectedFolder = 0 1234567890ABCDEF!205 "Documents\Old Projects"
+unselectedFolder = "Videos/Raw"
+unselectedFolder = 1234567890ABCDEF!309
+unselectedFolders = Temp; Music/Lossless
+malformed line without equals
+unselectedFolder =
+"#;
+        let parsed_utf8 = parse_onedrive_ini(&decode_ini_bytes(utf8_ini.as_bytes()));
+        assert_eq!(parsed_utf8.limits.download_kbps, 750);
+        assert_eq!(parsed_utf8.limits.upload_kbps, 300);
+        assert_eq!(
+            parsed_utf8.exclusions,
+            vec![
+                (Some("1234567890ABCDEF!104".into()), Some("Archive".into())),
+                (
+                    Some("1234567890ABCDEF!205".into()),
+                    Some("Documents/Old Projects".into()),
+                ),
+                (None, Some("Videos/Raw".into())),
+                (Some("1234567890ABCDEF!309".into()), None),
+                (None, Some("Temp".into())),
+                (None, Some("Music/Lossless".into())),
+            ]
+        );
+
+        let mut utf16le = vec![0xFFu8, 0xFE];
+        for unit in utf8_ini.encode_utf16() {
+            utf16le.extend_from_slice(&unit.to_le_bytes());
+        }
+        let parsed_utf16 = parse_onedrive_ini(&decode_ini_bytes(&utf16le));
+        assert_eq!(parsed_utf16, parsed_utf8);
+    }
+
+    #[test]
+    fn bandwidth_precedence_hklm_over_hkcu_policy_over_hkcu_user_over_ini() {
+        let ini = BandwidthLimits {
+            download_kbps: 100,
+            upload_kbps: 50,
+        };
+        let hkcu_user = BandwidthLimits {
+            download_kbps: 200,
+            upload_kbps: 0, // unset: keeps ini upload limit
+        };
+        let hkcu_policy = BandwidthLimits {
+            download_kbps: 0, // unset: keeps hkcu_user download limit
+            upload_kbps: 300,
+        };
+        let hklm_policy = BandwidthLimits {
+            download_kbps: 500,
+            upload_kbps: 0, // unset: keeps hkcu_policy upload limit
+        };
+
+        // Only user settings (no policy)
+        assert_eq!(
+            merge_bandwidth_limits(ini, hkcu_user, BandwidthLimits::default(), BandwidthLimits::default()),
+            BandwidthLimits {
+                download_kbps: 200,
+                upload_kbps: 50,
+            }
+        );
+
+        // HKCU policy overrides HKCU user and .ini
+        assert_eq!(
+            merge_bandwidth_limits(ini, hkcu_user, hkcu_policy, BandwidthLimits::default()),
+            BandwidthLimits {
+                download_kbps: 200,
+                upload_kbps: 300,
+            }
+        );
+
+        // HKLM policy overrides HKCU policy and user settings
+        assert_eq!(
+            merge_bandwidth_limits(ini, hkcu_user, hkcu_policy, hklm_policy),
+            BandwidthLimits {
+                download_kbps: 500,
+                upload_kbps: 300,
+            }
+        );
+    }
+
+    #[test]
+    fn scans_personal_and_business_settings_dirs_and_skips_malformed_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let personal_dir = dir.path().join("Personal");
+        let business_dir = dir.path().join("Business1");
+        std::fs::create_dir_all(&personal_dir).unwrap();
+        std::fs::create_dir_all(&business_dir).unwrap();
+
+        // Personal: UTF-16LE .ini with bandwidth limits and unselected folder
+        let personal_ini = "DownloadBandwidthLimit = 400\r\nunselectedFolder = CID123!10 \"Photos\"\r\n";
+        let mut utf16 = vec![0xFFu8, 0xFE];
+        for u in personal_ini.encode_utf16() {
+            utf16.extend_from_slice(&u.to_le_bytes());
+        }
+        std::fs::write(personal_dir.join("123456.ini"), utf16).unwrap();
+
+        // Business1: UTF-8 .ini + malformed binary .ini (must not fail)
+        let business_ini = "UploadBandwidthLimit = 150\nunselectedFolder = \"Confidential/2025\"\n";
+        std::fs::write(business_dir.join("tenant.ini"), business_ini).unwrap();
+        std::fs::write(business_dir.join("corrupt.ini"), [0x00, 0xFF, 0xFE, 0x01, 0x02]).unwrap();
+
+        let accounts = vec![
+            RawOneDriveAccount {
+                key_name: "Personal".into(),
+                is_business: false,
+                email: Some("alice@outlook.com".into()),
+                cid: None,
+                tenant_id: None,
+                web_url: None,
+                display_name: None,
+                folder: PathBuf::from(r"C:\Users\alice\OneDrive"),
+            },
+            RawOneDriveAccount {
+                key_name: "Business1".into(),
+                is_business: true,
+                email: Some("alice@acme.com".into()),
+                cid: None,
+                tenant_id: None,
+                web_url: None,
+                display_name: None,
+                folder: PathBuf::from(r"C:\Users\alice\OneDrive - Acme"),
+            },
+        ];
+
+        let (limits, exclusions) = scan_onedrive_settings_dir(dir.path(), &accounts);
+        assert_eq!(limits.download_kbps, 400);
+        assert_eq!(limits.upload_kbps, 150);
+        assert_eq!(exclusions.len(), 2);
+        assert!(exclusions.iter().any(|e| {
+            e.account_email.as_deref() == Some("alice@outlook.com")
+                && e.account_kind == Some(DetectedDriveKind::Personal)
+                && e.item_id.as_deref() == Some("CID123!10")
+                && e.relative_path.as_deref() == Some("Photos")
+        }));
+        assert!(exclusions.iter().any(|e| {
+            e.account_email.as_deref() == Some("alice@acme.com")
+                && e.account_kind == Some(DetectedDriveKind::Business)
+                && e.item_id.is_none()
+                && e.relative_path.as_deref() == Some("Confidential/2025")
+        }));
+
+        // Missing settings directory returns empty defaults cleanly.
+        let (empty_limits, empty_exclusions) =
+            scan_onedrive_settings_dir(&dir.path().join("does-not-exist"), &accounts);
+        assert_eq!(empty_limits, BandwidthLimits::default());
+        assert!(empty_exclusions.is_empty());
     }
 }

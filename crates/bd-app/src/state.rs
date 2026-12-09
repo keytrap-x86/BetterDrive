@@ -2871,6 +2871,7 @@ impl AppState {
             .as_ref()
             .map(|a| a.email.to_string())
             .filter(|e| !e.is_empty());
+        let account_personal = self.account.as_ref().map(|a| a.personal);
         let mut prefs = self.prefs.clone();
         if self.bridge.is_none() {
             // Demo mode: complete the wizard cleanly without touching the host OS.
@@ -2936,6 +2937,23 @@ impl AppState {
                 let loaded_account = call(&bridge, "account", json!({}))
                     .ok()
                     .and_then(|v| Account::from_json(&v));
+                let effective_email = loaded_account
+                    .as_ref()
+                    .map(|a| a.email.to_string())
+                    .filter(|e| !e.is_empty())
+                    .or(account_email);
+                let effective_personal = loaded_account.as_ref().map(|a| a.personal).or(account_personal);
+                // Apply account-scoped selective sync folder exclusions after the remote tree is
+                // populated and before registering the sync folder in the file manager.
+                if let (true, Some(found)) = (choices.import_settings, &found) {
+                    apply_selective_sync_exclusions(
+                        &bridge,
+                        &mut prefs,
+                        found,
+                        effective_email.as_deref(),
+                        effective_personal,
+                    );
+                }
                 let takeover_verified = takeover_drive
                     .as_ref()
                     .is_some_and(|drive| loaded_account.as_ref().is_some_and(|acc| drive_matches_account(drive, acc)));
@@ -2954,11 +2972,6 @@ impl AppState {
                     }
                     Err(error) => return Err(error),
                 };
-                let effective_email = loaded_account
-                    .as_ref()
-                    .map(|a| a.email.to_string())
-                    .filter(|e| !e.is_empty())
-                    .or(account_email);
                 // Migrate Windows profile folders AFTER the BetterDrive folder is ready
                 // and BEFORE stopping OneDrive so Explorer stops touching OneDrive's root.
                 let migrate_result: Option<Result<MigrationReport, String>> = if migrate_folders {
@@ -4110,6 +4123,125 @@ pub fn show_settings_onedrive_section(
     onedrive.is_some() || takeover_active || (supports_profile_migration && !migrated_folders.is_empty())
 }
 
+/// Resolves account-scoped selective sync folder exclusions to OneDrive item IDs
+/// via the engine bridge and persists them into `prefs.hidden_folders`.
+///
+/// Unresolved folder names, stale IDs, or non-folder items are silently skipped so
+/// onboarding never fails due to outdated OneDrive settings.
+fn apply_selective_sync_exclusions(
+    bridge: &Bridge,
+    prefs: &mut Prefs,
+    found: &OneDriveFound,
+    account_email: Option<&str>,
+    is_personal: Option<bool>,
+) -> usize {
+    let exclusions = found.selective_sync_exclusions_for(account_email, is_personal);
+    if exclusions.is_empty() {
+        return 0;
+    }
+
+    // Fetch top-level folders once (covers most selective sync exclusions in a single call).
+    let top_folders: Vec<(String, String)> = call(bridge, "top_folders", json!({}))
+        .ok()
+        .and_then(|v| v.as_array().cloned())
+        .map(|arr| {
+            arr.into_iter()
+                .filter_map(|entry| {
+                    let id = entry.get("id")?.as_str()?.to_owned();
+                    let name = entry.get("name")?.as_str()?.to_owned();
+                    Some((id, name))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let mut root_id: Option<Option<String>> = None;
+    let mut resolve_root = || -> Option<String> {
+        root_id
+            .get_or_insert_with(|| {
+                call(bridge, "root", json!({}))
+                    .ok()
+                    .and_then(|v| v.get("id").and_then(|id| id.as_str()).map(str::to_owned))
+            })
+            .clone()
+    };
+
+    let mut added = 0usize;
+    for ex in exclusions {
+        let mut resolved: Option<String> = None;
+
+        // 1. Try matching by explicit OneDrive item ID if present and still a valid folder.
+        if let Some(id) = ex.item_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some((found_id, _)) = top_folders.iter().find(|(tid, _)| tid == id) {
+                resolved = Some(found_id.clone());
+            } else if let Ok(item) = call(bridge, "item", json!({ "id": id })) {
+                if item.get("folder").and_then(|f| f.as_bool()).unwrap_or(false) {
+                    if let Some(found_id) = item.get("id").and_then(|v| v.as_str()) {
+                        resolved = Some(found_id.to_owned());
+                    }
+                }
+            }
+        }
+
+        // 2. Otherwise resolve by relative folder path / name from the OneDrive root.
+        if resolved.is_none() {
+            if let Some(rel) = ex.relative_path.as_deref() {
+                let segments: Vec<&str> = rel
+                    .split(['/', '\\'])
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && *s != ".")
+                    .collect();
+                if !segments.is_empty() && !segments.contains(&"..") {
+                    if segments.len() == 1 {
+                        if let Some((found_id, _)) = top_folders
+                            .iter()
+                            .find(|(_, name)| name.eq_ignore_ascii_case(segments[0]))
+                        {
+                            resolved = Some(found_id.clone());
+                        }
+                    } else if let Some(root) = resolve_root() {
+                        let mut cur = if let Some((first_id, _)) = top_folders
+                            .iter()
+                            .find(|(_, name)| name.eq_ignore_ascii_case(segments[0]))
+                        {
+                            Some((first_id.clone(), 1usize))
+                        } else {
+                            Some((root, 0usize))
+                        };
+                        while let Some((parent, idx)) = cur {
+                            if idx >= segments.len() {
+                                resolved = Some(parent);
+                                break;
+                            }
+                            let next = call(
+                                bridge,
+                                "child",
+                                json!({ "parent": parent, "name": segments[idx] }),
+                            )
+                            .ok()
+                            .filter(|v| v.get("folder").and_then(|f| f.as_bool()).unwrap_or(false))
+                            .and_then(|v| v.get("id").and_then(|id| id.as_str()).map(str::to_owned));
+                            cur = next.map(|id| (id, idx + 1));
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some(folder_id) = resolved {
+            if !prefs.hidden_folders.contains(&folder_id) {
+                prefs.hidden_folders.push(folder_id);
+                added += 1;
+            }
+        }
+    }
+
+    if added > 0 {
+        let _ = call(bridge, "set_prefs", json!({ "prefs": prefs }));
+    }
+    added
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::{Path, PathBuf};
@@ -5232,5 +5364,160 @@ mod tests {
         let migrated = vec!["Desktop".to_string()];
         assert!(show_settings_onedrive_section(None, false, true, &migrated));
         assert!(!show_settings_onedrive_section(None, false, false, &migrated));
+    }
+
+    #[test]
+    fn selective_sync_matching_is_account_scoped() {
+        use crate::host::{DetectedDriveKind, OneDriveFound, SelectiveSyncExclusion};
+
+        let found = OneDriveFound {
+            selective_sync_exclusions: vec![
+                SelectiveSyncExclusion {
+                    account_email: Some("alice@outlook.com".into()),
+                    account_kind: Some(DetectedDriveKind::Personal),
+                    item_id: Some("CID!101".into()),
+                    relative_path: Some("Photos".into()),
+                },
+                SelectiveSyncExclusion {
+                    account_email: Some("alice@acme.com".into()),
+                    account_kind: Some(DetectedDriveKind::Business),
+                    item_id: None,
+                    relative_path: Some("Archive".into()),
+                },
+                SelectiveSyncExclusion {
+                    account_email: Some("alice@acme.com".into()),
+                    account_kind: Some(DetectedDriveKind::Business),
+                    item_id: None,
+                    relative_path: Some("Old/2023".into()),
+                },
+            ],
+            ..OneDriveFound::default()
+        };
+
+        let personal = found.selective_sync_exclusions_for(Some("ALICE@OUTLOOK.COM"), Some(true));
+        assert_eq!(personal.len(), 1);
+        assert_eq!(personal[0].relative_path.as_deref(), Some("Photos"));
+
+        let business = found.selective_sync_exclusions_for(Some("alice@acme.com"), Some(false));
+        assert_eq!(business.len(), 2);
+
+        // Unrelated account must never inherit another account's exclusions.
+        let other = found.selective_sync_exclusions_for(Some("bob@other.com"), Some(false));
+        assert!(other.is_empty());
+    }
+
+    #[test]
+    fn selective_sync_exclusions_resolve_and_persist_into_hidden_folders() {
+        use super::{apply_selective_sync_exclusions, call};
+        use crate::host::{DetectedDriveKind, OneDriveFound, SelectiveSyncExclusion};
+        use bd_ffi::prefs::Prefs;
+        use bd_ffi::Bridge;
+        use bd_model::{AccountKind, RemoteChange, RemoteItem};
+        use bd_store::Store;
+        use serde_json::json;
+
+        let item = |id: &str, parent: Option<&str>, name: &str, folder: bool| {
+            RemoteChange::Upsert(RemoteItem {
+                id: id.into(),
+                parent_id: parent.map(Into::into),
+                name: name.into(),
+                is_folder: folder,
+                size: 10,
+                etag: Some(format!("e-{id}")),
+                ctag: None,
+                quick_xor_hash: None,
+                modified: None,
+                package: false,
+                shared: false,
+                checked_out_by: None,
+            })
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let mut store = Store::open(&dir.path().join("state.db")).unwrap();
+            let account = store
+                .upsert_account(AccountKind::Personal, None, "alice@outlook.com")
+                .unwrap();
+            let drive = store.upsert_drive(account, "d1").unwrap();
+            store
+                .apply_delta_page(
+                    drive,
+                    &[
+                        item("R", None, "root", true),
+                        item("F_DOCS", Some("R"), "Documents", true),
+                        item("F_OLD", Some("F_DOCS"), "Old", true),
+                        item("F_PHOTOS", Some("R"), "Photos", true),
+                        item("F_VIDEOS", Some("R"), "Videos", true),
+                        item("FILE_NOTE", Some("R"), "notes.txt", false),
+                    ],
+                    None,
+                    Some("tok"),
+                )
+                .unwrap();
+        }
+        let bridge = Bridge::open(dir.path()).unwrap();
+        let found = OneDriveFound {
+            selective_sync_exclusions: vec![
+                // Match by top-level folder name (case-insensitive)
+                SelectiveSyncExclusion {
+                    account_email: Some("alice@outlook.com".into()),
+                    account_kind: Some(DetectedDriveKind::Personal),
+                    item_id: None,
+                    relative_path: Some("photos".into()),
+                },
+                // Match by nested relative path
+                SelectiveSyncExclusion {
+                    account_email: Some("alice@outlook.com".into()),
+                    account_kind: Some(DetectedDriveKind::Personal),
+                    item_id: None,
+                    relative_path: Some(r"Documents\Old".into()),
+                },
+                // Match by valid OneDrive item ID
+                SelectiveSyncExclusion {
+                    account_email: Some("alice@outlook.com".into()),
+                    account_kind: Some(DetectedDriveKind::Personal),
+                    item_id: Some("F_VIDEOS".into()),
+                    relative_path: None,
+                },
+                // Stale ID + missing folder name -> silently skipped
+                SelectiveSyncExclusion {
+                    account_email: Some("alice@outlook.com".into()),
+                    account_kind: Some(DetectedDriveKind::Personal),
+                    item_id: Some("STALE!999".into()),
+                    relative_path: Some("DoesNotExist".into()),
+                },
+                // File ID (not a folder) -> silently skipped
+                SelectiveSyncExclusion {
+                    account_email: Some("alice@outlook.com".into()),
+                    account_kind: Some(DetectedDriveKind::Personal),
+                    item_id: Some("FILE_NOTE".into()),
+                    relative_path: Some("notes.txt".into()),
+                },
+                // Different account -> ignored
+                SelectiveSyncExclusion {
+                    account_email: Some("work@acme.com".into()),
+                    account_kind: Some(DetectedDriveKind::Business),
+                    item_id: None,
+                    relative_path: Some("Documents".into()),
+                },
+            ],
+            ..OneDriveFound::default()
+        };
+
+        let mut prefs = Prefs::default();
+        let applied = apply_selective_sync_exclusions(
+            &bridge,
+            &mut prefs,
+            &found,
+            Some("alice@outlook.com"),
+            Some(true),
+        );
+        assert_eq!(applied, 3);
+        assert_eq!(prefs.hidden_folders, vec!["F_PHOTOS", "F_OLD", "F_VIDEOS"]);
+
+        // Persisted in prefs.json and visible via bridge `prefs` call.
+        let saved: Prefs = serde_json::from_value(call(&bridge, "prefs", json!({})).unwrap()).unwrap();
+        assert_eq!(saved.hidden_folders, vec!["F_PHOTOS", "F_OLD", "F_VIDEOS"]);
     }
 }

@@ -364,6 +364,7 @@ setup:
   import_download: "download limit %{limit} KB/s"
   import_upload: "upload limit %{limit} KB/s"
   import_exclude: "excluded names: %{count}"
+  import_hidden: "hidden folders: %{count}"
   finish: "Start syncing"
   start_detail: "BetterDrive reads the list of your OneDrive files. A file downloads only when you open it."
 wizard:
