@@ -9,14 +9,30 @@ use gpui_kit::{AppContext, Context, Entity, Subscription};
 use crate::host::Host;
 use crate::state::AppState;
 
+/// A validated `odopen://` SharePoint library link waiting for explicit user
+/// confirmation before escalating OAuth scopes or adding the library.
+#[derive(Clone)]
+pub struct PendingLibraryLink {
+    pub raw_link: String,
+    pub link: bd_ffi::library::SyncLink,
+    pub root: std::path::PathBuf,
+    pub account_idx: usize,
+    pub source: std::path::PathBuf,
+    pub account_email: String,
+    pub bridge: Arc<bd_ffi::Bridge>,
+}
+
 pub struct Accounts {
     pub list: Vec<Entity<AppState>>,
     /// Index of the account the window shows.
     pub current: usize,
     /// The first account's host: it makes the hosts of the others.
     host: Arc<dyn Host>,
-    /// SharePoint library `list_id`s currently being added (prevents duplicate rapid clicks).
+    /// SharePoint library `list_id`s currently awaiting confirmation or being added
+    /// (prevents duplicate rapid clicks).
     adding_links: std::collections::HashSet<String>,
+    /// Validated SharePoint links awaiting explicit user confirmation.
+    pending_links: std::collections::VecDeque<PendingLibraryLink>,
     /// Watches secondary accounts so unlinking cleans them up even if the user switched away.
     _watchers: Vec<Subscription>,
 }
@@ -31,7 +47,13 @@ impl Accounts {
         if let Ok(root) = host.data_dir() {
             for dir in bd_ffi::profiles::all(&root).into_iter().skip(1) {
                 if !bd_ffi::library::token_path(&dir).exists() {
-                    let _ = bd_ffi::profiles::remove(&dir);
+                    if let Err(err) = bd_ffi::profiles::remove(&dir) {
+                        tracing::warn!(
+                            dir = %dir.display(),
+                            error = %err,
+                            "failed to remove unauthenticated profile directory"
+                        );
+                    }
                     continue;
                 }
                 if let Some(account) = host.for_account(&dir) {
@@ -48,6 +70,7 @@ impl Accounts {
             current: 0,
             host,
             adding_links: std::collections::HashSet::new(),
+            pending_links: std::collections::VecDeque::new(),
             _watchers: watchers,
         };
         accounts.sync_tray(cx);
@@ -55,11 +78,24 @@ impl Accounts {
     }
 
     fn watch_account(entity: &Entity<AppState>, cx: &mut Context<Self>) -> Subscription {
-        cx.observe(entity, |this, state, cx| {
-            let gone = {
+        let mut seen_sign_in_seq = entity.read(cx).sign_in_seq;
+        cx.observe(entity, move |this, state, cx| {
+            let (gone, new_seq) = {
                 let s = state.read(cx);
-                s.secondary && s.unlinked && !s.busy
+                (s.secondary && s.unlinked && !s.busy, s.sign_in_seq)
             };
+            if new_seq != seen_sign_in_seq {
+                seen_sign_in_seq = new_seq;
+                let others: Vec<Entity<AppState>> = this
+                    .list
+                    .iter()
+                    .filter(|other| *other != &state)
+                    .cloned()
+                    .collect();
+                for other in others {
+                    other.update(cx, |s, cx| s.check_recovered_auth(cx));
+                }
+            }
             if gone {
                 if let Some(index) = this.list.iter().position(|e| e == &state) {
                     this.forget(index, cx);
@@ -125,6 +161,7 @@ impl Accounts {
             current: 0,
             host,
             adding_links: std::collections::HashSet::new(),
+            pending_links: std::collections::VecDeque::new(),
             _watchers: Vec::new(),
         }
     }
@@ -165,7 +202,13 @@ impl Accounts {
         let root = self.host.data_dir()?;
         let dir = bd_ffi::profiles::add(&root).map_err(|e| e.to_string())?;
         let Some(account) = self.host.for_account(&dir) else {
-            let _ = bd_ffi::profiles::remove(&dir);
+            if let Err(err) = bd_ffi::profiles::remove(&dir) {
+                tracing::warn!(
+                    dir = %dir.display(),
+                    error = %err,
+                    "failed to remove profile directory after host creation failed"
+                );
+            }
             return Err(rust_i18n::t!("error.not_on_this_system").into_owned());
         };
         let entity = cx.new(|cx| AppState::new(account, cx));
@@ -257,9 +300,63 @@ impl Accounts {
             shown.update(cx, |state, cx| state.report(Err(told), cx));
             return;
         };
+        self.pending_links.push_back(PendingLibraryLink {
+            raw_link: raw_link.to_owned(),
+            link,
+            root,
+            account_idx,
+            source,
+            account_email: email,
+            bridge,
+        });
+        cx.notify();
+    }
+
+    /// The SharePoint library link currently awaiting user confirmation, if any.
+    pub fn pending_link(&self) -> Option<&PendingLibraryLink> {
+        self.pending_links.front()
+    }
+
+    /// Dismisses or declines the current SharePoint library confirmation prompt
+    /// and cleans up its pending `adding_links` reservation.
+    pub fn cancel_pending_link(&mut self, cx: &mut Context<Self>) {
+        if let Some(pending) = self.pending_links.pop_front() {
+            self.adding_links.remove(&pending.link.list_id.to_lowercase());
+            cx.notify();
+        }
+    }
+
+    /// Confirms the current SharePoint library prompt and dispatches
+    /// `library_drive`, scope upgrade (`sign_in_with_scopes`), and `library::create`.
+    pub fn confirm_pending_link(&mut self, cx: &mut Context<Self>) {
+        use bd_ffi::library;
+        use rust_i18n::t;
+
+        let Some(pending) = self.pending_links.pop_front() else {
+            return;
+        };
+        cx.notify();
+
+        let PendingLibraryLink {
+            raw_link,
+            link,
+            root,
+            account_idx,
+            source,
+            account_email: email,
+            bridge,
+        } = pending;
         let title = link.title();
+        // Re-check for duplicate before dispatching network / scope upgrade work.
+        if library::find(&root, &link.list_id).is_some() {
+            self.adding_links.remove(&link.list_id.to_lowercase());
+            let told = t!("library.already", name = title).into_owned();
+            self.shown().update(cx, |state, cx| state.report(Ok(told), cx));
+            cx.notify();
+            return;
+        }
         // Forward the already-validated original link so percent-encoding in `webUrl` is preserved.
-        let address = raw_link.to_owned();
+        let address = raw_link;
         let consent_bridge = bridge.clone();
         cx.spawn(
             async move |this: gpui_kit::WeakEntity<Self>, cx: &mut gpui_kit::AsyncApp| {
@@ -324,7 +421,13 @@ impl Accounts {
                             match this.host.for_account(&dir) {
                                 Some(host) => Ok(host),
                                 None => {
-                                    let _ = bd_ffi::profiles::remove(&dir);
+                                    if let Err(err) = bd_ffi::profiles::remove(&dir) {
+                                        tracing::warn!(
+                                            dir = %dir.display(),
+                                            error = %err,
+                                            "failed to remove library profile directory after host creation failed"
+                                        );
+                                    }
                                     Err(t!("error.not_on_this_system").into_owned())
                                 }
                             }
@@ -332,7 +435,13 @@ impl Accounts {
                     match added {
                         Ok(host) => {
                             // Named like the library; the person can change it before syncing.
-                            let _ = host.set_folder_name(&title);
+                            if let Err(err) = host.set_folder_name(&title) {
+                                tracing::warn!(
+                                    title = %title,
+                                    error = %err,
+                                    "failed to set library folder name"
+                                );
+                            }
                             let entity = cx.new(|cx| AppState::new(host, cx));
                             this._watchers.push(Self::watch_account(&entity, cx));
                             this.list.push(entity.clone());
@@ -433,14 +542,43 @@ impl Accounts {
         let host = state.read(cx).host.clone();
         state.update(cx, |s, cx| s.cancel_sign_in(cx));
         if was_enabled {
-            let _ = host.set_folder(false);
+            if let Err(err) = host.set_folder(false) {
+                tracing::warn!(error = %err, "failed to disable folder while forgetting account");
+            }
         }
         host.stop();
         drop(state);
         if let Some(dir) = dir {
+            // Cancel any pending library confirmation targeting the forgotten account.
+            let mut kept = std::collections::VecDeque::with_capacity(self.pending_links.len());
+            while let Some(pending) = self.pending_links.pop_front() {
+                if pending.source == dir {
+                    self.adding_links.remove(&pending.link.list_id.to_lowercase());
+                } else {
+                    kept.push_back(pending);
+                }
+            }
+            self.pending_links = kept;
             // Best effort: what is left is removed at the next start.
-            let _ = std::fs::remove_file(dir.join("token.json"));
-            let _ = bd_ffi::profiles::remove(&dir);
+            let token_path = dir.join("token.json");
+            match std::fs::remove_file(&token_path) {
+                Ok(()) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => {
+                    tracing::warn!(
+                        path = %token_path.display(),
+                        error = %err,
+                        "failed to remove token file while forgetting account"
+                    );
+                }
+            }
+            if let Err(err) = bd_ffi::profiles::remove(&dir) {
+                tracing::warn!(
+                    dir = %dir.display(),
+                    error = %err,
+                    "failed to remove profile directory while forgetting account"
+                );
+            }
         }
         if self.current >= self.list.len() || self.current == index {
             self.current = 0;

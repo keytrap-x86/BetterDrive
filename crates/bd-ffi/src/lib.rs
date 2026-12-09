@@ -27,7 +27,7 @@
 //! - `create_folder` {parent, name}  → created item
 //! - `create_file`   {parent, name, src} → created item (never overwrites)
 //! - `replace`       {id, src, base?}    → new content, if version `base` is still the current one
-//! - `move`          {id, parent, name}  → renames or moves
+//! - `move`          {id, parent, name, base?} → renames or moves
 //! - `delete`        {id}                → deletes (OneDrive recycle bin)
 //! - `refusals`                      → the last 50 refused writes [{when, action, what, code, reason}]
 //! - `clear_refusals`                → empties that journal
@@ -128,8 +128,14 @@ pub struct Bridge {
     data_dir: PathBuf,
     /// Microsoft refused the stored sign-in: the person must sign in again.
     needs_sign_in: AtomicBool,
+    /// Fingerprint of `token.json` when `needs_sign_in` was raised, so sibling
+    /// spaces automatically recover once the shared `token.json` is re-authenticated.
+    failed_token_fp: Mutex<Option<Option<[u8; 32]>>>,
     /// Items received so far by the read of OneDrive in progress; 0 when idle.
     reading: AtomicU64,
+    /// Expected total items for the read in progress (from SharePoint `ItemCount`
+    /// or previous drive count on full resync); 0 when unknown or incremental.
+    reading_total: AtomicU64,
 }
 
 /// The database is open; the account may not be known yet.
@@ -213,6 +219,16 @@ enum Request {
         parent: String,
         name: String,
     },
+    /// Looks up a live child of `parent` by name and verifies whether it matches
+    /// a local item being retried (`.mayAlreadyExist`) by kind, size, and QuickXorHash.
+    #[serde(rename = "match_child")]
+    MatchChild {
+        parent: String,
+        name: String,
+        folder: bool,
+        #[serde(default)]
+        src: Option<PathBuf>,
+    },
     Children {
         parent: String,
         cursor: Option<i64>,
@@ -275,6 +291,8 @@ enum Request {
         id: String,
         parent: String,
         name: String,
+        #[serde(default)]
+        base: Option<String>,
     },
     Delete {
         id: String,
@@ -368,11 +386,35 @@ impl Bridge {
     /// `data_dir` holds `state.db` and `token.json`, as for the command-line tool.
     pub fn open(data_dir: &Path) -> Result<Self, String> {
         let store = Store::open(&data_dir.join("state.db")).map_err(|e| e.to_string())?;
-        let drive = store
+        let mut drive = store
             .list_drives()
             .map_err(|e| e.to_string())?
             .first()
             .map(|d| d.drive_id);
+        let token_path = library::token_path(data_dir);
+        // Auto-heal a SharePoint library whose `state.db` lost its drive row (e.g.
+        // from an interrupted setup or the previous reconnect bug) while its shared
+        // owning account token is still present.
+        if drive.is_none() && token_path.exists() {
+            if let Some(lib) = library::load(data_dir) {
+                if let Ok(account) = store.upsert_account(bd_model::AccountKind::Business, None, &lib.email) {
+                    if let Ok(reattached) = store.upsert_drive(account, &lib.drive_id) {
+                        drive = Some(reattached);
+                        let account_file = data_dir.join(ACCOUNT_FILE);
+                        if !account_file.exists() {
+                            let shown = json!({
+                                "driveId": lib.drive_id,
+                                "name": lib.title,
+                                "email": lib.email,
+                                "driveType": "documentLibrary",
+                                "webUrl": lib.web_url,
+                            });
+                            let _ = write_atomic_file(&account_file, shown.to_string().as_bytes());
+                        }
+                    }
+                }
+            }
+        }
         // Reuse one process-wide Tokio runtime across all accounts and mounts.
         let runtime = shared_runtime()?;
         let inner = match drive {
@@ -386,10 +428,14 @@ impl Bridge {
         bd_activity::open(&profiles::shared_dir(data_dir));
         // Clean up any legacy write-scope file left over from earlier read-only-by-default versions.
         let _ = std::fs::remove_file(data_dir.join(WRITE_SCOPE_FILE));
+        let mut auth = Authenticator::new(token_path);
+        if library::needs_sharepoint_scopes(data_dir) {
+            auth = auth.with_required_scopes(SHAREPOINT_SCOPES);
+        }
         Ok(Self {
             inner: Mutex::new(inner),
             runtime,
-            auth: Arc::new(Authenticator::new(library::token_path(data_dir))),
+            auth: Arc::new(auth),
             graph: Mutex::new(None),
             refresh_provider: Mutex::new(None),
             refusals_path: data_dir.join(REFUSALS_FILE),
@@ -399,8 +445,47 @@ impl Bridge {
             active_consent_cancel: Mutex::new(None),
             data_dir: data_dir.to_owned(),
             needs_sign_in: AtomicBool::new(false),
+            failed_token_fp: Mutex::new(None),
             reading: AtomicU64::new(0),
+            reading_total: AtomicU64::new(0),
         })
+    }
+
+    fn mark_needs_sign_in(&self) {
+        let fp = self.auth.token_fingerprint();
+        if let Ok(mut slot) = self.failed_token_fp.lock() {
+            *slot = Some(fp);
+        }
+        self.needs_sign_in.store(true, Ordering::Relaxed);
+    }
+
+    fn clear_needs_sign_in(&self) {
+        self.needs_sign_in.store(false, Ordering::Relaxed);
+        if let Ok(mut slot) = self.failed_token_fp.lock() {
+            *slot = None;
+        }
+    }
+
+    /// Returns `true` if this bridge's sign-in is still rejected. Automatically
+    /// clears the rejection and evicts any stale cached token once another space
+    /// or process writes fresh credentials to the shared `token.json`.
+    fn needs_sign_in_active(&self) -> bool {
+        if !self.needs_sign_in.load(Ordering::Relaxed) {
+            return false;
+        }
+        let current_fp = self.auth.token_fingerprint();
+        let changed = self
+            .failed_token_fp
+            .lock()
+            .ok()
+            .and_then(|slot| *slot)
+            .is_some_and(|recorded| current_fp.is_some() && current_fp != recorded);
+        if changed {
+            self.auth.evict_cached();
+            self.clear_needs_sign_in();
+            return false;
+        }
+        true
     }
 
     /// The data folder this bridge was opened on.
@@ -447,7 +532,15 @@ impl Bridge {
                 return self.write(write::Op::CreateFile { parent, name, src })
             }
             Request::Replace { id, src, base } => return self.write(write::Op::Replace { id, src, base }),
-            Request::Move { id, parent, name } => return self.write(write::Op::Move { id, parent, name }),
+            Request::Move { id, parent, name, base } => {
+                return self.write(write::Op::Move { id, parent, name, base })
+            }
+            Request::MatchChild {
+                parent,
+                name,
+                folder,
+                src,
+            } => return self.match_child(&parent, &name, folder, src.as_deref()),
             Request::Delete { id, base, recursive } => {
                 return self.write(write::Op::Delete { id, base, recursive })
             }
@@ -502,7 +595,8 @@ impl Bridge {
             Request::Account { cached } => return self.account(cached),
             Request::Progress => {
                 let reading = self.reading.load(std::sync::atomic::Ordering::Relaxed);
-                return Ok(json!({ "reading": reading }));
+                let total = self.reading_total.load(std::sync::atomic::Ordering::Relaxed);
+                return Ok(json!({ "reading": reading, "total": total }));
             }
             Request::LatestRelease { repo } => return self.latest_release(&repo),
             Request::WebUrl { path } => {
@@ -617,7 +711,8 @@ impl Bridge {
             | Request::LibraryDrive { .. }
             | Request::DownloadUpdate { .. }
             | Request::Progress
-            | Request::Account { .. } => {
+            | Request::Account { .. }
+            | Request::MatchChild { .. } => {
                 unreachable!("handled above")
             }
             Request::TopFolders => {
@@ -666,7 +761,7 @@ impl Bridge {
                         flag.store(true, Ordering::Relaxed);
                     }
                 }
-                self.needs_sign_in.store(false, Ordering::Relaxed);
+                self.clear_needs_sign_in();
                 if let Ok(mut cached) = self.graph.lock() {
                     *cached = None;
                 }
@@ -687,8 +782,7 @@ impl Bridge {
                 Ok(Value::Null)
             }
             Request::Status => Ok(json!({
-                "signedIn": self.auth.is_logged_in()
-                    && !self.needs_sign_in.load(Ordering::Relaxed),
+                "signedIn": self.auth.is_logged_in() && !self.needs_sign_in_active(),
                 "ready": matches!(*inner, Inner::Ready { .. }),
             })),
             Request::Root => Ok(item_json(&inner.provider()?.root().map_err(provider_failure)?)),
@@ -788,18 +882,42 @@ impl Bridge {
                     .flatten()
                     .filter(|p| !p.is_empty())
                     .unwrap_or_else(|| item.name.clone());
-                let size = item.size;
+                let remote_row = inner
+                    .provider()?
+                    .store()
+                    .remote_get(inner.drive()?, &id)
+                    .ok()
+                    .flatten();
+                let size = remote_row.as_ref().map_or(item.size, |r| r.size);
+                let expected = bd_graph::DownloadExpectation {
+                    size: Some(size),
+                    quick_xor_hash: remote_row.as_ref().and_then(|r| r.hash.clone()),
+                    if_match: remote_row.as_ref().and_then(|r| r.etag.clone()),
+                };
                 // The download does not touch the database: release the lock during the network call.
                 drop(inner);
+                static FETCH_SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                let serial = FETCH_SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let file_name = dest
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "fetch".to_owned());
+                let tmp = dest.with_file_name(format!(".{file_name}.tmp-{}-{serial}", std::process::id()));
                 let mut graph = self.graph()?;
                 let account = self.data_dir.to_string_lossy().into_owned();
                 let doing = bd_activity::begin(&account, bd_activity::Kind::Download, &rel_path, size);
-                match self.runtime.block_on(graph.download(&id, &dest)) {
-                    Ok(()) => {
+                match self.runtime.block_on(graph.download(&id, &tmp, &expected)) {
+                    Ok(_receipt) => {
+                        if let Err(e) = std::fs::rename(&tmp, &dest) {
+                            let _ = std::fs::remove_file(&tmp);
+                            doing.failed(&e.to_string());
+                            return Err(Failure::new("internal", e));
+                        }
                         doing.done();
                         Ok(json!({ "dest": dest }))
                     }
                     Err(e) => {
+                        let _ = std::fs::remove_file(&tmp);
                         doing.failed(&e.to_string());
                         Err(match e {
                             bd_graph::GraphError::NotFound => Failure::new("not_found", e),
@@ -814,7 +932,7 @@ impl Bridge {
     fn graph_failure(&self, e: bd_graph::GraphError) -> Failure {
         if let bd_graph::GraphError::Auth(auth_err) = &e {
             if auth_err.is_permanent_rejection() {
-                self.needs_sign_in.store(true, Ordering::Relaxed);
+                self.mark_needs_sign_in();
                 return Failure::new("not_signed_in", e);
             }
         }
@@ -830,13 +948,7 @@ impl Bridge {
             return Ok(json!({ "skipped": true, "pages": 0, "upserted": 0, "deleted": 0 }));
         }
         let lock_path = self.data_dir.join("refresh.lock");
-        let lock_file = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&lock_path)
-            .ok();
+        let lock_file = bd_model::private_fs::open_private(&lock_path).ok();
         if let Some(ref f) = lock_file {
             if min_interval.is_some() {
                 // Background / periodic refresh: skip immediately if another refresh is already in flight.
@@ -859,7 +971,7 @@ impl Bridge {
                 return Ok(json!({ "skipped": true, "pages": 0, "upserted": 0, "deleted": 0 }));
             }
         }
-        let _ = std::fs::write(&stamp, b"");
+        let _ = bd_model::private_fs::write_private_atomic(&stamp, b"");
         let mut graph = self.graph()?;
         let (drive, before) = self.ensure_attached(&graph)?;
         // Dedicated WAL connection reused across refreshes so listing/item/anchor calls
@@ -873,36 +985,75 @@ impl Bridge {
             *cached_provider = Some((drive, Provider::new(store, drive)));
         }
         let (_, scan_provider) = cached_provider.as_mut().expect("initialized above");
+        let is_initial_sync = !scan_provider
+            .store()
+            .has_completed_initial_sync(drive)
+            .unwrap_or(false);
+        let base_items = scan_provider
+            .store()
+            .counts(drive)
+            .map(|c| c.files + c.folders)
+            .unwrap_or(0);
+        let mut expected_total = if is_initial_sync {
+            self.runtime
+                .block_on(library::fetch_remote_item_count(&self.data_dir, &self.auth))
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        self.reading_total.store(expected_total, Ordering::Relaxed);
+        if is_initial_sync && base_items > 0 {
+            self.reading.store(base_items, Ordering::Relaxed);
+        }
         let account = self.data_dir.to_string_lossy().into_owned();
-        let mut doing: Option<bd_activity::Doing> = min_interval
-            .is_none()
-            .then(|| bd_activity::begin(&account, bd_activity::Kind::Read, "", 0));
+        let mut doing: Option<bd_activity::Doing> = (min_interval.is_none() || is_initial_sync)
+            .then(|| {
+                let task = bd_activity::begin(&account, bd_activity::Kind::Read, "", expected_total);
+                if is_initial_sync && base_items > 0 {
+                    task.at(base_items);
+                }
+                task
+            });
         let scan = self.runtime.block_on(bd_sync::observe_remote(
             &mut graph,
             scan_provider.store_mut(),
             drive,
             |scan| {
-                let items = scan.upserted + scan.deleted;
-                self.reading.store(items, Ordering::Relaxed);
-                let _ = std::fs::write(&stamp, b"");
-                if items > 0 {
-                    doing
-                        .get_or_insert_with(|| bd_activity::begin(&account, bd_activity::Kind::Read, "", 0))
-                        .at(items);
+                if scan.resynced && expected_total == 0 && base_items > 0 {
+                    expected_total = base_items;
+                    self.reading_total.store(expected_total, Ordering::Relaxed);
+                    if let Some(task) = doing.as_ref() {
+                        task.set_total(expected_total);
+                    }
+                }
+                let page_items = scan.upserted + scan.deleted;
+                let display_items = if is_initial_sync && !scan.resynced {
+                    base_items.saturating_add(page_items)
+                } else {
+                    page_items
+                };
+                self.reading.store(display_items, Ordering::Relaxed);
+                let _ = bd_model::private_fs::write_private_atomic(&stamp, b"");
+                if display_items > 0 {
+                    let task = doing.get_or_insert_with(|| {
+                        bd_activity::begin(&account, bd_activity::Kind::Read, "", expected_total)
+                    });
+                    task.at(display_items);
                 }
             },
         ));
         drop(doing);
         self.reading.store(0, Ordering::Relaxed);
-        let _ = std::fs::write(&stamp, b"");
+        self.reading_total.store(0, Ordering::Relaxed);
+        let _ = bd_model::private_fs::write_private_atomic(&stamp, b"");
         let mut perms_updated = 0usize;
         if let Ok(scan) = &scan {
-            self.needs_sign_in.store(false, Ordering::Relaxed);
+            self.clear_needs_sign_in();
             if library::load(&self.data_dir).is_some() {
                 if min_interval.is_none() {
                     self.auth.clear_scope_cooldowns();
                 }
-                let force_perms = min_interval.is_none() || scan.upserted > 0;
+                let force_perms = min_interval.is_none();
                 perms_updated = self
                     .runtime
                     .block_on(library::sync_permissions(
@@ -928,7 +1079,7 @@ impl Bridge {
         let scan = scan.map_err(|e| {
             if let bd_sync::SyncError::Graph(bd_graph::GraphError::Auth(auth_err)) = &e {
                 if auth_err.is_permanent_rejection() {
-                    self.needs_sign_in.store(true, Ordering::Relaxed);
+                    self.mark_needs_sign_in();
                     return Failure::new("not_signed_in", e);
                 }
             }
@@ -1028,6 +1179,37 @@ impl Bridge {
             .map_err(|_| Failure::new("internal", "poisoned lock"))?;
         inner.adopt_account();
         Ok(inner)
+    }
+
+    fn match_child(&self, parent: &str, name: &str, folder: bool, src: Option<&Path>) -> Reply {
+        prefs::sync(&self.data_dir);
+        let candidate = {
+            let inner = self.locked()?;
+            let mut cache = HashMap::new();
+            let drive = inner.drive()?;
+            let provider = inner.provider()?;
+            let row = provider
+                .store()
+                .remote_child(drive, parent, name)
+                .map_err(internal)?;
+            match row {
+                Some(row) => match provider.item(&row.id).map_err(provider_failure)? {
+                    Some(item) if !self.hidden_cached(&inner, &item.id, &mut cache) => {
+                        Some((row, item_json(&item)))
+                    }
+                    _ => None,
+                },
+                None => None,
+            }
+        };
+        let Some((row, item)) = candidate else {
+            return Ok(Value::Null);
+        };
+        let matches = remote_row_matches_local(&row, folder, src).map_err(internal)?;
+        Ok(json!({
+            "item": item,
+            "matches": matches,
+        }))
     }
 
     fn write(&self, op: write::Op) -> Reply {
@@ -1143,14 +1325,14 @@ impl Bridge {
             }
             if let write::WriteError::Remote(bd_graph::GraphError::Auth(auth_err)) = e {
                 if auth_err.is_permanent_rejection() {
-                    self.needs_sign_in.store(true, Ordering::Relaxed);
+                    self.mark_needs_sign_in();
                 }
             }
             // Ignored files (.DS_Store…) do not deserve an alert.
             if !matches!(e, write::WriteError::Ignored(_)) {
                 let code = write_code(e);
                 self.note_refusal(action, &what, code, &e.to_string());
-                if !matches!(code, "network" | "not_signed_in" | "internal") {
+                if !matches!(code, "network" | "not_signed_in" | "internal" | "local_file_changed") {
                     let account = self.data_dir.to_string_lossy().into_owned();
                     bd_activity::note(
                         &account,
@@ -1247,7 +1429,12 @@ impl Bridge {
 
     fn login_begin(&self, client_id: String, scopes: Option<String>, mode: Option<String>) -> Reply {
         let auth = &self.auth;
-        let requested = scopes.as_deref().unwrap_or(DEFAULT_SCOPES);
+        let default_scopes = if library::needs_sharepoint_scopes(&self.data_dir) {
+            SHAREPOINT_SCOPES
+        } else {
+            DEFAULT_SCOPES
+        };
+        let requested = scopes.as_deref().unwrap_or(default_scopes);
         let force_device = mode.as_deref() == Some("device_code");
         let (flow, reply) = if !force_device {
             match self.runtime.block_on(auth.begin_browser_login(&client_id, requested)) {
@@ -1357,7 +1544,7 @@ impl Bridge {
             bd_auth::AuthError::Cancelled => Failure::new("cancelled", e),
             other => Failure::new("sign_in_failed", other),
         })?;
-        self.needs_sign_in.store(false, Ordering::Relaxed);
+        self.clear_needs_sign_in();
         let graph = self.graph()?;
         // Check existing account before attaching: if re-authenticating an already linked
         // profile, reject if the user signed into a different Microsoft account so state.db
@@ -1379,10 +1566,11 @@ impl Bridge {
             .block_on(graph.drive_info())
             .map_err(|e| self.graph_failure(e))?;
         cache_drive_metadata(&self.data_dir, &info);
+        let lib = library::load(&self.data_dir);
         if let Some(expected) = existing_username {
-            if library::load(&self.data_dir).is_none() && !expected.eq_ignore_ascii_case(&info.owner) {
+            if lib.is_none() && !expected.eq_ignore_ascii_case(&info.owner) {
                 let _ = self.auth.logout();
-                self.needs_sign_in.store(true, Ordering::Relaxed);
+                self.mark_needs_sign_in();
                 return Err(Failure::new(
                     "wrong_account",
                     format!(
@@ -1393,6 +1581,15 @@ impl Bridge {
             }
             return Ok(json!({ "owner": info.owner, "kind": info.kind.as_str() }));
         }
+        let info = match lib {
+            Some(lib) => bd_graph::DriveInfo {
+                id: lib.drive_id,
+                kind: bd_model::AccountKind::Business,
+                owner: lib.email,
+                web_url: if info.web_url.is_empty() { lib.web_url } else { info.web_url },
+            },
+            None => info,
+        };
         let mut inner = self.locked()?;
         let (owner, kind) = attach_info(&mut inner, info)?;
         Ok(json!({ "owner": owner, "kind": kind }))
@@ -1492,9 +1689,10 @@ impl Bridge {
                     .collect()
             })
             .unwrap_or_default();
+        let page = validated_release_page(release["html_url"].as_str());
         Ok(json!({
             "version": release["tag_name"].as_str().unwrap_or_default().trim_start_matches('v'),
-            "page": release["html_url"],
+            "page": page,
             "assets": assets,
         }))
     }
@@ -1523,7 +1721,7 @@ impl Bridge {
         }
 
         let dir = profiles::shared_dir(&self.data_dir).join("updates");
-        std::fs::create_dir_all(&dir).map_err(|e| Failure::new("internal", e))?;
+        bd_model::private_fs::create_private_dir_all(&dir).map_err(|e| Failure::new("internal", e))?;
         let tmp = dir.join(format!(".{name}.tmp-{}", std::process::id()));
 
         let stream_res: Result<String, Failure> = self.runtime.block_on(async {
@@ -1535,9 +1733,9 @@ impl Bridge {
                 .map_err(|e| Failure::new("network", e))?
                 .error_for_status()
                 .map_err(|e| Failure::new("network", e))?;
-            let mut file = tokio::fs::File::create(&tmp)
-                .await
+            let std_file = bd_model::private_fs::open_private_truncate(&tmp)
                 .map_err(|e| Failure::new("internal", e))?;
+            let mut file = tokio::fs::File::from_std(std_file);
             let mut hasher = sha2::Sha256::new();
             let mut total = 0u64;
             while let Some(chunk) = resp.chunk().await.map_err(|e| Failure::new("network", e))? {
@@ -1707,18 +1905,41 @@ fn valid_repo(repo: &str) -> bool {
 }
 
 fn write_atomic_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    static SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let serial = SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let tmp = path.with_extension(format!("tmp-{}-{serial}", std::process::id()));
-    if let Err(e) = std::fs::write(&tmp, bytes) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e);
+    bd_model::private_fs::write_private_atomic(path, bytes)
+}
+
+/// Returns true if `raw` parses as an `https` URL with a non-empty host.
+pub fn is_valid_https_url(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+        return false;
     }
-    if let Err(e) = std::fs::rename(&tmp, path) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e);
+    let Some(rest) = trimmed
+        .get(..8)
+        .filter(|prefix| prefix.eq_ignore_ascii_case("https://"))
+        .map(|_| &trimmed[8..])
+    else {
+        return false;
+    };
+    if rest.is_empty() || rest.starts_with(['/', '\\', '?', '#']) {
+        return false;
     }
-    Ok(())
+    url::Url::parse(trimmed)
+        .ok()
+        .is_some_and(|u| u.scheme() == "https" && u.host_str().is_some_and(|h| !h.is_empty()))
+}
+
+fn validated_release_page(raw: Option<&str>) -> Option<String> {
+    let trimmed = raw?.trim();
+    if !is_valid_https_url(trimmed) {
+        return None;
+    }
+    let parsed = url::Url::parse(trimmed).ok()?;
+    if parsed.scheme() == "https" && parsed.host_str().is_some_and(|h| h.eq_ignore_ascii_case("github.com")) {
+        Some(trimmed.to_owned())
+    } else {
+        None
+    }
 }
 
 /// Is version `candidate` newer than `current`? Compares the numbers of
@@ -1770,15 +1991,10 @@ pub fn append_refusal(journal: &Path, action: &str, what: &str, code: &str, reas
     const MAX_LINES: usize = 200;
     const KEEP_LINES: usize = 50;
     if let Some(parent) = journal.parent() {
-        let _ = std::fs::create_dir_all(parent);
+        let _ = bd_model::private_fs::create_private_dir_all(parent);
     }
     let lock_path = journal.with_extension("jsonl.lock");
-    let _lock = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(&lock_path)
+    let _lock = bd_model::private_fs::open_private(&lock_path)
         .ok()
         .and_then(|f| f.lock().ok().map(|()| f));
     let when = std::time::SystemTime::now()
@@ -1786,7 +2002,7 @@ pub fn append_refusal(journal: &Path, action: &str, what: &str, code: &str, reas
         .map(|d| d.as_secs())
         .unwrap_or(0);
     let line = json!({ "when": when, "action": action, "what": what, "code": code, "reason": reason }).to_string();
-    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(journal) {
+    if let Ok(mut f) = bd_model::private_fs::open_private_append(journal) {
         let _ = writeln!(f, "{line}");
     }
     if let Ok(text) = std::fs::read_to_string(journal) {
@@ -1813,6 +2029,7 @@ pub fn write_code(e: &write::WriteError) -> &'static str {
         W::NotFound(_) => "not_found",
         W::NameTaken => "name_taken",
         W::Changed => "changed",
+        W::LocalFileChanged => "local_file_changed",
         W::NotAFolder(_) | W::Cycle => "bad_request",
         W::NotEmpty => "not_empty",
         W::Ignored(_) => "ignored",
@@ -1867,6 +2084,39 @@ fn tell_remote_changes(account: &str, provider: &Provider, drive: i64, before: i
     for id in &changes.deleted {
         if let Some(path) = path(id).filter(|p| !p.is_empty()) {
             bd_activity::remote(account, &path, true);
+        }
+    }
+}
+
+/// Verifies whether an existing remote child matches a local item being retried
+/// (`.mayAlreadyExist`) by kind, size, and `QuickXorHash`.
+fn remote_row_matches_local(row: &bd_store::RemoteRow, folder: bool, src: Option<&Path>) -> std::io::Result<bool> {
+    if row.is_folder != folder {
+        return Ok(false);
+    }
+    if folder {
+        return Ok(true);
+    }
+    match src {
+        None => {
+            if row.size != 0 {
+                return Ok(false);
+            }
+            Ok(row.hash.as_deref().is_none_or(|h| h == bd_hash::hash_bytes(&[])))
+        }
+        Some(path) => {
+            let local_size = std::fs::metadata(path)?.len();
+            if row.size != local_size {
+                return Ok(false);
+            }
+            if local_size == 0 {
+                return Ok(row.hash.as_deref().is_none_or(|h| h == bd_hash::hash_bytes(&[])));
+            }
+            let Some(remote_hash) = row.hash.as_deref() else {
+                return Ok(false);
+            };
+            let local_hash = bd_hash::hash_file(path)?;
+            Ok(remote_hash == local_hash)
         }
     }
 }
@@ -2262,5 +2512,311 @@ mod tests {
             ask(&b, json!({"op": "fetch", "id": "A", "dest": dest}))["code"],
             "paused"
         );
+    }
+
+    #[test]
+    fn sharepoint_library_requests_sp_scopes_auto_heals_db_and_recovers_on_shared_token_update() {
+        let root = tempfile::tempdir().unwrap();
+        let root_path = root.path();
+        let token_v1 = json!({
+            "client_id": "cid-demo",
+            "refresh_token": "ref-v1",
+            "scopes": SHAREPOINT_SCOPES,
+            "access_token": "acc-v1",
+            "access_expires_at": 4_000_000_000u64,
+        });
+        std::fs::write(root_path.join("token.json"), token_v1.to_string()).unwrap();
+
+        let lib = library::Library {
+            drive_id: "b!sp-drive".into(),
+            list_id: "99999999-8888-7777-6666-555555555555".into(),
+            title: "Codex Cloud - Documents".into(),
+            web_url: "https://contoso.sharepoint.com/sites/codex".into(),
+            email: "eball@codextime.com".into(),
+            account_profile: None,
+        };
+        let lib_dir = library::create(root_path, root_path, &lib).unwrap();
+
+        // Both the SharePoint library and its owning account request SHAREPOINT_SCOPES on login_begin.
+        let parent_bridge = Bridge::open(root_path).unwrap();
+        let lib_bridge = Bridge::open(&lib_dir).unwrap();
+        for b in [&parent_bridge, &lib_bridge] {
+            let begin = ask(b, json!({"op": "login_begin", "client_id": "cid-demo"}))["ok"].clone();
+            let uri = begin["uri"].as_str().unwrap();
+            assert!(uri.contains("Sites.ReadWrite.All"), "{uri}");
+            assert!(uri.contains("Files.ReadWrite.All"), "{uri}");
+            let _ = ask(b, json!({"op": "login_cancel"}));
+        }
+
+        // Simulate a library whose state.db & account.json were wiped by the old duplicate-account sign_out bug.
+        assert_eq!(ask(&lib_bridge, json!({"op": "sign_out"}))["ok"], Value::Null);
+        assert_eq!(ask(&lib_bridge, json!({"op": "status"}))["ok"]["ready"], false);
+        drop(lib_bridge);
+
+        // Reopening Bridge auto-heals the library's state.db and account.json from library.json.
+        let healed = Bridge::open(&lib_dir).unwrap();
+        assert_eq!(
+            ask(&healed, json!({"op": "status"}))["ok"],
+            json!({"signedIn": true, "ready": true})
+        );
+        assert!(lib_dir.join(ACCOUNT_FILE).exists());
+
+        // When needs_sign_in is raised on the library, updating the shared token.json on disk
+        // (as when the user re-authenticates the owning OneDrive account) automatically recovers it.
+        healed.mark_needs_sign_in();
+        assert_eq!(ask(&healed, json!({"op": "status"}))["ok"]["signedIn"], false);
+
+        let token_v2 = json!({
+            "client_id": "cid-demo",
+            "refresh_token": "ref-v2",
+            "scopes": SHAREPOINT_SCOPES,
+            "access_token": "acc-v2",
+            "access_expires_at": 4_000_000_000u64,
+        });
+        std::fs::write(root_path.join("token.json"), token_v2.to_string()).unwrap();
+        assert_eq!(ask(&healed, json!({"op": "status"}))["ok"]["signedIn"], true);
+    }
+
+    #[test]
+    fn match_child_verifies_kind_size_and_quick_xor_hash() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(&dir.path().join("state.db")).unwrap();
+        let acc = store
+            .upsert_account(AccountKind::Personal, None, "test@example.invalid")
+            .unwrap();
+        let drive = store.upsert_drive(acc, "d").unwrap();
+        let hello_hash = bd_hash::hash_bytes(b"hello world");
+        let empty_hash = bd_hash::hash_bytes(&[]);
+        store
+            .apply_delta_page(
+                drive,
+                &[
+                    item("R", None, "root", true),
+                    item("D", Some("R"), "Docs", true),
+                    RemoteChange::Upsert(RemoteItem {
+                        id: "F1".into(),
+                        parent_id: Some("D".into()),
+                        name: "note.txt".into(),
+                        is_folder: false,
+                        size: 11,
+                        etag: Some("e-F1".into()),
+                        ctag: None,
+                        quick_xor_hash: Some(hello_hash),
+                        modified: None,
+                        package: false,
+                        shared: false,
+                        checked_out_by: None,
+                    }),
+                    RemoteChange::Upsert(RemoteItem {
+                        id: "F0".into(),
+                        parent_id: Some("D".into()),
+                        name: "empty.txt".into(),
+                        is_folder: false,
+                        size: 0,
+                        etag: Some("e-F0".into()),
+                        ctag: None,
+                        quick_xor_hash: Some(empty_hash),
+                        modified: None,
+                        package: false,
+                        shared: false,
+                        checked_out_by: None,
+                    }),
+                    RemoteChange::Upsert(RemoteItem {
+                        id: "FNOHASH".into(),
+                        parent_id: Some("D".into()),
+                        name: "nohash.txt".into(),
+                        is_folder: false,
+                        size: 5,
+                        etag: Some("e-FNH".into()),
+                        ctag: None,
+                        quick_xor_hash: None,
+                        modified: None,
+                        package: false,
+                        shared: false,
+                        checked_out_by: None,
+                    }),
+                ],
+                None,
+                Some("fin"),
+            )
+            .unwrap();
+
+        let b = Bridge::open(dir.path()).unwrap();
+
+        let same_file = dir.path().join("same.txt");
+        std::fs::write(&same_file, b"hello world").unwrap();
+        let diff_content = dir.path().join("diff.txt");
+        std::fs::write(&diff_content, b"HELLO WORLD").unwrap();
+        let diff_size = dir.path().join("short.txt");
+        std::fs::write(&diff_size, b"hi").unwrap();
+        let zero_file = dir.path().join("zero.txt");
+        std::fs::write(&zero_file, b"").unwrap();
+        let five_bytes = dir.path().join("five.txt");
+        std::fs::write(&five_bytes, b"12345").unwrap();
+
+        // Missing child returns null so caller proceeds to create.
+        assert!(ask(
+            &b,
+            json!({"op": "match_child", "parent": "D", "name": "missing.txt", "folder": false, "src": same_file})
+        )["ok"]
+            .is_null());
+
+        // Matching file (kind, size, QuickXorHash) -> matches: true (case-insensitive name).
+        let res = ask(
+            &b,
+            json!({"op": "match_child", "parent": "D", "name": "NOTE.TXT", "folder": false, "src": same_file}),
+        );
+        assert_eq!(res["ok"]["matches"], true);
+        assert_eq!(res["ok"]["item"]["id"], "F1");
+
+        // Same size but different content hash -> matches: false (collision).
+        let res = ask(
+            &b,
+            json!({"op": "match_child", "parent": "D", "name": "note.txt", "folder": false, "src": diff_content}),
+        );
+        assert_eq!(res["ok"]["matches"], false);
+        assert_eq!(res["ok"]["item"]["id"], "F1");
+
+        // Different size -> matches: false (collision).
+        let res = ask(
+            &b,
+            json!({"op": "match_child", "parent": "D", "name": "note.txt", "folder": false, "src": diff_size}),
+        );
+        assert_eq!(res["ok"]["matches"], false);
+
+        // Kind mismatch (local folder vs remote file, local file vs remote folder) -> matches: false.
+        let res = ask(
+            &b,
+            json!({"op": "match_child", "parent": "D", "name": "note.txt", "folder": true}),
+        );
+        assert_eq!(res["ok"]["matches"], false);
+        let res = ask(
+            &b,
+            json!({"op": "match_child", "parent": "R", "name": "Docs", "folder": false, "src": same_file}),
+        );
+        assert_eq!(res["ok"]["matches"], false);
+
+        // Matching folder -> matches: true.
+        let res = ask(
+            &b,
+            json!({"op": "match_child", "parent": "R", "name": "Docs", "folder": true}),
+        );
+        assert_eq!(res["ok"]["matches"], true);
+        assert_eq!(res["ok"]["item"]["id"], "D");
+
+        // Zero-byte retry with src omitted matches 0-byte remote file, collides with non-empty remote file.
+        let res = ask(
+            &b,
+            json!({"op": "match_child", "parent": "D", "name": "empty.txt", "folder": false}),
+        );
+        assert_eq!(res["ok"]["matches"], true);
+        let res = ask(
+            &b,
+            json!({"op": "match_child", "parent": "D", "name": "empty.txt", "folder": false, "src": zero_file}),
+        );
+        assert_eq!(res["ok"]["matches"], true);
+        let res = ask(
+            &b,
+            json!({"op": "match_child", "parent": "D", "name": "note.txt", "folder": false}),
+        );
+        assert_eq!(res["ok"]["matches"], false);
+
+        // Non-empty remote file without a stored QuickXorHash cannot be verified -> matches: false.
+        let res = ask(
+            &b,
+            json!({"op": "match_child", "parent": "D", "name": "nohash.txt", "folder": false, "src": five_bytes}),
+        );
+        assert_eq!(res["ok"]["matches"], false);
+
+        // Request::Move parses optional base and rejects stale base before hitting the network.
+        let res = ask(
+            &b,
+            json!({"op": "move", "id": "F1", "parent": "D", "name": "renamed.txt", "base": "stale"}),
+        );
+        assert_eq!(res["code"], "changed");
+    }
+
+
+    #[test]
+    fn validated_release_page_enforces_https_github_host() {
+        assert_eq!(
+            validated_release_page(Some("https://github.com/keytrap-x86/BetterDrive/releases/tag/v1.0.0")).as_deref(),
+            Some("https://github.com/keytrap-x86/BetterDrive/releases/tag/v1.0.0")
+        );
+        for bad in [
+            None,
+            Some(""),
+            Some("file:///tmp/canary.txt"),
+            Some("javascript:alert(1)"),
+            Some("JavaScript:alert(1)"),
+            Some("http://github.com/keytrap-x86/BetterDrive/releases/tag/v1.0.0"),
+            Some("HTTP://github.com/keytrap-x86/BetterDrive/releases/tag/v1.0.0"),
+            Some("https://evil.example/keytrap-x86/BetterDrive"),
+            Some("https://github.com.evil.example/releases"),
+            Some("https://"),
+        ] {
+            assert_eq!(validated_release_page(bad), None, "expected {bad:?} to be rejected");
+        }
+    }
+
+    #[test]
+    fn is_valid_https_url_rejects_unsafe_and_hostless_urls() {
+        assert!(is_valid_https_url("https://onedrive.live.com/?v=managestorage"));
+        assert!(is_valid_https_url("https://contoso.sharepoint.com/sites/Team"));
+        for bad in [
+            "",
+            "file:///tmp/canary.txt",
+            "FILE:///tmp/canary.txt",
+            "javascript:alert(1)",
+            "JavaScript:alert(1)",
+            "http://example.com",
+            "HTTP://example.com",
+            "https://",
+            "https:///path",
+        ] {
+            assert!(!is_valid_https_url(bad), "expected {bad:?} to be rejected");
+        }
+    }
+
+
+    #[test]
+    fn library_drive_rejects_untrusted_hosts_before_scope_escalation() {
+        let dir = tempfile::tempdir().unwrap();
+        // Seed a signed-in token with only least-privilege OneDrive scopes (no SharePoint scopes).
+        let token = json!({
+            "client_id": "cid-demo",
+            "refresh_token": "ref-basic",
+            "scopes": "Files.ReadWrite User.Read offline_access",
+            "access_token": "acc-basic",
+            "access_expires_at": 4_000_000_000u64,
+        });
+        let token_path = dir.path().join("token.json");
+        std::fs::write(&token_path, token.to_string()).unwrap();
+
+        let bridge = Bridge::open(dir.path()).unwrap();
+
+        let untrusted_link = "odopen://sync/?webUrl=https%3A%2F%2Funtrusted.example&siteId=%7B11111111-2222-3333-4444-555555555555%7D&webId=%7Baaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee%7D&listId=%7B99999999-8888-7777-6666-555555555555%7D&webTitle=Test&listTitle=Docs";
+        assert!(library::parse(untrusted_link).is_none());
+        let reply = ask(&bridge, json!({ "op": "library_drive", "link": untrusted_link }));
+        assert_eq!(reply["code"], "bad_request");
+
+        for bad_web_url in [
+            "https%3A%2F%2Fevilsharepoint.com%2Fsites%2Fteam",
+            "https%3A%2F%2Fattacker-sharepoint.com%2Fsites%2Fteam",
+            "https%3A%2F%2Fsharepoint.com%2Fsites%2Fteam",
+            "https%3A%2F%2F127.0.0.1%2Fsites%2Fteam",
+            "https%3A%2F%2Fuser%40contoso.sharepoint.com%2Fsites%2Fteam",
+        ] {
+            let link = format!(
+                "odopen://sync/?webUrl={bad_web_url}&siteId=%7B11111111-2222-3333-4444-555555555555%7D&webId=%7Baaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee%7D&listId=%7B99999999-8888-7777-6666-555555555555%7D&webTitle=Test&listTitle=Docs"
+            );
+            assert!(library::parse(&link).is_none(), "expected rejected link: {bad_web_url}");
+            let reply = ask(&bridge, json!({ "op": "library_drive", "link": link }));
+            assert_eq!(reply["code"], "bad_request", "expected bad_request for {bad_web_url}");
+        }
+
+        // Token on disk must remain untouched (no scope upgrade attempted).
+        let after: Value = serde_json::from_str(&std::fs::read_to_string(&token_path).unwrap()).unwrap();
+        assert_eq!(after["scopes"], "Files.ReadWrite User.Read offline_access");
     }
 }
