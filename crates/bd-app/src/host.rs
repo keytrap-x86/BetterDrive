@@ -130,6 +130,7 @@ pub struct DetectedDrive {
     pub email: Option<String>,
     pub tenant_id: Option<String>,
     pub cid: Option<String>,
+    pub drive_id: Option<String>,
     pub web_url: Option<String>,
     pub folder: PathBuf,
     pub sync_root_id: Option<String>,
