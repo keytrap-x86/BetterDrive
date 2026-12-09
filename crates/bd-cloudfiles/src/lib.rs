@@ -17,6 +17,11 @@ pub use bd_adapter_core::{
     Source, CHUNK, SETTLE,
 };
 
+/// Joins `entry.name` onto `dir` only if `entry.name` is a single safe path component.
+pub fn safe_entry_path(dir: &std::path::Path, entry: &Entry) -> Option<std::path::PathBuf> {
+    bd_model::names::is_safe_filename(&entry.name).then(|| dir.join(&entry.name))
+}
+
 /// What a placeholder remembers of its item: identifier, version, and compact
 /// metadata flags (`s` = shared, `r` = read-only, `l` = locked).
 pub fn mark(entry: &Entry) -> Vec<u8> {
@@ -117,12 +122,14 @@ mod tests {
             size: 1,
             modified: None,
             version: "v2".into(),
+            hash: None,
             shared: false,
             read_only: false,
             locked: false,
             can_add: true,
             can_edit: true,
             can_delete: true,
+            writable: None,
         };
         assert_eq!(read_mark(&mark(&entry)), Some(("A!1", "v2")));
         assert!(!read_mark_shared(&mark(&entry)));
@@ -142,5 +149,34 @@ mod tests {
         assert!(read_mark_shared(b"A!1\nv2\n1"));
         assert_eq!(read_mark(b"old-style"), Some(("old-style", "")));
         assert_eq!(read_mark(&[0xff]), None);
+    }
+
+    #[test]
+    fn safe_entry_path_rejects_traversal_and_accepts_safe_names() {
+        let dir = std::path::Path::new("/sync/root");
+        let make_entry = |name: &str| Entry {
+            id: "id-1".into(),
+            name: name.into(),
+            is_folder: false,
+            size: 10,
+            modified: None,
+            version: "v1".into(),
+            hash: None,
+            shared: false,
+            read_only: false,
+            locked: false,
+            writable: Some(true),
+            can_add: true,
+            can_edit: true,
+            can_delete: true,
+        };
+
+        for bad in ["", ".", "..", "../../canary.txt", "..\\canary.txt", "C:canary.txt", "a/b", "a\\b", "x\0y"] {
+            assert_eq!(safe_entry_path(dir, &make_entry(bad)), None, "expected None for {bad:?}");
+        }
+        assert_eq!(
+            safe_entry_path(dir, &make_entry("report.docx")),
+            Some(dir.join("report.docx"))
+        );
     }
 }

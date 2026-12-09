@@ -46,10 +46,10 @@ impl MountedHost {
     }
 
     pub(crate) fn primary_default() -> Result<Self, String> {
-        let data_dir = dirs::data_local_dir()
-            .ok_or_else(|| t!("error.no_data_dir").into_owned())?
-            .join("BetterDrive");
-        std::fs::create_dir_all(&data_dir).map_err(|e| e.to_string())?;
+        let base = dirs::data_local_dir().ok_or_else(|| t!("error.no_data_dir").into_owned())?;
+        std::fs::create_dir_all(&base).map_err(|e| e.to_string())?;
+        let data_dir = base.join("BetterDrive");
+        bd_model::private_fs::create_private_dir_all(&data_dir).map_err(|e| e.to_string())?;
         Self::new(data_dir, true)
     }
 

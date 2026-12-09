@@ -154,8 +154,11 @@ pub fn set_folder_place(
             return Err(NameError::Taken);
         }
     }
-    std::fs::write(data_dir.join(FOLDER_PLACE_FILE), place.to_string_lossy().as_bytes())
-        .map_err(|_| NameError::Invalid)?;
+    bd_model::private_fs::write_private_atomic(
+        &data_dir.join(FOLDER_PLACE_FILE),
+        place.to_string_lossy().as_bytes(),
+    )
+    .map_err(|_| NameError::Invalid)?;
     // Remove the former folder only AFTER validating and persisting the new place (and only if empty).
     if wanted != former {
         let _ = std::fs::remove_dir(&former);
@@ -214,7 +217,8 @@ pub fn rename_folder(
     if taken {
         return Err(NameError::Taken);
     }
-    std::fs::write(data_dir.join(FOLDER_NAME_FILE), &name).map_err(|_| NameError::Invalid)?;
+    bd_model::private_fs::write_private_atomic(&data_dir.join(FOLDER_NAME_FILE), name.as_bytes())
+        .map_err(|_| NameError::Invalid)?;
     // Remove the former empty folder only AFTER validation and write succeed.
     if wanted != former {
         let _ = std::fs::remove_dir(&former);
@@ -265,9 +269,13 @@ pub fn adopt_existing_folder(
     if taken {
         return Err(NameError::Taken);
     }
-    std::fs::write(data_dir.join(FOLDER_PLACE_FILE), parent.to_string_lossy().as_bytes())
+    bd_model::private_fs::write_private_atomic(
+        &data_dir.join(FOLDER_PLACE_FILE),
+        parent.to_string_lossy().as_bytes(),
+    )
+    .map_err(|_| NameError::Invalid)?;
+    bd_model::private_fs::write_private_atomic(&data_dir.join(FOLDER_NAME_FILE), raw_name.as_bytes())
         .map_err(|_| NameError::Invalid)?;
-    std::fs::write(data_dir.join(FOLDER_NAME_FILE), raw_name).map_err(|_| NameError::Invalid)?;
     Ok(parent.join(raw_name))
 }
 

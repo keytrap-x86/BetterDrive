@@ -117,8 +117,10 @@ pub fn all(root: &Path) -> Vec<PathBuf> {
 /// Makes the data folder of one more account.
 pub fn add(root: &Path) -> std::io::Result<PathBuf> {
     let next = all(root).iter().map(|dir| number(dir)).max().unwrap_or(1) + 1;
-    let dir = root.join(ACCOUNTS_DIR).join(next.to_string());
-    std::fs::create_dir_all(&dir)?;
+    let accounts = root.join(ACCOUNTS_DIR);
+    bd_model::private_fs::create_private_dir_all(&accounts)?;
+    let dir = accounts.join(next.to_string());
+    bd_model::private_fs::create_private_dir_all(&dir)?;
     Ok(dir)
 }
 
@@ -193,5 +195,25 @@ mod tests {
         assert_eq!(default_domain_display_name("onedrive-2"), "OneDrive 2");
         assert_eq!(default_domain_display_name("onedrive-10"), "OneDrive 10");
         assert_eq!(default_domain_display_name("other"), "OneDrive");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn added_profile_dirs_are_0700_without_touching_parent() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let parent = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(parent.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        let data_dir = parent.path().join("BetterDrive");
+        bd_model::private_fs::create_private_dir_all(&data_dir).unwrap();
+
+        let second = add(&data_dir).unwrap();
+        let accounts_dir = data_dir.join(ACCOUNTS_DIR);
+
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(parent.path()), 0o755, "parent dir above data_dir must not be modified");
+        assert_eq!(mode(&data_dir) & 0o077, 0);
+        assert_eq!(mode(&accounts_dir) & 0o077, 0);
+        assert_eq!(mode(&second) & 0o077, 0);
     }
 }
