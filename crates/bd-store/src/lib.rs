@@ -16,7 +16,7 @@ pub enum StoreError {
 
 pub type Result<T> = std::result::Result<T, StoreError>;
 
-const SCHEMA_VERSION: i64 = 10;
+const SCHEMA_VERSION: i64 = 11;
 
 mod trees;
 pub use trees::{clean_name, LocalRow, RemoteRow, SyncedRow};
@@ -114,7 +114,7 @@ impl Store {
         conn.pragma_update(None, "cache_size", -1024)?;
         let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         // Migrations in order: a database at version N gets steps N.. .
-        let steps: [&str; 10] = [
+        let steps: [&str; 11] = [
             SCHEMA_V1,
             trees::SCHEMA_V2,
             trees::SCHEMA_V3,
@@ -125,6 +125,7 @@ impl Store {
             trees::SCHEMA_V8,
             trees::SCHEMA_V9,
             trees::SCHEMA_V10,
+            trees::SCHEMA_V11,
         ];
         if !(0..=SCHEMA_VERSION).contains(&version) {
             return Err(StoreError::SchemaTooNew(version));
@@ -463,7 +464,7 @@ impl Store {
                         "SELECT local_id FROM items
                          WHERE drive_id = ?1 AND remote_deleted = 0
                            AND remote_epoch < ?2 AND remote_parent_id IS NOT NULL
-                         ORDER BY local_id LIMIT ?3",
+                         ORDER BY remote_epoch, local_id LIMIT ?3",
                     )?;
                     let rows = sel.query_map(params![drive_id, epoch, CHUNK], |r| r.get(0))?;
                     rows.collect::<rusqlite::Result<_>>()?
@@ -1000,5 +1001,203 @@ mod tests {
         assert!(!doc_checked_in.perms.can_delete());
         assert!(doc_checked_in.perms.can_edit());
         assert!(doc_checked_in.checked_out_by.is_none());
+    }
+
+    #[test]
+    fn sweep_query_uses_stale_epoch_index_without_temp_btree() {
+        let s = Store::open_in_memory().unwrap();
+        let d = drive(&s);
+        let mut stmt = s
+            .conn
+            .prepare(
+                "EXPLAIN QUERY PLAN
+                 SELECT local_id FROM items
+                 WHERE drive_id = ?1 AND remote_deleted = 0
+                   AND remote_epoch < ?2 AND remote_parent_id IS NOT NULL
+                 ORDER BY remote_epoch, local_id LIMIT ?3",
+            )
+            .unwrap();
+        let plan: Vec<String> = stmt
+            .query_map(params![d, 2_i64, 2000_i64], |r| r.get::<_, String>(3))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        let joined = plan.join(" | ");
+        assert!(
+            joined.contains("items_stale_epoch"),
+            "expected items_stale_epoch in query plan, got: {joined}"
+        );
+        assert!(
+            !joined.contains("USE TEMP B-TREE FOR ORDER BY"),
+            "unexpected temp B-tree sort in query plan: {joined}"
+        );
+    }
+
+    #[test]
+    fn sweep_stale_epoch_chunked_handles_multiple_chunks_and_epochs() {
+        let mut s = Store::open_in_memory().unwrap();
+        let d = drive(&s);
+
+        // Epoch 1: root + 1,200 stale items + 5 items to delete early.
+        let mut epoch1 = Vec::with_capacity(1206);
+        epoch1.push(item("root", None, "root", true));
+        for i in 0..1200 {
+            epoch1.push(item(&format!("ep1_{i}"), Some("root"), &format!("ep1_{i}.txt"), false));
+        }
+        for i in 0..5 {
+            epoch1.push(item(&format!("del_{i}"), Some("root"), &format!("del_{i}.txt"), false));
+        }
+        s.apply_delta_page(d, &epoch1, None, Some("d1")).unwrap();
+
+        // Mark 5 rows already deleted before the stale-epoch sweep.
+        let deletions: Vec<RemoteChange> = (0..5).map(|i| RemoteChange::Deleted { id: format!("del_{i}") }).collect();
+        s.apply_delta_page(d, &deletions, None, Some("d1_del")).unwrap();
+        let already_deleted_seqs: Vec<i64> = (0..5)
+            .map(|i| {
+                s.conn
+                    .query_row(
+                        "SELECT change_seq FROM items WHERE drive_id = ?1 AND remote_id = ?2",
+                        params![d, format!("del_{i}")],
+                        |r| r.get(0),
+                    )
+                    .unwrap()
+            })
+            .collect();
+
+        // Insert 1,300 more stale items at epoch 2 and 10 live items at epoch 3, leaving
+        // root at epoch 1 and setting active_epoch = 3 to simulate a completed full enumeration.
+        s.conn
+            .execute("UPDATE drives SET remote_epoch = 3, active_epoch = 3 WHERE drive_id = ?1", [d])
+            .unwrap();
+        s.immediate_tx(|conn| {
+            let mut ins = conn.prepare(
+                "INSERT INTO items (drive_id, remote_id, remote_parent_id, name, is_folder, remote_deleted, dirty, remote_epoch)
+                 VALUES (?1, ?2, 'root', ?3, 0, 0, 0, ?4)",
+            )?;
+            for i in 0..1300 {
+                ins.execute(params![d, format!("ep2_{i}"), format!("ep2_{i}.txt"), 2_i64])?;
+            }
+            for i in 0..10 {
+                ins.execute(params![d, format!("ep3_{i}"), format!("ep3_{i}.txt"), 3_i64])?;
+            }
+            Ok(())
+        })
+        .unwrap();
+
+        let seq_before = s.change_anchor(d).unwrap();
+        let deleted = s.sweep_stale_epoch_chunked(d, 3).unwrap();
+        assert_eq!(deleted, 2500);
+
+        // Root row (remote_parent_id IS NULL) must be preserved even though its remote_epoch < 3.
+        let root_row = s.remote_get(d, "root").unwrap().unwrap();
+        assert!(!root_row.deleted);
+
+        // Current-epoch items remain live; all 2,500 stale items are deleted.
+        assert_eq!(s.counts(d).unwrap().files, 10);
+        assert_eq!(s.counts(d).unwrap().folders, 1);
+
+        // Already-deleted rows were untouched.
+        for (i, prev_seq) in already_deleted_seqs.iter().enumerate() {
+            let cur_seq: i64 = s
+                .conn
+                .query_row(
+                    "SELECT change_seq FROM items WHERE drive_id = ?1 AND remote_id = ?2",
+                    params![d, format!("del_{i}")],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(cur_seq, *prev_seq);
+        }
+
+        // active_epoch must be cleared to NULL after sweep completes.
+        let active_epoch: Option<i64> = s
+            .conn
+            .query_row("SELECT active_epoch FROM drives WHERE drive_id = ?1", [d], |r| r.get(0))
+            .unwrap();
+        assert_eq!(active_epoch, None);
+
+        // Swept items must have 2,500 unique, strictly monotonic change_seq values,
+        // with epoch 1 rows swept before epoch 2 rows.
+        let mut stmt = s
+            .conn
+            .prepare(
+                "SELECT remote_epoch, change_seq FROM items
+                 WHERE drive_id = ?1 AND change_seq > ?2
+                 ORDER BY change_seq",
+            )
+            .unwrap();
+        let swept: Vec<(i64, i64)> = stmt
+            .query_map(params![d, seq_before], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(swept.len(), 2500);
+        assert_eq!(s.change_anchor(d).unwrap(), seq_before + 2500);
+
+        let mut prev_seq = seq_before;
+        let mut max_ep = 0_i64;
+        for (ep, seq) in swept {
+            assert_eq!(seq, prev_seq + 1);
+            assert!(ep >= max_ep, "expected oldest epoch first, saw {ep} after {max_ep}");
+            prev_seq = seq;
+            max_ep = ep;
+        }
+    }
+
+    #[test]
+    fn schema_v10_upgrades_to_v11_preserving_delta_link() {
+        let conn = Connection::open_in_memory().unwrap();
+        let v10_steps: [&str; 10] = [
+            SCHEMA_V1,
+            trees::SCHEMA_V2,
+            trees::SCHEMA_V3,
+            trees::SCHEMA_V4,
+            trees::SCHEMA_V5,
+            trees::SCHEMA_V6,
+            trees::SCHEMA_V7,
+            trees::SCHEMA_V8,
+            trees::SCHEMA_V9,
+            trees::SCHEMA_V10,
+        ];
+        conn.execute_batch(&format!("{}\nPRAGMA user_version = 10;", v10_steps.join("\n")))
+            .unwrap();
+        conn.execute(
+            "INSERT INTO accounts (kind, username) VALUES ('personal', 'upgrade@example.com')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO drives (account_id, remote_id, delta_link, resume_link)
+             VALUES (1, 'drive-upgrade', 'https://graph.microsoft.com/delta-keep', NULL)",
+            [],
+        )
+        .unwrap();
+
+        let store = Store::init(conn).unwrap();
+        let version: i64 = store.conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
+
+        let index_exists: bool = store
+            .conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'items_stale_epoch')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(index_exists, "items_stale_epoch index should exist after upgrade");
+
+        assert_eq!(
+            store.next_delta_request(1).unwrap().as_deref(),
+            Some("https://graph.microsoft.com/delta-keep")
+        );
+
+        // Databases newer than SCHEMA_VERSION must still fail with StoreError::SchemaTooNew.
+        let future_conn = Connection::open_in_memory().unwrap();
+        future_conn
+            .execute_batch(&format!("PRAGMA user_version = {};", SCHEMA_VERSION + 1))
+            .unwrap();
+        let err = Store::init(future_conn).err().unwrap();
+        assert!(matches!(err, StoreError::SchemaTooNew(v) if v == SCHEMA_VERSION + 1));
     }
 }
