@@ -224,14 +224,9 @@ fn lock_file_path(cache_path: &Path) -> PathBuf {
 fn lock_token_file(cache_path: &Path) -> std::io::Result<std::fs::File> {
     let path = lock_file_path(cache_path);
     if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
+        bd_model::private_fs::create_private_dir_all(dir)?;
     }
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(&path)?;
+    let file = bd_model::private_fs::open_private(&path)?;
     file.lock()?;
     Ok(file)
 }
@@ -1035,44 +1030,9 @@ impl Authenticator {
 /// Writes a file readable by the current user only, atomically.
 fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
+        bd_model::private_fs::create_private_dir_all(dir)?;
     }
-    // Unique name: several threads or processes (the app and the system extension)
-    // can renew the token at the same moment without clobbering each other.
-    static SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let serial = SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let tmp = path.with_extension(format!("tmp-{}-{serial}", std::process::id()));
-    let write_res = (|| -> std::io::Result<()> {
-        let mut opts = std::fs::OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        use std::io::Write;
-        let mut f = opts.open(&tmp)?;
-        f.write_all(bytes)?;
-        f.sync_all()?;
-        Ok(())
-    })();
-    if let Err(e) = write_res {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e);
-    }
-    for attempt in 0..5 {
-        match std::fs::rename(&tmp, path) {
-            Ok(()) => return Ok(()),
-            Err(e) if attempt < 4 && is_transient_win_io(&e) => {
-                std::thread::sleep(Duration::from_millis(20));
-            }
-            Err(e) => {
-                let _ = std::fs::remove_file(&tmp);
-                return Err(e);
-            }
-        }
-    }
-    Ok(())
+    bd_model::private_fs::write_private_atomic_synced(path, bytes)
 }
 
 #[async_trait]
@@ -1099,21 +1059,75 @@ impl TokenSource for Authenticator {
         // Clear the shared on-disk access token if it matches the rejected one so the
         // next refresh call hits `/token` instead of re-reading the revoked token.
         let path = self.cache_path.clone();
-        let _ = tokio::task::spawn_blocking(move || {
-            let Ok(_lock) = lock_token_file(&path) else { return };
-            let Ok(bytes) = std::fs::read(&path) else { return };
-            let Ok(mut stored) = serde_json::from_slice::<StoredToken>(&bytes) else { return };
+        let join_path = self.cache_path.clone();
+        if let Err(err) = tokio::task::spawn_blocking(move || {
+            let _lock = match lock_token_file(&path) {
+                Ok(lock) => lock,
+                Err(err) => {
+                    tracing::warn!(
+                        path = %path.display(),
+                        error = %err,
+                        "failed to lock token file during invalidation"
+                    );
+                    return;
+                }
+            };
+            let bytes = match std::fs::read(&path) {
+                Ok(bytes) => bytes,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => return,
+                Err(err) => {
+                    tracing::warn!(
+                        path = %path.display(),
+                        error = %err,
+                        "failed to read token file during invalidation"
+                    );
+                    return;
+                }
+            };
+            let mut stored = match serde_json::from_slice::<StoredToken>(&bytes) {
+                Ok(stored) => stored,
+                Err(err) => {
+                    tracing::warn!(
+                        path = %path.display(),
+                        error = %err,
+                        "failed to parse token file during invalidation"
+                    );
+                    return;
+                }
+            };
             if let Some(ref rejected) = evicted {
                 if stored.access_token.as_deref() == Some(rejected.as_str()) {
                     stored.access_token = None;
                     stored.access_expires_at = None;
-                    if let Ok(encoded) = serde_json::to_vec(&stored) {
-                        let _ = write_private(&path, &encoded);
+                    match serde_json::to_vec(&stored) {
+                        Ok(encoded) => {
+                            if let Err(err) = write_private(&path, &encoded) {
+                                tracing::warn!(
+                                    path = %path.display(),
+                                    error = %err,
+                                    "failed to write token file during invalidation"
+                                );
+                            }
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                path = %path.display(),
+                                error = %err,
+                                "failed to serialize token file during invalidation"
+                            );
+                        }
                     }
                 }
             }
         })
-        .await;
+        .await
+        {
+            tracing::warn!(
+                path = %join_path.display(),
+                error = %err,
+                "token invalidation task failed"
+            );
+        }
     }
 }
 
@@ -1343,16 +1357,49 @@ fn callback_html(title: &str, message: &str, ok: bool) -> String {
          color:#fff;background:{accent}}}\
          h1{{margin:0 0 8px;font-size:19px;font-weight:600}}\
          .msg{{margin:0;font-size:14px;line-height:1.5;color:#4b5563}}\
-         </style></head><body><div class=\"card\">\
-         <div class=\"badge\">{symbol}</div>\
+         </style></head><body><main class=\"card\">\
+         <div class=\"badge\" aria-hidden=\"true\">{symbol}</div>\
          <h1>{title}</h1><p class=\"msg\">{message}</p>\
-         </div></body></html>"
+         </main></body></html>"
     )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn callback_html_uses_main_landmark_and_hides_decorative_badge() {
+        let ok_html = callback_html("Signed in", "You can close this tab.", true);
+        assert!(ok_html.contains("<main class=\"card\">"));
+        assert!(ok_html.contains("</main>"));
+        assert!(!ok_html.contains("<div class=\"card\">"));
+        assert!(ok_html.contains("<div class=\"badge\" aria-hidden=\"true\">&#10003;</div>"));
+
+        let err_html = callback_html("Sign-in failed", "Try again.", false);
+        assert!(err_html.contains("<main class=\"card\">"));
+        assert!(err_html.contains("</main>"));
+        assert!(!err_html.contains("<div class=\"card\">"));
+        assert!(err_html.contains("<div class=\"badge\" aria-hidden=\"true\">!</div>"));
+    }
+
+    #[test]
+    fn callback_html_escapes_title_and_message() {
+        let html = callback_html(
+            "Sign-in <script>&\"bad\"</script>",
+            "Error: <img src=\"x\" onerror=\"alert(1)\"> & details",
+            false,
+        );
+        assert!(html.contains("<title>Sign-in &lt;script&gt;&amp;&quot;bad&quot;&lt;/script&gt;</title>"));
+        assert!(html.contains("<h1>Sign-in &lt;script&gt;&amp;&quot;bad&quot;&lt;/script&gt;</h1>"));
+        assert!(
+            html.contains(
+                "<p class=\"msg\">Error: &lt;img src=&quot;x&quot; onerror=&quot;alert(1)&quot;&gt; &amp; details</p>"
+            )
+        );
+        assert!(!html.contains("<script>"));
+        assert!(!html.contains("<img"));
+    }
 
     #[test]
     fn default_scopes_avoid_admin_only_all_scopes() {
@@ -2113,5 +2160,71 @@ mod tests {
 
         server.await.unwrap();
         cleanup_cache(&cache);
+    }
+
+    #[tokio::test]
+    async fn invalidate_handles_corrupt_unreadable_and_missing_token_files() {
+        let dir = std::env::temp_dir().join(format!("bd-auth-invalidate-errors-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 1. Corrupt token.json: invalidation evicts in-memory cache and leaves the file untouched.
+        let corrupt_path = dir.join("corrupt-token.json");
+        std::fs::write(&corrupt_path, b"{not valid json").unwrap();
+        let auth = Authenticator::new(&corrupt_path);
+        auth.set_cached(Some(Cached {
+            access_token: "revoked-tok".into(),
+            expires_at: now_unix() + 3600,
+        }));
+        auth.invalidate().await;
+        assert!(auth.fresh_cached().is_none());
+        assert_eq!(std::fs::read(&corrupt_path).unwrap(), b"{not valid json");
+
+        // 2. Unreadable token path (directory instead of regular file): evicts cache without panicking.
+        let unreadable_path = dir.join("token-as-dir.json");
+        std::fs::create_dir_all(&unreadable_path).unwrap();
+        let auth = Authenticator::new(&unreadable_path);
+        auth.set_cached(Some(Cached {
+            access_token: "revoked-tok".into(),
+            expires_at: now_unix() + 3600,
+        }));
+        auth.invalidate().await;
+        assert!(auth.fresh_cached().is_none());
+        assert!(unreadable_path.is_dir());
+
+        // 3. Missing token.json (NotFound): evicts cache cleanly.
+        let missing_path = dir.join("missing-token.json");
+        let auth = Authenticator::new(&missing_path);
+        auth.set_cached(Some(Cached {
+            access_token: "revoked-tok".into(),
+            expires_at: now_unix() + 3600,
+        }));
+        auth.invalidate().await;
+        assert!(auth.fresh_cached().is_none());
+        assert!(!missing_path.exists());
+
+        // 4. Valid token.json: clears matching on-disk access token while preserving refresh token.
+        let valid_path = dir.join("valid-token.json");
+        let auth = Authenticator::new(&valid_path);
+        auth.save(&StoredToken {
+            client_id: "cid".into(),
+            refresh_token: "ref-keep".into(),
+            scopes: DEFAULT_SCOPES.into(),
+            access_token: Some("revoked-tok".into()),
+            access_expires_at: Some(now_unix() + 3600),
+        })
+        .unwrap();
+        auth.set_cached(Some(Cached {
+            access_token: "revoked-tok".into(),
+            expires_at: now_unix() + 3600,
+        }));
+        auth.invalidate().await;
+        assert!(auth.fresh_cached().is_none());
+        let saved = auth.load().unwrap();
+        assert_eq!(saved.refresh_token, "ref-keep");
+        assert!(saved.access_token.is_none());
+        assert!(saved.access_expires_at.is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
