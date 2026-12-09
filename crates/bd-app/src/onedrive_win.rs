@@ -37,6 +37,10 @@ use winreg::RegKey;
 
 use crate::host::{DetectedDrive, DetectedDriveKind, MigrationReport, OneDriveFound, ProfileFolder};
 
+/// Passed by the uninstaller: revert active takeovers, restore migrated Known
+/// Folders, and restore OneDrive if BetterDrive stopped it.
+pub const RESTORE_ON_UNINSTALL_FLAG: &str = "--restore-on-uninstall";
+
 const ONEDRIVE_KEY: &str = r"Software\Microsoft\OneDrive";
 const POLICY_KEY: &str = r"SOFTWARE\Policies\Microsoft\OneDrive";
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
@@ -1096,6 +1100,105 @@ pub fn clear_takeover_record(account_data_dir: &Path) {
     let _ = std::fs::remove_file(takeover_record_path(account_data_dir));
 }
 
+/// Shared per-account takeover cleanup used by both the in-app "Revert to OneDrive"
+/// action and the headless Windows uninstaller.
+///
+/// Scrubs any surviving BetterDrive placeholders on `taken_folder`, clears queued
+/// post-takeover pins, resets the account's folder location back to BetterDrive's
+/// default, and removes `takeover-state.json`. Returns the reset default folder path
+/// when the user's home directory is available.
+pub fn cleanup_takeover_account(account_data_dir: &Path, taken_folder: &Path) -> Option<PathBuf> {
+    let report = bd_cloudfiles::takeover::scrub_remaining_placeholders(taken_folder);
+    if !report.locked_foreign_placeholders.is_empty() {
+        eprintln!(
+            "BetterDrive: {} placeholder(s) under {} were locked during rollback",
+            report.locked_foreign_placeholders.len(),
+            taken_folder.display()
+        );
+    }
+    bd_mount::save_pending_pins(account_data_dir, &[]);
+    let default_folder = dirs::home_dir().map(|home| bd_mount::reset_folder_location(account_data_dir, &home));
+    clear_takeover_record(account_data_dir);
+    default_folder
+}
+
+/// Headless Windows uninstall rollback (`BetterDrive.exe --restore-on-uninstall`).
+///
+/// Reverts any active in-place OneDrive takeovers across all accounts, restores
+/// migrated Known Folders, restores OneDrive services if BetterDrive previously
+/// stopped OneDrive, and refreshes Explorer if anything was restored.
+///
+/// Every phase is best-effort and logs errors without aborting so silent uninstalls
+/// (`/VERYSILENT`) never hang or skip later rollback phases. When no takeover,
+/// migration, or stopped-OneDrive JSON state files exist, this is a safe no-op.
+pub fn restore_on_uninstall(shared_root: &Path) {
+    restore_on_uninstall_with(
+        shared_root,
+        bd_mount::unregister,
+        |account_dir, taken_folder| {
+            let _ = cleanup_takeover_account(account_dir, taken_folder);
+        },
+        restore_profile_folders,
+        restore,
+        crate::explorer_win::refresh,
+    );
+}
+
+fn restore_on_uninstall_with(
+    shared_root: &Path,
+    mut unregister: impl FnMut(&Path) -> Result<(), String>,
+    mut cleanup_takeover: impl FnMut(&Path, &Path),
+    mut restore_folders: impl FnMut(&Path) -> Result<Vec<String>, String>,
+    mut restore_onedrive: impl FnMut(&Path) -> Result<(), String>,
+    mut refresh_explorer: impl FnMut(),
+) -> bool {
+    let mut restored_anything = false;
+
+    for account_dir in bd_ffi::profiles::all(shared_root) {
+        let Some(record) = load_takeover_record(&account_dir) else {
+            continue;
+        };
+        if let Err(e) = unregister(&account_dir) {
+            eprintln!(
+                "BetterDrive: uninstall unregister failed for {}: {e}",
+                account_dir.display()
+            );
+        }
+        cleanup_takeover(&account_dir, &record.folder);
+        restored_anything = true;
+    }
+
+    if migrated_path(shared_root).is_file() {
+        match restore_folders(shared_root) {
+            Ok(restored) => {
+                if !restored.is_empty() {
+                    restored_anything = true;
+                }
+            }
+            Err(e) => {
+                eprintln!("BetterDrive: uninstall restore_profile_folders failed: {e}");
+            }
+        }
+    }
+
+    if stopped(shared_root) {
+        match restore_onedrive(shared_root) {
+            Ok(()) => {
+                restored_anything = true;
+            }
+            Err(e) => {
+                eprintln!("BetterDrive: uninstall restore OneDrive failed: {e}");
+            }
+        }
+    }
+
+    if restored_anything {
+        refresh_explorer();
+    }
+
+    restored_anything
+}
+
 /// Quits OneDrive (including its sync/co-authoring helpers), removes its Run
 /// autostart entry, disables `StartupApproved\Run`, unpins duplicate Explorer
 /// Navigation Pane entries, and disables user-level OneDrive scheduled tasks.
@@ -2108,5 +2211,210 @@ mod tests {
         assert!(records.is_empty());
 
         let _ = std::fs::remove_dir_all(&data_dir);
+    }
+
+    struct TestDir(PathBuf);
+
+    impl TestDir {
+        fn new(label: &str) -> Self {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static COUNTER: AtomicU64 = AtomicU64::new(0);
+            let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "bd-onedrive-win-{label}-{}-{id}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(&path).expect("create temp test dir");
+            Self(path)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn restore_on_uninstall_is_noop_without_state_files() {
+        let root = TestDir::new("noop");
+        let mut unregistered = Vec::new();
+        let mut cleaned = Vec::new();
+        let mut restored_folders = false;
+        let mut restored_onedrive = false;
+        let mut refreshed = false;
+
+        let changed = restore_on_uninstall_with(
+            root.path(),
+            |dir| {
+                unregistered.push(dir.to_path_buf());
+                Ok(())
+            },
+            |dir, folder| cleaned.push((dir.to_path_buf(), folder.to_path_buf())),
+            |_| {
+                restored_folders = true;
+                Ok(Vec::new())
+            },
+            |_| {
+                restored_onedrive = true;
+                Ok(())
+            },
+            || refreshed = true,
+        );
+
+        assert!(!changed);
+        assert!(unregistered.is_empty());
+        assert!(cleaned.is_empty());
+        assert!(!restored_folders);
+        assert!(!restored_onedrive);
+        assert!(!refreshed);
+    }
+
+    #[test]
+    fn restore_on_uninstall_cleans_up_multi_account_takeovers() {
+        let root = TestDir::new("multi-takeover");
+        let second = bd_ffi::profiles::add(root.path()).expect("add second account");
+        let third = bd_ffi::profiles::add(root.path()).expect("add third account");
+
+        let folder1 = root.path().join("od-primary");
+        let folder2 = root.path().join("od-second");
+        std::fs::create_dir_all(&folder1).unwrap();
+        std::fs::create_dir_all(&folder2).unwrap();
+
+        save_takeover_record(
+            root.path(),
+            &TakeoverRecord {
+                folder: folder1.clone(),
+                phase: "mounted".into(),
+                unregistered_sync_root_id: None,
+                pinned_relative_paths: vec![PathBuf::from("a.txt")],
+            },
+        )
+        .unwrap();
+        bd_mount::save_pending_pins(root.path(), &[PathBuf::from("a.txt")]);
+
+        // Account 2 has an active takeover; account 3 does not.
+        save_takeover_record(
+            &second,
+            &TakeoverRecord {
+                folder: folder2.clone(),
+                phase: "mounted".into(),
+                unregistered_sync_root_id: None,
+                pinned_relative_paths: vec![PathBuf::from("b.txt")],
+            },
+        )
+        .unwrap();
+        bd_mount::save_pending_pins(&second, &[PathBuf::from("b.txt")]);
+
+        let mut unregistered = Vec::new();
+        let mut restored_onedrive = false;
+        let mut refreshed = false;
+
+        let changed = restore_on_uninstall_with(
+            root.path(),
+            |dir| {
+                unregistered.push(dir.to_path_buf());
+                Ok(())
+            },
+            |dir, folder| {
+                let _ = cleanup_takeover_account(dir, folder);
+            },
+            |_| Ok(Vec::new()),
+            |_| {
+                restored_onedrive = true;
+                Ok(())
+            },
+            || refreshed = true,
+        );
+
+        assert!(changed);
+        assert_eq!(unregistered, vec![root.path().to_path_buf(), second.clone()]);
+        assert!(!takeover_active(root.path()));
+        assert!(!takeover_active(&second));
+        assert!(!takeover_active(&third));
+        assert!(!root.path().join("pending-pins.json").exists());
+        assert!(!second.join("pending-pins.json").exists());
+        assert!(!restored_onedrive, "OneDrive must not be restored without undo state");
+        assert!(refreshed);
+    }
+
+    #[test]
+    fn restore_on_uninstall_continues_best_effort_on_errors() {
+        let root = TestDir::new("best-effort");
+        let second = bd_ffi::profiles::add(root.path()).expect("add second account");
+        let folder1 = root.path().join("od-1");
+        let folder2 = root.path().join("od-2");
+        std::fs::create_dir_all(&folder1).unwrap();
+        std::fs::create_dir_all(&folder2).unwrap();
+
+        save_takeover_record(
+            root.path(),
+            &TakeoverRecord {
+                folder: folder1.clone(),
+                phase: "mounted".into(),
+                unregistered_sync_root_id: None,
+                pinned_relative_paths: Vec::new(),
+            },
+        )
+        .unwrap();
+        save_takeover_record(
+            &second,
+            &TakeoverRecord {
+                folder: folder2.clone(),
+                phase: "mounted".into(),
+                unregistered_sync_root_id: None,
+                pinned_relative_paths: Vec::new(),
+            },
+        )
+        .unwrap();
+        std::fs::write(migrated_path(root.path()), b"[]").unwrap();
+        std::fs::write(root.path().join(UNDO_FILE), b"{}").unwrap();
+
+        let events = std::cell::RefCell::new(Vec::new());
+        let changed = restore_on_uninstall_with(
+            root.path(),
+            |dir| {
+                events
+                    .borrow_mut()
+                    .push(format!("unregister:{}", bd_ffi::profiles::number(dir)));
+                Err("already unregistered".into())
+            },
+            |dir, _| {
+                events
+                    .borrow_mut()
+                    .push(format!("cleanup:{}", bd_ffi::profiles::number(dir)));
+                clear_takeover_record(dir);
+            },
+            |_| {
+                events.borrow_mut().push("restore_folders".into());
+                Err("known folder locked".into())
+            },
+            |_| {
+                events.borrow_mut().push("restore_onedrive".into());
+                Err("OneDrive.exe missing".into())
+            },
+            || events.borrow_mut().push("refresh_explorer".into()),
+        );
+
+        assert!(changed);
+        assert_eq!(
+            events.into_inner(),
+            vec![
+                "unregister:1",
+                "cleanup:1",
+                "unregister:2",
+                "cleanup:2",
+                "restore_folders",
+                "restore_onedrive",
+                "refresh_explorer",
+            ]
+        );
+        assert!(!takeover_active(root.path()));
+        assert!(!takeover_active(&second));
     }
 }

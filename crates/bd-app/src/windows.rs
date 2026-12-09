@@ -700,16 +700,15 @@ impl Host for WindowsHost {
         // 1. Stop BetterDrive and unregister its Cloud Files sync root so hydrated files
         //    revert cleanly to plain NTFS files and BetterDrive stubs disappear.
         self.set_folder(false)?;
-        // Scrub any surviving BetterDrive placeholders so OneDrive never collides with foreign blobs.
-        let _ = bd_cloudfiles::takeover::scrub_remaining_placeholders(&taken_folder);
-        bd_mount::save_pending_pins(&self.data_dir, &[]);
-        if let Some(home) = dirs::home_dir() {
-            let default_folder = bd_mount::reset_folder_location(&self.data_dir, &home);
+        // Scrub any surviving BetterDrive placeholders, clear pins, reset folder location,
+        // and remove takeover-state.json via the shared rollback cleanup helper.
+        if let Some(default_folder) =
+            crate::onedrive_win::cleanup_takeover_account(&self.data_dir, &taken_folder)
+        {
             if let Ok(mut current) = self.folder.lock() {
                 *current = default_folder;
             }
         }
-        crate::onedrive_win::clear_takeover_record(&self.data_dir);
         // 2. Restore OneDrive's Sync links, NavPane CLSIDs, Providers\OneDrive, Run, tasks & launch it.
         crate::links_win::release_odopen_only();
         if crate::onedrive_win::stopped(&self.data_dir) {
