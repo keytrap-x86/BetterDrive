@@ -1,0 +1,105 @@
+<?xml version="1.0" encoding="utf-8"?>
+<policyDefinitions xmlns:xsd="http://www.w3.org/2001/XMLSchema"
+                   xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+                   revision="1.0"
+                   schemaVersion="1.0"
+                   xmlns="http://schemas.microsoft.com/GroupPolicy/2006/07/PolicyDefinitions">
+  <policyNamespaces>
+    <target prefix="betterdrive" namespace="BetterDrive.Policies" />
+    <using prefix="windows" namespace="Microsoft.Policies.Windows" />
+  </policyNamespaces>
+  <resources minRequiredRevision="1.0" />
+  <categories>
+    <category name="BetterDrive" displayName="$(string.BetterDrive)" explainText="$(string.BetterDrive_Explain)" />
+    <category name="Authentication" displayName="$(string.Authentication)" explainText="$(string.Authentication_Explain)">
+      <parentCategory ref="BetterDrive" />
+    </category>
+  </categories>
+  <policies>
+    <policy name="ClientId"
+            class="Both"
+            displayName="$(string.ClientId)"
+            explainText="$(string.ClientId_Explain)"
+            presentation="$(presentation.ClientId)"
+            key="Software\Policies\BetterDrive">
+      <parentCategory ref="Authentication" />
+      <supportedOn ref="windows:SUPPORTED_Windows_10_0" />
+      <elements>
+        <text id="ClientId_Value" valueName="ClientId" required="true" />
+      </elements>
+    </policy>
+
+    <policy name="TenantId"
+            class="Both"
+            displayName="$(string.TenantId)"
+            explainText="$(string.TenantId_Explain)"
+            presentation="$(presentation.TenantId)"
+            key="Software\Policies\BetterDrive">
+      <parentCategory ref="Authentication" />
+      <supportedOn ref="windows:SUPPORTED_Windows_10_0" />
+      <elements>
+        <text id="TenantId_Value" valueName="TenantId" required="true" />
+      </elements>
+    </policy>
+
+    <policy name="Cloud"
+            class="Both"
+            displayName="$(string.Cloud)"
+            explainText="$(string.Cloud_Explain)"
+            presentation="$(presentation.Cloud)"
+            key="Software\Policies\BetterDrive">
+      <parentCategory ref="Authentication" />
+      <supportedOn ref="windows:SUPPORTED_Windows_10_0" />
+      <elements>
+        <enum id="Cloud_Value" valueName="Cloud" required="true">
+          <item displayName="$(string.Cloud_Commercial)">
+            <value>
+              <string>commercial</string>
+            </value>
+          </item>
+          <item displayName="$(string.Cloud_UsGovGccHigh)">
+            <value>
+              <string>us-gov-gcc-high</string>
+            </value>
+          </item>
+          <item displayName="$(string.Cloud_UsGovDod)">
+            <value>
+              <string>us-gov-dod</string>
+            </value>
+          </item>
+          <item displayName="$(string.Cloud_China)">
+            <value>
+              <string>china</string>
+            </value>
+          </item>
+        </enum>
+      </elements>
+    </policy>
+
+    <policy name="AuthorityUrl"
+            class="Both"
+            displayName="$(string.AuthorityUrl)"
+            explainText="$(string.AuthorityUrl_Explain)"
+            presentation="$(presentation.AuthorityUrl)"
+            key="Software\Policies\BetterDrive">
+      <parentCategory ref="Authentication" />
+      <supportedOn ref="windows:SUPPORTED_Windows_10_0" />
+      <elements>
+        <text id="AuthorityUrl_Value" valueName="AuthorityUrl" required="true" />
+      </elements>
+    </policy>
+
+    <policy name="GraphBaseUrl"
+            class="Both"
+            displayName="$(string.GraphBaseUrl)"
+            explainText="$(string.GraphBaseUrl_Explain)"
+            presentation="$(presentation.GraphBaseUrl)"
+            key="Software\Policies\BetterDrive">
+      <parentCategory ref="Authentication" />
+      <supportedOn ref="windows:SUPPORTED_Windows_10_0" />
+      <elements>
+        <text id="GraphBaseUrl_Value" valueName="GraphBaseUrl" required="true" />
+      </elements>
+    </policy>
+  </policies>
+</policyDefinitions>

@@ -35,7 +35,14 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 use winreg::enums::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_SET_VALUE, KEY_WRITE};
 use winreg::RegKey;
 
-use crate::host::{DetectedDrive, DetectedDriveKind, MigrationReport, OneDriveFound, ProfileFolder};
+use crate::host::{
+    DetectedDrive, DetectedDriveKind, MigrationReport, OneDriveDiscovery, OneDriveFound, ProfileFolder,
+    SelectiveSyncExclusion,
+};
+
+/// Passed by the uninstaller: revert active takeovers, restore migrated Known
+/// Folders, and restore OneDrive if BetterDrive stopped it.
+pub const RESTORE_ON_UNINSTALL_FLAG: &str = "--restore-on-uninstall";
 
 const ONEDRIVE_KEY: &str = r"Software\Microsoft\OneDrive";
 const POLICY_KEY: &str = r"SOFTWARE\Policies\Microsoft\OneDrive";
@@ -198,8 +205,9 @@ fn exe() -> Option<PathBuf> {
     candidates.into_iter().find(|path| path.is_file())
 }
 
-/// PIDs of processes in the current Windows session matching any name in `names`.
-fn session_pids(names: &[&str]) -> Vec<u32> {
+/// Processes in the current Windows session matching any name in `names`,
+/// returning `(pid, exe_name)` pairs from a single `CreateToolhelp32Snapshot` scan.
+fn session_processes(names: &[&str]) -> Vec<(u32, String)> {
     // SAFETY: the snapshot handle is checked and closed; the entry is sized as the API asks.
     unsafe {
         let mut my_session = 0u32;
@@ -210,7 +218,7 @@ fn session_pids(names: &[&str]) -> Vec<u32> {
         }
         let mut entry: PROCESSENTRY32W = std::mem::zeroed();
         entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
-        let mut pids = Vec::new();
+        let mut matched = Vec::new();
         let mut more = Process32FirstW(snapshot, &mut entry) != 0;
         while more {
             let len = entry.szExeFile.iter().position(|&c| c == 0).unwrap_or(0);
@@ -221,18 +229,50 @@ fn session_pids(names: &[&str]) -> Vec<u32> {
                     || (ProcessIdToSessionId(entry.th32ProcessID, &mut proc_session) != 0
                         && proc_session == my_session);
                 if same_session {
-                    pids.push(entry.th32ProcessID);
+                    matched.push((entry.th32ProcessID, name));
                 }
             }
             more = Process32NextW(snapshot, &mut entry) != 0;
         }
         CloseHandle(snapshot);
-        pids
+        matched
     }
+}
+
+/// PIDs of processes in the current Windows session matching any name in `names`.
+fn session_pids(names: &[&str]) -> Vec<u32> {
+    session_processes(names).into_iter().map(|(pid, _)| pid).collect()
 }
 
 fn running() -> bool {
     !session_pids(SYNC_PROCS).is_empty()
+}
+
+/// Detects whether OneDrive sync processes are running and (when `include_office` is true)
+/// which desktop Office apps are open, using a single `CreateToolhelp32Snapshot` scan.
+fn detect_running_processes(include_office: bool) -> (bool, Vec<String>) {
+    if !include_office {
+        return (running(), Vec::new());
+    }
+    let mut wanted = Vec::with_capacity(SYNC_PROCS.len() + OFFICE_PROCS.len());
+    wanted.extend_from_slice(SYNC_PROCS);
+    wanted.extend_from_slice(OFFICE_PROCS);
+    let matched = session_processes(&wanted);
+    let is_running = matched
+        .iter()
+        .any(|(_, exe)| SYNC_PROCS.iter().any(|p| exe.eq_ignore_ascii_case(p)));
+    let office_apps = OFFICE_PROCS
+        .iter()
+        .filter(|&&proc_name| matched.iter().any(|(_, exe)| exe.eq_ignore_ascii_case(proc_name)))
+        .map(|name| match *name {
+            "WINWORD.EXE" => "Microsoft Word".to_owned(),
+            "EXCEL.EXE" => "Microsoft Excel".to_owned(),
+            "POWERPNT.EXE" => "Microsoft PowerPoint".to_owned(),
+            "OUTLOOK.EXE" => "Microsoft Outlook".to_owned(),
+            other => other.to_owned(),
+        })
+        .collect();
+    (is_running, office_apps)
 }
 
 fn terminate_pids(pids: &[u32]) {
@@ -426,13 +466,29 @@ fn relative_inside(path: &Path, folder: &Path) -> Option<PathBuf> {
     (!rel.as_os_str().is_empty()).then_some(rel)
 }
 
+/// RAII guard for a `PWSTR` buffer allocated by COM (`CoTaskMemAlloc`) and freed via `CoTaskMemFree`.
+struct CoTaskMemGuard(*mut u16);
+
+impl Drop for CoTaskMemGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: `self.0` is a non-null COM-allocated buffer owned exclusively by this guard.
+            unsafe { CoTaskMemFree(self.0.cast()) };
+        }
+    }
+}
+
 fn known_folder_path_api(guid: &GUID) -> Option<PathBuf> {
     let mut raw: *mut u16 = std::ptr::null_mut();
-    // SAFETY: `raw` is allocated by Shell on success and freed via `CoTaskMemFree`.
+    // SAFETY: `guid` is a valid reference and `raw` is a writable out-pointer; any non-null
+    // buffer written by `SHGetKnownFolderPath` is immediately wrapped in `CoTaskMemGuard`.
     let hr = unsafe { SHGetKnownFolderPath(guid, KF_FLAG_DONT_VERIFY as u32, std::ptr::null_mut(), &mut raw) };
+    let _guard = CoTaskMemGuard(raw);
     if hr < 0 || raw.is_null() {
         return None;
     }
+    // SAFETY: `SHGetKnownFolderPath` succeeded and returned a valid NUL-terminated UTF-16
+    // string that stays live until `_guard` drops at the end of this function.
     let path = unsafe {
         let mut len = 0usize;
         while *raw.add(len) != 0 {
@@ -440,7 +496,6 @@ fn known_folder_path_api(guid: &GUID) -> Option<PathBuf> {
         }
         let slice = std::slice::from_raw_parts(raw, len);
         let os = OsString::from_wide(slice);
-        CoTaskMemFree(raw.cast());
         PathBuf::from(os)
     };
     Some(path)
@@ -573,9 +628,29 @@ fn onedrive_accounts_raw() -> Vec<RawOneDriveAccount> {
     out
 }
 
+struct SyncEngineMount {
+    mount_point: PathBuf,
+    url_namespace: Option<String>,
+    library_type: Option<String>,
+    site_id: Option<String>,
+    web_id: Option<String>,
+    list_id: Option<String>,
+}
+
+struct DiscoveredSharePointLib {
+    folder: PathBuf,
+    email: Option<String>,
+    web_url: Option<String>,
+    site_id: Option<String>,
+    web_id: Option<String>,
+    list_id: Option<String>,
+    site_title: Option<String>,
+    library_title: Option<String>,
+}
+
 /// Reads `HKCU\SOFTWARE\SyncEngines\Providers\OneDrive\*` to map mount paths to
-/// `(UrlNamespace / WebUrl, LibraryType)`.
-fn sync_engine_mount_info() -> Vec<(PathBuf, Option<String>, Option<String>)> {
+/// `UrlNamespace`, `LibraryType`, and SharePoint GUIDs (`SiteId`, `WebId`, `ListId`).
+fn sync_engine_mount_info() -> Vec<SyncEngineMount> {
     let hkcu = RegKey::predef(HKEY_CURRENT_USER);
     let Ok(od) = hkcu.open_subkey_with_flags(SYNC_ENGINES_ONEDRIVE_KEY, KEY_READ) else {
         return Vec::new();
@@ -588,30 +663,77 @@ fn sync_engine_mount_info() -> Vec<(PathBuf, Option<String>, Option<String>)> {
         let Ok(mp) = k.get_value::<String, _>("MountPoint") else {
             continue;
         };
-        let url = k
-            .get_value::<String, _>("UrlNamespace")
-            .ok()
-            .or_else(|| k.get_value::<String, _>("WebUrl").ok())
-            .filter(|s| !s.is_empty());
-        let lib_type = k.get_value::<String, _>("LibraryType").ok().filter(|s| !s.is_empty());
-        out.push((PathBuf::from(mp), url, lib_type));
+        let get_str = |field: &str| {
+            k.get_value::<String, _>(field)
+                .ok()
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+        };
+        let url_namespace = get_str("UrlNamespace").or_else(|| get_str("WebUrl"));
+        let library_type = get_str("LibraryType");
+        let site_id = get_str("SiteId").and_then(|s| crate::sharepoint_discovery::normalize_guid(&s));
+        let web_id = get_str("WebId").and_then(|s| crate::sharepoint_discovery::normalize_guid(&s));
+        let list_id = get_str("ListId").and_then(|s| crate::sharepoint_discovery::normalize_guid(&s));
+        out.push(SyncEngineMount {
+            mount_point: PathBuf::from(mp),
+            url_namespace,
+            library_type,
+            site_id,
+            web_id,
+            list_id,
+        });
     }
     out
 }
 
-/// Discovers synced SharePoint document libraries from `Accounts\Business*\ScopeIdToMountPointPathCache`
-/// and `SyncEngines\Providers\OneDrive\*` (`LibraryType == teamsite`).
-fn discover_sharepoint_libraries(accounts: &[RawOneDriveAccount]) -> Vec<(PathBuf, Option<String>, Option<String>)> {
+/// Reads OneDrive `libraryScope` entries from `%LOCALAPPDATA%\Microsoft\OneDrive\settings\<key_name>\*.ini`.
+fn read_business_library_scopes(account_key_name: &str) -> Vec<crate::sharepoint_discovery::LibraryScopeEntry> {
+    let Some(local_app_data) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) else {
+        return Vec::new();
+    };
+    let settings_dir = local_app_data
+        .join("Microsoft")
+        .join("OneDrive")
+        .join("settings")
+        .join(account_key_name);
+    let Ok(entries) = std::fs::read_dir(&settings_dir) else {
+        return Vec::new();
+    };
+    let mut scopes = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("ini"))
+        {
+            if let Ok(bytes) = std::fs::read(&path) {
+                let text = crate::sharepoint_discovery::decode_ini_bytes(&bytes);
+                scopes.extend(crate::sharepoint_discovery::parse_library_scope_ini(&text));
+            }
+        }
+    }
+    scopes
+}
+
+/// Discovers synced SharePoint document libraries from `Accounts\Business*\ScopeIdToMountPointPathCache`,
+/// `%LOCALAPPDATA%\Microsoft\OneDrive\settings\Business*\*.ini` (`libraryScope`), and
+/// `SyncEngines\Providers\OneDrive\*` (`LibraryType == teamsite`).
+fn discover_sharepoint_libraries(
+    accounts: &[RawOneDriveAccount],
+    sync_mounts: &[SyncEngineMount],
+) -> Vec<DiscoveredSharePointLib> {
     let hkcu = RegKey::predef(HKEY_CURRENT_USER);
-    let mut libs: Vec<(PathBuf, Option<String>, Option<String>)> = Vec::new();
-    let already_known = |p: &Path, libs: &[(PathBuf, Option<String>, Option<String>)]| {
-        accounts.iter().any(|a| same_path(&a.folder, p)) || libs.iter().any(|(f, _, _)| same_path(f, p))
+    let mut libs: Vec<DiscoveredSharePointLib> = Vec::new();
+    let already_known = |p: &Path, libs: &[DiscoveredSharePointLib]| {
+        accounts.iter().any(|a| same_path(&a.folder, p)) || libs.iter().any(|l| same_path(&l.folder, p))
     };
 
     for acc in accounts.iter().filter(|a| a.is_business) {
+        let ini_scopes = read_business_library_scopes(&acc.key_name);
         let cache_path = format!(r"{ONEDRIVE_KEY}\Accounts\{}\ScopeIdToMountPointPathCache", acc.key_name);
         if let Ok(cache) = hkcu.open_subkey_with_flags(&cache_path, KEY_READ) {
-            for (_, val) in cache.enum_values().flatten() {
+            for (scope_key, val) in cache.enum_values().flatten() {
                 let raw = val.to_string();
                 let trimmed = raw.trim().trim_matches('"');
                 if trimmed.is_empty() {
@@ -619,40 +741,64 @@ fn discover_sharepoint_libraries(accounts: &[RawOneDriveAccount]) -> Vec<(PathBu
                 }
                 let p = PathBuf::from(trimmed);
                 if p.is_dir() && !already_known(&p, &libs) {
-                    libs.push((p, acc.email.clone(), None));
+                    let norm_scope = crate::sharepoint_discovery::normalize_guid(&scope_key);
+                    let matched_ini = norm_scope.as_deref().and_then(|sid| {
+                        ini_scopes
+                            .iter()
+                            .find(|e| !e.scope_id.is_empty() && e.scope_id.eq_ignore_ascii_case(sid))
+                    });
+                    libs.push(DiscoveredSharePointLib {
+                        folder: p,
+                        email: acc.email.clone(),
+                        web_url: matched_ini.and_then(|e| e.url_namespace.clone()),
+                        site_id: matched_ini.and_then(|e| e.site_id.clone()),
+                        web_id: matched_ini.and_then(|e| e.web_id.clone()),
+                        list_id: matched_ini.and_then(|e| e.list_id.clone()),
+                        site_title: matched_ini.and_then(|e| e.site_title.clone()),
+                        library_title: matched_ini.and_then(|e| e.library_title.clone()),
+                    });
                 }
             }
         }
     }
 
-    for (mp, url, lib_type) in sync_engine_mount_info() {
-        if !mp.is_dir() {
+    for se in sync_mounts {
+        if !se.mount_point.is_dir() {
             continue;
         }
-        if let Some(existing) = libs.iter_mut().find(|(p, _, _)| same_path(p, &mp)) {
-            if existing.2.is_none() {
-                existing.2 = url;
+        if let Some(existing) = libs.iter_mut().find(|l| same_path(&l.folder, &se.mount_point)) {
+            if existing.web_url.is_none() {
+                existing.web_url = se.url_namespace.clone();
             }
-        } else if lib_type.as_deref().is_some_and(|t| t.eq_ignore_ascii_case("teamsite")) && !already_known(&mp, &libs) {
+            if existing.site_id.is_none() {
+                existing.site_id = se.site_id.clone();
+            }
+            if existing.web_id.is_none() {
+                existing.web_id = se.web_id.clone();
+            }
+            if existing.list_id.is_none() {
+                existing.list_id = se.list_id.clone();
+            }
+        } else if se
+            .library_type
+            .as_deref()
+            .is_some_and(|t| t.eq_ignore_ascii_case("teamsite"))
+            && !already_known(&se.mount_point, &libs)
+        {
             let email = accounts.iter().find(|a| a.is_business).and_then(|a| a.email.clone());
-            libs.push((mp, email, url));
+            libs.push(DiscoveredSharePointLib {
+                folder: se.mount_point.clone(),
+                email,
+                web_url: se.url_namespace.clone(),
+                site_id: se.site_id.clone(),
+                web_id: se.web_id.clone(),
+                list_id: se.list_id.clone(),
+                site_title: None,
+                library_title: None,
+            });
         }
     }
     libs
-}
-
-fn running_office_apps() -> Vec<String> {
-    OFFICE_PROCS
-        .iter()
-        .filter(|proc_name| !session_pids(&[proc_name]).is_empty())
-        .map(|name| match *name {
-            "WINWORD.EXE" => "Microsoft Word".to_owned(),
-            "EXCEL.EXE" => "Microsoft Excel".to_owned(),
-            "POWERPNT.EXE" => "Microsoft PowerPoint".to_owned(),
-            "OUTLOOK.EXE" => "Microsoft Outlook".to_owned(),
-            other => other.to_owned(),
-        })
-        .collect()
 }
 
 fn detect_gpo_policies() -> Vec<String> {
@@ -685,8 +831,9 @@ fn build_detected_drive(
     folder: PathBuf,
     open_office_apps: &[String],
     gpo_policies: &[String],
+    sync_roots: &[bd_cloudfiles::takeover::SyncRootRecord],
 ) -> DetectedDrive {
-    let audit = bd_cloudfiles::takeover::audit_folder(&folder);
+    let audit = bd_cloudfiles::takeover::audit_folder_with_sync_roots(&folder, sync_roots);
     let mut warnings = Vec::new();
     if audit.personal_vault_present {
         warnings.push(rust_i18n::t!("wizard.warn_personal_vault").into_owned());
@@ -725,6 +872,11 @@ fn build_detected_drive(
         cid,
         drive_id: None,
         web_url,
+        site_id: None,
+        web_id: None,
+        list_id: None,
+        site_title: None,
+        library_title: None,
         folder,
         sync_root_id,
         hydrated_files: audit.hydrated_files,
@@ -736,18 +888,33 @@ fn build_detected_drive(
         office_locks: audit.office_lock_files.len(),
         can_take_over_in_place,
         warnings,
+        ..DetectedDrive::default()
     }
 }
 
 pub fn find() -> Option<OneDriveFound> {
+    find_with_scope(OneDriveDiscovery::WithDriveAudit)
+}
+
+pub fn find_status() -> Option<OneDriveFound> {
+    find_with_scope(OneDriveDiscovery::StatusOnly)
+}
+
+fn find_with_scope(scope: OneDriveDiscovery) -> Option<OneDriveFound> {
     exe()?;
+    let with_audit = scope == OneDriveDiscovery::WithDriveAudit;
     let hkcu = RegKey::predef(HKEY_CURRENT_USER);
     let accounts_raw = onedrive_accounts_raw();
     let sync_mounts = sync_engine_mount_info();
-    let open_office_apps = running_office_apps();
-    let gpo_policies = detect_gpo_policies();
+    let (is_running, open_office_apps) = detect_running_processes(with_audit);
+    let gpo_policies = if with_audit { detect_gpo_policies() } else { Vec::new() };
+    let sync_roots = if with_audit {
+        bd_cloudfiles::takeover::list_sync_roots().unwrap_or_default()
+    } else {
+        Vec::new()
+    };
     let mut found = OneDriveFound {
-        running: running(),
+        running: is_running,
         autostart: run_command().is_some() || has_enabled_startup_task(),
         open_office_apps: open_office_apps.clone(),
         gpo_policies: gpo_policies.clone(),
@@ -764,51 +931,65 @@ pub fn find() -> Option<OneDriveFound> {
             found.folders.push(acc.folder.clone());
         }
         roots.push((acc.email.clone(), acc.folder.clone()));
-        let se_url = sync_mounts
-            .iter()
-            .find(|(mp, _, _)| same_path(mp, &acc.folder))
-            .and_then(|(_, url, _)| url.clone());
-        let label = acc
-            .folder
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .or_else(|| acc.display_name.clone())
-            .unwrap_or_else(|| acc.key_name.clone());
-        found.drives.push(build_detected_drive(
-            if acc.is_business {
-                DetectedDriveKind::Business
-            } else {
-                DetectedDriveKind::Personal
-            },
-            label,
-            acc.email.clone(),
-            acc.tenant_id.clone(),
-            acc.cid.clone(),
-            se_url.or_else(|| acc.web_url.clone()),
-            acc.folder.clone(),
-            &open_office_apps,
-            &gpo_policies,
-        ));
-    }
-    for (lib_folder, email, url) in discover_sharepoint_libraries(&accounts_raw) {
-        if !found.folders.iter().any(|f| same_path(f, &lib_folder)) {
-            found.folders.push(lib_folder.clone());
+        if with_audit {
+            let se_url = sync_mounts
+                .iter()
+                .find(|se| same_path(&se.mount_point, &acc.folder))
+                .and_then(|se| se.url_namespace.clone());
+            let label = acc
+                .folder
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .or_else(|| acc.display_name.clone())
+                .unwrap_or_else(|| acc.key_name.clone());
+            found.drives.push(build_detected_drive(
+                if acc.is_business {
+                    DetectedDriveKind::Business
+                } else {
+                    DetectedDriveKind::Personal
+                },
+                label,
+                acc.email.clone(),
+                acc.tenant_id.clone(),
+                acc.cid.clone(),
+                se_url.or_else(|| acc.web_url.clone()),
+                acc.folder.clone(),
+                &open_office_apps,
+                &gpo_policies,
+                &sync_roots,
+            ));
         }
-        let label = lib_folder
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "SharePoint".to_owned());
-        found.drives.push(build_detected_drive(
-            DetectedDriveKind::SharePointLibrary,
-            label,
-            email,
-            None,
-            None,
-            url,
-            lib_folder,
-            &open_office_apps,
-            &gpo_policies,
-        ));
+    }
+    for lib in discover_sharepoint_libraries(&accounts_raw, &sync_mounts) {
+        if !found.folders.iter().any(|f| same_path(f, &lib.folder)) {
+            found.folders.push(lib.folder.clone());
+        }
+        if with_audit {
+            let label = lib
+                .folder
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "SharePoint".to_owned());
+            let (parsed_site, parsed_lib) = crate::sharepoint_discovery::parse_site_and_library_title(&label);
+            let mut drive = build_detected_drive(
+                DetectedDriveKind::SharePointLibrary,
+                label,
+                lib.email,
+                None,
+                None,
+                lib.web_url,
+                lib.folder,
+                &open_office_apps,
+                &gpo_policies,
+                &sync_roots,
+            );
+            drive.site_id = lib.site_id;
+            drive.web_id = lib.web_id;
+            drive.list_id = lib.list_id;
+            drive.site_title = lib.site_title.or(Some(parsed_site));
+            drive.library_title = lib.library_title.or(parsed_lib);
+            found.drives.push(drive);
+        }
     }
     let shell = hkcu.open_subkey_with_flags(SHELL_FOLDERS_KEY, KEY_READ).ok();
     for kf in KNOWN_FOLDERS {
@@ -830,21 +1011,28 @@ pub fn find() -> Option<OneDriveFound> {
             }
         }
     }
-    // Settings set by policy: evaluate HKCU first so machine policy (HKLM) takes precedence.
-    for root in [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE] {
+    // 1. Read user-level OneDrive `.ini` settings (strictly read-only) for bandwidth
+    //    preferences and per-account selective sync folder exclusions.
+    let (ini_limits, selective_sync_exclusions) = dirs::data_local_dir()
+        .map(|d| d.join(r"Microsoft\OneDrive\settings"))
+        .map(|settings_dir| scan_onedrive_settings_dir(&settings_dir, &accounts_raw))
+        .unwrap_or_default();
+    found.selective_sync_exclusions = selective_sync_exclusions;
+
+    // 2. Read user bandwidth limits from HKCU\Software\Microsoft\OneDrive before Group Policy.
+    let hkcu_user = hkcu
+        .open_subkey_with_flags(ONEDRIVE_KEY, KEY_READ)
+        .map(|key| read_bandwidth_limits_from_key(&key))
+        .unwrap_or_default();
+
+    // 3. Read Group Policy settings (HKCU then HKLM so HKLM overrides HKCU, and both
+    //    override HKCU user settings when present and nonzero).
+    let mut policy_limits = [BandwidthLimits::default(); 2];
+    for (idx, root) in [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE].into_iter().enumerate() {
         let Ok(policy) = RegKey::predef(root).open_subkey_with_flags(POLICY_KEY, KEY_READ) else {
             continue;
         };
-        if let Ok(limit) = policy.get_value::<u32, _>("DownloadBandwidthLimit") {
-            if limit > 0 {
-                found.download_limit_kbps = u64::from(limit);
-            }
-        }
-        if let Ok(limit) = policy.get_value::<u32, _>("UploadBandwidthLimit") {
-            if limit > 0 {
-                found.upload_limit_kbps = u64::from(limit);
-            }
-        }
+        policy_limits[idx] = read_bandwidth_limits_from_key(&policy);
         if let Ok(list) = policy.open_subkey_with_flags("EnableODIgnoreListFromGPO", KEY_READ) {
             for (_, value) in list.enum_values().flatten() {
                 let pattern = value.to_string().trim_matches('"').to_owned();
@@ -854,7 +1042,375 @@ pub fn find() -> Option<OneDriveFound> {
             }
         }
     }
+
+    let limits = merge_bandwidth_limits(ini_limits, hkcu_user, policy_limits[0], policy_limits[1]);
+    found.download_limit_kbps = limits.download_kbps;
+    found.upload_limit_kbps = limits.upload_kbps;
     Some(found)
+}
+
+const MAX_INI_BYTES: u64 = 4 * 1024 * 1024;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct BandwidthLimits {
+    download_kbps: u64,
+    upload_kbps: u64,
+}
+
+fn read_bandwidth_limits_from_key(key: &RegKey) -> BandwidthLimits {
+    let download_kbps = key
+        .get_value::<u32, _>("DownloadBandwidthLimit")
+        .ok()
+        .filter(|&v| v > 0)
+        .map(u64::from)
+        .unwrap_or(0);
+    let upload_kbps = key
+        .get_value::<u32, _>("UploadBandwidthLimit")
+        .ok()
+        .filter(|&v| v > 0)
+        .map(u64::from)
+        .unwrap_or(0);
+    BandwidthLimits {
+        download_kbps,
+        upload_kbps,
+    }
+}
+
+/// Combines bandwidth limits in ascending precedence order:
+/// `.ini` user < `HKCU` user registry < `HKCU` Group Policy < `HKLM` Group Policy.
+/// Zero values mean unset/unlimited and do not override a nonzero lower-precedence value.
+fn merge_bandwidth_limits(
+    ini_user: BandwidthLimits,
+    hkcu_user: BandwidthLimits,
+    hkcu_policy: BandwidthLimits,
+    hklm_policy: BandwidthLimits,
+) -> BandwidthLimits {
+    let mut out = BandwidthLimits::default();
+    for layer in [ini_user, hkcu_user, hkcu_policy, hklm_policy] {
+        if layer.download_kbps > 0 {
+            out.download_kbps = layer.download_kbps;
+        }
+        if layer.upload_kbps > 0 {
+            out.upload_kbps = layer.upload_kbps;
+        }
+    }
+    out
+}
+
+/// Decodes OneDrive `.ini` bytes which may be UTF-16LE (with or without BOM),
+/// UTF-16BE (with BOM), or UTF-8 (with or without BOM). Never fails.
+fn decode_ini_bytes(bytes: &[u8]) -> String {
+    if bytes.is_empty() {
+        return String::new();
+    }
+    if bytes.starts_with(&[0xFF, 0xFE]) {
+        let units: Vec<u16> = bytes[2..]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&pair| u16::from_le_bytes(pair))
+            .collect();
+        return String::from_utf16_lossy(&units);
+    }
+    if bytes.starts_with(&[0xFE, 0xFF]) {
+        let units: Vec<u16> = bytes[2..]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&pair| u16::from_be_bytes(pair))
+            .collect();
+        return String::from_utf16_lossy(&units);
+    }
+    if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        return String::from_utf8_lossy(&bytes[3..]).into_owned();
+    }
+    // Heuristic for BOM-less UTF-16LE ASCII/Latin text: most pairs in the prefix
+    // have a nonzero low byte and a zero high byte.
+    let sample_pairs = bytes.as_chunks::<2>().0.iter().take(32);
+    let mut total = 0usize;
+    let mut utf16le_like = 0usize;
+    for &pair in sample_pairs {
+        total += 1;
+        if pair[0] != 0 && pair[1] == 0 {
+            utf16le_like += 1;
+        }
+    }
+    if total >= 2 && utf16le_like * 2 >= total {
+        let units: Vec<u16> = bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&pair| u16::from_le_bytes(pair))
+            .collect();
+        return String::from_utf16_lossy(&units);
+    }
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct ParsedOneDriveIni {
+    limits: BandwidthLimits,
+    email: Option<String>,
+    /// `(item_id, relative_path)` pairs for unselected (selective-sync excluded) folders.
+    exclusions: Vec<(Option<String>, Option<String>)>,
+}
+
+fn normalize_relative_folder(raw: &str) -> Option<String> {
+    let cleaned = raw
+        .trim()
+        .trim_matches('"')
+        .replace('\\', "/")
+        .trim_matches('/')
+        .trim()
+        .to_owned();
+    (!cleaned.is_empty()).then_some(cleaned)
+}
+
+fn looks_like_onedrive_item_id(token: &str) -> bool {
+    let t = token.trim();
+    if t.is_empty() || t.contains(['/', '\\', ' ', '\t', '"']) {
+        return false;
+    }
+    // Personal OneDrive IDs have `<cid>!<num>` or `!<num>` format.
+    if let Some((_, suffix)) = t.split_once('!') {
+        return !suffix.is_empty()
+            && t.chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '!' | '-' | '_'));
+    }
+    // Business / Graph item IDs are long opaque ASCII alphanumeric strings (typically >= 20 chars).
+    t.len() >= 20
+        && t.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+        && t.chars().any(|c| c.is_ascii_digit())
+}
+
+fn parse_selective_sync_entry(raw: &str) -> Option<(Option<String>, Option<String>)> {
+    let entry = raw.trim();
+    if entry.is_empty() {
+        return None;
+    }
+    if let (Some(first), Some(last)) = (entry.find('"'), entry.rfind('"')) {
+        if first < last {
+            let path = normalize_relative_folder(&entry[first + 1..last]);
+            let prefix = entry[..first].trim();
+            let item_id = prefix
+                .split_whitespace()
+                .rev()
+                .find(|tok| looks_like_onedrive_item_id(tok))
+                .map(str::to_owned);
+            return (item_id.is_some() || path.is_some()).then_some((item_id, path));
+        }
+        // Unclosed quote: recover as path if non-empty.
+        let path = normalize_relative_folder(entry);
+        return path.map(|p| (None, Some(p)));
+    }
+    if entry.contains(['/', '\\']) {
+        let path = normalize_relative_folder(entry);
+        return path.map(|p| (None, Some(p)));
+    }
+    let tokens: Vec<&str> = entry.split_whitespace().collect();
+    match tokens.as_slice() {
+        [] => None,
+        [single] => {
+            if looks_like_onedrive_item_id(single) {
+                Some((Some((*single).to_owned()), None))
+            } else {
+                normalize_relative_folder(single).map(|p| (None, Some(p)))
+            }
+        }
+        _ => {
+            // Structured unquoted form like `<index> <item_id>` vs plain folder name with spaces.
+            if let Some(id) = tokens
+                .iter()
+                .rev()
+                .find(|tok| looks_like_onedrive_item_id(tok))
+            {
+                Some((Some((*id).to_owned()), None))
+            } else {
+                normalize_relative_folder(entry).map(|p| (None, Some(p)))
+            }
+        }
+    }
+}
+
+fn parse_onedrive_ini(text: &str) -> ParsedOneDriveIni {
+    let mut parsed = ParsedOneDriveIni::default();
+    for line in text.lines() {
+        let trimmed = line.trim().trim_start_matches('\u{FEFF}');
+        if trimmed.is_empty()
+            || trimmed.starts_with(';')
+            || trimmed.starts_with('#')
+            || trimmed.starts_with('[')
+        {
+            continue;
+        }
+        let Some((raw_key, raw_val)) = trimmed.split_once('=') else {
+            continue;
+        };
+        let key = raw_key.trim().to_ascii_lowercase();
+        let val = raw_val.trim();
+        if val.is_empty() {
+            continue;
+        }
+        match key.as_str() {
+            "downloadbandwidthlimit" | "bandwidthlimitdownload" | "downloadratelimit" => {
+                if let Ok(limit) = val.trim_matches('"').trim().parse::<u64>() {
+                    if limit > 0 {
+                        parsed.limits.download_kbps = limit;
+                    }
+                }
+            }
+            "uploadbandwidthlimit" | "bandwidthlimitupload" | "uploadratelimit" => {
+                if let Ok(limit) = val.trim_matches('"').trim().parse::<u64>() {
+                    if limit > 0 {
+                        parsed.limits.upload_kbps = limit;
+                    }
+                }
+            }
+            "useremail" | "email" => {
+                let email = val.trim_matches('"').trim();
+                if !email.is_empty() && email.contains('@') && parsed.email.is_none() {
+                    parsed.email = Some(email.to_owned());
+                }
+            }
+            "unselectedfolder" | "excludedfolder" => {
+                if let Some(item) = parse_selective_sync_entry(val) {
+                    parsed.exclusions.push(item);
+                }
+            }
+            "unselectedfolders" | "excludedfolders" | "selectivesyncexclude" => {
+                for part in val.split([';', ',']) {
+                    if let Some(item) = parse_selective_sync_entry(part) {
+                        parsed.exclusions.push(item);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    parsed
+}
+
+fn read_ini_file_readonly(path: &Path) -> Option<ParsedOneDriveIni> {
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_INI_BYTES {
+        return None;
+    }
+    let bytes = std::fs::read(path).ok()?;
+    Some(parse_onedrive_ini(&decode_ini_bytes(&bytes)))
+}
+
+fn same_exclusion(a: &SelectiveSyncExclusion, b: &SelectiveSyncExclusion) -> bool {
+    let opt_eq_ci = |x: Option<&str>, y: Option<&str>| match (x, y) {
+        (Some(l), Some(r)) => l.eq_ignore_ascii_case(r),
+        (None, None) => true,
+        _ => false,
+    };
+    a.account_kind == b.account_kind
+        && opt_eq_ci(a.account_email.as_deref(), b.account_email.as_deref())
+        && a.item_id == b.item_id
+        && opt_eq_ci(a.relative_path.as_deref(), b.relative_path.as_deref())
+}
+
+/// Strictly read-only scan of `%LOCALAPPDATA%\Microsoft\OneDrive\settings\` for
+/// `Personal` and `Business*` `.ini` files. Missing or malformed files are skipped.
+fn scan_onedrive_settings_dir(
+    settings_dir: &Path,
+    accounts: &[RawOneDriveAccount],
+) -> (BandwidthLimits, Vec<SelectiveSyncExclusion>) {
+    let mut limits = BandwidthLimits::default();
+    let mut exclusions: Vec<SelectiveSyncExclusion> = Vec::new();
+    if !settings_dir.is_dir() {
+        return (limits, exclusions);
+    }
+
+    // Optional top-level global.ini for user bandwidth limits.
+    if let Some(global) = read_ini_file_readonly(&settings_dir.join("global.ini")) {
+        if global.limits.download_kbps > 0 {
+            limits.download_kbps = global.limits.download_kbps;
+        }
+        if global.limits.upload_kbps > 0 {
+            limits.upload_kbps = global.limits.upload_kbps;
+        }
+    }
+
+    let Ok(entries) = std::fs::read_dir(settings_dir) else {
+        return (limits, exclusions);
+    };
+    let mut account_dirs: Vec<(String, PathBuf, DetectedDriveKind)> = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let lower = name.to_ascii_lowercase();
+        let kind = if lower == "personal" {
+            DetectedDriveKind::Personal
+        } else if lower.starts_with("business") {
+            DetectedDriveKind::Business
+        } else {
+            continue;
+        };
+        account_dirs.push((name, path, kind));
+    }
+    account_dirs.sort_by_key(|a| a.0.to_ascii_lowercase());
+
+    for (dir_name, dir_path, kind) in account_dirs {
+        let reg_email = accounts
+            .iter()
+            .find(|a| a.key_name.eq_ignore_ascii_case(&dir_name))
+            .and_then(|a| a.email.clone());
+
+        let Ok(files) = std::fs::read_dir(&dir_path) else {
+            continue;
+        };
+        let mut ini_paths: Vec<PathBuf> = files
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.is_file()
+                    && p.extension()
+                        .and_then(|ext| ext.to_str())
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("ini"))
+            })
+            .collect();
+        ini_paths.sort();
+
+        let mut dir_parsed = Vec::new();
+        let mut ini_email: Option<String> = None;
+        for ini_path in ini_paths {
+            let Some(parsed) = read_ini_file_readonly(&ini_path) else {
+                continue;
+            };
+            if parsed.limits.download_kbps > 0 {
+                limits.download_kbps = parsed.limits.download_kbps;
+            }
+            if parsed.limits.upload_kbps > 0 {
+                limits.upload_kbps = parsed.limits.upload_kbps;
+            }
+            if ini_email.is_none() {
+                ini_email = parsed.email.clone();
+            }
+            dir_parsed.push(parsed);
+        }
+
+        let account_email = reg_email.or(ini_email);
+        for parsed in dir_parsed {
+            for (item_id, relative_path) in parsed.exclusions {
+                let candidate = SelectiveSyncExclusion {
+                    account_email: account_email.clone(),
+                    account_kind: Some(kind),
+                    item_id,
+                    relative_path,
+                };
+                if !exclusions.iter().any(|existing| same_exclusion(existing, &candidate)) {
+                    exclusions.push(candidate);
+                }
+            }
+        }
+    }
+
+    (limits, exclusions)
 }
 
 pub fn stopped(data_dir: &Path) -> bool {
@@ -1080,6 +1636,105 @@ pub fn save_takeover_record(account_data_dir: &Path, rec: &TakeoverRecord) -> Re
 
 pub fn clear_takeover_record(account_data_dir: &Path) {
     let _ = std::fs::remove_file(takeover_record_path(account_data_dir));
+}
+
+/// Shared per-account takeover cleanup used by both the in-app "Revert to OneDrive"
+/// action and the headless Windows uninstaller.
+///
+/// Scrubs any surviving BetterDrive placeholders on `taken_folder`, clears queued
+/// post-takeover pins, resets the account's folder location back to BetterDrive's
+/// default, and removes `takeover-state.json`. Returns the reset default folder path
+/// when the user's home directory is available.
+pub fn cleanup_takeover_account(account_data_dir: &Path, taken_folder: &Path) -> Option<PathBuf> {
+    let report = bd_cloudfiles::takeover::scrub_remaining_placeholders(taken_folder);
+    if !report.locked_foreign_placeholders.is_empty() {
+        eprintln!(
+            "BetterDrive: {} placeholder(s) under {} were locked during rollback",
+            report.locked_foreign_placeholders.len(),
+            taken_folder.display()
+        );
+    }
+    bd_mount::save_pending_pins(account_data_dir, &[]);
+    let default_folder = dirs::home_dir().map(|home| bd_mount::reset_folder_location(account_data_dir, &home));
+    clear_takeover_record(account_data_dir);
+    default_folder
+}
+
+/// Headless Windows uninstall rollback (`BetterDrive.exe --restore-on-uninstall`).
+///
+/// Reverts any active in-place OneDrive takeovers across all accounts, restores
+/// migrated Known Folders, restores OneDrive services if BetterDrive previously
+/// stopped OneDrive, and refreshes Explorer if anything was restored.
+///
+/// Every phase is best-effort and logs errors without aborting so silent uninstalls
+/// (`/VERYSILENT`) never hang or skip later rollback phases. When no takeover,
+/// migration, or stopped-OneDrive JSON state files exist, this is a safe no-op.
+pub fn restore_on_uninstall(shared_root: &Path) {
+    restore_on_uninstall_with(
+        shared_root,
+        bd_mount::unregister,
+        |account_dir, taken_folder| {
+            let _ = cleanup_takeover_account(account_dir, taken_folder);
+        },
+        restore_profile_folders,
+        restore,
+        crate::explorer_win::refresh,
+    );
+}
+
+fn restore_on_uninstall_with(
+    shared_root: &Path,
+    mut unregister: impl FnMut(&Path) -> Result<(), String>,
+    mut cleanup_takeover: impl FnMut(&Path, &Path),
+    mut restore_folders: impl FnMut(&Path) -> Result<Vec<String>, String>,
+    mut restore_onedrive: impl FnMut(&Path) -> Result<(), String>,
+    mut refresh_explorer: impl FnMut(),
+) -> bool {
+    let mut restored_anything = false;
+
+    for account_dir in bd_ffi::profiles::all(shared_root) {
+        let Some(record) = load_takeover_record(&account_dir) else {
+            continue;
+        };
+        if let Err(e) = unregister(&account_dir) {
+            eprintln!(
+                "BetterDrive: uninstall unregister failed for {}: {e}",
+                account_dir.display()
+            );
+        }
+        cleanup_takeover(&account_dir, &record.folder);
+        restored_anything = true;
+    }
+
+    if migrated_path(shared_root).is_file() {
+        match restore_folders(shared_root) {
+            Ok(restored) => {
+                if !restored.is_empty() {
+                    restored_anything = true;
+                }
+            }
+            Err(e) => {
+                eprintln!("BetterDrive: uninstall restore_profile_folders failed: {e}");
+            }
+        }
+    }
+
+    if stopped(shared_root) {
+        match restore_onedrive(shared_root) {
+            Ok(()) => {
+                restored_anything = true;
+            }
+            Err(e) => {
+                eprintln!("BetterDrive: uninstall restore OneDrive failed: {e}");
+            }
+        }
+    }
+
+    if restored_anything {
+        refresh_explorer();
+    }
+
+    restored_anything
 }
 
 /// Quits OneDrive (including its sync/co-authoring helpers), removes its Run
@@ -1629,7 +2284,7 @@ pub fn migrate_profile_folders(
     if !target_root.is_dir() {
         return Err(rust_i18n::t!("error.folder_unavailable").into_owned());
     }
-    let Some(found) = find() else {
+    let Some(found) = find_status() else {
         return Ok(MigrationReport::default());
     };
     // Sanity guard: never migrate into an existing OneDrive folder.
@@ -1817,6 +2472,34 @@ mod tests {
         assert_eq!(select_folders_to_migrate(&folders, Some("EBALL@acme.com")).len(), 2);
         // Alias mismatch with single owner still succeeds:
         assert_eq!(select_folders_to_migrate(&folders, Some("eric.ball@acme.com")).len(), 2);
+    }
+
+    #[test]
+    fn co_task_mem_guard_handles_null_normal_exit_and_panic_unwind() {
+        use windows_sys::Win32::System::Com::CoTaskMemAlloc;
+
+        // Null pointer is a safe no-op on drop.
+        {
+            let _null_guard = CoTaskMemGuard(std::ptr::null_mut());
+        }
+
+        // Normal exit frees a non-null COM allocation.
+        {
+            // SAFETY: Allocating 32 bytes via `CoTaskMemAlloc` for `CoTaskMemGuard` to own and free.
+            let ptr = unsafe { CoTaskMemAlloc(32) }.cast::<u16>();
+            assert!(!ptr.is_null());
+            let _guard = CoTaskMemGuard(ptr);
+        }
+
+        // Panic unwind still runs `Drop` and frees the COM allocation.
+        let res = std::panic::catch_unwind(|| {
+            // SAFETY: Allocating 32 bytes via `CoTaskMemAlloc` for `CoTaskMemGuard` to own and free on unwind.
+            let ptr = unsafe { CoTaskMemAlloc(32) }.cast::<u16>();
+            assert!(!ptr.is_null());
+            let _guard = CoTaskMemGuard(ptr);
+            panic!("simulated panic while holding COM memory");
+        });
+        assert!(res.is_err());
     }
 
     fn unique_temp_dir(label: &str) -> PathBuf {
@@ -2066,5 +2749,390 @@ mod tests {
         assert!(records.is_empty());
 
         let _ = std::fs::remove_dir_all(&data_dir);
+    }
+
+    struct TestDir(PathBuf);
+
+    impl TestDir {
+        fn new(label: &str) -> Self {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static COUNTER: AtomicU64 = AtomicU64::new(0);
+            let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "bd-onedrive-win-{label}-{}-{id}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(&path).expect("create temp test dir");
+            Self(path)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn restore_on_uninstall_is_noop_without_state_files() {
+        let root = TestDir::new("noop");
+        let mut unregistered = Vec::new();
+        let mut cleaned = Vec::new();
+        let mut restored_folders = false;
+        let mut restored_onedrive = false;
+        let mut refreshed = false;
+
+        let changed = restore_on_uninstall_with(
+            root.path(),
+            |dir| {
+                unregistered.push(dir.to_path_buf());
+                Ok(())
+            },
+            |dir, folder| cleaned.push((dir.to_path_buf(), folder.to_path_buf())),
+            |_| {
+                restored_folders = true;
+                Ok(Vec::new())
+            },
+            |_| {
+                restored_onedrive = true;
+                Ok(())
+            },
+            || refreshed = true,
+        );
+
+        assert!(!changed);
+        assert!(unregistered.is_empty());
+        assert!(cleaned.is_empty());
+        assert!(!restored_folders);
+        assert!(!restored_onedrive);
+        assert!(!refreshed);
+    }
+
+    #[test]
+    fn restore_on_uninstall_cleans_up_multi_account_takeovers() {
+        let root = TestDir::new("multi-takeover");
+        let second = bd_ffi::profiles::add(root.path()).expect("add second account");
+        let third = bd_ffi::profiles::add(root.path()).expect("add third account");
+
+        let folder1 = root.path().join("od-primary");
+        let folder2 = root.path().join("od-second");
+        std::fs::create_dir_all(&folder1).unwrap();
+        std::fs::create_dir_all(&folder2).unwrap();
+
+        save_takeover_record(
+            root.path(),
+            &TakeoverRecord {
+                folder: folder1.clone(),
+                phase: "mounted".into(),
+                unregistered_sync_root_id: None,
+                pinned_relative_paths: vec![PathBuf::from("a.txt")],
+            },
+        )
+        .unwrap();
+        bd_mount::save_pending_pins(root.path(), &[PathBuf::from("a.txt")]);
+
+        // Account 2 has an active takeover; account 3 does not.
+        save_takeover_record(
+            &second,
+            &TakeoverRecord {
+                folder: folder2.clone(),
+                phase: "mounted".into(),
+                unregistered_sync_root_id: None,
+                pinned_relative_paths: vec![PathBuf::from("b.txt")],
+            },
+        )
+        .unwrap();
+        bd_mount::save_pending_pins(&second, &[PathBuf::from("b.txt")]);
+
+        let mut unregistered = Vec::new();
+        let mut restored_onedrive = false;
+        let mut refreshed = false;
+
+        let changed = restore_on_uninstall_with(
+            root.path(),
+            |dir| {
+                unregistered.push(dir.to_path_buf());
+                Ok(())
+            },
+            |dir, folder| {
+                let _ = cleanup_takeover_account(dir, folder);
+            },
+            |_| Ok(Vec::new()),
+            |_| {
+                restored_onedrive = true;
+                Ok(())
+            },
+            || refreshed = true,
+        );
+
+        assert!(changed);
+        assert_eq!(unregistered, vec![root.path().to_path_buf(), second.clone()]);
+        assert!(!takeover_active(root.path()));
+        assert!(!takeover_active(&second));
+        assert!(!takeover_active(&third));
+        assert!(!root.path().join("pending-pins.json").exists());
+        assert!(!second.join("pending-pins.json").exists());
+        assert!(!restored_onedrive, "OneDrive must not be restored without undo state");
+        assert!(refreshed);
+    }
+
+    #[test]
+    fn restore_on_uninstall_continues_best_effort_on_errors() {
+        let root = TestDir::new("best-effort");
+        let second = bd_ffi::profiles::add(root.path()).expect("add second account");
+        let folder1 = root.path().join("od-1");
+        let folder2 = root.path().join("od-2");
+        std::fs::create_dir_all(&folder1).unwrap();
+        std::fs::create_dir_all(&folder2).unwrap();
+
+        save_takeover_record(
+            root.path(),
+            &TakeoverRecord {
+                folder: folder1.clone(),
+                phase: "mounted".into(),
+                unregistered_sync_root_id: None,
+                pinned_relative_paths: Vec::new(),
+            },
+        )
+        .unwrap();
+        save_takeover_record(
+            &second,
+            &TakeoverRecord {
+                folder: folder2.clone(),
+                phase: "mounted".into(),
+                unregistered_sync_root_id: None,
+                pinned_relative_paths: Vec::new(),
+            },
+        )
+        .unwrap();
+        std::fs::write(migrated_path(root.path()), b"[]").unwrap();
+        std::fs::write(root.path().join(UNDO_FILE), b"{}").unwrap();
+
+        let events = std::cell::RefCell::new(Vec::new());
+        let changed = restore_on_uninstall_with(
+            root.path(),
+            |dir| {
+                events
+                    .borrow_mut()
+                    .push(format!("unregister:{}", bd_ffi::profiles::number(dir)));
+                Err("already unregistered".into())
+            },
+            |dir, _| {
+                events
+                    .borrow_mut()
+                    .push(format!("cleanup:{}", bd_ffi::profiles::number(dir)));
+                clear_takeover_record(dir);
+            },
+            |_| {
+                events.borrow_mut().push("restore_folders".into());
+                Err("known folder locked".into())
+            },
+            |_| {
+                events.borrow_mut().push("restore_onedrive".into());
+                Err("OneDrive.exe missing".into())
+            },
+            || events.borrow_mut().push("refresh_explorer".into()),
+        );
+
+        assert!(changed);
+        assert_eq!(
+            events.into_inner(),
+            vec![
+                "unregister:1",
+                "cleanup:1",
+                "unregister:2",
+                "cleanup:2",
+                "restore_folders",
+                "restore_onedrive",
+                "refresh_explorer",
+            ]
+        );
+        assert!(!takeover_active(root.path()));
+        assert!(!takeover_active(&second));
+    }
+
+    #[test]
+    fn decodes_utf16le_bom_bomless_and_utf8_ini() {
+        let text = "DownloadBandwidthLimit = 512\r\nunselectedFolder = 1234567890ABCDEF!104 \"Archive\"\r\n";
+
+        // UTF-8 plain and with BOM
+        assert_eq!(decode_ini_bytes(text.as_bytes()), text);
+        let mut utf8_bom = vec![0xEF, 0xBB, 0xBF];
+        utf8_bom.extend_from_slice(text.as_bytes());
+        assert_eq!(decode_ini_bytes(&utf8_bom), text);
+
+        // UTF-16LE with BOM and without BOM
+        let mut utf16le = vec![0xFF, 0xFE];
+        for unit in text.encode_utf16() {
+            utf16le.extend_from_slice(&unit.to_le_bytes());
+        }
+        assert_eq!(decode_ini_bytes(&utf16le), text);
+        assert_eq!(decode_ini_bytes(&utf16le[2..]), text);
+
+        // Truncated odd byte never panics
+        let mut truncated = utf16le.clone();
+        truncated.push(0xAA);
+        assert!(decode_ini_bytes(&truncated).contains("DownloadBandwidthLimit = 512"));
+    }
+
+    #[test]
+    fn parses_utf16le_and_utf8_onedrive_ini_limits_and_unselected_folders() {
+        let utf8_ini = r#"
+; comment line
+[General]
+DownloadBandwidthLimit = 750
+UploadBandwidthLimit = 300
+unselectedFolder = 1234567890ABCDEF!104 "Archive"
+unselectedFolder = 0 1234567890ABCDEF!205 "Documents\Old Projects"
+unselectedFolder = "Videos/Raw"
+unselectedFolder = 1234567890ABCDEF!309
+unselectedFolders = Temp; Music/Lossless
+malformed line without equals
+unselectedFolder =
+"#;
+        let parsed_utf8 = parse_onedrive_ini(&decode_ini_bytes(utf8_ini.as_bytes()));
+        assert_eq!(parsed_utf8.limits.download_kbps, 750);
+        assert_eq!(parsed_utf8.limits.upload_kbps, 300);
+        assert_eq!(
+            parsed_utf8.exclusions,
+            vec![
+                (Some("1234567890ABCDEF!104".into()), Some("Archive".into())),
+                (
+                    Some("1234567890ABCDEF!205".into()),
+                    Some("Documents/Old Projects".into()),
+                ),
+                (None, Some("Videos/Raw".into())),
+                (Some("1234567890ABCDEF!309".into()), None),
+                (None, Some("Temp".into())),
+                (None, Some("Music/Lossless".into())),
+            ]
+        );
+
+        let mut utf16le = vec![0xFFu8, 0xFE];
+        for unit in utf8_ini.encode_utf16() {
+            utf16le.extend_from_slice(&unit.to_le_bytes());
+        }
+        let parsed_utf16 = parse_onedrive_ini(&decode_ini_bytes(&utf16le));
+        assert_eq!(parsed_utf16, parsed_utf8);
+    }
+
+    #[test]
+    fn bandwidth_precedence_hklm_over_hkcu_policy_over_hkcu_user_over_ini() {
+        let ini = BandwidthLimits {
+            download_kbps: 100,
+            upload_kbps: 50,
+        };
+        let hkcu_user = BandwidthLimits {
+            download_kbps: 200,
+            upload_kbps: 0, // unset: keeps ini upload limit
+        };
+        let hkcu_policy = BandwidthLimits {
+            download_kbps: 0, // unset: keeps hkcu_user download limit
+            upload_kbps: 300,
+        };
+        let hklm_policy = BandwidthLimits {
+            download_kbps: 500,
+            upload_kbps: 0, // unset: keeps hkcu_policy upload limit
+        };
+
+        // Only user settings (no policy)
+        assert_eq!(
+            merge_bandwidth_limits(ini, hkcu_user, BandwidthLimits::default(), BandwidthLimits::default()),
+            BandwidthLimits {
+                download_kbps: 200,
+                upload_kbps: 50,
+            }
+        );
+
+        // HKCU policy overrides HKCU user and .ini
+        assert_eq!(
+            merge_bandwidth_limits(ini, hkcu_user, hkcu_policy, BandwidthLimits::default()),
+            BandwidthLimits {
+                download_kbps: 200,
+                upload_kbps: 300,
+            }
+        );
+
+        // HKLM policy overrides HKCU policy and user settings
+        assert_eq!(
+            merge_bandwidth_limits(ini, hkcu_user, hkcu_policy, hklm_policy),
+            BandwidthLimits {
+                download_kbps: 500,
+                upload_kbps: 300,
+            }
+        );
+    }
+
+    #[test]
+    fn scans_personal_and_business_settings_dirs_and_skips_malformed_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let personal_dir = dir.path().join("Personal");
+        let business_dir = dir.path().join("Business1");
+        std::fs::create_dir_all(&personal_dir).unwrap();
+        std::fs::create_dir_all(&business_dir).unwrap();
+
+        // Personal: UTF-16LE .ini with bandwidth limits and unselected folder
+        let personal_ini = "DownloadBandwidthLimit = 400\r\nunselectedFolder = CID123!10 \"Photos\"\r\n";
+        let mut utf16 = vec![0xFFu8, 0xFE];
+        for u in personal_ini.encode_utf16() {
+            utf16.extend_from_slice(&u.to_le_bytes());
+        }
+        std::fs::write(personal_dir.join("123456.ini"), utf16).unwrap();
+
+        // Business1: UTF-8 .ini + malformed binary .ini (must not fail)
+        let business_ini = "UploadBandwidthLimit = 150\nunselectedFolder = \"Confidential/2025\"\n";
+        std::fs::write(business_dir.join("tenant.ini"), business_ini).unwrap();
+        std::fs::write(business_dir.join("corrupt.ini"), [0x00, 0xFF, 0xFE, 0x01, 0x02]).unwrap();
+
+        let accounts = vec![
+            RawOneDriveAccount {
+                key_name: "Personal".into(),
+                is_business: false,
+                email: Some("alice@outlook.com".into()),
+                cid: None,
+                tenant_id: None,
+                web_url: None,
+                display_name: None,
+                folder: PathBuf::from(r"C:\Users\alice\OneDrive"),
+            },
+            RawOneDriveAccount {
+                key_name: "Business1".into(),
+                is_business: true,
+                email: Some("alice@acme.com".into()),
+                cid: None,
+                tenant_id: None,
+                web_url: None,
+                display_name: None,
+                folder: PathBuf::from(r"C:\Users\alice\OneDrive - Acme"),
+            },
+        ];
+
+        let (limits, exclusions) = scan_onedrive_settings_dir(dir.path(), &accounts);
+        assert_eq!(limits.download_kbps, 400);
+        assert_eq!(limits.upload_kbps, 150);
+        assert_eq!(exclusions.len(), 2);
+        assert!(exclusions.iter().any(|e| {
+            e.account_email.as_deref() == Some("alice@outlook.com")
+                && e.account_kind == Some(DetectedDriveKind::Personal)
+                && e.item_id.as_deref() == Some("CID123!10")
+                && e.relative_path.as_deref() == Some("Photos")
+        }));
+        assert!(exclusions.iter().any(|e| {
+            e.account_email.as_deref() == Some("alice@acme.com")
+                && e.account_kind == Some(DetectedDriveKind::Business)
+                && e.item_id.is_none()
+                && e.relative_path.as_deref() == Some("Confidential/2025")
+        }));
+
+        // Missing settings directory returns empty defaults cleanly.
+        let (empty_limits, empty_exclusions) =
+            scan_onedrive_settings_dir(&dir.path().join("does-not-exist"), &accounts);
+        assert_eq!(empty_limits, BandwidthLimits::default());
+        assert!(empty_exclusions.is_empty());
     }
 }

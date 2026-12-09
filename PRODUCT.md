@@ -35,18 +35,18 @@ BetterDrive keeps the entire remote file tree in an on-disk SQLite database rath
 ## Capabilities and Constraints
 
 - **Confirmed capabilities:**
-  - Full Microsoft Graph delta-feed reading with 10 s background polling and on-demand file downloads.
+  - Full Microsoft Graph delta-feed reading with direct Socket.IO push notifications, automatic polling fallback (60 s safety poll when connected, 10 s fallback when disconnected), and on-demand file downloads.
   - Full-drive two-way writes by default (`WriteScope::All`), enforcing OneDrive/SharePoint permissions (`items.read_only`, granular permissions, checkout locks) and safety guards before any network call, with optional CLI scopes (`WriteScope::Folder`, `WriteScope::ReadOnly`) and translatable refusal reporting.
-  - Cross-platform multi-account and SharePoint document library support on Windows, macOS, and Linux.
+  - Cross-platform multi-account and SharePoint document library support on Windows, macOS, and Linux (including `odopen://` sync links).
   - Browser OAuth 2.0 with PKCE sign-in (with device-code fallback).
   - Native sharing and context actions in File Explorer (`BetterDrive ▸` submenu on Windows) and Finder (macOS) — *Share*, *Copy link*, *Manage access*, *View online*, *Version history* — plus in-app Activity menu actions on Linux.
-  - Microsoft Office AutoSave and co-authoring on Windows via native Office URI handoff (`ms-word:`/`ms-excel:`/`ms-powerpoint:`) and atomic safe-save handling.
+  - Microsoft Office AutoSave and co-authoring via Office URI handoff (`ms-word:`/`ms-excel:`/`ms-powerpoint:`) on Windows (with atomic safe-save handling) and macOS (Finder *Open with AutoSave* and in-app menus).
   - Pause/resume, filename/extension exclusions, download/upload bandwidth limits, top-level folder selection, storage quota view, unlink computer, and desktop notifications.
   - Bilingual interface (English and French) following the system locale, with light and dark modes following the system appearance.
-- **Strategic trajectory:** Completing remaining platform parity (macOS Office co-authoring, signed Windows installers) while preserving safety-first guarantees (nothing silently renamed, local deletions moved to BetterDrive trash and remote deletions to the OneDrive recycle bin, conflicts keep both copies).
+- **Strategic trajectory:** Completing remaining platform parity (macOS double-click Office XPC co-authoring, signed Windows installers) while preserving safety-first guarantees (nothing silently renamed, local deletions moved to BetterDrive trash and remote deletions to the OneDrive recycle bin, conflicts keep both copies).
 - **Hard constraints:** Zero telemetry, no intermediary servers, open-source MIT or Apache-2.0 licence, and strict honesty about current platform maturity.
 - **Not yet shipped / unverified (must not be claimed as complete):**
-  - Microsoft Office AutoSave and co-authoring on macOS (File Provider XPC bridge in progress).
+  - macOS double-click Office XPC co-authoring (`NSFileProviderServicing`).
   - Shared folders, Personal Vault, and camera roll auto-backup.
   - Windows installer Authenticode code signing (currently unsigned; SmartScreen warns).
   - Real-hardware end-to-end verification on Windows desktop/installer, Linux desktop/tray, and work/school Entra ID tenants (currently verified via CI automated tests and real personal accounts on macOS/Windows).
