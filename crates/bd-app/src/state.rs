@@ -434,20 +434,6 @@ fn format_migration_outcome(
     MigrationOutcome { status, error }
 }
 
-struct FinishSetupResult {
-    launch: bool,
-    prefs: Prefs,
-    onedrive: Option<OneDriveFound>,
-    onedrive_stopped: bool,
-    takeover_active: bool,
-    migrated_folders: Vec<String>,
-    takeover_notice: Option<String>,
-    migrate_result: Option<Result<MigrationReport, String>>,
-    onedrive_err: Option<String>,
-    onedrive_kept_running: bool,
-    synced_items: u64,
-}
-
 /// A size for people, in the units of the current language: 1.5 GB, 320 MB.
 pub fn human_size(bytes: u64) -> String {
     let units = [t!("unit.b"), t!("unit.kb"), t!("unit.mb"), t!("unit.gb"), t!("unit.tb")];
@@ -1643,6 +1629,17 @@ impl AppState {
         work: impl FnOnce(Option<Arc<Bridge>>, Arc<dyn Host>) -> Result<T, String> + Send + 'static,
         done: impl FnOnce(&mut Self, T) -> String + 'static,
     ) {
+        self.run_status(label, cx, work, move |this, value| Status::info(done(this, value)));
+    }
+
+    /// Runs work off the main thread, then applies its result with an explicit status level.
+    fn run_status<T: Send + 'static>(
+        &mut self,
+        label: String,
+        cx: &mut Context<Self>,
+        work: impl FnOnce(Option<Arc<Bridge>>, Arc<dyn Host>) -> Result<T, String> + Send + 'static,
+        done: impl FnOnce(&mut Self, T) -> Status + 'static,
+    ) {
         if self.busy {
             return;
         }
@@ -1658,7 +1655,7 @@ impl AppState {
                 let prev_notice = this.notice.as_ref().map(|n| n.text.clone());
                 this.busy = false;
                 this.status = match result {
-                    Ok(value) => Status::info(done(this, value)),
+                    Ok(value) => done(this, value),
                     Err(e) => Status::error(e),
                 };
                 if let Some(notice) = this.notice.clone() {
@@ -2864,7 +2861,7 @@ impl AppState {
             return;
         }
         self.watch_read(false, cx);
-        self.run(
+        self.run_status(
             t!("status.reading").into_owned(),
             cx,
             move |bridge, host| {
@@ -2900,18 +2897,30 @@ impl AppState {
                 let mut takeover_notice: Option<String> = None;
                 if let Some(drive) = takeover_drive {
                     // In-place takeover is explicit: if it fails, surface the error directly
-                    // instead of silently creating a duplicate side-by-side folder.
-                    let account_data_dir = host.data_dir()?;
-                    let summary = host.take_over_onedrive_folder(&drive.folder, &account_data_dir)?;
-                    takeover_notice = Some(
-                        t!(
-                            "status.takeover_done",
-                            folder = drive.label,
-                            size = human_size(summary.hydrated_kept_bytes),
-                            pins = summary.pins_restored
-                        )
-                        .into_owned(),
-                    );
+                    // instead of silently creating a duplicate side-by-side folder, while still
+                    // syncing host takeover/folder state back into AppState for recovery controls.
+                    let takeover_result = host
+                        .data_dir()
+                        .and_then(|account_data_dir| host.take_over_onedrive_folder(&drive.folder, &account_data_dir));
+                    match takeover_result {
+                        Ok(summary) => {
+                            takeover_notice = Some(
+                                t!(
+                                    "status.takeover_done",
+                                    folder = drive.label,
+                                    size = human_size(summary.hydrated_kept_bytes),
+                                    pins = summary.pins_restored
+                                )
+                                .into_owned(),
+                            );
+                        }
+                        Err(error) => {
+                            return Ok(SetupOutcome::TakeoverFailed {
+                                error,
+                                host_state: HostTakeoverSnapshot::capture(host.as_ref()),
+                            });
+                        }
+                    }
                 } else if choices.folder {
                     host.set_folder(true)?;
                 }
@@ -2940,16 +2949,12 @@ impl AppState {
                     None
                 };
                 let saved = call(&bridge, "prefs", json!({}))?;
-                let onedrive = host.find_onedrive();
-                let onedrive_stopped = host.onedrive_stopped();
-                let takeover_active = host.takeover_active();
+                let host_state = HostTakeoverSnapshot::capture(host.as_ref());
                 let migrated_folders = host.migrated_folders();
-                Ok(FinishSetupResult {
+                Ok(SetupOutcome::Completed {
                     launch,
                     prefs: serde_json::from_value::<Prefs>(saved).unwrap_or_default(),
-                    onedrive,
-                    onedrive_stopped,
-                    takeover_active,
+                    host_state,
                     migrated_folders,
                     takeover_notice,
                     migrate_result,
@@ -2958,39 +2963,59 @@ impl AppState {
                     synced_items,
                 })
             },
-            |this, res| {
-                this.settings.onboarded = true;
-                this.settings.save();
-                this.launch_at_login = res.launch;
-                this.prefs = res.prefs;
-                this.folder_enabled = this.host.folder_enabled().or(this.folder_enabled);
-                this.folder_name = this.host.folder_name().map(Into::into);
-                this.folder_place = place_of(this.host.as_ref());
-                this.onedrive = res.onedrive;
-                this.onedrive_stopped = res.onedrive_stopped;
-                this.takeover_active = res.takeover_active;
-                this.migrated_folders = res.migrated_folders;
-                this.last_sync = Some(now());
-                if !this.secondary {
-                    this.host.take_sync_links();
+            |this, outcome| this.apply_setup_outcome(outcome),
+        );
+    }
+
+    fn sync_host_takeover_state(&mut self, snapshot: HostTakeoverSnapshot) {
+        self.folder_enabled = self.host.folder_enabled().or(self.folder_enabled);
+        self.folder_name = self.host.folder_name().map(Into::into);
+        self.folder_place = place_of(self.host.as_ref());
+        self.onedrive = snapshot.onedrive;
+        self.onedrive_stopped = snapshot.onedrive_stopped;
+        self.takeover_active = snapshot.takeover_active;
+    }
+
+    fn apply_setup_outcome(&mut self, outcome: SetupOutcome) -> Status {
+        match outcome {
+            SetupOutcome::Completed {
+                launch,
+                prefs,
+                host_state,
+                migrated_folders,
+                takeover_notice,
+                migrate_result,
+                onedrive_err,
+                onedrive_kept_running,
+                synced_items,
+            } => {
+                self.settings.onboarded = true;
+                self.settings.save();
+                self.launch_at_login = launch;
+                self.prefs = prefs;
+                self.sync_host_takeover_state(host_state);
+                self.migrated_folders = migrated_folders;
+                self.last_sync = Some(now());
+                if !self.secondary {
+                    self.host.take_sync_links();
                 }
                 let outcome = format_migration_outcome(
-                    res.migrate_result.as_ref(),
-                    res.onedrive_err.as_deref(),
-                    res.onedrive_kept_running,
+                    migrate_result.as_ref(),
+                    onedrive_err.as_deref(),
+                    onedrive_kept_running,
                 );
                 if let Some(err) = outcome.error {
-                    this.notice = Some(Status::error(err));
-                } else if let Some(msg) = res.takeover_notice {
-                    this.notice = Some(Status::info(msg));
+                    self.notice = Some(Status::error(err));
+                } else if let Some(msg) = takeover_notice {
+                    self.notice = Some(Status::info(msg));
                 }
-                let notify_title = if this.library {
-                    let name = this
+                let notify_title = if self.library {
+                    let name = self
                         .folder_name
                         .as_deref()
                         .filter(|s| !s.is_empty())
                         .or_else(|| {
-                            this.account
+                            self.account
                                 .as_ref()
                                 .map(|a| a.name.as_ref())
                                 .filter(|s| !s.is_empty())
@@ -3000,20 +3025,24 @@ impl AppState {
                 } else {
                     t!("notify.first_sync_title").into_owned()
                 };
-                let notify_body = if res.synced_items > 0 {
+                let notify_body = if synced_items > 0 {
                     t!(
                         "notify.first_sync_body",
-                        items = group_thousands(res.synced_items),
-                        app = this.file_manager()
+                        items = group_thousands(synced_items),
+                        app = self.file_manager()
                     )
                     .into_owned()
                 } else {
-                    t!("notify.first_sync_body_empty", app = this.file_manager()).into_owned()
+                    t!("notify.first_sync_body_empty", app = self.file_manager()).into_owned()
                 };
-                this.host.notify(&notify_title, &notify_body);
-                outcome.status.unwrap_or_else(|| this.idle_status().text.to_string())
-            },
-        );
+                self.host.notify(&notify_title, &notify_body);
+                Status::info(outcome.status.unwrap_or_else(|| self.idle_status().text.to_string()))
+            }
+            SetupOutcome::TakeoverFailed { error, host_state } => {
+                self.sync_host_takeover_state(host_state);
+                Status::error(error)
+            }
+        }
     }
 
     pub fn open_login_items(&self) {
@@ -3673,13 +3702,53 @@ fn is_safe_https_url(url: &str) -> bool {
     bd_ffi::is_valid_https_url(url)
 }
 
+struct HostTakeoverSnapshot {
+    onedrive: Option<OneDriveFound>,
+    onedrive_stopped: bool,
+    takeover_active: bool,
+}
+
+impl HostTakeoverSnapshot {
+    fn capture(host: &dyn Host) -> Self {
+        Self {
+            onedrive: host.find_onedrive(),
+            onedrive_stopped: host.onedrive_stopped(),
+            takeover_active: host.takeover_active(),
+        }
+    }
+}
+
+enum SetupOutcome {
+    Completed {
+        launch: bool,
+        prefs: Prefs,
+        host_state: HostTakeoverSnapshot,
+        migrated_folders: Vec<String>,
+        takeover_notice: Option<String>,
+        migrate_result: Option<Result<MigrationReport, String>>,
+        onedrive_err: Option<String>,
+        onedrive_kept_running: bool,
+        synced_items: u64,
+    },
+    TakeoverFailed {
+        error: String,
+        host_state: HostTakeoverSnapshot,
+    },
+}
+
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+    use std::sync::{Arc, Mutex};
+
     use super::{
         clean_reason_detail, format_migration_outcome, format_profile_folders, profile_folder_label,
-        resolve_local_path, should_stop_onedrive, DownloadEstimate, MigrationOutcome,
+        resolve_local_path, should_stop_onedrive, AppState, DiskUsage, DownloadCheck, DownloadEstimate, FolderList,
+        HostTakeoverSnapshot, MigrationOutcome, SetupChoices, SetupOutcome, Status,
     };
-    use crate::host::MigrationReport;
+    use crate::host::{FolderConfigSnapshot, Host, MigrationReport, OneDriveFound, TaskProgressSnapshot};
+    use crate::settings::Settings;
+    use bd_ffi::prefs::Prefs;
     use rust_i18n::t;
 
     #[test]
@@ -3711,6 +3780,129 @@ mod tests {
             resolve_local_path(Some(root.clone()), ""),
             Some(root)
         );
+    }
+
+    struct MockTakeoverHost {
+        folder_enabled: Option<bool>,
+        folder_name: Option<String>,
+        folder_path: Option<PathBuf>,
+        onedrive: Option<OneDriveFound>,
+        onedrive_stopped: bool,
+        takeover_active: bool,
+    }
+
+    impl Host for MockTakeoverHost {
+        fn data_dir(&self) -> Result<PathBuf, String> {
+            Ok(std::env::temp_dir())
+        }
+        fn client_id(&self) -> String {
+            "test-client".into()
+        }
+        fn version(&self) -> String {
+            "0.0.0-test".into()
+        }
+        fn file_manager(&self) -> &'static str {
+            "File Explorer"
+        }
+        fn folder_enabled(&self) -> Option<bool> {
+            self.folder_enabled
+        }
+        fn set_folder(&self, _enabled: bool) -> Result<(), String> {
+            Ok(())
+        }
+        fn signal(&self) {}
+        fn folder_name(&self) -> Option<String> {
+            self.folder_name.clone()
+        }
+        fn folder_path(&self) -> Option<PathBuf> {
+            self.folder_path.clone()
+        }
+        fn find_onedrive(&self) -> Option<OneDriveFound> {
+            self.onedrive.clone()
+        }
+        fn onedrive_stopped(&self) -> bool {
+            self.onedrive_stopped
+        }
+        fn takeover_active(&self) -> bool {
+            self.takeover_active
+        }
+        fn updates_available(&self) -> bool {
+            false
+        }
+        fn check_updates(&self) {}
+        fn launch_at_login(&self) -> bool {
+            false
+        }
+        fn set_launch_at_login(&self, _wanted: bool) -> Result<bool, String> {
+            Ok(false)
+        }
+        fn set_menu(&self, _summary: &str, _alert: bool) {}
+    }
+
+    fn test_app_state(host: Arc<dyn Host>) -> AppState {
+        AppState {
+            host,
+            bridge: None,
+            settings: Settings::default(),
+            status: Status::info("idle"),
+            busy: false,
+            signed_in: true,
+            sign_in_seq: 0,
+            login_code: None,
+            login_uri: None,
+            login_gen: 0,
+            last_sync: None,
+            refusals: Vec::new(),
+            last_refusal_sig: None,
+            notice: None,
+            frees_files: false,
+            activity: bd_activity::Snapshot::default(),
+            logs: Vec::new(),
+            log_seq: 0,
+            folder_enabled: Some(true),
+            folder_name: Some("OldFolder".into()),
+            folder_place: Some("/old/place".into()),
+            place_changed: false,
+            launch_at_login: false,
+            updates_available: false,
+            version: "0.0.0-test".into(),
+            data_path: "".into(),
+            secondary: false,
+            library: false,
+            unlinked: false,
+            account: None,
+            prefs: Prefs::default(),
+            prefs_generation: 0,
+            prefs_in_flight: 0,
+            top_folders: FolderList::Idle,
+            download_check: DownloadCheck::Idle,
+            download_check_gen: 0,
+            downloading_all: false,
+            cancelling_download_all: false,
+            download_all_cancel: None,
+            freeing_space: false,
+            op_progress: TaskProgressSnapshot::default(),
+            reading_items: 0,
+            known_item_count: 0,
+            disk_usage: DiskUsage::Idle,
+            disk_usage_gen: 0,
+            onedrive: None,
+            onedrive_stopped: false,
+            supports_profile_migration: false,
+            supports_in_place_takeover: true,
+            takeover_active: false,
+            migrated_folders: Vec::new(),
+            setup: SetupChoices::default(),
+            on_demand_actions: false,
+            new_version: None,
+            checking_updates: false,
+            updating: false,
+            update_asked: false,
+            update_note: None,
+            manual_updates: false,
+            paused_notice: None,
+            shared_dir: None,
+        }
     }
 
     #[test]
@@ -4027,5 +4219,79 @@ mod tests {
         ] {
             assert!(!super::is_safe_https_url(bad), "expected {bad:?} to be rejected");
         }
+    }
+
+    #[test]
+    fn folder_config_snapshot_restores_previous_and_absent_files_on_failure() {
+        let dir = std::env::temp_dir().join(format!("bd-takeover-rollback-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Case 1: previously absent config files are removed on rollback.
+        let orig_default = PathBuf::from("/home/alice/BetterDrive");
+        let slot = Mutex::new(orig_default.clone());
+        let snap_absent = FolderConfigSnapshot::capture(&dir, orig_default.clone());
+
+        std::fs::write(dir.join("folder-place"), b"/home/alice").unwrap();
+        std::fs::write(dir.join("folder-name"), b"OneDrive - Acme").unwrap();
+        *slot.lock().unwrap() = PathBuf::from("/home/alice/OneDrive - Acme");
+
+        snap_absent.restore(&dir, &slot);
+        assert!(!dir.join("folder-place").exists());
+        assert!(!dir.join("folder-name").exists());
+        assert_eq!(*slot.lock().unwrap(), orig_default);
+
+        // Case 2: previously existing config files are restored verbatim on rollback.
+        let custom_folder = PathBuf::from("/data/CustomDrive");
+        std::fs::write(dir.join("folder-place"), b"/data").unwrap();
+        std::fs::write(dir.join("folder-name"), b"CustomDrive").unwrap();
+        *slot.lock().unwrap() = custom_folder.clone();
+        let snap_present = FolderConfigSnapshot::capture(&dir, custom_folder.clone());
+
+        std::fs::write(dir.join("folder-place"), b"/other").unwrap();
+        std::fs::write(dir.join("folder-name"), b"OneDrive").unwrap();
+        *slot.lock().unwrap() = PathBuf::from("/other/OneDrive");
+
+        snap_present.restore(&dir, &slot);
+        assert_eq!(std::fs::read(dir.join("folder-place")).unwrap(), b"/data");
+        assert_eq!(std::fs::read(dir.join("folder-name")).unwrap(), b"CustomDrive");
+        assert_eq!(*slot.lock().unwrap(), custom_folder);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn finish_setup_takeover_failure_syncs_host_state_and_keeps_unboarded() {
+        let expected_od = OneDriveFound {
+            running: false,
+            autostart: false,
+            accounts: vec!["alice@acme.com".into()],
+            ..OneDriveFound::default()
+        };
+        let host: Arc<dyn Host> = Arc::new(MockTakeoverHost {
+            folder_enabled: Some(false),
+            folder_name: Some("BetterDrive".into()),
+            folder_path: Some(PathBuf::from("/home/alice/BetterDrive")),
+            onedrive: Some(expected_od.clone()),
+            onedrive_stopped: true,
+            takeover_active: true,
+        });
+        let mut state = test_app_state(host.clone());
+        assert!(!state.settings.onboarded);
+
+        let status = state.apply_setup_outcome(SetupOutcome::TakeoverFailed {
+            error: "locked file (failed to restore OneDrive: access denied)".into(),
+            host_state: HostTakeoverSnapshot::capture(host.as_ref()),
+        });
+
+        assert!(status.failed);
+        assert!(status.text.contains("locked file"));
+        assert!(!state.settings.onboarded, "failed takeover must keep settings.onboarded false");
+        assert_eq!(state.folder_enabled, Some(false));
+        assert_eq!(state.folder_name.as_deref(), Some("BetterDrive"));
+        assert_eq!(state.folder_place.as_deref(), Some("/home/alice"));
+        assert_eq!(state.onedrive, Some(expected_od));
+        assert!(state.onedrive_stopped);
+        assert!(state.takeover_active);
     }
 }

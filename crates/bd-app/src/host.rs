@@ -578,3 +578,45 @@ pub(crate) fn dir_disk_usage(root: &std::path::Path) -> (u64, u64) {
     }
     (files, bytes)
 }
+
+/// Snapshot of an account's `folder-place`, `folder-name`, and in-memory folder path
+/// captured before an in-place takeover so mid-way failures restore the prior config.
+#[cfg(any(windows, test))]
+pub(crate) struct FolderConfigSnapshot {
+    place: Option<Vec<u8>>,
+    name: Option<Vec<u8>>,
+    folder: PathBuf,
+}
+
+#[cfg(any(windows, test))]
+impl FolderConfigSnapshot {
+    pub(crate) fn capture(data_dir: &std::path::Path, folder: PathBuf) -> Self {
+        Self {
+            place: std::fs::read(data_dir.join("folder-place")).ok(),
+            name: std::fs::read(data_dir.join("folder-name")).ok(),
+            folder,
+        }
+    }
+
+    pub(crate) fn restore(&self, data_dir: &std::path::Path, slot: &Mutex<PathBuf>) {
+        match &self.place {
+            Some(bytes) => {
+                let _ = std::fs::write(data_dir.join("folder-place"), bytes);
+            }
+            None => {
+                let _ = std::fs::remove_file(data_dir.join("folder-place"));
+            }
+        }
+        match &self.name {
+            Some(bytes) => {
+                let _ = std::fs::write(data_dir.join("folder-name"), bytes);
+            }
+            None => {
+                let _ = std::fs::remove_file(data_dir.join("folder-name"));
+            }
+        }
+        if let Ok(mut current) = slot.lock() {
+            *current = self.folder.clone();
+        }
+    }
+}

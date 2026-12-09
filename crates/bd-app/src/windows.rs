@@ -572,6 +572,9 @@ impl Host for WindowsHost {
         onedrive_folder: &std::path::Path,
         _account_data_dir: &std::path::Path,
     ) -> Result<crate::host::TakeoverSummary, String> {
+        // Snapshot previous folder config so any failure restores everything cleanly.
+        let folder_snapshot = crate::host::FolderConfigSnapshot::capture(&self.data_dir, self.folder());
+
         // 1. Stop BetterDrive's own engine on this account and unregister any prior
         //    BetterDrive sync root at a different path before adopting the new root.
         if let Ok(mut guard) = self.engine.lock() {
@@ -582,21 +585,54 @@ impl Host for WindowsHost {
         if bd_mount::is_registered(&self.data_dir) {
             let _ = bd_mount::unregister(&self.data_dir);
         }
+        self.enabled.store(false, Ordering::Relaxed);
 
         // 2. Stop official OneDrive cleanly and detach its SyncEngines entry for this root
         //    so Office does not COM-revive FileCoAuth.exe / OneDrive.exe.
         crate::onedrive_win::stop(&self.data_dir)?;
         crate::onedrive_win::detach_sync_engine_for_root(&self.data_dir, onedrive_folder);
 
+        // Rollback helper invoked if any subsequent step fails so OneDrive is not left
+        // stopped/detached while BetterDrive remains unmounted.
+        let rollback = |err: String| -> String {
+            if let Ok(mut guard) = self.engine.lock() {
+                if let Some(engine) = guard.take() {
+                    engine.stop();
+                }
+            }
+            if bd_mount::is_registered(&self.data_dir) {
+                let _ = bd_mount::unregister(&self.data_dir);
+            }
+            self.enabled.store(false, Ordering::Relaxed);
+            bd_mount::save_pending_pins(&self.data_dir, &[]);
+            folder_snapshot.restore(&self.data_dir, &self.folder);
+
+            let out = match crate::onedrive_win::restore(&self.data_dir) {
+                Ok(()) => {
+                    crate::onedrive_win::clear_takeover_record(&self.data_dir);
+                    err
+                }
+                Err(restore_err) => {
+                    // Keep `takeover-state.json` on disk so Settings still exposes manual
+                    // recovery controls when OneDrive could not be restored automatically.
+                    format!("{err} (failed to restore OneDrive: {restore_err})")
+                }
+            };
+            crate::explorer_win::refresh();
+            out
+        };
+
         // 3. Persist initial takeover journal BEFORE unregistering OneDrive's sync root so
-        //    a crash or locked-file failure still exposes "Revert to OneDrive" in Settings.
+        //    a crash or unrecoverable failure still exposes "Revert to OneDrive" in Settings.
         let mut record = crate::onedrive_win::TakeoverRecord {
             folder: onedrive_folder.to_path_buf(),
             phase: "preparing".into(),
             unregistered_sync_root_id: None,
             pinned_relative_paths: Vec::new(),
         };
-        crate::onedrive_win::save_takeover_record(&self.data_dir, &record)?;
+        if let Err(e) = crate::onedrive_win::save_takeover_record(&self.data_dir, &record) {
+            return Err(rollback(e));
+        }
 
         // 4. Unregister OneDrive's Cloud Files sync root and scrub any leftover foreign
         //    placeholders (hydrated -> normal NTFS via CfRevertPlaceholder, dehydrated stubs -> removed).
@@ -604,22 +640,35 @@ impl Host for WindowsHost {
             allow_unregistered: true,
             ignore_locked: false,
         };
-        let report = bd_cloudfiles::takeover::prepare_in_place_takeover(onedrive_folder, "OneDrive", &opts)
-            .map_err(|e| e.to_string())?;
+        let report = match bd_cloudfiles::takeover::prepare_in_place_takeover(onedrive_folder, "OneDrive", &opts) {
+            Ok(report) => report,
+            Err(e) => return Err(rollback(e.to_string())),
+        };
 
         record.phase = "adopted".into();
         record.unregistered_sync_root_id = report.unregistered_sync_root_id.clone();
         record.pinned_relative_paths = report.pre_audit.pinned_relative_paths.clone();
-        crate::onedrive_win::save_takeover_record(&self.data_dir, &record)?;
+        if let Err(e) = crate::onedrive_win::save_takeover_record(&self.data_dir, &record) {
+            return Err(rollback(e));
+        }
 
         // 5. Point this BetterDrive account at the exact original OneDrive folder path and
         //    queue the pinned paths so `bd-mount`'s engine restores `PinState::Pinned`
         //    immediately after initial `reconcile()` creates the BetterDrive placeholders.
-        let home = dirs::home_dir().ok_or_else(|| t!("error.no_data_dir").into_owned())?;
-        let adopted = bd_mount::adopt_existing_folder(&self.data_dir, &home, onedrive_folder).map_err(|e| match e {
-            bd_mount::NameError::Invalid => t!("error.folder_place_invalid").into_owned(),
-            bd_mount::NameError::Taken => t!("error.folder_name_taken").into_owned(),
-        })?;
+        let home = match dirs::home_dir() {
+            Some(home) => home,
+            None => return Err(rollback(t!("error.no_data_dir").into_owned())),
+        };
+        let adopted = match bd_mount::adopt_existing_folder(&self.data_dir, &home, onedrive_folder) {
+            Ok(adopted) => adopted,
+            Err(e) => {
+                let msg = match e {
+                    bd_mount::NameError::Invalid => t!("error.folder_place_invalid").into_owned(),
+                    bd_mount::NameError::Taken => t!("error.folder_name_taken").into_owned(),
+                };
+                return Err(rollback(msg));
+            }
+        };
         if let Ok(mut current) = self.folder.lock() {
             *current = adopted.clone();
         }
@@ -627,7 +676,9 @@ impl Host for WindowsHost {
 
         // 6. Register & mount BetterDrive at that exact path; `reconcile()` adopts every
         //    matching directory and hash-verified hydrated file with zero re-download.
-        self.start_engine()?;
+        if let Err(e) = self.start_engine() {
+            return Err(rollback(e));
+        }
         let pins_queued = record.pinned_relative_paths.len();
         record.phase = "mounted".into();
         let _ = crate::onedrive_win::save_takeover_record(&self.data_dir, &record);
