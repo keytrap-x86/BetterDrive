@@ -3782,7 +3782,12 @@ impl Filter {
                 if !repeated {
                     self.source.refused(action, &what, &err);
                 }
-                Err(CloudErrorKind::NotSupported)
+                Err(match err.code {
+                    "locked" => CloudErrorKind::InUse,
+                    "access_denied" | "read_only" => CloudErrorKind::AccessDenied,
+                    "network" | "not_signed_in" => CloudErrorKind::NetworkUnavailable,
+                    _ => CloudErrorKind::NotSupported,
+                })
             }
         }
     }

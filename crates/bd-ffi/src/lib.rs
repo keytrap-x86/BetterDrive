@@ -53,6 +53,7 @@ use bd_auth::{Authenticator, BrowserLogin, DeviceCode, DEFAULT_SCOPES};
 use bd_graph::{CancelToken, GraphClient};
 use bd_provider::{Item, Provider, ProviderError};
 use bd_store::Store;
+use unicode_normalization::UnicodeNormalization;
 pub use bd_sync::push::{PushConfig, WaitOutcome, FALLBACK_POLL_INTERVAL, SAFETY_POLL_INTERVAL};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -767,15 +768,18 @@ impl Bridge {
         // during the upload itself, other calls go through.
         let req = match req {
             Request::CreateFolder { parent, name } => {
+                let name = normalize_nfc(name);
                 return self.write_with_control(write::Op::CreateFolder { parent, name }, cancel, on_progress)
             }
             Request::CreateFile { parent, name, src } => {
+                let name = normalize_nfc(name);
                 return self.write_with_control(write::Op::CreateFile { parent, name, src }, cancel, on_progress)
             }
             Request::Replace { id, src, base } => {
                 return self.write_with_control(write::Op::Replace { id, src, base }, cancel, on_progress)
             }
             Request::Move { id, parent, name, base } => {
+                let name = normalize_nfc(name);
                 return self.write_with_control(
                     write::Op::Move { id, parent, name, base },
                     cancel,
@@ -787,7 +791,10 @@ impl Bridge {
                 name,
                 folder,
                 src,
-            } => return self.match_child(&parent, &name, folder, src.as_deref()),
+            } => {
+                let name = normalize_nfc(name);
+                return self.match_child(&parent, &name, folder, src.as_deref());
+            }
             Request::Delete { id, base, recursive } => {
                 return self.write_with_control(write::Op::Delete { id, base, recursive }, cancel, on_progress)
             }
@@ -843,6 +850,7 @@ impl Bridge {
                     .unwrap_or(Value::Null));
             }
             Request::Child { parent, name } => {
+                let name = normalize_nfc(name);
                 prefs::sync(&self.data_dir);
                 let drive = self.current_drive()?;
                 let reader = self.readers.checkout(drive)?;
@@ -1863,12 +1871,6 @@ impl Bridge {
                 same_parent.then(|| (id.clone(), bd_model::ItemPermissions::EDIT))
             }
         };
-        let lock_target = match &op {
-            write::Op::Replace { id, .. } | write::Op::Delete { id, .. } | write::Op::Move { id, .. } => {
-                Some(id.clone())
-            }
-            _ => None,
-        };
         // What the person attempted (full relative path where known), for refusals & Activity.
         let (action, what, kind, activity_size, keyed_src) = {
             let inner = self.locked()?;
@@ -1950,15 +1952,11 @@ impl Bridge {
                         }
                     }
                 }
-            } else if matches!(e, write::WriteError::Locked(_)) {
-                if let (Some(target), Ok(inner)) = (lock_target, self.locked()) {
-                    if let (Ok(provider), Ok(drive)) = (inner.provider(), inner.drive()) {
-                        let _ = provider
-                            .store()
-                            .remote_set_perm_bit(drive, &target, bd_model::ItemPermissions::CHECKED_OUT_OTHER);
-                    }
-                }
             }
+            // Note: do NOT persist transient HTTP 423 / `resourceLocked` errors into
+            // `CHECKED_OUT_OTHER`: co-authoring / open-file locks expire on OneDrive without
+            // a delta unlock event, so caching them in SQLite would permanently block future
+            // edits/deletes. Authoritative SharePoint checkouts come from delta / REST sync.
             if let write::WriteError::Remote(bd_graph::GraphError::Auth(auth_err)) = e {
                 if auth_err.is_permanent_rejection() {
                     self.mark_needs_sign_in();
@@ -3081,6 +3079,16 @@ fn tell_remote_changes(account: &str, provider: &Provider, drive: i64, before: i
         if let Some(path) = path(id).filter(|p| !p.is_empty()) {
             bd_activity::remote(account, &path, true);
         }
+    }
+}
+
+/// Normalizes a filename to Unicode NFC (OneDrive's canonical form),
+/// returning `name` unchanged without reallocating when already NFC.
+fn normalize_nfc(name: String) -> String {
+    if unicode_normalization::is_nfc(&name) {
+        name
+    } else {
+        name.nfc().collect()
     }
 }
 
@@ -4519,5 +4527,81 @@ mod tests {
         // Token on disk must remain untouched (no scope upgrade attempted).
         let after: Value = serde_json::from_str(&std::fs::read_to_string(&token_path).unwrap()).unwrap();
         assert_eq!(after["scopes"], "Files.ReadWrite User.Read offline_access");
+    }
+
+    #[test]
+    fn child_and_match_child_match_macos_nfd_names_against_nfc_remote_items() {
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let store = Store::open(&dir.path().join("state.db")).unwrap();
+            let acc = store
+                .upsert_account(bd_model::AccountKind::Personal, None, "user@example.com")
+                .unwrap();
+            let drive = store.upsert_drive(acc, "drive-1").unwrap();
+            store
+                .remote_put(
+                    drive,
+                    &bd_model::RemoteItem {
+                        id: "root".into(),
+                        parent_id: None,
+                        name: "root".into(),
+                        is_folder: true,
+                        size: 0,
+                        etag: None,
+                        ctag: None,
+                        quick_xor_hash: None,
+                        modified: None,
+                        package: false,
+                        shared: false,
+                        checked_out_by: None,
+                        remote_drive_id: None,
+                        remote_item_id: None,
+                    },
+                )
+                .unwrap();
+            for (id, nfc_name) in [
+                ("id-videos", "Vid\u{00E9}os"),
+                ("id-pieces", "Pi\u{00E8}ces jointes"),
+            ] {
+                store
+                    .remote_put(
+                        drive,
+                        &bd_model::RemoteItem {
+                            id: id.into(),
+                            parent_id: Some("root".into()),
+                            name: nfc_name.into(),
+                            is_folder: true,
+                            size: 0,
+                            etag: Some("etag-1".into()),
+                            ctag: None,
+                            quick_xor_hash: None,
+                            modified: None,
+                            package: false,
+                            shared: false,
+                            checked_out_by: None,
+                            remote_drive_id: None,
+                            remote_item_id: None,
+                        },
+                    )
+                    .unwrap();
+            }
+        }
+        let bridge = Bridge::open(dir.path()).unwrap();
+
+        // NFD decomposed names as delivered by macOS FileProvider / APFS.
+        for (expected_id, nfd_name) in [
+            ("id-videos", "Vide\u{0301}os"),
+            ("id-pieces", "Pie\u{0300}ces jointes"),
+        ] {
+            let child = ask(&bridge, json!({ "op": "child", "parent": "root", "name": nfd_name }));
+            assert_eq!(child["ok"]["id"], expected_id, "child lookup missed NFD {nfd_name:?}");
+
+            let matched = ask(
+                &bridge,
+                json!({ "op": "match_child", "parent": "root", "name": nfd_name, "folder": true }),
+            );
+            assert_eq!(matched["ok"]["item"]["id"], expected_id);
+            assert_eq!(matched["ok"]["matches"], true);
+        }
     }
 }

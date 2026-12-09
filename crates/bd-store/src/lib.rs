@@ -19,7 +19,7 @@ pub enum StoreError {
 
 pub type Result<T> = std::result::Result<T, StoreError>;
 
-const SCHEMA_VERSION: i64 = 15;
+const SCHEMA_VERSION: i64 = 16;
 
 mod mounts;
 pub mod outbox;
@@ -244,7 +244,7 @@ impl Store {
         conn.pragma_update(None, "cache_size", -1024)?;
         let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         // Migrations in order: a database at version N gets steps N.. .
-        let steps: [&str; 15] = [
+        let steps: [&str; 16] = [
             SCHEMA_V1,
             trees::SCHEMA_V2,
             trees::SCHEMA_V3,
@@ -260,6 +260,7 @@ impl Store {
             trees::SCHEMA_V13,
             mounts::SCHEMA_V14,
             outbox::SCHEMA_V15,
+            trees::SCHEMA_V16,
         ];
         if !(0..=SCHEMA_VERSION).contains(&version) {
             return Err(StoreError::SchemaTooNew(version));
@@ -1492,8 +1493,8 @@ mod tests {
     }
 
     #[test]
-    fn incremental_migrations_from_v1_through_v14_preserve_data_and_apply_side_effects() {
-        let steps: [&str; 14] = [
+    fn incremental_migrations_from_v1_through_v15_preserve_data_and_apply_side_effects() {
+        let steps: [&str; 15] = [
             SCHEMA_V1,
             trees::SCHEMA_V2,
             trees::SCHEMA_V3,
@@ -1508,6 +1509,7 @@ mod tests {
             trees::SCHEMA_V12,
             trees::SCHEMA_V13,
             mounts::SCHEMA_V14,
+            outbox::SCHEMA_V15,
         ];
 
         for start_ver in 1..SCHEMA_VERSION {

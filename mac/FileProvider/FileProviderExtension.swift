@@ -333,11 +333,22 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
 
     /// Maps `name_taken` into `NSFileProviderError.filenameCollision` with the colliding
     /// item populated (required by `NSFileProviderReplicatedExtension`).
+    /// If the colliding item is missing from local SQLite (e.g. created on another device
+    /// since the last delta), runs one delta refresh and retries the lookup so macOS never
+    /// receives a bare `.filenameCollision` without `NSFileProviderErrorItemKey`.
     private func collisionAwareError(_ error: Error, engine: Engine, parentID: String, name: String, rootID: String) -> Error {
         if let e = error as? EngineError, e.code == "name_taken" {
-            if let existing = try? engine.call("child", ["parent": parentID, "name": name]),
+            let normalizedName = name.precomposedStringWithCanonicalMapping
+            if let existing = try? engine.call("child", ["parent": parentID, "name": normalizedName]),
                let colliding = Item(json: existing, rootID: rootID) {
                 return NSError.fileProviderErrorForCollision(with: colliding)
+            }
+            if (try? engine.call("refresh")) != nil {
+                NSFileProviderManager(for: domain)?.signalEnumerator(for: .workingSet) { _ in }
+                if let existing = try? engine.call("child", ["parent": parentID, "name": normalizedName]),
+                   let colliding = Item(json: existing, rootID: rootID) {
+                    return NSError.fileProviderErrorForCollision(with: colliding)
+                }
             }
         }
         return Enumerator.providerError(error)
@@ -479,7 +490,8 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
                     options: NSFileProviderCreateItemOptions = [], request: NSFileProviderRequest,
                     completionHandler: @escaping (NSFileProviderItem?, NSFileProviderItemFields, Bool, Error?) -> Void) -> Progress {
         let progress = Progress(totalUnitCount: 1)
-        let name = itemTemplate.filename
+        // Normalize macOS NFD filenames to NFC so lookups match OneDrive's precomposed names.
+        let name = itemTemplate.filename.precomposedStringWithCanonicalMapping
         let parent = itemTemplate.parentItemIdentifier
         let type = itemTemplate.contentType ?? .data
         enqueueTransfer(
@@ -586,7 +598,8 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
                     completionHandler: @escaping (NSFileProviderItem?, NSFileProviderItemFields, Bool, Error?) -> Void) -> Progress {
         let progress = Progress(totalUnitCount: 1)
         let identifier = item.itemIdentifier
-        let name = item.filename
+        // Normalize macOS NFD filenames to NFC so renames and collision lookups match OneDrive.
+        let name = item.filename.precomposedStringWithCanonicalMapping
         let parent = item.parentItemIdentifier
         enqueueTransfer(
             progress: progress,

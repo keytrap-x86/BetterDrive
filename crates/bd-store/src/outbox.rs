@@ -824,17 +824,21 @@ impl Store {
         Ok(Some(parts.join("/")))
     }
 
-    /// Effective live child of `parent_id` with `name` (case-insensitive, like OneDrive).
+    /// Effective live child of `parent_id` with `name` (NFC-normalized and case-insensitive, like OneDrive).
     pub fn effective_child(&self, drive: i64, parent_id: &str, name: &str) -> Result<Option<RemoteRow>> {
         let parent_resolved = self.resolve_id(drive, parent_id)?;
+        let nfc_name = crate::trees::to_nfc(name);
         if !self.has_pending_ops(drive)? {
-            return self.remote_child(drive, &parent_resolved, name);
+            return self.remote_child(drive, &parent_resolved, nfc_name.as_ref());
         }
+        let same = |candidate: &str| {
+            crate::trees::to_nfc(candidate).eq_ignore_ascii_case(nfc_name.as_ref())
+        };
         let overlay = self.pending_overlay(drive)?;
         // 1. Check created folders in this parent.
         for row in overlay.created.values() {
             if row.parent_id.as_deref() == Some(parent_resolved.as_str())
-                && row.name.eq_ignore_ascii_case(name)
+                && same(&row.name)
                 && !overlay.is_explicitly_deleted(&row.id)
             {
                 if let Some(eff) = self.effective_get_with_overlay(drive, &row.id, &overlay)? {
@@ -846,7 +850,7 @@ impl Store {
         }
         // 2. Check moved items whose effective parent is `parent_resolved`.
         for (id, (p, n)) in &overlay.moved {
-            if p == &parent_resolved && n.eq_ignore_ascii_case(name) && !overlay.is_explicitly_deleted(id) {
+            if p == &parent_resolved && same(n) && !overlay.is_explicitly_deleted(id) {
                 if let Some(eff) = self.effective_get_with_overlay(drive, id, &overlay)? {
                     if !eff.deleted {
                         return Ok(Some(eff));
@@ -855,11 +859,11 @@ impl Store {
             }
         }
         // 3. Check DB child, ensuring it was not deleted or moved away in overlay.
-        if let Some(db_child) = self.remote_child(drive, &parent_resolved, name)? {
+        if let Some(db_child) = self.remote_child(drive, &parent_resolved, nfc_name.as_ref())? {
             if let Some(eff) = self.effective_get_with_overlay(drive, &db_child.id, &overlay)? {
                 if !eff.deleted
                     && eff.parent_id.as_deref() == Some(parent_resolved.as_str())
-                    && eff.name.eq_ignore_ascii_case(name)
+                    && same(&eff.name)
                 {
                     return Ok(Some(eff));
                 }
