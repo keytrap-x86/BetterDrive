@@ -6,6 +6,7 @@ use bd_ffi::prefs::Prefs;
 use rust_i18n::t;
 
 use crate::host::{Host, OneDriveFound, TaskProgressSnapshot};
+#[cfg(not(test))]
 use crate::i18n;
 use crate::settings::Settings;
 
@@ -92,6 +93,7 @@ impl AppState {
         let mut settings = Settings::default().with_overrides();
         // BD_SETUP=1 shows the first-run setup instead of the window.
         settings.onboarded = std::env::var_os("BD_SETUP").is_none();
+        #[cfg(not(test))]
         i18n::apply(settings.language);
         let refusal = |key: &str, time: &str, action: &str, what: &str, code: &str| Refusal {
             key: key.to_string().into(),

@@ -39,7 +39,7 @@ pub(crate) use engine::{call, call_detailed, EngineClient};
 pub use migration_match::{
     onedrive_warning_count, show_overview_onedrive_card, show_settings_onedrive_section,
 };
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 pub(crate) use migration_match::select_matching_takeover_drive;
 pub(crate) use types::{activity_changed, task_belongs_to_account, SharedGlobalSnapshot};
 pub use types::{
