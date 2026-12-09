@@ -38,6 +38,9 @@ pub struct Entry {
     pub can_edit: bool,
     /// True when the user can delete this item (`DeleteListItems`).
     pub can_delete: bool,
+    /// Precomputed effective writability (combining item permissions and active write scope).
+    /// `None` means the source did not precompute it, so adapters fall back to probing.
+    pub writable: Option<bool>,
 }
 
 /// What a placeholder remembers of its item: identifier, version, and compact
@@ -335,6 +338,7 @@ mod tests {
             can_add: true,
             can_edit: true,
             can_delete: true,
+            writable: None,
         };
         assert_eq!(read_mark(&mark(&entry)), Some(("A!1", "v2")));
         assert!(!read_mark_shared(&mark(&entry)));

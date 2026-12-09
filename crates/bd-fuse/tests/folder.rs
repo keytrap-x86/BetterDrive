@@ -45,6 +45,7 @@ impl Drive {
             can_add: true,
             can_edit: true,
             can_delete: true,
+            writable: None,
         };
         let item = Item {
             entry,

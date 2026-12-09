@@ -38,6 +38,7 @@ fn file(id: &str, name: &str, size: usize, version: &str) -> Entry {
         can_add: true,
         can_edit: true,
         can_delete: true,
+        writable: None,
     }
 }
 
@@ -55,6 +56,7 @@ fn folder(id: &str, name: &str) -> Entry {
         can_add: true,
         can_edit: true,
         can_delete: true,
+        writable: None,
     }
 }
 
