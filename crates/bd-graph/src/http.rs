@@ -14,7 +14,7 @@ use bd_model::RemoteItem;
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt, BufWriter};
 
 use crate::limits::{self, Direction};
-use crate::wire::{parse_delta_page, parse_item};
+use crate::wire::{parse_delta_page, parse_item, parse_items_page};
 use crate::{CancelToken, DeltaSource, DownloadExpectation, DownloadReceipt, GraphError, RemoteDrive, Result};
 
 /// Races `fut` against an optional [`CancelToken`] so active HTTP streams and waits abort immediately.
@@ -126,7 +126,7 @@ impl DownloadUrlCache {
 }
 
 const DELTA_SELECT: &str =
-    "id,name,size,eTag,cTag,lastModifiedDateTime,parentReference,folder,file,package,deleted,root,shared,publication";
+    "id,name,size,eTag,cTag,lastModifiedDateTime,parentReference,folder,file,package,deleted,root,shared,publication,remoteItem";
 
 /// Native OneDrive / SharePoint browser action URLs for an item.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -480,6 +480,99 @@ impl GraphClient {
             });
         }
         Err(GraphError::Throttled { attempts: MAX_ATTEMPTS })
+    }
+
+    /// Fetches one page of `/me/drive/sharedWithMe` items.
+    pub async fn shared_with_me_page(&self, next_link: Option<&str>) -> Result<(Vec<RemoteItem>, Option<String>)> {
+        let mut first;
+        let url = match next_link {
+            Some(l) => {
+                if !same_origin(&self.base, l) {
+                    return Err(GraphError::Status {
+                        status: 400,
+                        body: "refusing to send credentials to sharedWithMe link with unexpected origin".into(),
+                    });
+                }
+                l
+            }
+            None => {
+                first = format!("{}/me/drive/sharedWithMe?$select={DELTA_SELECT}", self.base);
+                if let Some(top) = self.delta_top {
+                    first.push_str(&format!("&$top={top}"));
+                }
+                &first
+            }
+        };
+        let body = self.get(url).await?;
+        Ok(parse_items_page(&body)?)
+    }
+
+    /// Fetches all items shared directly with the signed-in user (`/me/drive/sharedWithMe`).
+    pub async fn shared_with_me(&self) -> Result<Vec<RemoteItem>> {
+        let mut out = Vec::new();
+        let mut next: Option<String> = None;
+        loop {
+            let (items, link) = self.shared_with_me_page(next.as_deref()).await?;
+            out.extend(items);
+            match link {
+                Some(l) => next = Some(l),
+                None => return Ok(out),
+            }
+        }
+    }
+
+    /// Fetches one page of an item-scoped delta feed (`{drive_path}/items/{item_id}/delta`).
+    pub async fn item_delta_page(&self, item_id: &str, link: Option<&str>) -> Result<DeltaPage> {
+        let mut first;
+        let url = match link {
+            Some(l) => {
+                if !same_origin(&self.base, l) {
+                    return Err(GraphError::Status {
+                        status: 400,
+                        body: "refusing to send credentials to delta link with unexpected origin".into(),
+                    });
+                }
+                l
+            }
+            None => {
+                first = format!("{}/delta?$select={}", self.item_url(item_id), DELTA_SELECT);
+                if let Some(top) = self.delta_top {
+                    first.push_str(&format!("&$top={top}"));
+                }
+                &first
+            }
+        };
+        let body = self.get(url).await?;
+        Ok(parse_delta_page(&body)?)
+    }
+
+    /// Fetches one page of a folder's children (`{drive_path}/items/{item_id}/children`).
+    pub async fn list_children_page(
+        &self,
+        item_id: &str,
+        next_link: Option<&str>,
+    ) -> Result<(Vec<RemoteItem>, Option<String>)> {
+        let mut first;
+        let url = match next_link {
+            Some(l) => {
+                if !same_origin(&self.base, l) {
+                    return Err(GraphError::Status {
+                        status: 400,
+                        body: "refusing to send credentials to children link with unexpected origin".into(),
+                    });
+                }
+                l
+            }
+            None => {
+                first = format!("{}/children?$select={}", self.item_url(item_id), DELTA_SELECT);
+                if let Some(top) = self.delta_top {
+                    first.push_str(&format!("&$top={top}"));
+                }
+                &first
+            }
+        };
+        let body = self.get(url).await?;
+        Ok(parse_items_page(&body)?)
     }
 
     /// Fetches the current metadata for one item by ID (used to verify whether a
@@ -1810,6 +1903,83 @@ impl RemoteDrive for GraphClient {
         let v: serde_json::Value = serde_json::from_slice(&body)?;
         Ok(v["value"].as_array().is_some_and(|arr| !arr.is_empty()))
     }
+
+    async fn download_from_drive(
+        &mut self,
+        remote_drive_id: &str,
+        remote_item_id: &str,
+        dest: &Path,
+        expected: &DownloadExpectation,
+    ) -> Result<DownloadReceipt> {
+        let mut target = self.clone().for_drive(remote_drive_id);
+        target.download(remote_item_id, dest, expected).await
+    }
+
+    async fn upload_new_in_drive(
+        &mut self,
+        remote_drive_id: &str,
+        parent_item_id: &str,
+        name: &str,
+        src: &Path,
+    ) -> Result<RemoteItem> {
+        let mut target = self.clone().for_drive(remote_drive_id);
+        target.upload_new(parent_item_id, name, src).await
+    }
+
+    async fn upload_replace_in_drive(
+        &mut self,
+        remote_drive_id: &str,
+        remote_item_id: &str,
+        if_match: &str,
+        src: &Path,
+    ) -> Result<RemoteItem> {
+        let mut target = self.clone().for_drive(remote_drive_id);
+        target.upload_replace(remote_item_id, if_match, src).await
+    }
+
+    async fn create_folder_in_drive(
+        &mut self,
+        remote_drive_id: &str,
+        parent_item_id: &str,
+        name: &str,
+    ) -> Result<RemoteItem> {
+        let mut target = self.clone().for_drive(remote_drive_id);
+        target.create_folder(parent_item_id, name).await
+    }
+
+    async fn move_item_in_drive(
+        &mut self,
+        remote_drive_id: &str,
+        remote_item_id: &str,
+        new_parent_item_id: &str,
+        new_name: &str,
+        if_match: Option<&str>,
+    ) -> Result<RemoteItem> {
+        let mut target = self.clone().for_drive(remote_drive_id);
+        target
+            .move_item(remote_item_id, new_parent_item_id, new_name, if_match)
+            .await
+    }
+
+    async fn delete_in_drive(
+        &mut self,
+        remote_drive_id: &str,
+        remote_item_id: &str,
+        if_match: Option<&str>,
+    ) -> Result<()> {
+        let mut target = self.clone().for_drive(remote_drive_id);
+        target.delete(remote_item_id, if_match).await
+    }
+
+    async fn get_item_in_drive(&mut self, remote_drive_id: &str, remote_item_id: &str) -> Result<RemoteItem> {
+        let target = self.clone().for_drive(remote_drive_id);
+        GraphClient::get_item(&target, remote_item_id).await
+    }
+
+    async fn has_children_in_drive(&mut self, remote_drive_id: &str, remote_item_id: &str) -> Result<bool> {
+        let mut target = self.clone().for_drive(remote_drive_id);
+        target.has_children(remote_item_id).await
+    }
 }
 
 #[async_trait]
@@ -1836,6 +2006,30 @@ impl DeltaSource for GraphClient {
         };
         let body = self.get(url).await?;
         Ok(parse_delta_page(&body)?)
+    }
+
+    async fn item_delta_page(
+        &mut self,
+        remote_drive_id: &str,
+        remote_item_id: &str,
+        link: Option<&str>,
+    ) -> Result<DeltaPage> {
+        let target = self.clone().for_drive(remote_drive_id);
+        GraphClient::item_delta_page(&target, remote_item_id, link).await
+    }
+
+    async fn list_children_page(
+        &mut self,
+        remote_drive_id: &str,
+        remote_item_id: &str,
+        next_link: Option<&str>,
+    ) -> Result<(Vec<RemoteItem>, Option<String>)> {
+        let target = self.clone().for_drive(remote_drive_id);
+        GraphClient::list_children_page(&target, remote_item_id, next_link).await
+    }
+
+    async fn shared_with_me(&mut self) -> Result<Vec<RemoteItem>> {
+        GraphClient::shared_with_me(self).await
     }
 }
 

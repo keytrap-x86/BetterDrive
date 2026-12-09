@@ -1260,7 +1260,7 @@ impl Bridge {
         }
         let current_prefs = prefs::sync(&self.data_dir);
         let drive = self.current_drive()?;
-        let (rel_path, size, expected) = {
+        let (rel_path, size, expected, remote_target) = {
             let reader = self.readers.checkout(drive)?;
             let mut cache = HashMap::new();
             if hidden_cached(&reader, drive, id, &mut cache) {
@@ -1279,14 +1279,25 @@ impl Bridge {
                 .flatten()
                 .filter(|p| !p.is_empty())
                 .unwrap_or_else(|| item.name.clone());
+            let remote_target = item
+                .remote_drive_id
+                .clone()
+                .zip(item.remote_item_id.clone());
             let remote_row = reader.store().remote_get(drive, id).ok().flatten();
             let size = remote_row.as_ref().map_or(item.size, |r| r.size);
+            let is_file_shortcut = remote_row
+                .as_ref()
+                .is_some_and(|r| r.mount_id.is_none() && r.remote_drive_id.is_some());
             let expected = bd_graph::DownloadExpectation {
                 size: Some(size),
                 quick_xor_hash: remote_row.as_ref().and_then(|r| r.hash.clone()),
-                if_match: remote_row.as_ref().and_then(|r| r.etag.clone()),
+                if_match: if is_file_shortcut {
+                    None
+                } else {
+                    remote_row.as_ref().and_then(|r| r.etag.clone())
+                },
             };
-            (rel_path, size, expected)
+            (rel_path, size, expected, remote_target)
         };
         static FETCH_SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let serial = FETCH_SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1298,10 +1309,26 @@ impl Bridge {
         let graph = self.graph()?;
         let account = self.data_dir.to_string_lossy().into_owned();
         let doing = bd_activity::begin(&account, bd_activity::Kind::Download, &rel_path, size);
-        match self
-            .runtime
-            .block_on(graph.download_cancellable(id, &tmp, &expected, cancel, on_progress))
-        {
+        let download = match remote_target {
+            Some((rd, ri)) => {
+                let target_graph = graph.for_drive(rd);
+                self.runtime.block_on(target_graph.download_cancellable(
+                    &ri,
+                    &tmp,
+                    &expected,
+                    cancel,
+                    on_progress,
+                ))
+            }
+            None => self.runtime.block_on(graph.download_cancellable(
+                id,
+                &tmp,
+                &expected,
+                cancel,
+                on_progress,
+            )),
+        };
+        match download {
             Ok(_receipt) => {
                 if let Err(e) = std::fs::rename(&tmp, dest) {
                     let _ = std::fs::remove_file(&tmp);
@@ -1417,7 +1444,7 @@ impl Bridge {
                 }
                 task
             });
-        let scan = self.runtime.block_on(bd_sync::observe_remote(
+        let mut scan = self.runtime.block_on(bd_sync::observe_remote(
             &mut graph,
             scan_provider.store_mut(),
             drive,
@@ -1445,6 +1472,18 @@ impl Bridge {
                 }
             },
         ));
+        if let Ok(primary_scan) = &mut scan {
+            if let Ok(mount_scan) = self.runtime.block_on(bd_sync::observe_mounts(
+                &mut graph,
+                scan_provider.store_mut(),
+                drive,
+                |_| {},
+            )) {
+                primary_scan.pages += mount_scan.pages;
+                primary_scan.upserted += mount_scan.upserted;
+                primary_scan.deleted += mount_scan.deleted;
+            }
+        }
         drop(doing);
         self.reading.store(0, Ordering::Relaxed);
         self.reading_total.store(0, Ordering::Relaxed);
@@ -1726,6 +1765,13 @@ impl Bridge {
                 if let (Some((target, bit)), Ok(inner)) = (reactive_perm_target, self.locked()) {
                     if let (Ok(provider), Ok(drive)) = (inner.provider(), inner.drive()) {
                         let _ = provider.store().remote_clear_perm_bit(drive, &target, bit);
+                        if let Ok(Some(row)) = provider.store().remote_get(drive, &target) {
+                            if let Some(mid) = row.mount_id {
+                                let _ = provider.store().mark_mount_read_only(drive, mid);
+                            } else if let Ok(Some(m)) = provider.store().get_mount_by_anchor(drive, &target) {
+                                let _ = provider.store().mark_mount_read_only(drive, m.mount_id);
+                            }
+                        }
                     }
                 }
             } else if matches!(e, write::WriteError::Locked(_)) {
@@ -3018,6 +3064,8 @@ mod tests {
             package: false,
             shared: false,
             checked_out_by: None,
+            remote_drive_id: None,
+            remote_item_id: None,
         })
     }
 
@@ -3899,6 +3947,8 @@ mod tests {
                         package: false,
                         shared: false,
                         checked_out_by: None,
+                        remote_drive_id: None,
+                        remote_item_id: None,
                     }),
                     RemoteChange::Upsert(RemoteItem {
                         id: "F0".into(),
@@ -3913,6 +3963,8 @@ mod tests {
                         package: false,
                         shared: false,
                         checked_out_by: None,
+                        remote_drive_id: None,
+                        remote_item_id: None,
                     }),
                     RemoteChange::Upsert(RemoteItem {
                         id: "FNOHASH".into(),
@@ -3927,6 +3979,8 @@ mod tests {
                         package: false,
                         shared: false,
                         checked_out_by: None,
+                        remote_drive_id: None,
+                        remote_item_id: None,
                     }),
                 ],
                 None,

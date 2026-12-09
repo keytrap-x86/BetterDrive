@@ -138,6 +138,22 @@ pub fn stays_local_path(rel_path: &str) -> bool {
     is_ignored(basename) || basename.starts_with("._") || crate::prefs::current().excludes_path(rel_path)
 }
 
+/// Cross-drive routing details for a write targeting a remote/mounted drive.
+#[derive(Debug)]
+struct CrossDriveTarget {
+    drive_id: String,
+    /// Target item ID on the remote drive (for Replace / Move / Delete).
+    item_id: Option<String>,
+    /// Target parent ID on the remote drive (for CreateFolder / CreateFile / Move).
+    parent_id: Option<String>,
+    /// Mount ID in `shared_mounts` when the item lives inside a mounted share.
+    mount_id: Option<i64>,
+    /// Local parent ID in `items` (anchor or namespaced ID) for recording the result.
+    local_parent_id: Option<String>,
+    /// Local item ID in `items` (for Replace / Delete / Move).
+    local_item_id: Option<String>,
+}
+
 /// A checked write, ready to go. Checking and recording touch the
 /// database; sending does not need it: several uploads can therefore
 /// happen at the same time.
@@ -152,17 +168,125 @@ pub struct Plan {
     cached_hash: Option<String>,
     /// True when `Op::Delete` targets a folder.
     is_folder: bool,
+    /// Present when this write must be sent to another drive (mounted share or file shortcut).
+    cross_drive: Option<CrossDriveTarget>,
 }
 
 /// What the server did.
 #[derive(Debug)]
 pub enum Done {
     Wrote(RemoteItem),
+    WroteInMount {
+        item: RemoteItem,
+        mount_id: i64,
+        target_drive_id: String,
+        local_parent_id: String,
+    },
     Deleted(String),
 }
 
 impl Plan {
     pub async fn run<R: RemoteDrive>(self, remote: &mut R) -> Result<Done> {
+        if let Some(target) = self.cross_drive {
+            let wrap = |mut item: RemoteItem| -> Done {
+                if let Some(mid) = target.mount_id {
+                    let raw_id = item.id.clone();
+                    item.id = bd_store::mount_item_id(mid, &raw_id);
+                    if let Some(ref lp) = target.local_parent_id {
+                        item.parent_id = Some(lp.clone());
+                    }
+                    item.remote_drive_id = Some(target.drive_id.clone());
+                    item.remote_item_id = Some(raw_id);
+                    Done::WroteInMount {
+                        item,
+                        mount_id: mid,
+                        target_drive_id: target.drive_id.clone(),
+                        local_parent_id: target.local_parent_id.clone().unwrap_or_default(),
+                    }
+                } else {
+                    // Direct file shortcut on the primary drive: keep local shortcut ID and parent.
+                    let raw_id = item.id.clone();
+                    if let Some(ref lid) = target.local_item_id {
+                        item.id = lid.clone();
+                    }
+                    if let Some(ref lp) = target.local_parent_id {
+                        item.parent_id = Some(lp.clone());
+                    }
+                    item.remote_drive_id = Some(target.drive_id.clone());
+                    item.remote_item_id = Some(raw_id);
+                    Done::Wrote(item)
+                }
+            };
+            return Ok(match self.op {
+                Op::CreateFolder { name, .. } => {
+                    let parent = target.parent_id.as_deref().ok_or(WriteError::Changed)?;
+                    wrap(remote.create_folder_in_drive(&target.drive_id, parent, &name).await?)
+                }
+                Op::CreateFile { name, src, .. } => {
+                    let parent = target.parent_id.as_deref().ok_or(WriteError::Changed)?;
+                    wrap(remote.upload_new_in_drive(&target.drive_id, parent, &name, &src).await?)
+                }
+                Op::Replace { src, .. } => {
+                    let etag = self.if_match.ok_or(WriteError::Changed)?;
+                    let item_id = target.item_id.as_deref().ok_or(WriteError::Changed)?;
+                    match remote
+                        .upload_replace_in_drive(&target.drive_id, item_id, &etag, &src)
+                        .await
+                    {
+                        Ok(item) => wrap(item),
+                        Err(GraphError::PreconditionFailed) => {
+                            let latest = remote
+                                .get_item_in_drive(&target.drive_id, item_id)
+                                .await
+                                .map_err(|_| WriteError::Changed)?;
+                            let content_unchanged = (self.cached_size == Some(0) && latest.size == 0)
+                                || (self.cached_hash.is_some()
+                                    && latest.quick_xor_hash.as_deref() == self.cached_hash.as_deref());
+                            if !content_unchanged {
+                                return Err(WriteError::Changed);
+                            }
+                            let fresh_etag = latest
+                                .etag
+                                .as_deref()
+                                .filter(|e| !e.is_empty())
+                                .ok_or(WriteError::Changed)?;
+                            wrap(
+                                remote
+                                    .upload_replace_in_drive(&target.drive_id, item_id, fresh_etag, &src)
+                                    .await?,
+                            )
+                        }
+                        Err(e) => return Err(e.into()),
+                    }
+                }
+                Op::Move { name, .. } => {
+                    let item_id = target.item_id.as_deref().ok_or(WriteError::Changed)?;
+                    let parent = target.parent_id.as_deref().ok_or(WriteError::Changed)?;
+                    wrap(
+                        remote
+                            .move_item_in_drive(&target.drive_id, item_id, parent, &name, self.if_match.as_deref())
+                            .await?,
+                    )
+                }
+                Op::Delete { id, recursive, .. } => {
+                    let item_id = target.item_id.as_deref().ok_or(WriteError::Changed)?;
+                    if self.is_folder
+                        && !recursive
+                        && remote.has_children_in_drive(&target.drive_id, item_id).await?
+                    {
+                        return Err(WriteError::NotEmpty);
+                    }
+                    match remote
+                        .delete_in_drive(&target.drive_id, item_id, self.if_match.as_deref())
+                        .await
+                    {
+                        Ok(()) | Err(GraphError::NotFound) => {}
+                        Err(e) => return Err(e.into()),
+                    }
+                    Done::Deleted(id)
+                }
+            });
+        }
         Ok(match self.op {
             Op::CreateFolder { parent, name } => Done::Wrote(remote.create_folder(&parent, &name).await?),
             Op::CreateFile { parent, name, src } => Done::Wrote(remote.upload_new(&parent, &name, &src).await?),
@@ -287,6 +411,11 @@ impl Guard<'_> {
         }
         let row = self.store.remote_get(self.drive, id)?.filter(|r| !r.deleted);
         let row = row.ok_or_else(|| WriteError::NotFound(id.to_owned()))?;
+        if let Some(mid) = row.mount_id {
+            if self.store.is_mount_inaccessible(mid)? {
+                return Err(WriteError::NotFound(id.to_owned()));
+            }
+        }
         let out = || WriteError::OutOfScope(row.name.clone());
         if row.package {
             return Err(out());
@@ -370,12 +499,42 @@ impl Guard<'_> {
         }
     }
 
+    /// Resolves the mount ID associated with `row` (either an item inside a mount,
+    /// or the folder anchor that owns a mount).
+    fn mount_id_for_folder(&self, row: &RemoteRow) -> Result<Option<i64>> {
+        if let Some(mid) = row.mount_id {
+            return Ok(Some(mid));
+        }
+        if row.remote_drive_id.is_some() && row.is_folder {
+            return Ok(self
+                .store
+                .get_mount_by_anchor(self.drive, &row.id)?
+                .map(|m| m.mount_id));
+        }
+        Ok(None)
+    }
+
+    fn ensure_mount_writable(&self, mount_id: Option<i64>, name: &str) -> Result<()> {
+        if let Some(mid) = mount_id {
+            if let Some(m) = self.store.get_mount(mid)? {
+                if m.inaccessible {
+                    return Err(WriteError::NotFound(name.to_owned()));
+                }
+                if m.read_only {
+                    return Err(WriteError::AccessDenied(name.to_owned()));
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Checks the write. No network call happens before this succeeds.
     pub fn check(&self, op: Op) -> Result<Plan> {
         let mut if_match = None;
         let mut cached_size = None;
         let mut cached_hash = None;
         let mut is_folder = false;
+        let mut cross_drive = None;
         match &op {
             Op::CreateFolder { parent, name } | Op::CreateFile { parent, name, .. } => {
                 // System/temporary/excluded files (.DS_Store, ._*, .sb-*, user exclusions)
@@ -385,6 +544,8 @@ impl Guard<'_> {
                     return Err(WriteError::Ignored(name.to_owned()));
                 }
                 let parent_row = self.folder(parent)?;
+                let mount_id = self.mount_id_for_folder(&parent_row)?;
+                self.ensure_mount_writable(mount_id, &parent_row.name)?;
                 if parent_row.perms.requires_checkout() {
                     return Err(WriteError::Locked(format!(
                         "{} requires check-out on SharePoint",
@@ -395,6 +556,16 @@ impl Guard<'_> {
                     return Err(WriteError::AccessDenied(parent_row.name));
                 }
                 self.free_name(parent, name, None)?;
+                if let (Some(rd), Some(ri)) = (&parent_row.remote_drive_id, &parent_row.remote_item_id) {
+                    cross_drive = Some(CrossDriveTarget {
+                        drive_id: rd.clone(),
+                        item_id: None,
+                        parent_id: Some(ri.clone()),
+                        mount_id,
+                        local_parent_id: Some(parent_row.id.clone()),
+                        local_item_id: None,
+                    });
+                }
             }
             Op::Replace { id, base, .. } => {
                 let row = self.inside(id, true)?;
@@ -406,6 +577,7 @@ impl Guard<'_> {
                         return Err(WriteError::Ignored(row.name));
                     }
                 }
+                self.ensure_mount_writable(row.mount_id, &row.name)?;
                 if row.perms.is_locked() {
                     return Err(WriteError::Locked(row.name));
                 }
@@ -424,10 +596,23 @@ impl Guard<'_> {
                 cached_size = Some(row.size);
                 cached_hash = row.hash;
                 if_match = Some(etag);
+                if let (Some(rd), Some(ri)) = (&row.remote_drive_id, &row.remote_item_id) {
+                    cross_drive = Some(CrossDriveTarget {
+                        drive_id: rd.clone(),
+                        item_id: Some(ri.clone()),
+                        parent_id: None,
+                        mount_id: row.mount_id,
+                        local_parent_id: row.parent_id.clone(),
+                        local_item_id: Some(row.id.clone()),
+                    });
+                }
             }
             Op::Move { id, parent, name, base } => {
                 let row = self.inside(id, true)?;
                 let dest = self.folder(parent)?;
+                let dest_mount_id = self.mount_id_for_folder(&dest)?;
+                self.ensure_mount_writable(row.mount_id, &row.name)?;
+                self.ensure_mount_writable(dest_mount_id, &dest.name)?;
                 if row.perms.is_locked() {
                     return Err(WriteError::Locked(row.name));
                 }
@@ -469,9 +654,34 @@ impl Guard<'_> {
                     }
                     if_match = row.etag;
                 }
+                // Determine whether source and destination are on the same drive.
+                // Note: moving/renaming a shortcut anchor itself (`row.mount_id.is_none()`)
+                // operates on the primary drive.
+                let src_drive = row.mount_id.and(row.remote_drive_id.as_deref());
+                let dst_drive = dest_mount_id.and(dest.remote_drive_id.as_deref());
+                if src_drive != dst_drive {
+                    return Err(WriteError::AccessDenied(
+                        "cannot move items across different drives".into(),
+                    ));
+                }
+                if let (Some(rd), Some(ri), Some(dest_ri)) = (
+                    src_drive,
+                    row.remote_item_id.as_deref(),
+                    dest.remote_item_id.as_deref(),
+                ) {
+                    cross_drive = Some(CrossDriveTarget {
+                        drive_id: rd.to_owned(),
+                        item_id: Some(ri.to_owned()),
+                        parent_id: Some(dest_ri.to_owned()),
+                        mount_id: row.mount_id,
+                        local_parent_id: Some(dest.id.clone()),
+                        local_item_id: Some(row.id.clone()),
+                    });
+                }
             }
             Op::Delete { id, base, recursive } => {
                 let row = self.inside(id, true)?;
+                self.ensure_mount_writable(row.mount_id, &row.name)?;
                 if row.perms.is_locked() {
                     return Err(WriteError::Locked(row.name));
                 }
@@ -493,6 +703,22 @@ impl Guard<'_> {
                     }
                     if_match = row.etag;
                 }
+                // Deleting an item *inside* a mounted share deletes it on the target drive;
+                // deleting a shortcut anchor (`mount_id == None`) removes the shortcut on the primary drive.
+                if let (Some(mid), Some(rd), Some(ri)) = (
+                    row.mount_id,
+                    row.remote_drive_id.as_deref(),
+                    row.remote_item_id.as_deref(),
+                ) {
+                    cross_drive = Some(CrossDriveTarget {
+                        drive_id: rd.to_owned(),
+                        item_id: Some(ri.to_owned()),
+                        parent_id: None,
+                        mount_id: Some(mid),
+                        local_parent_id: row.parent_id.clone(),
+                        local_item_id: Some(row.id.clone()),
+                    });
+                }
             }
         }
         Ok(Plan {
@@ -501,6 +727,7 @@ impl Guard<'_> {
             cached_size,
             cached_hash,
             is_folder,
+            cross_drive,
         })
     }
 
@@ -509,6 +736,21 @@ impl Guard<'_> {
         match done {
             Done::Wrote(item) => {
                 self.store.remote_record_write(self.drive, &item)?;
+                Ok(Some(item))
+            }
+            Done::WroteInMount {
+                mut item,
+                mount_id,
+                target_drive_id,
+                local_parent_id,
+            } => {
+                if item.remote_drive_id.is_none() {
+                    item.remote_drive_id = Some(target_drive_id);
+                }
+                if !local_parent_id.is_empty() {
+                    item.parent_id = Some(local_parent_id);
+                }
+                self.store.remote_record_write_in_mount(self.drive, mount_id, &item)?;
                 Ok(Some(item))
             }
             Done::Deleted(id) => {
@@ -885,6 +1127,90 @@ mod tests {
         assert!(matches!(
             w.writer().move_item(&d.id, &e.id, "D").await,
             Err(WriteError::Cycle)
+        ));
+    }
+
+    #[tokio::test]
+    async fn cross_drive_mount_routes_writes_and_enforces_read_only_and_same_drive_moves() {
+        let mut w = world().await;
+
+        // Attach a remote drive with a shared folder and an existing file.
+        let mut owner = MemoryDrive::new();
+        let remote_root = owner.put_folder(ROOT_ID, "SharedProj").unwrap();
+        let remote_sub = owner.put_folder(&remote_root, "Sub").unwrap();
+        let remote_file = owner.put_file(&remote_root, "doc.txt", b"v1").unwrap();
+        w.remote.attach_remote_drive("DRV_OWNER", owner);
+
+        // Add a folder shortcut on the primary drive pointing to SharedProj.
+        let shortcut_id = w
+            .remote
+            .put_shortcut(ROOT_ID, "TeamShare", "DRV_OWNER", &remote_root, true, 0)
+            .unwrap();
+        bd_sync::observe_remote(&mut w.remote, &mut w.store, w.drive, |_| {})
+            .await
+            .unwrap();
+        bd_sync::observe_mounts(&mut w.remote, &mut w.store, w.drive, |_| {})
+            .await
+            .unwrap();
+
+        let mount = w.store.get_mount_by_anchor(w.drive, &shortcut_id).unwrap().unwrap();
+        let mounted_file_id = bd_store::mount_item_id(mount.mount_id, &remote_file);
+        let mounted_sub_id = bd_store::mount_item_id(mount.mount_id, &remote_sub);
+
+        // Create a file inside the mounted share -> routed to DRV_OWNER.
+        let src = w.file(b"hello mount");
+        let created = w
+            .full_writer()
+            .create_file(&shortcut_id, "new.txt", &src)
+            .await
+            .unwrap();
+        assert_eq!(created.remote_drive_id.as_deref(), Some("DRV_OWNER"));
+        assert_eq!(
+            w.remote.remote_drive_mut("DRV_OWNER").unwrap().snapshot()["SharedProj/new.txt"].as_deref(),
+            Some(&b"hello mount"[..])
+        );
+
+        // Replace an existing mounted file -> routed to DRV_OWNER.
+        let v2 = w.file(b"v2 content");
+        let replaced = w
+            .full_writer()
+            .replace(&mounted_file_id, None, &v2)
+            .await
+            .unwrap();
+        assert_eq!(replaced.id, mounted_file_id);
+        assert_eq!(
+            w.remote.remote_drive_mut("DRV_OWNER").unwrap().snapshot()["SharedProj/doc.txt"].as_deref(),
+            Some(&b"v2 content"[..])
+        );
+
+        // Move within the same mounted share succeeds.
+        let moved = w
+            .full_writer()
+            .move_item(&mounted_file_id, &mounted_sub_id, "doc-moved.txt")
+            .await
+            .unwrap();
+        assert_eq!(moved.id, mounted_file_id);
+        assert_eq!(
+            w.remote.remote_drive_mut("DRV_OWNER").unwrap().snapshot()["SharedProj/Sub/doc-moved.txt"]
+                .as_deref(),
+            Some(&b"v2 content"[..])
+        );
+
+        // Cross-drive move (from mounted share to primary drive root) is refused.
+        assert!(matches!(
+            w.full_writer().move_item(&mounted_file_id, ROOT_ID, "escape.txt").await,
+            Err(WriteError::AccessDenied(_))
+        ));
+
+        // Marking the mount read-only refuses writes before any network call.
+        w.store.mark_mount_read_only(w.drive, mount.mount_id).unwrap();
+        assert!(matches!(
+            w.full_writer().create_file(&shortcut_id, "blocked.txt", &src).await,
+            Err(WriteError::AccessDenied(_))
+        ));
+        assert!(matches!(
+            w.full_writer().delete(&mounted_file_id).await,
+            Err(WriteError::AccessDenied(_))
         ));
     }
 

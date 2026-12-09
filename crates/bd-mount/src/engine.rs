@@ -244,12 +244,21 @@ impl Drop for Engine {
     }
 }
 
-/// Caches `(id, path, size, etag)` for the file currently being downloaded so
+#[derive(Default)]
+struct DownloadCacheEntry {
+    id: String,
+    path: String,
+    size: u64,
+    etag: Option<String>,
+    remote_target: Option<(String, String)>,
+}
+
+/// Caches `(id, path, size, etag, remote_target)` for the file currently being downloaded so
 /// consecutive chunks reuse metadata without re-querying `state.db`, while
 /// supporting offset-zero reload, invalidation on writes/syncs, and 412 recovery.
 #[derive(Default)]
 struct DownloadCache {
-    current: Mutex<(String, String, u64, Option<String>)>,
+    current: Mutex<DownloadCacheEntry>,
 }
 
 impl DownloadCache {
@@ -258,16 +267,44 @@ impl DownloadCache {
         *last = Default::default();
     }
 
+    #[cfg(test)]
     fn get_or_load<F>(&self, id: &str, force_reload: bool, load: F) -> (String, u64, Option<String>)
     where
         F: FnOnce() -> (String, u64, Option<String>),
     {
-        let mut last = self.current.lock().unwrap_or_else(|p| p.into_inner());
-        if last.0 != id || force_reload {
+        let (path, size, etag, _) = self.get_or_load_with_target(id, force_reload, || {
             let (path, size, etag) = load();
-            *last = (id.to_owned(), path, size, etag);
+            (path, size, etag, None)
+        });
+        (path, size, etag)
+    }
+
+    fn get_or_load_with_target<F>(
+        &self,
+        id: &str,
+        force_reload: bool,
+        load: F,
+    ) -> (String, u64, Option<String>, Option<(String, String)>)
+    where
+        F: FnOnce() -> (String, u64, Option<String>, Option<(String, String)>),
+    {
+        let mut last = self.current.lock().unwrap_or_else(|p| p.into_inner());
+        if last.id != id || force_reload {
+            let (path, size, etag, remote_target) = load();
+            *last = DownloadCacheEntry {
+                id: id.to_owned(),
+                path,
+                size,
+                etag,
+                remote_target,
+            };
         }
-        (last.1.clone(), last.2, last.3.clone())
+        (
+            last.path.clone(),
+            last.size,
+            last.etag.clone(),
+            last.remote_target.clone(),
+        )
     }
 
     fn recover_precondition_failed<FetchItem, Retry>(
@@ -293,13 +330,35 @@ impl DownloadCache {
         if let Some((fresh_size, fresh_etag)) = refreshed {
             {
                 let mut last = self.current.lock().unwrap_or_else(|p| p.into_inner());
-                *last = (file_id.to_owned(), path.to_owned(), fresh_size, Some(fresh_etag.clone()));
+                let remote_target = if last.id == file_id {
+                    last.remote_target.clone()
+                } else {
+                    None
+                };
+                *last = DownloadCacheEntry {
+                    id: file_id.to_owned(),
+                    path: path.to_owned(),
+                    size: fresh_size,
+                    etag: Some(fresh_etag.clone()),
+                    remote_target,
+                };
             }
             (fresh_size, retry(Some(fresh_etag.as_str())))
         } else {
             {
                 let mut last = self.current.lock().unwrap_or_else(|p| p.into_inner());
-                *last = (file_id.to_owned(), path.to_owned(), size, None);
+                let remote_target = if last.id == file_id {
+                    last.remote_target.clone()
+                } else {
+                    None
+                };
+                *last = DownloadCacheEntry {
+                    id: file_id.to_owned(),
+                    path: path.to_owned(),
+                    size,
+                    etag: None,
+                    remote_target,
+                };
             }
             (size, retry(None))
         }
@@ -317,7 +376,7 @@ struct Drive {
     fixed: Option<String>,
     data_dir: PathBuf,
     on_event: Arc<dyn Fn(Event) + Send + Sync>,
-    /// The file whose content was last asked for: identifier, path, size, etag.
+    /// The file whose content was last asked for: identifier, path, size, etag, target.
     downloading: DownloadCache,
     /// The account's data folder, as the activity list names accounts.
     account: String,
@@ -360,17 +419,24 @@ impl Drive {
         self.downloading.clear();
     }
 
-    /// Path, size, and eTag of a file being downloaded. Its pieces are asked one
-    /// by one: the answer is kept for the next piece, and reloaded on offset zero
-    /// or after cache invalidation.
-    fn file(&self, id: &str, force_reload: bool) -> (String, u64, Option<String>) {
-        self.downloading.get_or_load(id, force_reload, || {
-            let (size, etag) = self
+    /// Path, size, eTag, and optional cross-drive target of a file being downloaded.
+    /// Its pieces are asked one by one: the answer is kept for the next piece, and
+    /// reloaded on offset zero or after cache invalidation.
+    fn file(&self, id: &str, force_reload: bool) -> (String, u64, Option<String>, Option<(String, String)>) {
+        self.downloading.get_or_load_with_target(id, force_reload, || {
+            let (size, etag, remote_target) = self
                 .locked()
                 .ok()
                 .and_then(|p| p.store().remote_get(self.drive_id, id).ok().flatten())
-                .map_or((0, None), |row| (row.size, row.etag));
-            (self.path_of(id), size, etag)
+                .map_or((0, None, None), |row| {
+                    let is_file_shortcut = row.mount_id.is_none() && row.remote_drive_id.is_some();
+                    (
+                        row.size,
+                        if is_file_shortcut { None } else { row.etag },
+                        row.remote_drive_id.zip(row.remote_item_id),
+                    )
+                });
+            (self.path_of(id), size, etag, remote_target)
         })
     }
 
@@ -440,6 +506,15 @@ impl Drive {
                 if matches!(e, WriteError::AccessDenied(_)) {
                     if let (Some((target, bit)), Ok(provider)) = (reactive_perm_target, self.locked()) {
                         let _ = provider.store().remote_clear_perm_bit(self.drive_id, &target, bit);
+                        if let Ok(Some(row)) = provider.store().remote_get(self.drive_id, &target) {
+                            if let Some(mid) = row.mount_id {
+                                let _ = provider.store().mark_mount_read_only(self.drive_id, mid);
+                            } else if let Ok(Some(m)) =
+                                provider.store().get_mount_by_anchor(self.drive_id, &target)
+                            {
+                                let _ = provider.store().mark_mount_read_only(self.drive_id, m.mount_id);
+                            }
+                        }
                     }
                 } else if matches!(e, WriteError::Locked(_)) {
                     if let (Some(target), Ok(provider)) = (lock_target, self.locked()) {
@@ -620,10 +695,14 @@ impl Source for Drive {
 
     fn read(&self, file_id: &str, offset: u64, len: u64) -> Result<Vec<u8>, String> {
         // Called from one of Windows' threads, never from the runtime's.
-        let (what, size, etag) = self.file(file_id, offset == 0);
+        let (what, size, etag, remote_target) = self.file(file_id, offset == 0);
+        let (graph, target_id) = match &remote_target {
+            Some((rd, ri)) => (self.graph.clone().for_drive(rd.clone()), ri.as_str()),
+            None => (self.graph.clone(), file_id),
+        };
         let first = self
             .runtime
-            .block_on(self.graph.download_range_matching(file_id, offset, len, etag.as_deref()));
+            .block_on(graph.download_range_matching(target_id, offset, len, etag.as_deref()));
         // If SharePoint bumped the eTag right after creation or an Office AutoSave
         // before our next delta poll, a fresh read starting at offset 0 refreshes
         // the live eTag (or falls back to an unconditional read if unavailable);
@@ -636,14 +715,14 @@ impl Source for Drive {
                 size,
                 || {
                     self.runtime
-                        .block_on(self.graph.get_item(file_id))
+                        .block_on(graph.get_item(target_id))
                         .map(|item| (item.size, item.etag))
                 },
                 |fresh_etag| match fresh_etag {
                     Some(etag) => self
                         .runtime
-                        .block_on(self.graph.download_range_matching(file_id, offset, len, Some(etag))),
-                    None => self.runtime.block_on(self.graph.download_range(file_id, offset, len)),
+                        .block_on(graph.download_range_matching(target_id, offset, len, Some(etag))),
+                    None => self.runtime.block_on(graph.download_range(target_id, offset, len)),
                 },
             ),
             other => (size, other),
@@ -1167,6 +1246,14 @@ async fn serve(
                             drive.clear_downloading();
                             refresh = true;
                         }
+                        if let Ok(mount_scan) =
+                            bd_sync::observe_mounts(&mut delta, updates, drive_id, |_| {}).await
+                        {
+                            if mount_scan.upserted + mount_scan.deleted > 0 {
+                                drive.clear_downloading();
+                                refresh = true;
+                            }
+                        }
                         if bd_ffi::library::load(&config.data_dir).is_some() {
                             if let Ok(bd_ffi::library::PermsSyncOutcome::Completed { changed }) =
                                 bd_ffi::library::sync_permissions_or_schedule(
@@ -1326,7 +1413,7 @@ mod tests {
 
     use super::*;
 
-    fn remote_item(id: &str, parent: Option<&str>, name: &str, folder: bool, package: bool) -> RemoteChange {
+    fn remote_item_pkg(id: &str, parent: Option<&str>, name: &str, folder: bool, package: bool) -> RemoteChange {
         RemoteChange::Upsert(RemoteItem {
             id: id.into(),
             parent_id: parent.map(Into::into),
@@ -1340,11 +1427,17 @@ mod tests {
             package,
             shared: false,
             checked_out_by: None,
+            remote_drive_id: None,
+            remote_item_id: None,
         })
     }
 
     fn folder_item(id: &str, parent_id: Option<&str>, name: &str) -> RemoteChange {
-        remote_item(id, parent_id, name, true, false)
+        remote_item_pkg(id, parent_id, name, true, false)
+    }
+
+    fn item(id: &str, parent_id: Option<&str>, name: &str, is_folder: bool) -> RemoteChange {
+        remote_item_pkg(id, parent_id, name, is_folder, false)
     }
 
     fn test_drive(changes: &[RemoteChange]) -> (tempfile::TempDir, tokio::runtime::Runtime, Drive) {
@@ -1401,6 +1494,8 @@ mod tests {
                 package: false,
                 shared: false,
                 checked_out_by: None,
+                remote_drive_id: None,
+                remote_item_id: None,
             }),
             folder_item("d_build", Some("d_proj"), "Build"),
         ];
@@ -1614,14 +1709,14 @@ mod tests {
     #[test]
     fn drive_child_handles_indexed_lookup_hidden_root_folders_and_non_ascii_fallback() {
         let (dir, _rt, drive) = test_drive(&[
-            remote_item("R", None, "root", true, false),
-            remote_item("D", Some("R"), "Documents", true, false),
-            remote_item("H", Some("R"), "HiddenRoot", true, false),
-            remote_item("HC", Some("R"), "Café", true, false),
-            remote_item("A", Some("D"), "Report.docx", false, false),
-            remote_item("U", Some("D"), "résumé.txt", false, false),
-            remote_item("N", Some("D"), "Notebook", true, true),
-            remote_item("S", Some("N"), "Section.one", false, false),
+            remote_item_pkg("R", None, "root", true, false),
+            remote_item_pkg("D", Some("R"), "Documents", true, false),
+            remote_item_pkg("H", Some("R"), "HiddenRoot", true, false),
+            remote_item_pkg("HC", Some("R"), "Café", true, false),
+            remote_item_pkg("A", Some("D"), "Report.docx", false, false),
+            remote_item_pkg("U", Some("D"), "résumé.txt", false, false),
+            remote_item_pkg("N", Some("D"), "Notebook", true, true),
+            remote_item_pkg("S", Some("N"), "Section.one", false, false),
         ]);
 
         // Configure hidden root folders and ensure we restore default prefs at the end.
@@ -1656,11 +1751,6 @@ mod tests {
 
         // Restore default prefs so global process state is clean for other tests.
         bd_ffi::prefs::store(dir.path(), bd_ffi::prefs::Prefs::default()).unwrap();
-    }
-
-
-    fn item(id: &str, parent_id: Option<&str>, name: &str, is_folder: bool) -> RemoteChange {
-        remote_item(id, parent_id, name, is_folder, false)
     }
 
     fn build_drive(store: Store, drive_id: i64, write_folder: WriteFolder, fixed: Option<String>) -> (Drive, tokio::runtime::Runtime, tempfile::TempDir) {

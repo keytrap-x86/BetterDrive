@@ -1813,3 +1813,109 @@ async fn upload_session_reports_chunk_progress_and_supports_cancellation() {
         .unwrap_err();
     assert!(matches!(err, GraphError::Cancelled), "expected Cancelled, got {err:?}");
 }
+
+#[tokio::test]
+async fn shared_with_me_and_cross_drive_delta_children_and_download() {
+    let server = MockServer::start().await;
+    let next_swm = format!("{}/swm-page-2", server.uri());
+    Mock::given(method("GET"))
+        .and(path("/me/drive/sharedWithMe"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "value": [{
+                "id": "SWM1",
+                "name": "Team Folder",
+                "remoteItem": {
+                    "id": "TARGETDIR",
+                    "folder": {"childCount": 1},
+                    "shared": {"scope": "users"},
+                    "parentReference": {"driveId": "DRVOWNER"}
+                }
+            }],
+            "@odata.nextLink": next_swm,
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/swm-page-2"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "value": [{
+                "id": "SWM2",
+                "name": "Report.docx",
+                "remoteItem": {
+                    "id": "TARGETFILE",
+                    "size": 11,
+                    "file": {},
+                    "shared": {"scope": "users"},
+                    "parentReference": {"driveId": "DRVOWNER"}
+                }
+            }]
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/drives/DRVOWNER/items/TARGETDIR/delta"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "value": [{
+                "id": "CHILD1",
+                "name": "hello.txt",
+                "size": 5,
+                "file": {},
+                "parentReference": {"id": "TARGETDIR"}
+            }],
+            "@odata.deltaLink": format!("{}/delta-token", server.uri()),
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/drives/DRVOWNER/items/TARGETDIR/children"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "value": [{
+                "id": "CHILD1",
+                "name": "hello.txt",
+                "size": 5,
+                "file": {},
+                "parentReference": {"id": "TARGETDIR"}
+            }]
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/drives/DRVOWNER/items/CHILD1/content"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(b"hello".to_vec()))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let mut c = client(&server);
+    let shared = DeltaSource::shared_with_me(&mut c).await.unwrap();
+    assert_eq!(shared.len(), 2);
+    assert!(shared[0].is_folder);
+    assert_eq!(shared[0].remote_drive_id.as_deref(), Some("DRVOWNER"));
+    assert_eq!(shared[0].remote_item_id.as_deref(), Some("TARGETDIR"));
+    assert!(!shared[1].is_folder);
+    assert_eq!(shared[1].size, 11);
+
+    let delta = DeltaSource::item_delta_page(&mut c, "DRVOWNER", "TARGETDIR", None)
+        .await
+        .unwrap();
+    assert_eq!(delta.changes.len(), 1);
+    assert!(delta.delta_link.is_some());
+
+    let (children, next) = DeltaSource::list_children_page(&mut c, "DRVOWNER", "TARGETDIR", None)
+        .await
+        .unwrap();
+    assert_eq!(children.len(), 1);
+    assert_eq!(children[0].name, "hello.txt");
+    assert!(next.is_none());
+
+    let dir = tempfile::tempdir().unwrap();
+    let dest = dir.path().join("hello.txt");
+    c.download_from_drive("DRVOWNER", "CHILD1", &dest, &DownloadExpectation::default())
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read(&dest).unwrap(), b"hello");
+}

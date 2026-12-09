@@ -5829,6 +5829,8 @@ mod tests {
                 package: false,
                 shared: false,
                 checked_out_by: None,
+                remote_drive_id: None,
+                remote_item_id: None,
             })
         };
 

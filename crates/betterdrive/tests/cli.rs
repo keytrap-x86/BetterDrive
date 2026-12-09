@@ -60,6 +60,8 @@ fn status_reports_populated_drive_counts_and_delta_state() {
                     package: false,
                     shared: false,
                     checked_out_by: None,
+                    remote_drive_id: None,
+                    remote_item_id: None,
                 }),
                 RemoteChange::Upsert(RemoteItem {
                     id: "f1".into(),
@@ -74,6 +76,8 @@ fn status_reports_populated_drive_counts_and_delta_state() {
                     package: false,
                     shared: false,
                     checked_out_by: None,
+                    remote_drive_id: None,
+                    remote_item_id: None,
                 }),
             ],
             None,
