@@ -88,6 +88,7 @@ fn system<E: std::fmt::Display>(step: &'static str) -> impl FnOnce(E) -> Error {
 /// until the next [`mount`].
 pub struct Mount {
     watcher: Option<RootWatcher>,
+    watcher_health: Arc<WatcherHealth>,
     connection: Option<Connection<Filter>>,
     deletes: Arc<DeleteQueue>,
     delete_worker: Option<std::thread::JoinHandle<()>>,
@@ -166,7 +167,15 @@ impl Mount {
     /// the last call. Cheap when nothing happened: call it every few seconds.
     pub fn send_local_changes(&self) -> Sent {
         let filter = self.filter();
-        if filter.scan_dirty.swap(false, Ordering::SeqCst) {
+        let watcher_finished = self.watcher_finished();
+        let mut needs_scan = filter.scan_dirty.swap(false, Ordering::SeqCst);
+        if filter
+            .watcher_health
+            .take_fallback_scan_due(Instant::now(), watcher_finished)
+        {
+            needs_scan = true;
+        }
+        if needs_scan {
             filter.enqueue_dirty_under(&self.path);
         }
         let mut touched: Vec<PathBuf> = {
@@ -213,6 +222,18 @@ impl Mount {
 
     pub fn is_stale(&self) -> bool {
         self.filter().stale.load(Ordering::SeqCst)
+    }
+
+    fn watcher_finished(&self) -> bool {
+        self.watcher.as_ref().is_none_or(RootWatcher::is_finished)
+    }
+
+    /// Returns a human-readable error if the folder watcher is currently degraded
+    /// or has stopped unexpectedly, or `None` when live monitoring is healthy.
+    pub fn watcher_trouble(&self) -> Option<String> {
+        self.watcher
+            .as_ref()
+            .map_or_else(|| self.watcher_health.trouble(true), RootWatcher::trouble)
     }
 }
 
@@ -279,6 +300,7 @@ pub fn mount(path: &Path, presentation: &Presentation, root_id: &str, source: Ar
     let stale = Arc::new(AtomicBool::new(false));
     let scan_dirty = Arc::new(AtomicBool::new(true));
     let touched = Arc::new(Mutex::new(HashSet::new()));
+    let watcher_health = Arc::new(WatcherHealth::default());
     let deletes = Arc::new(DeleteQueue::new());
     let filter = Filter {
         source: source.clone(),
@@ -289,6 +311,7 @@ pub fn mount(path: &Path, presentation: &Presentation, root_id: &str, source: Ar
         swap_backups: Mutex::new(HashMap::new()),
         stale: stale.clone(),
         scan_dirty: scan_dirty.clone(),
+        watcher_health: watcher_health.clone(),
         last_refusal: Mutex::new(None),
         notes: Mutex::new(Vec::new()),
         touched: touched.clone(),
@@ -316,6 +339,7 @@ pub fn mount(path: &Path, presentation: &Presentation, root_id: &str, source: Ar
         path.to_owned(),
         touched,
         scan_dirty,
+        watcher_health.clone(),
         presentation.display_name.clone(),
     )
     .map_err(system("watching the folder"))?;
@@ -336,6 +360,7 @@ pub fn mount(path: &Path, presentation: &Presentation, root_id: &str, source: Ar
     );
     Ok(Mount {
         watcher: Some(watcher),
+        watcher_health,
         connection: Some(connection),
         deletes,
         delete_worker,
@@ -1573,6 +1598,95 @@ enum Pending {
 
 /// Maximum pending paths buffered before switching to a `listed(&dir)`-safe dirty rescan.
 const MAX_TOUCHED_PATHS: usize = 4096;
+/// Initial backoff delay before reopening the directory watch handle after a Win32 error.
+const WATCHER_BACKOFF_INITIAL: Duration = Duration::from_secs(1);
+/// Maximum backoff delay between watcher recovery attempts.
+const WATCHER_BACKOFF_MAX: Duration = Duration::from_secs(30);
+/// Minimum interval between periodic fallback rescans while the watcher is degraded or stopped.
+const WATCHER_FALLBACK_SCAN_INTERVAL: Duration = Duration::from_secs(10);
+/// Quiet period after re-arming `ReadDirectoryChangesW` before confirming recovery on an idle folder.
+const WATCHER_RECOVERY_CONFIRM_MS: u32 = 250;
+
+/// Exponential backoff delay (1 s .. 30 s) for watcher recovery attempts.
+fn watcher_backoff_delay(attempts: u32) -> Duration {
+    let shift = attempts.saturating_sub(1).min(5);
+    let secs = WATCHER_BACKOFF_INITIAL
+        .as_secs()
+        .saturating_mul(1u64 << shift)
+        .min(WATCHER_BACKOFF_MAX.as_secs());
+    Duration::from_secs(secs)
+}
+
+/// Pure gating helper for throttled fallback rescans while the watcher is degraded or finished.
+fn fallback_scan_due(needs_fallback: bool, last_scan: Option<Instant>, now: Instant, interval: Duration) -> bool {
+    if !needs_fallback {
+        return false;
+    }
+    last_scan.is_none_or(|last| now.saturating_duration_since(last) >= interval)
+}
+
+#[derive(Default)]
+struct WatcherHealthState {
+    degraded: bool,
+    last_error: Option<String>,
+    last_fallback_scan: Option<Instant>,
+}
+
+/// Health state shared between `RootWatcher`, `Filter`, and `Mount`.
+#[derive(Default)]
+struct WatcherHealth {
+    state: Mutex<WatcherHealthState>,
+}
+
+impl WatcherHealth {
+    fn mark_degraded(&self, error: String) {
+        let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        st.degraded = true;
+        st.last_error = Some(error);
+    }
+
+    fn mark_recovered(&self) -> bool {
+        let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let was_degraded = st.degraded;
+        st.degraded = false;
+        st.last_error = None;
+        st.last_fallback_scan = None;
+        was_degraded
+    }
+
+    fn is_degraded(&self) -> bool {
+        self.state.lock().unwrap_or_else(|p| p.into_inner()).degraded
+    }
+
+    fn trouble(&self, watcher_finished: bool) -> Option<String> {
+        let st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        if st.degraded {
+            Some(
+                st.last_error
+                    .clone()
+                    .unwrap_or_else(|| "Folder watcher degraded".to_owned()),
+            )
+        } else if watcher_finished {
+            Some("Folder watcher stopped unexpectedly".to_owned())
+        } else {
+            None
+        }
+    }
+
+    fn take_fallback_scan_due(&self, now: Instant, watcher_finished: bool) -> bool {
+        let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let due = fallback_scan_due(
+            st.degraded || watcher_finished,
+            st.last_fallback_scan,
+            now,
+            WATCHER_FALLBACK_SCAN_INTERVAL,
+        );
+        if due {
+            st.last_fallback_scan = Some(now);
+        }
+        due
+    }
+}
 
 /// Event-driven `ReadDirectoryChangesW` watcher that replaces `cloud-filter`'s
 /// built-in watcher (which uses a 16 KiB buffer and runs an unbounded recursive
@@ -1580,6 +1694,19 @@ const MAX_TOUCHED_PATHS: usize = 4096;
 struct RootWatcher {
     stop_event: usize,
     thread: Option<std::thread::JoinHandle<()>>,
+    health: Arc<WatcherHealth>,
+}
+
+impl RootWatcher {
+    fn is_finished(&self) -> bool {
+        self.thread
+            .as_ref()
+            .is_none_or(std::thread::JoinHandle::is_finished)
+    }
+
+    fn trouble(&self) -> Option<String> {
+        self.health.trouble(self.is_finished())
+    }
 }
 
 impl Drop for RootWatcher {
@@ -1598,6 +1725,14 @@ impl Drop for RootWatcher {
             CloseHandle(handle);
         }
     }
+}
+
+fn open_watch_directory(root: &Path) -> std::io::Result<std::fs::File> {
+    use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_OVERLAPPED, FILE_LIST_DIRECTORY};
+    std::fs::OpenOptions::new()
+        .access_mode(FILE_LIST_DIRECTORY)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED)
+        .open(root)
 }
 
 fn parse_notify_changes(root: &Path, mut bytes: &[u8]) -> Option<Vec<PathBuf>> {
@@ -1634,27 +1769,24 @@ fn spawn_root_watcher(
     root: PathBuf,
     touched: Arc<Mutex<HashSet<PathBuf>>>,
     scan_dirty: Arc<AtomicBool>,
+    health: Arc<WatcherHealth>,
     folder_label: String,
 ) -> std::io::Result<RootWatcher> {
     use std::os::windows::io::AsRawHandle as _;
     use windows_sys::Win32::Foundation::{
         CloseHandle, GetLastError, ERROR_IO_PENDING, ERROR_NOTIFY_ENUM_DIR, ERROR_OPERATION_ABORTED, HANDLE,
-        WAIT_OBJECT_0,
+        WAIT_OBJECT_0, WAIT_TIMEOUT,
     };
     use windows_sys::Win32::Storage::FileSystem::{
-        ReadDirectoryChangesW, FILE_FLAG_OVERLAPPED, FILE_LIST_DIRECTORY, FILE_NOTIFY_CHANGE_ATTRIBUTES,
-        FILE_NOTIFY_CHANGE_DIR_NAME, FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_WRITE,
-        FILE_NOTIFY_CHANGE_SIZE,
+        ReadDirectoryChangesW, FILE_NOTIFY_CHANGE_ATTRIBUTES, FILE_NOTIFY_CHANGE_DIR_NAME,
+        FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_NOTIFY_CHANGE_SIZE,
     };
     use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
     use windows_sys::Win32::System::Threading::{
         CreateEventW, ResetEvent, WaitForMultipleObjects, WaitForSingleObject, INFINITE,
     };
 
-    let directory = std::fs::OpenOptions::new()
-        .access_mode(FILE_LIST_DIRECTORY)
-        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED)
-        .open(&root)?;
+    let initial_directory = open_watch_directory(&root)?;
     // SAFETY: standard Win32 manual-reset events.
     let stop_event: HANDLE = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
     if stop_event.is_null() {
@@ -1667,12 +1799,14 @@ fn spawn_root_watcher(
     }
     let stop_raw = stop_event as usize;
     let io_raw = io_event as usize;
+    let thread_health = health.clone();
     let thread = std::thread::Builder::new()
         .name("betterdrive-root-watch".into())
         .spawn(move || {
             let stop_h = stop_raw as HANDLE;
             let io_h = io_raw as HANDLE;
-            let dir_h = directory.as_raw_handle() as HANDLE;
+            let mut directory: Option<std::fs::File> = Some(initial_directory);
+            let mut backoff_attempts = 0u32;
             // 64 KiB DWORD-aligned heap buffer so address stays pinned across overlapped I/O.
             let mut buffer = vec![0u32; 16 * 1024].into_boxed_slice();
             let mut overlapped = Box::new(OVERLAPPED {
@@ -1684,7 +1818,58 @@ fn spawn_root_watcher(
                 | FILE_NOTIFY_CHANGE_DIR_NAME
                 | FILE_NOTIFY_CHANGE_SIZE
                 | FILE_NOTIFY_CHANGE_LAST_WRITE;
+            let stop_signaled = || unsafe { WaitForSingleObject(stop_h, 0) == WAIT_OBJECT_0 };
+            let mark_recovered = |backoff_attempts: &mut u32| {
+                if *backoff_attempts > 0 || thread_health.is_degraded() {
+                    *backoff_attempts = 0;
+                    if thread_health.mark_recovered() {
+                        scan_dirty.store(true, Ordering::SeqCst);
+                        bd_activity::log_info(
+                            "folder",
+                            &folder_label,
+                            "Folder watcher recovered — resuming live monitoring",
+                        );
+                    }
+                }
+            };
+            // Returns `true` when `stop_event` was signaled and the thread should exit.
+            let wait_after_error = |directory: &mut Option<std::fs::File>, backoff_attempts: &mut u32, reason: String| {
+                *directory = None;
+                if stop_signaled() {
+                    return true;
+                }
+                scan_dirty.store(true, Ordering::SeqCst);
+                *backoff_attempts = backoff_attempts.saturating_add(1);
+                let delay = watcher_backoff_delay(*backoff_attempts);
+                thread_health.mark_degraded(reason.clone());
+                bd_activity::log_warn(
+                    "folder",
+                    &folder_label,
+                    format!("{reason} — retrying in {}s (fallback rescans active)", delay.as_secs()),
+                );
+                let wait_ms = u32::try_from(delay.as_millis()).unwrap_or(u32::MAX);
+                unsafe { WaitForSingleObject(stop_h, wait_ms) == WAIT_OBJECT_0 }
+            };
             loop {
+                if stop_signaled() {
+                    break;
+                }
+                if directory.is_none() {
+                    match open_watch_directory(&root) {
+                        Ok(dir) => directory = Some(dir),
+                        Err(e) => {
+                            if wait_after_error(
+                                &mut directory,
+                                &mut backoff_attempts,
+                                format!("Folder watcher could not reopen folder: {e}"),
+                            ) {
+                                break;
+                            }
+                            continue;
+                        }
+                    }
+                }
+                let dir_h = directory.as_ref().expect("directory opened above").as_raw_handle() as HANDLE;
                 *overlapped = OVERLAPPED {
                     hEvent: io_h,
                     ..unsafe { std::mem::zeroed() }
@@ -1709,22 +1894,37 @@ fn spawn_root_watcher(
                     if err != ERROR_IO_PENDING {
                         scan_dirty.store(true, Ordering::SeqCst);
                         if err == ERROR_NOTIFY_ENUM_DIR {
+                            mark_recovered(&mut backoff_attempts);
                             if unsafe { WaitForSingleObject(stop_h, 200) } == WAIT_OBJECT_0 {
                                 break;
                             }
                             continue;
                         }
-                        bd_activity::log_warn(
-                            "folder",
-                            &folder_label,
-                            format!("Folder watcher failed to start (win32={err}) — falling back to rescan"),
-                        );
-                        break;
+                        if wait_after_error(
+                            &mut directory,
+                            &mut backoff_attempts,
+                            format!("Folder watcher failed to start (win32={err})"),
+                        ) {
+                            break;
+                        }
+                        continue;
                     }
                 }
                 let handles = [stop_h, io_h];
-                let wait = unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, INFINITE) };
-                if wait != WAIT_OBJECT_0 + 1 {
+                let wait = loop {
+                    let timeout = if backoff_attempts > 0 || thread_health.is_degraded() {
+                        WATCHER_RECOVERY_CONFIRM_MS
+                    } else {
+                        INFINITE
+                    };
+                    let wait = unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, timeout) };
+                    if wait == WAIT_TIMEOUT {
+                        mark_recovered(&mut backoff_attempts);
+                        continue;
+                    }
+                    break wait;
+                };
+                if wait == WAIT_OBJECT_0 {
                     let mut drained = 0u32;
                     unsafe {
                         CancelIoEx(dir_h, &*overlapped);
@@ -1732,24 +1932,44 @@ fn spawn_root_watcher(
                     }
                     break;
                 }
+                if wait != WAIT_OBJECT_0 + 1 {
+                    let err = unsafe { GetLastError() };
+                    let mut drained = 0u32;
+                    unsafe {
+                        CancelIoEx(dir_h, &*overlapped);
+                        GetOverlappedResult(dir_h, &*overlapped, &mut drained, 1);
+                    }
+                    if wait_after_error(
+                        &mut directory,
+                        &mut backoff_attempts,
+                        format!("Folder watcher wait failed (wait={wait}, win32={err})"),
+                    ) {
+                        break;
+                    }
+                    continue;
+                }
                 let mut bytes = 0u32;
                 let completed = unsafe { GetOverlappedResult(dir_h, &*overlapped, &mut bytes, 0) };
                 if completed == 0 {
                     let err = unsafe { GetLastError() };
-                    if err == ERROR_OPERATION_ABORTED {
+                    if err == ERROR_OPERATION_ABORTED && stop_signaled() {
                         break;
                     }
-                    scan_dirty.store(true, Ordering::SeqCst);
                     if err == ERROR_NOTIFY_ENUM_DIR {
+                        scan_dirty.store(true, Ordering::SeqCst);
+                        mark_recovered(&mut backoff_attempts);
                         continue;
                     }
-                    bd_activity::log_warn(
-                        "folder",
-                        &folder_label,
-                        format!("Folder watcher stopped (win32={err}) — rescanning folder"),
-                    );
-                    break;
+                    if wait_after_error(
+                        &mut directory,
+                        &mut backoff_attempts,
+                        format!("Folder watcher stopped (win32={err})"),
+                    ) {
+                        break;
+                    }
+                    continue;
                 }
+                mark_recovered(&mut backoff_attempts);
                 if bytes == 0 || bytes as usize > std::mem::size_of_val(&*buffer) {
                     // Kernel buffer overflow: let `enqueue_dirty_under` walk only `listed` dirs.
                     scan_dirty.store(true, Ordering::SeqCst);
@@ -1769,6 +1989,7 @@ fn spawn_root_watcher(
                     set.extend(paths);
                 }
             }
+            drop(directory);
             unsafe {
                 CloseHandle(io_h);
             }
@@ -1777,6 +1998,7 @@ fn spawn_root_watcher(
         Ok(handle) => Ok(RootWatcher {
             stop_event: stop_raw,
             thread: Some(handle),
+            health,
         }),
         Err(e) => {
             unsafe {
@@ -1805,6 +2027,8 @@ struct Filter {
     stale: Arc<AtomicBool>,
     /// Set on startup and on watcher overflow so unsent local edits are rescanned safely.
     scan_dirty: Arc<AtomicBool>,
+    /// Shared health state for `RootWatcher` fallback rescan scheduling.
+    watcher_health: Arc<WatcherHealth>,
     last_refusal: Mutex<Option<(String, Instant)>>,
     notes: Mutex<Vec<String>>,
     /// Paths where something changed locally, to look at.
@@ -3090,5 +3314,64 @@ mod tests {
             decode(shell_path_wide(Path::new(r"\\?\UNC\server\share\Docs"))),
             r"\\server\share\Docs"
         );
+    }
+
+    #[test]
+    fn watcher_backoff_grows_exponentially_and_caps_at_30s() {
+        assert_eq!(watcher_backoff_delay(0), Duration::from_secs(1));
+        assert_eq!(watcher_backoff_delay(1), Duration::from_secs(1));
+        assert_eq!(watcher_backoff_delay(2), Duration::from_secs(2));
+        assert_eq!(watcher_backoff_delay(3), Duration::from_secs(4));
+        assert_eq!(watcher_backoff_delay(4), Duration::from_secs(8));
+        assert_eq!(watcher_backoff_delay(5), Duration::from_secs(16));
+        assert_eq!(watcher_backoff_delay(6), Duration::from_secs(30));
+        assert_eq!(watcher_backoff_delay(7), Duration::from_secs(30));
+        assert_eq!(watcher_backoff_delay(u32::MAX), Duration::from_secs(30));
+    }
+
+    #[test]
+    fn watcher_fallback_scan_is_throttled_while_degraded_or_finished() {
+        let t0 = Instant::now();
+        let health = WatcherHealth::default();
+        assert!(!health.take_fallback_scan_due(t0, false));
+
+        health.mark_degraded("Folder watcher stopped (win32=5)".into());
+        assert!(health.take_fallback_scan_due(t0, false));
+        assert!(!health.take_fallback_scan_due(t0 + Duration::from_secs(9), false));
+        assert!(health.take_fallback_scan_due(t0 + Duration::from_secs(10), false));
+        assert!(!health.take_fallback_scan_due(t0 + Duration::from_secs(15), false));
+        assert!(health.take_fallback_scan_due(t0 + Duration::from_secs(20), false));
+
+        // Even if not explicitly marked degraded, a finished watcher thread triggers throttled rescans.
+        let stopped = WatcherHealth::default();
+        assert!(stopped.take_fallback_scan_due(t0, true));
+        assert!(!stopped.take_fallback_scan_due(t0 + Duration::from_secs(5), true));
+        assert!(stopped.take_fallback_scan_due(t0 + Duration::from_secs(10), true));
+    }
+
+    #[test]
+    fn watcher_health_reports_trouble_and_clears_on_recovery() {
+        let t0 = Instant::now();
+        let health = WatcherHealth::default();
+        assert_eq!(health.trouble(false), None);
+        assert!(health.trouble(true).is_some());
+
+        health.mark_degraded("Folder watcher failed to start (win32=6)".into());
+        assert!(health.is_degraded());
+        assert_eq!(
+            health.trouble(false).as_deref(),
+            Some("Folder watcher failed to start (win32=6)")
+        );
+        assert!(health.take_fallback_scan_due(t0, false));
+
+        assert!(health.mark_recovered());
+        assert!(!health.is_degraded());
+        assert_eq!(health.trouble(false), None);
+        assert!(!health.mark_recovered());
+        assert!(!health.take_fallback_scan_due(t0 + Duration::from_secs(1), false));
+
+        // Re-entering degraded state after recovery schedules an immediate fallback scan.
+        health.mark_degraded("Folder watcher stopped (win32=5)".into());
+        assert!(health.take_fallback_scan_due(t0 + Duration::from_secs(1), false));
     }
 }

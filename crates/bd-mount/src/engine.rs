@@ -829,6 +829,8 @@ async fn serve(
     let mut last_reconciled_anchor: Option<i64> = None;
     #[cfg(windows)]
     let mut retry_skipped_at: Option<u32> = None;
+    #[cfg(windows)]
+    let mut watcher_trouble_reported = false;
     let mut ticks = tokio::time::interval(TICK);
     ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut tick = 0u32;
@@ -855,6 +857,27 @@ async fn serve(
         }
         // What was created or modified in the folder goes first.
         tokio::task::block_in_place(|| mounted.send_local_changes());
+        #[cfg(windows)]
+        match mounted.watcher_trouble() {
+            Some(reason) => {
+                if !watcher_trouble_reported {
+                    watcher_trouble_reported = true;
+                    report(Event::Trouble(format!(
+                        "Folder watcher degraded ({reason}); using periodic rescans until it recovers"
+                    )));
+                }
+            }
+            None => {
+                if watcher_trouble_reported {
+                    watcher_trouble_reported = false;
+                    bd_activity::log_info(
+                        "folder",
+                        &folder_label,
+                        "Folder watcher recovered; live change monitoring resumed",
+                    );
+                }
+            }
+        }
         tick += 1;
         if config.poll && tick % POLL_EVERY == 1 {
             if let Some(updates) = updates.as_mut() {
