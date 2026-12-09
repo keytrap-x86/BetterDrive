@@ -190,6 +190,9 @@ pub struct Authenticator {
     http: reqwest::Client,
     authority: String,
     cache_path: PathBuf,
+    /// Minimum Microsoft Graph scopes required for this authenticator (e.g. `SHAREPOINT_SCOPES`
+    /// for SharePoint libraries and work accounts owning SharePoint libraries).
+    required_scopes: Option<String>,
     cached: std::sync::Mutex<Option<Cached>>,
     /// Per-scope cached access tokens for secondary resources (e.g. SharePoint REST
     /// `https://<tenant>.sharepoint.com/AllSites.Read`) without clobbering the Graph token.
@@ -233,12 +236,72 @@ fn lock_token_file(cache_path: &Path) -> std::io::Result<std::fs::File> {
     Ok(file)
 }
 
+fn normalize_graph_scope(scope: &str) -> &str {
+    for prefix in ["https://graph.microsoft.com/", "http://graph.microsoft.com/"] {
+        if scope.len() > prefix.len() && scope[..prefix.len()].eq_ignore_ascii_case(prefix) {
+            return &scope[prefix.len()..];
+        }
+    }
+    scope
+}
+
+fn is_graph_scope(scope: &str) -> bool {
+    if let Some(rest) = scope
+        .strip_prefix("https://")
+        .or_else(|| scope.strip_prefix("http://"))
+    {
+        rest.to_ascii_lowercase().starts_with("graph.microsoft.com/")
+    } else {
+        !scope.contains("://")
+    }
+}
+
+fn is_oidc_meta_scope(scope: &str) -> bool {
+    matches!(
+        scope.to_ascii_lowercase().as_str(),
+        "offline_access" | "openid" | "profile" | "email"
+    )
+}
+
+fn has_graph_api_scope(scopes: &str) -> bool {
+    scopes
+        .split_whitespace()
+        .any(|s| is_graph_scope(s) && !is_oidc_meta_scope(s))
+}
+
+fn ensure_offline_access(scopes: &str) -> String {
+    let mut parts: Vec<&str> = scopes.split_whitespace().collect();
+    if !parts.iter().any(|s| s.eq_ignore_ascii_case("offline_access")) {
+        parts.push("offline_access");
+    }
+    parts.join(" ")
+}
+
+fn filter_graph_scopes(scopes: &str) -> Option<String> {
+    let kept: Vec<&str> = scopes
+        .split_whitespace()
+        .filter(|s| is_graph_scope(s))
+        .collect();
+    if !kept.iter().any(|s| !is_oidc_meta_scope(s)) {
+        return None;
+    }
+    Some(ensure_offline_access(&kept.join(" ")))
+}
+
 fn has_all_scopes(granted: &str, wanted: &str) -> bool {
-    wanted.split_whitespace().all(|req| {
-        granted
-            .split_whitespace()
-            .any(|have| have.eq_ignore_ascii_case(req))
-    })
+    wanted
+        .split_whitespace()
+        .filter(|req| !req.eq_ignore_ascii_case("offline_access"))
+        .all(|req| {
+            let req_norm = normalize_graph_scope(req);
+            granted
+                .split_whitespace()
+                .any(|have| normalize_graph_scope(have).eq_ignore_ascii_case(req_norm))
+        })
+}
+
+fn is_transient_win_io(err: &std::io::Error) -> bool {
+    err.kind() == std::io::ErrorKind::PermissionDenied || err.raw_os_error() == Some(32)
 }
 
 /// Process-wide shared HTTP/TLS client so all accounts, auth flows, and Graph
@@ -273,6 +336,7 @@ impl Authenticator {
             http: build_http(),
             authority: authority.trim_end_matches('/').to_owned(),
             cache_path: cache_path.into(),
+            required_scopes: None,
             cached: std::sync::Mutex::new(None),
             scoped_cached: std::sync::Mutex::new(HashMap::new()),
             scoped_blocked_until: std::sync::Mutex::new(HashMap::new()),
@@ -280,8 +344,40 @@ impl Authenticator {
         }
     }
 
+    /// Requires at least `scopes` (e.g. `SHAREPOINT_SCOPES`) whenever refreshing
+    /// Microsoft Graph access tokens from `token.json`.
+    pub fn with_required_scopes(mut self, scopes: impl Into<String>) -> Self {
+        let scopes = scopes.into();
+        self.required_scopes = (!scopes.trim().is_empty()).then_some(scopes);
+        self
+    }
+
     pub fn is_logged_in(&self) -> bool {
         self.load().is_ok_and(|t| !t.refresh_token.is_empty())
+    }
+
+    /// Evicts only the in-memory cached access token so the next request reloads
+    /// `token.json` from disk without modifying the shared token file.
+    pub fn evict_cached(&self) {
+        self.set_cached(None);
+    }
+
+    /// SHA-256 fingerprint of the currently stored credentials on disk, used to
+    /// detect when another space or process re-authenticated a shared `token.json`.
+    pub fn token_fingerprint(&self) -> Option<[u8; 32]> {
+        let stored = self.load().ok()?;
+        if stored.refresh_token.is_empty() {
+            return None;
+        }
+        let mut hasher = Sha256::new();
+        hasher.update(stored.refresh_token.as_bytes());
+        hasher.update(b"\0");
+        hasher.update(stored.scopes.as_bytes());
+        hasher.update(b"\0");
+        if let Some(access) = &stored.access_token {
+            hasher.update(access.as_bytes());
+        }
+        Some(hasher.finalize().into())
     }
 
     fn set_cached(&self, value: Option<Cached>) {
@@ -294,13 +390,45 @@ impl Authenticator {
         (c.expires_at > now_unix().saturating_add(EXPIRY_MARGIN_SECS)).then(|| c.access_token.clone())
     }
 
-    fn fresh_from_stored(stored: &StoredToken) -> Option<Cached> {
+    fn fresh_from_stored(&self, stored: &StoredToken) -> Option<Cached> {
         let token = stored.access_token.as_ref().filter(|t| !t.is_empty())?;
         let expires_at = stored.access_expires_at?;
-        (expires_at > now_unix().saturating_add(EXPIRY_MARGIN_SECS)).then(|| Cached {
+        if expires_at <= now_unix().saturating_add(EXPIRY_MARGIN_SECS) {
+            return None;
+        }
+        // Never serve a cached token whose recorded scopes are non-Graph (e.g. a
+        // SharePoint REST token) or missing required Graph scopes.
+        if !stored.scopes.trim().is_empty() && !has_graph_api_scope(&stored.scopes) {
+            return None;
+        }
+        if let Some(req) = self.required_scopes.as_deref() {
+            if !has_all_scopes(&stored.scopes, req) {
+                return None;
+            }
+        }
+        Some(Cached {
             access_token: token.clone(),
             expires_at,
         })
+    }
+
+    /// Chooses explicit Microsoft Graph scopes for a `grant_type=refresh_token` call.
+    /// Microsoft Entra ID v2.0 requires an explicit `scope` on multi-resource refresh
+    /// tokens; omitting it after a SharePoint REST refresh (`AllSites.Read`) yields a
+    /// SharePoint-audience token that Microsoft Graph rejects with 401.
+    fn graph_refresh_scopes(&self, stored: &StoredToken, scope_override: Option<&str>) -> String {
+        if let Some(override_scopes) = scope_override.map(str::trim).filter(|s| !s.is_empty()) {
+            return ensure_offline_access(override_scopes);
+        }
+        if let Some(req) = self.required_scopes.as_deref() {
+            if !has_all_scopes(&stored.scopes, req) {
+                return ensure_offline_access(req);
+            }
+        }
+        if let Some(existing) = filter_graph_scopes(&stored.scopes) {
+            return existing;
+        }
+        ensure_offline_access(self.required_scopes.as_deref().unwrap_or(DEFAULT_SCOPES))
     }
 
     fn org_authority(&self) -> String {
@@ -795,21 +923,20 @@ impl Authenticator {
             .map_err(std::io::Error::other)??;
         let stored = self.load()?;
         // Another process may have already refreshed the token while we waited for the lock.
-        if let Some(fresh) = Self::fresh_from_stored(&stored) {
+        if let Some(fresh) = self.fresh_from_stored(&stored) {
             return Ok(fresh);
         }
         self.refresh_locked(&stored, None).await
     }
 
     async fn refresh_locked(&self, stored: &StoredToken, scope_override: Option<&str>) -> Result<Cached> {
-        let mut form: Vec<(&str, &str)> = vec![
+        let requested_scopes = self.graph_refresh_scopes(stored, scope_override);
+        let form: [(&str, &str); 4] = [
             ("grant_type", "refresh_token"),
             ("client_id", stored.client_id.as_str()),
             ("refresh_token", stored.refresh_token.as_str()),
+            ("scope", requested_scopes.as_str()),
         ];
-        if let Some(scope) = scope_override {
-            form.push(("scope", scope));
-        }
         let resp = self
             .http
             .post(format!("{}/token", self.authority))
@@ -818,16 +945,13 @@ impl Authenticator {
             .await?;
         let tok: TokenResponse = Self::parse(resp).await?;
         let expires_at = now_unix().saturating_add(tok.expires_in);
+        let granted_scopes = filter_graph_scopes(&tok.scope).unwrap_or(requested_scopes);
         let updated = StoredToken {
             client_id: stored.client_id.clone(),
             refresh_token: tok
                 .refresh_token
                 .unwrap_or_else(|| stored.refresh_token.clone()),
-            scopes: if tok.scope.is_empty() {
-                stored.scopes.clone()
-            } else {
-                tok.scope
-            },
+            scopes: granted_scopes,
             access_token: Some(tok.access_token.clone()),
             access_expires_at: Some(expires_at),
         };
@@ -889,11 +1013,17 @@ impl Authenticator {
     }
 
     fn load(&self) -> Result<StoredToken> {
-        match std::fs::read(&self.cache_path) {
-            Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(AuthError::NotLoggedIn),
-            Err(e) => Err(e.into()),
+        for attempt in 0..5 {
+            match std::fs::read(&self.cache_path) {
+                Ok(bytes) => return Ok(serde_json::from_slice(&bytes)?),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(AuthError::NotLoggedIn),
+                Err(e) if attempt < 4 && is_transient_win_io(&e) => {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Err(e) => return Err(e.into()),
+            }
         }
+        Err(AuthError::NotLoggedIn)
     }
 
     fn save(&self, token: &StoredToken) -> Result<()> {
@@ -930,9 +1060,17 @@ fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         let _ = std::fs::remove_file(&tmp);
         return Err(e);
     }
-    if let Err(e) = std::fs::rename(&tmp, path) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e);
+    for attempt in 0..5 {
+        match std::fs::rename(&tmp, path) {
+            Ok(()) => return Ok(()),
+            Err(e) if attempt < 4 && is_transient_win_io(&e) => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(e) => {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(e);
+            }
+        }
     }
     Ok(())
 }
@@ -965,11 +1103,13 @@ impl TokenSource for Authenticator {
             let Ok(_lock) = lock_token_file(&path) else { return };
             let Ok(bytes) = std::fs::read(&path) else { return };
             let Ok(mut stored) = serde_json::from_slice::<StoredToken>(&bytes) else { return };
-            if evicted.is_none() || stored.access_token == evicted {
-                stored.access_token = None;
-                stored.access_expires_at = None;
-                if let Ok(encoded) = serde_json::to_vec(&stored) {
-                    let _ = write_private(&path, &encoded);
+            if let Some(ref rejected) = evicted {
+                if stored.access_token.as_deref() == Some(rejected.as_str()) {
+                    stored.access_token = None;
+                    stored.access_expires_at = None;
+                    if let Ok(encoded) = serde_json::to_vec(&stored) {
+                        let _ = write_private(&path, &encoded);
+                    }
                 }
             }
         })
@@ -1522,6 +1662,103 @@ mod tests {
             saved.scopes,
             "Files.ReadWrite.All Sites.ReadWrite.All User.Read offline_access"
         );
+
+        let _ = std::fs::remove_file(&cache);
+        let _ = std::fs::remove_file(lock_file_path(&cache));
+    }
+
+    #[test]
+    fn scope_matching_normalizes_graph_prefix_and_ignores_offline_access() {
+        assert!(has_all_scopes(
+            "Files.ReadWrite.All Sites.ReadWrite.All User.Read",
+            SHAREPOINT_SCOPES
+        ));
+        assert!(has_all_scopes(
+            "https://graph.microsoft.com/Files.ReadWrite.All https://graph.microsoft.com/Sites.ReadWrite.All User.Read",
+            SHAREPOINT_SCOPES
+        ));
+        assert!(!has_all_scopes("Files.ReadWrite User.Read", SHAREPOINT_SCOPES));
+        assert!(!has_graph_api_scope("https://contoso.sharepoint.com/AllSites.Read"));
+        assert_eq!(
+            filter_graph_scopes("https://contoso.sharepoint.com/AllSites.Read Files.ReadWrite.All User.Read"),
+            Some("Files.ReadWrite.All User.Read offline_access".into())
+        );
+    }
+
+    #[tokio::test]
+    async fn refresh_always_sends_explicit_graph_scopes_and_heals_corrupted_sharepoint_token() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let bodies = std::sync::Arc::new(tokio::sync::Mutex::new(Vec::<String>::new()));
+        let bodies_srv = bodies.clone();
+        let server = tokio::spawn(async move {
+            // Request 1: secondary SharePoint REST scope rotates refresh_token.
+            // Request 2: Graph token refresh after expiry must send explicit Graph scopes.
+            // Request 3: Heals a token.json whose cached scopes were polluted by a SharePoint URL.
+            for idx in 0..3 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut req = vec![0u8; 8192];
+                let n = sock.read(&mut req).await.unwrap();
+                let raw = String::from_utf8_lossy(&req[..n]).into_owned();
+                bodies_srv.lock().await.push(raw);
+                let body = match idx {
+                    0 => r#"{"access_token":"sp-tok","refresh_token":"ref-from-sp","expires_in":3600,"scope":"https://contoso.sharepoint.com/AllSites.Read"}"#,
+                    1 => r#"{"access_token":"graph-tok-2","refresh_token":"ref-graph-2","expires_in":3600,"scope":"Files.ReadWrite.All Sites.ReadWrite.All User.Read"}"#,
+                    _ => r#"{"access_token":"graph-tok-healed","refresh_token":"ref-healed","expires_in":3600,"scope":"Files.ReadWrite.All Sites.ReadWrite.All User.Read"}"#,
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                sock.write_all(resp.as_bytes()).await.unwrap();
+            }
+        });
+
+        let cache = std::env::temp_dir().join(format!("bd-auth-refresh-scope-{}.json", std::process::id()));
+        let _ = std::fs::remove_file(&cache);
+        let auth = Authenticator::with_authority(&cache, &format!("http://127.0.0.1:{port}"))
+            .with_required_scopes(SHAREPOINT_SCOPES);
+        auth.save(&StoredToken {
+            client_id: "cid-test".into(),
+            refresh_token: "ref-1".into(),
+            scopes: SHAREPOINT_SCOPES.into(),
+            access_token: Some("graph-tok-expired".into()),
+            access_expires_at: Some(1),
+        })
+        .unwrap();
+
+        // 1. Secondary SharePoint REST call rotates refresh_token on disk.
+        assert_eq!(
+            auth.access_token_for_scope("https://contoso.sharepoint.com/AllSites.Read")
+                .await
+                .unwrap(),
+            "sp-tok"
+        );
+        // 2. Subsequent Graph refresh must explicitly pass Graph scopes (never omit `scope`).
+        assert_eq!(auth.access_token().await.unwrap(), "graph-tok-2");
+
+        // 3. Simulate a corrupted token.json left behind by an older build where a SharePoint
+        //    REST token/scope was persisted as the primary token: fresh_from_stored must reject it
+        //    and refresh with SHAREPOINT_SCOPES instead.
+        auth.evict_cached();
+        auth.save(&StoredToken {
+            client_id: "cid-test".into(),
+            refresh_token: "ref-corrupted".into(),
+            scopes: "https://contoso.sharepoint.com/AllSites.Read".into(),
+            access_token: Some("wrong-audience-sp-tok".into()),
+            access_expires_at: Some(now_unix() + 3600),
+        })
+        .unwrap();
+        assert_eq!(auth.access_token().await.unwrap(), "graph-tok-healed");
+
+        server.await.unwrap();
+        let captured = bodies.lock().await;
+        assert!(captured[1].contains("refresh_token=ref-from-sp"), "{}", captured[1]);
+        assert!(captured[1].contains("scope="), "Graph refresh must pass scope: {}", captured[1]);
+        assert!(captured[1].contains("Sites.ReadWrite.All"), "{}", captured[1]);
+        assert!(!captured[1].contains("AllSites.Read"), "{}", captured[1]);
+        assert!(captured[2].contains("Sites.ReadWrite.All"), "{}", captured[2]);
+        assert!(captured[2].contains("Files.ReadWrite.All"), "{}", captured[2]);
 
         let _ = std::fs::remove_file(&cache);
         let _ = std::fs::remove_file(lock_file_path(&cache));

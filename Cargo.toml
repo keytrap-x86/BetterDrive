@@ -3,7 +3,7 @@ resolver = "2"
 members = ["crates/*", "tools/probe-office-service-win", "tools/probe-onedrive-takeover-win"]
 
 [workspace.package]
-version = "0.3.29"
+version = "0.3.30"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 
