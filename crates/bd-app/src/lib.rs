@@ -415,10 +415,7 @@ fn open_main_window(cx: &mut App) {
         }
     }
     WINDOW_OPEN.store(true, Ordering::Relaxed);
-    let states = accounts.read(cx).list.clone();
-    for state in states {
-        state.update(cx, |state, cx| state.on_window_opened(cx));
-    }
+    accounts.update(cx, |accounts, cx| accounts.on_window_opened(cx));
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
             None,
@@ -611,17 +608,8 @@ pub fn run(host: Arc<dyn Host>, demo: bool) {
                         return;
                     }
                     let bridges: Vec<Arc<bd_ffi::Bridge>> = cx.update(|cx| {
-                        let states = cx.global::<Shell>().accounts.read(cx).list.clone();
-                        let mut bridges = Vec::new();
-                        for state in states {
-                            state.update(cx, |s, _| {
-                                s.trim_for_background();
-                                if let Some(b) = s.bridge() {
-                                    bridges.push(b);
-                                }
-                            });
-                        }
-                        bridges
+                        let accounts = cx.global::<Shell>().accounts.clone();
+                        accounts.update(cx, |accounts, cx| accounts.trim_for_background(cx))
                     });
                     cx.background_spawn(async move {
                         for bridge in bridges {
