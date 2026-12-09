@@ -5,7 +5,7 @@ use std::time::Duration;
 use bd_auth::Authenticator;
 #[cfg(windows)]
 use bd_cloudfiles::Presentation;
-use bd_cloudfiles::{Entry, Source, SourceError};
+use bd_cloudfiles::{Entry, ReplaceOutcome, Source, SourceError};
 use bd_ffi::write::{self, Guard, Op, Plan, WriteError};
 use bd_graph::GraphClient;
 use bd_provider::Provider;
@@ -254,6 +254,12 @@ impl Drop for Engine {
     }
 }
 
+enum SendOutcome {
+    Wrote(Entry),
+    Conflicted { server: Entry, conflict: Entry },
+    Deleted,
+}
+
 #[derive(Default)]
 struct DownloadCacheEntry {
     id: String,
@@ -485,7 +491,7 @@ impl Drive {
     /// Structural mutations (`CreateFolder`, `Move`, `Delete`) are durably queued
     /// in `pending_ops` when sync is paused, when referencing a provisional ID or
     /// pending item, or when a transient Graph/network error occurs.
-    fn send(&self, mut op: Op) -> Result<Option<Entry>, SourceError> {
+    fn send(&self, mut op: Op) -> Result<SendOutcome, SourceError> {
         let paused = bd_ffi::prefs::sync(&self.data_dir).paused;
         let structural = op.is_structural();
         if paused && !structural {
@@ -525,8 +531,32 @@ impl Drive {
             Op::Replace { id, .. } | Op::Delete { id, .. } | Op::Move { id, .. } => Some(id.clone()),
             _ => None,
         };
-        let plan = self.check(op)?;
-        if structural {
+        let apply_reactive_error = |e: &WriteError| {
+            if matches!(e, WriteError::AccessDenied(_)) {
+                if let (Some((target, bit)), Ok(provider)) = (&reactive_perm_target, self.locked()) {
+                    let _ = provider.store().remote_clear_perm_bit(self.drive_id, target, *bit);
+                    if let Ok(Some(row)) = provider.store().remote_get(self.drive_id, target) {
+                        if let Some(mid) = row.mount_id {
+                            let _ = provider.store().mark_mount_read_only(self.drive_id, mid);
+                        } else if let Ok(Some(m)) =
+                            provider.store().get_mount_by_anchor(self.drive_id, target)
+                        {
+                            let _ = provider.store().mark_mount_read_only(self.drive_id, m.mount_id);
+                        }
+                    }
+                }
+            } else if matches!(e, WriteError::Locked(_)) {
+                if let (Some(target), Ok(provider)) = (&lock_target, self.locked()) {
+                    let _ = provider.store().remote_set_perm_bit(
+                        self.drive_id,
+                        target,
+                        bd_model::ItemPermissions::CHECKED_OUT_OTHER,
+                    );
+                }
+            }
+        };
+        let recorded = if structural {
+            let plan = self.check(op)?;
             let must_queue = if paused {
                 true
             } else {
@@ -543,25 +573,29 @@ impl Drive {
                 let queued = bd_ffi::outbox::enqueue_structural(provider.store(), self.drive_id, &plan)
                     .map_err(|e| self.fail(e))?;
                 return match queued {
-                    Some(item) => Ok(provider
-                        .item(&item.id)
-                        .map_err(|e| SourceError::new("internal", e.to_string(), true))?
-                        .map(|item| {
-                            let writable = Some(self.item_writable(provider.store(), &item));
-                            entry_of(item, writable)
-                        })),
-                    None => Ok(None),
+                    Some(item) => {
+                        let entry = provider
+                            .item(&item.id)
+                            .map_err(|e| SourceError::new("internal", e.to_string(), true))?
+                            .map(|item| {
+                                let writable = Some(self.item_writable(provider.store(), &item));
+                                entry_of(item, writable)
+                            })
+                            .ok_or_else(|| SourceError::new("internal", "the item is not visible", true))?;
+                        Ok(SendOutcome::Wrote(entry))
+                    }
+                    None => Ok(SendOutcome::Deleted),
                 };
             }
-        }
-        let fallback_op = structural.then(|| plan.op().clone());
-        let doing = bd_activity::begin(&self.account, kind, &what, total).keyed(&key);
-        // The lock is not held during the network call.
-        let done = match self.runtime.block_on(plan.run(&mut self.graph.clone())) {
-            Ok(done) => done,
-            Err(e) => {
-                if write::is_transient_write_error(&e) {
-                    if let Some(fb_op) = fallback_op {
+            let fallback_op = plan.op().clone();
+            let doing = bd_activity::begin(&self.account, kind, &what, total).keyed(&key);
+            let done = match self.runtime.block_on(plan.run(&mut self.graph.clone())) {
+                Ok(done) => {
+                    doing.done();
+                    done
+                }
+                Err(e) => {
+                    if write::is_transient_write_error(&e) {
                         let provider = self
                             .locked()
                             .map_err(|m| SourceError::new("internal", m, true))?;
@@ -570,51 +604,31 @@ impl Drive {
                             drive: self.drive_id,
                             scope: self.scope(),
                         };
-                        let fb_plan = guard.check(fb_op).map_err(|e| self.fail(e))?;
+                        let fb_plan = guard.check(fallback_op).map_err(|e| self.fail(e))?;
                         let queued = bd_ffi::outbox::enqueue_structural(provider.store(), self.drive_id, &fb_plan)
                             .map_err(|e| self.fail(e))?;
                         doing.done();
                         return match queued {
-                            Some(item) => Ok(provider
-                                .item(&item.id)
-                                .map_err(|e| SourceError::new("internal", e.to_string(), true))?
-                                .map(|item| {
-                                    let writable = Some(self.item_writable(provider.store(), &item));
-                                    entry_of(item, writable)
-                                })),
-                            None => Ok(None),
+                            Some(item) => {
+                                let entry = provider
+                                    .item(&item.id)
+                                    .map_err(|e| SourceError::new("internal", e.to_string(), true))?
+                                    .map(|item| {
+                                        let writable = Some(self.item_writable(provider.store(), &item));
+                                        entry_of(item, writable)
+                                    })
+                                    .ok_or_else(|| SourceError::new("internal", "the item is not visible", true))?;
+                                Ok(SendOutcome::Wrote(entry))
+                            }
+                            None => Ok(SendOutcome::Deleted),
                         };
                     }
+                    apply_reactive_error(&e);
+                    let err = self.fail(e);
+                    doing.failed(&err.message);
+                    return Err(err);
                 }
-                if matches!(e, WriteError::AccessDenied(_)) {
-                    if let (Some((target, bit)), Ok(provider)) = (reactive_perm_target, self.locked()) {
-                        let _ = provider.store().remote_clear_perm_bit(self.drive_id, &target, bit);
-                        if let Ok(Some(row)) = provider.store().remote_get(self.drive_id, &target) {
-                            if let Some(mid) = row.mount_id {
-                                let _ = provider.store().mark_mount_read_only(self.drive_id, mid);
-                            } else if let Ok(Some(m)) =
-                                provider.store().get_mount_by_anchor(self.drive_id, &target)
-                            {
-                                let _ = provider.store().mark_mount_read_only(self.drive_id, m.mount_id);
-                            }
-                        }
-                    }
-                } else if matches!(e, WriteError::Locked(_)) {
-                    if let (Some(target), Ok(provider)) = (lock_target, self.locked()) {
-                        let _ = provider.store().remote_set_perm_bit(
-                            self.drive_id,
-                            &target,
-                            bd_model::ItemPermissions::CHECKED_OUT_OTHER,
-                        );
-                    }
-                }
-                let err = self.fail(e);
-                doing.failed(&err.message);
-                return Err(err);
-            }
-        };
-        doing.done();
-        let recorded = {
+            };
             let provider = self
                 .locked()
                 .map_err(|m| SourceError::new("internal", m, true))?;
@@ -624,21 +638,92 @@ impl Drive {
                 scope: self.scope(),
             };
             guard.record(done).map_err(|e| self.fail(e))?
+        } else {
+            struct DriveGuard<'a>(&'a Drive);
+            impl bd_ffi::write::GuardAccess for DriveGuard<'_> {
+                fn with_guard<T>(
+                    &mut self,
+                    f: impl FnOnce(&Guard<'_>) -> Result<T, WriteError>,
+                ) -> Result<T, WriteError> {
+                    let provider = self.0.locked().map_err(WriteError::NotSignedIn)?;
+                    let guard = Guard {
+                        store: provider.store(),
+                        drive: self.0.drive_id,
+                        scope: self.0.scope(),
+                    };
+                    f(&guard)
+                }
+            }
+            let mut graph = self.graph.clone();
+            let conflict_label = bd_model::names::computer_name();
+            let mut access = DriveGuard(self);
+            let mut doing = None;
+            let result = self.runtime.block_on(bd_ffi::write::execute(
+                &mut access,
+                &mut graph,
+                op,
+                &conflict_label,
+                || {
+                    doing = Some(bd_activity::begin(&self.account, kind, &what, total).keyed(&key));
+                },
+            ));
+            match result {
+                Ok(recorded) => {
+                    if let Some(t) = doing {
+                        t.done();
+                    }
+                    recorded
+                }
+                Err(e) => {
+                    apply_reactive_error(&e);
+                    let err = self.fail(e);
+                    if let Some(t) = doing {
+                        t.failed(&err.message);
+                    }
+                    return Err(err);
+                }
+            }
         };
         self.clear_downloading();
-        let Some(item) = recorded else {
-            return Ok(None);
-        };
         let provider = self
             .locked()
             .map_err(|m| SourceError::new("internal", m, true))?;
-        let item = provider
-            .item(&item.id)
-            .map_err(|e| SourceError::new("internal", e.to_string(), true))?;
-        Ok(item.map(|item| {
+        let make_entry = |item: bd_provider::Item| {
             let writable = Some(self.item_writable(provider.store(), &item));
             entry_of(item, writable)
-        }))
+        };
+        match recorded {
+            bd_ffi::write::Recorded::Wrote(item) => {
+                let entry = provider
+                    .item(&item.id)
+                    .map_err(|e| SourceError::new("internal", e.to_string(), true))?
+                    .map(make_entry)
+                    .ok_or_else(|| SourceError::new("internal", "the item is not visible", true))?;
+                Ok(SendOutcome::Wrote(entry))
+            }
+            bd_ffi::write::Recorded::Conflicted { server, conflict } => {
+                bd_activity::log_info(
+                    "sync",
+                    &self.account,
+                    format!("Saved conflict copy “{}” alongside “{}”", conflict.name, server.name),
+                );
+                let server_entry = provider
+                    .item(&server.id)
+                    .map_err(|e| SourceError::new("internal", e.to_string(), true))?
+                    .map(make_entry)
+                    .ok_or_else(|| SourceError::new("internal", "the server item is not visible", true))?;
+                let conflict_entry = provider
+                    .item(&conflict.id)
+                    .map_err(|e| SourceError::new("internal", e.to_string(), true))?
+                    .map(make_entry)
+                    .ok_or_else(|| SourceError::new("internal", "the conflict copy is not visible", true))?;
+                Ok(SendOutcome::Conflicted {
+                    server: server_entry,
+                    conflict: conflict_entry,
+                })
+            }
+            bd_ffi::write::Recorded::Deleted => Ok(SendOutcome::Deleted),
+        }
     }
 
     fn item_writable(&self, store: &Store, item: &bd_provider::Item) -> bool {
@@ -666,9 +751,9 @@ impl Drive {
     }
 
     fn write(&self, action: &'static str, op: Op) -> Result<Entry, SourceError> {
-        let entry = self
-            .send(op)?
-            .ok_or_else(|| SourceError::new("internal", "the item is not visible", true))?;
+        let SendOutcome::Wrote(entry) = self.send(op)? else {
+            return Err(SourceError::new("internal", "the item is not visible", true));
+        };
         (self.on_event)(Event::Sent {
             action,
             what: entry.name.clone(),
@@ -1093,17 +1178,32 @@ impl Source for Drive {
         self.write("create_file", op)
     }
 
-    fn replace(&self, id: &str, version: &str, content: &Path) -> Result<Entry, SourceError> {
+    fn replace(&self, id: &str, version: &str, content: &Path) -> Result<ReplaceOutcome, SourceError> {
         // Require the version the local folder was based on to still match OneDrive
-        // so concurrent remote edits are never silently overwritten.
-        self.write(
-            "replace",
-            Op::Replace {
-                id: id.to_owned(),
-                src: content.to_owned(),
-                base: (!version.is_empty()).then(|| version.to_owned()),
-            },
-        )
+        // so concurrent remote edits are never silently overwritten; conflicts are
+        // resolved in the shared engine by uploading a conflict copy.
+        let op = Op::Replace {
+            id: id.to_owned(),
+            src: content.to_owned(),
+            base: (!version.is_empty()).then(|| version.to_owned()),
+        };
+        match self.send(op)? {
+            SendOutcome::Wrote(entry) => {
+                (self.on_event)(Event::Sent {
+                    action: "replace",
+                    what: entry.name.clone(),
+                });
+                Ok(ReplaceOutcome::Replaced(entry))
+            }
+            SendOutcome::Conflicted { server, conflict } => {
+                (self.on_event)(Event::Sent {
+                    action: "conflict",
+                    what: conflict.name.clone(),
+                });
+                Ok(ReplaceOutcome::Conflicted { server, conflict })
+            }
+            SendOutcome::Deleted => Err(SourceError::new("internal", "the item is not visible", true)),
+        }
     }
 
     fn check_create(&self, parent_id: &str, name: &str) -> Result<(), SourceError> {

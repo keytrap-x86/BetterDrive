@@ -433,8 +433,8 @@ impl Content {
         }
     }
 
-    /// Gives the modified content away (to be kept beside the file after a
-    /// conflict) and goes back to holding nothing.
+    /// Gives the modified content away and goes back to holding nothing.
+    #[cfg(test)]
     pub fn set_aside(&mut self, to: &Path) -> std::io::Result<()> {
         if to.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
             return Err(std::io::Error::new(

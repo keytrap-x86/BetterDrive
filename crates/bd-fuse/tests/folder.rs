@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-use bd_cloudfiles::{Entry, Sent, Source, SourceError, Wakeup, CHUNK, SETTLE};
+use bd_cloudfiles::{Entry, ReplaceOutcome, Sent, Source, SourceError, Wakeup, CHUNK, SETTLE};
 use bd_fuse::{mount, Mount, Options};
 
 const TEST_SETTLE: Duration = Duration::from_millis(50);
@@ -32,9 +32,13 @@ struct Drive {
     log: Mutex<Vec<String>>,
     refused: Mutex<Vec<String>>,
     offline: AtomicBool,
+    /// When set, `replace` fails with this permanent non-conflict error.
+    replace_error: Mutex<Option<String>>,
     counter: Mutex<u32>,
     /// Optional hook invoked during `create_file` / `replace` with the item name.
     on_upload: Mutex<Option<UploadHook>>,
+    /// Optional hook invoked during `create_file` to simulate concurrent local
+    /// reopens while the initial upload is in flight.
     on_create_file: Mutex<Option<CreateHook>>,
 }
 
@@ -213,8 +217,11 @@ impl Source for Drive {
         self.allowed(self.inside(id))
     }
 
-    fn replace(&self, id: &str, version: &str, content: &Path) -> Result<Entry, SourceError> {
+    fn replace(&self, id: &str, version: &str, content: &Path) -> Result<ReplaceOutcome, SourceError> {
         self.check_replace(id)?;
+        if let Some(err) = self.replace_error.lock().unwrap().clone() {
+            return Err(SourceError::refused(err));
+        }
         let name = self
             .items
             .lock()
@@ -231,7 +238,19 @@ impl Source for Drive {
         let mut items = self.items.lock().unwrap();
         let item = items.get_mut(id).ok_or_else(|| SourceError::refused("gone"))?;
         if item.entry.version != version {
-            return Err(SourceError::new("changed", "changed", false));
+            let server = item.entry.clone();
+            let parent = item.parent.clone();
+            drop(items);
+            let (stem, ext) = match server.name.rfind('.') {
+                Some(i) if i > 0 => (&server.name[..i], &server.name[i..]),
+                _ => (server.name.as_str(), ""),
+            };
+            let conflict_name = format!("{stem} (conflict PC){ext}");
+            let conflict_id = self.next("f-");
+            self.add(&conflict_id, &parent, &conflict_name, Some(&data));
+            let conflict = self.items.lock().unwrap()[&conflict_id].entry.clone();
+            self.note(format!("conflict {id} -> {conflict_name}"));
+            return Ok(ReplaceOutcome::Conflicted { server, conflict });
         }
         item.entry.size = data.len() as u64;
         item.entry.version = next;
@@ -239,7 +258,7 @@ impl Source for Drive {
         let entry = item.entry.clone();
         drop(items);
         self.note(format!("replace {id}"));
-        Ok(entry)
+        Ok(ReplaceOutcome::Replaced(entry))
     }
 
     fn stays_local(&self, name: &str) -> bool {
@@ -466,17 +485,74 @@ fn a_folder_is_listed_read_on_demand_and_follows_the_source() {
     let later = drive.id_of("d-test", "later.txt").unwrap();
     assert_eq!(drive.data_of(&later), b"kept while offline");
 
-    // Modified here and elsewhere: both are kept, the source's under the name.
+    // Modified here and elsewhere: both are kept via the engine conflict workflow,
+    // the server's under the original name and the local bytes as a conflict copy.
     std::fs::write(root.join("Test/c.txt"), "mine").unwrap();
     drive.change_elsewhere("f-c", b"theirs v2");
     let sent = settle_and_send(&mounted);
-    // The copy is a new file of the folder: it is sent in the same pass.
-    assert_eq!((sent.replaced, sent.refused, sent.created), (0, 1, 1));
+    assert_eq!((sent.replaced, sent.refused, sent.created), (1, 0, 0));
     assert_eq!(drive.data_of("f-c"), b"theirs v2");
     assert_eq!(std::fs::read(root.join("Test/c.txt")).unwrap(), b"theirs v2");
-    assert_eq!(std::fs::read(root.join("Test/c (conflict).txt")).unwrap(), b"mine");
-    let copy = drive.id_of("d-test", "c (conflict).txt").unwrap();
+    assert_eq!(std::fs::read(root.join("Test/c (conflict PC).txt")).unwrap(), b"mine");
+    let copy = drive.id_of("d-test", "c (conflict PC).txt").unwrap();
     assert_eq!(drive.data_of(&copy), b"mine");
+
+    // Non-conflict permanent refusal (e.g. quota exceeded) records refusal without
+    // creating any spurious `(conflict)` file.
+    *drive.replace_error.lock().unwrap() = Some("storage quota exceeded".into());
+    std::fs::write(root.join("Test/c.txt"), "over quota edit").unwrap();
+    let sent = settle_and_send(&mounted);
+    assert_eq!((sent.replaced, sent.refused, sent.created), (0, 1, 0));
+    assert!(
+        !names(&root.join("Test"))
+            .iter()
+            .any(|n| n.starts_with("c (conflict") && n != "c (conflict PC).txt"),
+        "non-conflict refusal must not create a conflict file: {:?}",
+        names(&root.join("Test"))
+    );
+    // Repeated pass does not spam refusals until edited again.
+    assert_eq!(mounted.send_local_changes(), Sent::default());
+    *drive.replace_error.lock().unwrap() = None;
+    // A fresh edit clears the refusal and uploads cleanly.
+    std::fs::write(root.join("Test/c.txt"), "after quota freed").unwrap();
+    assert_eq!(settle_and_send(&mounted).replaced, 1);
+    assert_eq!(drive.data_of("f-c"), b"after quota freed");
+
+    // Reopening a newly created file while `create_file` is in flight rebinds the
+    // inode to `Kind::Remote` so subsequent edits upload via `send_modified` instead
+    // of colliding on `create_file` and stranding in `refused_local`.
+    std::fs::write(root.join("Test/reopen.txt"), "v1").unwrap();
+    let reopen_path = root.join("Test/reopen.txt");
+    let open_handle: Arc<Mutex<Option<std::fs::File>>> = Arc::new(Mutex::new(None));
+    let open_handle_hook = open_handle.clone();
+    *drive.on_create_file.lock().unwrap() = Some(Box::new(move |_, name| {
+        if name == "reopen.txt" {
+            let f = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&reopen_path)
+                .expect("reopen during create_file");
+            *open_handle_hook.lock().unwrap() = Some(f);
+        }
+    }));
+    let sent = settle_and_send(&mounted);
+    assert_eq!((sent.created, sent.waiting, sent.refused), (1, 1, 0));
+    let reopen_id = drive.id_of("d-test", "reopen.txt").unwrap();
+    assert_eq!(drive.data_of(&reopen_id), b"v1");
+    // Write follow-up bytes through the already-open handle and close it.
+    {
+        let mut f = open_handle.lock().unwrap().take().expect("handle opened during upload");
+        f.seek(SeekFrom::End(0)).unwrap();
+        f.write_all(b" + v2").unwrap();
+    }
+    // Give FUSE release a moment, promote the deferred CreatedLocal entry, then settle and replace.
+    std::thread::sleep(Duration::from_millis(100));
+    let promoted = mounted.send_local_changes();
+    assert_eq!((promoted.created, promoted.waiting, promoted.replaced, promoted.refused), (0, 1, 0, 0));
+    let sent = settle_and_send(&mounted);
+    assert_eq!((sent.created, sent.replaced, sent.refused), (0, 1, 0));
+    assert_eq!(drive.data_of(&reopen_id), b"v1 + v2");
+    assert_eq!(std::fs::read(root.join("Test/reopen.txt")).unwrap(), b"v1 + v2");
 
     // A change made elsewhere shows up, with its content.
     drive.change_elsewhere("f-hello", b"hello again");

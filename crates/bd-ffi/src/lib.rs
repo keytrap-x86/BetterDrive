@@ -1982,12 +1982,29 @@ impl Bridge {
             }
         }
         match done.map_err(write_failure)? {
-            Some(item) => {
+            write::Recorded::Wrote(item) => {
                 let inner = self.locked()?;
                 let fresh = inner.provider()?.item(&item.id).map_err(provider_failure)?;
                 Ok(fresh.as_ref().map(item_json).unwrap_or(Value::Null))
             }
-            None => Ok(Value::Null),
+            write::Recorded::Conflicted { server, conflict } => {
+                let account = self.data_dir.to_string_lossy().into_owned();
+                bd_activity::log_info(
+                    "sync",
+                    &account,
+                    format!("Saved conflict copy “{}” alongside “{}”", conflict.name, server.name),
+                );
+                let inner = self.locked()?;
+                let provider = inner.provider()?;
+                let fresh_server = provider.item(&server.id).map_err(provider_failure)?;
+                let fresh_conflict = provider.item(&conflict.id).map_err(provider_failure)?;
+                let mut reply = fresh_server.as_ref().map(item_json).unwrap_or(Value::Null);
+                if let (Some(obj), Some(conflict_item)) = (reply.as_object_mut(), fresh_conflict.as_ref()) {
+                    obj.insert("conflict".into(), item_json(conflict_item));
+                }
+                Ok(reply)
+            }
+            write::Recorded::Deleted => Ok(Value::Null),
         }
     }
 
@@ -2002,63 +2019,49 @@ impl Bridge {
         keyed_src: Option<&str>,
         cancel: Option<&CancelToken>,
         on_progress: Option<TransferProgress<'_>>,
-    ) -> Result<Option<bd_model::RemoteItem>, write::WriteError> {
+    ) -> Result<write::Recorded, write::WriteError> {
         use write::WriteError as W;
         let lock = || self.locked().map_err(|f| W::NotSignedIn(f.message));
         let structural = op.is_structural();
-        // 1. Check, lock held. No network call before this succeeds.
-        let (plan, drive, must_queue) = {
-            let inner = lock()?;
-            let provider = inner.provider().map_err(|f| W::NotSignedIn(f.message))?;
-            let drive = inner.drive().map_err(|f| W::NotSignedIn(f.message))?;
-            // Reject content uploads targeting an unremapped provisional folder with a transient
-            // error so the OS retries once the folder is created on OneDrive.
-            if !structural {
-                let waits_for_provisional = match &op {
-                    write::Op::CreateFile { parent, .. } => bd_store::is_provisional_id(parent),
-                    write::Op::Replace { id, .. } => bd_store::is_provisional_id(id),
-                    _ => false,
-                };
-                if waits_for_provisional {
-                    return Err(W::Remote(bd_graph::GraphError::Io(std::io::Error::new(
-                        std::io::ErrorKind::WouldBlock,
-                        "parent folder pending sync",
-                    ))));
-                }
-            }
-            let plan = write::Guard {
-                store: provider.store(),
-                drive,
-                scope: write::WriteScope::All,
-            }
-            .check(op)?;
-            let must_queue = structural && (paused || outbox::must_queue_structural(provider.store(), drive, plan.op())?);
-            if must_queue {
-                return outbox::enqueue_structural(provider.store(), drive, &plan);
-            }
-            (plan, drive, must_queue)
-        };
-        let _ = must_queue;
-        // 2. Send, without the lock. Record in Activity so macOS Finder writes appear in the app.
-        let mut graph = self.graph().map_err(|f| W::NotSignedIn(f.message))?;
         let account = self.data_dir.to_string_lossy().into_owned();
-        let mut doing = bd_activity::begin(&account, kind, what, size);
-        if let Some(key) = keyed_src {
-            doing = doing.keyed(key);
-        }
-        // Keep a clone of the structural op & if_match in case we need to enqueue on transient failure.
-        let fallback = structural.then(|| (plan.op().clone(), plan.if_match().map(str::to_owned), plan.is_folder()));
-        let done = match self
-            .runtime
-            .block_on(plan.run_cancellable(&mut graph, cancel, on_progress))
-        {
-            Ok(done) => {
-                doing.done();
-                done
+        if structural {
+            // 1. Check, lock held. No network call before this succeeds.
+            let (plan, drive) = {
+                let inner = lock()?;
+                let provider = inner.provider().map_err(|f| W::NotSignedIn(f.message))?;
+                let drive = inner.drive().map_err(|f| W::NotSignedIn(f.message))?;
+                let plan = write::Guard {
+                    store: provider.store(),
+                    drive,
+                    scope: write::WriteScope::All,
+                }
+                .check(op)?;
+                if paused || outbox::must_queue_structural(provider.store(), drive, plan.op())? {
+                    let queued = outbox::enqueue_structural(provider.store(), drive, &plan)?;
+                    return Ok(match queued {
+                        Some(item) => write::Recorded::Wrote(item),
+                        None => write::Recorded::Deleted,
+                    });
+                }
+                (plan, drive)
+            };
+            // 2. Send, without the lock. Record in Activity so macOS Finder writes appear in the app.
+            let mut graph = self.graph().map_err(|f| W::NotSignedIn(f.message))?;
+            let mut doing = bd_activity::begin(&account, kind, what, size);
+            if let Some(key) = keyed_src {
+                doing = doing.keyed(key);
             }
-            Err(e) => {
-                if write::is_transient_write_error(&e) {
-                    if let Some((fb_op, fb_if_match, _)) = fallback {
+            let fallback_op = plan.op().clone();
+            let done = match self
+                .runtime
+                .block_on(plan.run_cancellable(&mut graph, cancel, on_progress))
+            {
+                Ok(done) => {
+                    doing.done();
+                    done
+                }
+                Err(e) => {
+                    if write::is_transient_write_error(&e) {
                         let inner = lock()?;
                         let provider = inner.provider().map_err(|f| W::NotSignedIn(f.message))?;
                         let fb_plan = write::Guard {
@@ -2066,26 +2069,91 @@ impl Bridge {
                             drive,
                             scope: write::WriteScope::All,
                         }
-                        .check(fb_op)?;
-                        let _ = fb_if_match;
+                        .check(fallback_op)?;
                         let queued = outbox::enqueue_structural(provider.store(), drive, &fb_plan)?;
                         doing.done();
-                        return Ok(queued);
+                        return Ok(match queued {
+                            Some(item) => write::Recorded::Wrote(item),
+                            None => write::Recorded::Deleted,
+                        });
                     }
+                    doing.failed(&e.to_string());
+                    return Err(e);
                 }
-                doing.failed(&e.to_string());
-                return Err(e);
+            };
+            let inner = lock()?;
+            let provider = inner.provider().map_err(|f| W::NotSignedIn(f.message))?;
+            return write::Guard {
+                store: provider.store(),
+                drive,
+                scope: write::WriteScope::All,
             }
-        };
-        // 3. Record, lock held.
-        let inner = lock()?;
-        let provider = inner.provider().map_err(|f| W::NotSignedIn(f.message))?;
-        write::Guard {
-            store: provider.store(),
-            drive,
-            scope: write::WriteScope::All,
+            .record(done);
         }
-        .record(done)
+
+        // Reject content uploads targeting an unremapped provisional folder with a transient
+        // error so the OS retries once the folder is created on OneDrive.
+        let waits_for_provisional = match &op {
+            write::Op::CreateFile { parent, .. } => bd_store::is_provisional_id(parent),
+            write::Op::Replace { id, .. } => bd_store::is_provisional_id(id),
+            _ => false,
+        };
+        if waits_for_provisional {
+            return Err(W::Remote(bd_graph::GraphError::Io(std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                "parent folder pending sync",
+            ))));
+        }
+
+        struct BridgeGuard<'a>(&'a Bridge);
+        impl write::GuardAccess for BridgeGuard<'_> {
+            fn with_guard<T>(
+                &mut self,
+                f: impl FnOnce(&write::Guard<'_>) -> Result<T, write::WriteError>,
+            ) -> Result<T, write::WriteError> {
+                let inner = self.0.locked().map_err(|e| W::NotSignedIn(e.message))?;
+                let provider = inner.provider().map_err(|e| W::NotSignedIn(e.message))?;
+                let drive = inner.drive().map_err(|e| W::NotSignedIn(e.message))?;
+                let guard = write::Guard {
+                    store: provider.store(),
+                    drive,
+                    scope: write::WriteScope::All,
+                };
+                f(&guard)
+            }
+        }
+        let conflict_label = bd_model::names::computer_name();
+        let mut access = BridgeGuard(self);
+        let mut doing = None;
+        let result = self.runtime.block_on(write::execute_cancellable(
+            &mut access,
+            || self.graph().map_err(|f| W::NotSignedIn(f.message)),
+            op,
+            &conflict_label,
+            cancel,
+            on_progress,
+            || {
+                let mut t = bd_activity::begin(&account, kind, what, size);
+                if let Some(key) = keyed_src {
+                    t = t.keyed(key);
+                }
+                doing = Some(t);
+            },
+        ));
+        match result {
+            Ok(recorded) => {
+                if let Some(t) = doing {
+                    t.done();
+                }
+                Ok(recorded)
+            }
+            Err(e) => {
+                if let Some(t) = doing {
+                    t.failed(&e.to_string());
+                }
+                Err(e)
+            }
+        }
     }
 
     /// Adds a refusal to the journal the app shows. Must never make the call fail.

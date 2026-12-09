@@ -6,10 +6,10 @@
 //! `WriteScope::ReadOnly`) can still restrict writes to a single folder or
 //! disable them completely.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use bd_graph::{CancelToken, GraphClient, GraphError, RemoteDrive};
-use bd_model::names::{check_name, is_ignored, NameProblem};
+use bd_model::names::{check_name, conflict_name, is_ignored, NameProblem};
 use bd_model::RemoteItem;
 use bd_store::{RemoteRow, Store};
 
@@ -251,7 +251,38 @@ pub enum Done {
         target_drive_id: String,
         local_parent_id: String,
     },
+    /// A replace hit a version conflict: `server` is the latest server item
+    /// (kept under the original name) and `conflict` is the newly uploaded
+    /// conflict copy holding the local bytes.
+    Conflicted {
+        server: RemoteItem,
+        conflict: Box<RemoteItem>,
+    },
     Deleted(String),
+}
+
+/// Outcome of recording a completed write in `bd-store`.
+#[derive(Debug)]
+pub enum Recorded {
+    Wrote(RemoteItem),
+    Conflicted {
+        server: RemoteItem,
+        conflict: Box<RemoteItem>,
+    },
+    Deleted,
+}
+
+/// Briefly borrows a [`Guard`] (e.g. by locking a `Mutex<Provider>`),
+/// guaranteeing the database lock is never held across async network calls.
+pub trait GuardAccess {
+    fn with_guard<T>(&mut self, f: impl FnOnce(&Guard<'_>) -> Result<T>) -> Result<T>;
+}
+
+struct ReplaceContext {
+    parent_id: String,
+    name: String,
+    old_size: u64,
+    old_hash: Option<String>,
 }
 
 impl Plan {
@@ -800,12 +831,68 @@ impl Guard<'_> {
         })
     }
 
+    /// Snapshot of the target file's parent, name, size, and hash before resolving a conflict.
+    fn replace_context(&self, id: &str) -> Result<ReplaceContext> {
+        let row = self.inside(id, true)?;
+        if row.is_folder {
+            return Err(WriteError::OutOfScope(row.name));
+        }
+        if row.perms.is_locked() {
+            return Err(WriteError::Locked(row.name));
+        }
+        if !row.perms.can_edit() {
+            return Err(WriteError::AccessDenied(row.name));
+        }
+        let parent_id = row
+            .parent_id
+            .ok_or_else(|| WriteError::OutOfScope(row.name.clone()))?;
+        Ok(ReplaceContext {
+            parent_id,
+            name: row.name,
+            old_size: row.size,
+            old_hash: row.hash,
+        })
+    }
+
+    /// Allocates the next free conflict filename in `parent`, validated through
+    /// [`Guard::check`] so write scope, parent permissions, and OneDrive naming
+    /// limits are always enforced.
+    fn plan_conflict_copy(
+        &self,
+        parent: &str,
+        name: &str,
+        src: &Path,
+        conflict_label: &str,
+        next_n: &mut u32,
+    ) -> Result<Plan> {
+        while *next_n <= 1000 {
+            let n = *next_n;
+            *next_n += 1;
+            let candidate = conflict_name(name, conflict_label, n);
+            match self.check(Op::CreateFile {
+                parent: parent.to_owned(),
+                name: candidate,
+                src: src.to_path_buf(),
+            }) {
+                Ok(plan) => return Ok(plan),
+                Err(WriteError::NameTaken) => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Err(WriteError::NameTaken)
+    }
+
     /// Records in the database what the server just did.
-    pub fn record(&self, done: Done) -> Result<Option<RemoteItem>> {
+    pub fn record(&self, done: Done) -> Result<Recorded> {
         match done {
             Done::Wrote(item) => {
                 self.store.remote_record_write(self.drive, &item)?;
-                Ok(Some(item))
+                Ok(Recorded::Wrote(item))
+            }
+            Done::Conflicted { server, conflict } => {
+                self.store.remote_record_write(self.drive, &server)?;
+                self.store.remote_record_write(self.drive, &conflict)?;
+                Ok(Recorded::Conflicted { server, conflict })
             }
             Done::WroteInMount {
                 mut item,
@@ -820,14 +907,193 @@ impl Guard<'_> {
                     item.parent_id = Some(local_parent_id);
                 }
                 self.store.remote_record_write_in_mount(self.drive, mount_id, &item)?;
-                Ok(Some(item))
+                Ok(Recorded::Wrote(item))
             }
             Done::Deleted(id) => {
                 self.store.remote_record_delete(self.drive, &id)?;
-                Ok(None)
+                Ok(Recorded::Deleted)
             }
         }
     }
+}
+
+/// Executes a write operation end-to-end against [`GraphClient`] with optional
+/// cooperative cancellation and byte progress callbacks, resolving `Op::Replace`
+/// version conflicts via the shared conflict-copy workflow.
+pub async fn execute_cancellable<G: GuardAccess>(
+    access: &mut G,
+    connect: impl FnOnce() -> Result<GraphClient>,
+    op: Op,
+    conflict_label: &str,
+    cancel: Option<&CancelToken>,
+    on_progress: Option<&(dyn Fn(u64, u64) + Send + Sync)>,
+    on_start: impl FnOnce(),
+) -> Result<Recorded> {
+    let checked = access.with_guard(|guard| guard.check(op.clone()));
+    let done = match (checked, op) {
+        (Ok(plan), Op::Replace { id, src, base }) => {
+            let mut remote = connect()?;
+            on_start();
+            match plan.run_cancellable(&mut remote, cancel, on_progress).await {
+                Ok(done) => done,
+                Err(WriteError::Changed) => {
+                    resolve_replace_conflict(access, &mut remote, &id, &src, base.as_deref(), true, conflict_label)
+                        .await?
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        (Err(WriteError::Changed), Op::Replace { id, src, base }) => {
+            let mut remote = connect()?;
+            on_start();
+            resolve_replace_conflict(access, &mut remote, &id, &src, base.as_deref(), false, conflict_label).await?
+        }
+        (Ok(plan), _) => {
+            let mut remote = connect()?;
+            on_start();
+            plan.run_cancellable(&mut remote, cancel, on_progress).await?
+        }
+        (Err(e), _) => return Err(e),
+    };
+    access.with_guard(|guard| guard.record(done))
+}
+
+/// Executes a write operation end-to-end (check → connect → network → conflict
+/// resolution when `Op::Replace` hits `WriteError::Changed` → record in `bd-store`),
+/// never holding the store lock across network calls and never connecting to the
+/// remote if the local guard check fails.
+pub async fn execute_with<R: RemoteDrive, G: GuardAccess>(
+    access: &mut G,
+    connect: impl FnOnce() -> Result<R>,
+    op: Op,
+    conflict_label: &str,
+    on_start: impl FnOnce(),
+) -> Result<Recorded> {
+    let checked = access.with_guard(|guard| guard.check(op.clone()));
+    let done = match (checked, op) {
+        (Ok(plan), Op::Replace { id, src, base }) => {
+            let mut remote = connect()?;
+            on_start();
+            match plan.run(&mut remote).await {
+                Ok(done) => done,
+                Err(WriteError::Changed) => {
+                    resolve_replace_conflict(access, &mut remote, &id, &src, base.as_deref(), true, conflict_label)
+                        .await?
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        (Err(WriteError::Changed), Op::Replace { id, src, base }) => {
+            let mut remote = connect()?;
+            on_start();
+            resolve_replace_conflict(access, &mut remote, &id, &src, base.as_deref(), false, conflict_label).await?
+        }
+        (Ok(plan), _) => {
+            let mut remote = connect()?;
+            on_start();
+            plan.run(&mut remote).await?
+        }
+        (Err(e), _) => return Err(e),
+    };
+    access.with_guard(|guard| guard.record(done))
+}
+
+/// Executes a write operation end-to-end against an already-constructed [`RemoteDrive`].
+pub async fn execute<R: RemoteDrive, G: GuardAccess>(
+    access: &mut G,
+    remote: &mut R,
+    op: Op,
+    conflict_label: &str,
+    on_start: impl FnOnce(),
+) -> Result<Recorded> {
+    let checked = access.with_guard(|guard| guard.check(op.clone()));
+    let done = match (checked, op) {
+        (Ok(plan), Op::Replace { id, src, base }) => {
+            on_start();
+            match plan.run(remote).await {
+                Ok(done) => done,
+                Err(WriteError::Changed) => {
+                    resolve_replace_conflict(access, remote, &id, &src, base.as_deref(), true, conflict_label).await?
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        (Err(WriteError::Changed), Op::Replace { id, src, base }) => {
+            on_start();
+            resolve_replace_conflict(access, remote, &id, &src, base.as_deref(), false, conflict_label).await?
+        }
+        (Ok(plan), _) => {
+            on_start();
+            plan.run(remote).await?
+        }
+        (Err(e), _) => return Err(e),
+    };
+    access.with_guard(|guard| guard.record(done))
+}
+
+async fn resolve_replace_conflict<R: RemoteDrive, G: GuardAccess>(
+    access: &mut G,
+    remote: &mut R,
+    id: &str,
+    src: &Path,
+    base: Option<&str>,
+    from_server_412: bool,
+    conflict_label: &str,
+) -> Result<Done> {
+    let ctx = access.with_guard(|guard| guard.replace_context(id))?;
+    let mut latest = remote.get_item(id).await?;
+
+    // SharePoint frequently bumps a file's metadata `eTag` right after creation or
+    // property indexing without modifying its content bytes. Only retry replacement
+    // when the live server content hash (or 0-byte size) still matches the base
+    // version, so genuine concurrent edits are never overwritten.
+    let content_unchanged = (from_server_412 && ctx.old_size == 0 && latest.size == 0)
+        || (latest.quick_xor_hash.is_some()
+            && (base == latest.quick_xor_hash.as_deref()
+                || (from_server_412 && latest.quick_xor_hash == ctx.old_hash)));
+    if content_unchanged {
+        if let Some(fresh_etag) = latest.etag.as_deref().filter(|e| !e.is_empty()) {
+            match remote.upload_replace(id, fresh_etag, src).await {
+                Ok(item) => return Ok(Done::Wrote(item)),
+                Err(GraphError::PreconditionFailed) => {
+                    // Another edit landed between `get_item` and the retry; re-fetch
+                    // and fall through to the conflict-copy path.
+                    latest = remote.get_item(id).await?;
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+    }
+
+    // If the live server content already matches our local file bytes, record the
+    // server item and finish cleanly without uploading a duplicate conflict copy.
+    let local_size = std::fs::metadata(src).ok().map(|m| m.len());
+    let same_content = (latest.size == 0 && local_size == Some(0))
+        || (latest.quick_xor_hash.is_some() && bd_hash::hash_file(src).ok() == latest.quick_xor_hash);
+    if same_content {
+        return Ok(Done::Wrote(latest));
+    }
+
+    // Genuine content conflict: preserve the server version under the original name
+    // and upload our local bytes as `name (conflict <computer>).ext` in the same folder.
+    let mut next_n = 1u32;
+    while next_n <= 1000 {
+        let plan = access.with_guard(|guard| {
+            guard.plan_conflict_copy(&ctx.parent_id, &ctx.name, src, conflict_label, &mut next_n)
+        })?;
+        match plan.run(remote).await {
+            Ok(Done::Wrote(conflict)) | Ok(Done::WroteInMount { item: conflict, .. }) => {
+                return Ok(Done::Conflicted {
+                    server: latest,
+                    conflict: Box::new(conflict),
+                });
+            }
+            Err(WriteError::NameTaken) => continue,
+            Err(e) => return Err(e),
+            Ok(_) => unreachable!("CreateFile plan only produces Done::Wrote or Done::WroteInMount"),
+        }
+    }
+    Err(WriteError::NameTaken)
 }
 
 #[cfg(test)]
@@ -847,7 +1113,11 @@ mod tests {
         async fn apply(&mut self, op: Op) -> Result<Option<RemoteItem>> {
             let plan = self.guard.check(op)?;
             let done = plan.run(self.remote).await?;
-            self.guard.record(done)
+            Ok(match self.guard.record(done)? {
+                Recorded::Wrote(item) => Some(item),
+                Recorded::Conflicted { server, .. } => Some(server),
+                Recorded::Deleted => None,
+            })
         }
         async fn create_folder(&mut self, parent: &str, name: &str) -> Result<RemoteItem> {
             Ok(self
@@ -1281,6 +1551,358 @@ mod tests {
             w.full_writer().delete(&mounted_file_id).await,
             Err(WriteError::AccessDenied(_))
         ));
+    }
+
+    struct DirectGuard<'a> {
+        store: &'a Store,
+        drive: i64,
+        scope: WriteScope<'a>,
+    }
+
+    impl GuardAccess for DirectGuard<'_> {
+        fn with_guard<T>(&mut self, f: impl FnOnce(&Guard<'_>) -> Result<T>) -> Result<T> {
+            let guard = Guard {
+                store: self.store,
+                drive: self.drive,
+                scope: self.scope,
+            };
+            f(&guard)
+        }
+    }
+
+    /// Wrapper that injects specific `GraphError`s on `upload_replace` for testing
+    /// non-conflict error handling.
+    struct FailingReplaceDrive<F> {
+        inner: MemoryDrive,
+        fail: F,
+    }
+
+    #[async_trait::async_trait]
+    impl<F: Fn() -> GraphError + Send + Sync> bd_graph::DeltaSource for FailingReplaceDrive<F> {
+        async fn delta_page(&mut self, link: Option<&str>) -> bd_graph::Result<bd_model::DeltaPage> {
+            self.inner.delta_page(link).await
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl<F: Fn() -> GraphError + Send + Sync> RemoteDrive for FailingReplaceDrive<F> {
+        async fn download(
+            &mut self,
+            id: &str,
+            dest: &Path,
+            expected: &bd_graph::DownloadExpectation,
+        ) -> bd_graph::Result<bd_graph::DownloadReceipt> {
+            self.inner.download(id, dest, expected).await
+        }
+        async fn upload_new(&mut self, parent_id: &str, name: &str, src: &Path) -> bd_graph::Result<RemoteItem> {
+            self.inner.upload_new(parent_id, name, src).await
+        }
+        async fn upload_replace(&mut self, _id: &str, _if_match: &str, _src: &Path) -> bd_graph::Result<RemoteItem> {
+            Err((self.fail)())
+        }
+        async fn create_folder(&mut self, parent_id: &str, name: &str) -> bd_graph::Result<RemoteItem> {
+            self.inner.create_folder(parent_id, name).await
+        }
+        async fn move_item(
+            &mut self,
+            id: &str,
+            new_parent_id: &str,
+            new_name: &str,
+            if_match: Option<&str>,
+        ) -> bd_graph::Result<RemoteItem> {
+            self.inner.move_item(id, new_parent_id, new_name, if_match).await
+        }
+        async fn delete(&mut self, id: &str, if_match: Option<&str>) -> bd_graph::Result<()> {
+            self.inner.delete(id, if_match).await
+        }
+        async fn has_children(&mut self, id: &str) -> bd_graph::Result<bool> {
+            self.inner.has_children(id).await
+        }
+        async fn get_item(&mut self, id: &str) -> bd_graph::Result<RemoteItem> {
+            self.inner.get_item(id).await
+        }
+    }
+
+    #[tokio::test]
+    async fn replace_conflict_on_precondition_failed_creates_conflict_copy_and_records_both() {
+        let mut w = world().await;
+        let test = w.test.clone();
+        let v1 = w.file(b"v1");
+        let f = w.writer().create_file(&test, "report.docx", &v1).await.unwrap();
+
+        // Another device modifies the file on OneDrive without our store knowing.
+        w.remote.write(&f.id, b"server v2").unwrap();
+        let local = w.file(b"local edit");
+
+        let mut access = DirectGuard {
+            store: &w.store,
+            drive: w.drive,
+            scope: WriteScope::Folder(&test),
+        };
+        let recorded = execute(
+            &mut access,
+            &mut w.remote,
+            Op::Replace {
+                id: f.id.clone(),
+                src: local,
+                base: f.etag.clone(),
+            },
+            "Workstation",
+            || {},
+        )
+        .await
+        .unwrap();
+
+        let Recorded::Conflicted { server, conflict } = recorded else {
+            panic!("expected Recorded::Conflicted, got {recorded:?}");
+        };
+        assert_eq!(server.id, f.id);
+        assert_eq!(conflict.name, "report (conflict Workstation).docx");
+        assert_eq!(conflict.parent_id.as_deref(), Some(test.as_str()));
+
+        // Both versions exist on OneDrive with intact bytes.
+        let snap = w.remote.snapshot();
+        assert_eq!(snap["BetterDrive-Test/report.docx"].as_deref(), Some(&b"server v2"[..]));
+        assert_eq!(
+            snap["BetterDrive-Test/report (conflict Workstation).docx"].as_deref(),
+            Some(&b"local edit"[..])
+        );
+
+        // Both items are recorded in bd-store.
+        let stored_server = w.store.remote_get(w.drive, &server.id).unwrap().unwrap();
+        assert_eq!(stored_server.etag, server.etag);
+        let stored_conflict = w
+            .store
+            .remote_child(w.drive, &test, "report (conflict Workstation).docx")
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored_conflict.id, conflict.id);
+    }
+
+    #[tokio::test]
+    async fn replace_conflict_on_stale_base_increments_suffix_when_name_taken() {
+        let mut w = world().await;
+        let test = w.test.clone();
+        let v1 = w.file(b"v1");
+        let f = w.writer().create_file(&test, "notes.txt", &v1).await.unwrap();
+        // Pre-occupy the first conflict name on the server.
+        w.remote
+            .put_file(&test, "notes (conflict Laptop).txt", b"older conflict")
+            .unwrap();
+        w.remote.write(&f.id, b"server newer").unwrap();
+        bd_sync::observe_remote(&mut w.remote, &mut w.store, w.drive, |_| {})
+            .await
+            .unwrap();
+
+        let local = w.file(b"local conflicting bytes");
+        let mut access = DirectGuard {
+            store: &w.store,
+            drive: w.drive,
+            scope: WriteScope::All,
+        };
+        let recorded = execute(
+            &mut access,
+            &mut w.remote,
+            Op::Replace {
+                id: f.id.clone(),
+                src: local,
+                base: Some("stale-version".into()),
+            },
+            "Laptop",
+            || {},
+        )
+        .await
+        .unwrap();
+
+        let Recorded::Conflicted { server, conflict } = recorded else {
+            panic!("expected Recorded::Conflicted, got {recorded:?}");
+        };
+        assert_eq!(server.id, f.id);
+        assert_eq!(conflict.name, "notes (conflict Laptop 2).txt");
+        let snap = w.remote.snapshot();
+        assert_eq!(snap["BetterDrive-Test/notes.txt"].as_deref(), Some(&b"server newer"[..]));
+        assert_eq!(
+            snap["BetterDrive-Test/notes (conflict Laptop 2).txt"].as_deref(),
+            Some(&b"local conflicting bytes"[..])
+        );
+    }
+
+    #[tokio::test]
+    async fn metadata_only_etag_bump_retries_cleanly_without_conflict_copy() {
+        let mut w = world().await;
+        let test = w.test.clone();
+        let v1 = w.file(b"initial bytes");
+        let f = w.writer().create_file(&test, "doc.docx", &v1).await.unwrap();
+
+        // SharePoint bumps metadata eTag without modifying file bytes.
+        w.remote.bump_etag(&f.id).unwrap();
+        let local = w.file(b"updated bytes");
+        let mut access = DirectGuard {
+            store: &w.store,
+            drive: w.drive,
+            scope: WriteScope::All,
+        };
+        let recorded = execute(
+            &mut access,
+            &mut w.remote,
+            Op::Replace {
+                id: f.id.clone(),
+                src: local,
+                base: f.etag.clone(),
+            },
+            "PC",
+            || {},
+        )
+        .await
+        .unwrap();
+
+        let Recorded::Wrote(updated) = recorded else {
+            panic!("expected clean Recorded::Wrote, got {recorded:?}");
+        };
+        assert_eq!(updated.id, f.id);
+        let snap = w.remote.snapshot();
+        assert_eq!(snap["BetterDrive-Test/doc.docx"].as_deref(), Some(&b"updated bytes"[..]));
+        assert!(!snap.contains_key("BetterDrive-Test/doc (conflict PC).docx"));
+    }
+
+    #[tokio::test]
+    async fn identical_remote_content_completes_without_duplicate_conflict_copy() {
+        let mut w = world().await;
+        let test = w.test.clone();
+        let v1 = w.file(b"v1");
+        let f = w.writer().create_file(&test, "same.txt", &v1).await.unwrap();
+
+        // Server already has the exact same bytes as local.
+        w.remote.write(&f.id, b"same bytes").unwrap();
+        let local = w.file(b"same bytes");
+        let mut access = DirectGuard {
+            store: &w.store,
+            drive: w.drive,
+            scope: WriteScope::All,
+        };
+        let recorded = execute(
+            &mut access,
+            &mut w.remote,
+            Op::Replace {
+                id: f.id.clone(),
+                src: local,
+                base: f.etag.clone(),
+            },
+            "PC",
+            || {},
+        )
+        .await
+        .unwrap();
+
+        assert!(matches!(recorded, Recorded::Wrote(_)), "{recorded:?}");
+        let snap = w.remote.snapshot();
+        assert_eq!(snap["BetterDrive-Test/same.txt"].as_deref(), Some(&b"same bytes"[..]));
+        assert!(!snap.contains_key("BetterDrive-Test/same (conflict PC).txt"));
+    }
+
+    #[tokio::test]
+    async fn non_conflict_errors_never_create_conflict_copies() {
+        for (make_err, check_err) in [
+            (
+                (|| GraphError::AccessDenied("denied".into())) as fn() -> GraphError,
+                (|e: &WriteError| matches!(e, WriteError::AccessDenied(_))) as fn(&WriteError) -> bool,
+            ),
+            (
+                || GraphError::Locked("checked out".into()),
+                |e: &WriteError| matches!(e, WriteError::Locked(_)),
+            ),
+            (
+                || GraphError::QuotaExceeded("full".into()),
+                |e: &WriteError| matches!(e, WriteError::QuotaExceeded(_)),
+            ),
+        ] {
+            let mut w = world().await;
+            let test = w.test.clone();
+            let v1 = w.file(b"v1");
+            let f = w.writer().create_file(&test, "protected.txt", &v1).await.unwrap();
+            let local = w.file(b"local");
+            let mut failing = FailingReplaceDrive {
+                inner: w.remote,
+                fail: make_err,
+            };
+            let mut access = DirectGuard {
+                store: &w.store,
+                drive: w.drive,
+                scope: WriteScope::All,
+            };
+            let err = execute(
+                &mut access,
+                &mut failing,
+                Op::Replace {
+                    id: f.id.clone(),
+                    src: local,
+                    base: f.etag.clone(),
+                },
+                "PC",
+                || {},
+            )
+            .await
+            .unwrap_err();
+            assert!(check_err(&err), "unexpected error: {err:?}");
+            assert!(
+                !failing
+                    .inner
+                    .snapshot()
+                    .contains_key("BetterDrive-Test/protected (conflict PC).txt"),
+                "non-conflict error must not create conflict copy"
+            );
+        }
+
+        // Also check ReadOnly and OutOfScope from Guard::check.
+        let mut w = world().await;
+        let outside_file = w.outside_file.clone();
+        let local = w.file(b"local");
+        let mut ro_access = DirectGuard {
+            store: &w.store,
+            drive: w.drive,
+            scope: WriteScope::ReadOnly,
+        };
+        assert!(matches!(
+            execute(
+                &mut ro_access,
+                &mut w.remote,
+                Op::Replace {
+                    id: outside_file.clone(),
+                    src: local.clone(),
+                    base: Some("stale".into()),
+                },
+                "PC",
+                || {},
+            )
+            .await,
+            Err(WriteError::ReadOnly)
+        ));
+        let test = w.test.clone();
+        let mut scoped_access = DirectGuard {
+            store: &w.store,
+            drive: w.drive,
+            scope: WriteScope::Folder(&test),
+        };
+        assert!(matches!(
+            execute(
+                &mut scoped_access,
+                &mut w.remote,
+                Op::Replace {
+                    id: outside_file,
+                    src: local,
+                    base: Some("stale".into()),
+                },
+                "PC",
+                || {},
+            )
+            .await,
+            Err(WriteError::OutOfScope(_))
+        ));
+        assert!(!w
+            .remote
+            .snapshot()
+            .keys()
+            .any(|k| k.contains("(conflict")));
     }
 
     #[test]

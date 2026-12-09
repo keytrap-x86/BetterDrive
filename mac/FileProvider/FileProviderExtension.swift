@@ -624,6 +624,7 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
                         currentBase = movedVersion
                     }
                 }
+                var shouldFetchContent = false
                 if changedFields.contains(.contents) {
                     let source: URL
                     if let newContents {
@@ -647,6 +648,10 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
                         reply = try engine.callTransfer("replace", params, cancel: cancel) { completed, total in
                             Self.updateProgress(progress, completed: completed, total: total)
                         }
+                        if let dict = reply as? [String: Any], dict["conflict"] != nil {
+                            shouldFetchContent = true
+                            NSFileProviderManager(for: self.domain)?.signalEnumerator(for: .workingSet) { _ in }
+                        }
                     } catch let error as EngineError where error.code == "changed" {
                         self.log.error("modify \(name, privacy: .public): \(error.localizedDescription, privacy: .public)")
                         self.refreshAfterConflict(engine)
@@ -661,7 +666,7 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
                     return
                 }
                 progress.completedUnitCount = progress.totalUnitCount
-                completionHandler(result, [], false, nil)
+                completionHandler(result, [], shouldFetchContent, nil)
             } catch {
                 self.invalidateRootCache(ifNeeded: error)
                 if progress.isCancelled || cancel.isCancelled {

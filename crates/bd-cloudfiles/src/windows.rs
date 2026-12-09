@@ -27,7 +27,7 @@ use crate::move_queue::{spawn_move_worker, MoveQueue, QueuedMove};
 use crate::pool::{DedupPool, EnqueueResult};
 use crate::{
     chunks, mark, read_mark, read_mark_locked, read_mark_read_only, read_mark_shared, safe_entry_path, Entry,
-    Presentation, Refreshed, Sent, Source, SourceError, Wakeup, CHUNK, SETTLE,
+    Presentation, Refreshed, ReplaceOutcome, Sent, Source, SourceError, Wakeup, CHUNK, SETTLE,
 };
 
 /// Custom state property ID registered on the Cloud Files sync root for the
@@ -2757,6 +2757,10 @@ impl WorkerContext {
                 };
             }
         }
+        enum UnmarkedResult {
+            Created(Entry),
+            Replaced(ReplaceOutcome),
+        }
         let (action, upload_res) = match same {
             Some(old) => {
                 let Some(base) = self
@@ -2777,12 +2781,22 @@ impl WorkerContext {
                         requeue: false,
                     };
                 };
-                ("replace", self.source.replace(&base.id, &base.base_version, &path))
+                (
+                    "replace",
+                    self.source
+                        .replace(&base.id, &base.base_version, &path)
+                        .map(UnmarkedResult::Replaced),
+                )
             }
-            None => ("create_file", self.source.create_file(parent_id, name, &path)),
+            None => (
+                "create_file",
+                self.source
+                    .create_file(parent_id, name, &path)
+                    .map(UnmarkedResult::Created),
+            ),
         };
         match upload_res {
-            Ok(entry) => {
+            Ok(UnmarkedResult::Created(entry)) | Ok(UnmarkedResult::Replaced(ReplaceOutcome::Replaced(entry))) => {
                 if !entry.version.is_empty() {
                     self.record_swap_base(&path, &entry.id, &entry.version);
                 } else {
@@ -2822,6 +2836,11 @@ impl WorkerContext {
                     sent,
                     requeue: false,
                 }
+            }
+            Ok(UnmarkedResult::Replaced(ReplaceOutcome::Conflicted { server, conflict })) => {
+                let unchanged = before_stat.is_some()
+                    && std::fs::metadata(&path).ok().map(|m| (m.len(), m.modified().ok())) == before_stat;
+                self.reconcile_conflict_placeholder(path, &server, &conflict, true, unchanged)
             }
             Err(err) => {
                 if err.passing {
@@ -2876,7 +2895,7 @@ impl WorkerContext {
         }
         let before_stat = std::fs::metadata(&path).ok().map(|m| (m.len(), m.modified().ok()));
         match self.source.replace(id, version, &path) {
-            Ok(entry) => {
+            Ok(ReplaceOutcome::Replaced(entry)) => {
                 if !entry.version.is_empty() {
                     self.record_swap_base(&path, &entry.id, &entry.version);
                 } else {
@@ -2918,6 +2937,11 @@ impl WorkerContext {
                     requeue: false,
                 }
             }
+            Ok(ReplaceOutcome::Conflicted { server, conflict }) => {
+                let unchanged = before_stat.is_some()
+                    && std::fs::metadata(&path).ok().map(|m| (m.len(), m.modified().ok())) == before_stat;
+                self.reconcile_conflict_placeholder(path, &server, &conflict, false, unchanged)
+            }
             Err(err) => {
                 if err.passing {
                     sent.waiting += 1;
@@ -2933,6 +2957,120 @@ impl WorkerContext {
                     path,
                     sent,
                     requeue: false,
+                }
+            }
+        }
+    }
+
+    /// Aligns a conflicted placeholder back to the server's latest version after
+    /// the local bytes have been safely uploaded as `conflict`, and creates the
+    /// conflict-copy placeholder immediately so File Explorer shows both files.
+    fn reconcile_conflict_placeholder(
+        &self,
+        path: PathBuf,
+        server: &Entry,
+        conflict: &Entry,
+        was_unmarked: bool,
+        unchanged: bool,
+    ) -> UploadOutcome {
+        let mut sent = Sent::default();
+        // Create the conflict-copy placeholder immediately in the same folder.
+        if let Some(parent) = path.parent() {
+            if let Some(conflict_path) = safe_entry_path(parent, conflict) {
+                if std::fs::symlink_metadata(&conflict_path).is_err() {
+                    let _dir_guard = WritableDirGuard::acquire(parent);
+                    match placeholder(conflict).create(parent) {
+                        Ok(_) => {
+                            set_file_readonly_keep_sync(&conflict_path, conflict.read_only || conflict.locked);
+                            if !conflict.version.is_empty() {
+                                self.record_swap_base(&conflict_path, &conflict.id, &conflict.version);
+                            }
+                        }
+                        Err(e) => {
+                            self.note(format!("creating conflict copy {}: {e}", conflict_path.display()));
+                            self.stale.store(true, Ordering::SeqCst);
+                        }
+                    }
+                }
+            }
+        }
+        // If newer edits landed while the conflict copy was uploading, keep the file
+        // dirty so the next pass preserves them instead of discarding them.
+        if !unchanged {
+            if let Some(parent) = path.parent() {
+                tell_shell(parent.to_owned());
+            }
+            sent.wait_until(SETTLE);
+            return UploadOutcome {
+                path,
+                sent,
+                requeue: true,
+            };
+        }
+        let server_mark = mark(server);
+        let is_pinned = std::fs::symlink_metadata(&path)
+            .is_ok_and(|m| m.file_attributes() & FILE_ATTRIBUTE_PINNED != 0);
+        let aligned: Result<(), String> = if is_pinned {
+            let prepared = if was_unmarked {
+                mark_file_state(&path, server_mark.clone(), true)
+            } else {
+                with_mark(&path, |placeholder| {
+                    placeholder
+                        .update(UpdateOptions::default().blob(&server_mark).mark_in_sync(), None)
+                        .map(|_| ())
+                })
+            };
+            prepared.and_then(|()| update_pinned(&path, server, &server_mark, self))
+        } else {
+            let prepared = if was_unmarked {
+                mark_file_state(&path, server_mark.clone(), true)
+            } else {
+                Ok(())
+            };
+            prepared.and_then(|()| {
+                let _ro = WritableFileGuard::acquire(&path);
+                Placeholder::options()
+                    .write_access()
+                    .exclusive()
+                    .open(&path)
+                    .and_then(|mut placeholder| {
+                        let opts = UpdateOptions::default()
+                            .metadata(metadata(server))
+                            .blob(&server_mark)
+                            .dehydrate()
+                            .mark_in_sync();
+                        placeholder.update(opts, None).map(|_| ())
+                    })
+                    .map_err(|e| e.to_string())
+            })
+        };
+        match aligned {
+            Ok(()) => {
+                if !server.version.is_empty() {
+                    self.record_swap_base(&path, &server.id, &server.version);
+                } else {
+                    self.clear_swap_base(&path_key(&path));
+                }
+                set_file_readonly_keep_sync(&path, server.read_only || server.locked);
+                tell_shell_item(path.clone());
+                if let Some(parent) = path.parent() {
+                    tell_shell(parent.to_owned());
+                }
+                sent.replaced += 1;
+                UploadOutcome {
+                    path,
+                    sent,
+                    requeue: false,
+                }
+            }
+            Err(e) => {
+                self.note(format!("aligning conflicted {}: {e}", path.display()));
+                self.stale.store(true, Ordering::SeqCst);
+                sent.wait_until(SETTLE);
+                UploadOutcome {
+                    path,
+                    sent,
+                    requeue: true,
                 }
             }
         }
@@ -3513,6 +3651,7 @@ impl Filter {
             }
         }
     }
+
 
     /// Honors Explorer's "Free up space" (`PinState::Unpinned`) and "Always keep
     /// on this device" (`PinState::Pinned`) requests on an in-sync file placeholder.
@@ -4518,7 +4657,7 @@ mod tests {
             Ok(test_entry("created-id", name, 1, "v-created"))
         }
 
-        fn replace(&self, id: &str, version: &str, content: &Path) -> Result<Entry, SourceError> {
+        fn replace(&self, id: &str, version: &str, content: &Path) -> Result<ReplaceOutcome, SourceError> {
             self.replace_calls
                 .lock()
                 .unwrap()
@@ -4540,7 +4679,7 @@ mod tests {
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_default();
-            Ok(test_entry(id, &name, size, "v-uploaded"))
+            Ok(ReplaceOutcome::Replaced(test_entry(id, &name, size, "v-uploaded")))
         }
 
         fn refused(&self, action: &str, what: &str, err: &SourceError) {
