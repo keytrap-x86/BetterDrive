@@ -1,0 +1,8 @@
+[Nemo Action]
+Name=BetterDrive: Manage access
+Comment=Manage OneDrive / SharePoint permissions for this item
+Exec=betterdrive-app --manage-access %F
+Icon-Name=betterdrive
+Selection=s
+Extensions=any;
+Quote=double

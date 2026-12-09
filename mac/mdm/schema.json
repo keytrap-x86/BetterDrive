@@ -1,0 +1,48 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/keytrap-x86/BetterDrive/blob/main/mac/mdm/schema.json",
+  "title": "BetterDrive Enterprise Policy (io.github.keytrap-x86.betterdrive)",
+  "description": "Managed preference schema for Jamf Pro, Kandji, and Microsoft Intune macOS MDM deployments. Applied via UserDefaults.standard without modifying the signed app bundle.",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "BDClientID": {
+      "title": "Microsoft Entra ID Application (Client) ID",
+      "description": "Public Entra ID application (client) ID used for OAuth 2.0 PKCE and device-code sign-in. Overrides Info.plist BDClientID.",
+      "type": "string",
+      "minLength": 1
+    },
+    "BDTenantID": {
+      "title": "Microsoft Entra ID Tenant ID",
+      "description": "Single-tenant GUID or verified domain (for example contoso.onmicrosoft.com), or organizations/common.",
+      "type": "string",
+      "minLength": 1
+    },
+    "BDCloud": {
+      "title": "Microsoft Cloud Environment",
+      "description": "Selects the Microsoft cloud preset for OAuth authority and Microsoft Graph base URLs.",
+      "type": "string",
+      "enum": [
+        "commercial",
+        "us-gov-gcc-high",
+        "us-gov-dod",
+        "china"
+      ],
+      "default": "commercial"
+    },
+    "BDAuthorityURL": {
+      "title": "Custom OAuth 2.0 Authority URL",
+      "description": "Optional HTTPS OAuth 2.0 v2.0 authority URL override (must use https://).",
+      "type": "string",
+      "format": "uri",
+      "pattern": "^https://"
+    },
+    "BDGraphBaseURL": {
+      "title": "Custom Microsoft Graph Base URL",
+      "description": "Optional HTTPS Microsoft Graph v1.0 base URL override (must use https://).",
+      "type": "string",
+      "format": "uri",
+      "pattern": "^https://"
+    }
+  }
+}

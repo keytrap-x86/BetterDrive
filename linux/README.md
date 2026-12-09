@@ -74,14 +74,38 @@ endpoint is not connected"), `betterdrive unmount` takes it away.
 - Working files of programs (lock files, `*.swp`, `*~`, `.goutputstream-*`…)
   and the exclusions set in the app stay on this computer.
 
+## File manager integration
+
+Installing via the `.deb` package or `./install.sh` registers user-level file
+manager integrations (no administrator rights needed for `./install.sh`):
+
+| File manager | Context menu actions | Status emblems | Optional requirement |
+| --- | --- | --- | --- |
+| **GNOME Files (Nautilus)** | BetterDrive submenu (*Share*, *Copy link*, *Manage access*, *View online*, *Version history*, *Free up space*) | Cloud-only, cached, syncing | `python3-nautilus` (fails softly if absent) |
+| **Cinnamon Nemo** | `.nemo_action` entries + BetterDrive submenu | Cloud-only, cached, syncing | `python3-nemo` for emblems & submenu (`.nemo_action` menus work without it) |
+| **KDE Dolphin** | KIO ServiceMenu (`BetterDrive` submenu) | — | None |
+
+- Status emblems query BetterDrive's per-user Unix socket (`betterdrive.sock`)
+  without ever hydrating or downloading cloud-only files.
+- Individual cached files can be evicted via **Free up space** in the file
+  manager context menu, in the app's **Recent files** / **Activity** menus, or
+  from the command line: `betterdrive-app --free-file <path>`.
+- All item actions also work directly from the CLI across primary and secondary
+  accounts: `--share`, `--copy-link`, `--manage-access`, `--view-online`,
+  `--version-history`, `--free-file`, and `--status`.
+- Running `./install.sh --remove` cleans up the binaries, desktop launcher,
+  autostart entry, and every installed Dolphin, Nemo, and Nautilus integration
+  file.
+
 ## Good to know
 
 - Desktop search programs (Baloo, Tracker/LocalSearch, `updatedb`) only get
   the files that are already on this computer; otherwise they would download
   the whole drive to index it.
 - A file manager that draws thumbnails downloads the pictures it shows.
-- There are no status icons on files: a file not yet downloaded looks like
-  any other, and opens after its download.
+- Status emblems in GNOME Files and Nemo require `python3-nautilus` or
+  `python3-nemo`; without them (and in KDE Dolphin), cloud-only files still
+  open on demand after downloading.
 - The trash of the desktop does not apply: a deleted file goes to OneDrive's
   recycle bin.
 

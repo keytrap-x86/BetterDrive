@@ -20,18 +20,21 @@ jobs:
   # never queued behind ARM64 and is published to the draft release immediately.
   windows-x64:
     runs-on: windows-latest
-    permissions:
-      contents: write
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
+          toolchain: stable
           targets: x86_64-pc-windows-msvc
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: app-x64
       - name: App and command-line tool
         run: cargo build --release --target x86_64-pc-windows-msvc -p bd-app -p betterdrive
+      - name: Lint bd-app
+        run: cargo clippy --target x86_64-pc-windows-msvc -p bd-app --all-targets -- -D warnings
+      - name: Lint bd-cloudfiles
+        run: cargo clippy --target x86_64-pc-windows-msvc -p bd-cloudfiles --all-targets -- -D warnings
       - name: Tests of the app
         run: cargo test --target x86_64-pc-windows-msvc -p bd-app
       - name: Installer
@@ -40,29 +43,40 @@ jobs:
           $version = (cargo metadata --no-deps --format-version 1 | ConvertFrom-Json).packages |
             Where-Object name -eq 'bd-app' | Select-Object -ExpandProperty version
           $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
-          if (-not (Test-Path $iscc)) { choco install innosetup --no-progress -y }
+          if (-not (Test-Path $iscc)) { choco install innosetup --version 6.7.1 --no-progress -y }
           & $iscc "/DAppVersion=$version" "/DBinDir=..\target\x86_64-pc-windows-msvc\release" windows\installer.iss
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: BetterDrive-windows-x64-setup
           path: target/installer/*.exe
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: BetterDrive-windows-x64-app
           path: target/x86_64-pc-windows-msvc/release/betterdrive-app.exe
+
+  publish-windows-x64:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [windows-x64]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: BetterDrive-windows-x64-setup
+          path: dist
       - name: Upload x64 installer to draft release
-        if: startsWith(github.ref, 'refs/tags/v')
-        shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
         run: |
           sh .github/release-notes.sh "${TAG#v}" > notes.md
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" target/installer/*.exe --clobber
+            gh release upload "$TAG" dist/*.exe --clobber
           else
-            gh release create "$TAG" target/installer/*.exe --draft --verify-tag --title "BetterDrive ${TAG#v}" --notes-file notes.md
+            gh release create "$TAG" dist/*.exe --draft --verify-tag --title "BetterDrive ${TAG#v}" --notes-file notes.md
           fi
 
   test:
@@ -72,9 +86,11 @@ jobs:
         os: [ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       # The Linux folder is tested on a real mount: it needs FUSE.
       - name: FUSE
         if: runner.os == 'Linux'
@@ -82,6 +98,15 @@ jobs:
       - name: Lint
         if: runner.os == 'Linux'
         run: cargo clippy --workspace --exclude bd-app --all-targets -- -D warnings
+      - name: Lint (Windows)
+        if: runner.os == 'Windows'
+        run: cargo clippy -p bd-cloudfiles --all-targets -- -D warnings
+      - name: Workspace dependency inheritance
+        if: runner.os == 'Linux'
+        run: python3 .github/check-workspace-deps.py
+      - name: Dependency audit (cargo-deny)
+        if: runner.os == 'Linux'
+        uses: EmbarkStudios/cargo-deny-action@v2
       # The window (bd-app, GPUI) needs graphics libraries: it is built with
       # the app, not here.
       - run: cargo test --workspace --exclude bd-app
@@ -89,7 +114,7 @@ jobs:
           BD_FUSE_REQUIRED: ${{ runner.os == 'Linux' && '1' || '' }}
       - name: Command-line binary
         run: cargo build --release -p betterdrive
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: betterdrive-${{ matrix.os }}
           path: |
@@ -103,11 +128,12 @@ jobs:
     if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
+          toolchain: stable
           targets: aarch64-pc-windows-msvc
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: app-arm64
       - name: App and command-line tool
@@ -118,7 +144,7 @@ jobs:
           $version = (cargo metadata --no-deps --format-version 1 | ConvertFrom-Json).packages |
             Where-Object name -eq 'bd-app' | Select-Object -ExpandProperty version
           $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
-          if (-not (Test-Path $iscc)) { choco install innosetup --no-progress -y }
+          if (-not (Test-Path $iscc)) { choco install innosetup --version 6.7.1 --no-progress -y }
           & $iscc "/DAppVersion=$version" "/DBinDir=..\target\aarch64-pc-windows-msvc\release" /DArm64 windows\installer.iss
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       # The runners are Intel/AMD: the test of the folder is built for ARM
@@ -130,15 +156,15 @@ jobs:
           $built = Get-ChildItem target\aarch64-pc-windows-msvc\release -Recurse -Filter mount-*.exe | Select-Object -First 1
           New-Item -ItemType Directory -Force target\arm-test | Out-Null
           Copy-Item $built.FullName target\arm-test\bd-cloudfiles-test-arm64.exe
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: bd-cloudfiles-test-arm64
           path: target/arm-test/*.exe
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: BetterDrive-windows-arm64-setup
           path: target/installer/*.exe
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: BetterDrive-windows-arm64-app
           path: target/aarch64-pc-windows-msvc/release/betterdrive-app.exe
@@ -159,9 +185,11 @@ jobs:
             deb_arch: arm64
     runs-on: ${{ matrix.runner }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: linux-app-${{ matrix.arch }}
       - name: Libraries
@@ -172,28 +200,31 @@ jobs:
             libssl-dev libzstd-dev libasound2-dev libdbus-1-dev
       - name: App and command-line tool
         run: cargo build --release -p bd-app -p betterdrive
+      - name: Lint bd-app
+        run: cargo clippy -p bd-app --all-targets -- -D warnings
       - name: Tests of the app
         run: cargo test -p bd-app
       - name: Debian package
         run: |
           rm -f target/debian/*.deb
-          cargo install cargo-deb --locked
+          cargo install cargo-deb --version "=3.8.0" --locked
           cargo deb -p bd-app --no-build
       - name: Archive, and the names of the release
         run: |
           version=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "bd-app") | .version')
           mkdir -p target/archive/BetterDrive target/dist
           cp target/release/betterdrive-app target/release/betterdrive target/archive/BetterDrive/
-          cp linux/betterdrive.desktop linux/install.sh linux/README.md target/archive/BetterDrive/
+          cp linux/betterdrive.desktop linux/install.sh linux/README.md linux/policy.toml target/archive/BetterDrive/
+          cp -R linux/file-managers target/archive/BetterDrive/
           cp docs/icon.png target/archive/BetterDrive/betterdrive.png
           strip target/archive/BetterDrive/betterdrive-app target/archive/BetterDrive/betterdrive
           tar -C target/archive -czf "target/dist/BetterDrive-$version-linux-${{ matrix.arch }}.tar.gz" BetterDrive
           cp target/debian/*.deb "target/dist/BetterDrive-$version-linux-${{ matrix.deb_arch }}.deb"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: BetterDrive-linux-${{ matrix.arch }}-deb
           path: target/dist/*.deb
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: BetterDrive-linux-${{ matrix.arch }}-archive
           path: target/dist/*.tar.gz
@@ -203,13 +234,13 @@ jobs:
   # and notarised on a Mac (mac/release.sh), which then publishes the draft.
   release:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [test, windows-x64, windows-arm64, linux-app]
+    needs: [test, windows-x64, publish-windows-x64, windows-arm64, linux-app]
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           path: dist
           pattern: "BetterDrive-{windows-x64-setup,windows-arm64-setup,linux-*-deb,linux-*-archive}"
@@ -218,8 +249,24 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
         run: |
           sh .github/release-notes.sh "${TAG#v}" > notes.md
+          rm -f dist/latest.json
+          assets="[]"
+          for f in dist/*; do
+            [ -f "$f" ] || continue
+            name=$(basename "$f")
+            digest="sha256:$(sha256sum "$f" | awk '{print $1}')"
+            url="https://github.com/${REPO}/releases/download/${TAG}/${name}"
+            assets=$(jq -n --argjson arr "$assets" --arg name "$name" --arg url "$url" --arg digest "$digest" \
+              '$arr + [{name: $name, url: $url, digest: $digest}]')
+          done
+          jq -n \
+            --arg version "${TAG#v}" \
+            --arg page "https://github.com/${REPO}/releases/tag/${TAG}" \
+            --argjson assets "$assets" \
+            '{version: $version, page: $page, assets: $assets}' > dist/latest.json
           ls -l dist
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" dist/* --clobber

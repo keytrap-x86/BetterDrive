@@ -18,6 +18,8 @@ mod fs;
 #[cfg(target_os = "linux")]
 mod mount;
 #[cfg(target_os = "linux")]
+pub use cache::ItemStatus;
+#[cfg(target_os = "linux")]
 pub use mount::{mount, release, Mount, Options};
 
 /// Is this the name of a working file that programs create beside the file
