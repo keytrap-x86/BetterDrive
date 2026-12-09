@@ -518,6 +518,7 @@ impl MainView {
             .iter()
             .filter(|p| p.outcome != bd_activity::Outcome::Done)
             .count();
+        let settings_warning_count = self.app.read(cx).onedrive_warning_count();
 
         const NAV_ROW_H: f32 = 36.0;
         const NAV_GAP: f32 = 2.0;
@@ -607,8 +608,8 @@ impl MainView {
             Page::Settings,
             IconName::Settings,
             text(t!("page.settings")),
-            0,
-            SemanticTone::Danger,
+            settings_warning_count,
+            SemanticTone::Warning,
         );
 
         let nav_group = div()

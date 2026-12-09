@@ -5,6 +5,8 @@ mod auth;
 mod demo;
 pub(crate) mod engine;
 mod migration;
+mod migration_match;
+mod migration_ops;
 mod polling;
 mod storage;
 mod sync;
@@ -14,6 +16,10 @@ mod updates;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_migration;
+#[cfg(test)]
+mod tests_takeover;
 
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
@@ -30,13 +36,19 @@ use crate::i18n::{self, Language};
 use crate::settings::{Appearance, Settings};
 
 pub(crate) use engine::{call, call_detailed, EngineClient};
+pub use migration_match::{
+    onedrive_warning_count, show_overview_onedrive_card, show_settings_onedrive_section,
+};
+#[cfg(test)]
+pub(crate) use migration_match::select_matching_takeover_drive;
+pub(crate) use types::{activity_changed, task_belongs_to_account, SharedGlobalSnapshot};
 pub use types::{
     format_profile_folders, group_thousands, human_size, Account, DiskUsage,
     DownloadCheck, DownloadEstimate, FolderList, Refusal, SetupChoices, Status, SyncOverview,
     TopFolder,
 };
 
-use types::refusal_sig;
+use types::{refusal_sig, OneDriveRefreshGate};
 
 /// Authentication, account identity, and device-code sign-in state.
 pub struct AuthState {
@@ -59,6 +71,8 @@ pub struct AuthState {
     /// Shared app data directory (used by secondary accounts to read notification toggles).
     pub(super) shared_dir: Option<std::path::PathBuf>,
     pub data_path: SharedString,
+    /// Optional OAuth `login_hint` pre-filled from a detected OneDrive account email.
+    pub login_hint: Option<String>,
 }
 
 /// Live sync status, activity/log feeds, refusals, and synced folder metadata.
@@ -70,11 +84,11 @@ pub struct SyncState {
     pub(super) last_refusal_sig: Option<(String, String, String, String)>,
     /// What a file's menu just did ("Link copied"), shown for a few seconds.
     pub notice: Option<Status>,
-    /// What is in progress and what happened lately.
-    pub activity: bd_activity::Snapshot,
-    /// Human-readable live log stream (newest first).
-    pub logs: Vec<bd_activity::LogEntry>,
-    pub(super) log_seq: u64,
+    /// What is in progress and what happened lately (shared across accounts via `Arc`).
+    pub activity: Arc<bd_activity::Snapshot>,
+    /// Human-readable live log stream (newest first, shared across accounts via `Arc`).
+    pub logs: Arc<Vec<bd_activity::LogEntry>>,
+    pub(crate) log_seq: u64,
     /// Items received during the current file-list read (`watch_read`).
     pub reading_items: u64,
     /// Expected total items for the current file-list read (from SharePoint `ItemCount`
@@ -91,8 +105,8 @@ pub struct SyncState {
 
 /// Transfer preferences, optimistic save tracking, and top-level folder visibility.
 pub struct TransferState {
-    /// Pause, exclusions, limits, folders left out: shared with the engine.
-    pub prefs: Prefs,
+    /// Pause, exclusions, limits, folders left out: shared with the engine and across accounts.
+    pub prefs: Arc<Prefs>,
     /// Generation counter and in-flight count to avoid racing poller overwrites.
     pub(super) prefs_generation: u64,
     pub(super) prefs_in_flight: usize,
@@ -146,6 +160,8 @@ pub struct UpdateState {
 pub struct MigrationState {
     /// The official OneDrive app, as found at launch and after each change.
     pub onedrive: Option<OneDriveFound>,
+    /// Single-flight gate and generation counter for background OneDrive status probes.
+    onedrive_refresh: OneDriveRefreshGate,
     /// BetterDrive stopped OneDrive here and can bring it back.
     pub onedrive_stopped: bool,
     /// This platform can migrate redirected profile folders (Desktop, Documents, …).
@@ -185,7 +201,7 @@ pub(super) fn now() -> SharedString {
 }
 
 impl AppState {
-    pub fn new(host: Arc<dyn Host>, cx: &mut Context<Self>) -> Self {
+    pub(crate) fn new(host: Arc<dyn Host>, shared: SharedGlobalSnapshot, cx: &mut Context<Self>) -> Self {
         let data_dir = host.data_dir();
         let secondary = !host.is_primary();
         let settings = data_dir
@@ -203,7 +219,7 @@ impl AppState {
         let shared_dir = data_dir.as_deref().ok().map(bd_ffi::profiles::shared_dir);
         let (bridge, data_path, open_error): (Option<Arc<dyn EngineClient>>, String, Option<String>) =
             match data_dir {
-                Ok(dir) => match Bridge::open(&dir) {
+                Ok(dir) => match Bridge::open_with_policy(&dir, host.policy()) {
                     Ok(bridge) => (Some(Arc::new(Arc::new(bridge))), dir.display().to_string(), None),
                     Err(e) => (None, dir.display().to_string(), Some(e)),
                 },
@@ -229,27 +245,16 @@ impl AppState {
                 unlinked: false,
                 shared_dir,
                 data_path: data_path.into(),
+                login_hint: None,
             },
             sync: SyncState {
                 last_sync: None,
                 refusals: Vec::new(),
                 last_refusal_sig: None,
                 notice: None,
-                activity: if crate::is_window_open() {
-                    bd_activity::snapshot()
-                } else {
-                    bd_activity::live_snapshot()
-                },
-                logs: if crate::is_window_open() {
-                    bd_activity::logs()
-                } else {
-                    Vec::new()
-                },
-                log_seq: if crate::is_window_open() {
-                    bd_activity::log_seq()
-                } else {
-                    0
-                },
+                activity: shared.activity,
+                logs: shared.logs,
+                log_seq: shared.log_seq,
                 reading_items: 0,
                 reading_total: 0,
                 folder_enabled: host.folder_enabled(),
@@ -258,7 +263,7 @@ impl AppState {
                 place_changed: false,
             },
             transfers: TransferState {
-                prefs: Prefs::default(),
+                prefs: shared.prefs,
                 prefs_generation: 0,
                 prefs_in_flight: 0,
                 top_folders: FolderList::Idle,
@@ -290,6 +295,7 @@ impl AppState {
             },
             migration: MigrationState {
                 onedrive: None,
+                onedrive_refresh: OneDriveRefreshGate::default(),
                 onedrive_stopped: host.onedrive_stopped(),
                 supports_profile_migration: host.supports_profile_migration(),
                 supports_in_place_takeover: host.supports_in_place_takeover(),
@@ -300,8 +306,10 @@ impl AppState {
             host,
         };
         if let Some(bridge) = &this.bridge {
-            if let Ok(value) = call(bridge.as_ref(), "prefs", json!({})) {
-                this.transfers.prefs = serde_json::from_value(value).unwrap_or_default();
+            if !secondary {
+                if let Ok(value) = call(bridge.as_ref(), "prefs", json!({})) {
+                    this.transfers.prefs = Arc::new(serde_json::from_value(value).unwrap_or_default());
+                }
             }
             this.auth.account = call(bridge.as_ref(), "account", json!({ "cached": true }))
                 .ok()
@@ -339,7 +347,7 @@ impl AppState {
         if this.auth.signed_in && this.sync.folder_enabled == Some(true) {
             this.refresh_disk_usage(cx);
         }
-        polling::spawn_initial_loops(&this, cx);
+        polling::spawn_initial_loops(&mut this, cx);
         this
     }
 
@@ -347,41 +355,21 @@ impl AppState {
         self.host.file_manager()
     }
 
-    /// Drops UI-only buffers (activity history, live logs, cached folder list)
+    /// True when the centralized poller may replace `self.transfers.prefs` without racing an
+    /// in-flight optimistic write from `change_prefs` or an active busy operation.
+    pub(crate) fn can_accept_polled_prefs(&self) -> bool {
+        !self.busy && self.transfers.prefs_in_flight == 0
+    }
+
+    /// Drops per-account UI-only caches (cached folder list, download estimate)
     /// when the main window closes into the system tray / menu bar.
-    pub fn trim_for_background(&mut self) {
-        self.sync.logs = Vec::new();
-        self.sync.log_seq = 0;
-        self.sync.activity.recent = Vec::new();
+    pub(crate) fn trim_per_account_caches(&mut self) {
         if matches!(self.transfers.top_folders, FolderList::Loaded(_) | FolderList::Failed(_)) {
             self.transfers.top_folders = FolderList::Idle;
         }
         if matches!(self.storage.download_check, DownloadCheck::Ready(_)) {
             self.storage.download_check = DownloadCheck::Idle;
         }
-    }
-
-    /// Re-hydrates full activity history and live logs when the main window opens.
-    pub fn on_window_opened(&mut self, cx: &mut Context<Self>) {
-        if self.bridge.is_none() {
-            // Demo mode: preserve synthetic demo activity/logs.
-            return;
-        }
-        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
-            let (activity, log_seq, logs) = cx
-                .background_spawn(async move {
-                    bd_activity::reload();
-                    (bd_activity::snapshot(), bd_activity::log_seq(), bd_activity::logs())
-                })
-                .await;
-            let _ = this.update(cx, |this, cx| {
-                this.sync.activity = activity;
-                this.sync.log_seq = log_seq;
-                this.sync.logs = logs;
-                cx.notify();
-            });
-        })
-        .detach();
     }
 
 
@@ -468,12 +456,23 @@ impl AppState {
         });
     }
 
-    fn run<T: Send + 'static>(
+    pub(super) fn run<T: Send + 'static>(
         &mut self,
         label: String,
         cx: &mut Context<Self>,
         work: impl FnOnce(Option<Arc<dyn EngineClient>>, Arc<dyn Host>) -> Result<T, String> + Send + 'static,
         done: impl FnOnce(&mut Self, T) -> String + 'static,
+    ) {
+        self.run_status(label, cx, work, move |this, value| Status::info(done(this, value)));
+    }
+
+    /// Runs work off the main thread, then applies its result with an explicit status level.
+    pub(super) fn run_status<T: Send + 'static>(
+        &mut self,
+        label: String,
+        cx: &mut Context<Self>,
+        work: impl FnOnce(Option<Arc<dyn EngineClient>>, Arc<dyn Host>) -> Result<T, String> + Send + 'static,
+        done: impl FnOnce(&mut Self, T) -> Status + 'static,
     ) {
         if self.busy {
             return;
@@ -490,7 +489,7 @@ impl AppState {
                 let prev_notice = this.sync.notice.as_ref().map(|n| n.text.clone());
                 this.busy = false;
                 this.status = match result {
-                    Ok(value) => Status::info(done(this, value)),
+                    Ok(value) => done(this, value),
                     Err(e) => Status::error(e),
                 };
                 if let Some(notice) = this.sync.notice.clone() {
@@ -522,7 +521,7 @@ impl AppState {
         self.tell(Status::info(text), cx);
     }
 
-    fn tell(&mut self, notice: Status, cx: &mut Context<Self>) {
+    pub(crate) fn tell(&mut self, notice: Status, cx: &mut Context<Self>) {
         let text = notice.text.clone();
         self.sync.notice = Some(notice);
         cx.notify();

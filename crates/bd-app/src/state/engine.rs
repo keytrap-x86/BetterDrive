@@ -3,8 +3,9 @@
 
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 
-use bd_ffi::Bridge;
+use bd_ffi::{Bridge, WaitOutcome};
 use rust_i18n::t;
 use serde_json::{json, Value};
 
@@ -20,6 +21,17 @@ pub(crate) trait EngineClient: Send + Sync {
 
     /// Releases cached SQLite/allocator memory when the window hides in the tray.
     fn shrink_memory(&self) {}
+
+    /// Waits for a push notification or poll timeout on a real [`Bridge`].
+    fn wait_push(&self, _safety: Duration, _fallback: Duration) -> WaitOutcome {
+        WaitOutcome::Stopped
+    }
+
+    /// Returns the underlying [`Bridge`] when backed by a real engine instance.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    fn as_bridge(&self) -> Option<&Bridge> {
+        None
+    }
 }
 
 impl EngineClient for Bridge {
@@ -34,6 +46,14 @@ impl EngineClient for Bridge {
     fn shrink_memory(&self) {
         Bridge::shrink_memory(self);
     }
+
+    fn wait_push(&self, safety: Duration, fallback: Duration) -> WaitOutcome {
+        Bridge::wait_push(self, safety, fallback)
+    }
+
+    fn as_bridge(&self) -> Option<&Bridge> {
+        Some(self)
+    }
 }
 
 impl EngineClient for Arc<Bridge> {
@@ -47,6 +67,14 @@ impl EngineClient for Arc<Bridge> {
 
     fn shrink_memory(&self) {
         Bridge::shrink_memory(self.as_ref());
+    }
+
+    fn wait_push(&self, safety: Duration, fallback: Duration) -> WaitOutcome {
+        Bridge::wait_push(self.as_ref(), safety, fallback)
+    }
+
+    fn as_bridge(&self) -> Option<&Bridge> {
+        Some(self.as_ref())
     }
 }
 

@@ -10,10 +10,13 @@ mod inputs;
 mod logs;
 mod settings;
 mod setup;
+mod setup_detected;
+mod setup_review;
 mod setup_steps;
 mod setup_visuals;
 mod sidebar;
 mod sync;
+mod sync_migration;
 mod sync_overview;
 mod sync_rules;
 mod sync_storage;
@@ -154,6 +157,8 @@ pub(super) struct SyncPageUi {
     pub(super) open_rules: bool,
     pub(super) open_account: bool,
     pub(super) open_diagnostics: bool,
+    /// Session-scoped dismissal of the Overview OneDrive migration warning card.
+    pub(super) onedrive_migration_dismissed: bool,
     /// The list of top folders is open inside Folders & offline storage.
     pub(super) choosing_folders: bool,
     /// Transfer rule editors expanded on the Overview page.
@@ -255,6 +260,7 @@ impl MainView {
         let mut subscriptions = vec![
             cx.observe_in(&accounts, window, |this, _, window, cx| {
                 this.follow(window, cx);
+                this.sync_inputs(window, cx);
                 cx.notify();
             }),
             cx.observe_in(&app, window, |this, _, window, cx| {
@@ -343,6 +349,7 @@ impl MainView {
                 open_rules: false,
                 open_account: false,
                 open_diagnostics: env_page.as_deref() == Some("about"),
+                onedrive_migration_dismissed: false,
                 choosing_folders: env_page.as_deref() == Some("account"),
                 editing_exclusions: false,
                 editing_limits: false,

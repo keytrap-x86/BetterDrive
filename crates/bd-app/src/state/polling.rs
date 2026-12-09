@@ -6,143 +6,138 @@ use gpui_kit::{AppContext as _, AsyncApp, Context, WeakEntity};
 use rust_i18n::t;
 use serde_json::{json, Value};
 
+use crate::host::OneDriveDiscovery;
+
 use super::engine::call;
-use super::types::{activity_changed, parse_refusals, refusal_sig};
+use super::types::{parse_refusals, refusal_sig};
 use super::{now, AppState, DiskUsage, Status};
 
-pub(super) fn spawn_initial_loops(state: &AppState, cx: &mut Context<AppState>) {
+/// Decides which OneDrive discovery probe to run at startup:
+/// - secondary accounts skip discovery entirely (`None`),
+/// - first-run primary onboarding runs the full drive audit (`WithDriveAudit`),
+/// - onboarded accounts and SharePoint libraries run the lightweight probe (`StatusOnly`).
+pub(super) fn startup_discovery_scope(secondary: bool, library: bool, onboarded: bool) -> Option<OneDriveDiscovery> {
+    if secondary {
+        None
+    } else if !library && !onboarded {
+        Some(OneDriveDiscovery::WithDriveAudit)
+    } else {
+        Some(OneDriveDiscovery::StatusOnly)
+    }
+}
+
+pub(super) fn update_check_delay(base: Duration, max_jitter: Duration) -> Duration {
+    use std::hash::{BuildHasher as _, Hasher as _};
+    let max_secs = max_jitter.as_secs();
+    if max_secs == 0 {
+        return base;
+    }
+    let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
+    hasher.write_u32(std::process::id());
+    let jitter_secs = hasher.finish() % (max_secs + 1);
+    base + Duration::from_secs(jitter_secs)
+}
+
+pub(super) fn spawn_initial_loops(state: &mut AppState, cx: &mut Context<AppState>) {
     let secondary = state.auth.secondary;
-    let initial_log_seq = state.sync.log_seq;
     let host = state.host.clone();
     let manual_updates = state.host.manual_updates();
-        // Detect the official OneDrive app and migrated profile folders off the UI thread.
-        if !secondary {
+    // Detect the official OneDrive app and migrated profile folders off the UI thread.
+    // Only run the full per-drive folder audit during first-run onboarding (including
+    // secondary accounts so secondary onboarding can offer takeover of remaining roots);
+    // onboarded accounts and SharePoint libraries use the lightweight status probe.
+    let discovery_scope = startup_discovery_scope(secondary, state.auth.library, state.settings.onboarded)
+        .or_else(|| (!state.auth.library && !state.settings.onboarded).then_some(OneDriveDiscovery::WithDriveAudit));
+    if let Some(scope) = discovery_scope {
+        if let Some(token) = state.migration.onedrive_refresh.try_begin() {
             let host = host.clone();
             cx.spawn(async move |this: WeakEntity<AppState>, cx: &mut AsyncApp| {
                 let (found, stopped, migrated) = cx
                     .background_spawn(async move {
-                        (
-                            host.find_onedrive(),
-                            host.onedrive_stopped(),
-                            host.migrated_folders(),
-                        )
+                        let found = match scope {
+                            OneDriveDiscovery::WithDriveAudit => host.find_onedrive(),
+                            OneDriveDiscovery::StatusOnly => host.find_onedrive_status(),
+                        };
+                        (found, host.onedrive_stopped(), host.migrated_folders())
                     })
                     .await;
                 let _ = this.update(cx, |this, cx| {
-                    this.migration.onedrive = found;
-                    this.migration.onedrive_stopped = stopped;
-                    this.migration.migrated_folders = migrated;
-                    cx.notify();
-                });
-            })
-            .detach();
-        }
-        // Where the host does not update the app itself: look at start,
-        // then every six hours.
-        if manual_updates && !secondary {
-            cx.spawn(async move |this: WeakEntity<AppState>, cx: &mut AsyncApp| loop {
-                cx.background_executor().timer(Duration::from_secs(60)).await;
-                if this.update(cx, |this, cx| this.look_for_update(false, cx)).is_err() {
-                    break;
-                }
-                cx.background_executor().timer(Duration::from_secs(6 * 3600)).await;
-            })
-            .detach();
-        }
-
-        // What the engine is doing, as it happens (sampled off the UI thread).
-        // When the window is closed in the system tray / menu bar, skip cloning
-        // 300-entry activity history and 500-entry logs — poll only live tasks/waits.
-        
-        cx.spawn(async move |this: WeakEntity<AppState>, cx: &mut AsyncApp| {
-            let mut half_tick = 0u64;
-            let mut seen_log_seq = initial_log_seq;
-            loop {
-                let window_open = crate::is_window_open();
-                let interval = if window_open {
-                    Duration::from_millis(500)
-                } else {
-                    Duration::from_secs(2)
-                };
-                cx.background_executor().timer(interval).await;
-                let window_open = crate::is_window_open();
-                half_tick = half_tick.wrapping_add(1);
-                let poll_activity = !window_open || half_tick.is_multiple_of(2);
-                let cur_log_seq = if window_open { bd_activity::log_seq() } else { seen_log_seq };
-                let logs_dirty = window_open && cur_log_seq != seen_log_seq;
-                if !poll_activity && !logs_dirty {
-                    continue;
-                }
-                let (activity_and_prefs, next_logs) = cx
-                    .background_spawn(async move {
-                        let ap = if poll_activity {
-                            let snap = if window_open {
-                                bd_activity::reload();
-                                bd_activity::snapshot()
-                            } else {
-                                bd_activity::live_snapshot()
-                            };
-                            Some((snap, bd_ffi::prefs::current()))
-                        } else {
-                            None
-                        };
-                        let logs = if logs_dirty { Some((cur_log_seq, bd_activity::logs())) } else { None };
-                        (ap, logs)
-                    })
-                    .await;
-                if let Some((seq, _)) = &next_logs {
-                    seen_log_seq = *seq;
-                }
-                let seen = this.update(cx, |this, cx| {
-                    let mut changed = false;
-                    if let Some((activity, prefs)) = activity_and_prefs {
-                        if activity_changed(&activity, &this.sync.activity) {
-                            let finished_transfers =
-                                !this.sync.activity.running.is_empty() && activity.running.is_empty();
-                            this.sync.activity = activity;
-                            if finished_transfers && this.sync.folder_enabled == Some(true) {
-                                this.refresh_disk_usage(cx);
+                    if this.migration.onedrive_refresh.finish(token) {
+                        if this.auth.login_hint.is_none() {
+                            if let Some(ref f) = found {
+                                if f.accounts.len() == 1 {
+                                    this.auth.login_hint = Some(f.accounts[0].clone());
+                                }
                             }
-                            this.update_menu();
-                            changed = true;
                         }
-                        // Pause, limits and exclusions are the app's: another account
-                        // may have changed them. Ignore while our own save is in flight.
-                        if !this.busy && this.transfers.prefs_in_flight == 0 && *prefs != this.transfers.prefs {
-                            this.transfers.prefs = (*prefs).clone();
-                            this.update_menu();
-                            changed = true;
-                        }
-                    }
-                    if let Some((seq, logs)) = next_logs {
-                        if seq != this.sync.log_seq {
-                            this.sync.log_seq = seq;
-                            this.sync.logs = logs;
-                            changed = true;
-                        }
-                    }
-                    if changed {
+                        this.migration.onedrive = found;
+                        this.migration.onedrive_stopped = stopped;
+                        this.migration.migrated_folders = migrated;
                         cx.notify();
                     }
                 });
-                if seen.is_err() {
+            })
+            .detach();
+        }
+    }
+    // Where the host does not update the app itself: look shortly after
+    // start, then roughly every six hours (with randomized jitter so
+    // fleets do not synchronize update checks).
+    if manual_updates && !secondary {
+        cx.spawn(async move |this: WeakEntity<AppState>, cx: &mut AsyncApp| {
+            cx.background_executor()
+                .timer(update_check_delay(Duration::from_secs(60), Duration::from_secs(120)))
+                .await;
+            loop {
+                if this.update(cx, |this, cx| this.look_for_update(false, cx)).is_err() {
                     break;
                 }
+                cx.background_executor()
+                    .timer(update_check_delay(
+                        Duration::from_secs(6 * 3600),
+                        Duration::from_secs(30 * 60),
+                    ))
+                    .await;
             }
         })
         .detach();
+    }
 
-        // Automatic read of OneDrive every 10 seconds, window open or not.
-        cx.spawn(async move |this: WeakEntity<AppState>, cx: &mut AsyncApp| loop {
-            cx.background_executor().timer(Duration::from_secs(10)).await;
-            let Ok(job) = this.update(cx, |this, _| this.auto_refresh_job()) else {
-                break;
-            };
-            let Some((bridge, host)) = job else { continue };
-            // `Some(true)`: read. `Some(false)`: the sign-in is no longer valid.
-            let done = cx
-                .background_spawn(async move {
-                    match call(bridge.as_ref(), "refresh", json!({ "min_interval": 8 })) {
+    // Global activity, log, and preferences polling is owned centrally by `Accounts::new`
+    // so multi-account setups do O(1) polling and share `Arc` snapshots across accounts.
+
+    // Automatic remote sync: Microsoft Graph Socket.IO push notifications with
+    // 60 s safety polling while connected, reverting to 10 s polling when disconnected.
+    cx.spawn(async move |this: WeakEntity<AppState>, cx: &mut AsyncApp| loop {
+        let Ok(job) = this.update(cx, |this, _| this.auto_refresh_job()) else {
+            break;
+        };
+        let Some((bridge, _)) = job else {
+            cx.background_executor().timer(Duration::from_secs(5)).await;
+            continue;
+        };
+        let wait_bridge = bridge.clone();
+        let outcome = cx
+            .background_spawn(async move {
+                wait_bridge.wait_push(
+                    bd_ffi::SAFETY_POLL_INTERVAL,
+                    bd_ffi::FALLBACK_POLL_INTERVAL,
+                )
+            })
+            .await;
+        if outcome == bd_ffi::WaitOutcome::Stopped {
+            cx.background_executor().timer(Duration::from_secs(5)).await;
+            continue;
+        }
+        let Ok(job) = this.update(cx, |this, _| this.auto_refresh_job()) else {
+            break;
+        };
+        let Some((bridge, host)) = job else { continue };
+        let min_interval = if outcome == bd_ffi::WaitOutcome::Push { 1 } else { 8 };
+        // `Some(true)`: read. `Some(false)`: the sign-in is no longer valid.
+        let done = cx
+            .background_spawn(async move {
+                match call(bridge.as_ref(), "refresh", json!({ "min_interval": min_interval })) {
                         Ok(reply) => {
                             if reply["skipped"].as_bool() == Some(true) {
                                 return None;

@@ -1,5 +1,6 @@
 //! Transfer rules: pause, exclusions, bandwidth limits, and top-level folder selection.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use bd_ffi::prefs::Prefs;
@@ -18,7 +19,7 @@ pub(super) fn save_prefs_via_engine(bridge: &dyn EngineClient, wanted: &Prefs) -
 impl TransferState {
     /// Applies an optimistic preference mutation and returns its generation token.
     pub(super) fn begin_pref_change(&mut self, change: impl FnOnce(&mut Prefs)) -> u64 {
-        change(&mut self.prefs);
+        change(Arc::make_mut(&mut self.prefs));
         self.prefs_generation = self.prefs_generation.wrapping_add(1);
         self.prefs_generation
     }
@@ -28,12 +29,12 @@ impl TransferState {
         &mut self,
         generation: u64,
         saved: Result<Prefs, String>,
-        fallback: impl FnOnce() -> Prefs,
+        fallback: impl FnOnce() -> Arc<Prefs>,
     ) -> Result<(), String> {
         self.prefs_in_flight = self.prefs_in_flight.saturating_sub(1);
         match saved {
             Ok(prefs) if self.prefs_generation == generation => {
-                self.prefs = prefs;
+                self.prefs = Arc::new(prefs);
                 Ok(())
             }
             Ok(_) => Ok(()),
@@ -45,7 +46,7 @@ impl TransferState {
     }
 
     /// Rolls back preferences to `actual` and re-synchronizes top-folder visibility flags.
-    pub(super) fn rollback_prefs_with(&mut self, actual: Prefs) {
+    pub(super) fn rollback_prefs_with(&mut self, actual: Arc<Prefs>) {
         self.prefs = actual;
         if let FolderList::Loaded(folders) = &mut self.top_folders {
             for f in folders.iter_mut() {
@@ -63,7 +64,7 @@ impl AppState {
         cx.notify();
         let Some(bridge) = self.bridge.clone() else { return };
         self.transfers.prefs_in_flight += 1;
-        let wanted = self.transfers.prefs.clone();
+        let wanted = (*self.transfers.prefs).clone();
         let host = self.host.clone();
         cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
             let saved = cx
@@ -76,7 +77,7 @@ impl AppState {
             let _ = this.update(cx, |this, cx| {
                 if let Err(e) = this
                     .transfers
-                    .finish_pref_save(gen, saved, || (*bd_ffi::prefs::current()).clone())
+                    .finish_pref_save(gen, saved, bd_ffi::prefs::current)
                 {
                     this.status = Status::error(e);
                 }

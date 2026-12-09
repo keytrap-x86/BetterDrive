@@ -376,6 +376,44 @@ impl MainView {
         self.inputs.exclusion = None;
         self.inputs.download_limit = None;
         self.inputs.upload_limit = None;
+        if matches!(self.motion.page, Page::Sync | Page::Settings) {
+            self.app.update(cx, |s, cx| s.refresh_onedrive(cx));
+        }
+    }
+
+    pub(super) fn profile_migration_target(
+        &self,
+        redirected_owners: &[String],
+        cx: &Context<Self>,
+    ) -> Option<(std::path::PathBuf, std::path::PathBuf, Option<String>)> {
+        let accounts = self.accounts.read(cx);
+        let mut exact_target: Option<(std::path::PathBuf, std::path::PathBuf, Option<String>)> = None;
+        let mut fallback_target: Option<(std::path::PathBuf, std::path::PathBuf, Option<String>)> = None;
+        for entity in &accounts.list {
+            let s = entity.read(cx);
+            if s.auth.library || s.sync.folder_enabled != Some(true) {
+                continue;
+            }
+            let (Ok(data_dir), Some(path)) = (s.host.data_dir(), s.host.folder_path()) else {
+                continue;
+            };
+            let email = s
+                .auth
+                .account
+                .as_ref()
+                .map(|a| a.email.to_string())
+                .filter(|e| !e.is_empty());
+            if let Some(em) = &email {
+                if redirected_owners.iter().any(|owner| owner.eq_ignore_ascii_case(em)) {
+                    exact_target = Some((data_dir, path, email));
+                    break;
+                }
+            }
+            if fallback_target.is_none() {
+                fallback_target = Some((data_dir, path, email));
+            }
+        }
+        exact_target.or(fallback_target)
     }
 
     pub(super) fn page_index(page: Page) -> usize {
@@ -406,7 +444,7 @@ impl MainView {
         self.sync_ui.confirming_remove = false;
         self.sync_ui.confirming_download_all = false;
         self.sync_ui.confirming_free_space = false;
-        if page == Page::Settings {
+        if matches!(page, Page::Sync | Page::Settings) {
             self.app.update(cx, |s, cx| s.refresh_onedrive(cx));
         }
         cx.notify();

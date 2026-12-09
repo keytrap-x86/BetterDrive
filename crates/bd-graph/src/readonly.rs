@@ -23,6 +23,28 @@ impl<R: DeltaSource> DeltaSource for ReadOnly<R> {
     async fn delta_page(&mut self, link: Option<&str>) -> Result<DeltaPage> {
         self.0.delta_page(link).await
     }
+
+    async fn item_delta_page(
+        &mut self,
+        remote_drive_id: &str,
+        remote_item_id: &str,
+        link: Option<&str>,
+    ) -> Result<DeltaPage> {
+        self.0.item_delta_page(remote_drive_id, remote_item_id, link).await
+    }
+
+    async fn list_children_page(
+        &mut self,
+        remote_drive_id: &str,
+        remote_item_id: &str,
+        next_link: Option<&str>,
+    ) -> Result<(Vec<RemoteItem>, Option<String>)> {
+        self.0.list_children_page(remote_drive_id, remote_item_id, next_link).await
+    }
+
+    async fn shared_with_me(&mut self) -> Result<Vec<RemoteItem>> {
+        self.0.shared_with_me().await
+    }
 }
 
 #[async_trait]
@@ -49,6 +71,43 @@ impl<R: DeltaSource> RemoteDrive for ReadOnly<R> {
         refused("get item")
     }
     async fn has_children(&mut self, _: &str) -> Result<bool> {
+        refused("list children")
+    }
+    async fn download_from_drive(
+        &mut self,
+        _: &str,
+        _: &str,
+        _: &Path,
+        _: &DownloadExpectation,
+    ) -> Result<DownloadReceipt> {
+        refused("download")
+    }
+    async fn upload_new_in_drive(&mut self, _: &str, _: &str, _: &str, _: &Path) -> Result<RemoteItem> {
+        refused("upload")
+    }
+    async fn upload_replace_in_drive(&mut self, _: &str, _: &str, _: &str, _: &Path) -> Result<RemoteItem> {
+        refused("replace")
+    }
+    async fn create_folder_in_drive(&mut self, _: &str, _: &str, _: &str) -> Result<RemoteItem> {
+        refused("folder creation")
+    }
+    async fn move_item_in_drive(
+        &mut self,
+        _: &str,
+        _: &str,
+        _: &str,
+        _: &str,
+        _: Option<&str>,
+    ) -> Result<RemoteItem> {
+        refused("move")
+    }
+    async fn delete_in_drive(&mut self, _: &str, _: &str, _: Option<&str>) -> Result<()> {
+        refused("delete")
+    }
+    async fn get_item_in_drive(&mut self, _: &str, _: &str) -> Result<RemoteItem> {
+        refused("get item")
+    }
+    async fn has_children_in_drive(&mut self, _: &str, _: &str) -> Result<bool> {
         refused("list children")
     }
 }

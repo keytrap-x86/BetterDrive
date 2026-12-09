@@ -59,7 +59,7 @@ impl MainView {
         let busy = state.busy;
         let paused = state.transfers.prefs.paused;
         let folder_enabled = state.sync.folder_enabled;
-        let prefs = state.transfers.prefs.clone();
+        let prefs = (*state.transfers.prefs).clone();
         let file_manager = state.file_manager();
         let folder_place = state.sync.folder_place.clone();
         let folder_path = state.folder_path_display();
@@ -118,6 +118,9 @@ impl MainView {
         };
         let mut sections: Vec<AnyElement> = Vec::new();
         sections.push(self.sync_hero_section(&snap, palette, layout, window, cx));
+        if let Some(el) = self.sync_overview_migration_section(palette, cx) {
+            sections.push(el);
+        }
         if let Some(refusals) = self.sync_refusals_section(&snap, palette, cx) {
             sections.push(refusals);
         }
@@ -231,6 +234,15 @@ impl MainView {
                             this.state.update(cx, |s, cx| s.sign_in(cx));
                         })),
                 )
+                .when(!busy, |bar| {
+                    bar.child(
+                        btn_ghost("hero-sign-in-device-code", palette, cx)
+                            .label(text(t!("account.sign_in_device_code")))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.state.update(cx, |s, cx| s.sign_in_with_device_code(cx));
+                            })),
+                    )
+                })
         } else {
             let primary_cta = if folder_enabled == Some(true) {
                 btn_primary("hero-open-folder")

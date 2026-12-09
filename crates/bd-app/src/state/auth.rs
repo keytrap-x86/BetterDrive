@@ -4,7 +4,7 @@ use gpui_kit::{AppContext as _, AsyncApp, ClipboardItem, Context, WeakEntity};
 use rust_i18n::t;
 use serde_json::{json, Value};
 
-use super::engine::{call, engine, EngineClient};
+use super::engine::{call, call_detailed, engine, EngineClient};
 use super::sync::read_remote;
 use super::types::read_summary;
 use super::{Account, AppState, FolderList, Status};
@@ -140,13 +140,71 @@ impl AppState {
             .map(str::to_owned)
     }
 
-    /// Browser PKCE sign-in (falling back to device code if loopback binding is unavailable).
+    /// Returns the preferred OAuth `login_hint` for this account (explicit hint,
+    /// signed-in account email, or single detected OneDrive account email).
+    pub fn preferred_login_hint(&self) -> Option<String> {
+        if let Some(hint) = self.auth.login_hint.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            return Some(hint.to_owned());
+        }
+        if let Some(email) = self
+            .auth
+            .account
+            .as_ref()
+            .map(|a| a.email.trim())
+            .filter(|e| !e.is_empty())
+        {
+            return Some(email.to_owned());
+        }
+        if let Some(found) = &self.migration.onedrive {
+            if found.accounts.len() == 1 && !found.accounts[0].trim().is_empty() {
+                return Some(found.accounts[0].trim().to_owned());
+            }
+        }
+        None
+    }
+
+    /// Browser PKCE sign-in (falling back to device code if loopback binding is unavailable),
+    /// pre-filling `login_hint` when a detected OneDrive account email is known.
     pub fn sign_in(&mut self, cx: &mut Context<Self>) {
-        self.sign_in_with_scopes(None, cx);
+        let hint = self.preferred_login_hint();
+        self.sign_in_with_options(None, None, hint.as_deref(), cx);
+    }
+
+    /// Browser PKCE sign-in forcing `prompt=select_account` (no `login_hint`) so the user
+    /// can choose a different Microsoft account.
+    pub fn sign_in_different_account(&mut self, cx: &mut Context<Self>) {
+        self.sign_in_with_options(None, None, None, cx);
+    }
+
+    /// Explicit device-code sign-in fallback for restricted networks or locked-down browsers.
+    pub fn sign_in_with_device_code(&mut self, cx: &mut Context<Self>) {
+        let hint = self.preferred_login_hint();
+        self.sign_in_with_options(None, Some("device_code"), hint.as_deref(), cx);
     }
 
     /// Sign-in requesting optional custom OAuth scopes (e.g. incremental SharePoint consent).
     pub fn sign_in_with_scopes(&mut self, scopes: Option<&str>, cx: &mut Context<Self>) {
+        let hint = self.preferred_login_hint();
+        self.sign_in_with_options(scopes, None, hint.as_deref(), cx);
+    }
+
+    /// Sign-in requesting optional custom OAuth scopes and optional `login_hint`.
+    pub fn sign_in_with_hint(
+        &mut self,
+        scopes: Option<&str>,
+        login_hint: Option<&str>,
+        cx: &mut Context<Self>,
+    ) {
+        self.sign_in_with_options(scopes, None, login_hint, cx);
+    }
+
+    fn sign_in_with_options(
+        &mut self,
+        scopes: Option<&str>,
+        mode: Option<&str>,
+        login_hint: Option<&str>,
+        cx: &mut Context<Self>,
+    ) {
         let client_id = self.host.client_id();
         let Some(bridge) = self.bridge.clone() else {
             // Demo mode: advance immediately into the guided wizard without network I/O.
@@ -172,14 +230,28 @@ impl AppState {
         cx.notify();
         let host = self.host.clone();
         let scopes = scopes.map(str::to_owned);
+        let login_hint = login_hint
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let mode = mode.map(str::to_owned);
         cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
             let engine = bridge.clone();
             let mut params = json!({ "client_id": client_id });
             if let Some(s) = scopes {
                 params["scopes"] = json!(s);
             }
+            if let Some(h) = login_hint {
+                params["login_hint"] = json!(h);
+            }
+            if let Some(m) = mode {
+                params["mode"] = json!(m);
+            }
             let begin = cx
-                .background_spawn(async move { call(engine.as_ref(), "login_begin", params) })
+                .background_spawn(async move {
+                    call_detailed(engine.as_ref(), "login_begin", params)
+                        .map_err(|(code, message)| format_sign_in_error(&code, &message))
+                })
                 .await;
             let mut restore_after_error = false;
             let outcome: Result<Option<(u64, u64)>, String> = match begin {
@@ -238,7 +310,10 @@ impl AppState {
                     }
                     let engine = bridge.clone();
                     let finish = cx
-                        .background_spawn(async move { call(engine.as_ref(), "login_finish", json!({})) })
+                        .background_spawn(async move {
+                            call_detailed(engine.as_ref(), "login_finish", json!({}))
+                                .map_err(|(code, message)| format_sign_in_error(&code, &message))
+                        })
                         .await;
                     let still_active = this.update(cx, |this, _| this.auth.login_gen == gen).unwrap_or(false);
                     if !still_active {
@@ -377,5 +452,40 @@ impl AppState {
             },
         );
     }
+}
 
+/// Maps structured `bd-ffi` / Entra ID rejection codes into actionable, localized
+/// guidance in English or French instead of raw OAuth error payloads.
+pub(crate) fn format_sign_in_error(code: &str, raw_message: &str) -> String {
+    let locale = rust_i18n::locale();
+    format_sign_in_error_in_locale(code, raw_message, &locale)
+}
+
+pub(super) fn format_sign_in_error_in_locale(code: &str, raw_message: &str, locale: &str) -> String {
+    match code {
+        "auth_admin_consent" => t!("error.auth_admin_consent", locale = locale).into_owned(),
+        "auth_conditional_access" => t!("error.auth_conditional_access", locale = locale).into_owned(),
+        "auth_unauthorized_client" => t!("error.auth_unauthorized_client", locale = locale).into_owned(),
+        "auth_access_denied" => t!("error.auth_access_denied", locale = locale).into_owned(),
+        "auth_expired" => t!("error.auth_expired", locale = locale).into_owned(),
+        "auth_rejected" => t!("error.auth_rejected", locale = locale, detail = raw_message).into_owned(),
+        _ => match bd_auth::classify_rejection(code, raw_message) {
+            bd_auth::AuthRejectionKind::AdminConsentRequired => {
+                t!("error.auth_admin_consent", locale = locale).into_owned()
+            }
+            bd_auth::AuthRejectionKind::ConditionalAccess => {
+                t!("error.auth_conditional_access", locale = locale).into_owned()
+            }
+            bd_auth::AuthRejectionKind::UnauthorizedClient => {
+                t!("error.auth_unauthorized_client", locale = locale).into_owned()
+            }
+            bd_auth::AuthRejectionKind::AccessDenied => {
+                t!("error.auth_access_denied", locale = locale).into_owned()
+            }
+            bd_auth::AuthRejectionKind::Expired => {
+                t!("error.auth_expired", locale = locale).into_owned()
+            }
+            bd_auth::AuthRejectionKind::Other => raw_message.to_owned(),
+        },
+    }
 }

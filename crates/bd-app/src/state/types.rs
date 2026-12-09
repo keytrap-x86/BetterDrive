@@ -1,5 +1,8 @@
 //! Data types, formatting helpers, and pure parsers for [`super::AppState`].
 
+use std::sync::Arc;
+
+use bd_ffi::prefs::Prefs;
 use gpui_kit::SharedString;
 use rust_i18n::t;
 use serde_json::Value;
@@ -112,7 +115,7 @@ pub struct Status {
 }
 
 impl Status {
-    pub(super) fn info(text: impl Into<String>) -> Self {
+    pub(crate) fn info(text: impl Into<String>) -> Self {
         Self {
             text: text.into().into(),
             failed: false,
@@ -132,6 +135,9 @@ pub struct Account {
     pub name: SharedString,
     pub email: SharedString,
     pub personal: bool,
+    pub drive_id: Option<String>,
+    pub web_url: Option<String>,
+    pub tenant_id: Option<String>,
     pub quota_total: u64,
     pub quota_used: u64,
 }
@@ -139,10 +145,20 @@ pub struct Account {
 impl Account {
     pub(super) fn from_json(value: &Value) -> Option<Self> {
         let text = |name: &str| SharedString::from(value[name].as_str().unwrap_or_default().to_string());
+        let opt_text = |name: &str| {
+            value[name]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        };
         value.is_object().then(|| Self {
             name: text("name"),
             email: text("email"),
             personal: value["driveType"].as_str() == Some("personal"),
+            drive_id: opt_text("driveId"),
+            web_url: opt_text("webUrl"),
+            tenant_id: opt_text("tenantId"),
             quota_total: value["quotaTotal"].as_u64().unwrap_or(0),
             quota_used: value["quotaUsed"].as_u64().unwrap_or(0),
         })
@@ -263,6 +279,10 @@ pub struct SetupChoices {
     pub take_over_in_place: bool,
     pub migrate_folders: bool,
     pub import_settings: bool,
+    pub copy_unsynced_files: bool,
+    /// Index into `OneDriveFound.drives` explicitly confirmed by the user when
+    /// multiple profiles are detected.
+    pub selected_drive: Option<usize>,
 }
 
 impl Default for SetupChoices {
@@ -274,8 +294,57 @@ impl Default for SetupChoices {
             take_over_in_place: true,
             migrate_folders: true,
             import_settings: true,
+            copy_unsynced_files: true,
+            selected_drive: None,
         }
     }
+}
+
+/// Tracks single-flight OneDrive status refreshes and invalidates stale background
+/// probes when an explicit mutation (stop/restore/migrate/setup) supersedes them.
+#[derive(Default)]
+pub(super) struct OneDriveRefreshGate {
+    in_flight: bool,
+    generation: u64,
+}
+
+impl OneDriveRefreshGate {
+    /// Begins a refresh if none is currently in flight, returning its generation token.
+    pub(super) fn try_begin(&mut self) -> Option<u64> {
+        if self.in_flight {
+            return None;
+        }
+        self.in_flight = true;
+        self.generation = self.generation.wrapping_add(1);
+        Some(self.generation)
+    }
+
+    /// Completes a refresh, returning `true` only if no newer mutation invalidated it.
+    pub(super) fn finish(&mut self, token: u64) -> bool {
+        if self.generation == token {
+            self.in_flight = false;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Advances the generation after an explicit state mutation so any older
+    /// in-flight probe cannot overwrite newer state, and clears `in_flight`.
+    pub(super) fn supersede(&mut self) {
+        self.in_flight = false;
+        self.generation = self.generation.wrapping_add(1);
+    }
+}
+
+/// Shared process-global snapshots owned by [`crate::accounts::Accounts`] and
+/// distributed to every [`super::AppState`] via O(1) `Arc::clone`.
+#[derive(Clone)]
+pub(crate) struct SharedGlobalSnapshot {
+    pub activity: Arc<bd_activity::Snapshot>,
+    pub logs: Arc<Vec<bd_activity::LogEntry>>,
+    pub log_seq: u64,
+    pub prefs: Arc<Prefs>,
 }
 
 /// Localized display label for a Windows profile folder identifier.
@@ -336,7 +405,7 @@ pub fn group_thousands(n: u64) -> String {
 
 /// Compares two activity snapshots while ignoring per-second elapsed counters
 /// that the UI does not display, avoiding needless redraws every second.
-pub(super) fn activity_changed(a: &bd_activity::Snapshot, b: &bd_activity::Snapshot) -> bool {
+pub(crate) fn activity_changed(a: &bd_activity::Snapshot, b: &bd_activity::Snapshot) -> bool {
     if a.waiting != b.waiting || a.recent != b.recent || a.running.len() != b.running.len() {
         return true;
     }
@@ -348,6 +417,12 @@ pub(super) fn activity_changed(a: &bd_activity::Snapshot, b: &bd_activity::Snaps
             || x.done != y.done
             || x.total != y.total
     })
+}
+
+/// Returns true if a running activity task belongs to the account identified by `data_path`
+/// (including untagged tasks whose `account` is empty).
+pub(crate) fn task_belongs_to_account(task: &bd_activity::Running, data_path: &str) -> bool {
+    task.account.is_empty() || task.account == data_path
 }
 
 pub(crate) fn parse_refusals(list: &[Value]) -> Vec<Refusal> {

@@ -51,7 +51,7 @@ impl EngineClient for FakeEngine {
 fn demo_state_with_engine(engine: Option<Arc<dyn EngineClient>>) -> AppState {
     let mut state = AppState::demo(Arc::new(StubHost { data_dir: std::env::temp_dir() }), false);
     state.bridge = engine;
-    state.sync.activity = Snapshot::default();
+    state.sync.activity = Arc::new(Snapshot::default());
     state.busy = false;
     state.storage.downloading_all = false;
     state.storage.cancelling_download_all = false;
@@ -168,7 +168,7 @@ fn parse_refusals_extracts_fields_and_reverse_indexed_keys() {
 #[test]
 fn preference_generation_guards_against_stale_saves_and_rolls_back_on_error() {
     let mut transfers = TransferState {
-        prefs: Prefs::default(),
+        prefs: Arc::new(Prefs::default()),
         prefs_generation: 0,
         prefs_in_flight: 0,
         top_folders: FolderList::Loaded(vec![
@@ -202,7 +202,7 @@ fn preference_generation_guards_against_stale_saves_and_rolls_back_on_error() {
         ..Prefs::default()
     };
     assert!(transfers
-        .finish_pref_save(gen1, Ok(stale_reply), Prefs::default)
+        .finish_pref_save(gen1, Ok(stale_reply), || Arc::new(Prefs::default()))
         .is_ok());
     assert!(!transfers.prefs.paused);
     assert_eq!(transfers.prefs.hidden_folders, vec!["f2".to_string()]);
@@ -214,10 +214,10 @@ fn preference_generation_guards_against_stale_saves_and_rolls_back_on_error() {
         hidden_folders: vec!["f1".into()],
         ..Prefs::default()
     };
-    let err = transfers.finish_pref_save(gen2, Err("disk full".into()), || actual_disk_prefs.clone());
+    let err = transfers.finish_pref_save(gen2, Err("disk full".into()), || Arc::new(actual_disk_prefs.clone()));
     assert_eq!(err.unwrap_err(), "disk full");
     assert_eq!(transfers.prefs_in_flight, 0);
-    assert_eq!(transfers.prefs, actual_disk_prefs);
+    assert_eq!(*transfers.prefs, actual_disk_prefs);
     if let FolderList::Loaded(folders) = &transfers.top_folders {
         assert!(!folders[0].shown);
         assert!(folders[1].shown);
@@ -257,7 +257,7 @@ fn sync_overview_covers_bulk_transfer_read_busy_and_idle_branches() {
     state.sync.reading_total = 0;
 
     // 4. Active file transfers
-    state.sync.activity.running.push(Running {
+    Arc::make_mut(&mut state.sync.activity).running.push(Running {
         id: 1,
         account: String::new(),
         kind: Kind::Upload,

@@ -238,7 +238,7 @@ impl AppState {
             .activity
             .running
             .iter()
-            .filter(|task| task.account.is_empty() || task.account == self.auth.data_path.as_ref())
+            .filter(|task| super::types::task_belongs_to_account(task, self.auth.data_path.as_ref()))
             .collect();
         let file_tasks: Vec<&bd_activity::Running> = account_tasks
             .iter()
@@ -474,6 +474,55 @@ impl AppState {
         }
     }
 
+    /// Opens a synced Office document with native AutoSave (`ms-word:`, `ms-excel:`,
+    /// `ms-powerpoint:`), falling back cleanly to opening the local file or reporting an error.
+    pub fn open_office_item(&mut self, what: &str, cx: &mut Context<Self>) {
+        if !bd_model::names::is_safe_relative_path(what) {
+            return;
+        }
+        let name = what.rsplit('/').next().unwrap_or(what);
+        if bd_ffi::office_integration::core::office_uri_scheme(name).is_none() {
+            self.open_item(what, cx);
+            return;
+        }
+        let Some(bridge) = self.bridge.clone() else {
+            self.open_item(what, cx);
+            return;
+        };
+        let path = what.to_owned();
+        let req_path = path.clone();
+        let filename = name.to_owned();
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let reply = cx
+                .background_spawn(async move { call(bridge.as_ref(), "web_url", json!({ "path": req_path })) })
+                .await;
+            let _ = this.update(cx, |this, cx| match reply {
+                Ok(reply) => match reply["url"].as_str().filter(|u| super::is_safe_https_url(u)) {
+                    Some(url) => {
+                        if let Some(office_uri) =
+                            bd_ffi::office_integration::core::build_office_open_uri(url, &filename)
+                        {
+                            if !this.host.open_office_item(&path, &office_uri, url) {
+                                cx.open_url(&office_uri);
+                            }
+                        } else {
+                            cx.open_url(url);
+                        }
+                    }
+                    None => this.open_item(&path, cx),
+                },
+                Err(e) => {
+                    if this.local_path(&path).is_some_and(|p| p.exists()) {
+                        this.open_item(&path, cx);
+                    } else {
+                        this.tell(Status::error(e), cx);
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
     /// Shows an item in the file manager.
     pub fn reveal_item(&mut self, what: &str, cx: &mut Context<Self>) {
         if !bd_model::names::is_safe_relative_path(what) {
@@ -568,19 +617,6 @@ impl AppState {
             });
         })
         .detach();
-    }
-
-    pub fn clear_activity(&mut self, cx: &mut Context<Self>) {
-        bd_activity::clear();
-        self.sync.activity.recent.clear();
-        cx.notify();
-    }
-
-    pub fn clear_logs(&mut self, cx: &mut Context<Self>) {
-        bd_activity::clear_logs();
-        self.sync.logs.clear();
-        self.sync.log_seq = bd_activity::log_seq();
-        cx.notify();
     }
 
     pub fn copy_logs(&mut self, entries: &[bd_activity::LogEntry], cx: &mut Context<Self>) {

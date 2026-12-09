@@ -9,7 +9,7 @@ use crate::host::{Host, OneDriveFound, TaskProgressSnapshot};
 use crate::i18n;
 use crate::settings::Settings;
 
-use super::types::read_summary;
+use super::types::{read_summary, OneDriveRefreshGate};
 use super::{
     Account, AppState, AuthState, DiskUsage, DownloadCheck, FolderList, MigrationState, Refusal,
     SetupChoices, Status, StorageState, SyncState, TopFolder, TransferState, UpdateState,
@@ -123,11 +123,13 @@ impl AppState {
                     personal: !second,
                     quota_total: 1_099_511_627_776,
                     quota_used: 372_530_000_000,
+                    ..Account::default()
                 }),
                 secondary: second,
                 library: false,
                 unlinked: false,
                 shared_dir: None,
+                login_hint: Some("sam@example.com".into()),
                 data_path: {
                     #[cfg(target_os = "macos")]
                     {
@@ -152,8 +154,8 @@ impl AppState {
                 ],
                 last_refusal_sig: None,
                 notice: None,
-                activity: demo_activity(),
-                logs: Vec::new(),
+                activity: Arc::new(demo_activity()),
+                logs: Arc::new(Vec::new()),
                 log_seq: 0,
                 reading_items: 0,
                 reading_total: 0,
@@ -165,11 +167,11 @@ impl AppState {
                     .map(|name| if second { "Contoso".into() } else { name.into() }),
             },
             transfers: TransferState {
-                prefs: Prefs {
+                prefs: Arc::new(Prefs {
                     exclude: vec!["*.tmp".into(), "*.lnk".into(), "Thumbs.db".into()],
                     upload_limit_kbps: 2048,
                     ..Prefs::default()
-                },
+                }),
                 prefs_generation: 0,
                 prefs_in_flight: 0,
                 top_folders: FolderList::Loaded(
@@ -215,6 +217,7 @@ impl AppState {
                 manual_updates: false,
             },
             migration: MigrationState {
+                onedrive_refresh: OneDriveRefreshGate::default(),
                 onedrive: Some(OneDriveFound {
                     running: true,
                     autostart: true,

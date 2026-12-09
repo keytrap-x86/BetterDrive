@@ -6,20 +6,18 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::{h_flex, scroll::ScrollableElement as _, v_flex, Icon, Sizable as _};
 use gpui_kit::{
     div, prelude::FluentBuilder as _, px,
-    AnyElement, Context, FontWeight, Hsla, InteractiveElement as _, IntoElement,
+    AnyElement, Context, FontWeight, InteractiveElement as _, IntoElement,
     ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _, Window,
 };
 use rust_i18n::t;
 
 use crate::settings::Appearance;
-use crate::state::{group_thousands, human_size};
+use crate::state::human_size;
 use crate::theme::Tokens;
-use crate::ui::{
-    btn_ghost, card, divider_inset, hero_card, sample_entrance, ButtonCursorExt as _,
-};
+use crate::ui::{btn_ghost, hero_card, sample_entrance, ButtonCursorExt as _};
 
 use super::components::{login_prompt, logo, service_hero_badge, service_icon, text, wordmark};
-use super::setup_visuals::{render_shiny_logo, step_intro, wizard_primary};
+use super::setup_visuals::{render_shiny_logo, wizard_primary};
 use super::{MainView, WizardStep};
 
 pub(super) struct WizardCtx {
@@ -31,8 +29,16 @@ pub(super) struct WizardCtx {
     pub(super) place: Option<SharedString>,
     pub(super) nameable: bool,
     pub(super) choices: crate::state::SetupChoices,
+    pub(super) account: Option<crate::state::Account>,
     pub(super) found: Option<crate::host::OneDriveFound>,
+    pub(super) selected_drive: Option<crate::host::DetectedDrive>,
     pub(super) takeover_drive: Option<crate::host::DetectedDrive>,
+    pub(super) detected_drives: Vec<crate::host::DetectedDrive>,
+    pub(super) selected_drives: Vec<crate::host::DetectedDrive>,
+    pub(super) all_drives_selected: bool,
+    pub(super) confirm_stop_partial: bool,
+    pub(super) needs_folder_access: bool,
+    pub(super) settings_import_unavailable: bool,
     pub(super) using_takeover: bool,
     pub(super) can_migrate_setup: bool,
 }
@@ -57,6 +63,7 @@ impl MainView {
         let busy = state.busy;
         let signed_in = state.auth.signed_in;
         let found = state.migration.onedrive.clone();
+        let selected_drive = state.selected_migration_drive();
         let takeover_drive = state.matching_takeover_drive();
         let choices = state.migration.setup;
         let place = state.sync.folder_place.clone();
@@ -66,11 +73,27 @@ impl MainView {
         let nameable = state.sync.folder_name.is_some();
         let account = state.auth.account.clone();
         let file_manager = state.file_manager();
+        let login_hint = state.preferred_login_hint();
         let login_prompt_now = login_prompt(state);
         let show_status = busy || state.status.failed;
 
-        let detected_drives = found.as_ref().map(|f| f.drives.clone()).unwrap_or_default();
-        let show_detected = !secondary && !library && !detected_drives.is_empty();
+        let detected_drives = found
+            .as_ref()
+            .map(|f| self.accounts.read(cx).unmigrated_detected_drives(f, cx))
+            .unwrap_or_default();
+        let (selected_drives, all_drives_selected, confirm_stop_partial) = {
+            let accounts_ref = self.accounts.read(cx);
+            let selected = accounts_ref.migration.selected_drives(&detected_drives);
+            let all_sel = accounts_ref.migration.all_selected(&detected_drives);
+            (selected, all_sel, accounts_ref.migration.confirm_stop_with_unselected)
+        };
+        let needs_folder_access = found.as_ref().is_some_and(|f| f.needs_folder_access);
+        let settings_import_unavailable = !secondary
+            && found
+                .as_ref()
+                .is_some_and(|f| f.settings_import_unavailable);
+        let show_detected =
+            !library && (!detected_drives.is_empty() || (!secondary && needs_folder_access));
 
         // Keep wizard step synced with sign-in transitions (e.g. completing OAuth in browser).
         if !signed_in {
@@ -104,7 +127,10 @@ impl MainView {
             .position(|&s| s == self.motion.wizard_step)
             .unwrap_or(0);
 
-        let using_takeover = choices.folder && choices.take_over_in_place && takeover_drive.is_some();
+        let using_takeover = choices.folder
+            && choices.take_over_in_place
+            && (takeover_drive.is_some()
+                || selected_drives.iter().any(|d| d.can_take_over_in_place));
         let can_migrate_setup = !using_takeover
             && supports_profile_migration
             && !secondary
@@ -243,22 +269,6 @@ impl MainView {
             }
         }
 
-        // Helper for small scannable pill badges inside step cards.
-        let pill = |label: SharedString, fg: Hsla, bg: Hsla| {
-            div()
-                .px_2()
-                .py_0p5()
-                .rounded(px(6.))
-                .bg(bg)
-                .text_xs()
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(fg)
-                .whitespace_nowrap()
-                .child(label)
-        };
-
-
-        let step_intro = |title: SharedString, subtitle: SharedString| step_intro(title, subtitle, palette);
         let wizard_primary = |id: &'static str| wizard_primary(id, palette);
         let wizard_ctx = WizardCtx {
             busy,
@@ -269,8 +279,16 @@ impl MainView {
             place: place.clone(),
             nameable,
             choices,
+            account: account.clone(),
             found: found.clone(),
+            selected_drive: selected_drive.clone(),
             takeover_drive: takeover_drive.clone(),
+            detected_drives: detected_drives.clone(),
+            selected_drives: selected_drives.clone(),
+            all_drives_selected,
+            confirm_stop_partial,
+            needs_folder_access,
+            settings_import_unavailable,
             using_takeover,
             can_migrate_setup,
         };
@@ -387,6 +405,10 @@ impl MainView {
 
             WizardStep::SignIn => {
                 let requesting_code = busy && login_prompt_now.is_none();
+                let sign_in_label = match login_hint.as_deref() {
+                    Some(email) => text(t!("wizard.signin_hint_btn", email = email)),
+                    None => text(t!("account.sign_in")),
+                };
                 v_flex()
                     .gap_4()
                     .child(
@@ -410,6 +432,8 @@ impl MainView {
                                         h_flex()
                                             .gap_2()
                                             .items_center()
+                                            .flex_wrap()
+                                            .justify_center()
                                             .when(requesting_code, |bar| {
                                                 bar.child(
                                                     btn_ghost("setup-cancel-request", palette, cx)
@@ -422,13 +446,34 @@ impl MainView {
                                             .child(
                                                 wizard_primary("setup-sign-in")
                                                     .px_6()
-                                                    .label(text(t!("account.sign_in")))
+                                                    .label(sign_in_label)
                                                     .disabled_cursor(busy)
                                                     .on_click(cx.listener(|this, _, _, cx| {
                                                         this.state.update(cx, |s, cx| s.sign_in(cx))
                                                     })),
-                                            ),
-                                    ),
+                                            )
+                                            .when(!busy, |bar| {
+                                                bar.child(
+                                                    btn_ghost("setup-sign-in-device-code", palette, cx)
+                                                        .label(text(t!("account.sign_in_device_code")))
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            this.state.update(cx, |s, cx| s.sign_in_with_device_code(cx))
+                                                        })),
+                                                )
+                                            }),
+                                    )
+                                    .when(login_hint.is_some() && !requesting_code, |col| {
+                                        col.child(
+                                            btn_ghost("setup-sign-in-different", palette, cx)
+                                                .label(text(t!("wizard.signin_different")))
+                                                .disabled_cursor(busy)
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.state.update(cx, |s, cx| {
+                                                        s.sign_in_different_account(cx)
+                                                    })
+                                                })),
+                                        )
+                                    }),
                             )
                             .children(self.render_login_box(
                                 "setup-login-code-presence",
@@ -454,125 +499,7 @@ impl MainView {
                     .into_any_element()
             }
 
-            WizardStep::Detected => {
-                let mut list = card(palette);
-                let mut warnings: Vec<String> = Vec::new();
-                for (idx, drive) in detected_drives.iter().enumerate() {
-                    if idx > 0 {
-                        list = list.child(divider_inset(palette, 64.));
-                    }
-                    for w in &drive.warnings {
-                        if !warnings.contains(w) {
-                            warnings.push(w.clone());
-                        }
-                    }
-                    let is_sp = drive.kind == Some(crate::host::DetectedDriveKind::SharePointLibrary);
-                    let mut badges = h_flex().gap_1p5().items_center().flex_wrap();
-                    if drive.hydrated_bytes > 0 {
-                        badges = badges.child(pill(
-                            text(t!("wizard.badge_local", size = human_size(drive.hydrated_bytes))),
-                            palette.active_text,
-                            palette.primary_soft,
-                        ));
-                    }
-                    if drive.dehydrated_files > 0 {
-                        badges = badges.child(pill(
-                            text(t!("wizard.badge_cloud", count = group_thousands(drive.dehydrated_files))),
-                            palette.muted,
-                            palette.surface_subtle,
-                        ));
-                    }
-                    if drive.pinned_count > 0 {
-                        badges = badges.child(pill(
-                            text(t!("setup.drive_pinned_count", count = drive.pinned_count)),
-                            palette.muted,
-                            palette.surface_subtle,
-                        ));
-                    }
-                    list = list.child(
-                        h_flex()
-                            .px_4()
-                            .py_3p5()
-                            .gap_3()
-                            .items_center()
-                            .child(service_hero_badge(is_sp, 36., palette))
-                            .child(
-                                v_flex()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .gap_1()
-                                    .child(
-                                        div()
-                                            .text_sm()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(palette.fg)
-                                            .truncate()
-                                            .child(drive.label.clone()),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(palette.muted)
-                                            .truncate()
-                                            .child(drive.folder.display().to_string()),
-                                    )
-                                    .child(badges),
-                            ),
-                    );
-                }
-
-                v_flex()
-                    .gap_4()
-                    .child(step_intro(
-                        text(t!("wizard.detected_title")),
-                        text(t!("wizard.detected_subtitle")),
-                    ))
-                    .child(list)
-                    .children(warnings.into_iter().map(|warning| {
-                        h_flex()
-                            .px_3p5()
-                            .py_2p5()
-                            .gap_2()
-                            .items_start()
-                            .rounded(px(10.))
-                            .bg(palette.warning.opacity(0.12))
-                            .border_1()
-                            .border_color(palette.warning.opacity(0.28))
-                            .text_xs()
-                            .child(
-                                Icon::new(IconName::TriangleAlert)
-                                    .small()
-                                    .text_color(palette.warning)
-                                    .flex_none(),
-                            )
-                            .child(div().flex_1().min_w_0().text_color(palette.fg).child(warning))
-                    }))
-                    .child(
-                        h_flex()
-                            .pt_2()
-                            .w_full()
-                            .items_center()
-                            .justify_between()
-                            .child(
-                                btn_ghost("wizard-switch-account", palette, cx)
-                                    .disabled_cursor(busy)
-                                    .label(text(t!("setup.switch_account")))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.state.update(cx, |s, cx| s.sign_out(cx));
-                                    })),
-                            )
-                            .child(
-                                wizard_primary("wizard-detected-next")
-                                    .px_5()
-                                    .label(text(t!("wizard.continue")))
-                                    .disabled_cursor(busy)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.set_wizard_step(WizardStep::Mode, cx);
-                                    })),
-                            ),
-                    )
-                    .into_any_element()
-            }
+            WizardStep::Detected => self.render_setup_detected(&wizard_ctx, palette, window, cx),
 
             WizardStep::Mode => self.render_setup_mode(&wizard_ctx, palette, window, cx),
             WizardStep::Review => self.render_setup_review(&wizard_ctx, palette, window, cx),

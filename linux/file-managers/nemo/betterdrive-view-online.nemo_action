@@ -1,0 +1,8 @@
+[Nemo Action]
+Name=BetterDrive: View online
+Comment=Open this item on OneDrive / SharePoint in the browser
+Exec=betterdrive-app --view-online %F
+Icon-Name=betterdrive
+Selection=s
+Extensions=any;
+Quote=double

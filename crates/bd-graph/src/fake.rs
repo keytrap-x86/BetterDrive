@@ -53,6 +53,8 @@ impl FakeDrive {
                 package: false,
                 shared: false,
                 checked_out_by: None,
+                remote_drive_id: None,
+                remote_item_id: None,
             };
         }
         let group = self.files_per_folder + 1;
@@ -80,6 +82,8 @@ impl FakeDrive {
                 package: false,
                 shared: false,
                 checked_out_by: None,
+                remote_drive_id: None,
+                remote_item_id: None,
             }
         } else {
             RemoteItem {
@@ -95,6 +99,8 @@ impl FakeDrive {
                 package: false,
                 shared: false,
                 checked_out_by: None,
+                remote_drive_id: None,
+                remote_item_id: None,
             }
         }
     }

@@ -172,7 +172,7 @@ impl MainView {
             ));
         sections.push(section(heading(text(t!("page.notifications")), palette), notif_card).into_any_element());
 
-        // About card + collapsible Migration & diagnostics panel.
+        // Dedicated OneDrive migration section (above About) + About card with Diagnostics.
         let state = self.app.read(cx);
         let busy = state.busy;
         let version = state.updates.version.clone();
@@ -181,15 +181,185 @@ impl MainView {
         let show_updates = state.updates.updates_available || state.updates.manual_updates;
         let can_expedite = state.can_expedite_update();
         let update_disabled = state.is_checking_updates() || state.is_installing_update();
-        let has_migrated = !state.migration.migrated_folders.is_empty();
-        let takeover_active_top = state.migration.takeover_active;
-        let has_onedrive = state.migration.onedrive.is_some() || has_migrated || takeover_active_top;
+        let takeover_active = self.accounts.read(cx).any_takeover_active(cx);
         let onedrive_stopped = state.migration.onedrive_stopped;
         let supports_migration = state.migration.supports_profile_migration;
         let migrated_folders = state.migration.migrated_folders.clone();
         let found_cloned = state.migration.onedrive.clone();
         let data_path = state.auth.data_path.clone();
         let open_diag = self.sync_ui.open_diagnostics;
+
+        if crate::state::show_settings_onedrive_section(
+            found_cloned.as_ref(),
+            takeover_active,
+            supports_migration,
+            &migrated_folders,
+        ) {
+            let mut migration_card = card(palette);
+            let mut has_prev = false;
+
+            let show_onedrive_row = found_cloned.is_some() || takeover_active;
+            if show_onedrive_row {
+                let active = found_cloned.as_ref().is_some_and(|f| f.running || f.autostart);
+                migration_card = migration_card.child(
+                    row(
+                        IconName::Replace,
+                        text(t!("onedrive.title")),
+                        if takeover_active && !active {
+                            state_detail(text(t!("onedrive.takeover_active")), palette.success, palette)
+                        } else if onedrive_stopped && !active {
+                            if cfg!(target_os = "macos") {
+                                detail(text(t!("onedrive.stopped_macos")), palette.muted)
+                            } else {
+                                state_detail(text(t!("onedrive.stopped")), palette.muted.opacity(0.6), palette)
+                            }
+                        } else if onedrive_stopped && active {
+                            state_detail(text(t!("onedrive.restarted")), palette.warning, palette)
+                        } else if active {
+                            state_detail(text(t!("onedrive.active")), palette.warning, palette)
+                        } else {
+                            state_detail(text(t!("onedrive.idle")), palette.muted.opacity(0.6), palette)
+                        },
+                        palette,
+                    )
+                    .when(
+                        (onedrive_stopped && cfg!(target_os = "macos")) || active || onedrive_stopped || takeover_active,
+                        |r| {
+                            r.child(
+                                actions()
+                                    .when(onedrive_stopped && cfg!(target_os = "macos"), |bar| {
+                                        bar.child(
+                                            btn_ghost("onedrive-login-items", palette, cx)
+                                                .label(text(t!("onedrive.login_items")))
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.app.read(cx).open_login_items();
+                                                })),
+                                        )
+                                    })
+                                    .when(active, |bar| {
+                                        bar.child(
+                                            btn_secondary("stop-onedrive")
+                                                .label(text(t!("onedrive.stop")))
+                                                .disabled_cursor(busy)
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.app.update(cx, |s, cx| s.stop_onedrive(cx));
+                                                })),
+                                        )
+                                    })
+                                    .when(onedrive_stopped || takeover_active, |bar| {
+                                        let btn = if active {
+                                            btn_ghost("restore-onedrive", palette, cx)
+                                        } else {
+                                            btn_secondary("restore-onedrive")
+                                        };
+                                        bar.child(
+                                            btn.label(text(if takeover_active {
+                                                t!("onedrive.revert_takeover")
+                                            } else {
+                                                t!("onedrive.restore")
+                                            }))
+                                            .disabled_cursor(busy)
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                if takeover_active {
+                                                    this.accounts.update(cx, |a, cx| a.revert_all_takeovers(cx));
+                                                } else {
+                                                    this.app.update(cx, |s, cx| s.restore_onedrive(cx));
+                                                }
+                                            })),
+                                        )
+                                    }),
+                            )
+                        },
+                    ),
+                );
+                has_prev = true;
+            }
+
+            let redirected = found_cloned
+                .as_ref()
+                .map(|f| f.redirected.clone())
+                .unwrap_or_default();
+            let redirected_owners: Vec<String> = found_cloned
+                .as_ref()
+                .map(|f| {
+                    f.redirected_folders
+                        .iter()
+                        .filter_map(|pf| pf.account.clone())
+                        .collect()
+                })
+                .unwrap_or_default();
+
+            if supports_migration && (!redirected.is_empty() || !migrated_folders.is_empty()) {
+                let migration_target = self.profile_migration_target(&redirected_owners, cx);
+                if has_prev {
+                    migration_card = migration_card.child(divider(palette));
+                }
+                let profile_row = if !redirected.is_empty() {
+                    let folders_text = crate::state::format_profile_folders(&redirected);
+                    let desc = if migration_target.is_some() {
+                        t!("onedrive.profile_in_onedrive", folders = folders_text)
+                    } else {
+                        t!("onedrive.profile_enable_folder", folders = folders_text)
+                    };
+                    row(
+                        IconName::Folder,
+                        text(t!("onedrive.profile_title")),
+                        state_detail(text(desc), palette.warning, palette),
+                        palette,
+                    )
+                    .child(
+                        actions()
+                            .child(
+                                btn_secondary("migrate-profile-folders")
+                                    .label(text(t!("onedrive.profile_migrate")))
+                                    .disabled_cursor(busy || migration_target.is_none())
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if let Some((data_dir, folder, email)) = migration_target.clone() {
+                                            this.app.update(cx, |s, cx| {
+                                                s.migrate_profile_folders(data_dir, folder, email, cx)
+                                            });
+                                        }
+                                    })),
+                            )
+                            .when(!migrated_folders.is_empty(), |r| {
+                                r.child(
+                                    btn_ghost("restore-profile-folders", palette, cx)
+                                        .label(text(t!("onedrive.profile_restore")))
+                                        .disabled_cursor(busy)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.app.update(cx, |s, cx| s.restore_profile_folders(cx));
+                                        })),
+                                )
+                            }),
+                    )
+                } else {
+                    let folders_text = crate::state::format_profile_folders(&migrated_folders);
+                    row(
+                        IconName::Folder,
+                        text(t!("onedrive.profile_title")),
+                        state_detail(
+                            text(t!("onedrive.profile_in_betterdrive", folders = folders_text)),
+                            palette.success,
+                            palette,
+                        ),
+                        palette,
+                    )
+                    .child(
+                        btn_secondary("restore-profile-folders")
+                            .label(text(t!("onedrive.profile_restore")))
+                            .disabled_cursor(busy)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.app.update(cx, |s, cx| s.restore_profile_folders(cx));
+                            })),
+                    )
+                };
+                migration_card = migration_card.child(profile_row);
+            }
+
+            sections.push(
+                section(heading(text(t!("section.onedrive_migration")), palette), migration_card).into_any_element(),
+            );
+        }
 
         let mut about_card = card(palette)
             .child(
@@ -271,7 +441,7 @@ impl MainView {
                     ),
             );
 
-        let show_diag_row = has_onedrive || !data_path.is_empty();
+        let show_diag_row = !data_path.is_empty();
         if show_diag_row {
             let view_diag = cx.entity().clone();
             about_card = about_card.child(divider(palette)).child(disclosure_header(
@@ -287,9 +457,6 @@ impl MainView {
                 move |_, cx| {
                     view_diag.update(cx, |this, cx| {
                         this.sync_ui.open_diagnostics = !this.sync_ui.open_diagnostics;
-                        if this.sync_ui.open_diagnostics {
-                            this.app.update(cx, |s, cx| s.refresh_onedrive(cx));
-                        }
                         cx.notify();
                     });
                 },
@@ -301,197 +468,8 @@ impl MainView {
                     .bg(palette.canvas.opacity(if palette.dark { 0.40 } else { 0.50 }))
                     .border_t_1()
                     .border_color(palette.border_subtle);
-                let mut has_prev = false;
-
-                let takeover_active = self.app.read(cx).migration.takeover_active;
-                if has_onedrive || takeover_active {
-                    let show_onedrive_row = found_cloned.is_some() || takeover_active;
-                    if show_onedrive_row {
-                        let active = found_cloned.as_ref().is_some_and(|f| f.running || f.autostart);
-                        inner = inner.child(
-                            row(
-                                IconName::Replace,
-                                text(t!("onedrive.title")),
-                                if takeover_active && !active {
-                                    state_detail(text(t!("onedrive.takeover_active")), palette.success, palette)
-                                } else if onedrive_stopped && !active {
-                                    if cfg!(target_os = "macos") {
-                                        detail(text(t!("onedrive.stopped_macos")), palette.muted)
-                                    } else {
-                                        state_detail(text(t!("onedrive.stopped")), palette.muted.opacity(0.6), palette)
-                                    }
-                                } else if onedrive_stopped && active {
-                                    state_detail(text(t!("onedrive.restarted")), palette.warning, palette)
-                                } else if active {
-                                    state_detail(text(t!("onedrive.active")), palette.warning, palette)
-                                } else {
-                                    state_detail(text(t!("onedrive.idle")), palette.muted.opacity(0.6), palette)
-                                },
-                                palette,
-                            )
-                            .when(
-                                (onedrive_stopped && cfg!(target_os = "macos")) || active || onedrive_stopped || takeover_active,
-                                |r| {
-                                    r.child(
-                                        actions()
-                                            .when(onedrive_stopped && cfg!(target_os = "macos"), |bar| {
-                                                bar.child(
-                                                    btn_ghost("onedrive-login-items", palette, cx)
-                                                        .label(text(t!("onedrive.login_items")))
-                                                        .on_click(cx.listener(|this, _, _, cx| {
-                                                            this.app.read(cx).open_login_items();
-                                                        })),
-                                                )
-                                            })
-                                            .when(active, |bar| {
-                                                bar.child(
-                                                    btn_secondary("stop-onedrive")
-                                                        .label(text(t!("onedrive.stop")))
-                                                        .disabled_cursor(busy)
-                                                        .on_click(cx.listener(|this, _, _, cx| {
-                                                            this.app.update(cx, |s, cx| s.stop_onedrive(cx));
-                                                        })),
-                                                )
-                                            })
-                                            .when(onedrive_stopped || takeover_active, |bar| {
-                                                let btn = if active {
-                                                    btn_ghost("restore-onedrive", palette, cx)
-                                                } else {
-                                                    btn_secondary("restore-onedrive")
-                                                };
-                                                bar.child(
-                                                    btn.label(text(if takeover_active {
-                                                        t!("onedrive.revert_takeover")
-                                                    } else {
-                                                        t!("onedrive.restore")
-                                                    }))
-                                                    .disabled_cursor(busy)
-                                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                                        if takeover_active {
-                                                            this.app.update(cx, |s, cx| s.revert_onedrive_takeover(cx));
-                                                        } else {
-                                                            this.app.update(cx, |s, cx| s.restore_onedrive(cx));
-                                                        }
-                                                    })),
-                                                )
-                                            }),
-                                    )
-                                },
-                            ),
-                        );
-                        has_prev = true;
-                    }
-
-                    let redirected = found_cloned
-                        .as_ref()
-                        .map(|f| f.redirected.clone())
-                        .unwrap_or_default();
-                    let redirected_owners: Vec<String> = found_cloned
-                        .as_ref()
-                        .map(|f| {
-                            f.redirected_folders
-                                .iter()
-                                .filter_map(|pf| pf.account.clone())
-                                .collect()
-                        })
-                        .unwrap_or_default();
-
-                    if supports_migration && (!redirected.is_empty() || !migrated_folders.is_empty()) {
-                        let accounts = self.accounts.read(cx);
-                        let mut exact_target: Option<(std::path::PathBuf, std::path::PathBuf, Option<String>)> = None;
-                        let mut fallback_target: Option<(std::path::PathBuf, std::path::PathBuf, Option<String>)> = None;
-                        for entity in &accounts.list {
-                            let s = entity.read(cx);
-                            if s.auth.library || s.sync.folder_enabled != Some(true) {
-                                continue;
-                            }
-                            let (Ok(data_dir), Some(path)) = (s.host.data_dir(), s.host.folder_path()) else {
-                                continue;
-                            };
-                            let email = s.auth.account.as_ref().map(|a| a.email.to_string()).filter(|e| !e.is_empty());
-                            if let Some(em) = &email {
-                                if redirected_owners.iter().any(|owner| owner.eq_ignore_ascii_case(em)) {
-                                    exact_target = Some((data_dir, path, email));
-                                    break;
-                                }
-                            }
-                            if fallback_target.is_none() {
-                                fallback_target = Some((data_dir, path, email));
-                            }
-                        }
-                        let migration_target = exact_target.or(fallback_target);
-
-                        if has_prev {
-                            inner = inner.child(divider(palette));
-                        }
-                        let profile_row = if !redirected.is_empty() {
-                            let folders_text = crate::state::format_profile_folders(&redirected);
-                            let desc = if migration_target.is_some() {
-                                t!("onedrive.profile_in_onedrive", folders = folders_text)
-                            } else {
-                                t!("onedrive.profile_enable_folder", folders = folders_text)
-                            };
-                            row(
-                                IconName::Folder,
-                                text(t!("onedrive.profile_title")),
-                                state_detail(text(desc), palette.warning, palette),
-                                palette,
-                            )
-                            .child(
-                                actions()
-                                    .child(
-                                        btn_secondary("migrate-profile-folders")
-                                            .label(text(t!("onedrive.profile_migrate")))
-                                            .disabled_cursor(busy || migration_target.is_none())
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                if let Some((data_dir, folder, email)) = migration_target.clone() {
-                                                    this.app.update(cx, |s, cx| {
-                                                        s.migrate_profile_folders(data_dir, folder, email, cx)
-                                                    });
-                                                }
-                                            })),
-                                    )
-                                    .when(!migrated_folders.is_empty(), |r| {
-                                        r.child(
-                                            btn_ghost("restore-profile-folders", palette, cx)
-                                                .label(text(t!("onedrive.profile_restore")))
-                                                .disabled_cursor(busy)
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.app.update(cx, |s, cx| s.restore_profile_folders(cx));
-                                                })),
-                                        )
-                                    }),
-                            )
-                        } else {
-                            let folders_text = crate::state::format_profile_folders(&migrated_folders);
-                            row(
-                                IconName::Folder,
-                                text(t!("onedrive.profile_title")),
-                                state_detail(
-                                    text(t!("onedrive.profile_in_betterdrive", folders = folders_text)),
-                                    palette.success,
-                                    palette,
-                                ),
-                                palette,
-                            )
-                            .child(
-                                btn_secondary("restore-profile-folders")
-                                    .label(text(t!("onedrive.profile_restore")))
-                                    .disabled_cursor(busy)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.app.update(cx, |s, cx| s.restore_profile_folders(cx));
-                                    })),
-                            )
-                        };
-                        inner = inner.child(profile_row);
-                        has_prev = true;
-                    }
-                }
 
                 if !data_path.is_empty() {
-                    if has_prev {
-                        inner = inner.child(divider(palette));
-                    }
                     inner = inner.child(
                         h_flex()
                             .px_4()

@@ -614,7 +614,7 @@ impl MainView {
                     btn_ghost("activity-clear", palette, cx)
                         .label(text(t!("refusals.clear")))
                         .on_click(
-                            cx.listener(|this, _, _, cx| this.state.update(cx, |s, cx| s.clear_activity(cx))),
+                            cx.listener(|this, _, _, cx| this.accounts.update(cx, |a, cx| a.clear_activity(cx))),
                         ),
                 )
             });

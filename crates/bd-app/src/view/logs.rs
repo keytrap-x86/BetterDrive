@@ -175,7 +175,7 @@ impl MainView {
                                     this.logs_ui.frozen.shrink_to_fit();
                                 } else {
                                     this.logs_ui.paused = true;
-                                    this.logs_ui.frozen = this.state.read(cx).sync.logs.clone();
+                                    this.logs_ui.frozen = (*this.state.read(cx).sync.logs).clone();
                                 }
                                 cx.notify();
                             })),
@@ -246,7 +246,7 @@ impl MainView {
                                 this.logs_ui.frozen.clear();
                                 this.logs_ui.frozen.shrink_to_fit();
                                 this.logs_ui.copied_log_id = None;
-                                this.state.update(cx, |s, cx| s.clear_logs(cx));
+                                this.accounts.update(cx, |a, cx| a.clear_logs(cx));
                             })),
                     ),
             );
