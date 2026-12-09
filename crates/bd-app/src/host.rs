@@ -160,6 +160,17 @@ pub struct TakeoverSummary {
     pub unsynced_copied: u64,
 }
 
+/// Scope of an OneDrive discovery probe.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OneDriveDiscovery {
+    /// Lightweight status probe: checks running processes/services, autostart,
+    /// accounts/folders, and redirected profile folders without walking folder trees.
+    StatusOnly,
+    /// Full pre-flight discovery including per-drive folder audits, Office/GPO
+    /// checks, and hydrated/dehydrated metrics for first-run onboarding.
+    WithDriveAudit,
+}
+
 /// The official OneDrive app as found on this computer.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct OneDriveFound {
@@ -296,9 +307,15 @@ pub trait Host: Send + Sync + 'static {
             .map(|p| dir_disk_usage(&p))
     }
 
-    /// Looks for the official OneDrive app. `None`: not installed, or unknown here.
+    /// Looks for the official OneDrive app (full pre-flight discovery including
+    /// per-drive folder audits). `None`: not installed, or unknown here.
     fn find_onedrive(&self) -> Option<OneDriveFound> {
         None
+    }
+    /// Lightweight probe of live OneDrive status (running, autostart, accounts/folders,
+    /// and redirected profile folders) without walking OneDrive folder trees.
+    fn find_onedrive_status(&self) -> Option<OneDriveFound> {
+        self.find_onedrive()
     }
     /// Makes BetterDrive the app that the "Sync" button of a SharePoint
     /// library opens, where the system lets an app say so itself.

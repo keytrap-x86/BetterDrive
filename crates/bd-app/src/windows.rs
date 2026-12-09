@@ -523,6 +523,9 @@ impl Host for WindowsHost {
     fn find_onedrive(&self) -> Option<OneDriveFound> {
         crate::onedrive_win::find()
     }
+    fn find_onedrive_status(&self) -> Option<OneDriveFound> {
+        crate::onedrive_win::find_status()
+    }
     fn take_sync_links(&self) {
         crate::links_win::take();
     }

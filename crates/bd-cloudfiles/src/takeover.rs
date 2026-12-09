@@ -161,8 +161,255 @@ pub fn same_path_ci(a: &Path, b: &Path) -> bool {
     norm(a) == norm(b)
 }
 
+#[cfg(any(windows, test))]
+mod planner {
+    use super::*;
+
+    /// Action to apply to a foreign placeholder file during in-place takeover scrub.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub(crate) enum FileScrubAction {
+        /// Delete a purely cloud-only (or unmodified partial) stub so BetterDrive recreates it.
+        RemoveDehydratedStub(PathBuf),
+        /// Revert a hydrated (or modified/zero-byte) foreign placeholder to a plain NTFS file.
+        RevertPlaceholder(PathBuf),
+    }
+
+    /// Scrub actions collected during a single directory traversal, applied only after
+    /// hard-blocker checks pass and the foreign sync root has been unregistered.
+    #[derive(Clone, Debug, Default, PartialEq, Eq)]
+    pub(crate) struct ScrubPlan {
+        pub file_actions: Vec<FileScrubAction>,
+        /// Placeholder directories in top-down discovery order `(path, was_unpopulated)`;
+        /// iterate in reverse to process bottom-up.
+        pub dirs_postorder: Vec<(PathBuf, bool)>,
+        pub root_is_placeholder: bool,
+    }
+
+    /// Platform-independent file placeholder metadata needed for audit & scrub classification.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) struct FilePlaceholderMeta {
+        pub on_disk: u64,
+        pub modified: u64,
+        pub is_in_sync: bool,
+        pub dehydrated_flag: bool,
+    }
+
+    /// Platform-independent directory entry attributes.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub(crate) struct EntryAttrs {
+        pub is_dir: bool,
+        pub is_file: bool,
+        pub is_symlink: bool,
+        pub is_pinned: bool,
+        pub is_reparse_point: bool,
+        pub file_len: u64,
+        pub raw_attrs: u32,
+    }
+
+    pub(crate) trait TreeInspector {
+        fn entry_attrs(&mut self, path: &Path) -> Option<EntryAttrs>;
+        fn read_dir(&mut self, dir: &Path) -> std::io::Result<Vec<(String, PathBuf)>>;
+        /// Returns `(is_placeholder, is_unpopulated)` using a single handle open.
+        fn inspect_dir(&mut self, path: &Path, raw_attrs: u32) -> (bool, bool);
+        fn inspect_file(&mut self, path: &Path, raw_attrs: u32) -> Option<FilePlaceholderMeta>;
+    }
+
+    pub(crate) trait ScrubApplier {
+        fn remove_stub(&mut self, path: &Path) -> Result<(), ()>;
+        fn revert_file(&mut self, path: &Path) -> Result<(), ()>;
+        fn remove_empty_dir(&mut self, path: &Path) -> Result<(), ()>;
+        fn is_dir_placeholder(&mut self, path: &Path) -> bool;
+        fn revert_dir(&mut self, path: &Path) -> Result<(), ()>;
+    }
+
+    fn classify_file_scrub(path: PathBuf, file_len: u64, info: FilePlaceholderMeta) -> FileScrubAction {
+        let dehydrated = info.dehydrated_flag || info.on_disk < file_len;
+        if dehydrated && info.modified == 0 && file_len > 0 {
+            FileScrubAction::RemoveDehydratedStub(path)
+        } else {
+            FileScrubAction::RevertPlaceholder(path)
+        }
+    }
+
+    /// Walks `root` at most once, populating `FolderAudit` and (when `collect_scrub` is true)
+    /// collecting all file/directory scrub actions in memory without mutating any files.
+    pub(crate) fn walk_and_plan(
+        root: &Path,
+        sync_root: Option<SyncRootRecord>,
+        collect_scrub: bool,
+        inspector: &mut impl TreeInspector,
+    ) -> (FolderAudit, ScrubPlan) {
+        let mut audit = FolderAudit {
+            root: root.to_owned(),
+            sync_root,
+            ..FolderAudit::default()
+        };
+        let mut plan = ScrubPlan::default();
+        let Some(root_attrs) = inspector.entry_attrs(root) else {
+            return (audit, plan);
+        };
+        if !root_attrs.is_dir {
+            return (audit, plan);
+        }
+        let (root_is_ph, root_unpopulated) = inspector.inspect_dir(root, root_attrs.raw_attrs);
+        if collect_scrub {
+            plan.root_is_placeholder = root_is_ph;
+        }
+        if root_unpopulated {
+            audit.unpopulated_folders += 1;
+            return (audit, plan);
+        }
+
+        let mut stack = vec![(root.to_owned(), 0usize)];
+        while let Some((dir, depth)) = stack.pop() {
+            if depth > 64 {
+                continue;
+            }
+            let Ok(entries) = inspector.read_dir(&dir) else {
+                audit.unreadable_dirs.push(dir);
+                continue;
+            };
+            audit.listed_folders += 1;
+            for (name, path) in entries {
+                let Some(attrs) = inspector.entry_attrs(&path) else {
+                    continue;
+                };
+
+                // Detect Personal Vault at top level (whether junction, reparse point, or folder).
+                if depth == 0 && is_personal_vault_name(&name) {
+                    audit.personal_vault_present = true;
+                    continue;
+                }
+                if attrs.is_symlink {
+                    continue;
+                }
+
+                let internal = is_onedrive_internal_name(&name);
+                let rel = path.strip_prefix(root).unwrap_or(&path).to_path_buf();
+                if !internal && attrs.is_pinned {
+                    audit.pinned_relative_paths.push(rel.clone());
+                }
+
+                if attrs.is_dir {
+                    if internal && !collect_scrub {
+                        continue;
+                    }
+                    // Never descend into non-cloud reparse points (junctions / mount points).
+                    let (is_placeholder, is_unpopulated) = inspector.inspect_dir(&path, attrs.raw_attrs);
+                    if !is_placeholder && attrs.is_reparse_point {
+                        continue;
+                    }
+                    if is_unpopulated {
+                        if !internal {
+                            audit.unpopulated_folders += 1;
+                        }
+                    } else {
+                        stack.push((path.clone(), depth + 1));
+                    }
+                    if collect_scrub && is_placeholder {
+                        plan.dirs_postorder.push((path, is_unpopulated));
+                    }
+                    continue;
+                }
+                if !attrs.is_file {
+                    continue;
+                }
+
+                let is_office_lock = !internal && name.starts_with("~$");
+                if is_office_lock {
+                    audit.office_lock_files.push(rel.clone());
+                }
+                if internal || is_office_lock {
+                    if collect_scrub {
+                        if let Some(info) = inspector.inspect_file(&path, attrs.raw_attrs) {
+                            plan.file_actions.push(classify_file_scrub(path, attrs.file_len, info));
+                        }
+                    }
+                    continue;
+                }
+
+                if name.to_ascii_lowercase().ends_with(".url") && attrs.file_len < 4096 {
+                    // OneDrive represents OneNote notebooks as tiny `.url` web shortcuts.
+                    audit.onenote_shortcuts += 1;
+                }
+
+                let file_len = attrs.file_len;
+                match inspector.inspect_file(&path, attrs.raw_attrs) {
+                    Some(info) => {
+                        if file_len == 0 || (!info.dehydrated_flag && info.on_disk >= file_len) {
+                            audit.hydrated_files += 1;
+                            audit.hydrated_bytes = audit.hydrated_bytes.saturating_add(file_len);
+                            if !info.is_in_sync || info.modified > 0 {
+                                audit.modified_placeholders += 1;
+                            }
+                        } else if info.on_disk == 0 {
+                            audit.dehydrated_files += 1;
+                        } else {
+                            audit.partial_files += 1;
+                            if info.modified > 0 {
+                                audit.partial_modified_files.push(rel);
+                            }
+                        }
+                        if collect_scrub {
+                            plan.file_actions.push(classify_file_scrub(path, file_len, info));
+                        }
+                    }
+                    None => {
+                        audit.plain_local_files += 1;
+                        audit.hydrated_files += 1;
+                        audit.hydrated_bytes = audit.hydrated_bytes.saturating_add(file_len);
+                    }
+                }
+            }
+        }
+        (audit, plan)
+    }
+
+    pub(crate) fn apply_scrub_plan(
+        root: &Path,
+        plan: ScrubPlan,
+        report: &mut TakeoverReport,
+        applier: &mut impl ScrubApplier,
+    ) {
+        for action in plan.file_actions {
+            match action {
+                FileScrubAction::RemoveDehydratedStub(path) => match applier.remove_stub(&path) {
+                    Ok(()) => report.removed_dehydrated_stubs += 1,
+                    Err(()) => report.locked_foreign_placeholders.push(path),
+                },
+                FileScrubAction::RevertPlaceholder(path) => match applier.revert_file(&path) {
+                    Ok(()) => report.reverted_placeholders += 1,
+                    Err(()) => report.locked_foreign_placeholders.push(path),
+                },
+            }
+        }
+
+        // Process placeholder directories bottom-up so children are always clean before their parent.
+        for (dir, was_unpopulated) in plan.dirs_postorder.into_iter().rev() {
+            if was_unpopulated && applier.remove_empty_dir(&dir).is_ok() {
+                report.removed_empty_cloud_dirs += 1;
+                continue;
+            }
+            if applier.is_dir_placeholder(&dir) {
+                match applier.revert_dir(&dir) {
+                    Ok(()) => report.reverted_placeholders += 1,
+                    Err(()) => report.locked_foreign_placeholders.push(dir),
+                }
+            }
+        }
+
+        // Finally, revert the root directory itself if it still carries placeholder metadata.
+        if plan.root_is_placeholder && applier.is_dir_placeholder(root) && applier.revert_dir(root).is_ok() {
+            report.reverted_placeholders += 1;
+        }
+    }
+}
+
 #[cfg(windows)]
 mod win {
+    use super::planner::{
+        apply_scrub_plan, walk_and_plan, EntryAttrs, FilePlaceholderMeta, ScrubApplier, TreeInspector,
+    };
     use super::*;
 
     use std::os::windows::fs::{MetadataExt as _, OpenOptionsExt as _};
@@ -175,13 +422,87 @@ mod win {
 
     use crate::acl_win::WritableFileGuard;
     use crate::windows::{
-        open_attr_placeholder, placeholder_info, set_pin_state, Error, FILE_ATTRIBUTE_PINNED,
+        inspect_dir_placeholder, open_attr_placeholder, placeholder_info, set_pin_state, Error, FILE_ATTRIBUTE_PINNED,
         FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS, FILE_ATTRIBUTE_RECALL_ON_OPEN, FILE_FLAG_BACKUP_SEMANTICS,
     };
 
     const FILE_READ_ATTRIBUTES: u32 = 0x0000_0080;
     const FILE_WRITE_ATTRIBUTES: u32 = 0x0000_0100;
     const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+
+    struct WinInspector;
+
+    impl TreeInspector for WinInspector {
+        fn entry_attrs(&mut self, path: &Path) -> Option<EntryAttrs> {
+            let meta = std::fs::symlink_metadata(path).ok()?;
+            let raw_attrs = meta.file_attributes();
+            Some(EntryAttrs {
+                is_dir: meta.is_dir(),
+                is_file: meta.is_file(),
+                is_symlink: meta.file_type().is_symlink(),
+                is_pinned: raw_attrs & FILE_ATTRIBUTE_PINNED != 0,
+                is_reparse_point: raw_attrs & FILE_ATTRIBUTE_REPARSE_POINT != 0,
+                file_len: meta.len(),
+                raw_attrs,
+            })
+        }
+
+        fn read_dir(&mut self, dir: &Path) -> std::io::Result<Vec<(String, PathBuf)>> {
+            let entries = std::fs::read_dir(dir)?;
+            Ok(entries
+                .flatten()
+                .map(|entry| {
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    (name, entry.path())
+                })
+                .collect())
+        }
+
+        fn inspect_dir(&mut self, path: &Path, raw_attrs: u32) -> (bool, bool) {
+            inspect_dir_placeholder(path, raw_attrs)
+        }
+
+        fn inspect_file(&mut self, path: &Path, raw_attrs: u32) -> Option<FilePlaceholderMeta> {
+            let info = placeholder_info(path)?;
+            Some(FilePlaceholderMeta {
+                on_disk: info.on_disk_data_size().max(0) as u64,
+                modified: info.modified_data_size().max(0) as u64,
+                is_in_sync: info.is_in_sync(),
+                dehydrated_flag: raw_attrs & FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS != 0,
+            })
+        }
+    }
+
+    struct WinApplier;
+
+    impl ScrubApplier for WinApplier {
+        fn remove_stub(&mut self, path: &Path) -> Result<(), ()> {
+            let mut ro = WritableFileGuard::acquire(path);
+            match std::fs::remove_file(path) {
+                Ok(()) => {
+                    ro.disarm();
+                    Ok(())
+                }
+                Err(_) => Err(()),
+            }
+        }
+
+        fn revert_file(&mut self, path: &Path) -> Result<(), ()> {
+            revert_placeholder_path(path, false).map_err(|_| ())
+        }
+
+        fn remove_empty_dir(&mut self, path: &Path) -> Result<(), ()> {
+            std::fs::remove_dir(path).map_err(|_| ())
+        }
+
+        fn is_dir_placeholder(&mut self, path: &Path) -> bool {
+            placeholder_info(path).is_some()
+        }
+
+        fn revert_dir(&mut self, path: &Path) -> Result<(), ()> {
+            revert_placeholder_path(path, true).map_err(|_| ())
+        }
+    }
 
     /// Calls `CfRevertPlaceholder` on an open handle, turning a hydrated cloud placeholder
     /// back into an ordinary NTFS file/directory while preserving 100% of its on-disk bytes.
@@ -251,112 +572,18 @@ mod win {
         matches!(ph.state(), Ok(Some(st)) if st.partial())
     }
 
+    /// Performs a read-only, strictly non-hydrating audit of `root`, matching its sync root
+    /// against a pre-fetched `sync_roots` slice (avoiding repeated WinRT enumeration).
+    pub fn audit_folder_with_sync_roots(root: &Path, sync_roots: &[SyncRootRecord]) -> FolderAudit {
+        let sync_root = sync_roots.iter().find(|r| same_path_ci(&r.path, root)).cloned();
+        let (audit, _) = walk_and_plan(root, sync_root, false, &mut WinInspector);
+        audit
+    }
+
     /// Performs a read-only, strictly non-hydrating audit of `root`.
     pub fn audit_folder(root: &Path) -> FolderAudit {
-        let mut audit = FolderAudit {
-            root: root.to_owned(),
-            sync_root: sync_root_at(root),
-            ..FolderAudit::default()
-        };
-        if !root.is_dir() {
-            return audit;
-        }
-        if let Ok(root_meta) = std::fs::symlink_metadata(root) {
-            if is_dir_unpopulated(root, root_meta.file_attributes()) {
-                audit.unpopulated_folders += 1;
-                return audit;
-            }
-        }
-        let mut stack = vec![(root.to_owned(), 0usize)];
-        while let Some((dir, depth)) = stack.pop() {
-            if depth > 64 {
-                continue;
-            }
-            let Ok(entries) = std::fs::read_dir(&dir) else {
-                audit.unreadable_dirs.push(dir);
-                continue;
-            };
-            audit.listed_folders += 1;
-            for entry in entries.flatten() {
-                let path = entry.path();
-                let Ok(meta) = std::fs::symlink_metadata(&path) else {
-                    continue;
-                };
-                let name = entry.file_name().to_string_lossy().into_owned();
-                let attrs = meta.file_attributes();
-
-                // Detect Personal Vault at top level (whether junction, reparse point, or folder).
-                if depth == 0 && is_personal_vault_name(&name) {
-                    audit.personal_vault_present = true;
-                    continue;
-                }
-                if meta.file_type().is_symlink() {
-                    continue;
-                }
-                if is_onedrive_internal_name(&name) {
-                    continue;
-                }
-
-                let rel = path.strip_prefix(root).unwrap_or(&path).to_path_buf();
-                if attrs & FILE_ATTRIBUTE_PINNED != 0 {
-                    audit.pinned_relative_paths.push(rel.clone());
-                }
-
-                if meta.is_dir() {
-                    // Never descend into non-cloud reparse points (junctions / mount points).
-                    let info = placeholder_info(&path);
-                    if info.is_none() && (attrs & FILE_ATTRIBUTE_REPARSE_POINT != 0) {
-                        continue;
-                    }
-                    if is_dir_unpopulated(&path, attrs) {
-                        audit.unpopulated_folders += 1;
-                    } else {
-                        stack.push((path, depth + 1));
-                    }
-                    continue;
-                }
-                if !meta.is_file() {
-                    continue;
-                }
-                if name.starts_with("~$") {
-                    audit.office_lock_files.push(rel);
-                    continue;
-                }
-                if name.to_ascii_lowercase().ends_with(".url") && meta.len() < 4096 {
-                    // OneDrive represents OneNote notebooks as tiny `.url` web shortcuts.
-                    audit.onenote_shortcuts += 1;
-                }
-
-                let file_len = meta.len();
-                match placeholder_info(&path) {
-                    Some(info) => {
-                        let on_disk = info.on_disk_data_size().max(0) as u64;
-                        let modified = info.modified_data_size().max(0) as u64;
-                        let dehydrated_flag = attrs & FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS != 0;
-                        if file_len == 0 || (!dehydrated_flag && on_disk >= file_len) {
-                            audit.hydrated_files += 1;
-                            audit.hydrated_bytes = audit.hydrated_bytes.saturating_add(file_len);
-                            if !info.is_in_sync() || modified > 0 {
-                                audit.modified_placeholders += 1;
-                            }
-                        } else if on_disk == 0 {
-                            audit.dehydrated_files += 1;
-                        } else {
-                            audit.partial_files += 1;
-                            if modified > 0 {
-                                audit.partial_modified_files.push(rel);
-                            }
-                        }
-                    }
-                    None => {
-                        audit.plain_local_files += 1;
-                        audit.hydrated_files += 1;
-                        audit.hydrated_bytes = audit.hydrated_bytes.saturating_add(file_len);
-                    }
-                }
-            }
-        }
-        audit
+        let sync_roots = list_sync_roots().unwrap_or_default();
+        audit_folder_with_sync_roots(root, &sync_roots)
     }
 
     /// Unregisters a foreign Cloud Files sync root at `root` (e.g. Microsoft OneDrive) and
@@ -372,7 +599,8 @@ mod win {
         if !root.is_dir() {
             return Err(Error::System(format!("folder does not exist: {}", root.display())));
         }
-        let pre_audit = audit_folder(root);
+        let sync_root = sync_root_at(root);
+        let (pre_audit, plan) = walk_and_plan(root, sync_root, true, &mut WinInspector);
         if pre_audit.has_hard_blockers() {
             return Err(Error::System(format!(
                 "refusing in-place takeover: {} partially hydrated file(s) have unsynced local edits",
@@ -383,7 +611,7 @@ mod win {
         let mut report = TakeoverReport {
             root: root.to_owned(),
             unregistered_sync_root_id: None,
-            pre_audit: pre_audit.clone(),
+            pre_audit,
             ..TakeoverReport::default()
         };
 
@@ -415,9 +643,9 @@ mod win {
             }
         }
 
-        // 2. Scrub any surviving foreign placeholder reparse points bottom-up so
-        //    BetterDrive's `reconcile()` never sees a foreign `FileIdentity` blob.
-        scrub_foreign_placeholders(root, &mut report);
+        // 2. Scrub any surviving foreign placeholder reparse points bottom-up using the
+        //    actions collected during the single walk above, without re-traversing disk.
+        apply_scrub_plan(root, plan, &mut report, &mut WinApplier);
 
         if !report.locked_foreign_placeholders.is_empty() && !opts.ignore_locked {
             return Err(Error::System(format!(
@@ -428,103 +656,6 @@ mod win {
         Ok(report)
     }
 
-    fn scrub_foreign_placeholders(root: &Path, report: &mut TakeoverReport) {
-        // Collect directories top-down, scrub files immediately, then revert/remove
-        // directories bottom-up so children are always clean before their parent dir.
-        let mut dirs_to_visit = vec![(root.to_owned(), 0usize)];
-        let mut dirs_postorder: Vec<(PathBuf, bool)> = Vec::new();
-
-        while let Some((dir, depth)) = dirs_to_visit.pop() {
-            if depth > 64 {
-                continue;
-            }
-            let Ok(entries) = std::fs::read_dir(&dir) else {
-                continue;
-            };
-            for entry in entries.flatten() {
-                let path = entry.path();
-                let Ok(meta) = std::fs::symlink_metadata(&path) else {
-                    continue;
-                };
-                let name = entry.file_name().to_string_lossy().into_owned();
-                if depth == 0 && is_personal_vault_name(&name) {
-                    continue;
-                }
-                if meta.file_type().is_symlink() {
-                    continue;
-                }
-                let attrs = meta.file_attributes();
-
-                if meta.is_dir() {
-                    let info = placeholder_info(&path);
-                    let is_placeholder = info.is_some();
-                    if !is_placeholder && (attrs & FILE_ATTRIBUTE_REPARSE_POINT != 0) {
-                        continue;
-                    }
-                    let unpopulated = is_placeholder && is_dir_unpopulated(&path, attrs);
-                    if !unpopulated {
-                        dirs_to_visit.push((path.clone(), depth + 1));
-                    }
-                    if is_placeholder {
-                        dirs_postorder.push((path, unpopulated));
-                    }
-                    continue;
-                }
-
-                if !meta.is_file() {
-                    continue;
-                }
-                let Some(info) = placeholder_info(&path) else {
-                    // Already a plain NTFS file!
-                    continue;
-                };
-                let file_len = meta.len();
-                let on_disk = info.on_disk_data_size().max(0) as u64;
-                let modified = info.modified_data_size().max(0) as u64;
-                let dehydrated = (attrs & FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS != 0) || on_disk < file_len;
-
-                if dehydrated && modified == 0 && file_len > 0 {
-                    // Purely cloud-only (or partial cache) stub with zero unsynced edits:
-                    // delete the dead OneDrive stub so BetterDrive recreates a clean placeholder.
-                    let mut ro = WritableFileGuard::acquire(&path);
-                    match std::fs::remove_file(&path) {
-                        Ok(()) => {
-                            ro.disarm();
-                            report.removed_dehydrated_stubs += 1;
-                        }
-                        Err(_) => report.locked_foreign_placeholders.push(path),
-                    }
-                } else {
-                    // Hydrated (or modified) file: revert placeholder metadata in-place,
-                    // keeping 100% of the file bytes untouched on disk.
-                    match revert_placeholder_path(&path, false) {
-                        Ok(()) => report.reverted_placeholders += 1,
-                        Err(_) => report.locked_foreign_placeholders.push(path),
-                    }
-                }
-            }
-        }
-
-        // Process placeholder directories bottom-up.
-        for (dir, was_unpopulated) in dirs_postorder.into_iter().rev() {
-            if was_unpopulated && std::fs::remove_dir(&dir).is_ok() {
-                report.removed_empty_cloud_dirs += 1;
-                continue;
-            }
-            if placeholder_info(&dir).is_some() {
-                match revert_placeholder_path(&dir, true) {
-                    Ok(()) => report.reverted_placeholders += 1,
-                    Err(_) => report.locked_foreign_placeholders.push(dir),
-                }
-            }
-        }
-
-        // Finally, revert the root directory itself if it still carries placeholder metadata.
-        if placeholder_info(root).is_some() && revert_placeholder_path(root, true).is_ok() {
-            report.reverted_placeholders += 1;
-        }
-    }
-
     /// Scrubs any surviving placeholder reparse points under `root` (e.g. after unregistering
     /// BetterDrive during a rollback to OneDrive so OneDrive sees plain NTFS files).
     pub fn scrub_remaining_placeholders(root: &Path) -> TakeoverReport {
@@ -533,7 +664,8 @@ mod win {
             ..TakeoverReport::default()
         };
         if root.is_dir() {
-            scrub_foreign_placeholders(root, &mut report);
+            let (_, plan) = walk_and_plan(root, None, true, &mut WinInspector);
+            apply_scrub_plan(root, plan, &mut report, &mut WinApplier);
         }
         report
     }
@@ -625,14 +757,148 @@ mod win {
 
 #[cfg(windows)]
 pub use win::{
-    audit_folder, convert_for_test, is_dir_unpopulated_path, is_fully_hydrated_on_disk, is_placeholder,
-    list_sync_roots, pin_state_of, prepare_in_place_takeover, restore_pin_states, scrub_remaining_placeholders,
-    sync_root_at,
+    audit_folder, audit_folder_with_sync_roots, convert_for_test, is_dir_unpopulated_path, is_fully_hydrated_on_disk,
+    is_placeholder, list_sync_roots, pin_state_of, prepare_in_place_takeover, restore_pin_states,
+    scrub_remaining_placeholders, sync_root_at,
 };
 
 #[cfg(test)]
 mod tests {
+    use super::planner::{
+        apply_scrub_plan, walk_and_plan, EntryAttrs, FilePlaceholderMeta, ScrubApplier, TreeInspector,
+    };
     use super::*;
+    use std::collections::{HashMap, HashSet};
+
+    struct MockNode {
+        attrs: EntryAttrs,
+        children: Vec<(String, PathBuf)>,
+        dir_placeholder: Option<(bool, bool)>,
+        file_placeholder: Option<FilePlaceholderMeta>,
+    }
+
+    struct MockTree {
+        nodes: HashMap<PathBuf, MockNode>,
+        attr_visits: HashMap<PathBuf, usize>,
+        dir_inspect_visits: HashMap<PathBuf, usize>,
+        file_inspect_visits: HashMap<PathBuf, usize>,
+    }
+
+    impl MockTree {
+        fn new() -> Self {
+            Self {
+                nodes: HashMap::new(),
+                attr_visits: HashMap::new(),
+                dir_inspect_visits: HashMap::new(),
+                file_inspect_visits: HashMap::new(),
+            }
+        }
+
+        fn add_dir(&mut self, path: &Path, is_placeholder: bool, is_unpopulated: bool, children: Vec<(&str, PathBuf)>) {
+            self.nodes.insert(
+                path.to_path_buf(),
+                MockNode {
+                    attrs: EntryAttrs {
+                        is_dir: true,
+                        ..EntryAttrs::default()
+                    },
+                    children: children.into_iter().map(|(n, p)| (n.to_owned(), p)).collect(),
+                    dir_placeholder: Some((is_placeholder, is_unpopulated)),
+                    file_placeholder: None,
+                },
+            );
+        }
+
+        fn add_file(&mut self, path: &Path, len: u64, is_pinned: bool, placeholder: Option<FilePlaceholderMeta>) {
+            self.nodes.insert(
+                path.to_path_buf(),
+                MockNode {
+                    attrs: EntryAttrs {
+                        is_file: true,
+                        is_pinned,
+                        file_len: len,
+                        ..EntryAttrs::default()
+                    },
+                    children: Vec::new(),
+                    dir_placeholder: None,
+                    file_placeholder: placeholder,
+                },
+            );
+        }
+    }
+
+    impl TreeInspector for MockTree {
+        fn entry_attrs(&mut self, path: &Path) -> Option<EntryAttrs> {
+            *self.attr_visits.entry(path.to_path_buf()).or_default() += 1;
+            self.nodes.get(path).map(|n| n.attrs)
+        }
+
+        fn read_dir(&mut self, dir: &Path) -> std::io::Result<Vec<(String, PathBuf)>> {
+            self.nodes
+                .get(dir)
+                .map(|n| n.children.clone())
+                .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "missing dir"))
+        }
+
+        fn inspect_dir(&mut self, path: &Path, _raw_attrs: u32) -> (bool, bool) {
+            *self.dir_inspect_visits.entry(path.to_path_buf()).or_default() += 1;
+            self.nodes
+                .get(path)
+                .and_then(|n| n.dir_placeholder)
+                .unwrap_or((false, false))
+        }
+
+        fn inspect_file(&mut self, path: &Path, _raw_attrs: u32) -> Option<FilePlaceholderMeta> {
+            *self.file_inspect_visits.entry(path.to_path_buf()).or_default() += 1;
+            self.nodes.get(path).and_then(|n| n.file_placeholder)
+        }
+    }
+
+    struct MockApplier {
+        placeholder_dirs: HashSet<PathBuf>,
+        locked: HashSet<PathBuf>,
+        ops: Vec<(String, PathBuf)>,
+    }
+
+    impl ScrubApplier for MockApplier {
+        fn remove_stub(&mut self, path: &Path) -> Result<(), ()> {
+            if self.locked.contains(path) {
+                return Err(());
+            }
+            self.ops.push(("remove_stub".into(), path.to_path_buf()));
+            Ok(())
+        }
+
+        fn revert_file(&mut self, path: &Path) -> Result<(), ()> {
+            if self.locked.contains(path) {
+                return Err(());
+            }
+            self.ops.push(("revert_file".into(), path.to_path_buf()));
+            Ok(())
+        }
+
+        fn remove_empty_dir(&mut self, path: &Path) -> Result<(), ()> {
+            if self.locked.contains(path) {
+                return Err(());
+            }
+            self.placeholder_dirs.remove(path);
+            self.ops.push(("remove_empty_dir".into(), path.to_path_buf()));
+            Ok(())
+        }
+
+        fn is_dir_placeholder(&mut self, path: &Path) -> bool {
+            self.placeholder_dirs.contains(path)
+        }
+
+        fn revert_dir(&mut self, path: &Path) -> Result<(), ()> {
+            if self.locked.contains(path) {
+                return Err(());
+            }
+            self.placeholder_dirs.remove(path);
+            self.ops.push(("revert_dir".into(), path.to_path_buf()));
+            Ok(())
+        }
+    }
 
     #[test]
     fn splits_winrt_sync_root_id_cleanly() {
@@ -671,5 +937,161 @@ mod tests {
             Path::new("C:/Users/Alice/OneDrive"),
             Path::new("C:/Users/Alice/BetterDrive")
         ));
+    }
+
+    #[test]
+    fn single_pass_takeover_visits_each_entry_once_and_scrubs_bottom_up() {
+        let root = PathBuf::from("/od");
+        let docs = root.join("Docs");
+        let nested = docs.join("Nested");
+        let cloud_dir = root.join("CloudOnlyDir");
+        let hydrated = docs.join("report.docx");
+        let dehydrated = nested.join("archive.zip");
+        let plain = root.join("local.txt");
+        let vault = root.join("Personal Vault");
+
+        let mut tree = MockTree::new();
+        tree.add_dir(
+            &root,
+            true,
+            false,
+            vec![
+                ("Docs", docs.clone()),
+                ("CloudOnlyDir", cloud_dir.clone()),
+                ("local.txt", plain.clone()),
+                ("Personal Vault", vault.clone()),
+            ],
+        );
+        tree.add_dir(
+            &docs,
+            true,
+            false,
+            vec![("report.docx", hydrated.clone()), ("Nested", nested.clone())],
+        );
+        tree.add_dir(&nested, true, false, vec![("archive.zip", dehydrated.clone())]);
+        tree.add_dir(&cloud_dir, true, true, vec![]);
+        tree.add_dir(&vault, true, false, vec![]);
+
+        tree.add_file(
+            &hydrated,
+            1_024,
+            true,
+            Some(FilePlaceholderMeta {
+                on_disk: 1_024,
+                modified: 0,
+                is_in_sync: true,
+                dehydrated_flag: false,
+            }),
+        );
+        tree.add_file(
+            &dehydrated,
+            8_192,
+            false,
+            Some(FilePlaceholderMeta {
+                on_disk: 0,
+                modified: 0,
+                is_in_sync: true,
+                dehydrated_flag: true,
+            }),
+        );
+        tree.add_file(&plain, 512, false, None);
+
+        let (audit, plan) = walk_and_plan(&root, None, true, &mut tree);
+
+        // Every visited path must be stat'd and inspected at most once.
+        for (path, visits) in &tree.attr_visits {
+            assert_eq!(*visits, 1, "entry_attrs visited {} more than once", path.display());
+        }
+        for (path, visits) in &tree.dir_inspect_visits {
+            assert_eq!(*visits, 1, "inspect_dir opened {} more than once", path.display());
+        }
+        for (path, visits) in &tree.file_inspect_visits {
+            assert_eq!(*visits, 1, "inspect_file opened {} more than once", path.display());
+        }
+
+        assert!(!audit.has_hard_blockers());
+        assert!(audit.personal_vault_present);
+        assert_eq!(audit.hydrated_files, 2);
+        assert_eq!(audit.hydrated_bytes, 1_536);
+        assert_eq!(audit.plain_local_files, 1);
+        assert_eq!(audit.dehydrated_files, 1);
+        assert_eq!(audit.listed_folders, 3); // root, Docs, Nested
+        assert_eq!(audit.unpopulated_folders, 1); // CloudOnlyDir
+        assert_eq!(audit.pinned_relative_paths, vec![PathBuf::from("Docs/report.docx")]);
+
+        let mut applier = MockApplier {
+            placeholder_dirs: HashSet::from([root.clone(), docs.clone(), nested.clone(), cloud_dir.clone()]),
+            locked: HashSet::new(),
+            ops: Vec::new(),
+        };
+        let mut report = TakeoverReport {
+            root: root.clone(),
+            pre_audit: audit,
+            ..TakeoverReport::default()
+        };
+        apply_scrub_plan(&root, plan, &mut report, &mut applier);
+
+        assert_eq!(report.removed_dehydrated_stubs, 1);
+        assert_eq!(report.removed_empty_cloud_dirs, 1);
+        // Reverted: report.docx + Nested + Docs + root = 4
+        assert_eq!(report.reverted_placeholders, 4);
+        assert!(report.locked_foreign_placeholders.is_empty());
+
+        // Bottom-up guarantee: Nested is reverted before Docs, and Docs before root.
+        let pos = |op: &str, p: &Path| {
+            applier
+                .ops
+                .iter()
+                .position(|(k, path)| k == op && path == p)
+                .unwrap_or_else(|| panic!("missing op {op} for {}", p.display()))
+        };
+        assert!(pos("revert_dir", &nested) < pos("revert_dir", &docs));
+        assert!(pos("revert_dir", &docs) < pos("revert_dir", &root));
+    }
+
+    #[test]
+    fn single_pass_takeover_detects_hard_blocker_before_any_mutation() {
+        let root = PathBuf::from("/od");
+        let partial_dirty = root.join("draft.docx");
+        let stub = root.join("cloud.pdf");
+
+        let mut tree = MockTree::new();
+        tree.add_dir(
+            &root,
+            true,
+            false,
+            vec![
+                ("draft.docx", partial_dirty.clone()),
+                ("cloud.pdf", stub.clone()),
+            ],
+        );
+        tree.add_file(
+            &partial_dirty,
+            4_096,
+            false,
+            Some(FilePlaceholderMeta {
+                on_disk: 1_024,
+                modified: 512,
+                is_in_sync: false,
+                dehydrated_flag: false,
+            }),
+        );
+        tree.add_file(
+            &stub,
+            2_048,
+            false,
+            Some(FilePlaceholderMeta {
+                on_disk: 0,
+                modified: 0,
+                is_in_sync: true,
+                dehydrated_flag: true,
+            }),
+        );
+
+        let (audit, _plan) = walk_and_plan(&root, None, true, &mut tree);
+        assert!(audit.has_hard_blockers());
+        assert_eq!(audit.partial_files, 1);
+        assert_eq!(audit.partial_modified_files, vec![PathBuf::from("draft.docx")]);
+        // Because `walk_and_plan` is strictly read-only, no applier runs when `has_hard_blockers()` is true.
     }
 }

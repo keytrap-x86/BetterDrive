@@ -35,7 +35,9 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 use winreg::enums::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_SET_VALUE, KEY_WRITE};
 use winreg::RegKey;
 
-use crate::host::{DetectedDrive, DetectedDriveKind, MigrationReport, OneDriveFound, ProfileFolder};
+use crate::host::{
+    DetectedDrive, DetectedDriveKind, MigrationReport, OneDriveDiscovery, OneDriveFound, ProfileFolder,
+};
 
 const ONEDRIVE_KEY: &str = r"Software\Microsoft\OneDrive";
 const POLICY_KEY: &str = r"SOFTWARE\Policies\Microsoft\OneDrive";
@@ -198,8 +200,9 @@ fn exe() -> Option<PathBuf> {
     candidates.into_iter().find(|path| path.is_file())
 }
 
-/// PIDs of processes in the current Windows session matching any name in `names`.
-fn session_pids(names: &[&str]) -> Vec<u32> {
+/// Processes in the current Windows session matching any name in `names`,
+/// returning `(pid, exe_name)` pairs from a single `CreateToolhelp32Snapshot` scan.
+fn session_processes(names: &[&str]) -> Vec<(u32, String)> {
     // SAFETY: the snapshot handle is checked and closed; the entry is sized as the API asks.
     unsafe {
         let mut my_session = 0u32;
@@ -210,7 +213,7 @@ fn session_pids(names: &[&str]) -> Vec<u32> {
         }
         let mut entry: PROCESSENTRY32W = std::mem::zeroed();
         entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
-        let mut pids = Vec::new();
+        let mut matched = Vec::new();
         let mut more = Process32FirstW(snapshot, &mut entry) != 0;
         while more {
             let len = entry.szExeFile.iter().position(|&c| c == 0).unwrap_or(0);
@@ -221,18 +224,50 @@ fn session_pids(names: &[&str]) -> Vec<u32> {
                     || (ProcessIdToSessionId(entry.th32ProcessID, &mut proc_session) != 0
                         && proc_session == my_session);
                 if same_session {
-                    pids.push(entry.th32ProcessID);
+                    matched.push((entry.th32ProcessID, name));
                 }
             }
             more = Process32NextW(snapshot, &mut entry) != 0;
         }
         CloseHandle(snapshot);
-        pids
+        matched
     }
+}
+
+/// PIDs of processes in the current Windows session matching any name in `names`.
+fn session_pids(names: &[&str]) -> Vec<u32> {
+    session_processes(names).into_iter().map(|(pid, _)| pid).collect()
 }
 
 fn running() -> bool {
     !session_pids(SYNC_PROCS).is_empty()
+}
+
+/// Detects whether OneDrive sync processes are running and (when `include_office` is true)
+/// which desktop Office apps are open, using a single `CreateToolhelp32Snapshot` scan.
+fn detect_running_processes(include_office: bool) -> (bool, Vec<String>) {
+    if !include_office {
+        return (running(), Vec::new());
+    }
+    let mut wanted = Vec::with_capacity(SYNC_PROCS.len() + OFFICE_PROCS.len());
+    wanted.extend_from_slice(SYNC_PROCS);
+    wanted.extend_from_slice(OFFICE_PROCS);
+    let matched = session_processes(&wanted);
+    let is_running = matched
+        .iter()
+        .any(|(_, exe)| SYNC_PROCS.iter().any(|p| exe.eq_ignore_ascii_case(p)));
+    let office_apps = OFFICE_PROCS
+        .iter()
+        .filter(|&&proc_name| matched.iter().any(|(_, exe)| exe.eq_ignore_ascii_case(proc_name)))
+        .map(|name| match *name {
+            "WINWORD.EXE" => "Microsoft Word".to_owned(),
+            "EXCEL.EXE" => "Microsoft Excel".to_owned(),
+            "POWERPNT.EXE" => "Microsoft PowerPoint".to_owned(),
+            "OUTLOOK.EXE" => "Microsoft Outlook".to_owned(),
+            other => other.to_owned(),
+        })
+        .collect();
+    (is_running, office_apps)
 }
 
 fn terminate_pids(pids: &[u32]) {
@@ -601,7 +636,10 @@ fn sync_engine_mount_info() -> Vec<(PathBuf, Option<String>, Option<String>)> {
 
 /// Discovers synced SharePoint document libraries from `Accounts\Business*\ScopeIdToMountPointPathCache`
 /// and `SyncEngines\Providers\OneDrive\*` (`LibraryType == teamsite`).
-fn discover_sharepoint_libraries(accounts: &[RawOneDriveAccount]) -> Vec<(PathBuf, Option<String>, Option<String>)> {
+fn discover_sharepoint_libraries(
+    accounts: &[RawOneDriveAccount],
+    sync_mounts: &[(PathBuf, Option<String>, Option<String>)],
+) -> Vec<(PathBuf, Option<String>, Option<String>)> {
     let hkcu = RegKey::predef(HKEY_CURRENT_USER);
     let mut libs: Vec<(PathBuf, Option<String>, Option<String>)> = Vec::new();
     let already_known = |p: &Path, libs: &[(PathBuf, Option<String>, Option<String>)]| {
@@ -625,34 +663,20 @@ fn discover_sharepoint_libraries(accounts: &[RawOneDriveAccount]) -> Vec<(PathBu
         }
     }
 
-    for (mp, url, lib_type) in sync_engine_mount_info() {
+    for (mp, url, lib_type) in sync_mounts {
         if !mp.is_dir() {
             continue;
         }
-        if let Some(existing) = libs.iter_mut().find(|(p, _, _)| same_path(p, &mp)) {
+        if let Some(existing) = libs.iter_mut().find(|(p, _, _)| same_path(p, mp)) {
             if existing.2.is_none() {
-                existing.2 = url;
+                existing.2 = url.clone();
             }
-        } else if lib_type.as_deref().is_some_and(|t| t.eq_ignore_ascii_case("teamsite")) && !already_known(&mp, &libs) {
+        } else if lib_type.as_deref().is_some_and(|t| t.eq_ignore_ascii_case("teamsite")) && !already_known(mp, &libs) {
             let email = accounts.iter().find(|a| a.is_business).and_then(|a| a.email.clone());
-            libs.push((mp, email, url));
+            libs.push((mp.clone(), email, url.clone()));
         }
     }
     libs
-}
-
-fn running_office_apps() -> Vec<String> {
-    OFFICE_PROCS
-        .iter()
-        .filter(|proc_name| !session_pids(&[proc_name]).is_empty())
-        .map(|name| match *name {
-            "WINWORD.EXE" => "Microsoft Word".to_owned(),
-            "EXCEL.EXE" => "Microsoft Excel".to_owned(),
-            "POWERPNT.EXE" => "Microsoft PowerPoint".to_owned(),
-            "OUTLOOK.EXE" => "Microsoft Outlook".to_owned(),
-            other => other.to_owned(),
-        })
-        .collect()
 }
 
 fn detect_gpo_policies() -> Vec<String> {
@@ -685,8 +709,9 @@ fn build_detected_drive(
     folder: PathBuf,
     open_office_apps: &[String],
     gpo_policies: &[String],
+    sync_roots: &[bd_cloudfiles::takeover::SyncRootRecord],
 ) -> DetectedDrive {
-    let audit = bd_cloudfiles::takeover::audit_folder(&folder);
+    let audit = bd_cloudfiles::takeover::audit_folder_with_sync_roots(&folder, sync_roots);
     let mut warnings = Vec::new();
     if audit.personal_vault_present {
         warnings.push(rust_i18n::t!("wizard.warn_personal_vault").into_owned());
@@ -739,14 +764,28 @@ fn build_detected_drive(
 }
 
 pub fn find() -> Option<OneDriveFound> {
+    find_with_scope(OneDriveDiscovery::WithDriveAudit)
+}
+
+pub fn find_status() -> Option<OneDriveFound> {
+    find_with_scope(OneDriveDiscovery::StatusOnly)
+}
+
+fn find_with_scope(scope: OneDriveDiscovery) -> Option<OneDriveFound> {
     exe()?;
+    let with_audit = scope == OneDriveDiscovery::WithDriveAudit;
     let hkcu = RegKey::predef(HKEY_CURRENT_USER);
     let accounts_raw = onedrive_accounts_raw();
     let sync_mounts = sync_engine_mount_info();
-    let open_office_apps = running_office_apps();
-    let gpo_policies = detect_gpo_policies();
+    let (is_running, open_office_apps) = detect_running_processes(with_audit);
+    let gpo_policies = if with_audit { detect_gpo_policies() } else { Vec::new() };
+    let sync_roots = if with_audit {
+        bd_cloudfiles::takeover::list_sync_roots().unwrap_or_default()
+    } else {
+        Vec::new()
+    };
     let mut found = OneDriveFound {
-        running: running(),
+        running: is_running,
         autostart: run_command().is_some() || has_enabled_startup_task(),
         open_office_apps: open_office_apps.clone(),
         gpo_policies: gpo_policies.clone(),
@@ -763,51 +802,57 @@ pub fn find() -> Option<OneDriveFound> {
             found.folders.push(acc.folder.clone());
         }
         roots.push((acc.email.clone(), acc.folder.clone()));
-        let se_url = sync_mounts
-            .iter()
-            .find(|(mp, _, _)| same_path(mp, &acc.folder))
-            .and_then(|(_, url, _)| url.clone());
-        let label = acc
-            .folder
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .or_else(|| acc.display_name.clone())
-            .unwrap_or_else(|| acc.key_name.clone());
-        found.drives.push(build_detected_drive(
-            if acc.is_business {
-                DetectedDriveKind::Business
-            } else {
-                DetectedDriveKind::Personal
-            },
-            label,
-            acc.email.clone(),
-            acc.tenant_id.clone(),
-            acc.cid.clone(),
-            se_url.or_else(|| acc.web_url.clone()),
-            acc.folder.clone(),
-            &open_office_apps,
-            &gpo_policies,
-        ));
+        if with_audit {
+            let se_url = sync_mounts
+                .iter()
+                .find(|(mp, _, _)| same_path(mp, &acc.folder))
+                .and_then(|(_, url, _)| url.clone());
+            let label = acc
+                .folder
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .or_else(|| acc.display_name.clone())
+                .unwrap_or_else(|| acc.key_name.clone());
+            found.drives.push(build_detected_drive(
+                if acc.is_business {
+                    DetectedDriveKind::Business
+                } else {
+                    DetectedDriveKind::Personal
+                },
+                label,
+                acc.email.clone(),
+                acc.tenant_id.clone(),
+                acc.cid.clone(),
+                se_url.or_else(|| acc.web_url.clone()),
+                acc.folder.clone(),
+                &open_office_apps,
+                &gpo_policies,
+                &sync_roots,
+            ));
+        }
     }
-    for (lib_folder, email, url) in discover_sharepoint_libraries(&accounts_raw) {
+    for (lib_folder, email, url) in discover_sharepoint_libraries(&accounts_raw, &sync_mounts) {
         if !found.folders.iter().any(|f| same_path(f, &lib_folder)) {
             found.folders.push(lib_folder.clone());
         }
-        let label = lib_folder
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "SharePoint".to_owned());
-        found.drives.push(build_detected_drive(
-            DetectedDriveKind::SharePointLibrary,
-            label,
-            email,
-            None,
-            None,
-            url,
-            lib_folder,
-            &open_office_apps,
-            &gpo_policies,
-        ));
+        if with_audit {
+            let label = lib_folder
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "SharePoint".to_owned());
+            found.drives.push(build_detected_drive(
+                DetectedDriveKind::SharePointLibrary,
+                label,
+                email,
+                None,
+                None,
+                url,
+                lib_folder,
+                &open_office_apps,
+                &gpo_policies,
+                &sync_roots,
+            ));
+        }
     }
     let shell = hkcu.open_subkey_with_flags(SHELL_FOLDERS_KEY, KEY_READ).ok();
     for kf in KNOWN_FOLDERS {
@@ -1458,7 +1503,7 @@ pub fn migrate_profile_folders(
     if !target_root.is_dir() {
         return Err(rust_i18n::t!("error.folder_unavailable").into_owned());
     }
-    let Some(found) = find() else {
+    let Some(found) = find_status() else {
         return Ok(MigrationReport::default());
     };
     // Sanity guard: never migrate into an existing OneDrive folder.

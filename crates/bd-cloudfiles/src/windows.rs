@@ -639,6 +639,29 @@ pub(crate) fn placeholder_info(path: &Path) -> Option<PlaceholderInfo> {
     }
 }
 
+/// Inspects a directory using a single Win32 handle to determine both whether it carries
+/// Cloud Files placeholder metadata and whether it is unpopulated (`FILE_ATTRIBUTE_RECALL_ON_OPEN`
+/// or `CF_PLACEHOLDER_STATE_PARTIAL`).
+pub(crate) fn inspect_dir_placeholder(path: &Path, attrs: u32) -> (bool, bool) {
+    let recall_on_open = attrs & FILE_ATTRIBUTE_RECALL_ON_OPEN != 0;
+    let Some(placeholder) = open_attr_placeholder(path, false)
+        .ok()
+        .or_else(|| Placeholder::open(path).ok())
+    else {
+        return (false, recall_on_open);
+    };
+    let is_placeholder = match placeholder.fixed_size_info(512) {
+        Ok(info) => info.is_some(),
+        Err(_) => placeholder.info().ok().flatten().is_some(),
+    };
+    let is_unpopulated = if recall_on_open {
+        true
+    } else {
+        matches!(placeholder.state(), Ok(Some(st)) if st.partial())
+    };
+    (is_placeholder, is_unpopulated)
+}
+
 /// The mark of a placeholder, or `None` for anything that is not one of ours.
 fn mark_at(path: &Path) -> Option<Vec<u8>> {
     let info = placeholder_info(path)?;

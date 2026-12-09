@@ -8,7 +8,7 @@ use std::process::{Command, Stdio};
 
 use serde::{Deserialize, Serialize};
 
-use crate::host::{DetectedDrive, DetectedDriveKind, OneDriveFound};
+use crate::host::{DetectedDrive, DetectedDriveKind, OneDriveDiscovery, OneDriveFound};
 
 /// What was changed, kept to put it back.
 const UNDO_FILE: &str = "onedrive-stopped.json";
@@ -101,11 +101,39 @@ fn is_active(unit: &str) -> bool {
     systemctl(&["is-active", unit]).is_some_and(|(_, state)| state == "active")
 }
 
-fn is_enabled(unit: &str) -> bool {
-    systemctl(&["is-enabled", unit]).is_some_and(|(_, state)| state == "enabled")
+/// Parses batched `systemctl --user show --property=Id,UnitFileState,ActiveState` output
+/// into `(unit_name, enabled, active)` tuples for units that are enabled or active.
+fn parse_systemctl_show(output: &str) -> Vec<(String, bool, bool)> {
+    let mut found = Vec::new();
+    for block in output.split("\n\n") {
+        let mut id = "";
+        let mut unit_file_state = "";
+        let mut active_state = "";
+        for line in block.lines() {
+            let Some((key, value)) = line.split_once('=') else {
+                continue;
+            };
+            match key.trim() {
+                "Id" => id = value.trim(),
+                "UnitFileState" => unit_file_state = value.trim(),
+                "ActiveState" => active_state = value.trim(),
+                _ => {}
+            }
+        }
+        if id.is_empty() {
+            continue;
+        }
+        let enabled = unit_file_state == "enabled";
+        let active = active_state == "active";
+        if enabled || active {
+            found.push((id.to_owned(), enabled, active));
+        }
+    }
+    found
 }
 
 /// All matching user systemd units for the Linux `onedrive` client that are enabled or active.
+/// Queries all candidate units in a single `systemctl --user show` invocation.
 fn units() -> Vec<(String, bool, bool)> {
     let mut candidates = vec!["onedrive.service".to_owned()];
     if let Ok(user) = std::env::var("USER") {
@@ -117,14 +145,17 @@ fn units() -> Vec<(String, bool, bool)> {
             candidates.push(format!("onedrive@{user}.service"));
         }
     }
-    let mut found = Vec::new();
-    for candidate in candidates {
-        let (enabled, active) = (is_enabled(&candidate), is_active(&candidate));
-        if enabled || active {
-            found.push((candidate, enabled, active));
-        }
+    let mut args = vec!["show", "--property=Id,UnitFileState,ActiveState"];
+    for candidate in &candidates {
+        args.push(candidate.as_str());
     }
-    found
+    let Some((ok, stdout)) = systemctl(&args) else {
+        return Vec::new();
+    };
+    if !ok || stdout.is_empty() {
+        return Vec::new();
+    }
+    parse_systemctl_show(&stdout)
 }
 
 fn onedrive_process_running() -> bool {
@@ -204,43 +235,50 @@ fn system_onedrive_unit() -> Option<String> {
 }
 
 pub fn find() -> Option<OneDriveFound> {
-    let home = dirs::home_dir()?;
-    let config_file = dirs::config_dir()?.join("onedrive/config");
-    let text = std::fs::read_to_string(&config_file).ok();
-    let services = units();
-    let autostart_files = find_autostart_files();
-    let sys_unit = system_onedrive_unit();
-    let proc_running = onedrive_process_running();
-    if !installed() && text.is_none() && services.is_empty() && autostart_files.is_empty() && sys_unit.is_none() && !proc_running {
-        return None;
-    }
-    let config = parse_config(text.as_deref().unwrap_or(""));
-    let folder = expand(config.sync_dir.as_deref().unwrap_or("~/OneDrive"), &home);
+    find_with_scope(OneDriveDiscovery::WithDriveAudit)
+}
+
+pub fn find_status() -> Option<OneDriveFound> {
+    find_with_scope(OneDriveDiscovery::StatusOnly)
+}
+
+fn build_found(
+    home: &Path,
+    config: ClientConfig,
+    services: &[(String, bool, bool)],
+    autostart_files: &[PathBuf],
+    sys_unit: Option<&str>,
+    proc_running: bool,
+    scope: OneDriveDiscovery,
+) -> OneDriveFound {
+    let folder = expand(config.sync_dir.as_deref().unwrap_or("~/OneDrive"), home);
     let mut drives = Vec::new();
     let mut folders = Vec::new();
     if folder.is_dir() {
-        let (files, bytes) = crate::host::dir_disk_usage(&folder);
-        let label = folder
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "OneDrive".to_owned());
-        let mut warnings = Vec::new();
-        if let Some(unit) = &sys_unit {
-            warnings.push(rust_i18n::t!("wizard.warn_linux_system_service", unit = unit).into_owned());
+        if scope == OneDriveDiscovery::WithDriveAudit {
+            let (files, bytes) = crate::host::dir_disk_usage(&folder);
+            let label = folder
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "OneDrive".to_owned());
+            let mut warnings = Vec::new();
+            if let Some(unit) = sys_unit {
+                warnings.push(rust_i18n::t!("wizard.warn_linux_system_service", unit = unit).into_owned());
+            }
+            drives.push(DetectedDrive {
+                kind: Some(DetectedDriveKind::Personal),
+                label,
+                folder: folder.clone(),
+                hydrated_files: files,
+                hydrated_bytes: bytes,
+                can_take_over_in_place: sys_unit.is_none(),
+                warnings,
+                ..DetectedDrive::default()
+            });
         }
-        drives.push(DetectedDrive {
-            kind: Some(DetectedDriveKind::Personal),
-            label,
-            folder: folder.clone(),
-            hydrated_files: files,
-            hydrated_bytes: bytes,
-            can_take_over_in_place: sys_unit.is_none(),
-            warnings,
-            ..DetectedDrive::default()
-        });
         folders.push(folder);
     }
-    Some(OneDriveFound {
+    OneDriveFound {
         running: services.iter().any(|(_, _, active)| *active) || sys_unit.is_some() || proc_running,
         autostart: services.iter().any(|(_, enabled, _)| *enabled) || !autostart_files.is_empty(),
         accounts: Vec::new(),
@@ -253,7 +291,36 @@ pub fn find() -> Option<OneDriveFound> {
         download_limit_kbps: config.rate_limit.saturating_add(1023) / 1024,
         upload_limit_kbps: config.rate_limit.saturating_add(1023) / 1024,
         exclude: config.exclude,
-    })
+    }
+}
+
+fn find_with_scope(scope: OneDriveDiscovery) -> Option<OneDriveFound> {
+    let home = dirs::home_dir()?;
+    let config_file = dirs::config_dir()?.join("onedrive/config");
+    let text = std::fs::read_to_string(&config_file).ok();
+    let services = units();
+    let autostart_files = find_autostart_files();
+    let sys_unit = system_onedrive_unit();
+    let proc_running = onedrive_process_running();
+    if !installed()
+        && text.is_none()
+        && services.is_empty()
+        && autostart_files.is_empty()
+        && sys_unit.is_none()
+        && !proc_running
+    {
+        return None;
+    }
+    let config = parse_config(text.as_deref().unwrap_or(""));
+    Some(build_found(
+        &home,
+        config,
+        &services,
+        &autostart_files,
+        sys_unit.as_deref(),
+        proc_running,
+        scope,
+    ))
 }
 
 pub fn stopped(data_dir: &Path) -> bool {
@@ -384,5 +451,62 @@ mod tests {
         let home = Path::new("/home/sam");
         assert_eq!(expand("~/Cloud", home), Path::new("/home/sam/Cloud"));
         assert_eq!(expand("/srv/drive", home), Path::new("/srv/drive"));
+    }
+
+    #[test]
+    fn batched_systemctl_show_output_is_parsed() {
+        let output = "\
+Id=onedrive.service
+ActiveState=inactive
+UnitFileState=disabled
+
+Id=onedrive@sam.service
+ActiveState=active
+UnitFileState=enabled
+";
+        assert_eq!(
+            parse_systemctl_show(output),
+            vec![("onedrive@sam.service".to_owned(), true, true)]
+        );
+        assert!(parse_systemctl_show("").is_empty());
+    }
+
+    #[test]
+    fn status_only_skips_drive_audit_while_full_audit_counts_files() {
+        let tmp = std::env::temp_dir().join(format!("bd-linux-probe-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let od_dir = tmp.join("OneDrive");
+        let sub = od_dir.join("Docs");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(sub.join("notes.txt"), b"hello world").unwrap();
+
+        let status = build_found(
+            &tmp,
+            ClientConfig::default(),
+            &[("onedrive.service".to_owned(), true, true)],
+            &[],
+            None,
+            false,
+            OneDriveDiscovery::StatusOnly,
+        );
+        assert!(status.running);
+        assert!(status.autostart);
+        assert_eq!(status.folders, vec![od_dir.clone()]);
+        assert!(status.drives.is_empty());
+
+        let full = build_found(
+            &tmp,
+            ClientConfig::default(),
+            &[("onedrive.service".to_owned(), true, true)],
+            &[],
+            None,
+            false,
+            OneDriveDiscovery::WithDriveAudit,
+        );
+        assert_eq!(full.drives.len(), 1);
+        assert_eq!(full.drives[0].hydrated_files, 1);
+        assert_eq!(full.drives[0].hydrated_bytes, 11);
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
