@@ -20,7 +20,8 @@ use cloud_filter::root::{
 use cloud_filter::utility::{FileTime, WriteAt as _};
 
 use crate::acl_win::{
-    clear_all_readonly_state, set_dir_readonly_acl, set_file_readonly, WritableDirGuard, WritableFileGuard,
+    clear_all_readonly_state, is_file_readonly, set_dir_readonly_acl, set_file_readonly, WritableDirGuard,
+    WritableFileGuard,
 };
 use crate::{
     chunks, mark, read_mark, read_mark_locked, read_mark_read_only, read_mark_shared, Entry, Presentation, Refreshed,
@@ -49,7 +50,13 @@ const PIN_COOLDOWN: Duration = Duration::from_secs(30);
 /// Win32 desired access / flags for metadata-only opens that never hydrate data.
 const FILE_READ_ATTRIBUTES: u32 = 0x0000_0080;
 const FILE_WRITE_ATTRIBUTES: u32 = 0x0000_0100;
+const WRITE_DAC: u32 = 0x0004_0000;
 pub(crate) const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+const FILE_ATTRIBUTE_READONLY: u32 = 0x0000_0001;
+const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0000_0010;
+const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+const IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xA000_0003;
+const IO_REPARSE_TAG_SYMLINK: u32 = 0xA000_000C;
 /// Set on a folder whose content Windows has not asked for yet.
 pub(crate) const FILE_ATTRIBUTE_RECALL_ON_OPEN: u32 = 0x0004_0000;
 /// Set on a file the user marked "Always keep on this device".
@@ -524,6 +531,7 @@ fn queue_item_badges(
                         });
                     }
                     if cloud_filter::properties::set_item_properties(&job.path, &props).is_ok() {
+                        ensure_unmodified_in_sync(&job.path);
                         tell_shell_item(job.path);
                     }
                 }
@@ -541,6 +549,26 @@ fn queue_item_badges(
     });
 }
 
+/// Re-asserts `CF_IN_SYNC_STATE_IN_SYNC` on a BetterDrive placeholder when no
+/// local bytes were modified (`modified_data_size() == 0`). Setting `FILE_ATTRIBUTE_READONLY`
+/// or WinRT Explorer Status badges (`StorageProviderItemProperties::SetAsync`) can cause
+/// `cldflt.sys` to clear the in-sync flag, leaving untouched cloud-only files stuck on `🔄`.
+fn ensure_unmodified_in_sync(path: &Path) {
+    if let Some(info) = placeholder_info(path) {
+        if !info.blob().is_empty() && !info.is_in_sync() && info.modified_data_size() == 0 {
+            let _ = with_mark(path, |p| p.mark_in_sync(true, None).map(|_| ()));
+        }
+    }
+}
+
+/// Applies `FILE_ATTRIBUTE_READONLY` on a file and re-asserts `IN_SYNC` if changing
+/// the attribute caused Windows Cloud Files to clear the placeholder's in-sync bit.
+fn set_file_readonly_keep_sync(path: &Path, read_only: bool) {
+    if is_file_readonly(path) != read_only && set_file_readonly(path, read_only) {
+        ensure_unmodified_in_sync(path);
+    }
+}
+
 /// Applies local OS read-only enforcement (`FILE_ATTRIBUTE_READONLY` on files,
 /// managed non-inheriting NTFS Deny-Create ACE on folders) and Explorer Status badges.
 fn apply_item_permissions(path: &Path, entry: &Entry, filter: &Filter) {
@@ -548,7 +576,7 @@ fn apply_item_permissions(path: &Path, entry: &Entry, filter: &Filter) {
     if entry.is_folder {
         let _ = set_dir_readonly_acl(path, entry.read_only);
     } else {
-        let _ = set_file_readonly(path, ro_badge);
+        set_file_readonly_keep_sync(path, ro_badge);
     }
     if entry.shared || ro_badge {
         queue_item_badges(
@@ -626,6 +654,75 @@ pub(crate) fn open_attr_placeholder(path: &Path, write_attrs: bool) -> std::io::
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
         .open(path)
         .map(Placeholder::from)
+}
+
+/// Opens a placeholder with `WRITE_DAC` + attribute access (no `WRITE_DATA`), which
+/// succeeds on `FILE_ATTRIBUTE_READONLY` files owned by the user and satisfies
+/// `CfSetInSyncState`'s documented `WRITE_DATA || WRITE_DAC` requirement without
+/// clearing `FILE_ATTRIBUTE_READONLY` or hydrating the file.
+fn open_dac_placeholder(path: &Path) -> std::io::Result<Placeholder> {
+    std::fs::OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES | WRITE_DAC)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path)
+        .map(Placeholder::from)
+}
+
+/// Checks via `CfGetPlaceholderStateFromAttributeTag` (pure in-memory bit test, zero
+/// file handles) whether a `WIN32_FIND_DATAW` entry is a cloud placeholder marked in-sync.
+fn placeholder_is_cloud_in_sync(attrs: u32, reparse_tag: u32) -> bool {
+    use windows_sys::Win32::Storage::CloudFilters::{
+        CfGetPlaceholderStateFromAttributeTag, CF_PLACEHOLDER_STATE_INVALID, CF_PLACEHOLDER_STATE_IN_SYNC,
+        CF_PLACEHOLDER_STATE_PLACEHOLDER,
+    };
+    // SAFETY: inspects only the caller-supplied attribute and reparse tag integers.
+    let state = unsafe { CfGetPlaceholderStateFromAttributeTag(attrs, reparse_tag) };
+    state != CF_PLACEHOLDER_STATE_INVALID
+        && state & CF_PLACEHOLDER_STATE_PLACEHOLDER != 0
+        && state & CF_PLACEHOLDER_STATE_IN_SYNC != 0
+}
+
+/// Lists direct children of `dir` using `FindFirstFileW`/`FindNextFileW`, returning
+/// `(name, dwFileAttributes, dwReserved0)` with zero per-child metadata syscalls.
+fn find_dir_entries(dir: &Path) -> Option<Vec<(String, u32, u32)>> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::Storage::FileSystem::{FindClose, FindFirstFileW, FindNextFileW, WIN32_FIND_DATAW};
+
+    let mut pattern: Vec<u16> = dir.as_os_str().encode_wide().collect();
+    if !matches!(pattern.last().copied(), Some(b) if b == b'\\' as u16 || b == b'/' as u16) {
+        pattern.push(b'\\' as u16);
+    }
+    pattern.push(b'*' as u16);
+    pattern.push(0);
+
+    let mut data = WIN32_FIND_DATAW::default();
+    // SAFETY: `pattern` is NUL-terminated UTF-16 and `data` is a valid `WIN32_FIND_DATAW`.
+    let handle = unsafe { FindFirstFileW(pattern.as_ptr(), &mut data) };
+    if handle == INVALID_HANDLE_VALUE {
+        return None;
+    }
+    let mut entries = Vec::new();
+    loop {
+        let len = data
+            .cFileName
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(data.cFileName.len());
+        let name = String::from_utf16_lossy(&data.cFileName[..len]);
+        if name != "." && name != ".." {
+            entries.push((name, data.dwFileAttributes, data.dwReserved0));
+        }
+        // SAFETY: `handle` is valid and `data` is writable.
+        if unsafe { FindNextFileW(handle, &mut data) } == 0 {
+            break;
+        }
+    }
+    // SAFETY: closes the valid search handle returned by `FindFirstFileW`.
+    unsafe {
+        FindClose(handle);
+    }
+    Some(entries)
 }
 
 /// Reads a placeholder's metadata without hydrating it or acquiring an oplock.
@@ -746,6 +843,12 @@ where
         Ok(()) => return Ok(()),
         Err(e) => e,
     };
+    let dac = open_dac_placeholder(path)
+        .map_err(|e| e.to_string())
+        .and_then(|mut placeholder| change(&mut placeholder).map_err(|e| e.to_string()));
+    if dac.is_ok() {
+        return Ok(());
+    }
     let attr = open_attr_placeholder(path, true)
         .map_err(|e| e.to_string())
         .and_then(|mut placeholder| change(&mut placeholder).map_err(|e| e.to_string()));
@@ -1056,7 +1159,7 @@ fn update_pinned(path: &Path, entry: &Entry, new_mark: &[u8], filter: &Filter) -
         });
         if res.is_ok() {
             ro_guard.disarm();
-            let _ = set_file_readonly(path, entry.read_only || entry.locked);
+            set_file_readonly_keep_sync(path, entry.read_only || entry.locked);
         }
         res
     });
@@ -1081,8 +1184,12 @@ fn reconcile(dir: &Path, folder_id: &str, filter: &Filter, done: &mut Refreshed)
             let item = item.map_err(system("reading the folder"))?;
             let mut path = item.path();
             // Anything without a mark was put there by someone else: leave it.
-            let Some(found) = mark_at(&path) else { continue };
-            let Some((id, version)) = read_mark(&found) else {
+            let Some(info) = placeholder_info(&path) else { continue };
+            if info.blob().is_empty() {
+                continue;
+            }
+            let found = info.blob();
+            let Some((id, version)) = read_mark(found) else {
                 continue;
             };
             let item_name = item.file_name().to_string_lossy().into_owned();
@@ -1135,16 +1242,16 @@ fn reconcile(dir: &Path, folder_id: &str, filter: &Filter, done: &mut Refreshed)
                 if entry.is_folder {
                     let _ = filter.relocate_dir_swap_bases(&path, &target);
                 } else {
-                    let _ = set_file_readonly(&target, entry.read_only || entry.locked);
+                    set_file_readonly_keep_sync(&target, entry.read_only || entry.locked);
                     let _ = filter.move_swap_base(id, &path, &target, version, None);
                 }
                 done.renamed += 1;
                 dir_changed = true;
                 path = target;
             }
-            let flags_changed = read_mark_shared(&found) != entry.shared
-                || read_mark_read_only(&found) != entry.read_only
-                || read_mark_locked(&found) != entry.locked;
+            let flags_changed = read_mark_shared(found) != entry.shared
+                || read_mark_read_only(found) != entry.read_only
+                || read_mark_locked(found) != entry.locked;
             if entry.is_folder {
                 if flags_changed {
                     let new_mark = mark(entry);
@@ -1225,7 +1332,7 @@ fn reconcile(dir: &Path, folder_id: &str, filter: &Filter, done: &mut Refreshed)
                     Ok(()) => {
                         filter.record_swap_base(&path, &entry.id, &entry.version);
                         let ro_badge = entry.read_only || entry.locked;
-                        let _ = set_file_readonly(&path, ro_badge);
+                        set_file_readonly_keep_sync(&path, ro_badge);
                         if flags_changed {
                             queue_item_badges(
                                 path.clone(),
@@ -1254,7 +1361,7 @@ fn reconcile(dir: &Path, folder_id: &str, filter: &Filter, done: &mut Refreshed)
                         .map(|_| ())
                 });
                 ro_guard.disarm();
-                let _ = set_file_readonly(&path, ro_badge);
+                set_file_readonly_keep_sync(&path, ro_badge);
                 queue_item_badges(
                     path.clone(),
                     entry.shared,
@@ -1268,8 +1375,17 @@ fn reconcile(dir: &Path, folder_id: &str, filter: &Filter, done: &mut Refreshed)
                     filter.record_swap_base(&path, &entry.id, &entry.version);
                 }
                 updated_items.push(path);
-            } else if in_sync(&path) {
+            } else if info.is_in_sync() {
                 filter.record_swap_base(&path, &entry.id, &entry.version);
+            } else if info.modified_data_size() == 0
+                && std::fs::symlink_metadata(&path)
+                    .is_ok_and(|m| m.file_attributes() & FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS != 0)
+            {
+                // Heal cloud-only placeholders whose in-sync bit was cleared by attribute/badge writes.
+                if with_mark(&path, |p| p.mark_in_sync(true, None).map(|_| ())).is_ok() {
+                    filter.record_swap_base(&path, &entry.id, &entry.version);
+                    updated_items.push(path);
+                }
             }
         }
         for entry in wanted.iter().filter(|e| !present.contains(&e.id)) {
@@ -2061,27 +2177,25 @@ impl Filter {
             if !listed(&dir) {
                 continue;
             }
-            let Ok(children) = std::fs::read_dir(&dir) else {
+            let Some(children) = find_dir_entries(&dir) else {
                 continue;
             };
-            for child in children.flatten() {
-                let Ok(ft) = child.file_type() else { continue };
-                if ft.is_symlink() {
+            for (name, attrs, reparse_tag) in children {
+                let is_symlink = attrs & FILE_ATTRIBUTE_REPARSE_POINT != 0
+                    && (reparse_tag == IO_REPARSE_TAG_SYMLINK || reparse_tag == IO_REPARSE_TAG_MOUNT_POINT);
+                if is_symlink {
                     continue;
                 }
-                let path = child.path();
-                let name = child.file_name().to_string_lossy().into_owned();
                 if self.source.stays_local(&name)
                     || (same_path(&dir, root) && crate::takeover::is_personal_vault_name(&name))
                 {
                     continue;
                 }
-                let attrs = std::fs::symlink_metadata(&path)
-                    .map(|m| m.file_attributes())
-                    .unwrap_or(0);
+                let is_dir = attrs & FILE_ATTRIBUTE_DIRECTORY != 0;
                 // Fast-path untouched cloud-only files and unpopulated directories without
-                // opening a placeholder handle on every item in the tree.
-                if ft.is_dir() {
+                // opening a placeholder handle, while still surfacing cloud-only files whose
+                // `IN_SYNC` bit was cleared (`🔄` stuck sync icon) so `send_one` heals them.
+                if is_dir {
                     if attrs & FILE_ATTRIBUTE_RECALL_ON_OPEN != 0
                         && attrs & (FILE_ATTRIBUTE_PINNED | FILE_ATTRIBUTE_UNPINNED) == 0
                     {
@@ -2089,12 +2203,14 @@ impl Filter {
                     }
                 } else if attrs & FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS != 0
                     && attrs & (FILE_ATTRIBUTE_PINNED | FILE_ATTRIBUTE_UNPINNED) == 0
+                    && placeholder_is_cloud_in_sync(attrs, reparse_tag)
                 {
                     continue;
                 }
+                let path = dir.join(&name);
                 let info = placeholder_info(&path);
                 let has_mark = info.as_ref().is_some_and(|i| !i.blob().is_empty());
-                if ft.is_dir() {
+                if is_dir {
                     if !has_mark || attrs & FILE_ATTRIBUTE_UNPINNED != 0 {
                         found.push(path.clone());
                     }
@@ -2177,15 +2293,10 @@ impl Filter {
             return Outcome::Refused;
         }
         let attrs = meta.file_attributes();
-        // Fast-path untouched dehydrated cloud-only files and unpopulated folders before
-        // opening any Win32 handle (`placeholder_info`).
-        if meta.is_file()
-            && attrs & FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS != 0
-            && attrs & (FILE_ATTRIBUTE_PINNED | FILE_ATTRIBUTE_UNPINNED) == 0
-        {
-            self.clear_pin_retry(&path_key(path));
-            return Outcome::Nothing;
-        }
+        // Fast-path unpopulated folders before opening any Win32 handle (`placeholder_info`).
+        // Dehydrated cloud-only files are NOT skipped here because `send_one` only runs on
+        // watcher-touched or dirty-queued paths, and must reach the `modified_data_size() == 0`
+        // recovery branch below to clear `NOT_IN_SYNC` (`🔄`) after metadata/badge writes.
         if meta.is_dir()
             && attrs & FILE_ATTRIBUTE_RECALL_ON_OPEN != 0
             && attrs & (FILE_ATTRIBUTE_PINNED | FILE_ATTRIBUTE_UNPINNED) == 0
@@ -2338,6 +2449,11 @@ impl Filter {
         }
         match known {
             None => {
+                // Never hydrate or upload another provider's cloud-only placeholder.
+                if attrs & FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS != 0 {
+                    self.clear_pin_retry(&path_key(path));
+                    return Outcome::Nothing;
+                }
                 if busy(path) {
                     return Outcome::Wait;
                 }
@@ -3145,7 +3261,12 @@ fn metadata(entry: &Entry) -> Metadata {
     let mut metadata = if entry.is_folder {
         Metadata::directory()
     } else {
-        Metadata::file().size(entry.size)
+        let m = Metadata::file().size(entry.size);
+        if entry.read_only || entry.locked {
+            m.attributes(FILE_ATTRIBUTE_READONLY)
+        } else {
+            m
+        }
     };
     if let Some(time) = entry.modified.and_then(|secs| FileTime::from_unix_time_secs(secs).ok()) {
         metadata = metadata.written(time).changed(time).created(time);

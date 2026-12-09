@@ -3,6 +3,25 @@
 What changed in each version of BetterDrive. The release notes on GitHub are
 taken from this file.
 
+## [0.3.32]
+
+### Fixed
+- **Windows File Explorer stuck spinning sync icon (`🔄`) on untouched cloud-only files**:
+  - Sets `FILE_ATTRIBUTE_READONLY` atomically in placeholder metadata on create/update and re-asserts `CF_IN_SYNC_STATE_IN_SYNC` after attribute changes or WinRT Explorer Status badge writes (`StorageProviderItemProperties::SetAsync`), using a `WRITE_DAC` attribute handle fallback so read-only placeholders can be marked in-sync without clearing `READONLY` or hydrating.
+  - Uses `FindFirstFileW` + zero-handle `CfGetPlaceholderStateFromAttributeTag` during startup dirty scans and stops skipping watcher-touched or reconciled `NOT_IN_SYNC` cloud-only placeholders, automatically healing both existing and future stuck `🔄` files back to `☁️`.
+- **Constant ~1.5 Mbps idle network usage on large SharePoint libraries**:
+  - Stopped triggering a full-library SharePoint REST permission re-crawl on every delta change (`scan.upserted > 0`), since Graph delta already inherits parent folder permissions on insert, preserves item permissions on update, and tracks checkouts via the `publication` facet.
+  - Scaled SharePoint REST permission syncs by library size (30 min for ≤10,000 items, 6 h for 10,001–50,000 items, and O(1) library-level `list_meta()` checks every 30 min with reactive 403/423 per-item enforcement above 50,000 items instead of paginating hundreds of thousands of items in the background).
+  - Added exponential failure backoff (5 min → 60 min) on transient SharePoint REST errors so throttled or failed pages never restart from page 1 every 10 seconds.
+
+## [0.3.31]
+
+### Added
+- **Real determinate progress bar during initial & full SharePoint/OneDrive syncs**:
+  - Fetches the library’s exact `ItemCount` (matching SharePoint Online’s Site Contents count) in a single O(1) metadata request at the start of initial and full enumerations (for SharePoint document libraries and OneDrive for Business).
+  - Displays live `done / total · %` and a real filled progress bar across the Overview Hero card, Sidebar space card, and Activity tab (preserving cumulative progress when resuming an interrupted initial scan, and using the previous item count during `410 Gone` full re-syncs).
+  - Shows SharePoint-specific reading labels (`Reading SharePoint` / `Lecture de SharePoint`) for SharePoint libraries.
+
 ## [0.3.30]
 
 ### Added
