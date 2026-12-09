@@ -7,7 +7,7 @@ use rusqlite::{params, Connection, OptionalExtension, Row};
 
 use crate::{Result, Store};
 
-pub(crate) const SCHEMA_V11: &str = r#"
+pub(crate) const SCHEMA_V12: &str = r#"
 -- Persistent outbox for locally accepted Windows deletes, renames, and moves.
 CREATE TABLE pending_mutations (
     seq           INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -334,16 +334,16 @@ mod tests {
     }
 
     #[test]
-    fn schema_v11_migrates_from_v10_and_cascades_on_drive_delete() {
+    fn schema_v12_migrates_from_v11_and_cascades_on_drive_delete() {
         let dir = std::env::temp_dir().join(format!("bd-store-v11-mig-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let db = dir.join("state.db");
 
-        // Build a v10 database by running migrations 1..=10 directly.
+        // Build a v11 database by running migrations 1..=11 directly.
         {
             let conn = Connection::open(&db).unwrap();
-            let v1_to_v10 = [
+            let v1_to_v11 = [
                 crate::SCHEMA_V1,
                 crate::trees::SCHEMA_V2,
                 crate::trees::SCHEMA_V3,
@@ -354,19 +354,20 @@ mod tests {
                 crate::trees::SCHEMA_V8,
                 crate::trees::SCHEMA_V9,
                 crate::trees::SCHEMA_V10,
+                crate::trees::SCHEMA_V11,
             ]
             .join("\n");
-            conn.execute_batch(&format!("{v1_to_v10}\nPRAGMA user_version = 10;"))
+            conn.execute_batch(&format!("{v1_to_v11}\nPRAGMA user_version = 11;"))
                 .unwrap();
         }
 
-        // Opening with Store upgrades v10 -> v11 cleanly.
+        // Opening with Store upgrades v11 -> v12 cleanly.
         let store = Store::open(&db).unwrap();
         let ver: i64 = store
             .conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(ver, 11);
+        assert_eq!(ver, 12);
 
         let d = mk_drive(&store);
         store
