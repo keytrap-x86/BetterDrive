@@ -735,6 +735,7 @@ fn build_detected_drive(
         office_locks: audit.office_lock_files.len(),
         can_take_over_in_place,
         warnings,
+        ..DetectedDrive::default()
     }
 }
 
