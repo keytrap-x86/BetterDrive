@@ -7,11 +7,11 @@ description = "Windows and Linux: serves the signed-in OneDrive as a folder from
 
 [dependencies]
 bd-ffi = { path = "../bd-ffi" }
+bd-model.workspace = true
 
 [target.'cfg(any(windows, target_os = "linux"))'.dependencies]
 bd-cloudfiles = { path = "../bd-cloudfiles" }
 bd-activity.workspace = true
-bd-model.workspace = true
 bd-provider.workspace = true
 bd-store.workspace = true
 bd-graph.workspace = true

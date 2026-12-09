@@ -22,7 +22,7 @@ pub fn provisional_seq(id: &str) -> Option<i64> {
     id.strip_prefix(PROVISIONAL_PREFIX)?.parse::<i64>().ok()
 }
 
-pub(crate) const SCHEMA_V11: &str = r#"
+pub(crate) const SCHEMA_V12: &str = r#"
 -- Durable offline outbox for structural mutations (create_folder, move, delete)
 -- and provisional-to-remote ID remappings for offline-created folders.
 CREATE TABLE pending_ops (

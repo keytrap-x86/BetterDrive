@@ -105,7 +105,7 @@ pub fn enqueue_structural(store: &Store, drive: i64, plan: &Plan) -> Result<Opti
                 checked_out_by: None,
             }))
         }
-        Op::Move { id, parent, name } => {
+        Op::Move { id, parent, name, .. } => {
             let id_resolved = store.resolve_id(drive, id)?;
             let parent_resolved = store.resolve_id(drive, parent)?;
             let dep_id = store.latest_pending_seq_for(drive, &id_resolved)?;
@@ -312,7 +312,10 @@ async fn execute_one<R: RemoteDrive>(op: &PendingOp, remote: &mut R) -> Result<E
         PendingOpKind::Move => {
             let parent = op.parent_id.as_deref().unwrap_or("");
             let name = op.name.as_deref().unwrap_or("");
-            match remote.move_item(&op.target_id, parent, name).await {
+            match remote
+                .move_item(&op.target_id, parent, name, op.expected_version.as_deref())
+                .await
+            {
                 Ok(item) => Ok(Executed::Moved(item)),
                 Err(e) if is_transient_graph_error(&e) => Err(ReplayErr::Transient(e.to_string())),
                 Err(e) => Err(ReplayErr::Permanent(e.into())),
@@ -473,6 +476,7 @@ mod tests {
                 id: projects.id.clone(),
                 parent: nested.id.clone(),
                 name: "Projects".into(),
+                base: None,
             }),
             Err(WriteError::Cycle)
         ));
@@ -482,6 +486,7 @@ mod tests {
                 id: file.clone(),
                 parent: nested.id.clone(),
                 name: "q1.txt".into(),
+                base: None,
             })
             .unwrap();
         enqueue_structural(&store, drive, &p3).unwrap();
@@ -578,8 +583,16 @@ mod tests {
 
     #[async_trait]
     impl RemoteDrive for FaultyDrive {
-        async fn download(&mut self, id: &str, dest: &StdPath) -> bd_graph::Result<()> {
-            self.inner.download(id, dest).await
+        async fn get_item(&mut self, id: &str) -> bd_graph::Result<RemoteItem> {
+            self.inner.get_item(id).await
+        }
+        async fn download(
+            &mut self,
+            id: &str,
+            dest: &StdPath,
+            expected: &bd_graph::DownloadExpectation,
+        ) -> bd_graph::Result<bd_graph::DownloadReceipt> {
+            self.inner.download(id, dest, expected).await
         }
         async fn upload_new(&mut self, parent: &str, name: &str, src: &StdPath) -> bd_graph::Result<RemoteItem> {
             self.inner.upload_new(parent, name, src).await
@@ -604,7 +617,13 @@ mod tests {
             }
             self.inner.create_folder(parent, name).await
         }
-        async fn move_item(&mut self, id: &str, new_parent: &str, new_name: &str) -> bd_graph::Result<RemoteItem> {
+        async fn move_item(
+            &mut self,
+            id: &str,
+            new_parent: &str,
+            new_name: &str,
+            if_match: Option<&str>,
+        ) -> bd_graph::Result<RemoteItem> {
             if self.fail_transient {
                 return Err(GraphError::Status {
                     status: 503,
@@ -614,7 +633,7 @@ mod tests {
             if self.fail_403_target.as_deref() == Some(id) {
                 return Err(GraphError::AccessDenied("forbidden".into()));
             }
-            self.inner.move_item(id, new_parent, new_name).await
+            self.inner.move_item(id, new_parent, new_name, if_match).await
         }
         async fn delete(&mut self, id: &str, if_match: Option<&str>) -> bd_graph::Result<()> {
             if self.fail_transient {
