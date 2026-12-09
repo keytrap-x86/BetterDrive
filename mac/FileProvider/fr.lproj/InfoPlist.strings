@@ -1,0 +1,7 @@
+/* French Finder custom action labels matching crates/bd-app/locales/fr.yml */
+"Open with AutoSave" = "Ouvrir avec enregistrement auto";
+"Share" = "Partager";
+"Copy link" = "Copier le lien";
+"Manage access" = "Gérer l’accès";
+"View online" = "Afficher en ligne";
+"Version history" = "Historique des versions";

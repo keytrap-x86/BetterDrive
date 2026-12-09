@@ -32,6 +32,8 @@ void bd_string_free(char *s);
 char *bd_last_error(void);
 
 #ifdef __APPLE__
+#include <stdbool.h>
+
 // Zero-network Office co-authoring metadata lookup for the macOS File Provider
 // XPC service (`com.microsoft.office.CoauthoringService.v1`).
 // Returns JSON (`{"ok": {...}}` or `{"ok": null}` or `{"error": ..., "code": ...}`)
@@ -41,6 +43,29 @@ char *bd_office_props_for_path(
     const char *mount_point,
     const char *local_path,
     const char *item_id
+);
+
+// Zero-network offline Office URI resolver for macOS Finder "Open with AutoSave".
+// Checks dirty local edits and 0-byte safety rules before returning either:
+//   {"ok": {"action": "open_cloud_uri", "uri": "ms-word:ofe|u|https://..."}}
+//   {"ok": {"action": "open_local", "reason": "..."}}
+//   {"error": "...", "code": "..."}
+// Returned string must be released with `bd_string_free`.
+char *bd_office_open_uri(
+    BdHandle *handle,
+    const char *mount_point,
+    const char *local_path,
+    const char *item_id,
+    bool is_dehydrated
+);
+
+// Pure zero-network helper that builds a percent-encoded Office URI
+// (`ms-word:` / `ms-excel:` / `ms-powerpoint:`) from an `https://` URL and filename.
+// Returns `{"ok": "<uri>"}` or `{"ok": null}` (must be released with `bd_string_free`).
+char *bd_office_build_uri(
+    const char *remote_url,
+    const char *filename,
+    bool read_only
 );
 #endif
 

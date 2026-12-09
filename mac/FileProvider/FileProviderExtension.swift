@@ -26,7 +26,7 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
     private var rootID: String?
     private var watcher: DispatchSourceTimer?
     private var reimportChecked = false
-    private static let reimportVersion = 1
+    private static let reimportVersion = 2
 
     required init(domain: NSFileProviderDomain) {
         self.domain = domain
@@ -425,11 +425,152 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
 }
 
 extension FileProviderExtension: NSFileProviderCustomAction {
+    private static let actionOpenWithAutoSave = "io.github.keytrap-x86.betterdrive.action.openWithAutoSave"
     private static let actionShare = "io.github.keytrap-x86.betterdrive.action.share"
     private static let actionCopyLink = "io.github.keytrap-x86.betterdrive.action.copyLink"
     private static let actionManageAccess = "io.github.keytrap-x86.betterdrive.action.manageAccess"
     private static let actionViewOnline = "io.github.keytrap-x86.betterdrive.action.viewOnline"
     private static let actionVersionHistory = "io.github.keytrap-x86.betterdrive.action.versionHistory"
+
+    /// APFS `SF_DATALESS` flag (`0x40000000`) indicating a cloud-only placeholder.
+    private static let sfDatalessFlag: UInt32 = 0x4000_0000
+
+    /// Reasons returned by `bd_office_open_uri` that require opening locally to prevent
+    /// losing unsynced edits or opening invalid 0-byte placeholders in SharePoint Cobalt.
+    private static let localSafetyReasons: Set<String> = [
+        "unsynced_local_edits",
+        "zero_bytes_local",
+        "zero_bytes_remote",
+        "missing_remote_hash",
+        "not_office_ext",
+    ]
+
+    /// Resolves the Finder user-visible URL for an item on a background thread (never call on main thread).
+    private func userVisibleURL(for identifier: NSFileProviderItemIdentifier) -> URL? {
+        guard let manager = NSFileProviderManager(for: domain) else { return nil }
+        let semaphore = DispatchSemaphore(value: 0)
+        var resolved: URL?
+        manager.getUserVisibleURL(for: identifier) { url, _ in
+            resolved = url
+            semaphore.signal()
+        }
+        _ = semaphore.wait(timeout: .now() + 2)
+        return resolved
+    }
+
+    /// Checks whether `url` is a dataless (cloud-only) APFS placeholder without triggering hydration.
+    private static func isDatalessFile(at url: URL) -> Bool {
+        var st = stat()
+        guard lstat(url.path, &st) == 0 else { return false }
+        return (st.st_flags & sfDatalessFlag) != 0
+    }
+
+    /// Opens an Office document via `ms-word:` / `ms-excel:` / `ms-powerpoint:` with AutoSave ON,
+    /// resolving locally from `state.db` first (zero network calls when `UrlNamespace` is cached),
+    /// protecting locally dirty or 0-byte files, and falling back to Office on the web if desktop
+    /// Microsoft Office is not installed. Always runs on a background queue.
+    private func performOpenWithAutoSave(
+        engine: Engine,
+        itemIdentifier: NSFileProviderItemIdentifier,
+        id: String
+    ) throws {
+        let localURL = userVisibleURL(for: itemIdentifier)
+        let mountPoint = userVisibleURL(for: .rootContainer)?.path
+        let isDehydrated = localURL.map(Self.isDatalessFile(at:)) ?? true
+
+        let decision = try engine.officeOpenDecision(
+            itemID: id,
+            mountPoint: mountPoint,
+            localPath: localURL?.path,
+            isDehydrated: isDehydrated
+        )
+
+        let officeURIString: String
+        var fallbackWebURL: URL?
+
+        switch decision {
+        case .openCloudUri(let uri):
+            officeURIString = uri
+        case .openLocal(let reason):
+            if Self.localSafetyReasons.contains(reason) {
+                self.log.info("openWithAutoSave local fallback (\(reason, privacy: .public)) for \(id, privacy: .public)")
+                if let localURL {
+                    DispatchQueue.main.async {
+                        NSWorkspace.shared.open(localURL)
+                    }
+                    return
+                }
+                throw EngineError(
+                    code: "cannot_sync",
+                    message: "This file has unsynced local changes or is empty and cannot be opened with AutoSave yet."
+                )
+            }
+            // UrlNamespace is not cached yet (e.g. upgraded profile): fall back to Graph `web_url`.
+            self.log.info("openWithAutoSave offline miss (\(reason, privacy: .public)); falling back to web_url")
+            let webReply = try engine.call("web_url", ["id": id]) as? [String: Any]
+            guard let webURLString = webReply?["url"] as? String,
+                  webURLString.hasPrefix("https://"),
+                  let webURL = URL(string: webURLString)
+            else {
+                throw EngineError(code: "network", message: "OneDrive returned no link for this file")
+            }
+            fallbackWebURL = webURL
+            let meta = try? engine.call("item", ["id": id]) as? [String: Any]
+            let filename = (meta?["name"] as? String) ?? localURL?.lastPathComponent ?? ""
+            let canWrite = meta?["canWrite"] as? Bool ?? true
+            if let built = Engine.officeURI(remoteURL: webURLString, filename: filename, readOnly: !canWrite) {
+                officeURIString = built
+            } else {
+                DispatchQueue.main.async {
+                    NSWorkspace.shared.open(webURL)
+                }
+                return
+            }
+        }
+
+        if let officeURL = URL(string: officeURIString),
+           NSWorkspace.shared.urlForApplication(toOpen: officeURL) != nil {
+            DispatchQueue.main.async {
+                NSWorkspace.shared.open(officeURL)
+            }
+            return
+        }
+
+        // Desktop Microsoft Office is not installed (no registered handler for the Office URI scheme):
+        // fall back cleanly to Office on the web.
+        self.log.info("No desktop Office handler registered for URI; falling back to Office on the web")
+        if let webURL = fallbackWebURL {
+            DispatchQueue.main.async {
+                NSWorkspace.shared.open(webURL)
+            }
+            return
+        }
+        let actionsReply = try? engine.call("item_actions", ["id": id]) as? [String: Any]
+        if let viewOnline = actionsReply?["viewOnline"] as? String,
+           viewOnline.hasPrefix("https://"),
+           let webURL = URL(string: viewOnline) {
+            DispatchQueue.main.async {
+                NSWorkspace.shared.open(webURL)
+            }
+            return
+        }
+        if let webReply = try? engine.call("web_url", ["id": id]) as? [String: Any],
+           let webURLString = webReply["url"] as? String,
+           webURLString.hasPrefix("https://"),
+           let webURL = URL(string: webURLString) {
+            DispatchQueue.main.async {
+                NSWorkspace.shared.open(webURL)
+            }
+            return
+        }
+        if let localURL {
+            DispatchQueue.main.async {
+                NSWorkspace.shared.open(localURL)
+            }
+            return
+        }
+        throw EngineError(code: "not_found", message: "Microsoft Office is not installed and the web link is unavailable.")
+    }
 
     func performAction(identifier actionIdentifier: NSFileProviderExtensionActionIdentifier,
                        onItemsWithIdentifiers itemIdentifiers: [NSFileProviderItemIdentifier],
@@ -449,6 +590,12 @@ extension FileProviderExtension: NSFileProviderCustomAction {
                 let (engine, rootID) = try self.queue.sync { try self.ready() }
                 let id = self.engineID(first, rootID: rootID)
                 let rawAction = actionIdentifier.rawValue
+                if rawAction == Self.actionOpenWithAutoSave {
+                    try self.performOpenWithAutoSave(engine: engine, itemIdentifier: first, id: id)
+                    progress.completedUnitCount = 1
+                    completionHandler(nil)
+                    return
+                }
                 if rawAction == Self.actionCopyLink {
                     let reply = try engine.call("share_link", ["id": id]) as? [String: Any]
                     guard let urlString = reply?["url"] as? String, urlString.hasPrefix("https://") else {

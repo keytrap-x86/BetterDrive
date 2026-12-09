@@ -49,11 +49,34 @@ final class Item: NSObject, NSFileProviderItem {
         )
     }
 
+    private static let officeExtensions: Set<String> = [
+        "docx", "docm", "xlsx", "xlsm", "xlsb", "pptx", "pptm",
+    ]
+
+    /// Matches `crates/bd-ffi/src/office_integration/core.rs::is_office_temp_file`.
+    static func isOfficeTempFilename(_ name: String) -> Bool {
+        let lower = name.lowercased()
+        return lower.hasPrefix("~$")
+            || lower.hasPrefix(".~")
+            || lower.hasSuffix(".tmp")
+            || lower.hasPrefix("~wrl")
+            || (lower.hasPrefix("~") && lower.hasSuffix(".tmp"))
+    }
+
+    /// Returns `true` for supported Office document extensions eligible for "Open with AutoSave".
+    static func isSupportedOfficeFilename(_ name: String) -> Bool {
+        guard !name.isEmpty, !isOfficeTempFilename(name) else { return false }
+        let ext = (name as NSString).pathExtension.lowercased()
+        return officeExtensions.contains(ext)
+    }
+
     var userInfo: [AnyHashable: Any]? {
         let isItem = itemIdentifier != .rootContainer
+        let isFile = isItem && !isFolder
         return [
             "isItem": isItem,
-            "isFile": isItem && !isFolder,
+            "isFile": isFile,
+            "isOfficeFile": isFile && Item.isSupportedOfficeFilename(filename),
         ]
     }
 

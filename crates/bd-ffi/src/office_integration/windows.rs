@@ -55,13 +55,7 @@ const LEGACY_TAKEOVER_CLSIDS: &[&str] = &[
 const FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS: u32 = 0x0040_0000;
 
 /// Decision returned by [`resolve_office_open_uri`] when opening an Office file.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum OfficeOpenDecision {
-    /// Open directly in desktop Office with AutoSave ON via `ms-word:` / `ms-excel:` / `ms-powerpoint:`.
-    OpenCloudUri(String),
-    /// Open the local file directly, with a short diagnostic reason string.
-    OpenLocal(&'static str),
-}
+pub use crate::office_integration::core::OfficeOpenDecision;
 
 /// Decides whether `local_path` (inside `mount_point`, backed by `data_dir`) can be
 /// safely opened directly in desktop Word/Excel/PowerPoint via the Office URI scheme

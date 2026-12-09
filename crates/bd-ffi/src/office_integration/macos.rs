@@ -10,7 +10,10 @@ use std::path::{Path, PathBuf};
 use base64::Engine as _;
 use serde_json::json;
 
-use crate::office_integration::core::{OfficeCore, OfficeError, OfficeFileProps, RootConfig};
+use crate::office_integration::core::{
+    build_office_open_uri, build_office_view_uri, resolve_office_open_uri_for_item, OfficeCore, OfficeError,
+    OfficeFileProps, OfficeOpenDecision, RootConfig,
+};
 use crate::office_integration::OfficeIntegration;
 use crate::{to_c, BdHandle};
 
@@ -139,4 +142,91 @@ pub unsafe extern "C" fn bd_office_props_for_path(
         }
     }))
     .unwrap_or_else(|_| to_c(r#"{"error":"panic in bd_office_props_for_path","code":"internal"}"#.to_owned()))
+}
+
+/// Zero-network C entrypoint for the macOS File Provider extension's "Open with AutoSave"
+/// Finder action. Resolves the `ms-word:` / `ms-excel:` / `ms-powerpoint:` URI locally
+/// from `state.db` + `account.json` while enforcing dirty-file and 0-byte safety guards.
+///
+/// Returns a heap-allocated UTF-8 JSON string:
+/// - `{"ok": {"action": "open_cloud_uri", "uri": "ms-word:ofe|u|https://..."}}`
+/// - `{"ok": {"action": "open_local", "reason": "..."}}`
+/// - `{"error": "...", "code": "..."}`
+///
+/// The caller must release the returned string with `bd_string_free`.
+///
+/// # Safety
+/// - `handle` must be a valid pointer returned by `bd_open`.
+/// - `mount_point`, `local_path`, and `item_id` must be valid NUL-terminated UTF-8 strings (or NULL).
+#[no_mangle]
+pub unsafe extern "C" fn bd_office_open_uri(
+    handle: *mut BdHandle,
+    mount_point: *const c_char,
+    local_path: *const c_char,
+    item_id: *const c_char,
+    is_dehydrated: bool,
+) -> *mut c_char {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if handle.is_null() {
+            return to_c(json!({ "error": "null handle", "code": "bad_request" }).to_string());
+        }
+        let bridge = &(*handle).0;
+        let mount = (!mount_point.is_null())
+            .then(|| CStr::from_ptr(mount_point).to_string_lossy().into_owned())
+            .map(PathBuf::from)
+            .unwrap_or_default();
+        let path = (!local_path.is_null())
+            .then(|| CStr::from_ptr(local_path).to_string_lossy().into_owned())
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from);
+        let id = (!item_id.is_null())
+            .then(|| CStr::from_ptr(item_id).to_string_lossy().into_owned())
+            .filter(|s| !s.is_empty());
+
+        match resolve_office_open_uri_for_item(
+            bridge.data_dir(),
+            &mount,
+            id.as_deref(),
+            path.as_deref(),
+            is_dehydrated,
+            false,
+        ) {
+            OfficeOpenDecision::OpenCloudUri(uri) => {
+                to_c(json!({ "ok": { "action": "open_cloud_uri", "uri": uri } }).to_string())
+            }
+            OfficeOpenDecision::OpenLocal(reason) => {
+                to_c(json!({ "ok": { "action": "open_local", "reason": reason } }).to_string())
+            }
+        }
+    }))
+    .unwrap_or_else(|_| to_c(r#"{"error":"panic in bd_office_open_uri","code":"internal"}"#.to_owned()))
+}
+
+/// Pure zero-network C helper that wraps `build_office_open_uri` / `build_office_view_uri`
+/// so Swift's `web_url` fallback reuses the exact Rust percent-encoding and scheme rules.
+///
+/// Returns `{"ok": "<uri>"}` or `{"ok": null}` (must be released with `bd_string_free`).
+///
+/// # Safety
+/// - `remote_url` and `filename` must be valid NUL-terminated UTF-8 strings (or NULL).
+#[no_mangle]
+pub unsafe extern "C" fn bd_office_build_uri(
+    remote_url: *const c_char,
+    filename: *const c_char,
+    read_only: bool,
+) -> *mut c_char {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if remote_url.is_null() || filename.is_null() {
+            return to_c(json!({ "ok": serde_json::Value::Null }).to_string());
+        }
+        let url = CStr::from_ptr(remote_url).to_string_lossy();
+        let name = CStr::from_ptr(filename).to_string_lossy();
+        let uri = if read_only {
+            build_office_view_uri(&url, &name)
+        } else {
+            build_office_open_uri(&url, &name)
+        };
+        to_c(json!({ "ok": uri }).to_string())
+    }))
+    .unwrap_or_else(|_| to_c(r#"{"error":"panic in bd_office_build_uri","code":"internal"}"#.to_owned()))
 }

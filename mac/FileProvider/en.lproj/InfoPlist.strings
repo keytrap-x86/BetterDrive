@@ -1,0 +1,7 @@
+/* English Finder custom action labels matching crates/bd-app/locales/en.yml */
+"Open with AutoSave" = "Open with AutoSave";
+"Share" = "Share";
+"Copy link" = "Copy link";
+"Manage access" = "Manage access";
+"View online" = "View online";
+"Version history" = "Version history";

@@ -710,11 +710,123 @@ fn percent_encode_url_path(url: &str) -> String {
 /// when Cloud Files already guarantees the placeholder is in sync.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OfficeOpenTarget {
+    pub name: String,
     pub remote_uri: String,
     pub file_size: u64,
     /// Base64 `QuickXorHash` from SQLite, if Graph populated it.
     pub quick_xor_hash_b64: Option<String>,
     pub read_only: bool,
+}
+
+/// Decision returned when resolving whether an Office file can be opened directly
+/// via its cloud Office URI (`ms-word:` / `ms-excel:` / `ms-powerpoint:`) or must
+/// fall back to opening locally.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OfficeOpenDecision {
+    /// Open directly in desktop Office with AutoSave ON via `ms-word:` / `ms-excel:` / `ms-powerpoint:`.
+    OpenCloudUri(String),
+    /// Open the local file directly, with a short diagnostic reason string.
+    OpenLocal(&'static str),
+}
+
+/// Resolves whether a synced Office file (identified by `item_id` and/or `local_path`)
+/// can be safely opened via the Office URI scheme (`ms-word:` / `ms-excel:` / `ms-powerpoint:`)
+/// with AutoSave ON, or must fall back to opening locally.
+///
+/// Strictly zero network I/O: reads only `state.db`, `account.json`, `library.json`,
+/// and (when materialized and not already verified in-sync) hashes `local_path` to
+/// protect unsynced local edits and 0-byte files from data loss.
+pub fn resolve_office_open_uri_for_item(
+    data_dir: &Path,
+    mount_point: &Path,
+    item_id: Option<&str>,
+    local_path: Option<&Path>,
+    is_dehydrated: bool,
+    cloud_in_sync: bool,
+) -> OfficeOpenDecision {
+    let item_id = item_id.filter(|s| !s.is_empty());
+
+    // Inspect the local file on disk when provided (without hydrating dataless placeholders).
+    let mut local_exists = false;
+    if let Some(path) = local_path {
+        if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+            if office_uri_scheme(name).is_none() {
+                return OfficeOpenDecision::OpenLocal("not_office_ext");
+            }
+        } else if item_id.is_none() {
+            return OfficeOpenDecision::OpenLocal("no_filename");
+        }
+        match std::fs::symlink_metadata(path) {
+            Ok(meta) => {
+                if !meta.is_file() {
+                    return OfficeOpenDecision::OpenLocal("not_file");
+                }
+                if !is_dehydrated && meta.len() == 0 {
+                    return OfficeOpenDecision::OpenLocal("zero_bytes_local");
+                }
+                local_exists = true;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && item_id.is_some() => {
+                // Not materialized locally; safe to resolve from state.db by item_id.
+            }
+            Err(_) => {
+                return OfficeOpenDecision::OpenLocal("missing_local");
+            }
+        }
+    } else if item_id.is_none() {
+        return OfficeOpenDecision::OpenLocal("no_filename");
+    }
+
+    let Some(root) = RootConfig::from_data_dir(data_dir, mount_point.to_path_buf()) else {
+        return OfficeOpenDecision::OpenLocal("no_root_config");
+    };
+    let core = OfficeCore::new();
+    core.register_root(root.clone());
+
+    let row_and_rel = match item_id {
+        Some(rid) => core.lookup_row_for_remote_id(&root, rid),
+        None => match local_path {
+            Some(path) => core.lookup_row_for_path(path),
+            None => Ok(None),
+        },
+    };
+    let Ok(Some((row, rel_path))) = row_and_rel else {
+        return OfficeOpenDecision::OpenLocal("not_in_db");
+    };
+
+    if office_uri_scheme(&row.name).is_none() {
+        return OfficeOpenDecision::OpenLocal("not_office_ext");
+    }
+    if row.size == 0 {
+        return OfficeOpenDecision::OpenLocal("zero_bytes_remote");
+    }
+
+    // For materialized local files not already confirmed in-sync, verify the bytes on disk
+    // match the last synced server QuickXorHash so unsynced local edits are NEVER lost.
+    if local_exists && !is_dehydrated && !cloud_in_sync {
+        if let Some(path) = local_path {
+            let Some(expected_b64) = row.hash.as_deref().filter(|h| !h.is_empty()) else {
+                return OfficeOpenDecision::OpenLocal("missing_remote_hash");
+            };
+            if !bd_hash::hash_file(path).is_ok_and(|actual| actual == expected_b64) {
+                return OfficeOpenDecision::OpenLocal("unsynced_local_edits");
+            }
+        }
+    }
+
+    let Some(remote_uri) = build_remote_uri(&root, &row, &rel_path) else {
+        return OfficeOpenDecision::OpenLocal("missing_url_namespace");
+    };
+    let read_only = row.read_only || row.perms.is_read_only(false);
+    let uri = if read_only {
+        build_office_view_uri(&remote_uri, &row.name)
+    } else {
+        build_office_open_uri(&remote_uri, &row.name)
+    };
+    match uri {
+        Some(uri) => OfficeOpenDecision::OpenCloudUri(uri),
+        None => OfficeOpenDecision::OpenLocal("uri_build_failed"),
+    }
 }
 
 /// Shared, thread-safe Office integration engine used by platform adapters.
@@ -843,10 +955,7 @@ impl OfficeCore {
         Ok(())
     }
 
-    /// Resolves the cloud URI target for `local_path` purely from local SQLite + root config
-    /// without failing when `items.remote_hash` (`quickXorHash`) is `NULL` (e.g. Personal OneDrive
-    /// before async hash indexing). Strictly zero network I/O.
-    pub fn open_target_for_path(&self, local_path: &Path) -> Result<Option<OfficeOpenTarget>, OfficeError> {
+    fn lookup_row_for_path(&self, local_path: &Path) -> Result<Option<(RemoteRow, String)>, OfficeError> {
         let Some((root, rel_segments)) = self.match_root(local_path) else {
             return Ok(None);
         };
@@ -886,13 +995,73 @@ impl OfficeCore {
         if row.is_folder || row.deleted || row.package {
             return Ok(None);
         }
-        let rel_path = rel_segments.join("/");
+        Ok(Some((row, rel_segments.join("/"))))
+    }
+
+    fn lookup_row_for_remote_id(
+        &self,
+        root: &RootConfig,
+        remote_id: &str,
+    ) -> Result<Option<(RemoteRow, String)>, OfficeError> {
+        let db_path = root.data_dir.join("state.db");
+        if !db_path.is_file() {
+            return Ok(None);
+        }
+        let store = Store::open(&db_path)?;
+        let Some(drive_id) = resolve_drive_id(&store)? else {
+            return Ok(None);
+        };
+        let Some(row) = store.remote_get(drive_id, remote_id)? else {
+            return Ok(None);
+        };
+        if row.is_folder || row.deleted || row.package || is_office_temp_file(&row.name) {
+            return Ok(None);
+        }
+        let rel_path = store.path_of(drive_id, remote_id)?.unwrap_or_else(|| row.name.clone());
+        Ok(Some((row, rel_path)))
+    }
+
+    /// Resolves the cloud URI target for `local_path` purely from local SQLite + root config
+    /// without failing when `items.remote_hash` (`quickXorHash`) is `NULL` (e.g. Personal OneDrive
+    /// before async hash indexing). Strictly zero network I/O.
+    pub fn open_target_for_path(&self, local_path: &Path) -> Result<Option<OfficeOpenTarget>, OfficeError> {
+        let Some((root, _)) = self.match_root(local_path) else {
+            return Ok(None);
+        };
+        let Some((row, rel_path)) = self.lookup_row_for_path(local_path)? else {
+            return Ok(None);
+        };
         let Some(remote_uri) = build_remote_uri(&root, &row, &rel_path) else {
             return Ok(None);
         };
         let read_only = row.read_only || row.perms.is_read_only(false);
         let quick_xor_hash_b64 = row.hash.filter(|h| !h.is_empty());
         Ok(Some(OfficeOpenTarget {
+            name: row.name,
+            remote_uri,
+            file_size: row.size,
+            quick_xor_hash_b64,
+            read_only,
+        }))
+    }
+
+    /// Resolves the cloud URI target by `remote_id` purely from local SQLite + root config.
+    /// Strictly zero network I/O.
+    pub fn open_target_for_remote_id(
+        &self,
+        root: &RootConfig,
+        remote_id: &str,
+    ) -> Result<Option<OfficeOpenTarget>, OfficeError> {
+        let Some((row, rel_path)) = self.lookup_row_for_remote_id(root, remote_id)? else {
+            return Ok(None);
+        };
+        let Some(remote_uri) = build_remote_uri(root, &row, &rel_path) else {
+            return Ok(None);
+        };
+        let read_only = row.read_only || row.perms.is_read_only(false);
+        let quick_xor_hash_b64 = row.hash.filter(|h| !h.is_empty());
+        Ok(Some(OfficeOpenTarget {
+            name: row.name,
             remote_uri,
             file_size: row.size,
             quick_xor_hash_b64,
@@ -1542,6 +1711,296 @@ mod tests {
         assert_eq!(
             extract_jwt_oid(&fake_jwt).as_deref(),
             Some("88203ce3-4a08-4099-8d14-79d9ff58d50c")
+        );
+    }
+
+    fn setup_macos_office_fixture(
+        dir: &Path,
+        account_kind: AccountKind,
+        account_json: serde_json::Value,
+        filename: &str,
+        local_bytes: Option<&[u8]>,
+        remote_bytes: Option<&[u8]>,
+        read_only: bool,
+    ) -> (PathBuf, PathBuf) {
+        let mount = dir.join("CloudStorage").join("BetterDrive");
+        let sub = mount.join("Documents").join("Équipe");
+        std::fs::create_dir_all(&sub).unwrap();
+        let file_path = sub.join(filename);
+        if let Some(bytes) = local_bytes {
+            std::fs::write(&file_path, bytes).unwrap();
+        }
+        std::fs::write(dir.join(crate::ACCOUNT_FILE), account_json.to_string()).unwrap();
+
+        let drive_remote_id = account_json["driveId"].as_str().unwrap_or("b!drive-mac");
+        let email = account_json["email"].as_str().unwrap_or("alice@contoso.com");
+
+        let mut store = Store::open(&dir.join("state.db")).unwrap();
+        let acc = store
+            .upsert_account(
+                account_kind,
+                (account_kind == AccountKind::Business).then_some("tenant-1"),
+                email,
+            )
+            .unwrap();
+        let drive = store.upsert_drive(acc, drive_remote_id).unwrap();
+        let mut changes = vec![
+            RemoteChange::Upsert(RemoteItem {
+                id: "ROOT".into(),
+                parent_id: None,
+                name: "root".into(),
+                is_folder: true,
+                size: 0,
+                etag: None,
+                ctag: None,
+                quick_xor_hash: None,
+                modified: None,
+                package: false,
+                shared: false,
+                checked_out_by: None,
+            }),
+            RemoteChange::Upsert(RemoteItem {
+                id: "DOCS".into(),
+                parent_id: Some("ROOT".into()),
+                name: "Documents".into(),
+                is_folder: true,
+                size: 0,
+                etag: None,
+                ctag: None,
+                quick_xor_hash: None,
+                modified: None,
+                package: false,
+                shared: false,
+                checked_out_by: None,
+            }),
+            RemoteChange::Upsert(RemoteItem {
+                id: "EQUIPE".into(),
+                parent_id: Some("DOCS".into()),
+                name: "Équipe".into(),
+                is_folder: true,
+                size: 0,
+                etag: None,
+                ctag: None,
+                quick_xor_hash: None,
+                modified: None,
+                package: false,
+                shared: false,
+                checked_out_by: None,
+            }),
+        ];
+        if let Some(remote) = remote_bytes {
+            changes.push(RemoteChange::Upsert(RemoteItem {
+                id: "ITEM-OFFICE-1".into(),
+                parent_id: Some("EQUIPE".into()),
+                name: filename.into(),
+                is_folder: false,
+                size: remote.len() as u64,
+                etag: Some("\"{C24F0B0E-5DCB-4EB6-8946-8F30F7604D5D},2\"".into()),
+                ctag: None,
+                quick_xor_hash: (!remote.is_empty()).then(|| bd_hash::hash_bytes(remote)),
+                modified: Some("2026-12-08T14:00:00Z".into()),
+                package: false,
+                shared: false,
+                checked_out_by: None,
+            }));
+        }
+        store.apply_delta_page(drive, &changes, None, Some("delta-1")).unwrap();
+        if read_only && remote_bytes.is_some() {
+            store.remote_set_read_only(drive, "ITEM-OFFICE-1", true).unwrap();
+        }
+        (mount, file_path)
+    }
+
+    #[test]
+    fn resolves_macos_office_uris_by_item_id_and_path_for_business_and_personal() {
+        // Business / SharePoint library with spaces & Unicode, resolved by item ID and by path.
+        let dir = tempfile::tempdir().unwrap();
+        let (mount, file) = setup_macos_office_fixture(
+            dir.path(),
+            AccountKind::Business,
+            serde_json::json!({
+                "driveId": "b!drive-sp",
+                "email": "alice@contoso.com",
+                "driveType": "business",
+                "webUrl": "https://contoso-my.sharepoint.com/personal/alice_contoso_com/Documents"
+            }),
+            "Rapport Q4.docx",
+            Some(b"synced-ooxml-bytes"),
+            Some(b"synced-ooxml-bytes"),
+            false,
+        );
+
+        let expected = OfficeOpenDecision::OpenCloudUri(
+            "ms-word:ofe|u|https://contoso-my.sharepoint.com/personal/alice_contoso_com/Documents/Documents/%C3%89quipe/Rapport%20Q4.docx"
+                .into(),
+        );
+        assert_eq!(
+            resolve_office_open_uri_for_item(dir.path(), &mount, Some("ITEM-OFFICE-1"), Some(&file), false, false),
+            expected
+        );
+        assert_eq!(
+            resolve_office_open_uri_for_item(dir.path(), &mount, None, Some(&file), false, false),
+            expected
+        );
+        // Cloud-only (no local path) resolves cleanly by item ID.
+        assert_eq!(
+            resolve_office_open_uri_for_item(dir.path(), &mount, Some("ITEM-OFFICE-1"), None, true, false),
+            expected
+        );
+
+        // Personal OneDrive (ODSP-migrated) resolved by item ID.
+        let pdir = tempfile::tempdir().unwrap();
+        let (pmount, pfile) = setup_macos_office_fixture(
+            pdir.path(),
+            AccountKind::Personal,
+            serde_json::json!({
+                "driveId": "0123456789ABCDEF",
+                "email": "alex@outlook.com",
+                "driveType": "personal",
+                "webUrl": "https://my.microsoftpersonalcontent.com/personal/0123456789abcdef/Documents"
+            }),
+            "Budget 2026.xlsx",
+            Some(b"xlsx-data"),
+            Some(b"xlsx-data"),
+            false,
+        );
+        assert_eq!(
+            resolve_office_open_uri_for_item(pdir.path(), &pmount, Some("ITEM-OFFICE-1"), Some(&pfile), false, false),
+            OfficeOpenDecision::OpenCloudUri(
+                "ms-excel:ofe|u|https://my.microsoftpersonalcontent.com/personal/0123456789abcdef/Documents/Documents/%C3%89quipe/Budget%202026.xlsx"
+                    .into()
+            )
+        );
+
+        // Read-only item produces `ofv` (open for view) URI.
+        let rdir = tempfile::tempdir().unwrap();
+        let (rmount, rfile) = setup_macos_office_fixture(
+            rdir.path(),
+            AccountKind::Business,
+            serde_json::json!({
+                "driveId": "b!drive-ro",
+                "email": "alice@contoso.com",
+                "driveType": "business",
+                "webUrl": "https://contoso-my.sharepoint.com/personal/alice_contoso_com/Documents"
+            }),
+            "Roadmap.pptx",
+            Some(b"pptx-data"),
+            Some(b"pptx-data"),
+            true,
+        );
+        assert_eq!(
+            resolve_office_open_uri_for_item(rdir.path(), &rmount, Some("ITEM-OFFICE-1"), Some(&rfile), false, false),
+            OfficeOpenDecision::OpenCloudUri(
+                "ms-powerpoint:ofv|u|https://contoso-my.sharepoint.com/personal/alice_contoso_com/Documents/Documents/%C3%89quipe/Roadmap.pptx"
+                    .into()
+            )
+        );
+    }
+
+    #[test]
+    fn protects_dirty_local_edits_and_zero_byte_files_on_macos() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mount, file) = setup_macos_office_fixture(
+            dir.path(),
+            AccountKind::Business,
+            serde_json::json!({
+                "driveId": "b!drive-sp",
+                "email": "alice@contoso.com",
+                "driveType": "business",
+                "webUrl": "https://contoso-my.sharepoint.com/personal/alice_contoso_com/Documents"
+            }),
+            "Proposal.docx",
+            Some(b"unsynced local modification"),
+            Some(b"original server content"),
+            false,
+        );
+
+        // Locally modified (dirty) file must NEVER open stale cloud URI.
+        assert_eq!(
+            resolve_office_open_uri_for_item(dir.path(), &mount, Some("ITEM-OFFICE-1"), Some(&file), false, false),
+            OfficeOpenDecision::OpenLocal("unsynced_local_edits")
+        );
+
+        // Even if UrlNamespace is NOT cached yet, dirty local file is still caught before
+        // missing_url_namespace so callers never fall back to web_url and lose edits.
+        std::fs::write(
+            dir.path().join(crate::ACCOUNT_FILE),
+            serde_json::json!({
+                "driveId": "b!drive-sp",
+                "email": "alice@contoso.com",
+                "driveType": "business"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert_eq!(
+            resolve_office_open_uri_for_item(dir.path(), &mount, Some("ITEM-OFFICE-1"), Some(&file), false, false),
+            OfficeOpenDecision::OpenLocal("unsynced_local_edits")
+        );
+
+        // Once local bytes match remote again, missing UrlNamespace is reported cleanly.
+        std::fs::write(&file, b"original server content").unwrap();
+        assert_eq!(
+            resolve_office_open_uri_for_item(dir.path(), &mount, Some("ITEM-OFFICE-1"), Some(&file), false, false),
+            OfficeOpenDecision::OpenLocal("missing_url_namespace")
+        );
+
+        // Brand-new 0-byte local file must open locally (not cloud URI).
+        std::fs::write(&file, b"").unwrap();
+        assert_eq!(
+            resolve_office_open_uri_for_item(dir.path(), &mount, Some("ITEM-OFFICE-1"), Some(&file), false, false),
+            OfficeOpenDecision::OpenLocal("zero_bytes_local")
+        );
+
+        // Dehydrated placeholder (cloud-only, 0 local bytes on disk) skips local checks,
+        // and with UrlNamespace restored resolves directly to the cloud URI.
+        std::fs::write(
+            dir.path().join(crate::ACCOUNT_FILE),
+            serde_json::json!({
+                "driveId": "b!drive-sp",
+                "email": "alice@contoso.com",
+                "driveType": "business",
+                "webUrl": "https://contoso-my.sharepoint.com/personal/alice_contoso_com/Documents"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert!(matches!(
+            resolve_office_open_uri_for_item(dir.path(), &mount, Some("ITEM-OFFICE-1"), Some(&file), true, false),
+            OfficeOpenDecision::OpenCloudUri(uri) if uri.starts_with("ms-word:ofe|u|https://")
+        ));
+
+        // 0-byte remote file must open locally even if dehydrated.
+        let zdir = tempfile::tempdir().unwrap();
+        let (zmount, zfile) = setup_macos_office_fixture(
+            zdir.path(),
+            AccountKind::Business,
+            serde_json::json!({
+                "driveId": "b!drive-z",
+                "email": "alice@contoso.com",
+                "driveType": "business",
+                "webUrl": "https://contoso-my.sharepoint.com/personal/alice_contoso_com/Documents"
+            }),
+            "Empty.xlsx",
+            None,
+            Some(b""),
+            false,
+        );
+        assert_eq!(
+            resolve_office_open_uri_for_item(zdir.path(), &zmount, Some("ITEM-OFFICE-1"), Some(&zfile), true, false),
+            OfficeOpenDecision::OpenLocal("zero_bytes_remote")
+        );
+
+        // Non-Office file and unknown item ID are rejected cleanly.
+        let txt = file.with_file_name("notes.txt");
+        std::fs::write(&txt, b"plain text").unwrap();
+        assert_eq!(
+            resolve_office_open_uri_for_item(dir.path(), &mount, Some("ITEM-OFFICE-1"), Some(&txt), false, false),
+            OfficeOpenDecision::OpenLocal("not_office_ext")
+        );
+        assert_eq!(
+            resolve_office_open_uri_for_item(dir.path(), &mount, Some("UNKNOWN-ID"), None, true, false),
+            OfficeOpenDecision::OpenLocal("not_in_db")
         );
     }
 }

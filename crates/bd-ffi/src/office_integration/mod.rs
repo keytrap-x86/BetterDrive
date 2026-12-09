@@ -25,8 +25,10 @@ pub mod noop;
 use std::path::Path;
 
 pub use core::{
-    build_remote_uri, cohabit_matches_remote, compute_file_hash, is_coauth_supported_filename, is_office_temp_file,
-    HashAlgorithm, OfficeCore, OfficeError, OfficeFileProps, RootConfig, SyncedFileHash, DEFAULT_SYNC_CLIENT_ID,
+    build_office_open_uri, build_office_view_uri, build_remote_uri, cohabit_matches_remote, compute_file_hash,
+    is_coauth_supported_filename, is_office_temp_file, office_uri_scheme, resolve_office_open_uri_for_item,
+    HashAlgorithm, OfficeCore, OfficeError, OfficeFileProps, OfficeOpenDecision, RootConfig, SyncedFileHash,
+    DEFAULT_SYNC_CLIENT_ID,
 };
 
 /// Platform adapter contract for Microsoft Office desktop integration.
