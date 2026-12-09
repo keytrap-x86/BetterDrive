@@ -175,6 +175,7 @@ jobs:
           mkdir -p target/archive/BetterDrive target/dist
           cp target/release/betterdrive-app target/release/betterdrive target/archive/BetterDrive/
           cp linux/betterdrive.desktop linux/install.sh linux/README.md target/archive/BetterDrive/
+          cp -R linux/file-managers target/archive/BetterDrive/
           cp docs/icon.png target/archive/BetterDrive/betterdrive.png
           strip target/archive/BetterDrive/betterdrive-app target/archive/BetterDrive/betterdrive
           tar -C target/archive -czf "target/dist/BetterDrive-$version-linux-x86_64.tar.gz" BetterDrive

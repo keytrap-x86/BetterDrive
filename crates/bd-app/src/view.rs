@@ -4416,7 +4416,7 @@ impl MainView {
         {
             let state = self.state.read(cx);
             let acct_data = state.data_path.as_ref();
-            let frees_files = state.on_demand_actions;
+            let frees_files = state.frees_files;
             let recent_files: Vec<bd_activity::Past> = state
                 .activity
                 .recent

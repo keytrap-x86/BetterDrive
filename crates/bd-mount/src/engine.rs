@@ -142,6 +142,20 @@ impl Engine {
         self.started.free_space()
     }
 
+    /// Linux: frees the disk space of one idle, clean file at `relative` path
+    /// inside the mount. Returns bytes freed.
+    #[cfg(target_os = "linux")]
+    pub fn free_file(&self, relative: &Path) -> u64 {
+        self.started.free_file(relative)
+    }
+
+    /// Linux: returns the local sync/cache state of an item at `relative` path
+    /// inside the mount without triggering any download.
+    #[cfg(target_os = "linux")]
+    pub fn item_status(&self, relative: &Path) -> bd_fuse::ItemStatus {
+        self.started.item_status(relative)
+    }
+
     pub fn stop(mut self) {
         self.halt();
     }

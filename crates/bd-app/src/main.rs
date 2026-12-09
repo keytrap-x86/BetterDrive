@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 fn main() {
     let demo = std::env::args().any(|a| a == "--demo");
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     if bd_app::run_helper() {
         return;
     }

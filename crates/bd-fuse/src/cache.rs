@@ -14,6 +14,33 @@ use std::time::Instant;
 
 use bd_cloudfiles::{Entry, Source, CHUNK};
 
+/// Non-hydrating local sync/cache state of an item inside a BetterDrive mount.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ItemStatus {
+    /// Remote file with no local cached blocks.
+    Cloud,
+    /// Remote file with local cached content available offline.
+    Cached,
+    /// New or modified local file waiting to upload to OneDrive.
+    Syncing,
+    /// Directory inside the synced drive.
+    Folder,
+    /// Item not found or local-only scratch/excluded file.
+    Unknown,
+}
+
+impl ItemStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Cloud => "cloud",
+            Self::Cached => "cached",
+            Self::Syncing => "syncing",
+            Self::Folder => "folder",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
 /// What a modified file needs to be sent, or to be set aside on a conflict.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Dirty {
@@ -451,6 +478,54 @@ impl Cache {
         }
     }
 
+    /// Frees the disk space of one file that is neither open nor waiting to be
+    /// sent. Returns bytes freed (0 if online-only, open, or dirty).
+    pub fn free_id(&self, id: &str) -> u64 {
+        // Hold `live` while checking and unlinking so `Cache::get()` cannot
+        // open the file concurrently with its removal.
+        let Ok(live) = self.live.lock() else { return 0 };
+        if live.contains_key(id) {
+            return 0;
+        }
+        let path = self.dir.join(key(id));
+        if path.with_extension("dirty").exists() {
+            return 0;
+        }
+        let Ok(meta) = std::fs::metadata(&path) else { return 0 };
+        if std::fs::remove_file(&path).is_ok() {
+            let _ = std::fs::remove_file(path.with_extension("meta"));
+            meta.blocks() * 512
+        } else {
+            0
+        }
+    }
+
+    /// Returns the local cache/sync state of a remote file without opening or
+    /// hydrating it.
+    pub fn status_of(&self, id: &str) -> ItemStatus {
+        let path = self.dir.join(key(id));
+        if path.with_extension("dirty").exists() {
+            return ItemStatus::Syncing;
+        }
+        if let Ok(live) = self.live.lock() {
+            if let Some(entry) = live.get(id) {
+                return match entry.try_lock() {
+                    Ok(c) if c.dirty.is_some() => ItemStatus::Syncing,
+                    Ok(c) if c.have.iter().any(|&h| h) => ItemStatus::Cached,
+                    Ok(_) => ItemStatus::Cloud,
+                    // Busy being read/written right now: treat as cached (or syncing if dirty).
+                    Err(_) => ItemStatus::Cached,
+                };
+            }
+        }
+        if let Ok(meta) = std::fs::metadata(&path) {
+            if meta.blocks() > 0 || (meta.len() == 0 && path.with_extension("meta").exists()) {
+                return ItemStatus::Cached;
+            }
+        }
+        ItemStatus::Cloud
+    }
+
     /// Frees the disk space of every file that is neither open nor waiting
     /// to be sent. Returns files and bytes freed.
     pub fn free(&self) -> (u64, u64) {
@@ -475,5 +550,157 @@ impl Cache {
             }
         }
         freed
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct MemSource {
+        data: HashMap<String, Vec<u8>>,
+    }
+
+    impl Source for MemSource {
+        fn children(&self, _folder_id: &str) -> Result<Vec<Entry>, String> {
+            Ok(Vec::new())
+        }
+        fn read(&self, file_id: &str, offset: u64, len: u64) -> Result<Vec<u8>, String> {
+            let bytes = self.data.get(file_id).ok_or_else(|| "missing".to_owned())?;
+            let start = offset as usize;
+            let end = (offset + len) as usize;
+            Ok(bytes[start..end].to_vec())
+        }
+    }
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "bd-fuse-cache-test-{name}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn file_entry(id: &str, name: &str, size: u64) -> Entry {
+        Entry {
+            id: id.into(),
+            name: name.into(),
+            is_folder: false,
+            size,
+            modified: None,
+            version: "v1".into(),
+            shared: false,
+            read_only: false,
+            locked: false,
+            can_add: true,
+            can_edit: true,
+            can_delete: true,
+        }
+    }
+
+    #[test]
+    fn free_id_evicts_single_idle_file_and_leaves_others_untouched() {
+        let dir = temp_dir("single");
+        let cache = Cache::open(&dir).unwrap();
+        let data_a = vec![b'A'; 8192];
+        let data_b = vec![b'B'; 8192];
+        let src = MemSource {
+            data: HashMap::from([("f1".into(), data_a.clone()), ("f2".into(), data_b.clone())]),
+        };
+        let e1 = file_entry("f1", "a.bin", data_a.len() as u64);
+        let e2 = file_entry("f2", "b.bin", data_b.len() as u64);
+
+        assert_eq!(cache.status_of("f1"), ItemStatus::Cloud);
+        assert_eq!(cache.status_of("f2"), ItemStatus::Cloud);
+
+        // Hydrate and close both files.
+        for e in [&e1, &e2] {
+            let c = cache.get(e).unwrap();
+            let mut guard = c.lock().unwrap();
+            guard.opens += 1;
+            let bytes = guard.read(&src, 0, e.size).unwrap();
+            assert_eq!(bytes.len() as u64, e.size);
+            drop(guard);
+            cache.closed(&e.id);
+        }
+
+        assert_eq!(cache.status_of("f1"), ItemStatus::Cached);
+        assert_eq!(cache.status_of("f2"), ItemStatus::Cached);
+
+        // Evict only f1.
+        let freed = cache.free_id("f1");
+        assert!(freed >= 8192, "expected at least 8192 bytes freed, got {freed}");
+        assert_eq!(cache.status_of("f1"), ItemStatus::Cloud);
+        assert_eq!(cache.status_of("f2"), ItemStatus::Cached);
+
+        // Evicting f1 again returns 0.
+        assert_eq!(cache.free_id("f1"), 0);
+
+        // f1 backing file and .meta sidecar are both gone.
+        let p1 = dir.join(key("f1"));
+        assert!(!p1.exists());
+        assert!(!p1.with_extension("meta").exists());
+
+        // f2 backing file and .meta sidecar remain intact.
+        let p2 = dir.join(key("f2"));
+        assert!(p2.exists());
+        assert!(p2.with_extension("meta").exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn free_id_refuses_open_and_dirty_files() {
+        let dir = temp_dir("open-dirty");
+        let cache = Cache::open(&dir).unwrap();
+        let data = vec![b'X'; 8192];
+        let src = MemSource {
+            data: HashMap::from([("f-open".into(), data.clone()), ("f-dirty".into(), data.clone())]),
+        };
+        let e_open = file_entry("f-open", "open.bin", data.len() as u64);
+        let e_dirty = file_entry("f-dirty", "dirty.bin", data.len() as u64);
+
+        // Open and hydrate f-open, but do NOT close it.
+        {
+            let c = cache.get(&e_open).unwrap();
+            let mut guard = c.lock().unwrap();
+            guard.opens += 1;
+            guard.read(&src, 0, e_open.size).unwrap();
+        }
+        assert_eq!(cache.status_of("f-open"), ItemStatus::Cached);
+        assert_eq!(cache.free_id("f-open"), 0);
+
+        // Modify f-dirty and close it (still dirty, waiting for upload).
+        {
+            let c = cache.get(&e_dirty).unwrap();
+            let mut guard = c.lock().unwrap();
+            guard.opens += 1;
+            let how = Dirty {
+                base: "v1".into(),
+                parent_id: "root".into(),
+                name: "dirty.bin".into(),
+            };
+            guard.write(&src, 0, b"local-edit", &how).unwrap();
+            drop(guard);
+            cache.closed("f-dirty");
+        }
+        assert_eq!(cache.status_of("f-dirty"), ItemStatus::Syncing);
+        assert_eq!(cache.free_id("f-dirty"), 0);
+        // Dirty content and .dirty sidecar must still exist.
+        let p_dirty = dir.join(key("f-dirty"));
+        assert!(p_dirty.exists());
+        assert!(p_dirty.with_extension("dirty").exists());
+
+        // Closing f-open allows it to be evicted.
+        cache.closed("f-open");
+        assert!(cache.free_id("f-open") >= 8192);
+        assert_eq!(cache.status_of("f-open"), ItemStatus::Cloud);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

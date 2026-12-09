@@ -179,6 +179,32 @@ pub fn run_helper() -> bool {
     true
 }
 
+/// Helper modes of the Linux app: item context-menu actions (`--share`,
+/// `--copy-link`, `--manage-access`, `--view-online`, `--version-history`,
+/// `--free-file`) and non-hydrating sync status queries (`--status`).
+/// Returns `true` when handled and the process should exit.
+#[cfg(target_os = "linux")]
+pub fn run_helper() -> bool {
+    let mut args = std::env::args().skip(1);
+    let flag = args.next().unwrap_or_default();
+    let target = args.next().map(std::path::PathBuf::from);
+    match flag.as_str() {
+        linux::SHARE_FLAG
+        | linux::COPY_LINK_FLAG
+        | linux::MANAGE_ACCESS_FLAG
+        | linux::VIEW_ONLINE_FLAG
+        | linux::VERSION_HISTORY_FLAG
+        | linux::FREE_FILE_FLAG
+        | linux::STATUS_FLAG => {
+            if let Some(item) = target {
+                linux::run_helper_action(&flag, &item);
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
 /// Was the app started by the system at sign-in (no window wanted)?
 pub fn started_in_background() -> bool {
     #[cfg(all(target_os = "macos", feature = "mac-host"))]

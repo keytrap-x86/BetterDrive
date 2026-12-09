@@ -420,6 +420,30 @@ fn a_folder_is_listed_read_on_demand_and_follows_the_source() {
     assert_eq!(names(&root), ["Docs", "Test", "hello.txt", "more.txt"]);
     assert_eq!(std::fs::read(root.join("hello.txt")).unwrap(), b"hello again");
 
+    // Freeing a single file evicts only that file without touching other cached files,
+    // and checking item_status never triggers remote downloads.
+    let _ = drive.take_log();
+    assert_eq!(mounted.item_status(Path::new("more.txt")), bd_fuse::ItemStatus::Cloud);
+    assert!(drive.take_log().is_empty(), "item_status must never hydrate cloud-only files");
+    assert_eq!(mounted.item_status(Path::new("Docs")), bd_fuse::ItemStatus::Folder);
+    assert_eq!(mounted.item_status(Path::new("Docs/big.bin")), bd_fuse::ItemStatus::Cached);
+    assert_eq!(mounted.item_status(Path::new("hello.txt")), bd_fuse::ItemStatus::Cached);
+
+    // Evict only Docs/big.bin; hello.txt must remain cached.
+    let freed_one = mounted.free_file(Path::new("Docs/big.bin"));
+    assert!(freed_one >= big.len() as u64, "expected big.bin bytes freed, got {freed_one}");
+    assert_eq!(mounted.item_status(Path::new("Docs/big.bin")), bd_fuse::ItemStatus::Cloud);
+    assert_eq!(mounted.item_status(Path::new("hello.txt")), bd_fuse::ItemStatus::Cached);
+    assert_eq!(mounted.free_file(Path::new("Docs/big.bin")), 0);
+    assert_eq!(mounted.free_file(Path::new("Docs")), 0);
+    assert_eq!(mounted.free_file(Path::new("../escape")), 0);
+
+    // Re-read Docs/big.bin and wait briefly for the kernel's async FUSE release
+    // so bulk free_space below sees it idle and cached.
+    assert_eq!(std::fs::read(root.join("Docs/big.bin")).unwrap(), big);
+    std::thread::sleep(Duration::from_millis(50));
+    assert_eq!(mounted.item_status(Path::new("Docs/big.bin")), bd_fuse::ItemStatus::Cached);
+
     // Freeing space keeps every file readable.
     let (files, bytes) = mounted.free_space();
     assert!(files >= 2 && bytes >= big.len() as u64, "{files} files, {bytes} bytes");
