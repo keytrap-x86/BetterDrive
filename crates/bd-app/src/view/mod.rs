@@ -586,6 +586,8 @@ impl Render for MainView {
                 .into_any_element()
         };
 
+        let pending_link_dialog = self.render_pending_link_dialog(palette, cx);
+
         image_cache(self.image_cache.clone()).size_full().child(
             v_flex()
                 .relative()
@@ -607,6 +609,7 @@ impl Render for MainView {
                         ),
                 )
                 .child(content)
+                .children(pending_link_dialog)
                 .children(snackbar),
         )
     }

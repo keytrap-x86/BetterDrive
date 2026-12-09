@@ -19,8 +19,8 @@ use rust_i18n::t;
 
 use crate::theme::Tokens;
 use crate::ui::{
-    btn_ghost, card, divider, empty_state,
-    focus_handle, segmented, status_pill, ButtonCursorExt as _,
+    btn_ghost, card, divider, empty_state, focus_handle, segmented, severity_tag, status_pill,
+    ButtonCursorExt as _, SemanticTone,
 };
 
 use super::components::{localize_log_message, text};
@@ -101,8 +101,13 @@ impl MainView {
                 .collect(),
         );
         let live_badge = status_pill(
-            if paused { palette.warning } else { palette.success },
+            if paused {
+                SemanticTone::Warning
+            } else {
+                SemanticTone::Success
+            },
             text(if paused { t!("logs.paused") } else { t!("logs.live") }),
+            palette,
         );
         let view_logs_filter = cx.entity().clone();
         let logs_filter_idx = match filter {
@@ -284,10 +289,10 @@ impl MainView {
                             .map(|t| t.with_timezone(&chrono::Local).format("%H:%M:%S").to_string())
                             .unwrap_or_default()
                             .into();
-                        let (lvl_text, lvl_color) = match entry.level {
-                            LogLevel::Info => ("INFO", palette.primary),
-                            LogLevel::Warn => ("WARN", palette.warning),
-                            LogLevel::Error => ("ERR", palette.danger),
+                        let (lvl_text, lvl_tone) = match entry.level {
+                            LogLevel::Info => ("INFO", SemanticTone::Info),
+                            LogLevel::Warn => ("WARN", SemanticTone::Warning),
+                            LogLevel::Error => ("ERR", SemanticTone::Danger),
                         };
                         let area = area_label(&entry.area);
                         let account_label: &str = account_names
@@ -353,19 +358,7 @@ impl MainView {
                                                     .flex_none()
                                                     .child(ts),
                                             )
-                                            .child(
-                                                div()
-                                                    .px_1p5()
-                                                    .py_0p5()
-                                                    .rounded(px(4.))
-                                                    .bg(lvl_color.opacity(0.14))
-                                                    .text_xs()
-                                                    .font_family(mono.clone())
-                                                    .font_weight(FontWeight::MEDIUM)
-                                                    .text_color(lvl_color)
-                                                    .flex_none()
-                                                    .child(lvl_text),
-                                            )
+                                            .child(severity_tag(lvl_text, lvl_tone, palette))
                                             .child(
                                                 div()
                                                     .flex_1()

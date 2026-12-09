@@ -1,18 +1,18 @@
 //! Transfer rules (exclusions and bandwidth limits) and Account & connection accordions.
 
 use gpui_kit::assets::IconName;
-use gpui_kit::component::{h_flex, input::{Input, InputState}, v_flex, Icon, Sizable as _};
+use gpui_kit::component::{h_flex, input::{Input, InputState}, v_flex};
 use gpui_kit::{
-    div, prelude::FluentBuilder as _, px, AnyElement, Context, Div, Entity, FontWeight,
+    div, prelude::FluentBuilder as _, px, AnyElement, Context, Div, Entity,
     InteractiveElement as _, IntoElement, ParentElement as _, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Window,
+    Styled as _, Window,
 };
 use rust_i18n::t;
 
 use crate::theme::Tokens;
 use crate::ui::{
-    actions, animated_switch, btn_danger, btn_icon, btn_secondary, card, detail, divider, row,
-    state_detail, tinted_row, ButtonCursorExt as _,
+    actions, animated_switch, btn_danger, btn_icon_compact, btn_secondary, card, detail,
+    disclosure_header, divider, row, state_detail, tinted_row, ButtonCursorExt as _,
 };
 
 use super::components::{animated_disclosure, text, typed_limit};
@@ -63,53 +63,27 @@ impl MainView {
         };
         let rules_summary: SharedString = format!("{exclude_summary} · {limits_summary}").into();
 
-        let mut rules_card = card(palette).child(
-            h_flex()
-                .id("acc-rules")
-                .px_4()
-                .py_3()
-                .gap_3()
-                .items_center()
-                .cursor_pointer()
-                .rounded_t(px(11.))
-                .when(!open_rules, |el| el.rounded_b(px(11.)))
-                .hover(|s| s.bg(palette.row_hover))
-                .child(Icon::new(IconName::SlidersHorizontal).small().flex_none().text_color(palette.icon))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .text_sm()
-                        .font_weight(FontWeight::MEDIUM)
-                        .truncate()
-                        .child(text(t!("section.transfer_rules"))),
-                )
-                .child(
-                    div()
-                        .max_w(px(260.))
-                        .text_xs()
-                        .text_color(palette.muted)
-                        .truncate()
-                        .child(rules_summary),
-                )
-                .child(
-                    Icon::new(if open_rules {
-                        IconName::ChevronDown
-                    } else {
-                        IconName::ChevronRight
-                    })
-                    .xsmall()
-                    .flex_none()
-                    .text_color(palette.muted),
-                )
-                .on_click(cx.listener(|this, _, window, cx| {
+        let view_rules = cx.entity().clone();
+        let mut rules_card = card(palette).child(disclosure_header(
+            "acc-rules",
+            IconName::SlidersHorizontal,
+            text(t!("section.transfer_rules")),
+            rules_summary,
+            open_rules,
+            true,
+            palette,
+            window,
+            cx,
+            move |window, cx| {
+                view_rules.update(cx, |this, cx| {
                     if this.sync_ui.open_rules {
                         this.commit_limits(window, cx);
                     }
                     this.sync_ui.open_rules = !this.sync_ui.open_rules;
                     cx.notify();
-                })),
-        );
+                });
+            },
+        ));
 
         // Build transfer rules controls lazily only while the disclosure is visible;
         // once fully collapsed, drop the 3 InputState entities to keep memory minimal.
@@ -167,8 +141,9 @@ impl MainView {
                         .id(("exclusion", index))
                         .pl_2p5()
                         .pr_1()
-                        .py_0p5()
+                        .py(px(1.))
                         .gap_1()
+                        .items_center()
                         .rounded_full()
                         .bg(palette.surface_subtle)
                         .border_1()
@@ -177,12 +152,15 @@ impl MainView {
                         .font_family(mono_font.clone())
                         .child(SharedString::from(pattern.clone()))
                         .child(
-                            btn_icon(("remove-exclusion", index), IconName::Close)
-                                .size(px(20.))
-                                .rounded_full()
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.state.update(cx, |s, cx| s.remove_exclusion(&removed, cx))
-                                })),
+                            btn_icon_compact(
+                                ("remove-exclusion", index),
+                                IconName::Close,
+                                text(t!("exclude.remove", pattern = pattern.as_str())),
+                            )
+                            .rounded_full()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.state.update(cx, |s, cx| s.remove_exclusion(&removed, cx))
+                            })),
                         )
                 }));
             let dl_invalid = self.inputs.download_limit_invalid;
@@ -335,50 +313,24 @@ impl MainView {
         } else {
             text(t!("header.connected"))
         };
-        let mut account_card = card(palette).child(
-            h_flex()
-                .id("acc-account")
-                .px_4()
-                .py_3()
-                .gap_3()
-                .items_center()
-                .cursor_pointer()
-                .rounded_t(px(11.))
-                .when(!open_account, |el| el.rounded_b(px(11.)))
-                .hover(|s| s.bg(palette.row_hover))
-                .child(Icon::new(IconName::CircleUser).small().flex_none().text_color(palette.icon))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .text_sm()
-                        .font_weight(FontWeight::MEDIUM)
-                        .truncate()
-                        .child(text(t!("section.account_connection"))),
-                )
-                .child(
-                    div()
-                        .max_w(px(260.))
-                        .text_xs()
-                        .text_color(palette.muted)
-                        .truncate()
-                        .child(account_summary),
-                )
-                .child(
-                    Icon::new(if open_account {
-                        IconName::ChevronDown
-                    } else {
-                        IconName::ChevronRight
-                    })
-                    .xsmall()
-                    .flex_none()
-                    .text_color(palette.muted),
-                )
-                .on_click(cx.listener(|this, _, _, cx| {
+        let view_account = cx.entity().clone();
+        let mut account_card = card(palette).child(disclosure_header(
+            "acc-account",
+            IconName::CircleUser,
+            text(t!("section.account_connection")),
+            account_summary,
+            open_account,
+            true,
+            palette,
+            window,
+            cx,
+            move |_, cx| {
+                view_account.update(cx, |this, cx| {
                     this.sync_ui.open_account = !this.sync_ui.open_account;
                     cx.notify();
-                })),
-        );
+                });
+            },
+        ));
         if let Some(panel) = animated_disclosure("panel-account", open_account, window, cx, |cx| {
             v_flex()
                 .rounded_b(px(11.))

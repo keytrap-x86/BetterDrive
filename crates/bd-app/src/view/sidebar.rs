@@ -11,7 +11,7 @@ use gpui_kit::component::{
 };
 use gpui_kit::{
     canvas, div, linear_color_stop, linear_gradient, prelude::FluentBuilder as _, px, Context, Div, Entity,
-    FontWeight, Hsla, InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, WeakEntity,
+    FontWeight, InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, WeakEntity,
     Window,
 };
 use rust_i18n::t;
@@ -20,8 +20,11 @@ use crate::accounts::Accounts;
 use crate::telemetry::{format_net_rate, TelemetrySampler};
 use crate::theme::Tokens;
 use crate::ui::{
-    btn_icon,
+    btn_icon_compact,
+    count_badge,
     focus_handle,
+    telemetry_chip,
+    SemanticTone,
 };
 
 use super::components::{paint_series, service_icon, text};
@@ -78,7 +81,7 @@ impl TelemetryFooter {
 }
 
 impl Render for TelemetryFooter {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let tokens = Tokens::from_theme(cx.theme());
         let paused = self.accounts.read(cx).shown().read(cx).transfers.prefs.paused;
         let ram: Vec<f32> = self.telemetry.ram_mb.iter().copied().collect();
@@ -143,38 +146,53 @@ impl Render for TelemetryFooter {
                 linear_color_stop(tokens.sidebar.opacity(0.0), 1.0),
             ));
 
-        let legend_chip = |id: &'static str, idx: u8, color: Hsla, label: String| {
-            let is_focused = focused == Some(idx);
-            let dimmed = focused.is_some() && !is_focused;
-            h_flex()
-                .id(id)
-                .px_1p5()
-                .py_0p5()
-                .gap_1()
-                .items_center()
-                .rounded(px(5.))
-                .cursor_pointer()
-                .when(is_focused, |el| el.bg(color.opacity(0.14)))
-                .hover(|s| s.bg(tokens.row_hover))
-                .opacity(if dimmed { 0.45 } else { 1.0 })
-                .child(div().size(px(5.5)).flex_none().rounded_full().bg(color))
-                .child(
-                    div()
-                        .text_size(px(10.5))
-                        .font_family(Tokens::mono_font())
-                        .text_color(if is_focused { tokens.fg } else { tokens.muted })
-                        .whitespace_nowrap()
-                        .child(label),
-                )
-                .on_click(cx.listener(move |this, _, _, cx| {
+        let footer = cx.entity().clone();
+        let make_toggle = |idx: u8| {
+            let footer = footer.clone();
+            move |_: &mut Window, cx: &mut gpui_kit::App| {
+                footer.update(cx, |this, cx| {
                     this.focused_metric = if this.focused_metric == Some(idx) {
                         None
                     } else {
                         Some(idx)
                     };
                     cx.notify();
-                }))
+                });
+            }
         };
+        let ram_chip = telemetry_chip(
+            "m-ram",
+            ram_color,
+            format!("{:.0}M", last_ram),
+            focused == Some(0),
+            focused.is_some() && focused != Some(0),
+            tokens,
+            window,
+            cx,
+            make_toggle(0),
+        );
+        let cpu_chip = telemetry_chip(
+            "m-cpu",
+            cpu_color,
+            format!("{:.1}%", last_cpu),
+            focused == Some(1),
+            focused.is_some() && focused != Some(1),
+            tokens,
+            window,
+            cx,
+            make_toggle(1),
+        );
+        let net_chip = telemetry_chip(
+            "m-net",
+            net_color,
+            format_net_rate(last_net),
+            focused == Some(2),
+            focused.is_some() && focused != Some(2),
+            tokens,
+            window,
+            cx,
+            make_toggle(2),
+        );
 
         v_flex()
             .mx(px(-12.))
@@ -198,9 +216,9 @@ impl Render for TelemetryFooter {
                     .items_center()
                     .justify_between()
                     .gap_0p5()
-                    .child(legend_chip("m-ram", 0, ram_color, format!("{:.0}M", last_ram)))
-                    .child(legend_chip("m-cpu", 1, cpu_color, format!("{:.1}%", last_cpu)))
-                    .child(legend_chip("m-net", 2, net_color, format_net_rate(last_net))),
+                    .child(ram_chip)
+                    .child(cpu_chip)
+                    .child(net_chip),
             )
     }
 }
@@ -466,10 +484,7 @@ impl MainView {
             )
             .when(can_add, |bar| {
                 bar.child(
-                    btn_icon("switcher-add-account", IconName::Plus)
-                        .size(px(24.))
-                        .rounded(px(6.))
-                        .tooltip(text(t!("accounts.add")))
+                    btn_icon_compact("switcher-add-account", IconName::Plus, text(t!("accounts.add")))
                         .on_click(cx.listener(|this, _, _, cx| {
                             let added = this.accounts.update(cx, |accounts, cx| accounts.add(cx));
                             if let Err(e) = added {
@@ -532,15 +547,8 @@ impl MainView {
                         icon: IconName,
                         label: SharedString,
                         count: usize,
-                        badge_color: Hsla| {
+                        badge_tone: SemanticTone| {
             let active = current == page;
-            let badge = (count > 0).then(|| {
-                if count > 99 {
-                    SharedString::from("99+")
-                } else {
-                    SharedString::from(count.to_string())
-                }
-            });
             let fh = focus_handle(id, window, cx);
             h_flex()
                 .id(id)
@@ -570,25 +578,7 @@ impl MainView {
                     tokens.icon
                 }))
                 .child(div().flex_1().min_w_0().whitespace_nowrap().truncate().child(label))
-                .when_some(badge, |item, count_text| {
-                    item.child(
-                        div()
-                            .min_w(px(18.))
-                            .h(px(18.))
-                            .px_1p5()
-                            .flex()
-                            .flex_none()
-                            .items_center()
-                            .justify_center()
-                            .rounded_full()
-                            .bg(badge_color)
-                            .text_size(px(11.))
-                            .line_height(px(11.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(gpui_kit::white())
-                            .child(count_text),
-                    )
-                })
+                .when(count > 0, |item| item.child(count_badge(count, badge_tone, tokens)))
                 .on_click(cx.listener(move |this, _, _, cx| this.show(page, cx)))
                 .on_key_down(cx.listener(move |this, ev: &gpui_kit::KeyDownEvent, _, cx| {
                     if matches!(ev.keystroke.key.as_str(), "enter" | "space") {
@@ -602,15 +592,15 @@ impl MainView {
             IconName::RefreshCw,
             text(t!("page.sync")),
             refusal_count,
-            tokens.danger,
+            SemanticTone::Danger,
         );
         let nav_activity = item(
             "nav-activity",
             Page::Activity,
             IconName::Activity,
-            text(t!("page.sync.activity")),
+            text(t!("page.activity")),
             activity_error_count,
-            tokens.warning,
+            SemanticTone::Warning,
         );
         let nav_settings = item(
             "nav-settings",
@@ -618,7 +608,7 @@ impl MainView {
             IconName::Settings,
             text(t!("page.settings")),
             0,
-            tokens.danger,
+            SemanticTone::Danger,
         );
 
         let nav_group = div()

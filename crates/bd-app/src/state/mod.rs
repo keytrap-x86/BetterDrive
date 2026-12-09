@@ -370,6 +370,7 @@ impl AppState {
         cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
             let (activity, log_seq, logs) = cx
                 .background_spawn(async move {
+                    bd_activity::reload();
                     (bd_activity::snapshot(), bd_activity::log_seq(), bd_activity::logs())
                 })
                 .await;
@@ -545,7 +546,9 @@ impl AppState {
     }
 
     pub fn open_url(&self, url: &str, cx: &mut Context<Self>) {
-        cx.open_url(url);
+        if is_safe_https_url(url) {
+            cx.open_url(url);
+        }
     }
 
     pub fn set_launch_at_login(&mut self, wanted: bool, cx: &mut Context<Self>) {
@@ -577,4 +580,8 @@ impl AppState {
         cx.refresh_windows();
         cx.notify();
     }
+}
+
+pub(super) fn is_safe_https_url(url: &str) -> bool {
+    bd_ffi::is_valid_https_url(url)
 }

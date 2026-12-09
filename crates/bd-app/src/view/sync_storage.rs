@@ -5,16 +5,16 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::{h_flex, progress::Progress, v_flex, Icon, Sizable as _};
 use gpui_kit::{
     div, prelude::FluentBuilder as _, px, AnyElement, Context, Div, FontWeight,
-    InteractiveElement as _, IntoElement, ParentElement as _, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Window,
+    IntoElement, ParentElement as _, SharedString,
+    Styled as _, Window,
 };
 use rust_i18n::t;
 
 use crate::state::{group_thousands, human_size, DownloadCheck};
 use crate::theme::Tokens;
 use crate::ui::{
-    actions, btn_danger, btn_ghost, btn_primary, btn_secondary, card, detail, divider,
-    row, state_detail, ButtonCursorExt as _,
+    actions, btn_danger, btn_ghost, btn_primary, btn_secondary, card, detail, disclosure_header,
+    divider, row, state_detail, ButtonCursorExt as _,
 };
 
 use super::components::{animated_disclosure, text};
@@ -56,50 +56,24 @@ impl MainView {
         let on_demand_actions = state.storage.on_demand_actions;
         let choosing_folders = self.sync_ui.choosing_folders;
 
-        let mut offline_card = card(palette).child(
-            h_flex()
-                .id("acc-offline")
-                .px_4()
-                .py_3()
-                .gap_3()
-                .items_center()
-                .cursor_pointer()
-                .rounded_t(px(11.))
-                .when(!open_offline, |el| el.rounded_b(px(11.)))
-                .hover(|s| s.bg(palette.row_hover))
-                .child(Icon::new(IconName::Folder).small().flex_none().text_color(palette.icon))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .text_sm()
-                        .font_weight(FontWeight::MEDIUM)
-                        .truncate()
-                        .child(text(t!("section.offline"))),
-                )
-                .child(
-                    div()
-                        .max_w(px(260.))
-                        .text_xs()
-                        .text_color(palette.muted)
-                        .truncate()
-                        .child(offline_summary),
-                )
-                .child(
-                    Icon::new(if open_offline {
-                        IconName::ChevronDown
-                    } else {
-                        IconName::ChevronRight
-                    })
-                    .xsmall()
-                    .flex_none()
-                    .text_color(palette.muted),
-                )
-                .on_click(cx.listener(|this, _, _, cx| {
+        let view_offline = cx.entity().clone();
+        let mut offline_card = card(palette).child(disclosure_header(
+            "acc-offline",
+            IconName::Folder,
+            text(t!("section.offline")),
+            offline_summary,
+            open_offline,
+            true,
+            palette,
+            window,
+            cx,
+            move |_, cx| {
+                view_offline.update(cx, |this, cx| {
                     this.sync_ui.open_offline = !this.sync_ui.open_offline;
                     cx.notify();
-                })),
-        );
+                });
+            },
+        ));
 
         let mut folder = self.sync_offline_folder_controls(snap, enabled_detail, folder_name_present, palette, cx);
         if on_demand_actions && folder_enabled == Some(true) {

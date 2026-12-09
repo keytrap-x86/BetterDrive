@@ -4,11 +4,11 @@
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
     h_flex,
-    v_flex, Icon, Sizable as _,
+    v_flex, Icon,
 };
 use gpui_kit::{
     div, prelude::FluentBuilder as _, px, AnyElement, Context,
-    FontWeight, InteractiveElement as _, IntoElement, ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _,
+    IntoElement, ParentElement as _, SharedString, Styled as _,
     Window,
 };
 use rust_i18n::t;
@@ -17,7 +17,9 @@ use crate::i18n::Language;
 use crate::settings::Appearance;
 use crate::theme::Tokens;
 use crate::ui::{
-    actions, animated_switch, btn_ghost, btn_primary, btn_secondary, card, detail, divider, heading, row, section, segmented, state_detail, ButtonCursorExt as _,
+    actions, animated_switch, btn_ghost, btn_primary, btn_secondary, card, detail,
+    disclosure_header, divider, heading, row, section, segmented, state_detail,
+    ButtonCursorExt as _,
 };
 
 use super::components::{animated_disclosure, issues_url, logo, source_url, text, wordmark};
@@ -271,51 +273,27 @@ impl MainView {
 
         let show_diag_row = has_onedrive || !data_path.is_empty();
         if show_diag_row {
-            about_card = about_card.child(divider(palette)).child(
-                h_flex()
-                    .id("acc-diag")
-                    .px_4()
-                    .py_3()
-                    .gap_3()
-                    .items_center()
-                    .cursor_pointer()
-                    .when(!open_diag, |el| el.rounded_b(px(11.)))
-                    .hover(|s| s.bg(palette.row_hover))
-                    .child(Icon::new(IconName::ScrollText).small().flex_none().text_color(palette.icon))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .text_sm()
-                            .font_weight(FontWeight::MEDIUM)
-                            .truncate()
-                            .child(text(t!("section.diagnostics"))),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(palette.muted)
-                            .truncate()
-                            .child(text(t!("section.diagnostics_summary"))),
-                    )
-                    .child(
-                        Icon::new(if open_diag {
-                            IconName::ChevronDown
-                        } else {
-                            IconName::ChevronRight
-                        })
-                        .xsmall()
-                        .flex_none()
-                        .text_color(palette.muted),
-                    )
-                    .on_click(cx.listener(|this, _, _, cx| {
+            let view_diag = cx.entity().clone();
+            about_card = about_card.child(divider(palette)).child(disclosure_header(
+                "acc-diag",
+                IconName::ScrollText,
+                text(t!("section.diagnostics")),
+                text(t!("section.diagnostics_summary")),
+                open_diag,
+                false,
+                palette,
+                window,
+                cx,
+                move |_, cx| {
+                    view_diag.update(cx, |this, cx| {
                         this.sync_ui.open_diagnostics = !this.sync_ui.open_diagnostics;
                         if this.sync_ui.open_diagnostics {
                             this.app.update(cx, |s, cx| s.refresh_onedrive(cx));
                         }
                         cx.notify();
-                    })),
-            );
+                    });
+                },
+            ));
 
             if let Some(panel) = animated_disclosure("panel-diag", open_diag, window, cx, |cx| {
                 let mut inner = v_flex()

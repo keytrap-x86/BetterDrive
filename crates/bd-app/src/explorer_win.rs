@@ -126,6 +126,27 @@ fn submenu_verb_key(class: &str, verb: &str) -> String {
     format!(r"Software\Classes\{class}\shell\{SUBMENU_KEY}\shell\{verb}")
 }
 
+fn warn_reg_set(res: std::io::Result<()>, path: &str, name: &str) -> bool {
+    match res {
+        Ok(()) => true,
+        Err(err) => {
+            tracing::warn!(path, name, error = %err, "registry set_value failed");
+            false
+        }
+    }
+}
+
+fn warn_reg_delete(res: std::io::Result<()>, op: &str, path: &str) -> bool {
+    match res {
+        Ok(()) => true,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+        Err(err) => {
+            tracing::warn!(op, path, error = %err, "registry delete failed");
+            false
+        }
+    }
+}
+
 fn delete_context_menu_keys(hkcu: &RegKey) -> bool {
     let mut removed = false;
     // Sweep `*`, `Directory`, and `AllFilesystemObjects` retroactively so any
@@ -144,22 +165,30 @@ fn delete_context_menu_keys(hkcu: &RegKey) -> bool {
                 })
                 .collect();
             for sub in stale {
-                if shell_key.delete_subkey_all(&sub).is_ok() {
+                let full_path = format!(r"{shell_path}\{sub}");
+                if warn_reg_delete(shell_key.delete_subkey_all(&sub), "delete_subkey_all", &full_path) {
                     removed = true;
                 }
             }
         }
         // Fallback explicit cleanup in case enumeration lacked permissions or subkey casing varied.
-        if hkcu.delete_subkey_all(verb_key(class, SUBMENU_KEY)).is_ok() {
+        let submenu_path = verb_key(class, SUBMENU_KEY);
+        if warn_reg_delete(
+            hkcu.delete_subkey_all(&submenu_path),
+            "delete_subkey_all",
+            &submenu_path,
+        ) {
             removed = true;
         }
         for verb in &VERBS {
-            if hkcu.delete_subkey_all(verb_key(class, verb.key)).is_ok() {
+            let path = verb_key(class, verb.key);
+            if warn_reg_delete(hkcu.delete_subkey_all(&path), "delete_subkey_all", &path) {
                 removed = true;
             }
         }
         for legacy in LEGACY_VERBS {
-            if hkcu.delete_subkey_all(verb_key(class, legacy)).is_ok() {
+            let path = verb_key(class, legacy);
+            if warn_reg_delete(hkcu.delete_subkey_all(&path), "delete_subkey_all", &path) {
                 removed = true;
             }
         }
@@ -240,25 +269,45 @@ pub fn refresh() {
     ];
     for class in CLASSES {
         let is_dir = class == "Directory";
-        let Ok((parent, _)) = hkcu.create_subkey(verb_key(class, SUBMENU_KEY)) else {
-            continue;
+        let parent_path = verb_key(class, SUBMENU_KEY);
+        let parent = match hkcu.create_subkey(&parent_path) {
+            Ok((key, _)) => key,
+            Err(err) => {
+                tracing::warn!(path = %parent_path, error = %err, "failed to create Explorer submenu registry key");
+                continue;
+            }
         };
-        let _ = parent.set_value("MUIVerb", &"BetterDrive");
-        let _ = parent.set_value("Icon", &format!("{exe},-8"));
+        warn_reg_set(parent.set_value("MUIVerb", &"BetterDrive"), &parent_path, "MUIVerb");
+        warn_reg_set(parent.set_value("Icon", &format!("{exe},-8")), &parent_path, "Icon");
         // Empty `SubCommands` tells Explorer to populate this cascading submenu from `.\shell\*`.
-        let _ = parent.set_value("SubCommands", &"");
-        let _ = parent.set_value("AppliesTo", &inside);
+        warn_reg_set(parent.set_value("SubCommands", &""), &parent_path, "SubCommands");
+        warn_reg_set(parent.set_value("AppliesTo", &inside), &parent_path, "AppliesTo");
         for (verb, label) in VERBS.iter().zip(&labels) {
             if is_dir && verb.files_only {
                 continue;
             }
-            let Ok((key, _)) = hkcu.create_subkey(submenu_verb_key(class, verb.key)) else {
-                continue;
+            let item_path = submenu_verb_key(class, verb.key);
+            let key = match hkcu.create_subkey(&item_path) {
+                Ok((key, _)) => key,
+                Err(err) => {
+                    tracing::warn!(path = %item_path, error = %err, "failed to create Explorer verb registry key");
+                    continue;
+                }
             };
-            let _ = key.set_value("MUIVerb", &label.to_string());
-            let _ = key.set_value("Icon", &format!("{exe},{}", verb.icon_id));
-            if let Ok((command, _)) = key.create_subkey("command") {
-                let _ = command.set_value("", &format!(r#""{exe}" {} "%1""#, verb.flag));
+            warn_reg_set(key.set_value("MUIVerb", &label.to_string()), &item_path, "MUIVerb");
+            warn_reg_set(key.set_value("Icon", &format!("{exe},{}", verb.icon_id)), &item_path, "Icon");
+            let cmd_path = format!(r"{item_path}\command");
+            match key.create_subkey("command") {
+                Ok((command, _)) => {
+                    warn_reg_set(
+                        command.set_value("", &format!(r#""{exe}" {} "%1""#, verb.flag)),
+                        &cmd_path,
+                        "",
+                    );
+                }
+                Err(err) => {
+                    tracing::warn!(path = %cmd_path, error = %err, "failed to create Explorer verb command key");
+                }
             }
         }
     }
@@ -313,14 +362,34 @@ fn load_hooked_progids(hkcu: &RegKey) -> Vec<String> {
 
 fn save_hooked_progids(hkcu: &RegKey, progids: &[String]) {
     if progids.is_empty() {
-        if let Ok(own) = hkcu.open_subkey_with_flags(OWN_REG_KEY, KEY_WRITE) {
-            let _ = own.delete_value(HOOKED_OFFICE_PROGIDS_VALUE);
+        match hkcu.open_subkey_with_flags(OWN_REG_KEY, KEY_WRITE) {
+            Ok(own) => {
+                let value_path = format!(r"{OWN_REG_KEY}\{HOOKED_OFFICE_PROGIDS_VALUE}");
+                warn_reg_delete(
+                    own.delete_value(HOOKED_OFFICE_PROGIDS_VALUE),
+                    "delete_value",
+                    &value_path,
+                );
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                tracing::warn!(path = OWN_REG_KEY, error = %err, "failed to open BetterDrive registry key to clear hooked ProgIds");
+            }
         }
         return;
     }
-    if let Ok((own, _)) = hkcu.create_subkey(OWN_REG_KEY) {
-        let joined = progids.join("\n");
-        let _ = own.set_value(HOOKED_OFFICE_PROGIDS_VALUE, &joined);
+    match hkcu.create_subkey(OWN_REG_KEY) {
+        Ok((own, _)) => {
+            let joined = progids.join("\n");
+            warn_reg_set(
+                own.set_value(HOOKED_OFFICE_PROGIDS_VALUE, &joined),
+                OWN_REG_KEY,
+                HOOKED_OFFICE_PROGIDS_VALUE,
+            );
+        }
+        Err(err) => {
+            tracing::warn!(path = OWN_REG_KEY, error = %err, "failed to create BetterDrive registry key for hooked ProgIds");
+        }
     }
 }
 
@@ -407,29 +476,70 @@ fn register_office_double_click(exe: &str, inside_applies_to: &str, label: &str)
     let mut hooked = Vec::new();
     for (progid, exts) in &active {
         let shell_path = format!(r"Software\Classes\{progid}\shell");
-        let Ok((shell_key, _)) = hkcu.create_subkey(&shell_path) else {
-            continue;
+        let shell_key = match hkcu.create_subkey(&shell_path) {
+            Ok((key, _)) => key,
+            Err(err) => {
+                tracing::warn!(path = %shell_path, error = %err, "failed to create Office ProgId shell key");
+                continue;
+            }
         };
         // Save any pre-existing non-BetterDrive default verb so uninstall/disable restores it.
         if let Ok(existing) = shell_key.get_value::<String, _>("") {
             if !existing.is_empty() && !existing.eq_ignore_ascii_case(OFFICE_DOUBLE_CLICK_VERB) {
-                if let Ok((own, _)) = hkcu.create_subkey(OWN_REG_KEY) {
-                    let _ = own.set_value(format!("PrevVerb_{progid}"), &existing);
+                let backup_name = format!("PrevVerb_{progid}");
+                let backed_up = match hkcu.create_subkey(OWN_REG_KEY) {
+                    Ok((own, _)) => warn_reg_set(own.set_value(&backup_name, &existing), OWN_REG_KEY, &backup_name),
+                    Err(err) => {
+                        tracing::warn!(
+                            path = OWN_REG_KEY,
+                            name = %backup_name,
+                            error = %err,
+                            "failed to open BetterDrive registry key to back up previous Office verb"
+                        );
+                        false
+                    }
+                };
+                if !backed_up {
+                    tracing::warn!(
+                        progid = %progid,
+                        "skipping Office double-click hook because backing up previous default verb failed"
+                    );
+                    continue;
                 }
             }
         }
-        let Ok((verb_key, _)) = shell_key.create_subkey(OFFICE_DOUBLE_CLICK_VERB) else {
-            continue;
+        let verb_path = format!(r"{shell_path}\{OFFICE_DOUBLE_CLICK_VERB}");
+        let verb_key = match shell_key.create_subkey(OFFICE_DOUBLE_CLICK_VERB) {
+            Ok((key, _)) => key,
+            Err(err) => {
+                tracing::warn!(path = %verb_path, error = %err, "failed to create Office double-click verb key");
+                continue;
+            }
         };
         let applies_to = format_progid_applies_to(inside_applies_to, exts);
-        let _ = verb_key.set_value("MUIVerb", &label);
-        let _ = verb_key.delete_value("Icon");
-        let _ = verb_key.set_value("AppliesTo", &applies_to);
-        let _ = verb_key.set_value("DefaultAppliesTo", &applies_to);
-        if let Ok((cmd_key, _)) = verb_key.create_subkey("command") {
-            let _ = cmd_key.set_value("", &format!(r#""{exe}" {OPEN_OFFICE_SMART_FLAG} "%1""#));
+        warn_reg_set(verb_key.set_value("MUIVerb", &label), &verb_path, "MUIVerb");
+        let icon_path = format!(r"{verb_path}\Icon");
+        warn_reg_delete(verb_key.delete_value("Icon"), "delete_value", &icon_path);
+        warn_reg_set(verb_key.set_value("AppliesTo", &applies_to), &verb_path, "AppliesTo");
+        warn_reg_set(
+            verb_key.set_value("DefaultAppliesTo", &applies_to),
+            &verb_path,
+            "DefaultAppliesTo",
+        );
+        let cmd_path = format!(r"{verb_path}\command");
+        match verb_key.create_subkey("command") {
+            Ok((cmd_key, _)) => {
+                warn_reg_set(
+                    cmd_key.set_value("", &format!(r#""{exe}" {OPEN_OFFICE_SMART_FLAG} "%1""#)),
+                    &cmd_path,
+                    "",
+                );
+            }
+            Err(err) => {
+                tracing::warn!(path = %cmd_path, error = %err, "failed to create Office double-click command key");
+            }
         }
-        let _ = shell_key.set_value("", &OFFICE_DOUBLE_CLICK_VERB);
+        warn_reg_set(shell_key.set_value("", &OFFICE_DOUBLE_CLICK_VERB), &shell_path, "");
         hooked.push(progid.clone());
     }
     save_hooked_progids(&hkcu, &hooked);
@@ -471,10 +581,16 @@ fn cleanup_progid_hook(hkcu: &RegKey, progid: &str) -> bool {
         return false;
     };
     let mut changed = false;
-    if shell_key.delete_subkey_all(OFFICE_DOUBLE_CLICK_VERB).is_ok() {
+    let verb_path = format!(r"{shell_path}\{OFFICE_DOUBLE_CLICK_VERB}");
+    if warn_reg_delete(
+        shell_key.delete_subkey_all(OFFICE_DOUBLE_CLICK_VERB),
+        "delete_subkey_all",
+        &verb_path,
+    ) {
         changed = true;
     }
     let prev_name = format!("PrevVerb_{progid}");
+    let mut remove_backup = true;
     if shell_key
         .get_value::<String, _>("")
         .is_ok_and(|v| v.eq_ignore_ascii_case(OFFICE_DOUBLE_CLICK_VERB))
@@ -486,27 +602,46 @@ fn cleanup_progid_hook(hkcu: &RegKey, progid: &str) -> bool {
             .filter(|s| !s.is_empty());
         match prev {
             Some(v) => {
-                let _ = shell_key.set_value("", &v);
+                if warn_reg_set(shell_key.set_value("", &v), &shell_path, "") {
+                    changed = true;
+                } else {
+                    remove_backup = false;
+                }
             }
             None => {
-                let _ = shell_key.delete_value("");
+                if warn_reg_delete(shell_key.delete_value(""), "delete_value", &shell_path) {
+                    changed = true;
+                }
             }
         }
-        changed = true;
     }
-    if let Ok(own) = hkcu.open_subkey_with_flags(OWN_REG_KEY, KEY_WRITE) {
-        let _ = own.delete_value(&prev_name);
+    if remove_backup {
+        match hkcu.open_subkey_with_flags(OWN_REG_KEY, KEY_WRITE) {
+            Ok(own) => {
+                let backup_path = format!(r"{OWN_REG_KEY}\{prev_name}");
+                warn_reg_delete(own.delete_value(&prev_name), "delete_value", &backup_path);
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                tracing::warn!(
+                    path = OWN_REG_KEY,
+                    name = %prev_name,
+                    error = %err,
+                    "failed to open BetterDrive registry key to delete saved Office verb"
+                );
+            }
+        }
     }
     // Remove empty `shell` / `<ProgId>` HKCU subkeys so nothing is left behind.
     let shell_empty = shell_key.enum_keys().next().is_none() && shell_key.enum_values().next().is_none();
     drop(shell_key);
     if shell_empty {
-        let _ = hkcu.delete_subkey(&shell_path);
+        warn_reg_delete(hkcu.delete_subkey(&shell_path), "delete_subkey", &shell_path);
         let progid_path = format!(r"Software\Classes\{progid}");
         if let Ok(pk) = hkcu.open_subkey_with_flags(&progid_path, KEY_READ) {
             if pk.enum_keys().next().is_none() && pk.enum_values().next().is_none() {
                 drop(pk);
-                let _ = hkcu.delete_subkey(&progid_path);
+                warn_reg_delete(hkcu.delete_subkey(&progid_path), "delete_subkey", &progid_path);
             }
         }
     }

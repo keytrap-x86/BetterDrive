@@ -352,12 +352,15 @@ impl ItemMenu {
     /// The "…" button of a row.
     pub(super) fn button(&self, id: SharedString) -> impl IntoElement {
         let menu = self.clone();
-        btn_icon(id, IconName::Ellipsis)
-            .tooltip(text(t!(
+        btn_icon(
+            id,
+            IconName::Ellipsis,
+            text(t!(
                 "item.more",
                 name = self.what.rsplit('/').next().unwrap_or_default()
-            )))
-            .dropdown_menu(move |popup, _, _| menu.fill(popup))
+            )),
+        )
+        .dropdown_menu(move |popup, _, _| menu.fill(popup))
     }
 }
 

@@ -77,6 +77,7 @@ pub(super) fn spawn_initial_loops(state: &AppState, cx: &mut Context<AppState>) 
                     .background_spawn(async move {
                         let ap = if poll_activity {
                             let snap = if window_open {
+                                bd_activity::reload();
                                 bd_activity::snapshot()
                             } else {
                                 bd_activity::live_snapshot()

@@ -371,3 +371,281 @@ fn engine_client_backs_status_refusals_refresh_and_pref_save_transitions() {
     assert_eq!(call(fake.as_ref(), "noop", json!({})), Ok(Value::Null));
     let _ = (Account::default(), DiskUsage::Idle, DownloadCheck::Idle, SharedString::from("ok"));
 }
+
+#[test]
+fn resolve_local_path_rejects_traversal_and_unsafe_segments() {
+    use super::sync::resolve_local_path;
+
+    let root = std::path::PathBuf::from("/sync/root");
+    for bad in [
+        "..",
+        ".",
+        "../../canary.txt",
+        "..\\canary.txt",
+        "Documents/../secret.txt",
+        "Documents\\..\\secret.txt",
+        "C:canary.txt",
+        "Documents/C:canary.txt",
+        "Documents/file\0.txt",
+    ] {
+        assert_eq!(
+            resolve_local_path(Some(root.clone()), bad),
+            None,
+            "expected None for {bad:?}"
+        );
+    }
+    assert_eq!(resolve_local_path(None, "Documents/report.docx"), None);
+    assert_eq!(
+        resolve_local_path(Some(root.clone()), "Documents/report.docx"),
+        Some(root.join("Documents").join("report.docx"))
+    );
+    assert_eq!(resolve_local_path(Some(root.clone()), ""), Some(root));
+}
+
+#[test]
+fn migration_outcome_formats_full_migration_with_and_without_copied_files() {
+    use super::migration::{format_migration_outcome, MigrationOutcome};
+    use super::types::format_profile_folders;
+    use crate::host::MigrationReport;
+    use rust_i18n::t;
+
+    let no_copies = Ok(MigrationReport {
+        migrated: vec!["Desktop".into(), "Documents".into()],
+        copied_files: 0,
+        skipped: Vec::new(),
+        failed_files: Vec::new(),
+    });
+    let expected_names = format_profile_folders(&["Desktop".into(), "Documents".into()]);
+    assert_eq!(
+        format_migration_outcome(Some(&no_copies), None, false),
+        MigrationOutcome {
+            status: Some(t!("status.folders_migrated", folders = expected_names.clone()).into_owned()),
+            error: None,
+        }
+    );
+
+    let with_copies = Ok(MigrationReport {
+        migrated: vec!["Desktop".into(), "Documents".into()],
+        copied_files: 7,
+        skipped: Vec::new(),
+        failed_files: Vec::new(),
+    });
+    assert_eq!(
+        format_migration_outcome(Some(&with_copies), None, false),
+        MigrationOutcome {
+            status: Some(
+                t!(
+                    "status.folders_migrated_copied",
+                    folders = expected_names,
+                    copied = 7u64
+                )
+                .into_owned()
+            ),
+            error: None,
+        }
+    );
+}
+
+#[test]
+fn migration_outcome_surfaces_all_skipped_reasons_and_kept_running_warning() {
+    use super::migration::format_migration_outcome;
+    use super::types::{format_profile_folders, profile_folder_label};
+    use crate::host::MigrationReport;
+    use rust_i18n::t;
+
+    let partial = Ok(MigrationReport {
+        migrated: vec!["Desktop".into()],
+        copied_files: 3,
+        skipped: vec![
+            ("Documents".into(), "permission denied".into()),
+            ("Pictures".into(), "path locked".into()),
+        ],
+        failed_files: Vec::new(),
+    });
+    let outcome = format_migration_outcome(Some(&partial), None, true);
+    let expected_names = format_profile_folders(&["Desktop".into()]);
+    assert_eq!(
+        outcome.status,
+        Some(
+            t!(
+                "status.folders_migrated_copied",
+                folders = expected_names,
+                copied = 3u64
+            )
+            .into_owned()
+        )
+    );
+    let expected_error = [
+        format!("{}: permission denied", profile_folder_label("Documents")),
+        format!("{}: path locked", profile_folder_label("Pictures")),
+        t!("error.onedrive_kept_running").into_owned(),
+    ]
+    .join(" · ");
+    assert_eq!(outcome.error, Some(expected_error));
+}
+
+#[test]
+fn migration_outcome_warns_on_zero_folder_unmatched_report() {
+    use super::migration::format_migration_outcome;
+    use crate::host::MigrationReport;
+    use rust_i18n::t;
+
+    let empty = Ok(MigrationReport::default());
+
+    let settings_outcome = format_migration_outcome(Some(&empty), None, false);
+    assert_eq!(settings_outcome.status, None);
+    assert_eq!(
+        settings_outcome.error,
+        Some(t!("error.migration_no_folders").into_owned())
+    );
+
+    let setup_outcome = format_migration_outcome(Some(&empty), None, true);
+    assert_eq!(setup_outcome.status, None);
+    assert_eq!(
+        setup_outcome.error,
+        Some(
+            [
+                t!("error.migration_no_folders").into_owned(),
+                t!("error.onedrive_kept_running").into_owned(),
+            ]
+            .join(" · ")
+        )
+    );
+}
+
+#[test]
+fn should_stop_onedrive_gates_on_complete_migration() {
+    use super::migration::should_stop_onedrive;
+    use crate::host::MigrationReport;
+
+    let full = Ok(MigrationReport {
+        migrated: vec!["Desktop".into()],
+        copied_files: 0,
+        skipped: Vec::new(),
+        failed_files: Vec::new(),
+    });
+    let partial = Ok(MigrationReport {
+        migrated: vec!["Desktop".into()],
+        copied_files: 0,
+        skipped: vec![("Documents".into(), "locked".into())],
+        failed_files: Vec::new(),
+    });
+    let empty = Ok(MigrationReport::default());
+    let failed: Result<MigrationReport, String> = Err("folder unavailable".into());
+
+    assert!(!should_stop_onedrive(false, None));
+    assert!(!should_stop_onedrive(false, Some(&full)));
+    assert!(should_stop_onedrive(true, None));
+    assert!(should_stop_onedrive(true, Some(&full)));
+    assert!(!should_stop_onedrive(true, Some(&partial)));
+    assert!(!should_stop_onedrive(true, Some(&empty)));
+    assert!(!should_stop_onedrive(true, Some(&failed)));
+}
+
+#[test]
+fn migration_outcome_combines_migration_and_onedrive_errors() {
+    use super::migration::format_migration_outcome;
+    use super::types::format_profile_folders;
+    use crate::host::MigrationReport;
+    use rust_i18n::t;
+
+    let failed: Result<MigrationReport, String> = Err("migration failed".into());
+    let combined = format_migration_outcome(Some(&failed), Some("OneDrive is still running"), false);
+    assert_eq!(combined.status, None);
+    assert_eq!(
+        combined.error,
+        Some("migration failed · OneDrive is still running".to_owned())
+    );
+
+    let full = Ok(MigrationReport {
+        migrated: vec!["Desktop".into()],
+        copied_files: 0,
+        skipped: Vec::new(),
+        failed_files: Vec::new(),
+    });
+    let full_with_od_err = format_migration_outcome(Some(&full), Some("OneDrive is still running"), false);
+    assert_eq!(
+        full_with_od_err.status,
+        Some(
+            t!(
+                "status.folders_migrated",
+                folders = format_profile_folders(&["Desktop".into()])
+            )
+            .into_owned()
+        )
+    );
+    assert_eq!(
+        full_with_od_err.error,
+        Some("OneDrive is still running".to_owned())
+    );
+
+    let no_migration_od_err = format_migration_outcome(None, Some("OneDrive is still running"), false);
+    assert_eq!(no_migration_od_err.status, None);
+    assert_eq!(
+        no_migration_od_err.error,
+        Some("OneDrive is still running".to_owned())
+    );
+}
+
+#[test]
+fn migration_report_error_summarizes_failed_files_and_skipped_folders() {
+    use std::path::PathBuf;
+    use super::migration::migration_report_error;
+
+    let empty = crate::host::MigrationReport::default();
+    assert_eq!(migration_report_error(&empty), None);
+
+    let skipped_only = crate::host::MigrationReport {
+        skipped: vec![("Desktop".into(), "access denied".into())],
+        ..Default::default()
+    };
+    let skipped_msg = migration_report_error(&skipped_only).expect("skipped notice");
+    assert!(skipped_msg.contains("access denied"));
+
+    let one_failed = crate::host::MigrationReport {
+        failed_files: vec![(PathBuf::from("C:/Users/me/OneDrive/Documents/report.docx"), "locked".into())],
+        ..Default::default()
+    };
+    let one_msg = migration_report_error(&one_failed).expect("single failure notice");
+    assert!(one_msg.contains("report.docx"));
+
+    let many_failed = crate::host::MigrationReport {
+        failed_files: vec![
+            (PathBuf::from("a.docx"), "locked".into()),
+            (PathBuf::from("b.xlsx"), "locked".into()),
+            (PathBuf::from("c.pptx"), "locked".into()),
+            (PathBuf::from("d.pdf"), "locked".into()),
+            (PathBuf::from("e.txt"), "locked".into()),
+        ],
+        ..Default::default()
+    };
+    let many_msg = migration_report_error(&many_failed).expect("capped failure notice");
+    assert!(many_msg.contains("a.docx"));
+    assert!(many_msg.contains("b.xlsx"));
+    assert!(many_msg.contains("c.pptx"));
+    assert!(!many_msg.contains("d.pdf"));
+    assert!(many_msg.contains("+2"));
+}
+
+#[test]
+fn open_url_guard_allows_only_https_with_host() {
+    use super::is_safe_https_url;
+
+    assert!(is_safe_https_url("https://onedrive.live.com/"));
+    assert!(is_safe_https_url(
+        "https://github.com/keytrap-x86/BetterDrive/releases"
+    ));
+    for bad in [
+        "",
+        "file:///tmp/canary.txt",
+        "FILE:///tmp/canary.txt",
+        "javascript:alert(1)",
+        "JavaScript:alert(1)",
+        "http://onedrive.live.com/",
+        "HTTP://onedrive.live.com/",
+        "https://",
+        "https:///path",
+    ] {
+        assert!(!is_safe_https_url(bad), "expected {bad:?} to be rejected");
+    }
+}

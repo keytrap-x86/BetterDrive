@@ -15,7 +15,7 @@ use rust_i18n::t;
 
 use crate::state::{group_thousands, human_size, DiskUsage, FolderList};
 use crate::theme::Tokens;
-use crate::ui::{animated_checkbox, btn_icon, btn_secondary, card, detail, divider, row};
+use crate::ui::{animated_checkbox, btn_icon_compact, btn_secondary, card, detail, divider, row};
 
 use super::components::{animated_disclosure, text};
 use super::sync::SyncSnap;
@@ -117,13 +117,14 @@ impl MainView {
                                         )
                                         .when(account_info.personal, |row| {
                                             row.child(
-                                                btn_icon("manage-storage", IconName::ExternalLink)
-                                                    .size(px(22.))
-                                                    .rounded(px(6.))
-                                                    .tooltip(text(t!("storage.manage")))
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.state.update(cx, |s, cx| s.manage_storage(cx))
-                                                    })),
+                                                btn_icon_compact(
+                                                    "manage-storage",
+                                                    IconName::ExternalLink,
+                                                    text(t!("storage.manage")),
+                                                )
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.state.update(cx, |s, cx| s.manage_storage(cx))
+                                                })),
                                             )
                                         }),
                                 ),
@@ -235,13 +236,14 @@ impl MainView {
                                                         .child(value_label),
                                                 )
                                                 .child(
-                                                    btn_icon("refresh-disk-usage", IconName::RefreshCw)
-                                                        .size(px(22.))
-                                                        .rounded(px(6.))
-                                                        .tooltip(text(t!("storage.disk_refresh")))
-                                                        .on_click(cx.listener(|this, _, _, cx| {
-                                                            this.state.update(cx, |s, cx| s.refresh_disk_usage(cx));
-                                                        })),
+                                                    btn_icon_compact(
+                                                        "refresh-disk-usage",
+                                                        IconName::RefreshCw,
+                                                        text(t!("storage.disk_refresh")),
+                                                    )
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.state.update(cx, |s, cx| s.refresh_disk_usage(cx));
+                                                    })),
                                                 ),
                                         ),
                                 )
@@ -320,13 +322,14 @@ impl MainView {
                                                     .child(text(t!("ondemand.download_size_unknown"))),
                                             )
                                             .child(
-                                                btn_icon("refresh-disk-usage", IconName::RefreshCw)
-                                                    .size(px(22.))
-                                                    .rounded(px(6.))
-                                                    .tooltip(text(t!("storage.disk_refresh")))
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.state.update(cx, |s, cx| s.refresh_disk_usage(cx));
-                                                    })),
+                                                btn_icon_compact(
+                                                    "refresh-disk-usage",
+                                                    IconName::RefreshCw,
+                                                    text(t!("storage.disk_refresh")),
+                                                )
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.state.update(cx, |s, cx| s.refresh_disk_usage(cx));
+                                                })),
                                             ),
                                     ),
                             ),

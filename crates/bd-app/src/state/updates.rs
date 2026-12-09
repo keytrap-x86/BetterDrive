@@ -88,7 +88,9 @@ impl AppState {
                                 Some(file) => this.install_update(version, file, asked, cx),
                                 None => {
                                     if asked {
-                                        if let Some(page) = release["page"].as_str() {
+                                        if let Some(page) =
+                                            release["page"].as_str().filter(|u| super::is_safe_https_url(u))
+                                        {
                                             cx.open_url(page);
                                         }
                                     } else {

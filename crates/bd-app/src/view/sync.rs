@@ -260,16 +260,14 @@ impl MainView {
                         })),
                 )
                 .child(
-                    btn_icon("refresh", IconName::RefreshCw)
-                        .tooltip(text(t!("folder.refresh")))
+                    btn_icon("refresh", IconName::RefreshCw, text(t!("folder.refresh")))
                         .disabled_cursor(busy || paused)
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.state.update(cx, |s, cx| s.refresh(cx))
                         })),
                 )
                 .child(
-                    btn_icon("hero-open-online", IconName::ExternalLink)
-                        .tooltip(text(t!("item.view_online")))
+                    btn_icon("hero-open-online", IconName::ExternalLink, text(t!("item.view_online")))
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.state.update(cx, |s, cx| s.view_online("", cx));
                         })),
@@ -531,7 +529,7 @@ impl MainView {
         {
             let state = self.state.read(cx);
             let acct_data = state.auth.data_path.as_ref();
-            let frees_files = state.storage.on_demand_actions;
+            let frees_files = state.storage.frees_files;
             let recent_files: Vec<bd_activity::Past> = state
                 .sync
                 .activity

@@ -459,12 +459,13 @@ impl AppState {
     }
 
     pub fn local_path(&self, what: &str) -> Option<std::path::PathBuf> {
-        let mut path = self.host.folder_path()?;
-        path.extend(what.split('/').filter(|part| !part.is_empty()));
-        Some(path)
+        resolve_local_path(self.host.folder_path(), what)
     }
 
     pub fn open_item(&mut self, what: &str, cx: &mut Context<Self>) {
+        if !bd_model::names::is_safe_relative_path(what) {
+            return;
+        }
         if self.host.open_item(what) {
             return;
         }
@@ -475,6 +476,9 @@ impl AppState {
 
     /// Shows an item in the file manager.
     pub fn reveal_item(&mut self, what: &str, cx: &mut Context<Self>) {
+        if !bd_model::names::is_safe_relative_path(what) {
+            return;
+        }
         if self.host.reveal_item(what) {
             return;
         }
@@ -522,7 +526,13 @@ impl AppState {
 
     /// Opens the item on the OneDrive website.
     pub fn view_online(&mut self, what: &str, cx: &mut Context<Self>) {
-        self.item_address("web_url", what, cx, |_, url, _, cx| cx.open_url(&url));
+        self.item_address("web_url", what, cx, |this, url, _, cx| {
+            if super::is_safe_https_url(&url) {
+                cx.open_url(&url);
+            } else {
+                this.tell(Status::error(t!("error.engine_unavailable")), cx);
+            }
+        });
     }
 
     /// Puts a view-only sharing link of the item in the clipboard.
@@ -633,5 +643,9 @@ impl AppState {
         self.update_menu();
         cx.notify();
     }
+}
 
+pub(super) fn resolve_local_path(base: Option<std::path::PathBuf>, what: &str) -> Option<std::path::PathBuf> {
+    let base = base?;
+    bd_model::names::safe_join(&base, what)
 }

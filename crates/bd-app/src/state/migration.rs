@@ -7,9 +7,154 @@ use gpui_kit::{AppContext as _, AsyncApp, Context, WeakEntity};
 use rust_i18n::t;
 use serde_json::json;
 
+use crate::host::{MigrationReport, OneDriveFound};
+
 use super::engine::{call, engine};
 use super::types::{format_profile_folders, group_thousands, human_size, profile_folder_label};
 use super::{now, place_of, AppState, SetupChoices, Status};
+
+/// Whether `finish_setup` should stop OneDrive given the user's choice and any
+/// requested profile-folder migration result.
+///
+/// Stopping OneDrive is skipped when migration was requested and either failed,
+/// skipped any folder, failed to copy any file, or migrated zero folders so the
+/// user's unmigrated profile folders do not silently stop syncing.
+pub(super) fn should_stop_onedrive(
+    stop_onedrive: bool,
+    migration: Option<&Result<MigrationReport, String>>,
+) -> bool {
+    if !stop_onedrive {
+        return false;
+    }
+    match migration {
+        None => true,
+        Some(Ok(report)) => {
+            !report.migrated.is_empty() && report.skipped.is_empty() && report.failed_files.is_empty()
+        }
+        Some(Err(_)) => false,
+    }
+}
+
+/// Formats a concise user-facing error notice when a Windows profile folder
+/// migration report contains failed file copies or skipped folders.
+pub(super) fn migration_report_error(report: &MigrationReport) -> Option<String> {
+    const MAX_FILES_SHOWN: usize = 3;
+
+    if !report.failed_files.is_empty() {
+        let total = report.failed_files.len();
+        let shown: Vec<String> = report
+            .failed_files
+            .iter()
+            .take(MAX_FILES_SHOWN)
+            .map(|(path, _)| {
+                path.file_name()
+                    .unwrap_or_else(|| path.as_os_str())
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        let files_joined = shown.join(", ");
+        let files = if total > MAX_FILES_SHOWN {
+            t!(
+                "error.migration_files_more",
+                files = files_joined,
+                more = total - MAX_FILES_SHOWN
+            )
+            .into_owned()
+        } else {
+            files_joined
+        };
+        let msg = if total == 1 {
+            t!("error.migration_files_failed_one", files = files).into_owned()
+        } else {
+            t!("error.migration_files_failed_many", count = total, files = files).into_owned()
+        };
+        return Some(msg);
+    }
+
+    if !report.skipped.is_empty() {
+        let details: Vec<String> = report
+            .skipped
+            .iter()
+            .map(|(folder, reason)| format!("{}: {reason}", profile_folder_label(folder)))
+            .collect();
+        return Some(details.join("; "));
+    }
+
+    None
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct MigrationOutcome {
+    pub(super) status: Option<String>,
+    pub(super) error: Option<String>,
+}
+
+/// Converts a profile-folder migration result and any OneDrive stop error into
+/// a localized status line (when folders moved) and an optional combined error notice.
+pub(super) fn format_migration_outcome(
+    migration: Option<&Result<MigrationReport, String>>,
+    onedrive_err: Option<&str>,
+    onedrive_kept_running: bool,
+) -> MigrationOutcome {
+    let mut status = None;
+    let mut errors = Vec::new();
+
+    match migration {
+        None => {}
+        Some(Err(err)) => errors.push(err.clone()),
+        Some(Ok(report)) => {
+            if !report.migrated.is_empty() {
+                let names = format_profile_folders(&report.migrated);
+                status = Some(if report.copied_files > 0 {
+                    t!(
+                        "status.folders_migrated_copied",
+                        folders = names,
+                        copied = report.copied_files
+                    )
+                    .into_owned()
+                } else {
+                    t!("status.folders_migrated", folders = names).into_owned()
+                });
+            }
+            if !report.failed_files.is_empty() {
+                if let Some(msg) = migration_report_error(report) {
+                    errors.push(msg);
+                }
+            }
+            for (folder, reason) in &report.skipped {
+                errors.push(format!("{}: {reason}", profile_folder_label(folder)));
+            }
+            if report.migrated.is_empty() && report.skipped.is_empty() && report.failed_files.is_empty() {
+                errors.push(t!("error.migration_no_folders").into_owned());
+            }
+        }
+    }
+
+    if onedrive_kept_running {
+        errors.push(t!("error.onedrive_kept_running").into_owned());
+    }
+    if let Some(err) = onedrive_err {
+        errors.push(err.to_owned());
+    }
+
+    let error = (!errors.is_empty()).then(|| errors.join(" · "));
+    MigrationOutcome { status, error }
+}
+
+struct FinishSetupResult {
+    launch: bool,
+    prefs: Prefs,
+    onedrive: Option<OneDriveFound>,
+    onedrive_stopped: bool,
+    takeover_active: bool,
+    migrated_folders: Vec<String>,
+    takeover_notice: Option<String>,
+    migrate_result: Option<Result<MigrationReport, String>>,
+    onedrive_err: Option<String>,
+    onedrive_kept_running: bool,
+    synced_items: u64,
+}
 
 impl AppState {
     pub fn matching_takeover_drive(&self) -> Option<crate::host::DetectedDrive> {
@@ -214,19 +359,24 @@ impl AppState {
                 }
                 // Migrate Windows profile folders AFTER the BetterDrive folder is ready
                 // and BEFORE stopping OneDrive so Explorer stops touching OneDrive's root.
-                let migrate_err = if migrate_folders {
+                let migrate_result: Option<Result<MigrationReport, String>> = if migrate_folders {
                     match (host.data_dir(), host.folder_path()) {
-                        (Ok(account_data_dir), Some(folder)) => host
-                            .migrate_profile_folders(&account_data_dir, &folder, account_email.as_deref())
-                            .err(),
-                        _ => Some(t!("error.folder_unavailable").into_owned()),
+                        (Ok(account_data_dir), Some(folder)) => Some(host.migrate_profile_folders(
+                            &account_data_dir,
+                            &folder,
+                            account_email.as_deref(),
+                        )),
+                        _ => Some(Err(t!("error.folder_unavailable").into_owned())),
                     }
                 } else {
                     None
                 };
                 // Stopping the official OneDrive app is best-effort: never abort initial
-                // sync or folder registration if the OS prevents terminating it.
-                let onedrive_err = if stop_onedrive {
+                // sync or folder registration if the OS prevents terminating it, and never
+                // stop OneDrive if a requested profile-folder migration did not complete.
+                let stop_allowed = should_stop_onedrive(stop_onedrive, migrate_result.as_ref());
+                let onedrive_kept_running = stop_onedrive && !stop_allowed;
+                let onedrive_err = if stop_allowed {
                     host.stop_onedrive().err()
                 } else {
                     None
@@ -236,37 +386,44 @@ impl AppState {
                 let onedrive_stopped = host.onedrive_stopped();
                 let takeover_active = host.takeover_active();
                 let migrated_folders = host.migrated_folders();
-                Ok((
+                Ok(FinishSetupResult {
                     launch,
-                    serde_json::from_value::<Prefs>(saved).unwrap_or_default(),
+                    prefs: serde_json::from_value::<Prefs>(saved).unwrap_or_default(),
                     onedrive,
                     onedrive_stopped,
                     takeover_active,
                     migrated_folders,
                     takeover_notice,
-                    migrate_err.or(onedrive_err),
+                    migrate_result,
+                    onedrive_err,
+                    onedrive_kept_running,
                     synced_items,
-                ))
+                })
             },
-            |this, (launch, prefs, onedrive, onedrive_stopped, takeover_active, migrated_folders, takeover_notice, setup_err, synced_items)| {
+            |this, res| {
                 this.settings.onboarded = true;
                 this.settings.save();
-                this.updates.launch_at_login = launch;
-                this.transfers.prefs = prefs;
+                this.updates.launch_at_login = res.launch;
+                this.transfers.prefs = res.prefs;
                 this.sync.folder_enabled = this.host.folder_enabled().or(this.sync.folder_enabled);
                 this.sync.folder_name = this.host.folder_name().map(Into::into);
                 this.sync.folder_place = place_of(this.host.as_ref());
-                this.migration.onedrive = onedrive;
-                this.migration.onedrive_stopped = onedrive_stopped;
-                this.migration.takeover_active = takeover_active;
-                this.migration.migrated_folders = migrated_folders;
+                this.migration.onedrive = res.onedrive;
+                this.migration.onedrive_stopped = res.onedrive_stopped;
+                this.migration.takeover_active = res.takeover_active;
+                this.migration.migrated_folders = res.migrated_folders;
                 this.sync.last_sync = Some(now());
                 if !this.auth.secondary {
                     this.host.take_sync_links();
                 }
-                if let Some(err) = setup_err {
+                let outcome = format_migration_outcome(
+                    res.migrate_result.as_ref(),
+                    res.onedrive_err.as_deref(),
+                    res.onedrive_kept_running,
+                );
+                if let Some(err) = outcome.error {
                     this.sync.notice = Some(Status::error(err));
-                } else if let Some(msg) = takeover_notice {
+                } else if let Some(msg) = res.takeover_notice {
                     this.sync.notice = Some(Status::info(msg));
                 }
                 let notify_title = if this.auth.library {
@@ -286,10 +443,10 @@ impl AppState {
                 } else {
                     t!("notify.first_sync_title").into_owned()
                 };
-                let notify_body = if synced_items > 0 {
+                let notify_body = if res.synced_items > 0 {
                     t!(
                         "notify.first_sync_body",
-                        items = group_thousands(synced_items),
+                        items = group_thousands(res.synced_items),
                         app = this.file_manager()
                     )
                     .into_owned()
@@ -297,7 +454,7 @@ impl AppState {
                     t!("notify.first_sync_body_empty", app = this.file_manager()).into_owned()
                 };
                 this.host.notify(&notify_title, &notify_body);
-                this.idle_status().text.to_string()
+                outcome.status.unwrap_or_else(|| this.idle_status().text.to_string())
             },
         );
     }
@@ -447,23 +604,11 @@ impl AppState {
                 this.migration.onedrive = onedrive;
                 this.migration.onedrive_stopped = stopped;
                 this.migration.migrated_folders = migrated;
-                if let Some((folder, reason)) = report.skipped.first() {
-                    this.sync.notice = Some(Status::error(format!("{}: {reason}", profile_folder_label(folder))));
+                let outcome = format_migration_outcome(Some(&Ok(report)), None, false);
+                if let Some(err) = outcome.error {
+                    this.sync.notice = Some(Status::error(err));
                 }
-                if report.migrated.is_empty() {
-                    return this.idle_status().text.to_string();
-                }
-                let names = format_profile_folders(&report.migrated);
-                if report.copied_files > 0 {
-                    t!(
-                        "status.folders_migrated_copied",
-                        folders = names,
-                        copied = report.copied_files
-                    )
-                    .into_owned()
-                } else {
-                    t!("status.folders_migrated", folders = names).into_owned()
-                }
+                outcome.status.unwrap_or_else(|| this.idle_status().text.to_string())
             },
         );
     }
