@@ -1525,7 +1525,7 @@ mod tests {
         let data_dir = parent.path().join("BetterDrive");
         let journal = data_dir.join(JOURNAL_FILE);
 
-        let tracker = Tracker::new();
+        let tracker = ActivityTracker::new();
         tracker.open(&data_dir);
         tracker.note("alice@example.com", Kind::Remote, "Private.docx", Outcome::Done, 128, "");
         tracker.flush();

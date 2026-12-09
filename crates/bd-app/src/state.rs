@@ -3647,6 +3647,10 @@ fn resolve_local_path(base: Option<std::path::PathBuf>, what: &str) -> Option<st
     bd_model::names::safe_join(&base, what)
 }
 
+fn is_safe_https_url(url: &str) -> bool {
+    bd_ffi::is_valid_https_url(url)
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -3991,8 +3995,4 @@ mod tests {
             assert!(!super::is_safe_https_url(bad), "expected {bad:?} to be rejected");
         }
     }
-}
-
-fn is_safe_https_url(url: &str) -> bool {
-    bd_ffi::is_valid_https_url(url)
 }

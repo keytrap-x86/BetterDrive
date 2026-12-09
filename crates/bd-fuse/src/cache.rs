@@ -635,6 +635,10 @@ mod tests {
 
     #[test]
     fn cache_dirs_and_files_enforce_private_permissions() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        let source = StaticSource(vec![b'a'; 16]);
         let parent = std::env::temp_dir().join(format!("bd-fuse-cache-perms-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&parent);
         std::fs::create_dir_all(&parent).unwrap();
@@ -664,7 +668,7 @@ mod tests {
         let content = cache.get(&entry).unwrap();
         {
             let mut guard = content.lock().unwrap();
-            let _ = guard.read(&FakeSource, 0, 16).unwrap();
+            let _ = guard.read(&source, 0, 16).unwrap();
             guard.persist();
             assert_eq!(mode(guard.path()) & 0o077, 0, "cached content must be 0600");
             assert_eq!(mode(&guard.meta()) & 0o077, 0, ".meta sidecar must be 0600");
@@ -674,7 +678,7 @@ mod tests {
                 parent_id: "root".into(),
                 name: "secret.txt".into(),
             };
-            guard.write(&FakeSource, 0, b"updated", &dirty).unwrap();
+            guard.write(&source, 0, b"updated", &dirty).unwrap();
             assert_eq!(mode(&guard.note()) & 0o077, 0, ".dirty sidecar must be 0600");
 
             let aside_dir = parent.join("aside").join("root");

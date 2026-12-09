@@ -1343,7 +1343,7 @@ impl MainView {
                                         ),
                                 )
                                 .child(
-                                    btn_icon("pending-link-close", IconName::Close)
+                                    btn_icon("pending-link-close", IconName::Close, text(t!("action.dismiss")))
                                         .size(px(26.))
                                         .rounded(px(6.))
                                         .on_click(cx.listener(|this, _, _, cx| {

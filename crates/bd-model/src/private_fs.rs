@@ -31,6 +31,7 @@ pub fn create_private_dir_all(path: &Path) -> io::Result<()> {
     if path.as_os_str().is_empty() {
         return Ok(());
     }
+    #[cfg(unix)]
     let existed = path.exists();
     let mut builder = std::fs::DirBuilder::new();
     builder.recursive(true);

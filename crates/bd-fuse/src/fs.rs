@@ -1799,6 +1799,8 @@ mod tests {
 
     #[test]
     fn make_local_creates_private_aside_dir_and_staged_file() {
+        use std::os::unix::fs::PermissionsExt as _;
+
         let parent = std::env::temp_dir().join(format!("bd-fuse-fs-perms-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&parent);
         std::fs::create_dir_all(&parent).unwrap();
@@ -1810,7 +1812,12 @@ mod tests {
         let aside = data.join("aside");
         bd_model::private_fs::create_private_dir_all(&aside).unwrap();
 
-        let shared = Shared::new(Arc::new(FakeSource), "root", cache, aside.clone());
+        let shared = Shared::new(
+            Arc::new(DummySource { entries: Vec::new() }),
+            "root",
+            cache,
+            aside.clone(),
+        );
         let (_parent_id, staged_path, _file, _attr) = shared
             .make_local(INodeNo::ROOT, OsStr::new("draft.txt"))
             .unwrap();
