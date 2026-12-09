@@ -85,4 +85,12 @@ Once: `./package.sh` (to get the tools in `dist/tools`), then
 keychain.
 
 Each version: `VERSION=0.0.2 BUILD=2 NOTARY_PROFILE=<profile> PUBLISH=1 ./release.sh`.
-Without `PUBLISH=1`, the two files to publish are prepared in `dist/feed`.
+With `PUBLISH=1`, the script also downloads the Linux `.tar.gz` and Windows
+`.exe` assets from the CI draft release, signs each one offline with the same
+Keychain Ed25519 key (`dist/tools/sign_update -p`), uploads the detached `.sig`
+files alongside the Mac files, and publishes the release. Linux and Windows
+clients verify those `.sig` files against the pinned public key(s) in
+`UPDATE_PUBLIC_KEYS` (`crates/bd-ffi/src/lib.rs`), which must be updated
+together with `BD_UPDATE_PUBLIC_KEY` (`Config.xcconfig`) when rotating keys.
+Without `PUBLISH=1`, the Mac files are prepared in `dist/feed` and the manual
+signing/publishing commands are printed.

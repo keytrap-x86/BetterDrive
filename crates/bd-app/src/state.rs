@@ -3332,19 +3332,14 @@ impl AppState {
                         if bd_ffi::is_newer(&version, &current) {
                             let line = t!("status.update_available", version = version).into_owned();
                             // The file this copy can install by itself, with
-                            // the checksum its release publishes.
-                            let file = this.host.update_file().and_then(|ending| {
-                                let asset = release["assets"].as_array()?.iter().find(|a| {
-                                    a["name"]
-                                        .as_str()
-                                        .is_some_and(|name| name.to_lowercase().ends_with(ending))
-                                })?;
-                                Some((
-                                    asset["name"].as_str()?.to_owned(),
-                                    asset["url"].as_str()?.to_owned(),
-                                    asset["digest"].as_str()?.to_owned(),
-                                ))
-                            });
+                            // the checksum and detached Ed25519 signature its
+                            // release publishes. If the release lacks a `.sig`
+                            // asset, skip automatic installation and fall back
+                            // to manual notification.
+                            let file = this
+                                .host
+                                .update_file()
+                                .and_then(|ending| select_update_asset(&release, ending));
                             this.new_version = Some(version.clone().into());
                             match file {
                                 Some(file) => this.install_update(version, file, asked, cx),
@@ -3383,7 +3378,7 @@ impl AppState {
     fn install_update(
         &mut self,
         version: String,
-        (name, url, digest): (String, String, String),
+        asset: UpdateAsset,
         asked: bool,
         cx: &mut Context<Self>,
     ) {
@@ -3396,7 +3391,13 @@ impl AppState {
         self.update_note = Some(Status::info(t!("status.update_downloading", version = version.clone())));
         cx.notify();
         cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
-            let request = json!({ "repo": crate::REPOSITORY, "name": name, "url": url, "digest": digest });
+            let request = json!({
+                "repo": crate::REPOSITORY,
+                "name": asset.name,
+                "url": asset.url,
+                "digest": asset.digest,
+                "sig_url": asset.sig_url,
+            });
             let downloaded = cx
                 .background_spawn(async move { call(&bridge, "download_update", request) })
                 .await
@@ -3488,9 +3489,45 @@ impl AppState {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct UpdateAsset {
+    name: String,
+    url: String,
+    digest: String,
+    sig_url: String,
+}
+
+/// Finds the release asset matching `ending` together with its detached
+/// `<name>.sig` Ed25519 signature asset. Returns `None` if either asset or
+/// required metadata is missing so callers fall back to manual notification.
+fn select_update_asset(release: &serde_json::Value, ending: &str) -> Option<UpdateAsset> {
+    let assets = release["assets"].as_array()?;
+    let asset = assets.iter().find(|a| {
+        a["name"]
+            .as_str()
+            .is_some_and(|name| name.to_lowercase().ends_with(ending))
+    })?;
+    let name = asset["name"].as_str().filter(|s| !s.is_empty())?;
+    let url = asset["url"].as_str().filter(|s| !s.is_empty())?;
+    let digest = asset["digest"].as_str().filter(|s| !s.is_empty())?;
+    let sig_name = format!("{name}.sig");
+    let sig_asset = assets.iter().find(|a| {
+        a["name"]
+            .as_str()
+            .is_some_and(|n| n.eq_ignore_ascii_case(&sig_name))
+    })?;
+    let sig_url = sig_asset["url"].as_str().filter(|s| !s.is_empty())?;
+    Some(UpdateAsset {
+        name: name.to_owned(),
+        url: url.to_owned(),
+        digest: digest.to_owned(),
+        sig_url: sig_url.to_owned(),
+    })
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{clean_reason_detail, DownloadEstimate};
+    use super::{clean_reason_detail, select_update_asset, DownloadEstimate, UpdateAsset};
 
     #[test]
     fn cleans_graph_html_and_json_error_details() {
@@ -3566,5 +3603,48 @@ mod tests {
 
         let unknown = crate::host::TaskProgress::default();
         assert_eq!(unknown.snapshot().percent(), None);
+    }
+
+    #[test]
+    fn select_update_asset_requires_matching_signature_asset() {
+        let signed_release = serde_json::json!({
+            "version": "0.3.33",
+            "assets": [
+                {
+                    "name": "BetterDrive-0.3.33-linux-x86_64.tar.gz",
+                    "url": "https://github.com/keytrap-x86/BetterDrive/releases/download/v0.3.33/BetterDrive-0.3.33-linux-x86_64.tar.gz",
+                    "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                },
+                {
+                    "name": "BetterDrive-0.3.33-linux-x86_64.tar.gz.sig",
+                    "url": "https://github.com/keytrap-x86/BetterDrive/releases/download/v0.3.33/BetterDrive-0.3.33-linux-x86_64.tar.gz.sig",
+                    "digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+                }
+            ]
+        });
+        assert_eq!(
+            select_update_asset(&signed_release, "-linux-x86_64.tar.gz"),
+            Some(UpdateAsset {
+                name: "BetterDrive-0.3.33-linux-x86_64.tar.gz".into(),
+                url: "https://github.com/keytrap-x86/BetterDrive/releases/download/v0.3.33/BetterDrive-0.3.33-linux-x86_64.tar.gz".into(),
+                digest: "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
+                sig_url: "https://github.com/keytrap-x86/BetterDrive/releases/download/v0.3.33/BetterDrive-0.3.33-linux-x86_64.tar.gz.sig".into(),
+            })
+        );
+
+        let unsigned_release = serde_json::json!({
+            "version": "0.3.33",
+            "assets": [
+                {
+                    "name": "BetterDrive-0.3.33-windows-x64-setup.exe",
+                    "url": "https://github.com/keytrap-x86/BetterDrive/releases/download/v0.3.33/BetterDrive-0.3.33-windows-x64-setup.exe",
+                    "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                }
+            ]
+        });
+        assert_eq!(
+            select_update_asset(&unsigned_release, "-windows-x64-setup.exe"),
+            None
+        );
     }
 }

@@ -189,8 +189,11 @@ jobs:
           path: target/dist/*.tar.gz
 
   # On a version tag: a draft release with the Windows and Linux files and
-  # the notes of that version from CHANGELOG.md. The Mac files are signed
-  # and notarised on a Mac (mac/release.sh), which then publishes the draft.
+  # the notes of that version from CHANGELOG.md. The release stays a draft so
+  # the maintainer can sign the Linux (.tar.gz) and Windows (.exe) artifacts
+  # offline with the Ed25519 key (producing detached .sig files verified by
+  # `crates/bd-ffi/src/lib.rs`) alongside the notarised Mac build in
+  # `mac/release.sh` before publishing — keeping the private key off CI runners.
   release:
     if: startsWith(github.ref, 'refs/tags/v')
     needs: [test, windows-x64, windows-arm64, linux-app]
