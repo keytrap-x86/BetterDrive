@@ -20,6 +20,7 @@ mac-host = []
 [dependencies]
 bd-activity.workspace = true
 bd-ffi = { path = "../bd-ffi" }
+bd-hash.workspace = true
 gpui-kit = "0.12"
 serde_json.workspace = true
 futures = "0.3"
@@ -33,7 +34,6 @@ libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
 bd-cloudfiles = { path = "../bd-cloudfiles" }
-bd-hash.workspace = true
 bd-model.workspace = true
 bd-mount = { path = "../bd-mount" }
 dirs = "5"
@@ -44,7 +44,6 @@ notify-rust = "4"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 bd-fuse = { path = "../bd-fuse" }
-bd-hash.workspace = true
 bd-mount = { path = "../bd-mount" }
 dirs = "5"
 notify-rust = "4"
@@ -52,6 +51,9 @@ ksni = { version = "0.3", default-features = false, features = ["blocking", "asy
 
 [target.'cfg(windows)'.build-dependencies]
 winresource = "0.1"
+
+[dev-dependencies]
+rusqlite.workspace = true
 
 # The Debian package: `cargo deb -p bd-app` after a release build of bd-app and betterdrive.
 [package.metadata.deb]

@@ -749,6 +749,7 @@ dependencies = [
  "ksni",
  "libc",
  "notify-rust",
+ "rusqlite",
  "rust-i18n",
  "serde",
  "serde_json",

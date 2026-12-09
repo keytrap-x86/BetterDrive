@@ -185,6 +185,10 @@ pub struct OneDriveFound {
     pub download_limit_kbps: u64,
     pub upload_limit_kbps: u64,
     pub exclude: Vec<String>,
+    /// True when the OS sandbox requires a one-click folder grant before OneDrive folders can be inspected.
+    pub needs_folder_access: bool,
+    /// True when private OneDrive settings (limits, exclusions) cannot be read under App Sandbox.
+    pub settings_import_unavailable: bool,
 }
 
 pub trait Host: Send + Sync + 'static {
@@ -299,6 +303,21 @@ pub trait Host: Send + Sync + 'static {
     /// Looks for the official OneDrive app. `None`: not installed, or unknown here.
     fn find_onedrive(&self) -> Option<OneDriveFound> {
         None
+    }
+    /// Prompts the user for read-only access to the OneDrive CloudStorage folder (macOS App Sandbox)
+    /// and re-scans the OneDrive inventory.
+    fn request_onedrive_folder_access(&self) -> Result<Option<OneDriveFound>, String> {
+        Ok(self.find_onedrive())
+    }
+    /// Audits 100% locally materialized files inside granted OneDrive folders against `state.db`
+    /// using `QuickXorHash`, returning `(drive_folder, unsynced_relative_paths)` pairs.
+    fn audit_onedrive_unsynced(&self, _account_data_dir: &std::path::Path) -> Result<Vec<(PathBuf, Vec<String>)>, String> {
+        Ok(Vec::new())
+    }
+    /// Copies confirmed unsynced files from `source_root` into this account's BetterDrive folder
+    /// without altering or deleting source files.
+    fn copy_onedrive_unsynced(&self, _source_root: &std::path::Path, _rel_paths: &[String]) -> Result<u64, String> {
+        Ok(0)
     }
     /// Makes BetterDrive the app that the "Sync" button of a SharePoint
     /// library opens, where the system lets an app say so itself.

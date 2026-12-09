@@ -20,6 +20,7 @@ type ProgressCallback = unsafe extern "C" fn(
     name: *const c_char,
 );
 type CancelCallback = unsafe extern "C" fn(ctx: *mut c_void) -> i32;
+type BookmarkCallback = unsafe extern "C" fn(ctx: *mut c_void, root_path: *const c_char) -> i32;
 
 extern "C" {
     fn bd_host_data_dir() -> *mut c_char;
@@ -43,6 +44,16 @@ extern "C" {
     );
     fn bd_host_ready();
     fn bd_host_onedrive(action: i32) -> i32;
+    fn bd_host_take_sync_links() -> i32;
+    fn bd_host_restore_sync_links() -> i32;
+    fn bd_host_request_cloud_storage_access(prompt: *const c_char, message: *const c_char) -> i32;
+    fn bd_host_onedrive_inventory() -> *mut c_char;
+    fn bd_host_with_cloud_storage_access(callback: BookmarkCallback, ctx: *mut c_void) -> i32;
+    fn bd_host_copy_unsynced_files(
+        source_root: *const c_char,
+        domain_id: *const c_char,
+        rel_paths_json: *const c_char,
+    ) -> i64;
     fn bd_host_notify(title: *const c_char, body: *const c_char);
     fn bd_host_open_folder(domain_id: *const c_char);
     fn bd_host_open_item(domain_id: *const c_char, rel_path: *const c_char) -> i32;
@@ -363,52 +374,102 @@ impl Host for MacHost {
         (ok != 0).then_some((files, bytes))
     }
 
-    // macOS keeps OneDrive's settings out of reach of other apps: only its
-    // presence and CloudStorage domains are inspectable, and Apple's fileproviderd
-    // forbids third-party in-place takeover of `~/Library/CloudStorage/OneDrive-*`.
+    // macOS keeps OneDrive's private settings out of reach under App Sandbox;
+    // CloudStorage folders are discovered through a user-consented read-only
+    // security-scoped bookmark and audited metadata-only (zero hydration).
     fn find_onedrive(&self) -> Option<OneDriveFound> {
         let state = unsafe { bd_host_onedrive(0) };
         if state & 1 == 0 {
             return None;
         }
-        let mut found = OneDriveFound {
+        let raw_inv = take(unsafe { bd_host_onedrive_inventory() }).unwrap_or_default();
+        let inventory = crate::onedrive_mac::parse_inventory_json(&raw_inv);
+        let (drives, folders) = crate::onedrive_mac::build_detected_drives(&inventory);
+        Some(OneDriveFound {
             running: state & 2 != 0,
+            folders,
+            drives,
+            needs_folder_access: !inventory.granted,
+            settings_import_unavailable: true,
             ..OneDriveFound::default()
-        };
-        if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
-            let cloud = home.join("Library/CloudStorage");
-            if let Ok(entries) = std::fs::read_dir(&cloud) {
-                for entry in entries.flatten() {
-                    let path = entry.path();
-                    let name = entry.file_name().to_string_lossy().into_owned();
-                    let Some(suffix) = name.strip_prefix("OneDrive-") else {
-                        continue;
-                    };
-                    if !path.is_dir() {
-                        continue;
-                    }
-                    let kind = if suffix.eq_ignore_ascii_case("Personal") || suffix.eq_ignore_ascii_case("Personnel") {
-                        crate::host::DetectedDriveKind::Personal
-                    } else if suffix.to_ascii_lowercase().starts_with("sharedlibraries-") {
-                        crate::host::DetectedDriveKind::SharePointLibrary
-                    } else {
-                        crate::host::DetectedDriveKind::Business
-                    };
-                    found.folders.push(path.clone());
-                    found.drives.push(crate::host::DetectedDrive {
-                        kind: Some(kind),
-                        label: name,
-                        folder: path,
-                        can_take_over_in_place: false,
-                        warnings: vec![rust_i18n::t!("wizard.warn_macos_isolated").into_owned()],
-                        ..crate::host::DetectedDrive::default()
-                    });
-                }
-                found.drives.sort_by(|a, b| a.label.cmp(&b.label));
-                found.folders.sort();
-            }
+        })
+    }
+    fn request_onedrive_folder_access(&self) -> Result<Option<OneDriveFound>, String> {
+        let prompt = c_string(&t!("wizard.macos_grant_prompt"));
+        let message = c_string(&t!("wizard.macos_grant_message"));
+        let granted = unsafe { bd_host_request_cloud_storage_access(prompt.as_ptr(), message.as_ptr()) };
+        if granted == 0 {
+            return Ok(self.find_onedrive());
         }
-        Some(found)
+        Ok(self.find_onedrive())
+    }
+    fn audit_onedrive_unsynced(&self, account_data_dir: &Path) -> Result<Vec<(PathBuf, Vec<String>)>, String> {
+        let raw_inv = take(unsafe { bd_host_onedrive_inventory() }).unwrap_or_default();
+        let inventory = crate::onedrive_mac::parse_inventory_json(&raw_inv);
+        if !inventory.granted || inventory.drives.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        struct AuditCtx<'a> {
+            inventory: &'a crate::onedrive_mac::CloudStorageInventory,
+            data_dir: &'a Path,
+            result: Result<Vec<(PathBuf, Vec<String>)>, String>,
+        }
+
+        unsafe extern "C" fn run_audit(ctx: *mut c_void, _root_path: *const c_char) -> i32 {
+            if ctx.is_null() {
+                return -1;
+            }
+            let audit = &mut *(ctx as *mut AuditCtx<'_>);
+            let mut out = Vec::new();
+            for scanned in &audit.inventory.drives {
+                let folder = PathBuf::from(&scanned.path);
+                match crate::onedrive_mac::audit_materialized_files_against_state_db(
+                    &folder,
+                    &scanned.materialized_files,
+                    audit.data_dir,
+                ) {
+                    Ok(unsynced) => out.push((folder, unsynced)),
+                    Err(e) => {
+                        audit.result = Err(e);
+                        return -1;
+                    }
+                }
+            }
+            audit.result = Ok(out);
+            0
+        }
+
+        let mut ctx = AuditCtx {
+            inventory: &inventory,
+            data_dir: account_data_dir,
+            result: Ok(Vec::new()),
+        };
+        let status = unsafe { bd_host_with_cloud_storage_access(run_audit, (&mut ctx as *mut AuditCtx<'_>).cast()) };
+        if status < 0 && ctx.result.is_ok() {
+            return Err("CloudStorage security-scoped access unavailable".to_owned());
+        }
+        ctx.result
+    }
+    fn copy_onedrive_unsynced(&self, source_root: &Path, rel_paths: &[String]) -> Result<u64, String> {
+        if rel_paths.is_empty() {
+            return Ok(0);
+        }
+        let src = c_string(&source_root.to_string_lossy());
+        let domain = self.domain_c();
+        let json = serde_json::to_string(rel_paths).map_err(|e| e.to_string())?;
+        let json_c = c_string(&json);
+        let copied = unsafe { bd_host_copy_unsynced_files(src.as_ptr(), domain.as_ptr(), json_c.as_ptr()) };
+        if copied < 0 {
+            Err(t!("error.folder_unavailable").into_owned())
+        } else {
+            Ok(copied as u64)
+        }
+    }
+    fn take_sync_links(&self) {
+        unsafe {
+            bd_host_take_sync_links();
+        }
     }
     fn stop_onedrive(&self) -> Result<(), String> {
         let marker = self.data_dir()?.join(STOPPED_FILE);
@@ -423,6 +484,9 @@ impl Host for MacHost {
     }
     fn restore_onedrive(&self) -> Result<(), String> {
         let marker = self.data_dir()?.join(STOPPED_FILE);
+        unsafe {
+            bd_host_restore_sync_links();
+        }
         let launched = unsafe { bd_host_onedrive(2) } == 1;
         match std::fs::remove_file(marker) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.to_string()),

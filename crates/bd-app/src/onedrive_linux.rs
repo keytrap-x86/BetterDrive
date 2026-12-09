@@ -253,6 +253,7 @@ pub fn find() -> Option<OneDriveFound> {
         download_limit_kbps: config.rate_limit.saturating_add(1023) / 1024,
         upload_limit_kbps: config.rate_limit.saturating_add(1023) / 1024,
         exclude: config.exclude,
+        ..OneDriveFound::default()
     })
 }
 

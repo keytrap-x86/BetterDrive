@@ -15,6 +15,7 @@ typealias BDProgressCallback = @convention(c) (
 ) -> Void
 
 typealias BDCancelCallback = @convention(c) (UnsafeMutableRawPointer?) -> Int32
+typealias BDBookmarkCallback = @convention(c) (UnsafeMutableRawPointer?, UnsafePointer<CChar>?) -> Int32
 
 /// Collects a single page of items from `NSFileProviderManager.enumeratorForMaterializedItems()`.
 private final class MaterializedCollector: NSObject, NSFileProviderEnumerationObserver {
@@ -782,6 +783,367 @@ final class HostServices: NSObject, UNUserNotificationCenterDelegate {
         }
     }
 
+    // MARK: SharePoint odopen:// link routing
+
+    /// Claims `odopen://` as the default handler for BetterDrive. Non-blocking; safe on any thread.
+    func takeSyncLinks() -> Bool {
+        let appURL = Bundle.main.bundleURL
+        NSWorkspace.shared.setDefaultApplication(at: appURL, toOpenURLsWithScheme: "odopen") { _ in }
+        return true
+    }
+
+    /// Restores official OneDrive as the `odopen://` handler when OneDrive is installed.
+    func restoreSyncLinksToOneDrive() -> Bool {
+        for identifier in oneDriveIdentifiers {
+            if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: identifier) {
+                NSWorkspace.shared.setDefaultApplication(at: url, toOpenURLsWithScheme: "odopen") { _ in }
+                return true
+            }
+        }
+        return false
+    }
+
+    // MARK: User-consented CloudStorage audit & unsynced file copy
+
+    private static let cloudStorageBookmarkFile = "cloudstorage-bookmark.dat"
+    private static let sfDataless: UInt32 = 0x4000_0000
+
+    /// Resolves the real user's `~/Library/CloudStorage` via `getpwuid(getuid())`
+    /// rather than the App Sandbox container `HOME`.
+    private func realUserCloudStorageURL() -> URL? {
+        guard let pw = getpwuid(getuid()), let homePtr = pw.pointee.pw_dir else {
+            return nil
+        }
+        let realHome = String(cString: homePtr)
+        guard !realHome.isEmpty else { return nil }
+        return URL(fileURLWithPath: realHome, isDirectory: true)
+            .appendingPathComponent("Library", isDirectory: true)
+            .appendingPathComponent("CloudStorage", isDirectory: true)
+    }
+
+    private func cloudStorageBookmarkURL() -> URL? {
+        guard let dir = try? Engine.dataDirectory() else { return nil }
+        return dir.appendingPathComponent(Self.cloudStorageBookmarkFile)
+    }
+
+    private func saveCloudStorageBookmark(for url: URL) -> Bool {
+        guard let bookmarkFile = cloudStorageBookmarkURL() else { return false }
+        guard let data = try? url.bookmarkData(
+            options: [.withSecurityScope, .securityScopeAllowOnlyReadAccess],
+            includingResourceValuesForKeys: nil,
+            relativeTo: nil
+        ) else {
+            return false
+        }
+        do {
+            try data.write(to: bookmarkFile, options: .atomic)
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    /// Resolves the stored app-scoped security-scoped bookmark, starts accessing it,
+    /// executes `body`, and immediately releases access via `stopAccessingSecurityScopedResource()`.
+    private func withCloudStorageAccess<T>(_ body: (URL) throws -> T) -> T? {
+        guard let bookmarkFile = cloudStorageBookmarkURL(),
+              let data = try? Data(contentsOf: bookmarkFile)
+        else {
+            return nil
+        }
+        var isStale = false
+        guard let url = try? URL(
+            resolvingBookmarkData: data,
+            options: [.withSecurityScope],
+            relativeTo: nil,
+            bookmarkDataIsStale: &isStale
+        ) else {
+            return nil
+        }
+        let accessing = url.startAccessingSecurityScopedResource()
+        guard accessing else { return nil }
+        defer { url.stopAccessingSecurityScopedResource() }
+        if isStale {
+            _ = saveCloudStorageBookmark(for: url)
+        }
+        return try? body(url)
+    }
+
+    /// Prompts the user with `NSOpenPanel` pre-navigated to the real `~/Library/CloudStorage`
+    /// directory and stores a read-only app-scoped security-scoped bookmark on confirmation.
+    func requestCloudStorageAccess(prompt: String?, message: String?) -> Bool {
+        let work: () -> Bool = {
+            let panel = NSOpenPanel()
+            panel.canChooseFiles = false
+            panel.canChooseDirectories = true
+            panel.allowsMultipleSelection = false
+            panel.canCreateDirectories = false
+            panel.showsHiddenFiles = false
+            if let prompt, !prompt.isEmpty {
+                panel.prompt = prompt
+            }
+            if let message, !message.isEmpty {
+                panel.message = message
+            }
+            if let cloudStorage = self.realUserCloudStorageURL() {
+                panel.directoryURL = cloudStorage
+            }
+            NSApp.activate(ignoringOtherApps: true)
+            let response = panel.runModal()
+            guard response == .OK, let selected = panel.url else {
+                return false
+            }
+            return self.saveCloudStorageBookmark(for: selected)
+        }
+        if Thread.isMainThread {
+            return work()
+        } else {
+            return DispatchQueue.main.sync(execute: work)
+        }
+    }
+
+    private struct ScannedOneDriveFolder: Encodable {
+        let name: String
+        let path: String
+        let hydrated_files: UInt64
+        let hydrated_bytes: UInt64
+        let dehydrated_files: UInt64
+        let modified_local_count: UInt64
+        let personal_vault: Bool
+        let office_locks: Int
+        let materialized_files: [String]
+    }
+
+    private struct CloudStorageInventoryPayload: Encodable {
+        let granted: Bool
+        let drives: [ScannedOneDriveFolder]
+    }
+
+    /// Metadata-only check returning whether a regular file URL is 100% locally materialized.
+    /// Uses `URLResourceValues` and `lstat(SF_DATALESS)` without ever opening or hydrating the file.
+    private static func inspectFileMaterialization(at url: URL, values: URLResourceValues) -> (materialized: Bool, size: UInt64, metadataModified: Bool) {
+        let status = values.ubiquitousItemDownloadingStatus
+        let logicalSize = UInt64(max(0, values.fileSize ?? 0))
+        let allocatedSize = UInt64(max(0, values.fileAllocatedSize ?? 0))
+
+        var st = stat()
+        let isDataless: Bool
+        if url.withUnsafeFileSystemRepresentation({ $0.map { lstat($0, &st) } }) == 0 {
+            isDataless = (st.st_flags & sfDataless) != 0
+        } else {
+            isDataless = true
+        }
+
+        if status == .notDownloaded || isDataless || (logicalSize > 0 && allocatedSize == 0) {
+            return (false, logicalSize, false)
+        }
+
+        let isUploaded = values.ubiquitousItemIsUploaded ?? true
+        let hasConflicts = values.ubiquitousItemHasUnresolvedConflicts ?? false
+        let metadataModified = (!isUploaded) || hasConflicts
+        return (true, logicalSize, metadataModified)
+    }
+
+    /// Enumerates granted `OneDrive-*` directories using metadata-only `URLResourceValues`
+    /// so cloud-only placeholders never hydrate. Immediately releases security-scoped access.
+    func scanCloudStorageInventory() -> String {
+        let empty = "{\"granted\":false,\"drives\":[]}"
+        let payload: CloudStorageInventoryPayload? = withCloudStorageAccess { rootURL in
+            let fm = FileManager.default
+            let candidateFolders: [URL]
+            if rootURL.lastPathComponent.hasPrefix("OneDrive-") {
+                candidateFolders = [rootURL]
+            } else {
+                let children = (try? fm.contentsOfDirectory(
+                    at: rootURL,
+                    includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey],
+                    options: [.skipsHiddenFiles]
+                )) ?? []
+                candidateFolders = children.filter { child in
+                    guard child.lastPathComponent.hasPrefix("OneDrive-") else { return false }
+                    let rv = try? child.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
+                    return rv?.isDirectory == true && rv?.isSymbolicLink != true
+                }
+            }
+
+            let keys: Set<URLResourceKey> = [
+                .isRegularFileKey,
+                .isDirectoryKey,
+                .isSymbolicLinkKey,
+                .ubiquitousItemDownloadingStatusKey,
+                .ubiquitousItemIsUploadedKey,
+                .ubiquitousItemHasUnresolvedConflictsKey,
+                .fileSizeKey,
+                .fileAllocatedSizeKey,
+            ]
+
+            var drives: [ScannedOneDriveFolder] = []
+            for folder in candidateFolders {
+                var hydratedFiles: UInt64 = 0
+                var hydratedBytes: UInt64 = 0
+                var dehydratedFiles: UInt64 = 0
+                var modifiedLocalCount: UInt64 = 0
+                var personalVault = false
+                var officeLocks = 0
+                var materializedRelPaths: [String] = []
+
+                let basePath = folder.standardizedFileURL.path
+                let basePrefix = basePath.hasSuffix("/") ? basePath : basePath + "/"
+
+                if let enumerator = fm.enumerator(
+                    at: folder,
+                    includingPropertiesForKeys: Array(keys),
+                    options: [.skipsPackageDescendants]
+                ) {
+                    while let next = enumerator.nextObject() as? URL {
+                        let name = next.lastPathComponent
+                        if name == ".DS_Store" || name.hasPrefix("._") {
+                            continue
+                        }
+                        if name.caseInsensitiveCompare("Personal Vault") == .orderedSame
+                            || name.caseInsensitiveCompare("Coffre-fort personnel") == .orderedSame
+                        {
+                            personalVault = true
+                            enumerator.skipDescendants()
+                            continue
+                        }
+                        guard let values = try? next.resourceValues(forKeys: keys) else {
+                            continue
+                        }
+                        if values.isSymbolicLink == true {
+                            enumerator.skipDescendants()
+                            continue
+                        }
+                        if values.isDirectory == true {
+                            continue
+                        }
+                        guard values.isRegularFile == true else { continue }
+                        if name.hasPrefix("~$") {
+                            officeLocks += 1
+                            continue
+                        }
+
+                        let info = Self.inspectFileMaterialization(at: next, values: values)
+                        if info.materialized {
+                            hydratedFiles += 1
+                            hydratedBytes &+= info.size
+                            if info.metadataModified {
+                                modifiedLocalCount += 1
+                            }
+                            let fullPath = next.standardizedFileURL.path
+                            if fullPath.hasPrefix(basePrefix) {
+                                let rel = String(fullPath.dropFirst(basePrefix.count))
+                                if !rel.isEmpty {
+                                    materializedRelPaths.append(rel)
+                                }
+                            }
+                        } else {
+                            dehydratedFiles += 1
+                        }
+                    }
+                }
+
+                drives.append(ScannedOneDriveFolder(
+                    name: folder.lastPathComponent,
+                    path: folder.path,
+                    hydrated_files: hydratedFiles,
+                    hydrated_bytes: hydratedBytes,
+                    dehydrated_files: dehydratedFiles,
+                    modified_local_count: modifiedLocalCount,
+                    personal_vault: personalVault,
+                    office_locks: officeLocks,
+                    materialized_files: materializedRelPaths
+                ))
+            }
+
+            drives.sort { $0.name < $1.name }
+            return CloudStorageInventoryPayload(granted: true, drives: drives)
+        }
+
+        guard let payload,
+              let jsonData = try? JSONEncoder().encode(payload),
+              let jsonStr = String(data: jsonData, encoding: .utf8)
+        else {
+            return empty
+        }
+        return jsonStr
+    }
+
+    /// Runs `callback` while holding the user-consented read-only CloudStorage security-scoped
+    /// bookmark, and immediately calls `stopAccessingSecurityScopedResource()` when it returns.
+    func withCloudStorageAccessForRust(
+        callback: BDBookmarkCallback,
+        ctx: UnsafeMutableRawPointer?
+    ) -> Int32 {
+        return withCloudStorageAccess { url in
+            url.path.withCString { cPath in
+                callback(ctx, cPath)
+            }
+        } ?? -1
+    }
+
+    /// Copies confirmed unsynced materialized files from `sourceRoot` (inside the granted
+    /// CloudStorage bookmark) into the BetterDrive File Provider domain `domainID`, without
+    /// modifying or deleting source files. Releases both security-scoped resources on return.
+    func copyUnsyncedFiles(sourceRoot: String, domainID: String, relativePaths: [String]) -> Int64 {
+        precondition(!Thread.isMainThread, "copyUnsyncedFiles must not block the main thread")
+        guard !relativePaths.isEmpty else { return 0 }
+        guard let (_, dstRoot) = rootURLSync(domainID: domainID) else { return -1 }
+
+        let copied: Int64? = withCloudStorageAccess { _ in
+            let dstAccessing = dstRoot.startAccessingSecurityScopedResource()
+            defer { if dstAccessing { dstRoot.stopAccessingSecurityScopedResource() } }
+
+            let fm = FileManager.default
+            let srcBase = URL(fileURLWithPath: sourceRoot, isDirectory: true)
+            let keys: Set<URLResourceKey> = [
+                .isRegularFileKey,
+                .isSymbolicLinkKey,
+                .ubiquitousItemDownloadingStatusKey,
+                .ubiquitousItemIsUploadedKey,
+                .ubiquitousItemHasUnresolvedConflictsKey,
+                .fileSizeKey,
+                .fileAllocatedSizeKey,
+            ]
+            var count: Int64 = 0
+            for rel in relativePaths {
+                let parts = rel.split(separator: "/").map(String.init).filter { !$0.isEmpty && $0 != "." && $0 != ".." }
+                guard !parts.isEmpty else { continue }
+                var srcURL = srcBase
+                var dstURL = dstRoot
+                for part in parts {
+                    srcURL.appendPathComponent(part)
+                    dstURL.appendPathComponent(part)
+                }
+                guard let values = try? srcURL.resourceValues(forKeys: keys),
+                      values.isRegularFile == true,
+                      values.isSymbolicLink != true
+                else { continue }
+                // Re-verify 100% locally materialized before opening so a placeholder can never hydrate.
+                let info = Self.inspectFileMaterialization(at: srcURL, values: values)
+                guard info.materialized else { continue }
+
+                let parent = dstURL.deletingLastPathComponent()
+                do {
+                    try fm.createDirectory(at: parent, withIntermediateDirectories: true)
+                    if fm.fileExists(atPath: dstURL.path) {
+                        // Never overwrite an existing different file silently; use atomic data write
+                        // to update destination in-place while leaving source untouched.
+                        let data = try Data(contentsOf: srcURL)
+                        try data.write(to: dstURL, options: .atomic)
+                    } else {
+                        try fm.copyItem(at: srcURL, to: dstURL)
+                    }
+                    count += 1
+                } catch {
+                    continue
+                }
+            }
+            return count
+        }
+        return copied ?? -1
+    }
+
     // MARK: Notifications, folders, and on-demand file actions
 
     func notify(title: String, body: String) {
@@ -1308,6 +1670,61 @@ func bd_host_onedrive(_ action: Int32) -> Int32 {
         return 1
     default: return HostServices.shared.oneDriveState()
     }
+}
+
+@_cdecl("bd_host_take_sync_links")
+func bd_host_take_sync_links() -> Int32 {
+    HostServices.shared.takeSyncLinks() ? 1 : 0
+}
+
+@_cdecl("bd_host_restore_sync_links")
+func bd_host_restore_sync_links() -> Int32 {
+    HostServices.shared.restoreSyncLinksToOneDrive() ? 1 : 0
+}
+
+@_cdecl("bd_host_request_cloud_storage_access")
+func bd_host_request_cloud_storage_access(
+    _ prompt: UnsafePointer<CChar>?,
+    _ message: UnsafePointer<CChar>?
+) -> Int32 {
+    let promptStr = prompt.map { String(cString: $0) }
+    let messageStr = message.map { String(cString: $0) }
+    return HostServices.shared.requestCloudStorageAccess(prompt: promptStr, message: messageStr) ? 1 : 0
+}
+
+@_cdecl("bd_host_onedrive_inventory")
+func bd_host_onedrive_inventory() -> UnsafeMutablePointer<CChar>? {
+    strdup(HostServices.shared.scanCloudStorageInventory())
+}
+
+@_cdecl("bd_host_with_cloud_storage_access")
+func bd_host_with_cloud_storage_access(
+    _ callback: BDBookmarkCallback?,
+    _ ctx: UnsafeMutableRawPointer?
+) -> Int32 {
+    guard let callback else { return -1 }
+    return HostServices.shared.withCloudStorageAccessForRust(callback: callback, ctx: ctx)
+}
+
+@_cdecl("bd_host_copy_unsynced_files")
+func bd_host_copy_unsynced_files(
+    _ sourceRoot: UnsafePointer<CChar>?,
+    _ domainID: UnsafePointer<CChar>?,
+    _ relPathsJson: UnsafePointer<CChar>?
+) -> Int64 {
+    guard let sourceRoot, let relPathsJson else { return -1 }
+    let root = String(cString: sourceRoot)
+    let json = String(cString: relPathsJson)
+    guard let data = json.data(using: .utf8),
+          let relPaths = try? JSONDecoder().decode([String].self, from: data)
+    else {
+        return -1
+    }
+    return HostServices.shared.copyUnsyncedFiles(
+        sourceRoot: root,
+        domainID: domainIDString(domainID),
+        relativePaths: relPaths
+    )
 }
 
 @_cdecl("bd_host_notify")

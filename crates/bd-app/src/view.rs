@@ -1378,7 +1378,12 @@ impl MainView {
         let show_status = busy || state.status.failed;
 
         let detected_drives = found.as_ref().map(|f| f.drives.clone()).unwrap_or_default();
-        let show_detected = !secondary && !library && !detected_drives.is_empty();
+        let needs_folder_access = found.as_ref().is_some_and(|f| f.needs_folder_access);
+        let settings_import_unavailable = !secondary
+            && found
+                .as_ref()
+                .is_some_and(|f| f.settings_import_unavailable);
+        let show_detected = !secondary && !library && (!detected_drives.is_empty() || needs_folder_access);
 
         // Keep wizard step synced with sign-in transitions (e.g. completing OAuth in browser).
         if !signed_in {
@@ -1842,68 +1847,122 @@ impl MainView {
             WizardStep::Detected => {
                 let mut list = card(palette);
                 let mut warnings: Vec<String> = Vec::new();
-                for (idx, drive) in detected_drives.iter().enumerate() {
-                    if idx > 0 {
-                        list = list.child(divider_inset(palette, 64.));
-                    }
-                    for w in &drive.warnings {
-                        if !warnings.contains(w) {
-                            warnings.push(w.clone());
-                        }
-                    }
-                    let is_sp = drive.kind == Some(crate::host::DetectedDriveKind::SharePointLibrary);
-                    let mut badges = h_flex().gap_1p5().items_center().flex_wrap();
-                    if drive.hydrated_bytes > 0 {
-                        badges = badges.child(pill(
-                            text(t!("wizard.badge_local", size = human_size(drive.hydrated_bytes))),
-                            palette.active_text,
-                            palette.primary_soft,
-                        ));
-                    }
-                    if drive.dehydrated_files > 0 {
-                        badges = badges.child(pill(
-                            text(t!("wizard.badge_cloud", count = group_thousands(drive.dehydrated_files))),
-                            palette.muted,
-                            palette.surface_subtle,
-                        ));
-                    }
-                    if drive.pinned_count > 0 {
-                        badges = badges.child(pill(
-                            text(t!("setup.drive_pinned_count", count = drive.pinned_count)),
-                            palette.muted,
-                            palette.surface_subtle,
-                        ));
-                    }
+                if needs_folder_access && detected_drives.is_empty() {
                     list = list.child(
-                        h_flex()
+                        v_flex()
                             .px_4()
-                            .py_3p5()
+                            .py_5()
                             .gap_3()
-                            .items_center()
-                            .child(service_hero_badge(is_sp, 36., palette))
+                            .items_start()
                             .child(
-                                v_flex()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .gap_1()
+                                h_flex()
+                                    .gap_3()
+                                    .items_center()
+                                    .child(service_hero_badge(false, 36., palette))
                                     .child(
-                                        div()
-                                            .text_sm()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(palette.fg)
-                                            .truncate()
-                                            .child(drive.label.clone()),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(palette.muted)
-                                            .truncate()
-                                            .child(drive.folder.display().to_string()),
-                                    )
-                                    .child(badges),
+                                        v_flex()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .gap_1()
+                                            .child(
+                                                div()
+                                                    .text_sm()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(palette.fg)
+                                                    .child(text(t!("wizard.macos_grant_title"))),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(palette.muted)
+                                                    .child(text(t!("wizard.macos_grant_detail"))),
+                                            ),
+                                    ),
+                            )
+                            .child(
+                                wizard_primary("wizard-macos-grant-access")
+                                    .px_4()
+                                    .label(text(t!("wizard.macos_grant_button")))
+                                    .disabled_cursor(busy)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.state.update(cx, |s, cx| s.request_onedrive_folder_access(cx));
+                                    })),
                             ),
                     );
+                } else {
+                    for (idx, drive) in detected_drives.iter().enumerate() {
+                        if idx > 0 {
+                            list = list.child(divider_inset(palette, 64.));
+                        }
+                        for w in &drive.warnings {
+                            if !warnings.contains(w) {
+                                warnings.push(w.clone());
+                            }
+                        }
+                        let is_sp = drive.kind == Some(crate::host::DetectedDriveKind::SharePointLibrary);
+                        let mut badges = h_flex().gap_1p5().items_center().flex_wrap();
+                        if drive.hydrated_bytes > 0 {
+                            badges = badges.child(pill(
+                                text(t!("wizard.badge_local", size = human_size(drive.hydrated_bytes))),
+                                palette.active_text,
+                                palette.primary_soft,
+                            ));
+                        }
+                        if drive.dehydrated_files > 0 {
+                            badges = badges.child(pill(
+                                text(t!("wizard.badge_cloud", count = group_thousands(drive.dehydrated_files))),
+                                palette.muted,
+                                palette.surface_subtle,
+                            ));
+                        }
+                        if drive.modified_local_count > 0 {
+                            badges = badges.child(pill(
+                                text(t!(
+                                    "wizard.badge_unsynced",
+                                    count = group_thousands(drive.modified_local_count)
+                                )),
+                                palette.warning,
+                                palette.warning.opacity(0.14),
+                            ));
+                        }
+                        if drive.pinned_count > 0 {
+                            badges = badges.child(pill(
+                                text(t!("setup.drive_pinned_count", count = drive.pinned_count)),
+                                palette.muted,
+                                palette.surface_subtle,
+                            ));
+                        }
+                        list = list.child(
+                            h_flex()
+                                .px_4()
+                                .py_3p5()
+                                .gap_3()
+                                .items_center()
+                                .child(service_hero_badge(is_sp, 36., palette))
+                                .child(
+                                    v_flex()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .gap_1()
+                                        .child(
+                                            div()
+                                                .text_sm()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(palette.fg)
+                                                .truncate()
+                                                .child(drive.label.clone()),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(palette.muted)
+                                                .truncate()
+                                                .child(drive.folder.display().to_string()),
+                                        )
+                                        .child(badges),
+                                ),
+                        );
+                    }
                 }
 
                 v_flex()
@@ -1913,6 +1972,33 @@ impl MainView {
                         text(t!("wizard.detected_subtitle")),
                     ))
                     .child(list)
+                    .when(settings_import_unavailable, |col| {
+                        col.child(
+                            h_flex()
+                                .px_3p5()
+                                .py_2p5()
+                                .gap_2()
+                                .items_start()
+                                .rounded(px(10.))
+                                .bg(palette.surface_subtle)
+                                .border_1()
+                                .border_color(palette.border)
+                                .text_xs()
+                                .child(
+                                    Icon::new(IconName::CircleAlert)
+                                        .small()
+                                        .text_color(palette.muted)
+                                        .flex_none(),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_color(palette.muted)
+                                        .child(text(t!("wizard.macos_settings_unavailable"))),
+                                ),
+                        )
+                    })
                     .children(warnings.into_iter().map(|warning| {
                         h_flex()
                             .px_3p5()
@@ -2443,6 +2529,40 @@ impl MainView {
                     );
                 }
 
+                if !secondary
+                    && !library
+                    && !using_takeover
+                    && choices.folder
+                    && !detected_drives.is_empty()
+                    && !needs_folder_access
+                    && settings_import_unavailable
+                {
+                    let view = cx.entity().clone();
+                    summary = summary.child(divider(palette)).child(
+                        row(
+                            IconName::FolderInput,
+                            text(t!("wizard.review_copy_unsynced")),
+                            detail(text(t!("wizard.review_copy_unsynced_detail")), palette.muted),
+                            palette,
+                        )
+                        .child(animated_switch(
+                            "wizard-review-copy-unsynced",
+                            choices.copy_unsynced_files,
+                            busy,
+                            palette,
+                            window,
+                            cx,
+                            move |next, _, cx| {
+                                view.update(cx, |this, cx| {
+                                    this.state.update(cx, |s, cx| {
+                                        s.toggle_setup(|c| c.copy_unsynced_files = next, cx)
+                                    });
+                                });
+                            },
+                        )),
+                    );
+                }
+
                 if let Some(found) = importable {
                     let mut parts = Vec::new();
                     if found.download_limit_kbps > 0 {
@@ -2476,6 +2596,20 @@ impl MainView {
                                     });
                                 });
                             },
+                        )),
+                    );
+                } else if settings_import_unavailable {
+                    summary = summary.child(divider(palette)).child(
+                        row(
+                            IconName::SlidersHorizontal,
+                            text(t!("setup.import_title")),
+                            detail(text(t!("wizard.macos_settings_unavailable_short")), palette.muted),
+                            palette,
+                        )
+                        .child(pill(
+                            text(t!("wizard.pill_unavailable")),
+                            palette.muted,
+                            palette.surface_subtle,
                         )),
                     );
                 }
