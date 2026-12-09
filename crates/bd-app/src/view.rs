@@ -5668,6 +5668,11 @@ impl MainView {
         }
         for task in &activity.running {
             let how_far = match task.kind {
+                Kind::Read if task.total > 0 => t!(
+                    "activity.read_progress_total",
+                    done = crate::state::group_thousands(task.done),
+                    total = crate::state::group_thousands(task.total.max(task.done))
+                ),
                 Kind::Read => t!(
                     "activity.read_progress",
                     items = crate::state::group_thousands(task.done)
@@ -5757,8 +5762,9 @@ impl MainView {
                             .map(|menu| menu.button(format!("task-menu-{}", task.id).into())),
                     ),
             );
-            let bar = if task.total > 0 && matches!(task.kind, Kind::Download | Kind::Upload) {
-                let pct = (task.done as f32 / task.total as f32 * 100.).clamp(0.0, 100.0);
+            let bar = if task.total > 0 && matches!(task.kind, Kind::Download | Kind::Upload | Kind::Read) {
+                let max_pct = if task.kind == Kind::Read { 99.0 } else { 100.0 };
+                let pct = (task.done as f32 / task.total as f32 * 100.).clamp(0.0, max_pct);
                 Progress::new(SharedString::from(format!("task-{}", task.id)))
                     .small()
                     .value(pct)

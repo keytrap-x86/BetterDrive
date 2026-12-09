@@ -133,6 +133,9 @@ pub struct Bridge {
     failed_token_fp: Mutex<Option<Option<[u8; 32]>>>,
     /// Items received so far by the read of OneDrive in progress; 0 when idle.
     reading: AtomicU64,
+    /// Expected total items for the read in progress (from SharePoint `ItemCount`
+    /// or previous drive count on full resync); 0 when unknown or incremental.
+    reading_total: AtomicU64,
 }
 
 /// The database is open; the account may not be known yet.
@@ -432,6 +435,7 @@ impl Bridge {
             needs_sign_in: AtomicBool::new(false),
             failed_token_fp: Mutex::new(None),
             reading: AtomicU64::new(0),
+            reading_total: AtomicU64::new(0),
         })
     }
 
@@ -569,7 +573,8 @@ impl Bridge {
             Request::Account { cached } => return self.account(cached),
             Request::Progress => {
                 let reading = self.reading.load(std::sync::atomic::Ordering::Relaxed);
-                return Ok(json!({ "reading": reading }));
+                let total = self.reading_total.load(std::sync::atomic::Ordering::Relaxed);
+                return Ok(json!({ "reading": reading, "total": total }));
             }
             Request::LatestRelease { repo } => return self.latest_release(&repo),
             Request::WebUrl { path } => {
@@ -939,27 +944,62 @@ impl Bridge {
             *cached_provider = Some((drive, Provider::new(store, drive)));
         }
         let (_, scan_provider) = cached_provider.as_mut().expect("initialized above");
+        let is_initial_sync = !scan_provider.store().has_completed_initial_sync(drive).unwrap_or(false);
+        let base_items = scan_provider
+            .store()
+            .counts(drive)
+            .map(|c| c.files + c.folders)
+            .unwrap_or(0);
+        let mut expected_total = if is_initial_sync {
+            self.runtime
+                .block_on(library::fetch_remote_item_count(&self.data_dir, &self.auth))
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        self.reading_total.store(expected_total, Ordering::Relaxed);
+        if is_initial_sync && base_items > 0 {
+            self.reading.store(base_items, Ordering::Relaxed);
+        }
         let account = self.data_dir.to_string_lossy().into_owned();
-        let mut doing: Option<bd_activity::Doing> = min_interval
-            .is_none()
-            .then(|| bd_activity::begin(&account, bd_activity::Kind::Read, "", 0));
+        let mut doing: Option<bd_activity::Doing> = (min_interval.is_none() || is_initial_sync).then(|| {
+            let task = bd_activity::begin(&account, bd_activity::Kind::Read, "", expected_total);
+            if is_initial_sync && base_items > 0 {
+                task.at(base_items);
+            }
+            task
+        });
         let scan = self.runtime.block_on(bd_sync::observe_remote(
             &mut graph,
             scan_provider.store_mut(),
             drive,
             |scan| {
-                let items = scan.upserted + scan.deleted;
-                self.reading.store(items, Ordering::Relaxed);
+                if scan.resynced && expected_total == 0 && base_items > 0 {
+                    expected_total = base_items;
+                    self.reading_total.store(expected_total, Ordering::Relaxed);
+                    if let Some(task) = doing.as_ref() {
+                        task.set_total(expected_total);
+                    }
+                }
+                let page_items = scan.upserted + scan.deleted;
+                let display_items = if is_initial_sync && !scan.resynced {
+                    base_items.saturating_add(page_items)
+                } else {
+                    page_items
+                };
+                self.reading.store(display_items, Ordering::Relaxed);
                 let _ = std::fs::write(&stamp, b"");
-                if items > 0 {
-                    doing
-                        .get_or_insert_with(|| bd_activity::begin(&account, bd_activity::Kind::Read, "", 0))
-                        .at(items);
+                if display_items > 0 {
+                    let task = doing.get_or_insert_with(|| {
+                        bd_activity::begin(&account, bd_activity::Kind::Read, "", expected_total)
+                    });
+                    task.at(display_items);
                 }
             },
         ));
         drop(doing);
         self.reading.store(0, Ordering::Relaxed);
+        self.reading_total.store(0, Ordering::Relaxed);
         let _ = std::fs::write(&stamp, b"");
         let mut perms_updated = 0usize;
         if let Ok(scan) = &scan {

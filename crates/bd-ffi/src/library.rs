@@ -215,6 +215,31 @@ pub fn create(root: &Path, account_dir: &Path, library: &Library) -> Result<Path
     }
 }
 
+/// Fetches the total remote item count (`ItemCount`, matching SharePoint Site Contents)
+/// in a single O(1) SharePoint REST call so initial and full enumerations display
+/// real determinate progress instead of an indeterminate marquee.
+///
+/// Best-effort: returns `None` for Personal OneDrive or when SharePoint REST
+/// `AllSites.Read` has not been consented.
+pub async fn fetch_remote_item_count(data_dir: &Path, auth: &Arc<Authenticator>) -> Option<u64> {
+    if let Some(lib) = load(data_dir) {
+        let scope = sharepoint_scope_for_url(&lib.web_url)?;
+        let tokens = Arc::new(ScopedToken::new(auth.clone(), scope));
+        let client = SharePointClient::new(tokens, &lib.web_url, &lib.list_id).ok()?;
+        return client.item_count().await.ok().filter(|&n| n > 0);
+    }
+    let web_url = std::fs::read(data_dir.join(crate::ACCOUNT_FILE))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+        .and_then(|v| v["webUrl"].as_str().map(str::to_owned))?;
+    let scope = sharepoint_scope_for_url(&web_url)?;
+    let tokens = Arc::new(ScopedToken::new(auth.clone(), scope));
+    SharePointClient::item_count_for_drive_url(tokens, &web_url)
+        .await
+        .ok()
+        .filter(|&n| n > 0)
+}
+
 /// Minimum interval (seconds) between routine SharePoint REST permission syncs
 /// when no new/updated items arrived in Graph delta and no explicit refresh was requested.
 pub const PERMS_REFRESH_INTERVAL_SECS: i64 = 300;
