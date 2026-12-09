@@ -118,7 +118,8 @@ final class FileProviderTests: XCTestCase {
     func testPageCursorRoundTripAndSystemPage() {
         let page = Enumerator.page(for: 500)
         XCTAssertEqual(Enumerator.cursor(from: page), 500)
-        XCTAssertNil(Enumerator.cursor(from: NSFileProviderPage.initialPageSortedByName))
+        XCTAssertNil(Enumerator.cursor(from: NSFileProviderPage.initialPageSortedByName as NSFileProviderPage))
+        XCTAssertNil(Enumerator.cursor(from: NSFileProviderPage.initialPageSortedByDate as NSFileProviderPage))
     }
 
     func testProviderErrorMapping() {
