@@ -3,6 +3,17 @@
 What changed in each version of BetterDrive. The release notes on GitHub are
 taken from this file.
 
+## [0.3.36]
+
+### Architecture & Refactoring
+- **Generated C headers, `BdHostVTable`, FFI panic guards & typed Swift models** (#51): Auto-generates `betterdrive.h` and `bd_app.h` with `cbindgen` 0.28, replaces loose macOS host callbacks with a typed `BdHostVTable` struct, guards every `extern "C"` entrypoint with `catch_unwind`, and adds typed Swift File Provider request/response models and unit tests.
+- **Shared adapter core & FUSE test stability** (#53): Extracts `bd-adapter-core` to unify shared adapter contracts, worker pools, and profile/domain FFI helpers across Windows Cloud Files, Linux FUSE, and macOS File Provider, and fixes async FUSE release races in folder integration tests.
+- **Shared sync reconciliation planner** (#44): Splits `bd-sync` into focused modules sharing one deterministic three-tree reconciliation planner between live sync and dry-run preview.
+- **Domain-split app state/views & `EngineClient` trait** (#54): Splits `bd-app` into domain-organized `state/` and `view/` modules backed by a mockable `EngineClient` trait with expanded state and view unit tests.
+
+### CI & Dependencies
+- **Cross-platform CI, formatting & `cargo-deny` gates** (#46, #77, #78, #79): Adds `rust-toolchain.toml` (`1.100.1`), workspace `rustfmt` enforcement, `cargo-deny` advisory/license/ban/source checks, a dedicated `macos-check` CI job, and updates GitHub Actions (`checkout`, `download-artifact`, `upload-artifact`) to latest pinned versions.
+
 ## [0.3.35]
 
 ### Fixed
