@@ -32,6 +32,14 @@
         <array>
             <dict>
                 <key>NSExtensionFileProviderActionIdentifier</key>
+                <string>io.github.keytrap-x86.betterdrive.action.openWithAutoSave</string>
+                <key>NSExtensionFileProviderActionName</key>
+                <string>Open with AutoSave</string>
+                <key>NSExtensionFileProviderActionActivationRule</key>
+                <string>fileproviderItems.@count == 1 AND SUBQUERY(fileproviderItems, $item, $item.userInfo.isOfficeFile == YES).@count == 1</string>
+            </dict>
+            <dict>
+                <key>NSExtensionFileProviderActionIdentifier</key>
                 <string>io.github.keytrap-x86.betterdrive.action.share</string>
                 <key>NSExtensionFileProviderActionName</key>
                 <string>Share</string>

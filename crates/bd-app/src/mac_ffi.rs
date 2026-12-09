@@ -69,6 +69,9 @@ pub type BdProgressCallback = unsafe extern "C" fn(
 /// Cancellation predicate invoked by Swift during `download_all` (non-zero = cancel).
 pub type BdCancelCallback = unsafe extern "C" fn(ctx: *mut c_void) -> i32;
 
+/// Security-scoped CloudStorage bookmark callback invoked by Swift during `audit_onedrive_unsynced`.
+pub type BdBookmarkCallback = unsafe extern "C" fn(ctx: *mut c_void, root_path: *const c_char) -> i32;
+
 /// Host service callback table registered once at startup via `bd_app_register_host`.
 ///
 /// Memory ownership: any non-NULL `char *` returned by a callback must be allocated
@@ -98,9 +101,25 @@ pub struct BdHostVTable {
     ),
     pub ready: unsafe extern "C" fn(),
     pub onedrive: unsafe extern "C" fn(action: BdOneDriveAction) -> i32,
+    pub take_sync_links: unsafe extern "C" fn() -> bool,
+    pub restore_sync_links: unsafe extern "C" fn() -> bool,
+    pub request_cloud_storage_access: unsafe extern "C" fn(prompt: *const c_char, message: *const c_char) -> bool,
+    pub onedrive_inventory: unsafe extern "C" fn() -> *mut c_char,
+    pub with_cloud_storage_access: unsafe extern "C" fn(callback: BdBookmarkCallback, ctx: *mut c_void) -> i32,
+    pub copy_unsynced_files: unsafe extern "C" fn(
+        source_root: *const c_char,
+        domain_id: *const c_char,
+        rel_paths_json: *const c_char,
+    ) -> i64,
     pub notify: unsafe extern "C" fn(title: *const c_char, body: *const c_char),
     pub open_folder: unsafe extern "C" fn(domain_id: *const c_char),
     pub open_item: unsafe extern "C" fn(domain_id: *const c_char, rel_path: *const c_char) -> bool,
+    pub open_office_item: unsafe extern "C" fn(
+        domain_id: *const c_char,
+        rel_path: *const c_char,
+        office_uri: *const c_char,
+        web_url: *const c_char,
+    ) -> bool,
     pub reveal_item: unsafe extern "C" fn(domain_id: *const c_char, rel_path: *const c_char) -> bool,
     pub disk_usage: unsafe extern "C" fn(domain_id: *const c_char, files: *mut u64, bytes: *mut u64) -> bool,
     pub available_disk_space: unsafe extern "C" fn() -> u64,

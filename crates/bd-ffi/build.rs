@@ -11,9 +11,9 @@ fn main() {
     #[allow(unused_mut)]
     let mut config = cbindgen::Config::from_file(crate_dir.join("cbindgen.toml"))
         .expect("failed to load crates/bd-ffi/cbindgen.toml");
-    #[cfg(feature = "macos-office-xpc")]
+    #[cfg(not(feature = "macos-office-xpc"))]
     {
-        config.export.exclude.retain(|name| name != "bd_office_props_for_path");
+        config.export.exclude.push("bd_office_props_for_path".to_owned());
     }
 
     let out_path = crate_dir.join("include/betterdrive.h");

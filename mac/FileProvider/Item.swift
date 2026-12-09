@@ -48,9 +48,11 @@ final class Item: NSObject, NSFileProviderItem {
 
     var userInfo: [AnyHashable: Any]? {
         let isItem = itemIdentifier != .rootContainer
+        let isFile = isItem && !isFolder
         return [
             "isItem": isItem,
-            "isFile": isItem && !isFolder,
+            "isFile": isFile,
+            "isOfficeFile": isFile && OfficeURI.scheme(forFilename: filename) != nil,
         ]
     }
 

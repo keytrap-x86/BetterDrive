@@ -104,6 +104,9 @@ typedef int32_t BdAppCommand;
 #endif // __STDC_VERSION__ >= 202311L
 #endif // __cplusplus
 
+// Security-scoped CloudStorage bookmark callback invoked by Swift during `audit_onedrive_unsynced`.
+typedef int32_t (*BdBookmarkCallback)(void *ctx, const char *root_path);
+
 // Progress callback invoked by Swift during `free_space` and `download_all`.
 typedef void (*BdProgressCallback)(void *ctx,
                                    uint64_t files,
@@ -139,9 +142,21 @@ typedef struct {
                       const char *quit);
   void (*ready)(void);
   int32_t (*onedrive)(BdOneDriveAction action);
+  bool (*take_sync_links)(void);
+  bool (*restore_sync_links)(void);
+  bool (*request_cloud_storage_access)(const char *prompt, const char *message);
+  char *(*onedrive_inventory)(void);
+  int32_t (*with_cloud_storage_access)(BdBookmarkCallback callback, void *ctx);
+  int64_t (*copy_unsynced_files)(const char *source_root,
+                                 const char *domain_id,
+                                 const char *rel_paths_json);
   void (*notify)(const char *title, const char *body);
   void (*open_folder)(const char *domain_id);
   bool (*open_item)(const char *domain_id, const char *rel_path);
+  bool (*open_office_item)(const char *domain_id,
+                           const char *rel_path,
+                           const char *office_uri,
+                           const char *web_url);
   bool (*reveal_item)(const char *domain_id, const char *rel_path);
   bool (*disk_usage)(const char *domain_id, uint64_t *files, uint64_t *bytes);
   uint64_t (*available_disk_space)(void);
@@ -163,7 +178,7 @@ extern "C" {
 #endif // __cplusplus
 
 // Registers the macOS host callback vtable. Must be called once at process startup
-// before `bd_app_daemon_start`, `bd_app_daemon_leave_link`, or `bd_app_main`.
+// before `bd_app_daemon_start`, `bd_app_daemon_leave_link`, `bd_app_open_link`, or `bd_app_main`.
 //
 // # Safety
 // `vtable` must be a valid non-NULL pointer to a fully initialized `BdHostVTable`.
@@ -184,6 +199,14 @@ void bd_app_daemon_set_ui_open(bool open);
 
 // Triggers an immediate background refresh across all accounts from the menu bar.
 void bd_app_daemon_refresh(void);
+
+// Validates an incoming SharePoint "Sync" (`odopen://`) link, persists it for
+// `take_link`, and dispatches `Command::ShowWindow` so `Accounts::open_link` runs.
+// Returns `1` when the URL was a valid SharePoint sync link, `0` otherwise.
+//
+// # Safety
+// `link` must be NULL or a valid NUL-terminated UTF-8 C string.
+int32_t bd_app_open_link(const char *link);
 
 // Saves a SharePoint "Sync" (`odopen://`) link for the UI process to open.
 //

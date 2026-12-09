@@ -1,0 +1,8 @@
+[Nemo Action]
+Name=BetterDrive: Share
+Comment=Open the OneDrive sharing dialog for this item
+Exec=betterdrive-app --share %F
+Icon-Name=betterdrive
+Selection=s
+Extensions=any;
+Quote=double

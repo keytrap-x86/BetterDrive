@@ -24,9 +24,8 @@ private final class HostAppDelegate: NSObject, NSApplicationDelegate {
 
     func application(_ application: NSApplication, open urls: [URL]) {
         for url in urls {
-            url.absoluteString.withCString { bd_app_daemon_leave_link($0) }
+            HostServices.shared.handleIncomingURL(url.absoluteString)
         }
-        HostServices.shared.openUIWindow()
     }
 
     func applicationWillTerminate(_ notification: Notification) {
@@ -47,6 +46,7 @@ if CommandLine.arguments.contains("--ui-window") {
     app.setActivationPolicy(.accessory)
     let delegate = HostAppDelegate()
     app.delegate = delegate
+    HostServices.shared.installURLHandler()
     withExtendedLifetime(delegate) {
         app.run()
     }

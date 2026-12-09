@@ -7,12 +7,20 @@ final class Enumerator: NSObject, NSFileProviderEnumerator, @unchecked Sendable 
     /// OneDrive identifier of the enumerated folder; `nil` for the working set.
     private let containerID: String?
     private let queue: DispatchQueue
+    private let onError: ((Error) -> Void)?
 
-    init(engine: Engine, rootID: String, containerID: String?, queue: DispatchQueue) {
+    init(
+        engine: Engine,
+        rootID: String,
+        containerID: String?,
+        queue: DispatchQueue,
+        onError: ((Error) -> Void)? = nil
+    ) {
         self.engine = engine
         self.rootID = rootID
         self.containerID = containerID
         self.queue = queue
+        self.onError = onError
     }
 
     func invalidate() {}
@@ -35,6 +43,7 @@ final class Enumerator: NSObject, NSFileProviderEnumerator, @unchecked Sendable 
                     observer.finishEnumerating(upTo: nil)
                 }
             } catch {
+                self.onError?(error)
                 observer.finishEnumeratingWithError(Enumerator.providerError(error))
             }
         }
@@ -53,20 +62,9 @@ final class Enumerator: NSObject, NSFileProviderEnumerator, @unchecked Sendable 
                     observer.finishEnumeratingWithError(NSFileProviderError(.syncAnchorExpired))
                     return
                 }
-                let reply = try self.engine.changes(anchor: from, limit: 500)
-                var updated = reply.updated.map { Item(engineItem: $0, rootID: self.rootID) }
-                var deleted = reply.deleted.map { NSFileProviderItemIdentifier($0) }
-                if let container = self.containerID {
-                    let wanted: NSFileProviderItemIdentifier =
-                        container == self.rootID ? .rootContainer : NSFileProviderItemIdentifier(container)
-                    // Items moved out of this folder appear in `updated` with a different parent:
-                    // report them as deleted for this folder's enumerator so Finder removes them here.
-                    let movedElsewhere = updated
-                        .filter { $0.parentItemIdentifier != wanted }
-                        .map { $0.itemIdentifier }
-                    updated = updated.filter { $0.parentItemIdentifier == wanted }
-                    deleted.append(contentsOf: movedElsewhere)
-                }
+                let reply = try self.engine.changes(anchor: from, parent: self.containerID, limit: 500)
+                let updated = reply.updated.map { Item(engineItem: $0, rootID: self.rootID) }
+                let deleted = reply.deleted.map { NSFileProviderItemIdentifier($0) }
                 if !updated.isEmpty { observer.didUpdate(updated) }
                 if !deleted.isEmpty { observer.didDeleteItems(withIdentifiers: deleted) }
                 observer.finishEnumeratingChanges(
@@ -74,6 +72,7 @@ final class Enumerator: NSObject, NSFileProviderEnumerator, @unchecked Sendable 
                     moreComing: reply.more
                 )
             } catch {
+                self.onError?(error)
                 observer.finishEnumeratingWithError(Enumerator.providerError(error))
             }
         }
@@ -116,6 +115,7 @@ final class Enumerator: NSObject, NSFileProviderEnumerator, @unchecked Sendable 
     static func providerError(_ error: Error) -> Error {
         guard let e = error as? EngineError else { return error }
         switch e.code {
+        case "cancelled": return CocoaError(.userCancelled)
         case "not_found": return NSFileProviderError(.noSuchItem)
         case "not_signed_in": return NSFileProviderError(.notAuthenticated)
         case "network", "not_enumerated", "paused", "sync_pending", "local_file_changed":
