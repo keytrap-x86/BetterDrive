@@ -173,7 +173,18 @@ impl GraphClient {
         // Reuse the process-wide shared HTTP/TLS client (ISV User-Agent, 30s connect,
         // 60s per-chunk read_timeout, capped idle pool) so multiple accounts and mount
         // engines do not duplicate rustls root stores or connection pools.
-        let http = bd_auth::shared_http_client();
+        let http = if base.trim_end_matches('/') == GRAPH_BASE {
+            bd_auth::shared_http_client()
+        } else {
+            reqwest::Client::builder()
+                .user_agent(concat!("ISV|BetterDrive|BetterDrive/", env!("CARGO_PKG_VERSION")))
+                .pool_max_idle_per_host(4)
+                .pool_idle_timeout(Duration::from_secs(60))
+                .connect_timeout(Duration::from_secs(30))
+                .read_timeout(Duration::from_secs(60))
+                .build()
+                .unwrap_or_else(|_| reqwest::Client::new())
+        };
         Ok(Self {
             http,
             tokens,
@@ -971,6 +982,9 @@ impl GraphClient {
                 fill_missing_hash(&mut item, hasher.finalize_base64());
                 return Ok(item);
             }
+            // Drain the small 202 Accepted body so the HTTP keep-alive connection
+            // is returned cleanly to the pool instead of being aborted mid-response.
+            let _ = resp.bytes().await;
         }
     }
 }
