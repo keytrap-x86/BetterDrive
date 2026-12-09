@@ -32,12 +32,14 @@ fn file(id: &str, name: &str, size: usize, version: &str) -> Entry {
         size: size as u64,
         modified: Some(1_700_000_000),
         version: version.into(),
+        hash: None,
         shared: false,
         read_only: false,
         locked: false,
         can_add: true,
         can_edit: true,
         can_delete: true,
+        writable: None,
     }
 }
 
@@ -49,12 +51,14 @@ fn folder(id: &str, name: &str) -> Entry {
         size: 0,
         modified: None,
         version: String::new(),
+        hash: None,
         shared: false,
         read_only: false,
         locked: false,
         can_add: true,
         can_edit: true,
         can_delete: true,
+        writable: None,
     }
 }
 
