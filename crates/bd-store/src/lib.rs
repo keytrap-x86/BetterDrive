@@ -16,10 +16,10 @@ pub enum StoreError {
 
 pub type Result<T> = std::result::Result<T, StoreError>;
 
-const SCHEMA_VERSION: i64 = 10;
+const SCHEMA_VERSION: i64 = 11;
 
 mod trees;
-pub use trees::{clean_name, LocalRow, RemoteRow, SyncedRow};
+pub use trees::{clean_name, DrivePermsState, LocalRow, RemoteRow, SyncedRow};
 
 /// Remote columns only for now; the “local” and “synced” sets of the
 /// three-tree model come with `bd-sync`.
@@ -114,7 +114,7 @@ impl Store {
         conn.pragma_update(None, "cache_size", -1024)?;
         let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         // Migrations in order: a database at version N gets steps N.. .
-        let steps: [&str; 10] = [
+        let steps: [&str; 11] = [
             SCHEMA_V1,
             trees::SCHEMA_V2,
             trees::SCHEMA_V3,
@@ -125,6 +125,7 @@ impl Store {
             trees::SCHEMA_V8,
             trees::SCHEMA_V9,
             trees::SCHEMA_V10,
+            trees::SCHEMA_V11,
         ];
         if !(0..=SCHEMA_VERSION).contains(&version) {
             return Err(StoreError::SchemaTooNew(version));
@@ -1000,5 +1001,95 @@ mod tests {
         assert!(!doc_checked_in.perms.can_delete());
         assert!(doc_checked_in.perms.can_edit());
         assert!(doc_checked_in.checked_out_by.is_none());
+    }
+
+    #[test]
+    fn schema_v11_persists_perms_change_token_and_current_user_id() {
+        let s = Store::open_in_memory().unwrap();
+        let d = drive(&s);
+        let initial = s.drive_perms_state(d).unwrap();
+        assert_eq!(initial, DrivePermsState::default());
+
+        let token = "1;3;11111111-2222-3333-4444-555555555555;638000000000000000;42";
+        s.drive_set_perms_state(
+            d,
+            1_700_000_000,
+            true,
+            Some(token),
+            Some(99),
+            Some(ItemPermissions::READ_ONLY),
+        )
+        .unwrap();
+
+        let loaded = s.drive_perms_state(d).unwrap();
+        assert_eq!(loaded.synced_at, 1_700_000_000);
+        assert!(loaded.force_checkout);
+        assert_eq!(loaded.change_token.as_deref(), Some(token));
+        assert_eq!(loaded.current_user_id, Some(99));
+        assert_eq!(loaded.root_perms, Some(ItemPermissions::READ_ONLY));
+    }
+
+    #[test]
+    fn batched_perms_page_2000_items_runs_one_select_and_zero_write_tx_when_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("state.db");
+        let mut s = Store::open(&db_path).unwrap();
+        let d = drive(&s);
+
+        let mut changes = Vec::with_capacity(2001);
+        changes.push(item("root", None, "root", true));
+        let mut page = std::collections::HashMap::with_capacity(2000);
+        for i in 0..2000u32 {
+            let guid_raw = format!("00000000-0000-0000-0000-{i:012x}");
+            let norm = bd_model::normalize_guid(&guid_raw).unwrap();
+            changes.push(RemoteChange::Upsert(RemoteItem {
+                id: format!("id_{i}"),
+                parent_id: Some("root".into()),
+                name: format!("file_{i}.txt"),
+                is_folder: false,
+                size: 10,
+                etag: Some(format!("\"{{{guid_raw}}},1\"")),
+                ctag: Some("c1".into()),
+                quick_xor_hash: None,
+                modified: None,
+                package: false,
+                shared: false,
+                checked_out_by: None,
+            }));
+            page.insert(norm, ItemPermissions::FULL);
+        }
+        s.apply_delta_page(d, &changes, None, Some("d1")).unwrap();
+        let seq_before = s.change_anchor(d).unwrap();
+
+        // Hold an IMMEDIATE write transaction on a second connection to the same WAL DB.
+        // If `remote_apply_sharepoint_perms_page` opened a write transaction on a no-op page,
+        // it would fail with SQLITE_BUSY.
+        let writer = Connection::open(&db_path).unwrap();
+        writer.execute_batch("BEGIN IMMEDIATE;").unwrap();
+        s.conn.busy_timeout(std::time::Duration::from_millis(20)).unwrap();
+
+        let (changed, select_queries) = s
+            .remote_apply_sharepoint_perms_page_inner(d, None, &page)
+            .unwrap();
+        assert_eq!(changed, 0);
+        assert_eq!(select_queries, 1, "2,000-item page must execute 1 batched SELECT, not 2,000");
+        assert_eq!(s.change_anchor(d).unwrap(), seq_before);
+
+        writer.execute_batch("ROLLBACK;").unwrap();
+        drop(writer);
+        s.conn.busy_timeout(std::time::Duration::from_secs(15)).unwrap();
+
+        // Mutating 1 item out of 2,000 updates only that item and bumps change_seq by 1.
+        let target_guid = bd_model::normalize_guid("00000000-0000-0000-0000-00000000002a").unwrap();
+        page.insert(target_guid, ItemPermissions::READ_ONLY);
+        let (changed, select_queries) = s
+            .remote_apply_sharepoint_perms_page_inner(d, None, &page)
+            .unwrap();
+        assert_eq!(changed, 1);
+        assert_eq!(select_queries, 1);
+        assert_eq!(s.change_anchor(d).unwrap(), seq_before + 1);
+        let updated = s.remote_get(d, "id_42").unwrap().unwrap();
+        assert_eq!(updated.perms, ItemPermissions::READ_ONLY);
+        assert!(updated.read_only);
     }
 }

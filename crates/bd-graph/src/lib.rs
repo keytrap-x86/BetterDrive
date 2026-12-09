@@ -13,7 +13,9 @@ pub use fake::FakeDrive;
 pub use http::{AccountInfo, DriveInfo, GraphClient, ItemWebActions, GRAPH_BASE};
 pub use memory::{MemoryDrive, ROOT_ID as MEMORY_ROOT_ID};
 pub use readonly::ReadOnly;
-pub use sharepoint::{sharepoint_scope_for_url, SharePointClient, SharePointListMeta, SharePointPermsPage};
+pub use sharepoint::{
+    sharepoint_scope_for_url, SharePointChanges, SharePointClient, SharePointListMeta, SharePointPermsPage,
+};
 pub use wire::parse_delta_page;
 
 use async_trait::async_trait;
@@ -24,6 +26,9 @@ pub enum GraphError {
     /// 410 Gone: the delta token is no longer valid, enumerate again.
     #[error("delta token expired (410 Gone), full re-enumeration needed")]
     DeltaTokenExpired,
+    /// SharePoint change token expired or invalid: full permission sweep needed.
+    #[error("SharePoint change token expired, full permission sweep needed")]
+    ChangeTokenExpired,
     #[error("still throttled after {attempts} attempts")]
     Throttled { attempts: u32 },
     #[error("authentification : {0}")]

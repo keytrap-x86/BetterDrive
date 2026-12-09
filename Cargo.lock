@@ -893,6 +893,7 @@ version = "0.3.29"
 dependencies = [
  "bd-model",
  "rusqlite",
+ "tempfile",
  "thiserror 2.0.21",
 ]
 
