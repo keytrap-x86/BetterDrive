@@ -767,11 +767,16 @@ impl GraphClient {
             limits::pace(Direction::Upload, want as u64).await;
             let resp = self
                 .send(false, || {
-                    self.http
+                    let req = self
+                        .http
                         .put(&session.upload_url)
                         .header(header::CONTENT_RANGE, &range)
                         .header(header::CONTENT_LENGTH, want)
-                        .body(chunk.clone())
+                        .body(chunk.clone());
+                    match if_match {
+                        Some(etag) => req.header(header::IF_MATCH, etag),
+                        None => req,
+                    }
                 })
                 .await;
             let resp = match resp {
@@ -1000,14 +1005,16 @@ impl RemoteDrive for GraphClient {
     }
 
     async fn upload_replace(&mut self, id: &str, if_match: &str, src: &Path) -> Result<RemoteItem> {
+        if if_match.is_empty() {
+            return Err(GraphError::PreconditionFailed);
+        }
         let size = tokio::fs::metadata(src).await?.len();
         let base = self.item_url(id);
-        let etag = (!if_match.is_empty()).then_some(if_match);
         if size > 0 && size > self.simple_upload_max {
             return self
                 .upload_session(
                     format!("{base}/createUploadSession"),
-                    etag,
+                    Some(if_match),
                     "replace",
                     src,
                     size,
@@ -1019,16 +1026,12 @@ impl RemoteDrive for GraphClient {
         let url = format!("{base}/content");
         let resp = self
             .send(true, || {
-                let req = self
-                    .http
+                self.http
                     .put(&url)
                     .header(header::CONTENT_TYPE, "application/octet-stream")
                     .header(header::CONTENT_LENGTH, content.len())
-                    .body(content.clone());
-                match etag {
-                    Some(e) => req.header(header::IF_MATCH, e),
-                    None => req,
-                }
+                    .header(header::IF_MATCH, if_match)
+                    .body(content.clone())
             })
             .await?;
         Self::item_from(resp).await

@@ -865,3 +865,226 @@ async fn benchmark_100_sequential_ranged_reads_before_and_after_caching() {
         "cached download ({cached_elapsed:?}) should be faster than uncached ({uncached_elapsed:?})"
     );
 }
+
+#[tokio::test]
+async fn upload_replace_rejects_empty_if_match_without_network_calls() {
+    let server = MockServer::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let small = dir.path().join("small.bin");
+    std::fs::write(&small, b"hello").unwrap();
+    let large = dir.path().join("large.bin");
+    std::fs::write(&large, vec![42u8; 2500]).unwrap();
+
+    let mut c = client(&server).with_upload_limits(2000, 1000);
+    assert!(matches!(
+        c.upload_replace("ID", "", &small).await,
+        Err(GraphError::PreconditionFailed)
+    ));
+    assert!(matches!(
+        c.upload_replace("ID", "", &large).await,
+        Err(GraphError::PreconditionFailed)
+    ));
+    assert!(
+        server.received_requests().await.unwrap().is_empty(),
+        "no HTTP requests should be sent when if_match is empty"
+    );
+}
+
+#[tokio::test]
+async fn chunked_upload_replace_sends_if_match_on_session_and_every_chunk_without_auth() {
+    let server = MockServer::start().await;
+    let upload_url = format!("{}/session/replace", server.uri());
+    Mock::given(method("POST"))
+        .and(path("/me/drive/items/ID/createUploadSession"))
+        .and(header("authorization", "Bearer jeton"))
+        .and(header("if-match", "etag-v1"))
+        .and(body_json(serde_json::json!({
+            "item": { "@microsoft.graph.conflictBehavior": "replace" }
+        })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({ "uploadUrl": upload_url })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let data: Vec<u8> = (0..2500u32).map(|i| (i % 251) as u8).collect();
+    for (range, chunk, last) in [
+        ("bytes 0-999/2500", &data[0..1000], false),
+        ("bytes 1000-1999/2500", &data[1000..2000], false),
+        ("bytes 2000-2499/2500", &data[2000..2500], true),
+    ] {
+        let resp = if last {
+            ResponseTemplate::new(200).set_body_json(item_json("ID", "gros.bin", "etag-v2"))
+        } else {
+            ResponseTemplate::new(202).set_body_json(serde_json::json!({"nextExpectedRanges": ["x-"]}))
+        };
+        Mock::given(method("PUT"))
+            .and(path("/session/replace"))
+            .and(header("content-range", range))
+            .and(header("if-match", "etag-v1"))
+            .and(body_bytes(chunk.to_vec()))
+            .respond_with(resp)
+            .expect(1)
+            .mount(&server)
+            .await;
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("gros.bin");
+    std::fs::write(&src, &data).unwrap();
+    let mut c = client(&server).with_upload_limits(2000, 1000);
+    let item = c.upload_replace("ID", "etag-v1", &src).await.unwrap();
+    assert_eq!(item.id, "ID");
+    assert_eq!(item.etag.as_deref(), Some("etag-v2"));
+
+    let leaked = server
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .any(|r| r.url.path() == "/session/replace" && r.headers.contains_key("authorization"));
+    assert!(!leaked, "the token must not be sent to the pre-authenticated session URL");
+}
+
+#[tokio::test]
+async fn chunked_upload_replace_412_on_intermediate_chunk_deletes_session() {
+    let server = MockServer::start().await;
+    let upload_url = format!("{}/session/replace-mid", server.uri());
+    Mock::given(method("POST"))
+        .and(path("/me/drive/items/ID/createUploadSession"))
+        .and(header("if-match", "etag-v1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({ "uploadUrl": upload_url })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("PUT"))
+        .and(path("/session/replace-mid"))
+        .and(header("content-range", "bytes 0-999/2500"))
+        .and(header("if-match", "etag-v1"))
+        .respond_with(ResponseTemplate::new(202).set_body_json(serde_json::json!({"nextExpectedRanges": ["1000-"]})))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("PUT"))
+        .and(path("/session/replace-mid"))
+        .and(header("content-range", "bytes 1000-1999/2500"))
+        .and(header("if-match", "etag-v1"))
+        .respond_with(ResponseTemplate::new(412))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("DELETE"))
+        .and(path("/session/replace-mid"))
+        .respond_with(ResponseTemplate::new(204))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("gros.bin");
+    std::fs::write(&src, vec![9u8; 2500]).unwrap();
+    let mut c = client(&server).with_upload_limits(2000, 1000);
+    let err = c.upload_replace("ID", "etag-v1", &src).await.unwrap_err();
+    assert!(matches!(err, GraphError::PreconditionFailed));
+
+    // Only 1 POST + 2 PUTs + 1 DELETE (no retry and no third chunk).
+    let reqs = server.received_requests().await.unwrap();
+    assert_eq!(reqs.len(), 4);
+}
+
+#[tokio::test]
+async fn chunked_upload_replace_412_on_final_chunk_deletes_session() {
+    let server = MockServer::start().await;
+    let upload_url = format!("{}/session/replace-final", server.uri());
+    Mock::given(method("POST"))
+        .and(path("/me/drive/items/ID/createUploadSession"))
+        .and(header("if-match", "etag-v1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({ "uploadUrl": upload_url })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("PUT"))
+        .and(path("/session/replace-final"))
+        .and(header("content-range", "bytes 0-999/2500"))
+        .and(header("if-match", "etag-v1"))
+        .respond_with(ResponseTemplate::new(202).set_body_json(serde_json::json!({"nextExpectedRanges": ["1000-"]})))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("PUT"))
+        .and(path("/session/replace-final"))
+        .and(header("content-range", "bytes 1000-1999/2500"))
+        .and(header("if-match", "etag-v1"))
+        .respond_with(ResponseTemplate::new(202).set_body_json(serde_json::json!({"nextExpectedRanges": ["2000-"]})))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("PUT"))
+        .and(path("/session/replace-final"))
+        .and(header("content-range", "bytes 2000-2499/2500"))
+        .and(header("if-match", "etag-v1"))
+        .respond_with(ResponseTemplate::new(412))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("DELETE"))
+        .and(path("/session/replace-final"))
+        .respond_with(ResponseTemplate::new(204))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("gros.bin");
+    std::fs::write(&src, vec![9u8; 2500]).unwrap();
+    let mut c = client(&server).with_upload_limits(2000, 1000);
+    let err = c.upload_replace("ID", "etag-v1", &src).await.unwrap_err();
+    assert!(matches!(err, GraphError::PreconditionFailed));
+
+    // Only 1 POST + 3 PUTs + 1 DELETE (no retry).
+    let reqs = server.received_requests().await.unwrap();
+    assert_eq!(reqs.len(), 5);
+}
+
+#[tokio::test]
+async fn chunked_upload_new_omits_if_match() {
+    let server = MockServer::start().await;
+    let upload_url = format!("{}/session/new", server.uri());
+    Mock::given(method("POST"))
+        .and(path("/me/drive/items/PARENT:/new%2Ebin:/createUploadSession"))
+        .and(body_json(serde_json::json!({
+            "item": { "@microsoft.graph.conflictBehavior": "fail" }
+        })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({ "uploadUrl": upload_url })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("PUT"))
+        .and(path("/session/new"))
+        .and(header("content-range", "bytes 0-999/1500"))
+        .respond_with(ResponseTemplate::new(202).set_body_json(serde_json::json!({"nextExpectedRanges": ["1000-"]})))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("PUT"))
+        .and(path("/session/new"))
+        .and(header("content-range", "bytes 1000-1499/1500"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(item_json("NEW", "new.bin", "e1")))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("new.bin");
+    std::fs::write(&src, vec![5u8; 1500]).unwrap();
+    let mut c = client(&server).with_upload_limits(1000, 1000);
+    let item = c.upload_new("PARENT", "new.bin", &src).await.unwrap();
+    assert_eq!(item.id, "NEW");
+
+    let sent_if_match = server
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .any(|r| r.headers.contains_key("if-match"));
+    assert!(!sent_if_match, "upload_new must not send If-Match");
+}
