@@ -1273,7 +1273,7 @@ impl<R: RemoteDrive> Engine<R> {
         };
         for n in 1..=20 {
             let name = format!("{} (move in progress {n})", r.name);
-            match self.remote.move_item(&r.id, &parent, &name).await {
+            match self.remote.move_item(&r.id, &parent, &name, None).await {
                 Ok(item) => {
                     self.store.remote_put(self.drive, &item)?;
                     s.name = item.name.clone();
@@ -1392,7 +1392,7 @@ impl<R: RemoteDrive> Engine<R> {
                 return Ok(Outcome::Requeued);
             }
         }
-        match self.remote.move_item(&r.id, &ps.remote_id, &l.name).await {
+        match self.remote.move_item(&r.id, &ps.remote_id, &l.name, None).await {
             Ok(item) => {
                 self.store.remote_put(self.drive, &item)?;
                 s.parent_remote_id = item.parent_id.clone();

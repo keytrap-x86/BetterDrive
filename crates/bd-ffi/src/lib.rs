@@ -27,7 +27,7 @@
 //! - `create_folder` {parent, name}  → created item
 //! - `create_file`   {parent, name, src} → created item (never overwrites)
 //! - `replace`       {id, src, base?}    → new content, if version `base` is still the current one
-//! - `move`          {id, parent, name}  → renames or moves
+//! - `move`          {id, parent, name, base?} → renames or moves
 //! - `delete`        {id}                → deletes (OneDrive recycle bin)
 //! - `refusals`                      → the last 50 refused writes [{when, action, what, code, reason}]
 //! - `clear_refusals`                → empties that journal
@@ -216,6 +216,16 @@ enum Request {
         parent: String,
         name: String,
     },
+    /// Looks up a live child of `parent` by name and verifies whether it matches
+    /// a local item being retried (`.mayAlreadyExist`) by kind, size, and QuickXorHash.
+    #[serde(rename = "match_child")]
+    MatchChild {
+        parent: String,
+        name: String,
+        folder: bool,
+        #[serde(default)]
+        src: Option<PathBuf>,
+    },
     Children {
         parent: String,
         cursor: Option<i64>,
@@ -278,6 +288,8 @@ enum Request {
         id: String,
         parent: String,
         name: String,
+        #[serde(default)]
+        base: Option<String>,
     },
     Delete {
         id: String,
@@ -516,7 +528,15 @@ impl Bridge {
                 return self.write(write::Op::CreateFile { parent, name, src })
             }
             Request::Replace { id, src, base } => return self.write(write::Op::Replace { id, src, base }),
-            Request::Move { id, parent, name } => return self.write(write::Op::Move { id, parent, name }),
+            Request::Move { id, parent, name, base } => {
+                return self.write(write::Op::Move { id, parent, name, base })
+            }
+            Request::MatchChild {
+                parent,
+                name,
+                folder,
+                src,
+            } => return self.match_child(&parent, &name, folder, src.as_deref()),
             Request::Delete { id, base, recursive } => {
                 return self.write(write::Op::Delete { id, base, recursive })
             }
@@ -686,7 +706,8 @@ impl Bridge {
             | Request::LibraryDrive { .. }
             | Request::DownloadUpdate { .. }
             | Request::Progress
-            | Request::Account { .. } => {
+            | Request::Account { .. }
+            | Request::MatchChild { .. } => {
                 unreachable!("handled above")
             }
             Request::TopFolders => {
@@ -1096,6 +1117,37 @@ impl Bridge {
             .map_err(|_| Failure::new("internal", "poisoned lock"))?;
         inner.adopt_account();
         Ok(inner)
+    }
+
+    fn match_child(&self, parent: &str, name: &str, folder: bool, src: Option<&Path>) -> Reply {
+        prefs::sync(&self.data_dir);
+        let candidate = {
+            let inner = self.locked()?;
+            let mut cache = HashMap::new();
+            let drive = inner.drive()?;
+            let provider = inner.provider()?;
+            let row = provider
+                .store()
+                .remote_child(drive, parent, name)
+                .map_err(internal)?;
+            match row {
+                Some(row) => match provider.item(&row.id).map_err(provider_failure)? {
+                    Some(item) if !self.hidden_cached(&inner, &item.id, &mut cache) => {
+                        Some((row, item_json(&item)))
+                    }
+                    _ => None,
+                },
+                None => None,
+            }
+        };
+        let Some((row, item)) = candidate else {
+            return Ok(Value::Null);
+        };
+        let matches = remote_row_matches_local(&row, folder, src).map_err(internal)?;
+        Ok(json!({
+            "item": item,
+            "matches": matches,
+        }))
     }
 
     fn write(&self, op: write::Op) -> Reply {
@@ -1954,6 +2006,39 @@ fn tell_remote_changes(account: &str, provider: &Provider, drive: i64, before: i
     }
 }
 
+/// Verifies whether an existing remote child matches a local item being retried
+/// (`.mayAlreadyExist`) by kind, size, and `QuickXorHash`.
+fn remote_row_matches_local(row: &bd_store::RemoteRow, folder: bool, src: Option<&Path>) -> std::io::Result<bool> {
+    if row.is_folder != folder {
+        return Ok(false);
+    }
+    if folder {
+        return Ok(true);
+    }
+    match src {
+        None => {
+            if row.size != 0 {
+                return Ok(false);
+            }
+            Ok(row.hash.as_deref().is_none_or(|h| h == bd_hash::hash_bytes(&[])))
+        }
+        Some(path) => {
+            let local_size = std::fs::metadata(path)?.len();
+            if row.size != local_size {
+                return Ok(false);
+            }
+            if local_size == 0 {
+                return Ok(row.hash.as_deref().is_none_or(|h| h == bd_hash::hash_bytes(&[])));
+            }
+            let Some(remote_hash) = row.hash.as_deref() else {
+                return Ok(false);
+            };
+            let local_hash = bd_hash::hash_file(path)?;
+            Ok(remote_hash == local_hash)
+        }
+    }
+}
+
 /// Serializes an item with its effective granular write rights (`canWrite`,
 /// `canAdd`, `canDelete`, `readOnly`, `locked`), reflecting the user's real
 /// OneDrive/SharePoint permissions.
@@ -2408,5 +2493,164 @@ mod tests {
         });
         std::fs::write(root_path.join("token.json"), token_v2.to_string()).unwrap();
         assert_eq!(ask(&healed, json!({"op": "status"}))["ok"]["signedIn"], true);
+    }
+
+    #[test]
+    fn match_child_verifies_kind_size_and_quick_xor_hash() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(&dir.path().join("state.db")).unwrap();
+        let acc = store
+            .upsert_account(AccountKind::Personal, None, "test@example.invalid")
+            .unwrap();
+        let drive = store.upsert_drive(acc, "d").unwrap();
+        let hello_hash = bd_hash::hash_bytes(b"hello world");
+        let empty_hash = bd_hash::hash_bytes(&[]);
+        store
+            .apply_delta_page(
+                drive,
+                &[
+                    item("R", None, "root", true),
+                    item("D", Some("R"), "Docs", true),
+                    RemoteChange::Upsert(RemoteItem {
+                        id: "F1".into(),
+                        parent_id: Some("D".into()),
+                        name: "note.txt".into(),
+                        is_folder: false,
+                        size: 11,
+                        etag: Some("e-F1".into()),
+                        ctag: None,
+                        quick_xor_hash: Some(hello_hash),
+                        modified: None,
+                        package: false,
+                        shared: false,
+                        checked_out_by: None,
+                    }),
+                    RemoteChange::Upsert(RemoteItem {
+                        id: "F0".into(),
+                        parent_id: Some("D".into()),
+                        name: "empty.txt".into(),
+                        is_folder: false,
+                        size: 0,
+                        etag: Some("e-F0".into()),
+                        ctag: None,
+                        quick_xor_hash: Some(empty_hash),
+                        modified: None,
+                        package: false,
+                        shared: false,
+                        checked_out_by: None,
+                    }),
+                    RemoteChange::Upsert(RemoteItem {
+                        id: "FNOHASH".into(),
+                        parent_id: Some("D".into()),
+                        name: "nohash.txt".into(),
+                        is_folder: false,
+                        size: 5,
+                        etag: Some("e-FNH".into()),
+                        ctag: None,
+                        quick_xor_hash: None,
+                        modified: None,
+                        package: false,
+                        shared: false,
+                        checked_out_by: None,
+                    }),
+                ],
+                None,
+                Some("fin"),
+            )
+            .unwrap();
+
+        let b = Bridge::open(dir.path()).unwrap();
+
+        let same_file = dir.path().join("same.txt");
+        std::fs::write(&same_file, b"hello world").unwrap();
+        let diff_content = dir.path().join("diff.txt");
+        std::fs::write(&diff_content, b"HELLO WORLD").unwrap();
+        let diff_size = dir.path().join("short.txt");
+        std::fs::write(&diff_size, b"hi").unwrap();
+        let zero_file = dir.path().join("zero.txt");
+        std::fs::write(&zero_file, b"").unwrap();
+        let five_bytes = dir.path().join("five.txt");
+        std::fs::write(&five_bytes, b"12345").unwrap();
+
+        // Missing child returns null so caller proceeds to create.
+        assert!(ask(
+            &b,
+            json!({"op": "match_child", "parent": "D", "name": "missing.txt", "folder": false, "src": same_file})
+        )["ok"]
+            .is_null());
+
+        // Matching file (kind, size, QuickXorHash) -> matches: true (case-insensitive name).
+        let res = ask(
+            &b,
+            json!({"op": "match_child", "parent": "D", "name": "NOTE.TXT", "folder": false, "src": same_file}),
+        );
+        assert_eq!(res["ok"]["matches"], true);
+        assert_eq!(res["ok"]["item"]["id"], "F1");
+
+        // Same size but different content hash -> matches: false (collision).
+        let res = ask(
+            &b,
+            json!({"op": "match_child", "parent": "D", "name": "note.txt", "folder": false, "src": diff_content}),
+        );
+        assert_eq!(res["ok"]["matches"], false);
+        assert_eq!(res["ok"]["item"]["id"], "F1");
+
+        // Different size -> matches: false (collision).
+        let res = ask(
+            &b,
+            json!({"op": "match_child", "parent": "D", "name": "note.txt", "folder": false, "src": diff_size}),
+        );
+        assert_eq!(res["ok"]["matches"], false);
+
+        // Kind mismatch (local folder vs remote file, local file vs remote folder) -> matches: false.
+        let res = ask(
+            &b,
+            json!({"op": "match_child", "parent": "D", "name": "note.txt", "folder": true}),
+        );
+        assert_eq!(res["ok"]["matches"], false);
+        let res = ask(
+            &b,
+            json!({"op": "match_child", "parent": "R", "name": "Docs", "folder": false, "src": same_file}),
+        );
+        assert_eq!(res["ok"]["matches"], false);
+
+        // Matching folder -> matches: true.
+        let res = ask(
+            &b,
+            json!({"op": "match_child", "parent": "R", "name": "Docs", "folder": true}),
+        );
+        assert_eq!(res["ok"]["matches"], true);
+        assert_eq!(res["ok"]["item"]["id"], "D");
+
+        // Zero-byte retry with src omitted matches 0-byte remote file, collides with non-empty remote file.
+        let res = ask(
+            &b,
+            json!({"op": "match_child", "parent": "D", "name": "empty.txt", "folder": false}),
+        );
+        assert_eq!(res["ok"]["matches"], true);
+        let res = ask(
+            &b,
+            json!({"op": "match_child", "parent": "D", "name": "empty.txt", "folder": false, "src": zero_file}),
+        );
+        assert_eq!(res["ok"]["matches"], true);
+        let res = ask(
+            &b,
+            json!({"op": "match_child", "parent": "D", "name": "note.txt", "folder": false}),
+        );
+        assert_eq!(res["ok"]["matches"], false);
+
+        // Non-empty remote file without a stored QuickXorHash cannot be verified -> matches: false.
+        let res = ask(
+            &b,
+            json!({"op": "match_child", "parent": "D", "name": "nohash.txt", "folder": false, "src": five_bytes}),
+        );
+        assert_eq!(res["ok"]["matches"], false);
+
+        // Request::Move parses optional base and rejects stale base before hitting the network.
+        let res = ask(
+            &b,
+            json!({"op": "move", "id": "F1", "parent": "D", "name": "renamed.txt", "base": "stale"}),
+        );
+        assert_eq!(res["code"], "changed");
     }
 }

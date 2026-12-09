@@ -864,7 +864,13 @@ impl RemoteDrive for GraphClient {
         Self::item_from(resp).await
     }
 
-    async fn move_item(&mut self, id: &str, new_parent_id: &str, new_name: &str) -> Result<RemoteItem> {
+    async fn move_item(
+        &mut self,
+        id: &str,
+        new_parent_id: &str,
+        new_name: &str,
+        if_match: Option<&str>,
+    ) -> Result<RemoteItem> {
         let url = self.item_url(id);
         let body = serde_json::json!({
             "name": new_name,
@@ -872,7 +878,15 @@ impl RemoteDrive for GraphClient {
         });
         // No conflictBehavior here: for a move, Graph already refuses by
         // default (409 nameAlreadyExists) if the name is taken at the destination.
-        let resp = self.send(true, || self.http.patch(&url).json(&body)).await?;
+        let resp = self
+            .send(true, || {
+                let req = self.http.patch(&url).json(&body);
+                match if_match {
+                    Some(etag) => req.header(header::IF_MATCH, etag),
+                    None => req,
+                }
+            })
+            .await?;
         Self::item_from(resp).await
     }
 

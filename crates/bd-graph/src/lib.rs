@@ -82,8 +82,15 @@ pub trait RemoteDrive: DeltaSource {
     async fn create_folder(&mut self, parent_id: &str, name: &str) -> Result<bd_model::RemoteItem>;
 
     /// Renames or moves an item, keeping its identity (history, shares).
+    /// With `if_match`, only if it still carries that eTag (otherwise `PreconditionFailed`).
     /// Fails with `NameConflict` if the name is taken at the destination.
-    async fn move_item(&mut self, id: &str, new_parent_id: &str, new_name: &str) -> Result<bd_model::RemoteItem>;
+    async fn move_item(
+        &mut self,
+        id: &str,
+        new_parent_id: &str,
+        new_name: &str,
+        if_match: Option<&str>,
+    ) -> Result<bd_model::RemoteItem>;
 
     /// Deletes an item. With `if_match`, only if it still carries that eTag.
     /// Folders are deleted without an eTag: theirs changes whenever a child changes.
