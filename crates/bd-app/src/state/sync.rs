@@ -130,6 +130,7 @@ impl AppState {
         };
         cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
             let mut last_items = 0u64;
+            let mut last_total = 0u64;
             loop {
                 cx.background_executor().timer(Duration::from_millis(400)).await;
                 let still_busy = this.update(cx, |this, _| this.busy).unwrap_or(false);
@@ -137,27 +138,36 @@ impl AppState {
                     break;
                 }
                 let engine = bridge.clone();
-                let items = cx
+                let (items, total) = cx
                     .background_spawn(async move {
                         call(engine.as_ref(), "progress", json!({}))
                             .ok()
-                            .and_then(|reply| reply["reading"].as_u64())
-                            .unwrap_or(0)
+                            .map(|reply| {
+                                (
+                                    reply["reading"].as_u64().unwrap_or(0),
+                                    reply["total"].as_u64().unwrap_or(0),
+                                )
+                            })
+                            .unwrap_or((0, 0))
                     })
                     .await;
                 let going = this.update(cx, |this, cx| {
                     if !this.busy {
                         return false;
                     }
-                    if items > 0 && items != last_items {
+                    if (items > 0 && items != last_items) || (total > 0 && total != last_total) {
                         last_items = items;
+                        last_total = total;
                         this.sync.reading_items = items;
-                        let formatted = group_thousands(items);
-                        this.status = Status::info(if first {
-                            t!("status.first_read_progress", items = formatted)
-                        } else {
-                            t!("status.reading_progress", items = formatted)
-                        });
+                        this.sync.reading_total = total;
+                        if items > 0 {
+                            let formatted = group_thousands(items);
+                            this.status = Status::info(if first {
+                                t!("status.first_read_progress", items = formatted)
+                            } else {
+                                t!("status.reading_progress", items = formatted)
+                            });
+                        }
                         this.update_menu();
                         cx.notify();
                     }
@@ -168,9 +178,9 @@ impl AppState {
                 }
             }
             let _ = this.update(cx, |this, cx| {
-                if this.sync.reading_items > 0 {
-                    this.sync.known_item_count = this.sync.known_item_count.max(this.sync.reading_items);
+                if this.sync.reading_items > 0 || this.sync.reading_total > 0 {
                     this.sync.reading_items = 0;
+                    this.sync.reading_total = 0;
                     cx.notify();
                 }
             });
@@ -387,22 +397,35 @@ impl AppState {
         }
 
         let read_items = read_task.map(|r| r.done).unwrap_or(self.sync.reading_items);
+        let read_total = read_task
+            .map(|r| r.total)
+            .filter(|&t| t > 0)
+            .or_else(|| (self.sync.reading_total > 0).then_some(self.sync.reading_total))
+            .unwrap_or(0);
         if read_task.is_some() || self.sync.reading_items > 0 {
-            let pct = (self.sync.known_item_count > 0 && read_items > 0).then(|| {
-                ((read_items as f64 / self.sync.known_item_count as f64) * 100.0).clamp(2.0, 98.0) as f32
+            let shown_total = read_total.max(read_items);
+            let pct = (read_total > 0 && read_items > 0).then(|| {
+                ((read_items as f64 / shown_total as f64) * 100.0).clamp(1.0, 99.0) as f32
             });
-            let title: SharedString = if read_items > 0 {
-                t!("sync.progress_reading", items = group_thousands(read_items))
+            let title: SharedString = match (self.auth.library, read_items > 0) {
+                (true, true) => t!(
+                    "sync.progress_reading_sharepoint",
+                    items = group_thousands(read_items)
+                )
+                .into_owned()
+                .into(),
+                (true, false) => t!("sync.progress_reading_sharepoint_start").into_owned().into(),
+                (false, true) => t!("sync.progress_reading", items = group_thousands(read_items))
                     .into_owned()
-                    .into()
-            } else {
-                t!("sync.progress_reading_start").into_owned().into()
+                    .into(),
+                (false, false) => t!("sync.progress_reading_start").into_owned().into(),
             };
-            let detail = (self.sync.known_item_count > 0 && read_items > 0).then(|| {
+            let detail = pct.map(|p| {
                 SharedString::from(format!(
-                    "{} / {}",
+                    "{} / {} · {:.0}%",
                     group_thousands(read_items),
-                    group_thousands(self.sync.known_item_count)
+                    group_thousands(shown_total),
+                    p
                 ))
             });
             let sidebar_label: SharedString = match pct {

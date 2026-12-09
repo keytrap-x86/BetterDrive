@@ -213,6 +213,56 @@ impl SharePointClient {
         Err(GraphError::Throttled { attempts: MAX_ATTEMPTS })
     }
 
+    /// Reads the total item count (`ItemCount`, matching SharePoint Site Contents)
+    /// of this document library in a single O(1) metadata request.
+    pub async fn item_count(&self) -> Result<u64> {
+        let url = format!(
+            "{}/_api/web/lists(guid'{}')?$select=ItemCount",
+            self.site_url, self.list_id
+        );
+        let json = self.get_json(&url).await?;
+        let obj = json.get("d").unwrap_or(&json);
+        obj.get("ItemCount")
+            .and_then(parse_i64)
+            .and_then(|n| u64::try_from(n).ok())
+            .ok_or_else(|| GraphError::Status {
+                status: 502,
+                body: "missing ItemCount in SharePoint list response".into(),
+            })
+    }
+
+    /// Reads the total item count (`ItemCount`) for a SharePoint / OneDrive for Business
+    /// drive root URL (e.g. `https://<tenant>-my.sharepoint.com/personal/<user>/Documents`)
+    /// by querying the backing SharePoint document library by title.
+    pub async fn item_count_for_drive_url(tokens: Arc<dyn TokenSource>, drive_web_url: &str) -> Result<u64> {
+        let (site_url, list_title) = split_drive_web_url(drive_web_url).ok_or_else(|| GraphError::Status {
+            status: 400,
+            body: "invalid SharePoint drive webUrl".into(),
+        })?;
+        let http = shared_sharepoint_http()?;
+        let client = Self {
+            http,
+            tokens,
+            site_url,
+            list_id: String::new(),
+        };
+        let escaped_title = list_title.replace('\'', "''");
+        let encoded_title = percent_encoding::utf8_percent_encode(&escaped_title, percent_encoding::NON_ALPHANUMERIC);
+        let url = format!(
+            "{}/_api/web/lists/GetByTitle('{encoded_title}')?$select=ItemCount",
+            client.site_url
+        );
+        let json = client.get_json(&url).await?;
+        let obj = json.get("d").unwrap_or(&json);
+        obj.get("ItemCount")
+            .and_then(parse_i64)
+            .and_then(|n| u64::try_from(n).ok())
+            .ok_or_else(|| GraphError::Status {
+                status: 502,
+                body: "missing ItemCount in SharePoint list response".into(),
+            })
+    }
+
     /// Reads library-level `ForceCheckout`, root `EffectiveBasePermissions`,
     /// and the signed-in user's SharePoint numeric `Id` (for checkout ownership checks).
     pub async fn list_meta(&self) -> Result<SharePointListMeta> {
@@ -339,6 +389,47 @@ fn parse_i64(v: &Value) -> Option<i64> {
         return s.trim().parse::<i64>().ok();
     }
     None
+}
+
+fn split_drive_web_url(web_url: &str) -> Option<(String, String)> {
+    let mut parsed = reqwest::Url::parse(web_url.trim()).ok()?;
+    let scheme = parsed.scheme();
+    if (scheme != "https" && !(cfg!(test) && scheme == "http"))
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+    {
+        return None;
+    }
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    if !is_sharepoint_host(&host) && !(cfg!(test) && host == "127.0.0.1") {
+        return None;
+    }
+    parsed.set_query(None);
+    parsed.set_fragment(None);
+    let segments: Vec<String> = parsed
+        .path_segments()?
+        .filter(|s| !s.is_empty())
+        .map(|s| percent_encoding::percent_decode_str(s).decode_utf8_lossy().into_owned())
+        .collect();
+    if segments.is_empty() {
+        return None;
+    }
+    let title = segments.last()?.trim().to_owned();
+    if title.is_empty() {
+        return None;
+    }
+    let site_path = if segments.len() > 1 {
+        let mut p = String::new();
+        for seg in &segments[..segments.len() - 1] {
+            p.push('/');
+            p.push_str(seg);
+        }
+        p
+    } else {
+        String::new()
+    };
+    let origin = parsed.origin().ascii_serialization();
+    Some((format!("{origin}{site_path}"), title))
 }
 
 fn same_origin(base: &str, candidate: &str) -> bool {
@@ -488,6 +579,50 @@ mod tests {
         let no_del = p2.items["bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"];
         assert!(no_del.can_edit() && no_del.can_add() && !no_del.can_delete());
         assert!(p2.next_link.is_none());
+
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn client_fetches_item_count_for_library_and_drive_url() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base = format!("http://{addr}/sites/CodexCloud");
+        let list_guid = "{11111111-2222-3333-4444-555555555555}";
+
+        let server = tokio::spawn(async move {
+            for idx in 0..2 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or("");
+                let body = if idx == 0 {
+                    assert!(first_line.contains("ItemCount"), "{first_line}");
+                    r#"{"ItemCount": 834692}"#
+                } else {
+                    assert!(first_line.contains("GetByTitle('Documents')"), "{first_line}");
+                    r#"{"d": {"ItemCount": "42015"}}"#
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                sock.write_all(resp.as_bytes()).await.unwrap();
+            }
+        });
+
+        let client = SharePointClient::new(Arc::new(StaticToken("tok".into())), &base, list_guid).unwrap();
+        assert_eq!(client.item_count().await.unwrap(), 834_692);
+
+        let drive_url = format!("http://{addr}/personal/alice_contoso_com/Documents");
+        assert_eq!(
+            SharePointClient::item_count_for_drive_url(Arc::new(StaticToken("tok".into())), &drive_url)
+                .await
+                .unwrap(),
+            42_015
+        );
 
         server.await.unwrap();
     }

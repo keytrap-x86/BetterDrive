@@ -547,6 +547,16 @@ impl Doing {
         }
     }
 
+    /// Updates the known total for this in-progress task (e.g. when a 410 Gone
+    /// forces a full re-enumeration mid-refresh).
+    pub fn set_total(&self, total: u64) {
+        let mut state = state();
+        if let Some(task) = state.tasks.iter_mut().find(|t| t.id == self.id) {
+            task.total = total;
+            task.touched = Instant::now();
+        }
+    }
+
     fn end(mut self, outcome: Outcome, reason: &str) {
         let id = std::mem::replace(&mut self.id, 0);
         if id == 0 {

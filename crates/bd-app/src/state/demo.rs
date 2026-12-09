@@ -156,7 +156,7 @@ impl AppState {
                 logs: Vec::new(),
                 log_seq: 0,
                 reading_items: 0,
-                known_item_count: 0,
+                reading_total: 0,
                 folder_enabled: Some(true),
                 folder_place: None,
                 place_changed: false,

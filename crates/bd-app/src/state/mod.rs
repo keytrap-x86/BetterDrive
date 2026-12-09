@@ -77,8 +77,9 @@ pub struct SyncState {
     pub(super) log_seq: u64,
     /// Items received during the current file-list read (`watch_read`).
     pub reading_items: u64,
-    /// Previously known total item count in this drive (used to estimate refresh progress).
-    pub known_item_count: u64,
+    /// Expected total items for the current file-list read (from SharePoint `ItemCount`
+    /// or prior count during a full resync); 0 when unknown.
+    pub reading_total: u64,
     pub folder_enabled: Option<bool>,
     /// The folder's name in the file manager; `None` where it cannot be chosen.
     pub folder_name: Option<SharedString>,
@@ -250,7 +251,7 @@ impl AppState {
                     0
                 },
                 reading_items: 0,
-                known_item_count: 0,
+                reading_total: 0,
                 folder_enabled: host.folder_enabled(),
                 folder_name: host.folder_name().map(Into::into),
                 folder_place: place_of(host.as_ref()),

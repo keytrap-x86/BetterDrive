@@ -57,7 +57,7 @@ fn demo_state_with_engine(engine: Option<Arc<dyn EngineClient>>) -> AppState {
     state.storage.cancelling_download_all = false;
     state.storage.freeing_space = false;
     state.sync.reading_items = 0;
-    state.sync.known_item_count = 0;
+    state.sync.reading_total = 0;
     state
 }
 
@@ -242,14 +242,19 @@ fn sync_overview_covers_bulk_transfer_read_busy_and_idle_branches() {
     assert!(!busy_ov.cancellable);
     state.busy = false;
 
-    // 3. File-list read progress
+    // 3. File-list read progress (OneDrive & SharePoint)
     state.sync.reading_items = 50;
-    state.sync.known_item_count = 100;
+    state.sync.reading_total = 100;
     let read_ov = state.sync_overview().expect("reading overview");
     assert_eq!(read_ov.percent, Some(50.0));
-    assert!(read_ov.detail.is_some());
+    assert!(read_ov.detail.as_deref().unwrap_or("").contains("50%"));
     assert!(!read_ov.show_activity_link);
+    state.auth.library = true;
+    let sp_ov = state.sync_overview().expect("sharepoint reading overview");
+    assert_eq!(sp_ov.percent, Some(50.0));
+    state.auth.library = false;
     state.sync.reading_items = 0;
+    state.sync.reading_total = 0;
 
     // 4. Active file transfers
     state.sync.activity.running.push(Running {
@@ -318,7 +323,7 @@ fn engine_client_backs_status_refusals_refresh_and_pref_save_transitions() {
     let mut state = demo_state_with_engine(Some(fake.clone()));
     state.auth.signed_in = false;
     state.sync.refusals.clear();
-    state.sync.known_item_count = 0;
+    state.sync.reading_total = 0;
 
     // 1. load_status updates signed_in and idle status via EngineClient
     state.load_status();
