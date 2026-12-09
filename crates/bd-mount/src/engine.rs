@@ -1005,8 +1005,8 @@ fn prepare(config: &Config) -> Result<Prepared, String> {
         };
         let mounted = Arc::new(bd_fuse::mount(&options, drive.clone())?);
         // Remembered only AFTER mounting succeeds so `is_registered` never lies.
-        let _ = std::fs::write(
-            config.data_dir.join(FOLDER_FILE),
+        let _ = bd_model::private_fs::write_private_atomic(
+            &config.data_dir.join(FOLDER_FILE),
             config.folder.to_string_lossy().as_bytes(),
         );
         mounted

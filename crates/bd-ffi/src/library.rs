@@ -230,11 +230,12 @@ pub fn create(root: &Path, account_dir: &Path, library: &Library) -> Result<Path
             return Err("the owning account is not signed in".into());
         }
         let json = serde_json::to_vec_pretty(&library).map_err(|e| e.to_string())?;
-        std::fs::write(dir.join(FILE), json).map_err(|e| e.to_string())?;
+        bd_model::private_fs::write_private_atomic(&dir.join(FILE), &json).map_err(|e| e.to_string())?;
         // Shown before anything is read from the network.
         let shown =
             serde_json::json!({ "name": library.title, "email": library.email, "driveType": "documentLibrary" });
-        std::fs::write(dir.join(crate::ACCOUNT_FILE), shown.to_string()).map_err(|e| e.to_string())?;
+        bd_model::private_fs::write_private_atomic(&dir.join(crate::ACCOUNT_FILE), shown.to_string().as_bytes())
+            .map_err(|e| e.to_string())?;
         let store = Store::open(&dir.join("state.db")).map_err(|e| e.to_string())?;
         let account = store
             .upsert_account(AccountKind::Business, None, &library.email)
@@ -534,8 +535,8 @@ pub async fn sync_permissions(
 
 /// Leaves a link for the copy of the app that runs (or is about to).
 pub fn leave(root: &Path, link: &str) {
-    let _ = std::fs::create_dir_all(root);
-    let _ = std::fs::write(root.join(PENDING_FILE), link.trim());
+    let _ = bd_model::private_fs::create_private_dir_all(root);
+    let _ = bd_model::private_fs::write_private_atomic(&root.join(PENDING_FILE), link.trim().as_bytes());
 }
 
 /// The link left by [`leave`], once.
@@ -679,5 +680,40 @@ mod tests {
         assert_eq!(d2.as_secs(), 600);
         clear_perms_failure(key);
         assert!(!perms_backoff_active(key));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn library_and_refusal_files_are_private_without_touching_parent() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let parent = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(parent.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        let root = parent.path().join("BetterDrive");
+        bd_model::private_fs::create_private_dir_all(&root).unwrap();
+        bd_model::private_fs::write_private_atomic(&root.join("token.json"), b"{}").unwrap();
+
+        let library = Library {
+            drive_id: "b!drive".into(),
+            list_id: "99999999-8888-7777-6666-555555555555".into(),
+            title: "Team Space - Documents".into(),
+            web_url: "https://contoso.sharepoint.com/sites/team".into(),
+            email: "sam@contoso.com".into(),
+            account_profile: None,
+        };
+        let dir = create(&root, &root, &library).unwrap();
+        leave(&root, LINK);
+        let refusal_journal = root.join(crate::REFUSALS_FILE);
+        crate::append_refusal(&refusal_journal, "upload", "secret.docx", "read_only", "locked");
+
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(parent.path()), 0o755, "parent dir above data_dir must not be modified");
+        assert_eq!(mode(&dir) & 0o077, 0);
+        assert_eq!(mode(&dir.join(FILE)) & 0o077, 0);
+        assert_eq!(mode(&dir.join(crate::ACCOUNT_FILE)) & 0o077, 0);
+        assert_eq!(mode(&dir.join("state.db")) & 0o077, 0);
+        assert_eq!(mode(&root.join(PENDING_FILE)) & 0o077, 0);
+        assert_eq!(mode(&refusal_journal) & 0o077, 0);
+        assert_eq!(mode(&refusal_journal.with_extension("jsonl.lock")) & 0o077, 0);
     }
 }

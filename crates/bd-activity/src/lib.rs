@@ -343,32 +343,15 @@ pub struct ActivityTracker {
 static DEFAULT: LazyLock<ActivityTracker> = LazyLock::new(ActivityTracker::new);
 
 fn write_atomic(path: &Path, content: &[u8]) -> std::io::Result<()> {
-    static SERIAL: AtomicU64 = AtomicU64::new(0);
-    let serial = SERIAL.fetch_add(1, Ordering::Relaxed);
-    let tmp = path.with_extension(format!("jsonl.tmp-{}-{serial}", std::process::id()));
-    let write_res = std::fs::write(&tmp, content);
-    if let Err(e) = write_res {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e);
-    }
-    if let Err(e) = std::fs::rename(&tmp, path) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e);
-    }
-    Ok(())
+    bd_model::private_fs::write_private_atomic(path, content)
 }
 
 fn lock_journal(path: &Path) -> std::io::Result<std::fs::File> {
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
+        bd_model::private_fs::create_private_dir_all(parent)?;
     }
     let lock_path = path.with_extension("jsonl.lock");
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(lock_path)?;
+    let file = bd_model::private_fs::open_private(&lock_path)?;
     for attempt in 0..LOCK_RETRY_ATTEMPTS {
         match file.try_lock() {
             Ok(()) => return Ok(file),
@@ -474,7 +457,7 @@ impl JournalWorker {
                 return;
             }
         };
-        let mut file = match std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+        let mut file = match bd_model::private_fs::open_private_append(&path) {
             Ok(file) => file,
             Err(e) => {
                 log_warn("activity", "", format!("Could not open activity journal: {e}"));
@@ -1530,5 +1513,27 @@ mod tests {
         let disk = std::fs::read_to_string(dir.path().join(JOURNAL_FILE)).unwrap();
         assert_eq!(disk.lines().count(), 1);
         assert!(disk.contains("Videos/clip.mp4"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn journal_files_and_dir_are_private_without_touching_parent() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let parent = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(parent.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        let data_dir = parent.path().join("BetterDrive");
+        let journal = data_dir.join(JOURNAL_FILE);
+
+        let tracker = Tracker::new();
+        tracker.open(&data_dir);
+        tracker.note("alice@example.com", Kind::Remote, "Private.docx", Outcome::Done, 128, "");
+        tracker.flush();
+
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(parent.path()), 0o755, "parent dir above data_dir must not be modified");
+        assert_eq!(mode(&data_dir) & 0o077, 0);
+        assert_eq!(mode(&journal) & 0o077, 0);
+        assert_eq!(mode(&journal.with_extension("jsonl.lock")) & 0o077, 0);
     }
 }
