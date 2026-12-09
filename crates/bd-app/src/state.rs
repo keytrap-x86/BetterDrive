@@ -675,7 +675,7 @@ impl AppState {
         }
         let shared_dir = data_dir.as_deref().ok().map(bd_ffi::profiles::shared_dir);
         let (bridge, data_path, open_error) = match data_dir {
-            Ok(dir) => match Bridge::open(&dir) {
+            Ok(dir) => match Bridge::open_with_policy(&dir, host.policy()) {
                 Ok(bridge) => (Some(Arc::new(bridge)), dir.display().to_string(), None),
                 Err(e) => (None, dir.display().to_string(), Some(e)),
             },
@@ -1648,11 +1648,20 @@ impl AppState {
 
     /// Browser PKCE sign-in (falling back to device code if loopback binding is unavailable).
     pub fn sign_in(&mut self, cx: &mut Context<Self>) {
-        self.sign_in_with_scopes(None, cx);
+        self.sign_in_with_options(None, None, cx);
+    }
+
+    /// Explicit device-code sign-in fallback for restricted networks or locked-down browsers.
+    pub fn sign_in_with_device_code(&mut self, cx: &mut Context<Self>) {
+        self.sign_in_with_options(None, Some("device_code"), cx);
     }
 
     /// Sign-in requesting optional custom OAuth scopes (e.g. incremental SharePoint consent).
     pub fn sign_in_with_scopes(&mut self, scopes: Option<&str>, cx: &mut Context<Self>) {
+        self.sign_in_with_options(scopes, None, cx);
+    }
+
+    fn sign_in_with_options(&mut self, scopes: Option<&str>, mode: Option<&str>, cx: &mut Context<Self>) {
         let client_id = self.host.client_id();
         let Some(bridge) = self.bridge.clone() else {
             // Demo mode: advance immediately into the guided wizard without network I/O.
@@ -1678,14 +1687,21 @@ impl AppState {
         cx.notify();
         let host = self.host.clone();
         let scopes = scopes.map(str::to_owned);
+        let mode = mode.map(str::to_owned);
         cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
             let engine = bridge.clone();
             let mut params = json!({ "client_id": client_id });
             if let Some(s) = scopes {
                 params["scopes"] = json!(s);
             }
+            if let Some(m) = mode {
+                params["mode"] = json!(m);
+            }
             let begin = cx
-                .background_spawn(async move { call(&engine, "login_begin", params) })
+                .background_spawn(async move {
+                    call_detailed(&engine, "login_begin", params)
+                        .map_err(|(code, message)| format_sign_in_error(&code, &message))
+                })
                 .await;
             let mut restore_after_error = false;
             let outcome: Result<Option<(u64, u64)>, String> = match begin {
@@ -1744,7 +1760,10 @@ impl AppState {
                     }
                     let engine = bridge.clone();
                     let finish = cx
-                        .background_spawn(async move { call(&engine, "login_finish", json!({})) })
+                        .background_spawn(async move {
+                            call_detailed(&engine, "login_finish", json!({}))
+                                .map_err(|(code, message)| format_sign_in_error(&code, &message))
+                        })
                         .await;
                     let still_active = this.update(cx, |this, _| this.login_gen == gen).unwrap_or(false);
                     if !still_active {
@@ -3566,5 +3585,59 @@ mod tests {
 
         let unknown = crate::host::TaskProgress::default();
         assert_eq!(unknown.snapshot().percent(), None);
+    }
+
+    #[test]
+    fn entra_id_sign_in_errors_map_to_localized_guidance() {
+        use super::format_sign_in_error;
+        rust_i18n::set_locale("en");
+        let admin_en = format_sign_in_error(
+            "auth_admin_consent",
+            "sign-in refused by Microsoft: consent_required: AADSTS65001",
+        );
+        assert!(admin_en.contains("IT administrator"), "got: {admin_en}");
+        let ca_en = format_sign_in_error(
+            "auth_conditional_access",
+            "sign-in refused by Microsoft: invalid_grant: AADSTS53003",
+        );
+        assert!(ca_en.contains("Conditional Access"), "got: {ca_en}");
+        let unauth_en = format_sign_in_error(
+            "auth_unauthorized_client",
+            "sign-in refused by Microsoft: unauthorized_client: AADSTS700016",
+        );
+        assert!(unauth_en.contains("Entra ID"), "got: {unauth_en}");
+        let fallback_ca = format_sign_in_error(
+            "sign_in_failed",
+            "sign-in refused by Microsoft: invalid_grant: AADSTS53003 blocked",
+        );
+        assert_eq!(fallback_ca, ca_en);
+
+        rust_i18n::set_locale("fr");
+        let admin_fr = format_sign_in_error("auth_admin_consent", "AADSTS90094");
+        assert!(admin_fr.contains("administrateur"), "got: {admin_fr}");
+        let ca_fr = format_sign_in_error("auth_conditional_access", "AADSTS53000");
+        assert!(ca_fr.contains("accès conditionnel"), "got: {ca_fr}");
+        rust_i18n::set_locale("en");
+    }
+}
+
+/// Maps structured `bd-ffi` / Entra ID rejection codes into actionable, localized
+/// guidance in English or French instead of raw OAuth error payloads.
+pub(crate) fn format_sign_in_error(code: &str, raw_message: &str) -> String {
+    match code {
+        "auth_admin_consent" => t!("error.auth_admin_consent").into_owned(),
+        "auth_conditional_access" => t!("error.auth_conditional_access").into_owned(),
+        "auth_unauthorized_client" => t!("error.auth_unauthorized_client").into_owned(),
+        "auth_access_denied" => t!("error.auth_access_denied").into_owned(),
+        "auth_expired" => t!("error.auth_expired").into_owned(),
+        "auth_rejected" => t!("error.auth_rejected", detail = raw_message).into_owned(),
+        _ => match bd_auth::classify_rejection(code, raw_message) {
+            bd_auth::AuthRejectionKind::AdminConsentRequired => t!("error.auth_admin_consent").into_owned(),
+            bd_auth::AuthRejectionKind::ConditionalAccess => t!("error.auth_conditional_access").into_owned(),
+            bd_auth::AuthRejectionKind::UnauthorizedClient => t!("error.auth_unauthorized_client").into_owned(),
+            bd_auth::AuthRejectionKind::AccessDenied => t!("error.auth_access_denied").into_owned(),
+            bd_auth::AuthRejectionKind::Expired => t!("error.auth_expired").into_owned(),
+            bd_auth::AuthRejectionKind::Other => raw_message.to_owned(),
+        },
     }
 }

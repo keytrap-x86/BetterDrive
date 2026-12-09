@@ -57,11 +57,18 @@ error:
   login_item: "the system refused the login setting"
   no_data_dir: "data folder not found"
   folder_unavailable: "the folder only exists in the installed app"
+  auth_admin_consent: "Your organization requires IT administrator approval before BetterDrive can access OneDrive. Contact your IT administrator to grant admin consent for this app."
+  auth_conditional_access: "Sign-in was blocked by your organization’s Conditional Access or device compliance policy. Check your device status or contact IT support."
+  auth_unauthorized_client: "This BetterDrive application is not permitted in your organization’s Microsoft Entra ID tenant. Contact your IT administrator to verify the configured client ID and tenant policy."
+  auth_access_denied: "Sign-in was declined or access was denied. Try signing in again and approve the requested permissions."
+  auth_expired: "The sign-in session expired before it was completed. Try signing in again."
+  auth_rejected: "Microsoft refused the sign-in request (%{detail}). Contact your IT administrator if this persists."
 header:
   connected: "Connected"
 account:
   title: "OneDrive account"
   sign_in: "Sign in to OneDrive"
+  sign_in_device_code: "Sign in with a code"
   sign_in_again: "Sign in again"
   code_hint: "Enter this code on the Microsoft page (already copied)"
   browser_hint: "Complete sign-in in your browser. BetterDrive connects automatically once approved."

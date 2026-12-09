@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use anyhow::{Context, Result};
+use bd_auth::policy::{PolicyLayer, DEFAULT_CLIENT_ID};
 use bd_auth::{Authenticator, DEFAULT_SCOPES};
 use bd_graph::{DeltaSource, FakeDrive, GraphClient, ReadOnly};
 use bd_model::AccountKind;
@@ -21,6 +22,18 @@ struct Cli {
     /// Data folder (state database, token). Default: the user's data folder.
     #[arg(long, global = true, env = "BETTERDRIVE_DATA_DIR")]
     data_dir: Option<PathBuf>,
+    /// Microsoft Entra ID tenant ID or verified domain (e.g. "common", "organizations", or tenant GUID).
+    #[arg(long, global = true)]
+    tenant_id: Option<String>,
+    /// Microsoft cloud preset (commercial, us-gov-gcc-high, us-gov-dod, china).
+    #[arg(long, global = true)]
+    cloud: Option<String>,
+    /// Custom HTTPS OAuth 2.0 v2.0 authority URL.
+    #[arg(long, global = true)]
+    authority_url: Option<String>,
+    /// Custom HTTPS Microsoft Graph v1.0 base URL.
+    #[arg(long, global = true)]
+    graph_base_url: Option<String>,
     #[command(subcommand)]
     command: Command,
 }
@@ -29,9 +42,9 @@ struct Cli {
 enum Command {
     /// Signs in a personal or work Microsoft account (browser PKCE by default).
     Login {
-        /// ID of the application registered in Entra ID.
-        #[arg(long, env = "BETTERDRIVE_CLIENT_ID")]
-        client_id: String,
+        /// ID of the application registered in Entra ID (defaults to OS policy, env, or built-in ID).
+        #[arg(long)]
+        client_id: Option<String>,
         /// Use device code flow instead of a local browser callback (for headless machines).
         #[arg(long)]
         device_code: bool,
@@ -205,13 +218,24 @@ async fn main() -> Result<()> {
     let dir = data_dir(&cli)?;
     let token_path = dir.join("token.json");
     let db_path = dir.join("state.db");
+    let cli_layer = PolicyLayer {
+        client_id: match &cli.command {
+            Command::Login { client_id, .. } => client_id.clone(),
+            _ => None,
+        },
+        tenant_id: cli.tenant_id.clone(),
+        cloud: cli.cloud.clone(),
+        authority_url: cli.authority_url.clone(),
+        graph_base_url: cli.graph_base_url.clone(),
+    };
+    let os_layer = bd_auth::policy::load_os_policy()?;
+    let env_layer = cli_layer.with_fallback(bd_auth::policy::load_env_policy());
+    let policy = bd_auth::policy::resolve_from_layers(os_layer, env_layer, DEFAULT_CLIENT_ID)?;
 
     match &cli.command {
-        Command::Login {
-            client_id,
-            device_code,
-        } => {
-            let auth = Authenticator::new(&token_path);
+        Command::Login { device_code, .. } => {
+            let client_id = policy.client_id.as_str();
+            let auth = Authenticator::from_policy(&token_path, &policy);
             if *device_code {
                 let code = auth.begin_device_login(client_id, DEFAULT_SCOPES).await?;
                 println!("Open {} and enter the code {}", code.verification_uri, code.user_code);
@@ -233,7 +257,7 @@ async fn main() -> Result<()> {
                     }
                 }
             }
-            let graph = GraphClient::new(Arc::new(auth))?;
+            let graph = GraphClient::from_policy(Arc::new(auth), &policy)?;
             let info = graph.drive_info().await?;
             let store = Store::open(&db_path)?;
             let acc = store.upsert_account(info.kind, None, &info.owner)?;
@@ -241,12 +265,12 @@ async fn main() -> Result<()> {
             println!("Signed in: {} ({} account)", info.owner, kind_label(info.kind));
         }
         Command::Logout => {
-            Authenticator::new(&token_path).logout()?;
+            Authenticator::from_policy(&token_path, &policy).logout()?;
             println!("Account forgotten. The state database is kept in {}", dir.display());
         }
         Command::Scan { page_size } => {
-            let auth = Authenticator::new(&token_path);
-            let mut graph = GraphClient::new(Arc::new(auth))?;
+            let auth = Authenticator::from_policy(&token_path, &policy);
+            let mut graph = GraphClient::from_policy(Arc::new(auth), &policy)?;
             if page_size.is_some() {
                 graph = graph.with_delta_page_size(*page_size);
             }
@@ -259,8 +283,8 @@ async fn main() -> Result<()> {
         }
         Command::Preview { folder } => {
             anyhow::ensure!(folder.is_dir(), "{} is not a folder", folder.display());
-            let auth = Authenticator::new(&token_path);
-            let graph = GraphClient::new(Arc::new(auth))?;
+            let auth = Authenticator::from_policy(&token_path, &policy);
+            let graph = GraphClient::from_policy(Arc::new(auth), &policy)?;
             let info = graph.drive_info().await?;
             let store = Store::open(&db_path)?;
             let acc = store.upsert_account(info.kind, None, &info.owner)?;
@@ -280,7 +304,7 @@ async fn main() -> Result<()> {
             );
         }
         Command::Inspect { path } => {
-            let graph = GraphClient::new(Arc::new(Authenticator::new(&token_path)))?;
+            let graph = GraphClient::from_policy(Arc::new(Authenticator::from_policy(&token_path, &policy)), &policy)?;
             let (item, children) = graph.inspect_path(path).await?;
             println!("{}", serde_json::to_string_pretty(&item)?);
             println!("First children:");

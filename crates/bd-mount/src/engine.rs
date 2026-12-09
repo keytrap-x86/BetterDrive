@@ -682,12 +682,13 @@ fn prepare(config: &Config) -> Result<Prepared, String> {
         WriteFolder::Path(path) => Some(folder_at(&provider, drive_id, &root.id, path)?),
         _ => None,
     };
-    let mut auth = Authenticator::new(bd_ffi::library::token_path(&config.data_dir));
+    let policy = bd_auth::policy::EnterprisePolicy::load().map_err(|e| e.to_string())?;
+    let mut auth = Authenticator::from_policy(bd_ffi::library::token_path(&config.data_dir), &policy);
     if bd_ffi::library::needs_sharepoint_scopes(&config.data_dir) {
         auth = auth.with_required_scopes(bd_ffi::SHAREPOINT_SCOPES);
     }
     let auth = Arc::new(auth);
-    let graph = GraphClient::new(auth.clone()).map_err(|e| e.to_string())?;
+    let graph = GraphClient::from_policy(auth.clone(), &policy).map_err(|e| e.to_string())?;
     // A SharePoint library is another drive than the account's own.
     let graph = match bd_ffi::library::load(&config.data_dir) {
         Some(library) => graph.for_drive(library.drive_id),

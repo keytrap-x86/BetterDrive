@@ -19,6 +19,7 @@ mac-host = []
 
 [dependencies]
 bd-activity.workspace = true
+bd-auth.workspace = true
 bd-ffi = { path = "../bd-ffi" }
 gpui-kit = "0.12"
 serde_json.workspace = true
@@ -61,10 +62,12 @@ section = "net"
 priority = "optional"
 depends = "$auto, fuse3, libvulkan1"
 extended-description = "A light OneDrive client: the drive appears as a folder whose files are downloaded when they are opened."
+conf-files = ["/etc/betterdrive/policy.toml"]
 assets = [
     ["target/release/betterdrive-app", "usr/bin/betterdrive-app", "755"],
     ["target/release/betterdrive", "usr/bin/betterdrive", "755"],
     ["../../linux/betterdrive.desktop", "usr/share/applications/betterdrive.desktop", "644"],
     ["../../docs/icon.png", "usr/share/icons/hicolor/256x256/apps/betterdrive.png", "644"],
     ["../../linux/README.md", "usr/share/doc/betterdrive/README.md", "644"],
+    ["../../linux/policy.toml", "etc/betterdrive/policy.toml", "644"],
 ]

@@ -85,6 +85,16 @@ impl GraphClient {
         Self::with_base(tokens, GRAPH_BASE)
     }
 
+    /// Creates a [`GraphClient`] targeting the Microsoft Graph base URL from `policy`.
+    pub fn from_policy(tokens: Arc<dyn TokenSource>, policy: &bd_auth::policy::EnterprisePolicy) -> Result<Self> {
+        Self::with_base(tokens, &policy.graph_base_url)
+    }
+
+    /// Configured Microsoft Graph API base URL.
+    pub fn base(&self) -> &str {
+        &self.base
+    }
+
     pub fn with_base(tokens: Arc<dyn TokenSource>, base: &str) -> Result<Self> {
         // Reuse the process-wide shared HTTP/TLS client (ISV User-Agent, 30s connect,
         // 60s per-chunk read_timeout, capped idle pool) so multiple accounts and mount

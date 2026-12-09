@@ -1812,7 +1812,16 @@ impl MainView {
                                                     .on_click(cx.listener(|this, _, _, cx| {
                                                         this.state.update(cx, |s, cx| s.sign_in(cx))
                                                     })),
-                                            ),
+                                            )
+                                            .when(!busy, |bar| {
+                                                bar.child(
+                                                    btn_ghost("setup-sign-in-device-code", palette, cx)
+                                                        .label(text(t!("account.sign_in_device_code")))
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            this.state.update(cx, |s, cx| s.sign_in_with_device_code(cx))
+                                                        })),
+                                                )
+                                            }),
                                     ),
                             )
                             .children(self.render_login_box(
@@ -3852,6 +3861,15 @@ impl MainView {
                             this.state.update(cx, |s, cx| s.sign_in(cx));
                         })),
                 )
+                .when(!busy, |bar| {
+                    bar.child(
+                        btn_ghost("hero-sign-in-device-code", palette, cx)
+                            .label(text(t!("account.sign_in_device_code")))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.state.update(cx, |s, cx| s.sign_in_with_device_code(cx));
+                            })),
+                    )
+                })
         } else {
             let primary_cta = if folder_enabled == Some(true) {
                 btn_primary("hero-open-folder")
