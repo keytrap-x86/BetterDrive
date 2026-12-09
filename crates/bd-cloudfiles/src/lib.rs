@@ -125,6 +125,23 @@ pub trait Source: Send + Sync + 'static {
     /// `len` bytes of a file starting at `offset` (fewer only at its end).
     fn read(&self, file_id: &str, offset: u64, len: u64) -> Result<Vec<u8>, String>;
 
+    /// Reads `[start, end)` in `CHUNK`-sized slices, invoking `on_chunk(offset, bytes)`
+    /// strictly in ascending offset order. Network-backed implementations can override
+    /// this to pipeline chunk fetches concurrently while still delivering chunks in order.
+    fn read_chunks(
+        &self,
+        file_id: &str,
+        start: u64,
+        end: u64,
+        on_chunk: &mut dyn FnMut(u64, Vec<u8>) -> Result<(), String>,
+    ) -> Result<(), String> {
+        for (offset, len) in chunks(start, end) {
+            let bytes = self.read(file_id, offset, len)?;
+            on_chunk(offset, bytes)?;
+        }
+        Ok(())
+    }
+
     /// May this item be deleted? Asked before Windows deletes it locally;
     /// an error is a refusal and nothing happens.
     fn check_delete(&self, _id: &str) -> Result<(), String> {
@@ -216,6 +233,8 @@ pub fn chunks(start: u64, end: u64) -> impl Iterator<Item = (u64, u64)> {
     })
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) mod move_queue;
 pub mod takeover;
 
 #[cfg(windows)]

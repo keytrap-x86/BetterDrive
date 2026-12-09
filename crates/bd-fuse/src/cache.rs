@@ -119,81 +119,225 @@ impl Content {
         let _ = write_atomic(&self.meta(), data.as_bytes());
     }
 
-    fn fetch(&mut self, source: &dyn Source, piece: usize) -> Result<(), i32> {
-        if self.have[piece] {
-            return Ok(());
-        }
-        if self.stale {
-            return Err(libc::ESTALE);
-        }
-        let start = piece as u64 * CHUNK;
-        let len = CHUNK.min(self.size - start);
-        let data = source.read(&self.id, start, len).map_err(|_| libc::EIO)?;
-        if data.len() as u64 != len {
-            return Err(libc::EIO);
-        }
-        self.file.write_all_at(&data, start).map_err(io)?;
-        self.have[piece] = true;
-        Ok(())
-    }
-
     /// Is the whole content on this computer?
     pub fn is_complete(&self) -> bool {
         self.dirty.is_some() || self.have.iter().all(|&have| have)
     }
 
-    /// Downloads every piece that is not on disk yet.
-    pub fn hydrate(&mut self, source: &dyn Source) -> Result<(), i32> {
-        if self.dirty.is_some() {
-            return Ok(());
+    fn write_dirty_note(&mut self, how: &Dirty) -> Result<(), i32> {
+        let note = format!("{}\n{}\n{}\n{}\n", self.id, how.base, how.parent_id, how.name);
+        write_atomic(&self.note(), note.as_bytes()).map_err(io)?;
+        let _ = std::fs::remove_file(self.meta());
+        self.dirty = Some(how.clone());
+        Ok(())
+    }
+
+    /// Groups sorted piece indices into contiguous `[start, end)` byte ranges.
+    fn piece_ranges(missing: &[usize], file_size: u64) -> Vec<(u64, u64)> {
+        let mut ranges = Vec::new();
+        let mut i = 0;
+        while i < missing.len() {
+            let first = missing[i];
+            let mut last = first;
+            while i + 1 < missing.len() && missing[i + 1] == last + 1 {
+                i += 1;
+                last = missing[i];
+            }
+            let start = first as u64 * CHUNK;
+            let end = ((last as u64 + 1) * CHUNK).min(file_size);
+            if start < end {
+                ranges.push((start, end));
+            }
+            i += 1;
         }
-        for piece in 0..self.have.len() {
-            self.fetch(source, piece)?;
+        ranges
+    }
+
+    /// Fetches missing pieces determined by `needed` WITHOUT holding `cell`'s
+    /// mutex across network I/O, so concurrent readers/writers never stall behind
+    /// another thread's download.
+    fn fetch_pieces(
+        cell: &Mutex<Content>,
+        source: &dyn Source,
+        needed: impl Fn(&Content) -> Vec<usize>,
+    ) -> Result<(), i32> {
+        let (id, version, size, missing) = {
+            let guard = cell.lock().map_err(|_| libc::EIO)?;
+            if guard.dirty.is_some() {
+                return Ok(());
+            }
+            if guard.stale {
+                return Err(libc::ESTALE);
+            }
+            let missing = needed(&guard);
+            if missing.is_empty() {
+                return Ok(());
+            }
+            (guard.id.clone(), guard.version.clone(), guard.size, missing)
+        };
+
+        for (range_start, range_end) in Self::piece_ranges(&missing, size) {
+            let mut errno_err: Option<i32> = None;
+            let res = source.read_chunks(&id, range_start, range_end, &mut |offset, data| {
+                let expected = CHUNK.min(range_end.saturating_sub(offset));
+                if data.len() as u64 != expected {
+                    errno_err = Some(libc::EIO);
+                    return Err("short chunk read".into());
+                }
+                let piece = (offset / CHUNK) as usize;
+                let mut guard = match cell.lock() {
+                    Ok(g) => g,
+                    Err(_) => {
+                        errno_err = Some(libc::EIO);
+                        return Err("poisoned mutex".into());
+                    }
+                };
+                if guard.dirty.is_some() {
+                    return Ok(());
+                }
+                if guard.version != version || guard.size != size {
+                    errno_err = Some(libc::ESTALE);
+                    return Err("version changed".into());
+                }
+                if piece < guard.have.len() && !guard.have[piece] {
+                    if let Err(e) = guard.file.write_all_at(&data, offset) {
+                        errno_err = Some(io(e));
+                        return Err("cache write failed".into());
+                    }
+                    guard.have[piece] = true;
+                }
+                Ok(())
+            });
+            if res.is_err() {
+                return Err(errno_err.unwrap_or(libc::EIO));
+            }
         }
         Ok(())
     }
 
-    pub fn read(&mut self, source: &dyn Source, offset: u64, len: u64) -> Result<Vec<u8>, i32> {
-        let end = self.size.min(offset.saturating_add(len));
+    /// Downloads every piece that is not on disk yet, releasing `cell` during network reads.
+    pub fn hydrate_locked(cell: &Mutex<Content>, source: &dyn Source) -> Result<(), i32> {
+        Self::fetch_pieces(cell, source, |c| {
+            (0..c.have.len()).filter(|&p| !c.have[p]).collect()
+        })
+    }
+
+    /// Reads `[offset, offset + len)` without holding `cell`'s mutex during network fetches.
+    pub fn read_locked(cell: &Mutex<Content>, source: &dyn Source, offset: u64, len: u64) -> Result<Vec<u8>, i32> {
+        Self::fetch_pieces(cell, source, |c| {
+            let end = c.size.min(offset.saturating_add(len));
+            if offset >= end {
+                return Vec::new();
+            }
+            let first = (offset / CHUNK) as usize;
+            let last = ((end - 1) / CHUNK) as usize;
+            (first..=last.min(c.have.len().saturating_sub(1)))
+                .filter(|&p| !c.have[p])
+                .collect()
+        })?;
+        let guard = cell.lock().map_err(|_| libc::EIO)?;
+        let end = guard.size.min(offset.saturating_add(len));
         if offset >= end {
             return Ok(Vec::new());
         }
-        if self.dirty.is_none() {
-            for piece in (offset / CHUNK) as usize..=((end - 1) / CHUNK) as usize {
-                self.fetch(source, piece)?;
-            }
-        }
         let mut data = vec![0; (end - offset) as usize];
-        self.file.read_exact_at(&mut data, offset).map_err(io)?;
+        guard.file.read_exact_at(&mut data, offset).map_err(io)?;
         Ok(data)
     }
 
-    fn mark_dirty(&mut self, source: &dyn Source, keep: bool, how: &Dirty) -> Result<(), i32> {
-        if self.dirty.is_none() {
-            if keep {
-                self.hydrate(source)?;
-            }
-            let note = format!("{}\n{}\n{}\n{}\n", self.id, how.base, how.parent_id, how.name);
-            write_atomic(&self.note(), note.as_bytes()).map_err(io)?;
-            let _ = std::fs::remove_file(self.meta());
-            self.dirty = Some(how.clone());
+    /// Writes `data` at `offset`, hydrating only missing chunks that remain visible
+    /// after the write and releasing `cell`'s mutex during all network reads.
+    pub fn write_locked(
+        cell: &Mutex<Content>,
+        source: &dyn Source,
+        offset: u64,
+        data: &[u8],
+        how: &Dirty,
+    ) -> Result<(), i32> {
+        let write_start = offset;
+        let write_end = offset.saturating_add(data.len() as u64);
+        loop {
+            let needs_fetch = {
+                let mut guard = cell.lock().map_err(|_| libc::EIO)?;
+                if guard.dirty.is_some() {
+                    guard.file.write_all_at(data, offset).map_err(io)?;
+                    guard.size = guard.size.max(write_end);
+                    guard.have = vec![true; pieces(guard.size)];
+                    guard.wrote = Instant::now();
+                    return Ok(());
+                }
+                if guard.stale {
+                    return Err(libc::ESTALE);
+                }
+                let missing: Vec<usize> = (0..guard.have.len())
+                    .filter(|&p| {
+                        if guard.have[p] {
+                            return false;
+                        }
+                        let chunk_start = p as u64 * CHUNK;
+                        let chunk_end = ((p as u64 + 1) * CHUNK).min(guard.size);
+                        // Skip chunks completely overwritten by `[write_start, write_end)`.
+                        !(write_start <= chunk_start && write_end >= chunk_end)
+                    })
+                    .collect();
+                if missing.is_empty() {
+                    guard.write_dirty_note(how)?;
+                    guard.file.write_all_at(data, offset).map_err(io)?;
+                    guard.size = guard.size.max(write_end);
+                    guard.have = vec![true; pieces(guard.size)];
+                    guard.wrote = Instant::now();
+                    return Ok(());
+                }
+                missing
+            };
+            Self::fetch_pieces(cell, source, move |c| {
+                needs_fetch
+                    .iter()
+                    .copied()
+                    .filter(|&p| p < c.have.len() && !c.have[p])
+                    .collect()
+            })?;
         }
-        self.wrote = Instant::now();
-        Ok(())
     }
 
-    pub fn write(&mut self, source: &dyn Source, offset: u64, data: &[u8], how: &Dirty) -> Result<(), i32> {
-        self.mark_dirty(source, true, how)?;
-        self.file.write_all_at(data, offset).map_err(io)?;
-        self.size = self.size.max(offset + data.len() as u64);
-        Ok(())
-    }
-
-    pub fn truncate(&mut self, source: &dyn Source, size: u64, how: &Dirty) -> Result<(), i32> {
-        self.mark_dirty(source, size > 0, how)?;
-        self.file.set_len(size).map_err(io)?;
-        self.size = size;
-        Ok(())
+    /// Truncates the file to `size`, hydrating only missing chunks within `[0, size)`
+    /// and releasing `cell`'s mutex during all network reads.
+    pub fn truncate_locked(cell: &Mutex<Content>, source: &dyn Source, size: u64, how: &Dirty) -> Result<(), i32> {
+        loop {
+            let needs_fetch = {
+                let mut guard = cell.lock().map_err(|_| libc::EIO)?;
+                if guard.dirty.is_some() {
+                    guard.file.set_len(size).map_err(io)?;
+                    guard.size = size;
+                    guard.have = vec![true; pieces(size)];
+                    guard.wrote = Instant::now();
+                    return Ok(());
+                }
+                if guard.stale {
+                    return Err(libc::ESTALE);
+                }
+                let kept_pieces = pieces(size.min(guard.size));
+                let missing: Vec<usize> = (0..kept_pieces.min(guard.have.len()))
+                    .filter(|&p| !guard.have[p])
+                    .collect();
+                if missing.is_empty() {
+                    guard.write_dirty_note(how)?;
+                    guard.file.set_len(size).map_err(io)?;
+                    guard.size = size;
+                    guard.have = vec![true; pieces(size)];
+                    guard.wrote = Instant::now();
+                    return Ok(());
+                }
+                missing
+            };
+            Self::fetch_pieces(cell, source, move |c| {
+                needs_fetch
+                    .iter()
+                    .copied()
+                    .filter(|&p| p < c.have.len() && !c.have[p])
+                    .collect()
+            })?;
+        }
     }
 
     pub fn sync_data(&self) {
@@ -475,5 +619,168 @@ impl Cache {
             }
         }
         freed
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    struct TestSource {
+        data: Vec<u8>,
+        reads: Mutex<Vec<(u64, u64)>>,
+        /// Optional gate: when reading `slow_offset`, notify `started` and wait for `release`.
+        slow_offset: Option<u64>,
+        started: Mutex<Option<mpsc::Sender<()>>>,
+        release: Mutex<Option<mpsc::Receiver<()>>>,
+    }
+
+    impl TestSource {
+        fn new(data: Vec<u8>) -> Self {
+            Self {
+                data,
+                reads: Mutex::new(Vec::new()),
+                slow_offset: None,
+                started: Mutex::new(None),
+                release: Mutex::new(None),
+            }
+        }
+    }
+
+    impl Source for TestSource {
+        fn children(&self, _folder_id: &str) -> Result<Vec<Entry>, String> {
+            Ok(Vec::new())
+        }
+
+        fn read(&self, _file_id: &str, offset: u64, len: u64) -> Result<Vec<u8>, String> {
+            self.reads.lock().unwrap().push((offset, len));
+            if self.slow_offset == Some(offset) {
+                if let Some(tx) = self.started.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                if let Some(rx) = self.release.lock().unwrap().take() {
+                    let _ = rx.recv_timeout(Duration::from_secs(5));
+                }
+            }
+            let end = (offset + len).min(self.data.len() as u64);
+            Ok(self.data[offset as usize..end as usize].to_vec())
+        }
+    }
+
+    fn make_entry(id: &str, size: u64) -> Entry {
+        Entry {
+            id: id.into(),
+            name: "file.bin".into(),
+            is_folder: false,
+            size,
+            modified: None,
+            version: "v1".into(),
+            shared: false,
+            read_only: false,
+            locked: false,
+            can_add: true,
+            can_edit: true,
+            can_delete: true,
+        }
+    }
+
+    fn temp_cache(tag: &str) -> (PathBuf, Cache) {
+        let dir = std::env::temp_dir().join(format!("bd-fuse-cache-test-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cache = Cache::open(&dir).unwrap();
+        (dir, cache)
+    }
+
+    #[test]
+    fn concurrent_reads_do_not_block_behind_network_fetch_mutex() {
+        let (dir, cache) = temp_cache("lockfree-read");
+        let size = 3 * CHUNK;
+        let data: Vec<u8> = (0..size as usize).map(|i| (i % 251) as u8).collect();
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let mut src = TestSource::new(data.clone());
+        src.slow_offset = Some(0);
+        *src.started.lock().unwrap() = Some(started_tx);
+        *src.release.lock().unwrap() = Some(release_rx);
+        let source = Arc::new(src);
+
+        let content = cache.get(&make_entry("f1", size)).unwrap();
+        let content_bg = content.clone();
+        let source_bg = source.clone();
+        let reader1 = std::thread::spawn(move || Content::read_locked(&content_bg, &*source_bg, 0, 16).unwrap());
+
+        // Wait until reader1 is blocked inside `source.read` for chunk 0.
+        started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+        // Reader 2 must acquire the mutex and complete chunk 2 while reader1 is still in flight.
+        let chunk2 = Content::read_locked(&content, &*source, 2 * CHUNK, 16).unwrap();
+        assert_eq!(chunk2, &data[2 * CHUNK as usize..2 * CHUNK as usize + 16]);
+
+        release_tx.send(()).unwrap();
+        let chunk0 = reader1.join().unwrap();
+        assert_eq!(chunk0, &data[..16]);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn truncate_hydrates_only_kept_chunks_and_releases_mutex() {
+        let (dir, cache) = temp_cache("truncate-min");
+        let size = 3 * CHUNK + 100;
+        let data: Vec<u8> = (0..size as usize).map(|i| (i % 241) as u8).collect();
+        let source = TestSource::new(data.clone());
+        let content = cache.get(&make_entry("f-trunc", size)).unwrap();
+        let how = Dirty {
+            base: "v1".into(),
+            parent_id: "root".into(),
+            name: "file.bin".into(),
+        };
+
+        // Truncate to 512 bytes: only chunk 0 is kept; chunks 1..3 must NOT be downloaded.
+        Content::truncate_locked(&content, &source, 512, &how).unwrap();
+        let reads = source.reads.lock().unwrap().clone();
+        assert_eq!(reads, vec![(0, CHUNK)]);
+        let got = Content::read_locked(&content, &source, 0, 1024).unwrap();
+        assert_eq!(got, &data[..512]);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_skips_completely_overwritten_chunks_and_releases_mutex() {
+        let (dir, cache) = temp_cache("write-min");
+        let size = 3 * CHUNK;
+        let data: Vec<u8> = (0..size as usize).map(|i| (i % 239) as u8).collect();
+        let source = TestSource::new(data.clone());
+        let content = cache.get(&make_entry("f-write", size)).unwrap();
+        let how = Dirty {
+            base: "v1".into(),
+            parent_id: "root".into(),
+            name: "file.bin".into(),
+        };
+
+        // Overwrite the entire middle chunk (chunk 1): only chunks 0 and 2 remain visible.
+        let replacement = vec![0xAAu8; CHUNK as usize];
+        Content::write_locked(&content, &source, CHUNK, &replacement, &how).unwrap();
+        let reads = source.reads.lock().unwrap().clone();
+        assert_eq!(reads, vec![(0, CHUNK), (2 * CHUNK, CHUNK)]);
+
+        // Verify all three chunks have the expected bytes.
+        assert_eq!(
+            Content::read_locked(&content, &source, 0, 16).unwrap(),
+            &data[..16]
+        );
+        assert_eq!(
+            Content::read_locked(&content, &source, CHUNK, 16).unwrap(),
+            &[0xAAu8; 16]
+        );
+        assert_eq!(
+            Content::read_locked(&content, &source, 2 * CHUNK, 16).unwrap(),
+            &data[2 * CHUNK as usize..2 * CHUNK as usize + 16]
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -1,5 +1,6 @@
+use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use bd_auth::TokenSource;
@@ -27,6 +28,79 @@ const MAX_ATTEMPTS: u32 = 8;
 const MAX_BACKOFF: Duration = Duration::from_secs(300);
 /// Cap concurrent Graph HTTP requests so bulk folder operations never flood Microsoft Graph.
 const MAX_CONCURRENT_REQUESTS: usize = 6;
+/// Default bounded TTL for cached pre-authenticated `@microsoft.graph.downloadUrl` entries.
+const DOWNLOAD_URL_TTL: Duration = Duration::from_secs(5 * 60);
+/// Maximum cached download URLs retained per client instance.
+const DOWNLOAD_URL_CACHE_MAX: usize = 512;
+/// Default bounded concurrency for pipelined multi-chunk range downloads.
+pub const DOWNLOAD_PIPELINE_CONCURRENCY: usize = 4;
+
+#[derive(Debug, Clone)]
+struct CachedDownloadUrl {
+    url: String,
+    etag: Option<String>,
+    expires_at: Instant,
+}
+
+#[derive(Default)]
+struct DownloadUrlCache {
+    entries: HashMap<String, CachedDownloadUrl>,
+}
+
+impl DownloadUrlCache {
+    fn get(&mut self, key: &str, if_match: Option<&str>) -> Option<String> {
+        let now = Instant::now();
+        let entry = self.entries.get(key)?;
+        if now >= entry.expires_at {
+            self.entries.remove(key);
+            return None;
+        }
+        if let Some(expected) = if_match.filter(|e| !e.is_empty()) {
+            if let Some(cached_etag) = entry.etag.as_deref().filter(|e| !e.is_empty()) {
+                if cached_etag != expected {
+                    self.entries.remove(key);
+                    return None;
+                }
+            }
+        }
+        Some(entry.url.clone())
+    }
+
+    fn insert(&mut self, key: String, url: String, etag: Option<String>, ttl: Duration) {
+        let now = Instant::now();
+        if self.entries.len() >= DOWNLOAD_URL_CACHE_MAX {
+            self.entries.retain(|_, v| now < v.expires_at);
+            if self.entries.len() >= DOWNLOAD_URL_CACHE_MAX {
+                if let Some(oldest_key) = self
+                    .entries
+                    .iter()
+                    .min_by_key(|(_, v)| v.expires_at)
+                    .map(|(k, _)| k.clone())
+                {
+                    self.entries.remove(&oldest_key);
+                }
+            }
+        }
+        self.entries.insert(
+            key,
+            CachedDownloadUrl {
+                url,
+                etag,
+                expires_at: now + ttl,
+            },
+        );
+    }
+
+    fn remove(&mut self, key: &str) {
+        self.entries.remove(key);
+    }
+}
+
+enum StorageRangeOutcome {
+    Ok(reqwest::Response),
+    /// Pre-authenticated URL expired or rejected (401/403/410).
+    UrlExpired(StatusCode, String),
+}
 
 const DELTA_SELECT: &str =
     "id,name,size,eTag,cTag,lastModifiedDateTime,parentReference,folder,file,package,deleted,root,shared,publication";
@@ -78,6 +152,9 @@ pub struct GraphClient {
     limiter: Arc<tokio::sync::Semaphore>,
     /// Shared Retry-After deadline so one 429/503 pauses all queued requests together.
     throttle_until: Arc<std::sync::Mutex<Option<tokio::time::Instant>>>,
+    /// Short-TTL cache of pre-authenticated `@microsoft.graph.downloadUrl` values.
+    download_urls: Arc<std::sync::Mutex<DownloadUrlCache>>,
+    download_url_ttl: Duration,
 }
 
 impl GraphClient {
@@ -103,7 +180,15 @@ impl GraphClient {
             delta_top: Some(1000),
             limiter: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_REQUESTS)),
             throttle_until: Arc::new(std::sync::Mutex::new(None)),
+            download_urls: Arc::new(std::sync::Mutex::new(DownloadUrlCache::default())),
+            download_url_ttl: DOWNLOAD_URL_TTL,
         })
+    }
+
+    /// Overrides the cached download URL TTL (primarily for tests).
+    pub fn with_download_url_ttl(mut self, ttl: Duration) -> Self {
+        self.download_url_ttl = ttl;
+        self
     }
 
     /// Targets a specific drive (SharePoint library) instead of `/me/drive`.
@@ -350,6 +435,240 @@ impl GraphClient {
         parse_item(&body).map_err(Into::into)
     }
 
+    fn evict_download_url(&self, id: &str) {
+        let key = self.item_url(id);
+        self.download_urls
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&key);
+    }
+
+    /// Resolves and caches the pre-authenticated `@microsoft.graph.downloadUrl`
+    /// for `id`. Returns `Ok(None)` when the endpoint does not expose a download
+    /// URL (allowing callers to fall back to `/content`), and `Err(PreconditionFailed)`
+    /// when `if_match` does not match the item's live `eTag`.
+    async fn resolve_download_url(&self, id: &str, if_match: Option<&str>, force_refresh: bool) -> Result<Option<String>> {
+        let key = self.item_url(id);
+        if !force_refresh {
+            if let Some(cached) = self
+                .download_urls
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .get(&key, if_match)
+            {
+                return Ok(Some(cached));
+            }
+        } else {
+            self.download_urls
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .remove(&key);
+        }
+
+        let meta_url = format!("{key}?$select=id,eTag,@microsoft.graph.downloadUrl");
+        let body = match self.get(&meta_url).await {
+            Ok(body) => body,
+            // Some minimal servers/mocks only serve `/content` without item metadata.
+            Err(GraphError::NotFound) => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        let v: serde_json::Value = match serde_json::from_slice(&body) {
+            Ok(v) => v,
+            Err(_) => return Ok(None),
+        };
+        let live_etag = v["eTag"]
+            .as_str()
+            .filter(|e| !e.is_empty())
+            .map(str::to_owned);
+        if let Some(expected) = if_match.filter(|e| !e.is_empty()) {
+            if let Some(actual) = live_etag.as_deref() {
+                if actual != expected {
+                    self.download_urls
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .remove(&key);
+                    return Err(GraphError::PreconditionFailed);
+                }
+            }
+        }
+        let Some(download_url) = v["@microsoft.graph.downloadUrl"]
+            .as_str()
+            .filter(|u| !u.is_empty())
+            .map(str::to_owned)
+        else {
+            return Ok(None);
+        };
+        let cached_etag = live_etag.or_else(|| if_match.filter(|e| !e.is_empty()).map(str::to_owned));
+        self.download_urls.lock().unwrap_or_else(|p| p.into_inner()).insert(
+            key,
+            download_url.clone(),
+            cached_etag,
+            self.download_url_ttl,
+        );
+        Ok(Some(download_url))
+    }
+
+    /// Sends a range GET directly to a pre-authenticated storage URL without
+    /// Bearer auth and without acquiring a Graph API `self.limiter` permit.
+    async fn send_storage_range(
+        &self,
+        url: &str,
+        range: &str,
+        if_match: Option<&str>,
+    ) -> Result<StorageRangeOutcome> {
+        let mut backoff = Duration::from_secs(2);
+        for attempt in 1..=MAX_ATTEMPTS {
+            let mut req = self.http.get(url).header(header::RANGE, range);
+            if let Some(etag) = if_match.filter(|e| !e.is_empty()) {
+                req = req.header(header::IF_MATCH, etag);
+            }
+            let sent = req.send().await;
+            let resp = match sent {
+                Ok(r) => r,
+                Err(e)
+                    if attempt < MAX_ATTEMPTS
+                        && (e.is_timeout() || e.is_connect() || e.is_request()) =>
+                {
+                    tracing::warn!(attempt, error = %e, "storage range network error, retrying");
+                    bd_activity::waiting(bd_activity::Wait::Network, backoff);
+                    tokio::time::sleep(backoff).await;
+                    backoff = (backoff * 2).min(MAX_BACKOFF);
+                    continue;
+                }
+                Err(e) => return Err(e.into()),
+            };
+            let status = resp.status();
+            if status.is_success() {
+                return Ok(StorageRangeOutcome::Ok(resp));
+            }
+            match status {
+                StatusCode::PRECONDITION_FAILED => return Err(GraphError::PreconditionFailed),
+                StatusCode::NOT_FOUND => return Err(GraphError::NotFound),
+                StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN | StatusCode::GONE => {
+                    let body = resp.text().await.unwrap_or_default();
+                    return Ok(StorageRangeOutcome::UrlExpired(status, body));
+                }
+                _ => {}
+            }
+            let retryable = matches!(
+                status,
+                StatusCode::TOO_MANY_REQUESTS
+                    | StatusCode::REQUEST_TIMEOUT
+                    | StatusCode::INTERNAL_SERVER_ERROR
+                    | StatusCode::SERVICE_UNAVAILABLE
+                    | StatusCode::BAD_GATEWAY
+                    | StatusCode::GATEWAY_TIMEOUT
+            );
+            if retryable && attempt < MAX_ATTEMPTS {
+                let wait = resp
+                    .headers()
+                    .get(header::RETRY_AFTER)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(parse_retry_after)
+                    .map(|d| d.min(MAX_BACKOFF))
+                    .unwrap_or_else(|| jittered(backoff));
+                bd_activity::waiting(bd_activity::Wait::Throttled, wait);
+                tokio::time::sleep(wait).await;
+                backoff = (backoff * 2).min(MAX_BACKOFF);
+                continue;
+            }
+            if retryable {
+                return Err(GraphError::Throttled { attempts: MAX_ATTEMPTS });
+            }
+            let body = resp.text().await.unwrap_or_default();
+            let (_, message) = parse_graph_error(&body);
+            return Err(GraphError::Status {
+                status: status.as_u16(),
+                body: if message.is_empty() {
+                    body.trim().chars().take(300).collect()
+                } else {
+                    message
+                },
+            });
+        }
+        Err(GraphError::Throttled { attempts: MAX_ATTEMPTS })
+    }
+
+    async fn read_range_body(
+        mut resp: reqwest::Response,
+        offset: u64,
+        len: u64,
+    ) -> std::result::Result<Vec<u8>, std::result::Result<reqwest::Error, GraphError>> {
+        if resp.status() == StatusCode::OK {
+            // Prevent O(N^2) re-downloads when a server ignores Range on large offsets.
+            if offset > 4 * 1024 * 1024 {
+                return Err(Err(GraphError::Status {
+                    status: 200,
+                    body: "server ignored Range header for high offset".into(),
+                }));
+            }
+            let want = usize::try_from(len).unwrap_or(usize::MAX);
+            let mut out = Vec::with_capacity(want.min(1024 * 1024));
+            let mut skipped = 0u64;
+            while out.len() < want {
+                match resp.chunk().await {
+                    Ok(Some(chunk)) => {
+                        limits::pace(Direction::Download, chunk.len() as u64).await;
+                        let chunk_len = chunk.len() as u64;
+                        if skipped.saturating_add(chunk_len) <= offset {
+                            skipped += chunk_len;
+                            continue;
+                        }
+                        let start_in_chunk = offset.saturating_sub(skipped) as usize;
+                        skipped = skipped.saturating_add(chunk_len);
+                        let avail = &chunk[start_in_chunk..];
+                        let take = avail.len().min(want - out.len());
+                        out.extend_from_slice(&avail[..take]);
+                    }
+                    Ok(None) => break,
+                    Err(e) => return Err(Ok(e)),
+                }
+            }
+            return Ok(out);
+        }
+        match resp.bytes().await {
+            Ok(bytes) => {
+                limits::pace(Direction::Download, bytes.len() as u64).await;
+                Ok(bytes.to_vec())
+            }
+            Err(e) => Err(Ok(e)),
+        }
+    }
+
+    async fn download_range_via_content(
+        &self,
+        id: &str,
+        offset: u64,
+        len: u64,
+        range: &str,
+        if_match: Option<&str>,
+    ) -> Result<Vec<u8>> {
+        let url = format!("{}/content", self.item_url(id));
+        let mut backoff = Duration::from_secs(2);
+        for attempt in 1..=MAX_ATTEMPTS {
+            let resp = self
+                .send(true, || {
+                    let req = self.http.get(&url).header(header::RANGE, range);
+                    match if_match {
+                        Some(etag) if !etag.is_empty() => req.header(header::IF_MATCH, etag),
+                        _ => req,
+                    }
+                })
+                .await?;
+            match Self::read_range_body(resp, offset, len).await {
+                Ok(bytes) => return Ok(bytes),
+                Err(Err(ge)) => return Err(ge),
+                Err(Ok(e)) if attempt < MAX_ATTEMPTS && (e.is_body() || e.is_timeout()) => {
+                    bd_activity::waiting(bd_activity::Wait::Network, backoff);
+                    tokio::time::sleep(backoff).await;
+                    backoff = (backoff * 2).min(MAX_BACKOFF);
+                }
+                Err(Ok(e)) => return Err(e.into()),
+            }
+        }
+        Err(GraphError::Throttled { attempts: MAX_ATTEMPTS })
+    }
+
     /// `len` bytes of a file's content from `offset` (fewer at its end).
     /// For on-demand files, which are fetched piece by piece.
     pub async fn download_range(&self, id: &str, offset: u64, len: u64) -> Result<Vec<u8>> {
@@ -358,6 +677,10 @@ impl GraphClient {
 
     /// Like [`download_range`], additionally checking `If-Match` when an eTag is known
     /// so cross-version range splicing returns `PreconditionFailed`.
+    ///
+    /// Uses a cached pre-authenticated `@microsoft.graph.downloadUrl` when available
+    /// so consecutive range reads avoid Graph redirect round-trips, Bearer auth, and
+    /// `self.limiter` permits.
     pub async fn download_range_matching(
         &self,
         id: &str,
@@ -368,79 +691,123 @@ impl GraphClient {
         if len == 0 {
             return Ok(Vec::new());
         }
-        let url = format!("{}/content", self.item_url(id));
         let end = offset.saturating_add(len - 1);
         let range = format!("bytes={offset}-{end}");
-        let mut backoff = Duration::from_secs(2);
-        for attempt in 1..=MAX_ATTEMPTS {
-            let mut resp = self
-                .send(true, || {
-                    let req = self.http.get(&url).header(header::RANGE, &range);
-                    match if_match {
-                        Some(etag) if !etag.is_empty() => req.header(header::IF_MATCH, etag),
-                        _ => req,
-                    }
-                })
-                .await?;
-            if resp.status() == StatusCode::OK {
-                // Prevent O(N^2) re-downloads when a server ignores Range on large offsets.
-                if offset > 4 * 1024 * 1024 {
-                    return Err(GraphError::Status {
-                        status: 200,
-                        body: "server ignored Range header for high offset".into(),
-                    });
-                }
-                let want = usize::try_from(len).unwrap_or(usize::MAX);
-                let mut out = Vec::with_capacity(want.min(1024 * 1024));
-                let mut skipped = 0u64;
-                let mut stream_err = None;
-                while out.len() < want {
-                    match resp.chunk().await {
-                        Ok(Some(chunk)) => {
-                            limits::pace(Direction::Download, chunk.len() as u64).await;
-                            let chunk_len = chunk.len() as u64;
-                            if skipped.saturating_add(chunk_len) <= offset {
-                                skipped += chunk_len;
-                                continue;
+
+        if let Some(mut storage_url) = self.resolve_download_url(id, if_match, false).await? {
+            let mut refreshed_url = false;
+            let mut backoff = Duration::from_secs(2);
+            for attempt in 1..=MAX_ATTEMPTS {
+                match self.send_storage_range(&storage_url, &range, if_match).await {
+                    Ok(StorageRangeOutcome::Ok(resp)) => {
+                        match Self::read_range_body(resp, offset, len).await {
+                            Ok(bytes) => return Ok(bytes),
+                            Err(Err(ge)) => return Err(ge),
+                            Err(Ok(e)) if attempt < MAX_ATTEMPTS && (e.is_body() || e.is_timeout()) => {
+                                bd_activity::waiting(bd_activity::Wait::Network, backoff);
+                                tokio::time::sleep(backoff).await;
+                                backoff = (backoff * 2).min(MAX_BACKOFF);
                             }
-                            let start_in_chunk = offset.saturating_sub(skipped) as usize;
-                            skipped = skipped.saturating_add(chunk_len);
-                            let avail = &chunk[start_in_chunk..];
-                            let take = avail.len().min(want - out.len());
-                            out.extend_from_slice(&avail[..take]);
-                        }
-                        Ok(None) => break,
-                        Err(e) => {
-                            stream_err = Some(e);
-                            break;
+                            Err(Ok(e)) => return Err(e.into()),
                         }
                     }
-                }
-                if let Some(e) = stream_err {
-                    if attempt < MAX_ATTEMPTS && (e.is_body() || e.is_timeout()) {
-                        bd_activity::waiting(bd_activity::Wait::Network, backoff);
-                        tokio::time::sleep(backoff).await;
-                        backoff = (backoff * 2).min(MAX_BACKOFF);
-                        continue;
+                    Ok(StorageRangeOutcome::UrlExpired(status, body)) => {
+                        self.evict_download_url(id);
+                        if !refreshed_url {
+                            refreshed_url = true;
+                            match self.resolve_download_url(id, if_match, true).await? {
+                                Some(fresh_url) => {
+                                    storage_url = fresh_url;
+                                    continue;
+                                }
+                                None => {
+                                    return self
+                                        .download_range_via_content(id, offset, len, &range, if_match)
+                                        .await;
+                                }
+                            }
+                        }
+                        let (_, message) = parse_graph_error(&body);
+                        if status == StatusCode::FORBIDDEN {
+                            return Err(GraphError::AccessDenied(message));
+                        }
+                        return Err(GraphError::Status {
+                            status: status.as_u16(),
+                            body: if message.is_empty() {
+                                body.trim().chars().take(300).collect()
+                            } else {
+                                message
+                            },
+                        });
                     }
-                    return Err(e.into());
+                    Err(GraphError::PreconditionFailed) => {
+                        self.evict_download_url(id);
+                        return Err(GraphError::PreconditionFailed);
+                    }
+                    Err(GraphError::NotFound) => {
+                        self.evict_download_url(id);
+                        return Err(GraphError::NotFound);
+                    }
+                    Err(e) => return Err(e),
                 }
-                return Ok(out);
             }
-            match resp.bytes().await {
-                Ok(bytes) => {
-                    limits::pace(Direction::Download, bytes.len() as u64).await;
-                    return Ok(bytes.to_vec());
+            return Err(GraphError::Throttled { attempts: MAX_ATTEMPTS });
+        }
+
+        self.download_range_via_content(id, offset, len, &range, if_match).await
+    }
+
+    /// Downloads multiple `(offset, len)` ranges concurrently (up to `concurrency`
+    /// in flight), returning their byte buffers in the same order as `ranges`.
+    /// Primes the cached download URL once so all range requests share it.
+    pub async fn download_ranges_matching(
+        &self,
+        id: &str,
+        ranges: &[(u64, u64)],
+        if_match: Option<&str>,
+        concurrency: usize,
+    ) -> Result<Vec<Vec<u8>>> {
+        if ranges.is_empty() {
+            return Ok(Vec::new());
+        }
+        if ranges.len() == 1 {
+            let (offset, len) = ranges[0];
+            return Ok(vec![self.download_range_matching(id, offset, len, if_match).await?]);
+        }
+        // Prime the cached download URL once before fanning out concurrent range fetches.
+        let _ = self.resolve_download_url(id, if_match, false).await?;
+
+        let max_in_flight = concurrency.max(1).min(ranges.len());
+        let sem = Arc::new(tokio::sync::Semaphore::new(max_in_flight));
+        let mut set = tokio::task::JoinSet::new();
+        for (idx, &(offset, len)) in ranges.iter().enumerate() {
+            let client = self.clone();
+            let id = id.to_owned();
+            let if_match = if_match.map(str::to_owned);
+            let sem = sem.clone();
+            set.spawn(async move {
+                let _permit = sem.acquire_owned().await;
+                let res = client
+                    .download_range_matching(&id, offset, len, if_match.as_deref())
+                    .await;
+                (idx, res)
+            });
+        }
+        let mut out = vec![Vec::new(); ranges.len()];
+        while let Some(joined) = set.join_next().await {
+            let (idx, res) = joined.map_err(|e| GraphError::Status {
+                status: 500,
+                body: format!("range fetch task failed: {e}"),
+            })?;
+            match res {
+                Ok(bytes) => out[idx] = bytes,
+                Err(e) => {
+                    set.abort_all();
+                    return Err(e);
                 }
-                Err(e) if attempt < MAX_ATTEMPTS && (e.is_body() || e.is_timeout()) => {
-                    bd_activity::waiting(bd_activity::Wait::Network, backoff);
-                    tokio::time::sleep(backoff).await;
-                    backoff = (backoff * 2).min(MAX_BACKOFF);
-                }
-                Err(e) => return Err(e.into()),
             }
         }
-        Err(GraphError::Throttled { attempts: MAX_ATTEMPTS })
+        Ok(out)
     }
 
     /// Read-only diagnostic: the raw description of an item given by its
@@ -819,6 +1186,7 @@ impl RemoteDrive for GraphClient {
     }
 
     async fn upload_replace(&mut self, id: &str, if_match: &str, src: &Path) -> Result<RemoteItem> {
+        self.evict_download_url(id);
         let size = tokio::fs::metadata(src).await?.len();
         let base = self.item_url(id);
         let etag = (!if_match.is_empty()).then_some(if_match);
@@ -865,6 +1233,7 @@ impl RemoteDrive for GraphClient {
     }
 
     async fn move_item(&mut self, id: &str, new_parent_id: &str, new_name: &str) -> Result<RemoteItem> {
+        self.evict_download_url(id);
         let url = self.item_url(id);
         let body = serde_json::json!({
             "name": new_name,
@@ -877,6 +1246,7 @@ impl RemoteDrive for GraphClient {
     }
 
     async fn delete(&mut self, id: &str, if_match: Option<&str>) -> Result<()> {
+        self.evict_download_url(id);
         let url = self.item_url(id);
         self.send(true, || {
             let req = self.http.delete(&url);
@@ -1006,5 +1376,279 @@ mod tests {
     fn item_web_actions_errors_without_web_url() {
         let v = serde_json::json!({ "id": "ABC123" });
         assert!(parse_item_web_actions(&v).is_err());
+    }
+
+    #[tokio::test]
+    async fn download_range_reuses_cached_url_without_bearer_or_limiter() {
+        use bd_auth::StaticToken;
+        use wiremock::matchers::{header, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        let storage_url = format!("{}/storage/blob-1", server.uri());
+
+        Mock::given(method("GET"))
+            .and(path("/me/drive/items/ITEM1"))
+            .and(header("authorization", "Bearer secret-token"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": "ITEM1",
+                "eTag": "etag-v1",
+                "@microsoft.graph.downloadUrl": storage_url,
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/storage/blob-1"))
+            .and(header("range", "bytes=0-3"))
+            .and(header("if-match", "etag-v1"))
+            .respond_with(ResponseTemplate::new(206).set_body_bytes(b"abcd".to_vec()))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/storage/blob-1"))
+            .and(header("range", "bytes=4-7"))
+            .and(header("if-match", "etag-v1"))
+            .respond_with(ResponseTemplate::new(206).set_body_bytes(b"efgh".to_vec()))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = GraphClient::with_base(Arc::new(StaticToken("secret-token".into())), &server.uri()).unwrap();
+
+        let first = client
+            .download_range_matching("ITEM1", 0, 4, Some("etag-v1"))
+            .await
+            .unwrap();
+        assert_eq!(first, b"abcd");
+
+        // Exhaust all Graph API concurrency permits: cached storage range reads must still proceed.
+        let _held = client
+            .limiter
+            .acquire_many(MAX_CONCURRENT_REQUESTS as u32)
+            .await
+            .unwrap();
+        let second = tokio::time::timeout(
+            Duration::from_secs(2),
+            client.download_range_matching("ITEM1", 4, 4, Some("etag-v1")),
+        )
+        .await
+        .expect("cached range read must not block on Graph API limiter")
+        .unwrap();
+        assert_eq!(second, b"efgh");
+
+        // Verify Bearer auth was never sent to the pre-authenticated storage URL.
+        let leaked = server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .any(|r| r.url.path() == "/storage/blob-1" && r.headers.contains_key("authorization"));
+        assert!(!leaked, "Bearer token must never be sent to pre-authenticated storage URL");
+    }
+
+    #[tokio::test]
+    async fn download_url_cache_expires_after_ttl() {
+        use bd_auth::StaticToken;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        let url1 = format!("{}/storage/v1", server.uri());
+        let url2 = format!("{}/storage/v2", server.uri());
+
+        Mock::given(method("GET"))
+            .and(path("/me/drive/items/TTL1"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": "TTL1",
+                "eTag": "e1",
+                "@microsoft.graph.downloadUrl": url1,
+            })))
+            .up_to_n_times(1)
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/me/drive/items/TTL1"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": "TTL1",
+                "eTag": "e1",
+                "@microsoft.graph.downloadUrl": url2,
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/storage/v1"))
+            .respond_with(ResponseTemplate::new(206).set_body_bytes(b"1111".to_vec()))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/storage/v2"))
+            .respond_with(ResponseTemplate::new(206).set_body_bytes(b"2222".to_vec()))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = GraphClient::with_base(Arc::new(StaticToken("tok".into())), &server.uri())
+            .unwrap()
+            .with_download_url_ttl(Duration::from_millis(40));
+
+        assert_eq!(
+            client.download_range_matching("TTL1", 0, 4, Some("e1")).await.unwrap(),
+            b"1111"
+        );
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert_eq!(
+            client.download_range_matching("TTL1", 0, 4, Some("e1")).await.unwrap(),
+            b"2222"
+        );
+    }
+
+    #[tokio::test]
+    async fn download_url_refreshes_once_on_401_403_410_and_checks_412() {
+        use bd_auth::StaticToken;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        for status in [401u16, 403, 410] {
+            let server = MockServer::start().await;
+            let stale_url = format!("{}/storage/stale", server.uri());
+            let fresh_url = format!("{}/storage/fresh", server.uri());
+
+            Mock::given(method("GET"))
+                .and(path("/me/drive/items/EXP"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "id": "EXP",
+                    "eTag": "e1",
+                    "@microsoft.graph.downloadUrl": stale_url,
+                })))
+                .up_to_n_times(1)
+                .expect(1)
+                .mount(&server)
+                .await;
+            Mock::given(method("GET"))
+                .and(path("/me/drive/items/EXP"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "id": "EXP",
+                    "eTag": "e1",
+                    "@microsoft.graph.downloadUrl": fresh_url,
+                })))
+                .expect(1)
+                .mount(&server)
+                .await;
+            Mock::given(method("GET"))
+                .and(path("/storage/stale"))
+                .respond_with(ResponseTemplate::new(status))
+                .expect(1)
+                .mount(&server)
+                .await;
+            Mock::given(method("GET"))
+                .and(path("/storage/fresh"))
+                .respond_with(ResponseTemplate::new(206).set_body_bytes(b"ok!!".to_vec()))
+                .expect(1)
+                .mount(&server)
+                .await;
+
+            let client = GraphClient::with_base(Arc::new(StaticToken("tok".into())), &server.uri()).unwrap();
+            let got = client
+                .download_range_matching("EXP", 0, 4, Some("e1"))
+                .await
+                .unwrap();
+            assert_eq!(got, b"ok!!", "failed refresh on status {status}");
+        }
+
+        // 412 Precondition Failed must invalidate the cache and return PreconditionFailed.
+        let server = MockServer::start().await;
+        let storage_url = format!("{}/storage/v1", server.uri());
+        Mock::given(method("GET"))
+            .and(path("/me/drive/items/PRE"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": "PRE",
+                "eTag": "e1",
+                "@microsoft.graph.downloadUrl": storage_url,
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/storage/v1"))
+            .respond_with(ResponseTemplate::new(412))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = GraphClient::with_base(Arc::new(StaticToken("tok".into())), &server.uri()).unwrap();
+        let err = client
+            .download_range_matching("PRE", 0, 4, Some("e1"))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, GraphError::PreconditionFailed));
+        assert!(
+            client
+                .download_urls
+                .lock()
+                .unwrap()
+                .entries
+                .is_empty(),
+            "412 must evict cached download URL"
+        );
+    }
+
+    #[tokio::test]
+    async fn download_ranges_matching_pipelines_chunks_in_order() {
+        use bd_auth::StaticToken;
+        use wiremock::matchers::{header, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        let storage_url = format!("{}/storage/big", server.uri());
+        Mock::given(method("GET"))
+            .and(path("/me/drive/items/BIG"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": "BIG",
+                "eTag": "ebig",
+                "@microsoft.graph.downloadUrl": storage_url,
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        for (i, (start, end, body)) in [
+            (0u64, 3u64, b"0000"),
+            (4, 7, b"1111"),
+            (8, 11, b"2222"),
+            (12, 15, b"3333"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            Mock::given(method("GET"))
+                .and(path("/storage/big"))
+                .and(header("range", format!("bytes={start}-{end}").as_str()))
+                .respond_with(
+                    ResponseTemplate::new(206)
+                        .set_body_bytes(body.to_vec())
+                        .set_delay(Duration::from_millis((4 - i as u64) * 15)),
+                )
+                .expect(1)
+                .mount(&server)
+                .await;
+        }
+
+        let client = GraphClient::with_base(Arc::new(StaticToken("tok".into())), &server.uri()).unwrap();
+        let chunks = client
+            .download_ranges_matching("BIG", &[(0, 4), (4, 4), (8, 4), (12, 4)], Some("ebig"), 4)
+            .await
+            .unwrap();
+        assert_eq!(
+            chunks,
+            vec![b"0000".to_vec(), b"1111".to_vec(), b"2222".to_vec(), b"3333".to_vec()]
+        );
     }
 }

@@ -59,7 +59,7 @@ pub fn mount(options: &Options, source: Arc<dyn Source>) -> Result<Mount, String
     let cache = Cache::open(&options.data.join("contents")).map_err(|e| format!("opening the cache: {e}"))?;
     let aside = options.data.join("aside");
     std::fs::create_dir_all(&aside).map_err(|e| format!("creating {}: {e}", aside.display()))?;
-    let shared = Arc::new(Shared::new(source, &options.root_id, cache, aside));
+    let shared = Shared::new(source, &options.root_id, cache, aside);
     let mut config = Config::default();
     config.mount_options = vec![
         MountOption::FSName("betterdrive".into()),
@@ -104,6 +104,11 @@ impl Mount {
     pub fn free_space(&self) -> (u64, u64) {
         self.shared.cache().free()
     }
+
+    /// Waits for queued background mutations (`mkdir`, `remove`, `rename`) to finish.
+    pub fn flush_mutations(&self) {
+        self.shared.flush_mutations();
+    }
 }
 
 impl Drop for Mount {
@@ -113,5 +118,6 @@ impl Drop for Mount {
                 release(&self.folder);
             }
         }
+        self.shared.shutdown();
     }
 }

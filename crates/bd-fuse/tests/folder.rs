@@ -356,15 +356,17 @@ fn a_folder_is_listed_read_on_demand_and_follows_the_source() {
     assert_eq!(drive.data_of("f-a"), b"rewritten");
     drive.take_log();
 
-    // Folders, renames, moves and deletions go to the source at once.
+    // Folders, renames, moves and deletions are queued asynchronously in causal order.
     std::fs::create_dir(root.join("Test/Sub")).unwrap();
     std::fs::rename(root.join("Test/a.txt"), root.join("Test/b.txt")).unwrap();
+    mounted.flush_mutations();
     let sub = drive.id_of("d-test", "Sub").unwrap();
     std::fs::rename(root.join("Test/b.txt"), root.join("Test/Sub/b.txt")).unwrap();
     assert_eq!(std::fs::read(root.join("Test/Sub/b.txt")).unwrap(), b"rewritten");
     assert!(std::fs::remove_dir(root.join("Test/Sub")).is_err());
     std::fs::remove_file(root.join("Test/Sub/b.txt")).unwrap();
     std::fs::remove_dir(root.join("Test/Sub")).unwrap();
+    mounted.flush_mutations();
     let log: Vec<String> = drive.take_log().into_iter().filter(|l| !l.starts_with("read ")).collect();
     assert_eq!(
         log,
