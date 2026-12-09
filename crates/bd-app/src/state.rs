@@ -3721,6 +3721,7 @@ mod tests {
             migrated: vec!["Desktop".into(), "Documents".into()],
             copied_files: 0,
             skipped: Vec::new(),
+            failed_files: Vec::new(),
         });
         let expected_names = format_profile_folders(&["Desktop".into(), "Documents".into()]);
         assert_eq!(
@@ -3735,6 +3736,7 @@ mod tests {
             migrated: vec!["Desktop".into(), "Documents".into()],
             copied_files: 7,
             skipped: Vec::new(),
+            failed_files: Vec::new(),
         });
         assert_eq!(
             format_migration_outcome(Some(&with_copies), None, false),
@@ -3761,6 +3763,7 @@ mod tests {
                 ("Documents".into(), "permission denied".into()),
                 ("Pictures".into(), "path locked".into()),
             ],
+            failed_files: Vec::new(),
         });
         let outcome = format_migration_outcome(Some(&partial), None, true);
         let expected_names = format_profile_folders(&["Desktop".into()]);
@@ -3815,11 +3818,13 @@ mod tests {
             migrated: vec!["Desktop".into()],
             copied_files: 0,
             skipped: Vec::new(),
+            failed_files: Vec::new(),
         });
         let partial = Ok(MigrationReport {
             migrated: vec!["Desktop".into()],
             copied_files: 0,
             skipped: vec![("Documents".into(), "locked".into())],
+            failed_files: Vec::new(),
         });
         let empty = Ok(MigrationReport::default());
         let failed: Result<MigrationReport, String> = Err("folder unavailable".into());
@@ -3854,6 +3859,7 @@ mod tests {
             migrated: vec!["Desktop".into()],
             copied_files: 0,
             skipped: Vec::new(),
+            failed_files: Vec::new(),
         });
         let full_with_od_err = format_migration_outcome(Some(&full), Some("OneDrive is still running"), false);
         assert_eq!(
