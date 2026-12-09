@@ -20,11 +20,12 @@ use cloud_filter::root::{
 use cloud_filter::utility::{FileTime, WriteAt as _};
 
 use crate::acl_win::{
-    clear_all_readonly_state, set_dir_readonly_acl, set_file_readonly, WritableDirGuard, WritableFileGuard,
+    clear_all_readonly_state, is_file_readonly, set_dir_readonly_acl, set_file_readonly, WritableDirGuard,
+    WritableFileGuard,
 };
 use crate::{
-    chunks, mark, read_mark, read_mark_locked, read_mark_read_only, read_mark_shared, Entry, Presentation, Refreshed,
-    Sent, Source, SETTLE,
+    chunks, mark, read_mark, read_mark_locked, read_mark_read_only, read_mark_shared, safe_entry_path, Entry,
+    Presentation, Refreshed, Sent, Source, SETTLE,
 };
 
 /// Custom state property ID registered on the Cloud Files sync root for the
@@ -49,7 +50,13 @@ const PIN_COOLDOWN: Duration = Duration::from_secs(30);
 /// Win32 desired access / flags for metadata-only opens that never hydrate data.
 const FILE_READ_ATTRIBUTES: u32 = 0x0000_0080;
 const FILE_WRITE_ATTRIBUTES: u32 = 0x0000_0100;
+const WRITE_DAC: u32 = 0x0004_0000;
 pub(crate) const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+const FILE_ATTRIBUTE_READONLY: u32 = 0x0000_0001;
+const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0000_0010;
+const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+const IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xA000_0003;
+const IO_REPARSE_TAG_SYMLINK: u32 = 0xA000_000C;
 /// Set on a folder whose content Windows has not asked for yet.
 pub(crate) const FILE_ATTRIBUTE_RECALL_ON_OPEN: u32 = 0x0004_0000;
 /// Set on a file the user marked "Always keep on this device".
@@ -136,29 +143,27 @@ impl Mount {
             let _ = set_dir_readonly_acl(&self.path, root_entry.read_only);
         }
         reconcile(&self.path, &filter.root_id, filter, &mut done)?;
-        if done != Refreshed::default() {
-            let mut parts = Vec::new();
-            if done.created > 0 {
-                parts.push(format!("+{} created", done.created));
+        filter.prune_missing_swap_bases();
+        log_refresh_summary(filter, done);
+        Ok(done)
+    }
+
+    /// Reconciles only the listed directories in `folders` (each `(rel_path, folder_id)`)
+    /// without walking unchanged subtrees. Unlisted or missing directories are skipped.
+    pub fn refresh_folders(&self, folders: &[(PathBuf, String)]) -> Result<Refreshed, Error> {
+        let filter = self.filter();
+        let targets = deduplicate_refresh_folders(&self.path, folders);
+        let mut done = Refreshed::default();
+        if targets.iter().any(|(dir, _)| same_path(dir, &self.path)) {
+            if let Some(root_entry) = filter.source.root_entry() {
+                let _ = set_dir_readonly_acl(&self.path, root_entry.read_only);
             }
-            if done.updated > 0 {
-                parts.push(format!("~{} updated", done.updated));
-            }
-            if done.renamed > 0 {
-                parts.push(format!("{} renamed", done.renamed));
-            }
-            if done.removed > 0 {
-                parts.push(format!("-{} removed", done.removed));
-            }
-            if done.skipped > 0 {
-                parts.push(format!("{} skipped", done.skipped));
-            }
-            bd_activity::log_info(
-                "folder",
-                &filter.folder_label(),
-                format!("Refreshed folder: {}", parts.join(", ")),
-            );
         }
+        for (dir, folder_id) in targets {
+            let _ = reconcile_dir(&dir, &folder_id, filter, &mut done)?;
+        }
+        filter.prune_missing_swap_bases();
+        log_refresh_summary(filter, done);
         Ok(done)
     }
 
@@ -287,6 +292,7 @@ pub fn mount(path: &Path, presentation: &Presentation, root_id: &str, source: Ar
         own: Mutex::new(HashSet::new()),
         pending: Mutex::new(HashMap::new()),
         swap_backups: Mutex::new(HashMap::new()),
+        swap_bases: Mutex::new(HashMap::new()),
         stale: stale.clone(),
         scan_dirty: scan_dirty.clone(),
         last_refusal: Mutex::new(None),
@@ -522,6 +528,7 @@ fn queue_item_badges(
                         });
                     }
                     if cloud_filter::properties::set_item_properties(&job.path, &props).is_ok() {
+                        ensure_unmodified_in_sync(&job.path);
                         tell_shell_item(job.path);
                     }
                 }
@@ -539,6 +546,26 @@ fn queue_item_badges(
     });
 }
 
+/// Re-asserts `CF_IN_SYNC_STATE_IN_SYNC` on a BetterDrive placeholder when no
+/// local bytes were modified (`modified_data_size() == 0`). Setting `FILE_ATTRIBUTE_READONLY`
+/// or WinRT Explorer Status badges (`StorageProviderItemProperties::SetAsync`) can cause
+/// `cldflt.sys` to clear the in-sync flag, leaving untouched cloud-only files stuck on `🔄`.
+fn ensure_unmodified_in_sync(path: &Path) {
+    if let Some(info) = placeholder_info(path) {
+        if !info.blob().is_empty() && !info.is_in_sync() && info.modified_data_size() == 0 {
+            let _ = with_mark(path, |p| p.mark_in_sync(true, None).map(|_| ()));
+        }
+    }
+}
+
+/// Applies `FILE_ATTRIBUTE_READONLY` on a file and re-asserts `IN_SYNC` if changing
+/// the attribute caused Windows Cloud Files to clear the placeholder's in-sync bit.
+fn set_file_readonly_keep_sync(path: &Path, read_only: bool) {
+    if is_file_readonly(path) != read_only && set_file_readonly(path, read_only) {
+        ensure_unmodified_in_sync(path);
+    }
+}
+
 /// Applies local OS read-only enforcement (`FILE_ATTRIBUTE_READONLY` on files,
 /// managed non-inheriting NTFS Deny-Create ACE on folders) and Explorer Status badges.
 fn apply_item_permissions(path: &Path, entry: &Entry, filter: &Filter) {
@@ -546,7 +573,7 @@ fn apply_item_permissions(path: &Path, entry: &Entry, filter: &Filter) {
     if entry.is_folder {
         let _ = set_dir_readonly_acl(path, entry.read_only);
     } else {
-        let _ = set_file_readonly(path, ro_badge);
+        set_file_readonly_keep_sync(path, ro_badge);
     }
     if entry.shared || ro_badge {
         queue_item_badges(
@@ -624,6 +651,75 @@ pub(crate) fn open_attr_placeholder(path: &Path, write_attrs: bool) -> std::io::
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
         .open(path)
         .map(Placeholder::from)
+}
+
+/// Opens a placeholder with `WRITE_DAC` + attribute access (no `WRITE_DATA`), which
+/// succeeds on `FILE_ATTRIBUTE_READONLY` files owned by the user and satisfies
+/// `CfSetInSyncState`'s documented `WRITE_DATA || WRITE_DAC` requirement without
+/// clearing `FILE_ATTRIBUTE_READONLY` or hydrating the file.
+fn open_dac_placeholder(path: &Path) -> std::io::Result<Placeholder> {
+    std::fs::OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES | WRITE_DAC)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path)
+        .map(Placeholder::from)
+}
+
+/// Checks via `CfGetPlaceholderStateFromAttributeTag` (pure in-memory bit test, zero
+/// file handles) whether a `WIN32_FIND_DATAW` entry is a cloud placeholder marked in-sync.
+fn placeholder_is_cloud_in_sync(attrs: u32, reparse_tag: u32) -> bool {
+    use windows_sys::Win32::Storage::CloudFilters::{
+        CfGetPlaceholderStateFromAttributeTag, CF_PLACEHOLDER_STATE_INVALID, CF_PLACEHOLDER_STATE_IN_SYNC,
+        CF_PLACEHOLDER_STATE_PLACEHOLDER,
+    };
+    // SAFETY: inspects only the caller-supplied attribute and reparse tag integers.
+    let state = unsafe { CfGetPlaceholderStateFromAttributeTag(attrs, reparse_tag) };
+    state != CF_PLACEHOLDER_STATE_INVALID
+        && state & CF_PLACEHOLDER_STATE_PLACEHOLDER != 0
+        && state & CF_PLACEHOLDER_STATE_IN_SYNC != 0
+}
+
+/// Lists direct children of `dir` using `FindFirstFileW`/`FindNextFileW`, returning
+/// `(name, dwFileAttributes, dwReserved0)` with zero per-child metadata syscalls.
+fn find_dir_entries(dir: &Path) -> Option<Vec<(String, u32, u32)>> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::Storage::FileSystem::{FindClose, FindFirstFileW, FindNextFileW, WIN32_FIND_DATAW};
+
+    let mut pattern: Vec<u16> = dir.as_os_str().encode_wide().collect();
+    if !matches!(pattern.last().copied(), Some(b) if b == b'\\' as u16 || b == b'/' as u16) {
+        pattern.push(b'\\' as u16);
+    }
+    pattern.push(b'*' as u16);
+    pattern.push(0);
+
+    let mut data = WIN32_FIND_DATAW::default();
+    // SAFETY: `pattern` is NUL-terminated UTF-16 and `data` is a valid `WIN32_FIND_DATAW`.
+    let handle = unsafe { FindFirstFileW(pattern.as_ptr(), &mut data) };
+    if handle == INVALID_HANDLE_VALUE {
+        return None;
+    }
+    let mut entries = Vec::new();
+    loop {
+        let len = data
+            .cFileName
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(data.cFileName.len());
+        let name = String::from_utf16_lossy(&data.cFileName[..len]);
+        if name != "." && name != ".." {
+            entries.push((name, data.dwFileAttributes, data.dwReserved0));
+        }
+        // SAFETY: `handle` is valid and `data` is writable.
+        if unsafe { FindNextFileW(handle, &mut data) } == 0 {
+            break;
+        }
+    }
+    // SAFETY: closes the valid search handle returned by `FindFirstFileW`.
+    unsafe {
+        FindClose(handle);
+    }
+    Some(entries)
 }
 
 /// Reads a placeholder's metadata without hydrating it or acquiring an oplock.
@@ -767,6 +863,12 @@ where
         Ok(()) => return Ok(()),
         Err(e) => e,
     };
+    let dac = open_dac_placeholder(path)
+        .map_err(|e| e.to_string())
+        .and_then(|mut placeholder| change(&mut placeholder).map_err(|e| e.to_string()));
+    if dac.is_ok() {
+        return Ok(());
+    }
     let attr = open_attr_placeholder(path, true)
         .map_err(|e| e.to_string())
         .and_then(|mut placeholder| change(&mut placeholder).map_err(|e| e.to_string()));
@@ -1037,15 +1139,23 @@ fn update_pinned(path: &Path, entry: &Entry, new_mark: &[u8], filter: &Filter) -
     let tmp = std::env::temp_dir().join(format!("betterdrive-pin-{}-{serial}.tmp", std::process::id()));
     let fetch_res: Result<(), String> = (|| {
         let mut out = std::fs::File::create(&tmp).map_err(|e| e.to_string())?;
+        let mut hasher = bd_hash::QuickXor::new();
         let mut written = 0u64;
         for (offset, len) in chunks(0, entry.size) {
             let bytes = filter.source.read(&entry.id, offset, len)?;
             out.write_all(&bytes).map_err(|e| e.to_string())?;
+            hasher.update(&bytes);
             written += bytes.len() as u64;
         }
         out.sync_all().map_err(|e| e.to_string())?;
         if written != entry.size {
             return Err("remote file size changed during download".into());
+        }
+        if let Some(expected) = entry.hash.as_deref().filter(|h| !h.is_empty()) {
+            let actual = hasher.finalize_base64();
+            if actual != expected {
+                return Err(format!("quickXorHash mismatch: expected {expected}, got {actual}"));
+            }
         }
         Ok(())
     })();
@@ -1077,7 +1187,7 @@ fn update_pinned(path: &Path, entry: &Entry, new_mark: &[u8], filter: &Filter) -
         });
         if res.is_ok() {
             ro_guard.disarm();
-            let _ = set_file_readonly(path, entry.read_only || entry.locked);
+            set_file_readonly_keep_sync(path, entry.read_only || entry.locked);
         }
         res
     });
@@ -1085,9 +1195,77 @@ fn update_pinned(path: &Path, entry: &Entry, new_mark: &[u8], filter: &Filter) -
     replace_res
 }
 
+fn log_refresh_summary(filter: &Filter, done: Refreshed) {
+    if done == Refreshed::default() {
+        return;
+    }
+    let mut parts = Vec::new();
+    if done.created > 0 {
+        parts.push(format!("+{} created", done.created));
+    }
+    if done.updated > 0 {
+        parts.push(format!("~{} updated", done.updated));
+    }
+    if done.renamed > 0 {
+        parts.push(format!("{} renamed", done.renamed));
+    }
+    if done.removed > 0 {
+        parts.push(format!("-{} removed", done.removed));
+    }
+    if done.skipped > 0 {
+        parts.push(format!("{} skipped", done.skipped));
+    }
+    bd_activity::log_info(
+        "folder",
+        &filter.folder_label(),
+        format!("Refreshed folder: {}", parts.join(", ")),
+    );
+}
+
+/// Normalizes `(rel_path, folder_id)` refresh targets against `root`, deduplicating
+/// case-insensitively and sorting shallowest-first so parent directories are reconciled
+/// before any child directories.
+fn deduplicate_refresh_folders(root: &Path, targets: &[(PathBuf, String)]) -> Vec<(PathBuf, String)> {
+    let mut seen: HashSet<String> = HashSet::with_capacity(targets.len());
+    let mut deduped: Vec<(PathBuf, String)> = Vec::with_capacity(targets.len());
+    for (rel, folder_id) in targets {
+        let mut full = root.to_path_buf();
+        for comp in rel.components() {
+            if let std::path::Component::Normal(part) = comp {
+                full.push(part);
+            }
+        }
+        let key = path_key(&full).replace('/', "\\");
+        if seen.insert(key) {
+            deduped.push((full, folder_id.clone()));
+        }
+    }
+    deduped.sort_by(|(a, _), (b, _)| {
+        a.components()
+            .count()
+            .cmp(&b.components().count())
+            .then_with(|| path_key(a).cmp(&path_key(b)))
+    });
+    deduped
+}
+
 fn reconcile(dir: &Path, folder_id: &str, filter: &Filter, done: &mut Refreshed) -> Result<(), Error> {
+    let subdirs = reconcile_dir(dir, folder_id, filter, done)?;
+    // Drop `wanted`, `by_id` and `present` before recursing so peak RAM stays O(single dir).
+    for (sub_path, sub_id) in subdirs {
+        reconcile(&sub_path, &sub_id, filter, done)?;
+    }
+    Ok(())
+}
+
+fn reconcile_dir(
+    dir: &Path,
+    folder_id: &str,
+    filter: &Filter,
+    done: &mut Refreshed,
+) -> Result<Vec<(PathBuf, String)>, Error> {
     if !listed(dir) {
-        return Ok(());
+        return Ok(Vec::new());
     }
     let mut subdirs: Vec<(PathBuf, String)> = Vec::new();
     {
@@ -1102,8 +1280,12 @@ fn reconcile(dir: &Path, folder_id: &str, filter: &Filter, done: &mut Refreshed)
             let item = item.map_err(system("reading the folder"))?;
             let mut path = item.path();
             // Anything without a mark was put there by someone else: leave it.
-            let Some(found) = mark_at(&path) else { continue };
-            let Some((id, version)) = read_mark(&found) else {
+            let Some(info) = placeholder_info(&path) else { continue };
+            if info.blob().is_empty() {
+                continue;
+            }
+            let found = info.blob();
+            let Some((id, version)) = read_mark(found) else {
                 continue;
             };
             let item_name = item.file_name().to_string_lossy().into_owned();
@@ -1117,6 +1299,7 @@ fn reconcile(dir: &Path, folder_id: &str, filter: &Filter, done: &mut Refreshed)
             let Some(entry) = by_id.get(id).copied() else {
                 // Gone from the source. What was changed here and not sent stays.
                 if filter.as_own(id, || remove_synced(&path)) {
+                    filter.clear_swap_base(&path_key(&path));
                     done.removed += 1;
                     dir_changed = true;
                 } else {
@@ -1127,7 +1310,15 @@ fn reconcile(dir: &Path, folder_id: &str, filter: &Filter, done: &mut Refreshed)
             };
             present.insert(id.to_owned());
             if item.file_name().to_string_lossy() != entry.name.as_str() {
-                let target = dir.join(&entry.name);
+                let Some(target) = safe_entry_path(dir, entry) else {
+                    filter.note(format!(
+                        "skipped renaming {} to unsafe remote name {:?}",
+                        path.display(),
+                        entry.name
+                    ));
+                    done.skipped += 1;
+                    continue;
+                };
                 // `std::fs::rename` uses MOVEFILE_REPLACE_EXISTING on Windows: never clobber
                 // another existing file (which may hold unsent local edits). Case-only renames
                 // share the same path on Windows and are safe.
@@ -1152,16 +1343,19 @@ fn reconcile(dir: &Path, folder_id: &str, filter: &Filter, done: &mut Refreshed)
                     done.skipped += 1;
                     continue;
                 }
-                if !entry.is_folder {
-                    let _ = set_file_readonly(&target, entry.read_only || entry.locked);
+                if entry.is_folder {
+                    let _ = filter.relocate_dir_swap_bases(&path, &target);
+                } else {
+                    set_file_readonly_keep_sync(&target, entry.read_only || entry.locked);
+                    let _ = filter.move_swap_base(id, &path, &target, version, None);
                 }
                 done.renamed += 1;
                 dir_changed = true;
                 path = target;
             }
-            let flags_changed = read_mark_shared(&found) != entry.shared
-                || read_mark_read_only(&found) != entry.read_only
-                || read_mark_locked(&found) != entry.locked;
+            let flags_changed = read_mark_shared(found) != entry.shared
+                || read_mark_read_only(found) != entry.read_only
+                || read_mark_locked(found) != entry.locked;
             if entry.is_folder {
                 if flags_changed {
                     let new_mark = mark(entry);
@@ -1240,8 +1434,9 @@ fn reconcile(dir: &Path, folder_id: &str, filter: &Filter, done: &mut Refreshed)
                 };
                 match changed {
                     Ok(()) => {
+                        filter.record_swap_base(&path, &entry.id, &entry.version);
                         let ro_badge = entry.read_only || entry.locked;
-                        let _ = set_file_readonly(&path, ro_badge);
+                        set_file_readonly_keep_sync(&path, ro_badge);
                         if flags_changed {
                             queue_item_badges(
                                 path.clone(),
@@ -1270,7 +1465,7 @@ fn reconcile(dir: &Path, folder_id: &str, filter: &Filter, done: &mut Refreshed)
                         .map(|_| ())
                 });
                 ro_guard.disarm();
-                let _ = set_file_readonly(&path, ro_badge);
+                set_file_readonly_keep_sync(&path, ro_badge);
                 queue_item_badges(
                     path.clone(),
                     entry.shared,
@@ -1280,7 +1475,21 @@ fn reconcile(dir: &Path, folder_id: &str, filter: &Filter, done: &mut Refreshed)
                     &filter.readonly_icon,
                     &filter.readonly_label,
                 );
+                if in_sync(&path) {
+                    filter.record_swap_base(&path, &entry.id, &entry.version);
+                }
                 updated_items.push(path);
+            } else if info.is_in_sync() {
+                filter.record_swap_base(&path, &entry.id, &entry.version);
+            } else if info.modified_data_size() == 0
+                && std::fs::symlink_metadata(&path)
+                    .is_ok_and(|m| m.file_attributes() & FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS != 0)
+            {
+                // Heal cloud-only placeholders whose in-sync bit was cleared by attribute/badge writes.
+                if with_mark(&path, |p| p.mark_in_sync(true, None).map(|_| ())).is_ok() {
+                    filter.record_swap_base(&path, &entry.id, &entry.version);
+                    updated_items.push(path);
+                }
             }
         }
         for entry in wanted.iter().filter(|e| !present.contains(&e.id)) {
@@ -1288,7 +1497,15 @@ fn reconcile(dir: &Path, folder_id: &str, filter: &Filter, done: &mut Refreshed)
             if filter.is_deleting(&entry.id) {
                 continue;
             }
-            let local = dir.join(&entry.name);
+            let Some(local) = safe_entry_path(dir, entry) else {
+                filter.note(format!(
+                    "skipped creating unsafe remote name {:?} in {}",
+                    entry.name,
+                    dir.display()
+                ));
+                done.skipped += 1;
+                continue;
+            };
             // Adopt an existing unmarked local directory that matches a remote folder
             // instead of failing placeholder creation with ERROR_ALREADY_EXISTS.
             if entry.is_folder && std::fs::symlink_metadata(&local).is_ok_and(|m| m.is_dir()) {
@@ -1324,6 +1541,7 @@ fn reconcile(dir: &Path, folder_id: &str, filter: &Filter, done: &mut Refreshed)
                 if hash_matches {
                     match mark_file(&local, mark(entry)) {
                         Ok(()) => {
+                            filter.record_swap_base(&local, &entry.id, &entry.version);
                             apply_item_permissions(&local, entry, filter);
                             updated_items.push(local);
                             continue;
@@ -1346,6 +1564,11 @@ fn reconcile(dir: &Path, folder_id: &str, filter: &Filter, done: &mut Refreshed)
             }
             match placeholder(entry).create(dir) {
                 Ok(_) => {
+                    if entry.is_folder {
+                        filter.clear_swap_base(&path_key(&local));
+                    } else {
+                        filter.record_swap_base(&local, &entry.id, &entry.version);
+                    }
                     apply_item_permissions(&local, entry, filter);
                     done.created += 1;
                     dir_changed = true;
@@ -1364,11 +1587,7 @@ fn reconcile(dir: &Path, folder_id: &str, filter: &Filter, done: &mut Refreshed)
             }
         }
     }
-    // Drop `wanted`, `by_id` and `present` before recursing so peak RAM stays O(single dir).
-    for (sub_path, sub_id) in subdirs {
-        reconcile(&sub_path, &sub_id, filter, done)?;
-    }
-    Ok(())
+    Ok(subdirs)
 }
 
 /// Windows does not tell paths apart by case.
@@ -1653,6 +1872,22 @@ fn parse_notify_changes(root: &Path, mut bytes: &[u8]) -> Option<Vec<PathBuf>> {
     }
 }
 
+/// Initial retry delay when `RootWatcher` encounters an unexpected Win32 error.
+const WATCHER_BACKOFF_INITIAL_MS: u32 = 500;
+/// Maximum retry delay when `RootWatcher` repeatedly encounters unexpected Win32 errors.
+const WATCHER_BACKOFF_MAX_MS: u32 = 30_000;
+
+fn next_watcher_backoff_ms(current_ms: u32) -> u32 {
+    current_ms.saturating_mul(2).min(WATCHER_BACKOFF_MAX_MS)
+}
+
+fn wait_for_stop(stop_h: windows_sys::Win32::Foundation::HANDLE, timeout_ms: u32) -> bool {
+    use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
+    use windows_sys::Win32::System::Threading::WaitForSingleObject;
+    // SAFETY: `stop_h` is a valid manual-reset event handle owned by `RootWatcher`.
+    unsafe { WaitForSingleObject(stop_h, timeout_ms) == WAIT_OBJECT_0 }
+}
+
 fn spawn_root_watcher(
     root: PathBuf,
     touched: Arc<Mutex<HashSet<PathBuf>>>,
@@ -1670,14 +1905,8 @@ fn spawn_root_watcher(
         FILE_NOTIFY_CHANGE_SIZE,
     };
     use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
-    use windows_sys::Win32::System::Threading::{
-        CreateEventW, ResetEvent, WaitForMultipleObjects, WaitForSingleObject, INFINITE,
-    };
+    use windows_sys::Win32::System::Threading::{CreateEventW, ResetEvent, WaitForMultipleObjects, INFINITE};
 
-    let directory = std::fs::OpenOptions::new()
-        .access_mode(FILE_LIST_DIRECTORY)
-        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED)
-        .open(&root)?;
     // SAFETY: standard Win32 manual-reset events.
     let stop_event: HANDLE = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
     if stop_event.is_null() {
@@ -1695,7 +1924,6 @@ fn spawn_root_watcher(
         .spawn(move || {
             let stop_h = stop_raw as HANDLE;
             let io_h = io_raw as HANDLE;
-            let dir_h = directory.as_raw_handle() as HANDLE;
             // 64 KiB DWORD-aligned heap buffer so address stays pinned across overlapped I/O.
             let mut buffer = vec![0u32; 16 * 1024].into_boxed_slice();
             let mut overlapped = Box::new(OVERLAPPED {
@@ -1707,89 +1935,157 @@ fn spawn_root_watcher(
                 | FILE_NOTIFY_CHANGE_DIR_NAME
                 | FILE_NOTIFY_CHANGE_SIZE
                 | FILE_NOTIFY_CHANGE_LAST_WRITE;
-            loop {
-                *overlapped = OVERLAPPED {
-                    hEvent: io_h,
-                    ..unsafe { std::mem::zeroed() }
-                };
-                unsafe {
-                    ResetEvent(io_h);
+            let mut backoff_ms = WATCHER_BACKOFF_INITIAL_MS;
+            'watch: loop {
+                if wait_for_stop(stop_h, 0) {
+                    break;
                 }
-                let ok = unsafe {
-                    ReadDirectoryChangesW(
-                        dir_h,
-                        buffer.as_mut_ptr().cast(),
-                        std::mem::size_of_val(&*buffer) as u32,
-                        1,
-                        notify_filter,
-                        std::ptr::null_mut(),
-                        &mut *overlapped,
-                        None,
-                    )
+                let directory = match std::fs::OpenOptions::new()
+                    .access_mode(FILE_LIST_DIRECTORY)
+                    .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED)
+                    .open(&root)
+                {
+                    Ok(dir) => dir,
+                    Err(e) => {
+                        scan_dirty.store(true, Ordering::SeqCst);
+                        bd_activity::log_warn(
+                            "folder",
+                            &folder_label,
+                            format!(
+                                "Folder watcher could not open {} ({e}) — retrying in {}ms",
+                                root.display(),
+                                backoff_ms
+                            ),
+                        );
+                        if wait_for_stop(stop_h, backoff_ms) {
+                            break 'watch;
+                        }
+                        backoff_ms = next_watcher_backoff_ms(backoff_ms);
+                        continue 'watch;
+                    }
                 };
-                if ok == 0 {
-                    let err = unsafe { GetLastError() };
-                    if err != ERROR_IO_PENDING {
+                let dir_h = directory.as_raw_handle() as HANDLE;
+                loop {
+                    *overlapped = OVERLAPPED {
+                        hEvent: io_h,
+                        ..unsafe { std::mem::zeroed() }
+                    };
+                    unsafe {
+                        ResetEvent(io_h);
+                    }
+                    let ok = unsafe {
+                        ReadDirectoryChangesW(
+                            dir_h,
+                            buffer.as_mut_ptr().cast(),
+                            std::mem::size_of_val(&*buffer) as u32,
+                            1,
+                            notify_filter,
+                            std::ptr::null_mut(),
+                            &mut *overlapped,
+                            None,
+                        )
+                    };
+                    if ok == 0 {
+                        let err = unsafe { GetLastError() };
+                        if err != ERROR_IO_PENDING {
+                            scan_dirty.store(true, Ordering::SeqCst);
+                            if err == ERROR_NOTIFY_ENUM_DIR {
+                                if wait_for_stop(stop_h, 200) {
+                                    break 'watch;
+                                }
+                                continue;
+                            }
+                            bd_activity::log_warn(
+                                "folder",
+                                &folder_label,
+                                format!(
+                                    "Folder watcher failed to start (win32={err}) — rescanning and retrying in {}ms",
+                                    backoff_ms
+                                ),
+                            );
+                            if wait_for_stop(stop_h, backoff_ms) {
+                                break 'watch;
+                            }
+                            backoff_ms = next_watcher_backoff_ms(backoff_ms);
+                            continue 'watch;
+                        }
+                    }
+                    let handles = [stop_h, io_h];
+                    let wait = unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, INFINITE) };
+                    if wait == WAIT_OBJECT_0 {
+                        let mut drained = 0u32;
+                        unsafe {
+                            CancelIoEx(dir_h, &*overlapped);
+                            GetOverlappedResult(dir_h, &*overlapped, &mut drained, 1);
+                        }
+                        break 'watch;
+                    }
+                    if wait != WAIT_OBJECT_0 + 1 {
+                        let mut drained = 0u32;
+                        unsafe {
+                            CancelIoEx(dir_h, &*overlapped);
+                            GetOverlappedResult(dir_h, &*overlapped, &mut drained, 1);
+                        }
+                        scan_dirty.store(true, Ordering::SeqCst);
+                        bd_activity::log_warn(
+                            "folder",
+                            &folder_label,
+                            format!(
+                                "Folder watcher wait failed (wait={wait:#x}) — rescanning and retrying in {}ms",
+                                backoff_ms
+                            ),
+                        );
+                        if wait_for_stop(stop_h, backoff_ms) {
+                            break 'watch;
+                        }
+                        backoff_ms = next_watcher_backoff_ms(backoff_ms);
+                        continue 'watch;
+                    }
+                    let mut bytes = 0u32;
+                    let completed = unsafe { GetOverlappedResult(dir_h, &*overlapped, &mut bytes, 0) };
+                    if completed == 0 {
+                        let err = unsafe { GetLastError() };
+                        if err == ERROR_OPERATION_ABORTED && wait_for_stop(stop_h, 0) {
+                            break 'watch;
+                        }
                         scan_dirty.store(true, Ordering::SeqCst);
                         if err == ERROR_NOTIFY_ENUM_DIR {
-                            if unsafe { WaitForSingleObject(stop_h, 200) } == WAIT_OBJECT_0 {
-                                break;
-                            }
                             continue;
                         }
                         bd_activity::log_warn(
                             "folder",
                             &folder_label,
-                            format!("Folder watcher failed to start (win32={err}) — falling back to rescan"),
+                            format!(
+                                "Folder watcher stopped (win32={err}) — rescanning and retrying in {}ms",
+                                backoff_ms
+                            ),
                         );
-                        break;
+                        if wait_for_stop(stop_h, backoff_ms) {
+                            break 'watch;
+                        }
+                        backoff_ms = next_watcher_backoff_ms(backoff_ms);
+                        continue 'watch;
                     }
-                }
-                let handles = [stop_h, io_h];
-                let wait = unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, INFINITE) };
-                if wait != WAIT_OBJECT_0 + 1 {
-                    let mut drained = 0u32;
-                    unsafe {
-                        CancelIoEx(dir_h, &*overlapped);
-                        GetOverlappedResult(dir_h, &*overlapped, &mut drained, 1);
-                    }
-                    break;
-                }
-                let mut bytes = 0u32;
-                let completed = unsafe { GetOverlappedResult(dir_h, &*overlapped, &mut bytes, 0) };
-                if completed == 0 {
-                    let err = unsafe { GetLastError() };
-                    if err == ERROR_OPERATION_ABORTED {
-                        break;
-                    }
-                    scan_dirty.store(true, Ordering::SeqCst);
-                    if err == ERROR_NOTIFY_ENUM_DIR {
+                    // Successful completion: reset retry backoff.
+                    backoff_ms = WATCHER_BACKOFF_INITIAL_MS;
+                    if bytes == 0 || bytes as usize > std::mem::size_of_val(&*buffer) {
+                        // Kernel buffer overflow: let `enqueue_dirty_under` walk only `listed` dirs.
+                        scan_dirty.store(true, Ordering::SeqCst);
                         continue;
                     }
-                    bd_activity::log_warn(
-                        "folder",
-                        &folder_label,
-                        format!("Folder watcher stopped (win32={err}) — rescanning folder"),
-                    );
-                    break;
-                }
-                if bytes == 0 || bytes as usize > std::mem::size_of_val(&*buffer) {
-                    // Kernel buffer overflow: let `enqueue_dirty_under` walk only `listed` dirs.
-                    scan_dirty.store(true, Ordering::SeqCst);
-                    continue;
-                }
-                let slice = unsafe { std::slice::from_raw_parts(buffer.as_ptr().cast::<u8>(), bytes as usize) };
-                let Some(paths) = parse_notify_changes(&root, slice) else {
-                    scan_dirty.store(true, Ordering::SeqCst);
-                    continue;
-                };
-                let mut set = touched.lock().unwrap_or_else(|p| p.into_inner());
-                if set.len().saturating_add(paths.len()) > MAX_TOUCHED_PATHS {
-                    set.clear();
-                    set.shrink_to(128);
-                    scan_dirty.store(true, Ordering::SeqCst);
-                } else {
-                    set.extend(paths);
+                    let slice = unsafe { std::slice::from_raw_parts(buffer.as_ptr().cast::<u8>(), bytes as usize) };
+                    let Some(paths) = parse_notify_changes(&root, slice) else {
+                        scan_dirty.store(true, Ordering::SeqCst);
+                        continue;
+                    };
+                    let mut set = touched.lock().unwrap_or_else(|p| p.into_inner());
+                    if set.len().saturating_add(paths.len()) > MAX_TOUCHED_PATHS {
+                        set.clear();
+                        set.shrink_to(128);
+                        scan_dirty.store(true, Ordering::SeqCst);
+                    } else {
+                        set.extend(paths);
+                    }
                 }
             }
             unsafe {
@@ -1811,6 +2107,33 @@ fn spawn_root_watcher(
     }
 }
 
+/// Metadata preserved for a placeholder temporarily renamed to a swap backup name
+/// during an app's atomic safe-save (`ReplaceFileW` / Office).
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SwapBackup {
+    original_name: String,
+    original_path_key: String,
+    base_version: String,
+}
+
+/// Base item identity and version remembered for a local file placeholder (across
+/// normal lifecycle, renames, atomic safe-saves, and `CREATE_ALWAYS` overwrites)
+/// so `Filter::send_one` checks `Source::replace` against the last-known synced
+/// version instead of the live catalog version.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SwapBase {
+    id: String,
+    base_version: String,
+}
+
+/// Captures previous `swap_backups` and `swap_bases` state so a failed `ticket.pass()`
+/// in `Filter::rename` can restore both maps cleanly.
+#[derive(Default)]
+struct SwapUndo {
+    backup: Option<Option<SwapBackup>>,
+    bases: Vec<(String, Option<SwapBase>)>,
+}
+
 struct Filter {
     source: Arc<dyn Source>,
     root_id: String,
@@ -1821,10 +2144,17 @@ struct Filter {
     /// Changes allowed and not yet reported as done, by item.
     pending: Mutex<HashMap<String, Pending>>,
     /// Placeholders temporarily renamed to a swap backup name by an app's atomic
-    /// safe-save (`ReplaceFileW` / Office), mapped from remote `id` to original filename.
+    /// safe-save (`ReplaceFileW` / Office), mapped from remote `id` to its original
+    /// name, normalized path key, and base version while the backup file exists.
     /// Allows the rename and subsequent local deletion of the temp backup without
     /// renaming or deleting the remote item on OneDrive.
-    swap_backups: Mutex<HashMap<String, String>>,
+    ///
+    /// Lock ordering: always acquire `swap_backups` before `swap_bases`.
+    swap_backups: Mutex<HashMap<String, SwapBackup>>,
+    /// Last-known synced file placeholder `(id, base_version)` keyed by normalized
+    /// path (`path_key`), updated whenever a file placeholder is created, reconciled
+    /// in-sync, renamed, uploaded, or starts an atomic safe-save swap.
+    swap_bases: Mutex<HashMap<String, SwapBase>>,
     stale: Arc<AtomicBool>,
     /// Set on startup and on watcher overflow so unsent local edits are rescanned safely.
     scan_dirty: Arc<AtomicBool>,
@@ -1847,6 +2177,7 @@ struct Filter {
 }
 
 /// What became of one local path.
+#[derive(Debug, PartialEq, Eq)]
 enum Outcome {
     Nothing,
     Created,
@@ -2031,27 +2362,25 @@ impl Filter {
             if !listed(&dir) {
                 continue;
             }
-            let Ok(children) = std::fs::read_dir(&dir) else {
+            let Some(children) = find_dir_entries(&dir) else {
                 continue;
             };
-            for child in children.flatten() {
-                let Ok(ft) = child.file_type() else { continue };
-                if ft.is_symlink() {
+            for (name, attrs, reparse_tag) in children {
+                let is_symlink = attrs & FILE_ATTRIBUTE_REPARSE_POINT != 0
+                    && (reparse_tag == IO_REPARSE_TAG_SYMLINK || reparse_tag == IO_REPARSE_TAG_MOUNT_POINT);
+                if is_symlink {
                     continue;
                 }
-                let path = child.path();
-                let name = child.file_name().to_string_lossy().into_owned();
                 if self.source.stays_local(&name)
                     || (same_path(&dir, root) && crate::takeover::is_personal_vault_name(&name))
                 {
                     continue;
                 }
-                let attrs = std::fs::symlink_metadata(&path)
-                    .map(|m| m.file_attributes())
-                    .unwrap_or(0);
+                let is_dir = attrs & FILE_ATTRIBUTE_DIRECTORY != 0;
                 // Fast-path untouched cloud-only files and unpopulated directories without
-                // opening a placeholder handle on every item in the tree.
-                if ft.is_dir() {
+                // opening a placeholder handle, while still surfacing cloud-only files whose
+                // `IN_SYNC` bit was cleared (`🔄` stuck sync icon) so `send_one` heals them.
+                if is_dir {
                     if attrs & FILE_ATTRIBUTE_RECALL_ON_OPEN != 0
                         && attrs & (FILE_ATTRIBUTE_PINNED | FILE_ATTRIBUTE_UNPINNED) == 0
                     {
@@ -2059,12 +2388,14 @@ impl Filter {
                     }
                 } else if attrs & FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS != 0
                     && attrs & (FILE_ATTRIBUTE_PINNED | FILE_ATTRIBUTE_UNPINNED) == 0
+                    && placeholder_is_cloud_in_sync(attrs, reparse_tag)
                 {
                     continue;
                 }
+                let path = dir.join(&name);
                 let info = placeholder_info(&path);
                 let has_mark = info.as_ref().is_some_and(|i| !i.blob().is_empty());
-                if ft.is_dir() {
+                if is_dir {
                     if !has_mark || attrs & FILE_ATTRIBUTE_UNPINNED != 0 {
                         found.push(path.clone());
                     }
@@ -2121,6 +2452,7 @@ impl Filter {
     /// Looks at one local path and sends what is new or modified there.
     fn send_one(&self, path: &Path, queue: &mut std::collections::VecDeque<PathBuf>) -> Outcome {
         let Ok(meta) = std::fs::symlink_metadata(path) else {
+            self.clear_swap_base(&path_key(path));
             return Outcome::Nothing;
         };
         if same_path(path, &self.root) || meta.file_type().is_symlink() {
@@ -2146,15 +2478,10 @@ impl Filter {
             return Outcome::Refused;
         }
         let attrs = meta.file_attributes();
-        // Fast-path untouched dehydrated cloud-only files and unpopulated folders before
-        // opening any Win32 handle (`placeholder_info`).
-        if meta.is_file()
-            && attrs & FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS != 0
-            && attrs & (FILE_ATTRIBUTE_PINNED | FILE_ATTRIBUTE_UNPINNED) == 0
-        {
-            self.clear_pin_retry(&path_key(path));
-            return Outcome::Nothing;
-        }
+        // Fast-path unpopulated folders before opening any Win32 handle (`placeholder_info`).
+        // Dehydrated cloud-only files are NOT skipped here because `send_one` only runs on
+        // watcher-touched or dirty-queued paths, and must reach the `modified_data_size() == 0`
+        // recovery branch below to clear `NOT_IN_SYNC` (`🔄`) after metadata/badge writes.
         if meta.is_dir()
             && attrs & FILE_ATTRIBUTE_RECALL_ON_OPEN != 0
             && attrs & (FILE_ATTRIBUTE_PINNED | FILE_ATTRIBUTE_UNPINNED) == 0
@@ -2252,9 +2579,10 @@ impl Filter {
             // instead of failing with name_taken.
             let existing = self
                 .source
-                .children(&parent_id)
+                .child(&parent_id, &name)
                 .ok()
-                .and_then(|list| list.into_iter().find(|e| e.is_folder && same_name(&e.name, &name)));
+                .flatten()
+                .filter(|e| e.is_folder);
             if let Some(entry) = existing {
                 let converted = Placeholder::options().write_access().open(path).and_then(|mut placeholder| {
                     placeholder
@@ -2307,6 +2635,11 @@ impl Filter {
         }
         match known {
             None => {
+                // Never hydrate or upload another provider's cloud-only placeholder.
+                if attrs & FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS != 0 {
+                    self.clear_pin_retry(&path_key(path));
+                    return Outcome::Nothing;
+                }
                 if busy(path) {
                     return Outcome::Wait;
                 }
@@ -2327,14 +2660,20 @@ impl Filter {
                 }
                 let before_stat = std::fs::metadata(path).ok().map(|m| (m.len(), m.modified().ok()));
                 let local_len = before_stat.map_or(meta.len(), |(len, _)| len);
+                let key = path_key(path);
                 // Many programs save by writing a whole new file over the old
                 // one, which drops Windows' mark: the item is still the same
                 // for the source, so its content is replaced, not created twice.
-                let same = self
-                    .source
-                    .children(&parent_id)
-                    .ok()
-                    .and_then(|list| list.into_iter().find(|e| !e.is_folder && same_name(&e.name, &name)));
+                let same = match self.source.child(&parent_id, &name) {
+                    Ok(opt) => opt.filter(|e| !e.is_folder),
+                    Err(reason) => {
+                        if self.source.passing() {
+                            return Outcome::Wait;
+                        }
+                        self.source.refused("replace", &what, &reason);
+                        return Outcome::Refused;
+                    }
+                };
                 // If an unmarked local file is byte-for-byte identical to the remote file
                 // (same size and QuickXorHash), adopt it in-place without re-uploading.
                 if let Some(old) = &same {
@@ -2343,7 +2682,10 @@ impl Filter {
                         && bd_hash::hash_file(path).ok().is_some_and(|h| h == old.version)
                     {
                         match mark_file(path, mark(old)) {
-                            Ok(()) => tell_shell_item(path.to_owned()),
+                            Ok(()) => {
+                                self.record_swap_base(path, &old.id, &old.version);
+                                tell_shell_item(path.to_owned());
+                            }
                             Err(e) => {
                                 self.note(format!("marking {}: {e}", path.display()));
                                 self.stale.store(true, Ordering::SeqCst);
@@ -2353,11 +2695,29 @@ impl Filter {
                     }
                 }
                 let (action, sent) = match same {
-                    Some(old) => ("replace", self.source.replace(&old.id, &old.version, path)),
+                    Some(old) => {
+                        let Some(base) = self
+                            .get_swap_base(&key)
+                            .filter(|b| b.id == old.id && !b.base_version.is_empty())
+                        else {
+                            self.source.refused(
+                                "replace",
+                                &what,
+                                "local file conflicts with an existing item on OneDrive (original base version unknown)",
+                            );
+                            return Outcome::Refused;
+                        };
+                        ("replace", self.source.replace(&base.id, &base.base_version, path))
+                    }
                     None => ("create_file", self.source.create_file(&parent_id, &name, path)),
                 };
                 match sent {
                     Ok(entry) => {
+                        if !entry.version.is_empty() {
+                            self.record_swap_base(path, &entry.id, &entry.version);
+                        } else {
+                            self.clear_swap_base(&key);
+                        }
                         // Guard against edits written while the upload was in flight:
                         // never mark in-sync if the file changed during upload.
                         let unchanged = before_stat.is_some()
@@ -2395,8 +2755,10 @@ impl Filter {
             Some((id, version)) => {
                 let Some(info) = info.as_ref() else { return Outcome::Nothing };
                 if info.is_in_sync() {
+                    let key = path_key(path);
+                    self.record_swap_base(path, id, version);
                     if attrs & (FILE_ATTRIBUTE_UNPINNED | FILE_ATTRIBUTE_PINNED) == 0 {
-                        self.clear_pin_retry(&path_key(path));
+                        self.clear_pin_retry(&key);
                         return Outcome::Nothing;
                     }
                     return self.apply_pin_intent(path, &meta, info);
@@ -2412,6 +2774,7 @@ impl Filter {
                     if let Err(e) = with_mark(path, |p| p.mark_in_sync(true, None).map(|_| ())) {
                         return self.record_pin_failure(key, path, "marking in sync", &e);
                     }
+                    self.record_swap_base(path, id, version);
                     tell_shell_item(path.to_owned());
                     return self.apply_pin_intent(path, &meta, info);
                 }
@@ -2422,6 +2785,7 @@ impl Filter {
                 // the known remote QuickXorHash, mark in-sync without a redundant upload.
                 if !version.is_empty() && bd_hash::hash_file(path).ok().is_some_and(|h| h == version) {
                     if with_mark(path, |p| p.mark_in_sync(true, None).map(|_| ())).is_ok() {
+                        self.record_swap_base(path, id, version);
                         tell_shell_item(path.to_owned());
                     }
                     return Outcome::Nothing;
@@ -2429,6 +2793,11 @@ impl Filter {
                 let before_stat = std::fs::metadata(path).ok().map(|m| (m.len(), m.modified().ok()));
                 match self.source.replace(id, version, path) {
                     Ok(entry) => {
+                        if !entry.version.is_empty() {
+                            self.record_swap_base(path, &entry.id, &entry.version);
+                        } else {
+                            self.clear_swap_base(&path_key(path));
+                        }
                         let unchanged = before_stat.is_some()
                             && std::fs::metadata(path).ok().map(|m| (m.len(), m.modified().ok())) == before_stat;
                         let new_mark = mark(&entry);
@@ -2703,6 +3072,293 @@ impl Filter {
             .contains_key(id)
     }
 
+    /// Records the last-known synced `(id, base_version)` for a file placeholder at `path`.
+    fn record_swap_base(&self, path: &Path, id: &str, base_version: &str) {
+        if id.is_empty() || base_version.is_empty() {
+            return;
+        }
+        self.swap_bases.lock().unwrap_or_else(|p| p.into_inner()).insert(
+            path_key(path),
+            SwapBase {
+                id: id.to_owned(),
+                base_version: base_version.to_owned(),
+            },
+        );
+    }
+
+    /// Records the start of an atomic safe-save swap for `id`, storing backup metadata
+    /// and handing off `(id, base_version)` into `swap_bases` while preserving the
+    /// earliest `base_version` across repeated swaps before upload completes.
+    fn begin_swap_backup(
+        &self,
+        id: &str,
+        original_path: &Path,
+        original_name: String,
+        base_version: String,
+    ) -> SwapUndo {
+        let orig_key = path_key(original_path);
+        let mut swaps = self.swap_backups.lock().unwrap_or_else(|p| p.into_inner());
+        if swaps.contains_key(id) {
+            return SwapUndo::default();
+        }
+        swaps.insert(
+            id.to_owned(),
+            SwapBackup {
+                original_name,
+                original_path_key: orig_key.clone(),
+                base_version: base_version.clone(),
+            },
+        );
+        let mut bases = self.swap_bases.lock().unwrap_or_else(|p| p.into_inner());
+        let preserve_existing = bases
+            .get(&orig_key)
+            .is_some_and(|existing| existing.id == id && !existing.base_version.is_empty());
+        let mut undo_bases = Vec::new();
+        if !preserve_existing && !base_version.is_empty() {
+            let prev_base = bases.insert(
+                orig_key.clone(),
+                SwapBase {
+                    id: id.to_owned(),
+                    base_version,
+                },
+            );
+            undo_bases.push((orig_key, prev_base));
+        }
+        SwapUndo {
+            backup: Some(None),
+            bases: undo_bases,
+        }
+    }
+
+    fn take_swap_backup(&self, id: &str) -> Option<SwapBackup> {
+        self.swap_backups
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(id)
+    }
+
+    fn restore_swap_backup(&self, id: String, backup: SwapBackup) {
+        self.swap_backups
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(id, backup);
+    }
+
+    /// Completes a swap rollback (restoring a backup placeholder to its original path),
+    /// removing `swap_backups` while keeping `(id, base_version)` in `swap_bases` at the
+    /// restored path, and returning a `SwapUndo` in case `ticket.pass()` fails.
+    fn rollback_swap_backup(&self, id: &str, backup: SwapBackup, base_version: &str) -> SwapUndo {
+        let orig_key = backup.original_path_key.clone();
+        let version = if !base_version.is_empty() {
+            base_version
+        } else {
+            backup.base_version.as_str()
+        };
+        let mut undo_bases = Vec::new();
+        if !version.is_empty() {
+            let mut bases = self.swap_bases.lock().unwrap_or_else(|p| p.into_inner());
+            let already_tracked = bases
+                .get(&orig_key)
+                .is_some_and(|existing| existing.id == id && !existing.base_version.is_empty());
+            if !already_tracked {
+                let prev = bases.insert(
+                    orig_key.clone(),
+                    SwapBase {
+                        id: id.to_owned(),
+                        base_version: version.to_owned(),
+                    },
+                );
+                undo_bases.push((orig_key, prev));
+            }
+        }
+        SwapUndo {
+            backup: Some(Some(backup)),
+            bases: undo_bases,
+        }
+    }
+
+    /// Transfers/records `(id, base_version)` when a file placeholder is moved or renamed
+    /// to a new in-scope path, returning a `SwapUndo` in case `ticket.pass()` fails.
+    fn move_swap_base(
+        &self,
+        id: &str,
+        source_path: &Path,
+        target_path: &Path,
+        base_version: &str,
+        prev_swap: Option<SwapBackup>,
+    ) -> SwapUndo {
+        let source_key = path_key(source_path);
+        let target_key = path_key(target_path);
+        let mut undo_bases = Vec::new();
+        let mut bases = self.swap_bases.lock().unwrap_or_else(|p| p.into_inner());
+        let mut fallback_version = String::new();
+        if let Some(orig) = prev_swap.as_ref() {
+            if orig.original_path_key != target_key
+                && bases.get(&orig.original_path_key).is_some_and(|b| b.id == id)
+            {
+                if let Some(removed) = bases.remove(&orig.original_path_key) {
+                    if fallback_version.is_empty() {
+                        fallback_version = removed.base_version.clone();
+                    }
+                    undo_bases.push((orig.original_path_key.clone(), Some(removed)));
+                }
+            }
+            if fallback_version.is_empty() {
+                fallback_version = orig.base_version.clone();
+            }
+        }
+        if source_key != target_key && bases.get(&source_key).is_some_and(|b| b.id == id) {
+            if let Some(removed) = bases.remove(&source_key) {
+                if fallback_version.is_empty() {
+                    fallback_version = removed.base_version.clone();
+                }
+                undo_bases.push((source_key, Some(removed)));
+            }
+        }
+        let version = if !base_version.is_empty() {
+            base_version.to_owned()
+        } else {
+            fallback_version
+        };
+        if !version.is_empty() {
+            let prev_target = bases.insert(
+                target_key.clone(),
+                SwapBase {
+                    id: id.to_owned(),
+                    base_version: version,
+                },
+            );
+            undo_bases.push((target_key, prev_target));
+        }
+        SwapUndo {
+            backup: prev_swap.map(Some),
+            bases: undo_bases,
+        }
+    }
+
+    /// Relocates tracked child file `swap_bases` keys when a directory is renamed or moved.
+    fn relocate_dir_swap_bases(&self, source_dir: &Path, target_dir: &Path) -> SwapUndo {
+        let source_key = path_key(source_dir);
+        let target_key = path_key(target_dir);
+        if source_key == target_key {
+            return SwapUndo::default();
+        }
+        let source_prefix = format!("{}\\", source_key.trim_end_matches(['\\', '/']));
+        let target_prefix = format!("{}\\", target_key.trim_end_matches(['\\', '/']));
+        let mut bases = self.swap_bases.lock().unwrap_or_else(|p| p.into_inner());
+        let moving: Vec<String> = bases
+            .keys()
+            .filter(|k| k.starts_with(&source_prefix))
+            .cloned()
+            .collect();
+        let mut undo_bases = Vec::with_capacity(moving.len() * 2);
+        let mut relocated = Vec::with_capacity(moving.len());
+        for old_key in moving {
+            if let Some(base) = bases.remove(&old_key) {
+                let new_key = format!("{target_prefix}{}", &old_key[source_prefix.len()..]);
+                undo_bases.push((old_key, Some(base.clone())));
+                relocated.push((new_key, base));
+            }
+        }
+        for (new_key, base) in relocated {
+            let prev = bases.insert(new_key.clone(), base);
+            undo_bases.push((new_key, prev));
+        }
+        SwapUndo {
+            backup: None,
+            bases: undo_bases,
+        }
+    }
+
+    /// Removes `swap_bases` for `path` (if matching `id`) and returns a `SwapUndo`.
+    fn remove_swap_base_for_id(&self, path: &Path, id: &str) -> SwapUndo {
+        let key = path_key(path);
+        let mut bases = self.swap_bases.lock().unwrap_or_else(|p| p.into_inner());
+        let mut undo_bases = Vec::new();
+        if bases.get(&key).is_some_and(|b| b.id == id) {
+            if let Some(removed) = bases.remove(&key) {
+                undo_bases.push((key, Some(removed)));
+            }
+        }
+        SwapUndo {
+            backup: None,
+            bases: undo_bases,
+        }
+    }
+
+    /// Removes all `swap_bases` entries under `dir` and returns a `SwapUndo`.
+    fn remove_dir_swap_bases(&self, dir: &Path) -> SwapUndo {
+        let dir_key = path_key(dir);
+        let prefix = format!("{}\\", dir_key.trim_end_matches(['\\', '/']));
+        let mut bases = self.swap_bases.lock().unwrap_or_else(|p| p.into_inner());
+        let removing: Vec<String> = bases
+            .keys()
+            .filter(|k| k.starts_with(&prefix))
+            .cloned()
+            .collect();
+        let mut undo_bases = Vec::with_capacity(removing.len());
+        for key in removing {
+            if let Some(removed) = bases.remove(&key) {
+                undo_bases.push((key, Some(removed)));
+            }
+        }
+        SwapUndo {
+            backup: None,
+            bases: undo_bases,
+        }
+    }
+
+    fn restore_swap_undo(&self, id: &str, undo: SwapUndo) {
+        if let Some(prev_backup) = undo.backup {
+            let mut swaps = self.swap_backups.lock().unwrap_or_else(|p| p.into_inner());
+            match prev_backup {
+                Some(orig) => {
+                    swaps.insert(id.to_owned(), orig);
+                }
+                None => {
+                    swaps.remove(id);
+                }
+            }
+        }
+        if !undo.bases.is_empty() {
+            let mut bases = self.swap_bases.lock().unwrap_or_else(|p| p.into_inner());
+            for (key, prev_base) in undo.bases.into_iter().rev() {
+                match prev_base {
+                    Some(base) => {
+                        bases.insert(key, base);
+                    }
+                    None => {
+                        bases.remove(&key);
+                    }
+                }
+            }
+        }
+    }
+
+    fn get_swap_base(&self, key: &str) -> Option<SwapBase> {
+        self.swap_bases
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(key)
+            .cloned()
+    }
+
+    fn clear_swap_base(&self, key: &str) {
+        self.swap_bases
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(key);
+    }
+
+    /// Prunes orphaned `swap_bases` entries whose paths no longer exist on disk
+    /// and are not backed by an in-progress `swap_backups` entry.
+    fn prune_missing_swap_bases(&self) {
+        let swaps = self.swap_backups.lock().unwrap_or_else(|p| p.into_inner());
+        let active_keys: HashSet<&str> = swaps.values().map(|b| b.original_path_key.as_str()).collect();
+        let mut bases = self.swap_bases.lock().unwrap_or_else(|p| p.into_inner());
+        bases.retain(|key, _| active_keys.contains(key.as_str()) || std::fs::symlink_metadata(Path::new(key)).is_ok());
+    }
+
     /// Windows did what was allowed: repeat it in the source.
     fn finish(&self, request: &Request) {
         let Ok(id) = self.id_of(request) else { return };
@@ -2714,11 +3370,14 @@ impl Filter {
         };
         match pending {
             Pending::Delete => {
+                let path = request.path();
+                let _ = self.remove_swap_base_for_id(&path, &id);
+                let _ = self.remove_dir_swap_bases(&path);
                 // Coalesce deletes off Windows' callback threadpool so deleting a folder
                 // with hundreds of files collapses into a single recursive folder DELETE.
                 self.deletes.push(QueuedDelete {
                     id,
-                    path: request.path(),
+                    path,
                     name: Self::name_of(request),
                     attempts: 0,
                 });
@@ -2754,17 +3413,22 @@ impl Filter {
 
     /// The source's identifier for the item a request is about.
     fn id_of(&self, request: &Request) -> CResult<String> {
+        self.id_and_version_of(request).map(|(id, _)| id)
+    }
+
+    /// The source's identifier and base version for the item a request is about.
+    fn id_and_version_of(&self, request: &Request) -> CResult<(String, String)> {
         let blob = request.file_blob();
         if blob.is_empty() {
             // Only the root has no identifier of its own.
             return if same_path(&request.path(), &self.root) {
-                Ok(self.root_id.clone())
+                Ok((self.root_id.clone(), String::new()))
             } else {
                 Err(CloudErrorKind::InvalidRequest)
             };
         }
         read_mark(blob)
-            .map(|(id, _)| id.to_owned())
+            .map(|(id, version)| (id.to_owned(), version.to_owned()))
             .ok_or(CloudErrorKind::MetadataCorrupt)
     }
 
@@ -2780,7 +3444,12 @@ fn metadata(entry: &Entry) -> Metadata {
     let mut metadata = if entry.is_folder {
         Metadata::directory()
     } else {
-        Metadata::file().size(entry.size)
+        let m = Metadata::file().size(entry.size);
+        if entry.read_only || entry.locked {
+            m.attributes(FILE_ATTRIBUTE_READONLY)
+        } else {
+            m
+        }
     };
     if let Some(time) = entry.modified.and_then(|secs| FileTime::from_unix_time_secs(secs).ok()) {
         metadata = metadata.written(time).changed(time).created(time);
@@ -2812,7 +3481,15 @@ impl SyncFilter for Filter {
             .source
             .children(&id)
             .map_err(|_| CloudErrorKind::NetworkUnavailable)?;
-        let mut placeholders: Vec<_> = entries.iter().map(placeholder).collect();
+        let mut safe_entries = Vec::with_capacity(entries.len());
+        for entry in entries {
+            if bd_model::names::is_safe_filename(&entry.name) {
+                safe_entries.push(entry);
+            } else {
+                self.note(format!("skipped unsafe remote name {:?} while listing folder", entry.name));
+            }
+        }
+        let mut placeholders: Vec<_> = safe_entries.iter().map(placeholder).collect();
         if ticket.pass_with_placeholders(&mut placeholders).is_err() {
             // A refresh may have created some of them just before: that is fine.
             let real_failure = placeholders
@@ -2823,9 +3500,13 @@ impl SyncFilter for Filter {
             }
         }
         let dir_path = request.path();
-        for entry in &entries {
-            let child_path = dir_path.join(&entry.name);
-            apply_item_permissions(&child_path, entry, self);
+        for (entry, created) in safe_entries.iter().zip(placeholders.iter()) {
+            if let Some(child_path) = safe_entry_path(&dir_path, entry) {
+                if !entry.is_folder && created.result().is_ok() {
+                    self.record_swap_base(&child_path, &entry.id, &entry.version);
+                }
+                apply_item_permissions(&child_path, entry, self);
+            }
         }
         // Explorer listed the folder before its content had its cloud
         // state: without this it shows no status until the folder is
@@ -2834,7 +3515,11 @@ impl SyncFilter for Filter {
         bd_activity::log_info(
             "folder",
             &self.folder_label(),
-            format!("Explorer listed folder {} ({} item(s))", if rel.is_empty() { "/" } else { &rel }, entries.len()),
+            format!(
+                "Explorer listed folder {} ({} item(s))",
+                if rel.is_empty() { "/" } else { &rel },
+                safe_entries.len()
+            ),
         );
         tell_shell(dir_path);
         Ok(())
@@ -2899,20 +3584,18 @@ impl SyncFilter for Filter {
     fn delete(&self, request: Request, ticket: ticket::Delete, info: info::Delete) -> CResult<()> {
         let id = self.id_of(&request)?;
         let mut recorded = false;
-        let mut removed_swap: Option<String> = None;
+        let mut removed_swap: Option<SwapBackup> = None;
         if info.is_undelete() {
             // The deletion is called off: nothing to send any more.
             self.pending.lock().unwrap_or_else(|p| p.into_inner()).remove(&id);
         } else if !self.is_own(&request, &id) {
             let current_name = Self::name_of(&request);
-            let swap_orig = self
-                .swap_backups
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .remove(&id);
+            let swap_orig = self.take_swap_backup(&id);
             if swap_orig.is_some() || self.source.stays_local(&current_name) {
                 // Deleting a temporary backup from an atomic safe-save (`ReplaceFileW` / Office):
                 // allow the local delete WITHOUT deleting the remote item on OneDrive.
+                // Keep `swap_bases` intact so `send_one` uploads the replacement with the
+                // original placeholder's base version.
                 removed_swap = swap_orig;
             } else {
                 let asked = self.source.check_delete(&id);
@@ -2925,10 +3608,7 @@ impl SyncFilter for Filter {
                 self.pending.lock().unwrap_or_else(|p| p.into_inner()).remove(&id);
             }
             if let Some(orig) = removed_swap {
-                self.swap_backups
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .insert(id, orig);
+                self.restore_swap_backup(id, orig);
             }
             return Err(CloudErrorKind::Unsuccessful);
         }
@@ -2940,9 +3620,9 @@ impl SyncFilter for Filter {
     }
 
     fn rename(&self, request: Request, ticket: ticket::Rename, info: info::Rename) -> CResult<()> {
-        let id = self.id_of(&request)?;
+        let (id, base_version) = self.id_and_version_of(&request)?;
         let mut recorded = false;
-        let mut swap_undo: Option<Option<String>> = None;
+        let mut swap_undo: Option<SwapUndo> = None;
         if !self.is_own(&request, &id) {
             if info.target_in_scope() {
                 let target = info.target_path();
@@ -2955,32 +3635,26 @@ impl SyncFilter for Filter {
                     // Atomic safe-save (`ReplaceFileW` / Office) renames the existing
                     // placeholder to a temporary backup name before putting the new file
                     // in place and deleting the backup. Allow locally without renaming on
-                    // OneDrive; `send_one` will upload the replacement via `replace()`.
-                    let prev = self
-                        .swap_backups
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .insert(id.clone(), source_name);
-                    swap_undo = Some(prev);
+                    // OneDrive; `send_one` will upload the replacement via `replace()`
+                    // with the original placeholder's base version.
+                    swap_undo = Some(self.begin_swap_backup(&id, &request.path(), source_name, base_version));
                 } else {
-                    let prev_swap = self
-                        .swap_backups
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .remove(&id);
-                    let is_rollback = prev_swap.as_deref().is_some_and(|orig| same_name(orig, &name));
+                    let prev_swap = self.take_swap_backup(&id);
+                    let target_key = path_key(&target);
+                    let is_rollback = prev_swap
+                        .as_ref()
+                        .is_some_and(|orig| same_name(&orig.original_name, &name) && orig.original_path_key == target_key);
                     if is_rollback {
                         // App aborted its atomic save and restored the backup to its original name.
-                        swap_undo = Some(prev_swap);
+                        if let Some(orig) = prev_swap {
+                            swap_undo = Some(self.rollback_swap_backup(&id, orig, &base_version));
+                        }
                     } else {
                         let parent_id = match target.parent().and_then(|p| self.folder_id(p)) {
                             Some(pid) => pid,
                             None => {
                                 if let Some(orig) = prev_swap {
-                                    self.swap_backups
-                                        .lock()
-                                        .unwrap_or_else(|p| p.into_inner())
-                                        .insert(id, orig);
+                                    self.restore_swap_backup(id, orig);
                                 }
                                 return Err(CloudErrorKind::InvalidRequest);
                             }
@@ -2994,17 +3668,16 @@ impl SyncFilter for Filter {
                             Pending::Move { parent_id, name },
                         ) {
                             if let Some(orig) = prev_swap {
-                                self.swap_backups
-                                    .lock()
-                                    .unwrap_or_else(|p| p.into_inner())
-                                    .insert(id, orig);
+                                self.restore_swap_backup(id, orig);
                             }
                             return Err(err);
                         }
                         recorded = true;
-                        if prev_swap.is_some() {
-                            swap_undo = Some(prev_swap);
-                        }
+                        swap_undo = Some(if info.is_directory() {
+                            self.relocate_dir_swap_bases(&request.path(), &target)
+                        } else {
+                            self.move_swap_base(&id, &request.path(), &target, &base_version, prev_swap)
+                        });
                     }
                 }
             } else {
@@ -3012,22 +3685,19 @@ impl SyncFilter for Filter {
                 let asked = self.source.check_delete(&id);
                 self.allow(&request, id.clone(), "delete", asked, Pending::Delete)?;
                 recorded = true;
+                swap_undo = Some(if info.is_directory() {
+                    self.remove_dir_swap_bases(&request.path())
+                } else {
+                    self.remove_swap_base_for_id(&request.path(), &id)
+                });
             }
         }
         if ticket.pass().is_err() {
             if recorded {
                 self.pending.lock().unwrap_or_else(|p| p.into_inner()).remove(&id);
             }
-            if let Some(prev) = swap_undo {
-                let mut swaps = self.swap_backups.lock().unwrap_or_else(|p| p.into_inner());
-                match prev {
-                    Some(orig) => {
-                        swaps.insert(id, orig);
-                    }
-                    None => {
-                        swaps.remove(&id);
-                    }
-                }
+            if let Some(undo) = swap_undo {
+                self.restore_swap_undo(&id, undo);
             }
             return Err(CloudErrorKind::Unsuccessful);
         }
@@ -3113,5 +3783,589 @@ mod tests {
             decode(shell_path_wide(Path::new(r"\\?\UNC\server\share\Docs"))),
             r"\\server\share\Docs"
         );
+    }
+
+    struct TestSource {
+        children_result: Mutex<Result<Vec<Entry>, String>>,
+        passing: AtomicBool,
+        enforce_base_match: AtomicBool,
+        replace_calls: Mutex<Vec<(String, String)>>,
+        create_calls: Mutex<Vec<String>>,
+        refused_calls: Mutex<Vec<(String, String, String)>>,
+    }
+
+    impl TestSource {
+        fn with_children(entries: Vec<Entry>) -> Arc<Self> {
+            Arc::new(Self {
+                children_result: Mutex::new(Ok(entries)),
+                passing: AtomicBool::new(false),
+                enforce_base_match: AtomicBool::new(false),
+                replace_calls: Mutex::new(Vec::new()),
+                create_calls: Mutex::new(Vec::new()),
+                refused_calls: Mutex::new(Vec::new()),
+            })
+        }
+
+        fn with_children_err(err: &str, passing: bool) -> Arc<Self> {
+            Arc::new(Self {
+                children_result: Mutex::new(Err(err.to_owned())),
+                passing: AtomicBool::new(passing),
+                enforce_base_match: AtomicBool::new(false),
+                replace_calls: Mutex::new(Vec::new()),
+                create_calls: Mutex::new(Vec::new()),
+                refused_calls: Mutex::new(Vec::new()),
+            })
+        }
+    }
+
+    impl Source for TestSource {
+        fn children(&self, _folder_id: &str) -> Result<Vec<Entry>, String> {
+            self.children_result.lock().unwrap().clone()
+        }
+
+        fn read(&self, _file_id: &str, _offset: u64, _len: u64) -> Result<Vec<u8>, String> {
+            Err("unused".into())
+        }
+
+        fn create_file(&self, _parent_id: &str, name: &str, _content: &Path) -> Result<Entry, String> {
+            self.create_calls.lock().unwrap().push(name.to_owned());
+            Ok(test_entry("created-id", name, 1, "v-created"))
+        }
+
+        fn replace(&self, id: &str, version: &str, content: &Path) -> Result<Entry, String> {
+            self.replace_calls
+                .lock()
+                .unwrap()
+                .push((id.to_owned(), version.to_owned()));
+            if self.enforce_base_match.load(Ordering::SeqCst) {
+                let live_version = self
+                    .children_result
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .ok()
+                    .and_then(|list| list.iter().find(|e| e.id == id).map(|e| e.version.clone()));
+                if live_version.as_deref() != Some(version) {
+                    self.passing.store(false, Ordering::SeqCst);
+                    return Err("changed on OneDrive".into());
+                }
+            }
+            let size = std::fs::metadata(content).map(|m| m.len()).unwrap_or(0);
+            let name = content
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            Ok(test_entry(id, &name, size, "v-uploaded"))
+        }
+
+        fn passing(&self) -> bool {
+            self.passing.load(Ordering::SeqCst)
+        }
+
+        fn refused(&self, action: &str, what: &str, reason: &str) {
+            self.refused_calls
+                .lock()
+                .unwrap()
+                .push((action.to_owned(), what.to_owned(), reason.to_owned()));
+        }
+    }
+
+    fn test_entry(id: &str, name: &str, size: u64, version: &str) -> Entry {
+        Entry {
+            id: id.into(),
+            name: name.into(),
+            is_folder: false,
+            size,
+            modified: None,
+            version: version.into(),
+            hash: None,
+            shared: false,
+            read_only: false,
+            locked: false,
+            writable: Some(true),
+            can_add: true,
+            can_edit: true,
+            can_delete: true,
+        }
+    }
+
+    fn test_filter(root: PathBuf, source: Arc<dyn Source>) -> Filter {
+        Filter {
+            source,
+            root_id: "root".into(),
+            root,
+            own: Mutex::new(HashSet::new()),
+            pending: Mutex::new(HashMap::new()),
+            swap_backups: Mutex::new(HashMap::new()),
+            swap_bases: Mutex::new(HashMap::new()),
+            stale: Arc::new(AtomicBool::new(false)),
+            scan_dirty: Arc::new(AtomicBool::new(false)),
+            last_refusal: Mutex::new(None),
+            notes: Mutex::new(Vec::new()),
+            touched: Arc::new(Mutex::new(HashSet::new())),
+            refused_dirs: Mutex::new(HashSet::new()),
+            pin_retries: Mutex::new(HashMap::new()),
+            deletes: Arc::new(DeleteQueue::new()),
+            shared_icon: String::new(),
+            shared_label: String::new(),
+            readonly_icon: String::new(),
+            readonly_label: String::new(),
+        }
+    }
+
+    fn make_settled_temp_file(dir: &Path, name: &str, bytes: &[u8]) -> PathBuf {
+        let path = dir.join(name);
+        std::fs::write(&path, bytes).unwrap();
+        let old_time = std::time::SystemTime::now() - (SETTLE + Duration::from_secs(5));
+        let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        file.set_modified(old_time).unwrap();
+        path
+    }
+
+    fn temp_test_dir(tag: &str) -> PathBuf {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "bd-cloudfiles-{tag}-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn swap_handoff_retains_earliest_base_across_delete_and_repeated_swaps() {
+        let root = PathBuf::from(r"C:\Sync");
+        let filter = test_filter(root.clone(), TestSource::with_children(vec![]));
+        let doc_path = root.join("Report.docx");
+        let doc_path_diff_case = root.join("REPORT.DOCX");
+        let key = path_key(&doc_path);
+
+        // First safe-save swap records both swap_backups and swap_bases.
+        let undo1 = filter.begin_swap_backup("item-1", &doc_path, "Report.docx".into(), "v1".into());
+        assert!(filter.is_swap_backup("item-1"));
+        assert_eq!(
+            filter.get_swap_base(&key),
+            Some(SwapBase {
+                id: "item-1".into(),
+                base_version: "v1".into(),
+            })
+        );
+
+        // Failed ticket.pass() on swap start restores both maps to empty.
+        filter.restore_swap_undo("item-1", undo1);
+        assert!(!filter.is_swap_backup("item-1"));
+        assert_eq!(filter.get_swap_base(&key), None);
+
+        // Successful swap #1 followed by local backup delete preserves swap_bases.
+        let _ = filter.begin_swap_backup("item-1", &doc_path, "Report.docx".into(), "v1".into());
+        let removed_backup = filter.take_swap_backup("item-1").expect("backup tracked");
+        assert_eq!(removed_backup.original_name, "Report.docx");
+        assert_eq!(removed_backup.original_path_key, key);
+        assert_eq!(removed_backup.base_version, "v1");
+        assert!(!filter.is_swap_backup("item-1"));
+        assert_eq!(
+            filter.get_swap_base(&key),
+            Some(SwapBase {
+                id: "item-1".into(),
+                base_version: "v1".into(),
+            })
+        );
+
+        // Failed ticket.pass() on delete restores swap_backups without losing swap_bases.
+        filter.restore_swap_backup("item-1".into(), removed_backup);
+        assert!(filter.is_swap_backup("item-1"));
+        let _ = filter.take_swap_backup("item-1");
+
+        // Second safe-save swap before upload completes preserves earliest base_version ("v1").
+        let undo2 = filter.begin_swap_backup("item-1", &doc_path_diff_case, "REPORT.DOCX".into(), "v2".into());
+        assert_eq!(
+            filter.get_swap_base(&key),
+            Some(SwapBase {
+                id: "item-1".into(),
+                base_version: "v1".into(),
+            })
+        );
+
+        // Failed ticket.pass() on swap #2 removes swap_backups but keeps swap #1's "v1" in swap_bases.
+        filter.restore_swap_undo("item-1", undo2);
+        assert!(!filter.is_swap_backup("item-1"));
+        assert_eq!(
+            filter.get_swap_base(&key),
+            Some(SwapBase {
+                id: "item-1".into(),
+                base_version: "v1".into(),
+            })
+        );
+    }
+
+    #[test]
+    fn swap_rollback_clears_backup_keeps_base_and_failed_ticket_restores_both_maps() {
+        let root = PathBuf::from(r"C:\Sync");
+        let filter = test_filter(root.clone(), TestSource::with_children(vec![]));
+        let doc_path = root.join("Notes.txt");
+        let key = path_key(&doc_path);
+
+        let _ = filter.begin_swap_backup("item-2", &doc_path, "Notes.txt".into(), "v1".into());
+        let backup = filter.take_swap_backup("item-2").unwrap();
+        let rollback_undo = filter.rollback_swap_backup("item-2", backup, "v1");
+        assert!(!filter.is_swap_backup("item-2"));
+        assert_eq!(
+            filter.get_swap_base(&key),
+            Some(SwapBase {
+                id: "item-2".into(),
+                base_version: "v1".into(),
+            })
+        );
+
+        // Failed ticket.pass() during rollback restores both swap_backups and swap_bases.
+        filter.restore_swap_undo("item-2", rollback_undo);
+        assert!(filter.is_swap_backup("item-2"));
+        assert_eq!(
+            filter.get_swap_base(&key),
+            Some(SwapBase {
+                id: "item-2".into(),
+                base_version: "v1".into(),
+            })
+        );
+    }
+
+    #[test]
+    fn prune_missing_swap_bases_drops_orphans_and_keeps_active_backups() {
+        let dir = temp_test_dir("prune-swap-bases");
+        let filter = test_filter(dir.clone(), TestSource::with_children(vec![]));
+        let present = make_settled_temp_file(&dir, "present.txt", b"here");
+        let gone = dir.join("gone.txt");
+        let swapping = dir.join("swapping.txt");
+
+        let _ = filter.begin_swap_backup("id-present", &present, "present.txt".into(), "v1".into());
+        let _ = filter.take_swap_backup("id-present");
+        let _ = filter.begin_swap_backup("id-gone", &gone, "gone.txt".into(), "v1".into());
+        let _ = filter.take_swap_backup("id-gone");
+        let _ = filter.begin_swap_backup("id-swapping", &swapping, "swapping.txt".into(), "v1".into());
+
+        filter.prune_missing_swap_bases();
+        assert!(filter.get_swap_base(&path_key(&present)).is_some());
+        assert!(filter.get_swap_base(&path_key(&gone)).is_none());
+        assert!(filter.get_swap_base(&path_key(&swapping)).is_some());
+
+        // send_one on a disappeared path also prunes swap_bases.
+        let _ = filter.take_swap_backup("id-swapping");
+        let mut queue = std::collections::VecDeque::new();
+        assert_eq!(filter.send_one(&swapping, &mut queue), Outcome::Nothing);
+        assert!(filter.get_swap_base(&path_key(&swapping)).is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn send_one_uses_tracked_swap_base_version_instead_of_live_remote_version() {
+        let dir = temp_test_dir("send-one-swap-base");
+        let file = make_settled_temp_file(&dir, "doc.txt", b"updated local bytes");
+        let source = TestSource::with_children(vec![test_entry("item-1", "doc.txt", 10, "v2-live")]);
+        let filter = test_filter(dir.clone(), source.clone());
+
+        let _ = filter.begin_swap_backup("item-1", &file, "doc.txt".into(), "v1-orig".into());
+        let _ = filter.take_swap_backup("item-1");
+
+        let mut queue = std::collections::VecDeque::new();
+        assert_eq!(filter.send_one(&file, &mut queue), Outcome::Replaced);
+        assert_eq!(
+            *source.replace_calls.lock().unwrap(),
+            vec![("item-1".into(), "v1-orig".into())]
+        );
+        assert!(source.create_calls.lock().unwrap().is_empty());
+        assert_eq!(
+            filter.get_swap_base(&path_key(&file)),
+            Some(SwapBase {
+                id: "item-1".into(),
+                base_version: "v-uploaded".into(),
+            })
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn create_always_overwrite_after_placeholder_creation_and_rename_succeeds() {
+        let dir = temp_test_dir("create-always-rename");
+        let orig_path = dir.join("deep.txt");
+        let renamed_path = make_settled_temp_file(&dir, "deep2.txt", b"changed here");
+        let source = TestSource::with_children(vec![test_entry("f-deep", "deep2.txt", 4, "v1")]);
+        source.enforce_base_match.store(true, Ordering::SeqCst);
+        let filter = test_filter(dir.clone(), source.clone());
+
+        // Placeholder originally created at deep.txt with (f-deep, v1).
+        filter.record_swap_base(&orig_path, "f-deep", "v1");
+
+        // Rename deep.txt -> deep2.txt transfers base tracking; failed ticket.pass() restores it.
+        let undo = filter.move_swap_base("f-deep", &orig_path, &renamed_path, "v1", None);
+        assert_eq!(filter.get_swap_base(&path_key(&orig_path)), None);
+        assert_eq!(
+            filter.get_swap_base(&path_key(&renamed_path)),
+            Some(SwapBase {
+                id: "f-deep".into(),
+                base_version: "v1".into(),
+            })
+        );
+        filter.restore_swap_undo("f-deep", undo);
+        assert_eq!(
+            filter.get_swap_base(&path_key(&orig_path)),
+            Some(SwapBase {
+                id: "f-deep".into(),
+                base_version: "v1".into(),
+            })
+        );
+        assert_eq!(filter.get_swap_base(&path_key(&renamed_path)), None);
+
+        // Successful rename deep.txt -> deep2.txt followed by CREATE_ALWAYS overwrite (no swap backup).
+        let _ = filter.move_swap_base("f-deep", &orig_path, &renamed_path, "v1", None);
+        let mut queue = std::collections::VecDeque::new();
+        assert_eq!(filter.send_one(&renamed_path, &mut queue), Outcome::Replaced);
+        assert_eq!(
+            *source.replace_calls.lock().unwrap(),
+            vec![("f-deep".into(), "v1".into())]
+        );
+        assert_eq!(
+            filter.get_swap_base(&path_key(&renamed_path)),
+            Some(SwapBase {
+                id: "f-deep".into(),
+                base_version: "v-uploaded".into(),
+            })
+        );
+
+        // Subsequent CREATE_ALWAYS overwrite uses the updated base version ("v-uploaded").
+        *source.children_result.lock().unwrap() = Ok(vec![test_entry("f-deep", "deep2.txt", 12, "v-uploaded")]);
+        let _ = make_settled_temp_file(&dir, "deep2.txt", b"changed again");
+        assert_eq!(filter.send_one(&renamed_path, &mut queue), Outcome::Replaced);
+        assert_eq!(
+            *source.replace_calls.lock().unwrap(),
+            vec![
+                ("f-deep".into(), "v1".into()),
+                ("f-deep".into(), "v-uploaded".into()),
+            ]
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn create_always_overwrite_after_rename_fails_closed_on_concurrent_remote_edit() {
+        let dir = temp_test_dir("create-always-conflict");
+        let orig_path = dir.join("deep.txt");
+        let local_bytes = b"local create_always edit";
+        let renamed_path = make_settled_temp_file(&dir, "deep2.txt", local_bytes);
+        // Remote concurrently advanced from v1 to v2-remote.
+        let source = TestSource::with_children(vec![test_entry("f-deep", "deep2.txt", 4, "v2-remote")]);
+        source.enforce_base_match.store(true, Ordering::SeqCst);
+        let filter = test_filter(dir.clone(), source.clone());
+
+        filter.record_swap_base(&orig_path, "f-deep", "v1");
+        let _ = filter.move_swap_base("f-deep", &orig_path, &renamed_path, "v1", None);
+
+        let mut queue = std::collections::VecDeque::new();
+        assert_eq!(filter.send_one(&renamed_path, &mut queue), Outcome::Refused);
+        assert_eq!(
+            *source.replace_calls.lock().unwrap(),
+            vec![("f-deep".into(), "v1".into())]
+        );
+        assert_eq!(source.refused_calls.lock().unwrap().len(), 1);
+        assert_eq!(std::fs::read(&renamed_path).unwrap(), local_bytes);
+        assert_eq!(
+            filter.get_swap_base(&path_key(&renamed_path)),
+            Some(SwapBase {
+                id: "f-deep".into(),
+                base_version: "v1".into(),
+            })
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn create_file_records_swap_base_for_subsequent_create_always_overwrite() {
+        let dir = temp_test_dir("create-file-swap-base");
+        let file = make_settled_temp_file(&dir, "new.txt", b"initial");
+        let source = TestSource::with_children(vec![]);
+        source.enforce_base_match.store(true, Ordering::SeqCst);
+        let filter = test_filter(dir.clone(), source.clone());
+
+        let mut queue = std::collections::VecDeque::new();
+        assert_eq!(filter.send_one(&file, &mut queue), Outcome::Created);
+        assert_eq!(*source.create_calls.lock().unwrap(), vec!["new.txt".to_owned()]);
+        assert_eq!(
+            filter.get_swap_base(&path_key(&file)),
+            Some(SwapBase {
+                id: "created-id".into(),
+                base_version: "v-created".into(),
+            })
+        );
+
+        // Remote now has created-id at v-created; a subsequent CREATE_ALWAYS overwrite succeeds.
+        *source.children_result.lock().unwrap() = Ok(vec![test_entry("created-id", "new.txt", 7, "v-created")]);
+        let _ = make_settled_temp_file(&dir, "new.txt", b"overwritten");
+        assert_eq!(filter.send_one(&file, &mut queue), Outcome::Replaced);
+        assert_eq!(
+            *source.replace_calls.lock().unwrap(),
+            vec![("created-id".into(), "v-created".into())]
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dir_rename_relocates_child_swap_bases_and_undo_restores() {
+        let root = PathBuf::from(r"C:\Sync");
+        let filter = test_filter(root.clone(), TestSource::with_children(vec![]));
+        let old_dir = root.join("Later");
+        let new_dir = root.join("Archive");
+        let old_file = old_dir.join("deep.txt");
+        let new_file = new_dir.join("deep.txt");
+
+        filter.record_swap_base(&old_file, "f-deep", "v1");
+        let undo = filter.relocate_dir_swap_bases(&old_dir, &new_dir);
+        assert_eq!(filter.get_swap_base(&path_key(&old_file)), None);
+        assert_eq!(
+            filter.get_swap_base(&path_key(&new_file)),
+            Some(SwapBase {
+                id: "f-deep".into(),
+                base_version: "v1".into(),
+            })
+        );
+
+        filter.restore_swap_undo("d-later", undo);
+        assert_eq!(
+            filter.get_swap_base(&path_key(&old_file)),
+            Some(SwapBase {
+                id: "f-deep".into(),
+                base_version: "v1".into(),
+            })
+        );
+        assert_eq!(filter.get_swap_base(&path_key(&new_file)), None);
+    }
+
+    #[test]
+    fn send_one_rejects_stale_swap_base_on_remote_edit_and_preserves_local_file() {
+        let dir = temp_test_dir("send-one-conflict");
+        let local_bytes = b"local safe-save content";
+        let file = make_settled_temp_file(&dir, "doc.txt", local_bytes);
+        let source = TestSource::with_children(vec![test_entry("item-1", "doc.txt", 10, "v2-remote")]);
+        source.enforce_base_match.store(true, Ordering::SeqCst);
+        let filter = test_filter(dir.clone(), source.clone());
+
+        let _ = filter.begin_swap_backup("item-1", &file, "doc.txt".into(), "v1-orig".into());
+        let _ = filter.take_swap_backup("item-1");
+
+        let mut queue = std::collections::VecDeque::new();
+        assert_eq!(filter.send_one(&file, &mut queue), Outcome::Refused);
+        assert_eq!(
+            *source.replace_calls.lock().unwrap(),
+            vec![("item-1".into(), "v1-orig".into())]
+        );
+        assert_eq!(source.refused_calls.lock().unwrap().len(), 1);
+        assert_eq!(std::fs::read(&file).unwrap(), local_bytes);
+        assert_eq!(
+            filter.get_swap_base(&path_key(&file)),
+            Some(SwapBase {
+                id: "item-1".into(),
+                base_version: "v1-orig".into(),
+            })
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn send_one_fails_closed_on_untracked_collision_with_differing_content() {
+        let dir = temp_test_dir("send-one-untracked-collision");
+        let local_bytes = b"untracked local content";
+        let file = make_settled_temp_file(&dir, "doc.txt", local_bytes);
+        let source = TestSource::with_children(vec![test_entry("item-1", "doc.txt", 10, "v2-remote")]);
+        let filter = test_filter(dir.clone(), source.clone());
+
+        let mut queue = std::collections::VecDeque::new();
+        assert_eq!(filter.send_one(&file, &mut queue), Outcome::Refused);
+        assert!(source.replace_calls.lock().unwrap().is_empty());
+        assert!(source.create_calls.lock().unwrap().is_empty());
+        assert_eq!(source.refused_calls.lock().unwrap().len(), 1);
+        assert_eq!(std::fs::read(&file).unwrap(), local_bytes);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn send_one_children_errors_never_fall_back_to_create_file() {
+        let dir = temp_test_dir("send-one-children-err");
+        let file = make_settled_temp_file(&dir, "doc.txt", b"local bytes");
+
+        // Passing error -> Outcome::Wait, no create_file, no refused.
+        let transient = TestSource::with_children_err("catalog busy", true);
+        let filter_transient = test_filter(dir.clone(), transient.clone());
+        let mut queue = std::collections::VecDeque::new();
+        assert_eq!(filter_transient.send_one(&file, &mut queue), Outcome::Wait);
+        assert!(transient.create_calls.lock().unwrap().is_empty());
+        assert!(transient.refused_calls.lock().unwrap().is_empty());
+
+        // Non-passing error -> Outcome::Refused, no create_file, refused recorded.
+        let permanent = TestSource::with_children_err("catalog corrupt", false);
+        let filter_permanent = test_filter(dir.clone(), permanent.clone());
+        assert_eq!(filter_permanent.send_one(&file, &mut queue), Outcome::Refused);
+        assert!(permanent.create_calls.lock().unwrap().is_empty());
+        assert_eq!(permanent.refused_calls.lock().unwrap().len(), 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+
+    #[test]
+    fn watcher_backoff_doubles_and_caps_at_30_seconds() {
+        let mut delay = WATCHER_BACKOFF_INITIAL_MS;
+        let mut seq = vec![delay];
+        for _ in 0..8 {
+            delay = next_watcher_backoff_ms(delay);
+            seq.push(delay);
+        }
+        assert_eq!(seq, vec![500, 1_000, 2_000, 4_000, 8_000, 16_000, 30_000, 30_000, 30_000]);
+    }
+
+    #[test]
+    fn watcher_exits_promptly_on_stop_event_during_backoff() {
+        let missing = std::env::temp_dir().join(format!(
+            "bd-watcher-missing-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let touched = Arc::new(Mutex::new(HashSet::new()));
+        let scan_dirty = Arc::new(AtomicBool::new(false));
+        let watcher = spawn_root_watcher(missing, touched, scan_dirty.clone(), "test".into()).unwrap();
+        // Give the worker thread a moment to fail opening the missing dir and enter backoff sleep.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !scan_dirty.load(Ordering::SeqCst) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(scan_dirty.load(Ordering::SeqCst));
+        let start = Instant::now();
+        drop(watcher);
+        assert!(start.elapsed() < Duration::from_millis(400));
+    }
+
+    #[test]
+    fn deduplicate_refresh_folders_dedups_case_insensitively_and_sorts_shallowest_first() {
+        let root = Path::new(r"C:\Sync");
+        let targets = vec![
+            (PathBuf::from("Docs/Sub/Deep"), "deep".into()),
+            (PathBuf::from(r"docs\sub"), "sub1".into()),
+            (PathBuf::from("DOCS/SUB"), "sub2".into()),
+            (PathBuf::new(), "root".into()),
+            (PathBuf::from("Docs"), "docs".into()),
+            (PathBuf::from(""), "root_dup".into()),
+        ];
+        let deduped = deduplicate_refresh_folders(root, &targets);
+        let ids: Vec<&str> = deduped.iter().map(|(_, id)| id.as_str()).collect();
+        assert_eq!(ids, vec!["root", "docs", "sub1", "deep"]);
     }
 }

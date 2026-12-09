@@ -166,7 +166,7 @@ pub struct TakeoverRecord {
     pub pinned_relative_paths: Vec<PathBuf>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct MigratedRecord {
     id: String,
     previous: PathBuf,
@@ -1379,7 +1379,10 @@ fn bridge_resolve_folder(bridge: &bd_ffi::Bridge, root_id: &str, relative: &Path
 }
 
 /// Copies any local-only (hydrated, non-cloud-only) files from `src_dir` that
-/// are absent from OneDrive's database (or strictly newer with a different size).
+/// are absent from OneDrive's database (or locally modified).
+///
+/// Returns `(copied_count, failed_files)` where each failed entry records the
+/// affected path and error message.
 ///
 /// Checks `state.db` directly via `bridge` instead of reading `dst_dir` from
 /// inside the Cloud Files provider process (Windows suppresses `fetch_placeholders`
@@ -1392,20 +1395,68 @@ fn copy_unsynced_files(
     bridge: Option<&bd_ffi::Bridge>,
     remote_dir_id: Option<&str>,
     depth: usize,
-) -> u64 {
+) -> (u64, Vec<(PathBuf, String)>) {
+    copy_unsynced_files_with(
+        src_dir,
+        dst_dir,
+        bridge.is_some(),
+        remote_dir_id,
+        depth,
+        &|pid, name| bridge.and_then(|b| bridge_child(b, pid, name)),
+    )
+}
+
+fn copy_unsynced_files_with<F>(
+    src_dir: &Path,
+    dst_dir: &Path,
+    has_bridge: bool,
+    remote_dir_id: Option<&str>,
+    depth: usize,
+    lookup_child: &F,
+) -> (u64, Vec<(PathBuf, String)>)
+where
+    F: Fn(&str, &str) -> Option<RemoteItem>,
+{
     if depth > 64 {
-        return 0;
+        return (0, Vec::new());
     }
     // Never enter an unlisted cloud-only directory (no local-only files can exist inside).
     if std::fs::symlink_metadata(src_dir).is_ok_and(|m| m.file_attributes() & FILE_ATTRIBUTE_RECALL_ON_OPEN != 0) {
-        return 0;
+        return (0, Vec::new());
     }
-    let Ok(entries) = std::fs::read_dir(src_dir) else {
-        return 0;
+    let entries = match std::fs::read_dir(src_dir) {
+        Ok(entries) => entries,
+        Err(e) => {
+            let msg = format!("read_dir failed: {e}");
+            eprintln!("BetterDrive migration: failed to read directory {}: {e}", src_dir.display());
+            return (0, vec![(src_dir.to_path_buf(), msg)]);
+        }
     };
     let mut copied = 0u64;
-    for entry in entries.flatten() {
-        let Ok(ft) = entry.file_type() else { continue };
+    let mut failed = Vec::new();
+    for entry_res in entries {
+        let entry = match entry_res {
+            Ok(entry) => entry,
+            Err(e) => {
+                let msg = format!("read_dir entry failed: {e}");
+                eprintln!(
+                    "BetterDrive migration: failed to read directory entry in {}: {e}",
+                    src_dir.display()
+                );
+                failed.push((src_dir.to_path_buf(), msg));
+                continue;
+            }
+        };
+        let src_path = entry.path();
+        let ft = match entry.file_type() {
+            Ok(ft) => ft,
+            Err(e) => {
+                let msg = format!("file_type failed: {e}");
+                eprintln!("BetterDrive migration: failed to read file type {}: {e}", src_path.display());
+                failed.push((src_path, msg));
+                continue;
+            }
+        };
         if ft.is_symlink() {
             continue;
         }
@@ -1414,10 +1465,15 @@ fn copy_unsynced_files(
         if is_ignored_local_name(&name_str) {
             continue;
         }
-        let src_path = entry.path();
         let dst_path = dst_dir.join(&name);
-        let Ok(src_meta) = std::fs::symlink_metadata(&src_path) else {
-            continue;
+        let src_meta = match std::fs::symlink_metadata(&src_path) {
+            Ok(meta) => meta,
+            Err(e) => {
+                let msg = format!("metadata failed: {e}");
+                eprintln!("BetterDrive migration: failed to stat {}: {e}", src_path.display());
+                failed.push((src_path, msg));
+                continue;
+            }
         };
         let attrs = src_meta.file_attributes();
         if ft.is_dir() {
@@ -1426,12 +1482,21 @@ fn copy_unsynced_files(
             {
                 continue;
             }
-            let child_remote_id = bridge
-                .zip(remote_dir_id)
-                .and_then(|(b, pid)| bridge_child(b, pid, &name_str))
+            let child_remote_id = remote_dir_id
+                .filter(|_| has_bridge)
+                .and_then(|pid| lookup_child(pid, &name_str))
                 .filter(|item| item.is_folder)
                 .map(|item| item.id);
-            copied += copy_unsynced_files(&src_path, &dst_path, bridge, child_remote_id.as_deref(), depth + 1);
+            let (sub_copied, sub_failed) = copy_unsynced_files_with(
+                &src_path,
+                &dst_path,
+                has_bridge,
+                child_remote_id.as_deref(),
+                depth + 1,
+                lookup_child,
+            );
+            copied += sub_copied;
+            failed.extend(sub_failed);
             continue;
         }
         if !ft.is_file()
@@ -1440,40 +1505,83 @@ fn copy_unsynced_files(
         {
             continue;
         }
-        let remote_file = bridge
-            .zip(remote_dir_id)
-            .and_then(|(b, pid)| bridge_child(b, pid, &name_str))
+        let remote_file = remote_dir_id
+            .filter(|_| has_bridge)
+            .and_then(|pid| lookup_child(pid, &name_str))
             .filter(|item| !item.is_folder);
         let should_copy = if let Some(remote) = remote_file {
             // Prefer exact QuickXorHash comparison against state.db (catches same-size
             // local edits cleanly without timestamp false positives).
             if let Some(expected_hash) = remote.content_version.as_deref() {
-                src_meta.len() != remote.size
-                    || bd_hash::hash_file(&src_path)
-                        .ok()
-                        .is_some_and(|actual| actual != expected_hash)
+                if src_meta.len() != remote.size {
+                    true
+                } else {
+                    match bd_hash::hash_file(&src_path) {
+                        Ok(actual) => actual != expected_hash,
+                        Err(e) => {
+                            let msg = format!("hash failed: {e}");
+                            eprintln!("BetterDrive migration: failed to hash {}: {e}", src_path.display());
+                            failed.push((src_path, msg));
+                            continue;
+                        }
+                    }
+                }
             } else {
-                // Fallback when remote item has no hash: check strictly newer + size change.
+                // Fallback when remote item has no hash: copy if newer or size differs.
                 let newer = src_meta
                     .modified()
                     .ok()
                     .zip(remote.modified)
                     .is_some_and(|(s, r)| s > r + Duration::from_secs(5));
-                newer && src_meta.len() != remote.size
+                newer || src_meta.len() != remote.size
             }
-        } else if bridge.is_some() {
+        } else if has_bridge {
             // Truly absent from OneDrive's tree: copy unless already present locally.
             std::fs::symlink_metadata(&dst_path).is_err()
         } else {
             match std::fs::symlink_metadata(&dst_path) {
                 Err(_) => true,
                 Ok(dst_meta) => {
-                    let newer = src_meta
-                        .modified()
-                        .ok()
-                        .zip(dst_meta.modified().ok())
-                        .is_some_and(|(s, d)| s > d + Duration::from_secs(5));
-                    newer && src_meta.len() != dst_meta.len()
+                    if !dst_meta.is_file() || src_meta.len() != dst_meta.len() {
+                        true
+                    } else {
+                        let newer = src_meta
+                            .modified()
+                            .ok()
+                            .zip(dst_meta.modified().ok())
+                            .is_some_and(|(s, d)| s > d + Duration::from_secs(5));
+                        if !newer {
+                            false
+                        } else {
+                            // Never read or hash dehydrated placeholders on dst_path.
+                            let dst_attrs = dst_meta.file_attributes();
+                            let dst_hydrated = dst_attrs & CLOUD_ONLY_ATTRS == 0
+                                && bd_cloudfiles::takeover::is_fully_hydrated_on_disk(&dst_path);
+                            if dst_hydrated {
+                                let src_hash = match bd_hash::hash_file(&src_path) {
+                                    Ok(hash) => hash,
+                                    Err(e) => {
+                                        let msg = format!("hash failed: {e}");
+                                        eprintln!("BetterDrive migration: failed to hash {}: {e}", src_path.display());
+                                        failed.push((src_path, msg));
+                                        continue;
+                                    }
+                                };
+                                let dst_hash = match bd_hash::hash_file(&dst_path) {
+                                    Ok(hash) => hash,
+                                    Err(e) => {
+                                        let msg = format!("hash failed: {e}");
+                                        eprintln!("BetterDrive migration: failed to hash {}: {e}", dst_path.display());
+                                        failed.push((dst_path, msg));
+                                        continue;
+                                    }
+                                };
+                                src_hash != dst_hash
+                            } else {
+                                true
+                            }
+                        }
+                    }
                 }
             }
         };
@@ -1481,15 +1589,77 @@ fn copy_unsynced_files(
             continue;
         }
         if let Some(parent) = dst_path.parent() {
-            if std::fs::create_dir_all(parent).is_err() {
+            if let Err(e) = std::fs::create_dir_all(parent) {
+                let msg = format!("create_dir_all failed: {e}");
+                eprintln!(
+                    "BetterDrive migration: failed to create directory {}: {e}",
+                    parent.display()
+                );
+                failed.push((src_path, msg));
                 continue;
             }
         }
-        if std::fs::copy(&src_path, &dst_path).is_ok() {
-            copied += 1;
+        match std::fs::copy(&src_path, &dst_path) {
+            Ok(_) => copied += 1,
+            Err(e) => {
+                let msg = format!("copy failed: {e}");
+                eprintln!(
+                    "BetterDrive migration: failed to copy {} -> {}: {e}",
+                    src_path.display(),
+                    dst_path.display()
+                );
+                failed.push((src_path, msg));
+            }
         }
     }
-    copied
+    (copied, failed)
+}
+
+/// Redirects a single Known Folder and persists the updated undo records.
+/// If persisting fails, reverts the Known Folder path and restores `records`
+/// so no un-revertable migration is left behind.
+fn apply_and_persist_migration(
+    records: &mut Vec<MigratedRecord>,
+    pf: &ProfileFolder,
+    destination: &Path,
+    mut set_path: impl FnMut(&Path) -> Result<(), String>,
+    mut persist: impl FnMut(&[MigratedRecord]) -> Result<(), String>,
+) -> Result<(), String> {
+    set_path(destination)?;
+
+    let previous_records = records.clone();
+    // Record undo entry (preserve original `previous` if re-migrated).
+    if let Some(existing) = records.iter_mut().find(|r| r.id.eq_ignore_ascii_case(&pf.id)) {
+        existing.current = destination.to_path_buf();
+    } else {
+        records.push(MigratedRecord {
+            id: pf.id.clone(),
+            previous: pf.current.clone(),
+            current: destination.to_path_buf(),
+        });
+    }
+    if let Err(err) = persist(records) {
+        tracing::warn!(
+            folder = %pf.id,
+            from = %pf.current.display(),
+            to = %destination.display(),
+            error = %err,
+            "failed to persist migrated Known Folder record; reverting folder path"
+        );
+        if let Err(revert_err) = set_path(&pf.current) {
+            tracing::error!(
+                folder = %pf.id,
+                from = %pf.current.display(),
+                to = %destination.display(),
+                save_error = %err,
+                revert_error = %revert_err,
+                "failed to revert Known Folder path after persistence error"
+            );
+        }
+        *records = previous_records;
+        return Err(err);
+    }
+    Ok(())
 }
 
 /// Redirects Windows profile folders currently inside OneDrive into `target_root`
@@ -1546,30 +1716,40 @@ pub fn migrate_profile_folders(
             .as_ref()
             .zip(root_id.as_deref())
             .and_then(|(b, root)| bridge_resolve_folder(b, root, &pf.relative));
-        report.copied_files += copy_unsynced_files(
+        let (copied, failed) = copy_unsynced_files(
             &pf.current,
             &destination,
             bridge.as_ref(),
             remote_dir_id.as_deref(),
             0,
         );
-
-        if let Err(e) = set_known_folder_path(&kf.guid, &destination) {
-            report.skipped.push((pf.id.clone(), e));
+        report.copied_files += copied;
+        if !failed.is_empty() {
+            let count = failed.len();
+            eprintln!(
+                "BetterDrive migration: skipping Known Folder redirection for {} because {} file(s) failed to copy",
+                pf.id, count
+            );
+            report.failed_files.extend(failed);
+            let reason = if count == 1 {
+                rust_i18n::t!("error.migration_copy_failed_one").into_owned()
+            } else {
+                rust_i18n::t!("error.migration_copy_failed_many", count = count).into_owned()
+            };
+            report.skipped.push((pf.id.clone(), reason));
             continue;
         }
 
-        // Record undo entry (preserve original `previous` if re-migrated).
-        if let Some(existing) = records.iter_mut().find(|r| r.id.eq_ignore_ascii_case(&pf.id)) {
-            existing.current = destination.clone();
-        } else {
-            records.push(MigratedRecord {
-                id: pf.id.clone(),
-                previous: pf.current.clone(),
-                current: destination.clone(),
-            });
+        if let Err(e) = apply_and_persist_migration(
+            &mut records,
+            pf,
+            &destination,
+            |path| set_known_folder_path(&kf.guid, path),
+            |recs| save_migrated(data_dir, recs),
+        ) {
+            report.skipped.push((pf.id.clone(), e));
+            continue;
         }
-        let _ = save_migrated(data_dir, &records);
         notify_folder_changed(&pf.current, &destination);
         report.migrated.push(pf.id.clone());
     }
@@ -1681,5 +1861,254 @@ mod tests {
         assert_eq!(select_folders_to_migrate(&folders, Some("EBALL@acme.com")).len(), 2);
         // Alias mismatch with single owner still succeeds:
         assert_eq!(select_folders_to_migrate(&folders, Some("eric.ball@acme.com")).len(), 2);
+    }
+
+    fn unique_temp_dir(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "bd-migration-test-{label}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        dir
+    }
+
+    #[test]
+    fn copy_unsynced_files_records_hash_error() {
+        use std::os::windows::fs::OpenOptionsExt as _;
+
+        let root = unique_temp_dir("hash-err");
+        let src = root.join("src");
+        let dst = root.join("dst");
+        std::fs::create_dir_all(&src).unwrap();
+        let src_file = src.join("locked.txt");
+        std::fs::write(&src_file, b"hello").unwrap();
+
+        // Hold an exclusive lock so bd_hash::hash_file fails with a sharing violation.
+        let _lock = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(&src_file)
+            .unwrap();
+
+        let (copied, failed) = copy_unsynced_files_with(&src, &dst, true, Some("root"), 0, &|_, name| {
+            (name == "locked.txt").then(|| RemoteItem {
+                id: "item-1".into(),
+                is_folder: false,
+                size: 5,
+                content_version: Some("different-hash".into()),
+                modified: None,
+            })
+        });
+
+        assert_eq!(copied, 0);
+        assert_eq!(failed.len(), 1);
+        assert_eq!(failed[0].0, src_file);
+        assert!(!dst.join("locked.txt").exists());
+        drop(_lock);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn copy_unsynced_files_records_copy_and_read_dir_failures() {
+        let root = unique_temp_dir("copy-err");
+        let missing_src = root.join("does-not-exist");
+        let dst = root.join("dst");
+
+        let (copied_missing, failed_missing) =
+            copy_unsynced_files_with(&missing_src, &dst, false, None, 0, &|_, _| None);
+        assert_eq!(copied_missing, 0);
+        assert_eq!(failed_missing.len(), 1);
+        assert_eq!(failed_missing[0].0, missing_src);
+
+        let src = root.join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        let src_file = src.join("blocked.txt");
+        std::fs::write(&src_file, b"local data").unwrap();
+        // Create a directory at dst_path so std::fs::copy fails.
+        std::fs::create_dir_all(dst.join("blocked.txt")).unwrap();
+
+        let (copied, failed) = copy_unsynced_files_with(&src, &dst, false, None, 0, &|_, _| None);
+        assert_eq!(copied, 0);
+        assert_eq!(failed.len(), 1);
+        assert_eq!(failed[0].0, src_file);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn copy_unsynced_files_detects_same_size_newer_edit_without_content_version() {
+        let root = unique_temp_dir("no-content-version");
+        let src = root.join("src");
+        let dst = root.join("dst");
+        std::fs::create_dir_all(&src).unwrap();
+
+        let src_file = src.join("note.txt");
+        std::fs::write(&src_file, b"abcd").unwrap();
+        let remote_mtime = std::time::SystemTime::now() - Duration::from_secs(120);
+
+        let (copied, failed) = copy_unsynced_files_with(&src, &dst, true, Some("root"), 0, &|_, name| {
+            (name == "note.txt").then(|| RemoteItem {
+                id: "item-1".into(),
+                is_folder: false,
+                size: 4,
+                content_version: None,
+                modified: Some(remote_mtime),
+            })
+        });
+
+        assert_eq!(copied, 1);
+        assert!(failed.is_empty());
+        assert_eq!(std::fs::read(dst.join("note.txt")).unwrap(), b"abcd");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn copy_unsynced_files_detects_same_size_newer_edit_without_bridge() {
+        let root = unique_temp_dir("no-bridge");
+        let src = root.join("src");
+        let dst = root.join("dst");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::create_dir_all(&dst).unwrap();
+
+        let old_time = std::time::SystemTime::now() - Duration::from_secs(120);
+        let new_time = std::time::SystemTime::now();
+
+        // Same size, newer, different content -> should copy.
+        let edited_src = src.join("edited.txt");
+        let edited_dst = dst.join("edited.txt");
+        std::fs::write(&edited_src, b"new!").unwrap();
+        std::fs::write(&edited_dst, b"old!").unwrap();
+        std::fs::File::options().write(true).open(&edited_dst).unwrap().set_modified(old_time).unwrap();
+        std::fs::File::options().write(true).open(&edited_src).unwrap().set_modified(new_time).unwrap();
+
+        // Same size, newer, identical content -> hash matches, should NOT copy.
+        let same_src = src.join("same.txt");
+        let same_dst = dst.join("same.txt");
+        std::fs::write(&same_src, b"same").unwrap();
+        std::fs::write(&same_dst, b"same").unwrap();
+        std::fs::File::options().write(true).open(&same_dst).unwrap().set_modified(old_time).unwrap();
+        std::fs::File::options().write(true).open(&same_src).unwrap().set_modified(new_time).unwrap();
+
+        let (copied, failed) = copy_unsynced_files_with(&src, &dst, false, None, 0, &|_, _| None);
+
+        assert_eq!(copied, 1);
+        assert!(failed.is_empty());
+        assert_eq!(std::fs::read(&edited_dst).unwrap(), b"new!");
+        assert_eq!(std::fs::read(&same_dst).unwrap(), b"same");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn save_migrated_failure_reverts_known_folder_and_restores_records() {
+        let pf = ProfileFolder {
+            id: "Desktop".into(),
+            relative: PathBuf::from("Desktop"),
+            current: PathBuf::from(r"C:\Users\alice\OneDrive\Desktop"),
+            account: Some("alice@acme.com".into()),
+        };
+        let destination = PathBuf::from(r"C:\Users\alice\BetterDrive\Desktop");
+        let existing_doc = MigratedRecord {
+            id: "Documents".into(),
+            previous: PathBuf::from(r"C:\Users\alice\OneDrive\Documents"),
+            current: PathBuf::from(r"C:\Users\alice\BetterDrive\Documents"),
+        };
+        let mut records = vec![existing_doc.clone()];
+        let mut set_calls = Vec::new();
+
+        let err = apply_and_persist_migration(
+            &mut records,
+            &pf,
+            &destination,
+            |path| {
+                set_calls.push(path.to_path_buf());
+                Ok(())
+            },
+            |_| Err("disk full".into()),
+        )
+        .unwrap_err();
+
+        assert_eq!(err, "disk full");
+        assert_eq!(set_calls, vec![destination.clone(), pf.current.clone()]);
+        assert_eq!(records, vec![existing_doc]);
+    }
+
+    #[test]
+    fn save_migrated_failure_on_remigration_restores_previous_record_and_handles_revert_error() {
+        let pf = ProfileFolder {
+            id: "Desktop".into(),
+            relative: PathBuf::from("Desktop"),
+            current: PathBuf::from(r"C:\Users\alice\OneDrive\Desktop"),
+            account: None,
+        };
+        let original = MigratedRecord {
+            id: "Desktop".into(),
+            previous: PathBuf::from(r"C:\Users\alice\Desktop"),
+            current: PathBuf::from(r"C:\Users\alice\OneDrive\Desktop"),
+        };
+        let destination = PathBuf::from(r"C:\Users\alice\BetterDrive\Desktop");
+        let mut records = vec![original.clone()];
+        let mut set_calls = Vec::new();
+
+        let err = apply_and_persist_migration(
+            &mut records,
+            &pf,
+            &destination,
+            |path| {
+                set_calls.push(path.to_path_buf());
+                if path == pf.current {
+                    Err("access denied on revert".into())
+                } else {
+                    Ok(())
+                }
+            },
+            |_| Err("permission denied".into()),
+        )
+        .unwrap_err();
+
+        assert_eq!(err, "permission denied");
+        assert_eq!(set_calls, vec![destination, pf.current]);
+        assert_eq!(records, vec![original]);
+    }
+
+    #[test]
+    fn real_save_migrated_failure_triggers_rollback() {
+        let data_dir = std::env::temp_dir().join(format!(
+            "bd-app-migrated-rollback-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&data_dir);
+        let blocking_dir = migrated_path(&data_dir);
+        std::fs::create_dir_all(&blocking_dir).unwrap();
+
+        let pf = ProfileFolder {
+            id: "Pictures".into(),
+            relative: PathBuf::from("Pictures"),
+            current: PathBuf::from(r"C:\Users\alice\OneDrive\Pictures"),
+            account: None,
+        };
+        let destination = PathBuf::from(r"C:\Users\alice\BetterDrive\Pictures");
+        let mut records = Vec::new();
+        let mut set_calls = Vec::new();
+
+        let res = apply_and_persist_migration(
+            &mut records,
+            &pf,
+            &destination,
+            |path| {
+                set_calls.push(path.to_path_buf());
+                Ok(())
+            },
+            |recs| save_migrated(&data_dir, recs),
+        );
+
+        assert!(res.is_err());
+        assert_eq!(set_calls, vec![destination, pf.current]);
+        assert!(records.is_empty());
+
+        let _ = std::fs::remove_dir_all(&data_dir);
     }
 }
