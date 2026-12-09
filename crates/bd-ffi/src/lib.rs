@@ -302,10 +302,13 @@ enum Request {
     SetPrefs {
         prefs: prefs::Prefs,
     },
-    /// Address of an item on the OneDrive website, by its path.
+    /// Address of an item on the OneDrive website, by its path or remote id.
     #[serde(rename = "web_url")]
     WebUrl {
-        path: String,
+        #[serde(default)]
+        path: Option<String>,
+        #[serde(default)]
+        id: Option<String>,
     },
     /// Native OneDrive / SharePoint action URLs (viewOnline, share, manageAccess, versionHistory),
     /// looked up by relative `path` or remote `id`.
@@ -579,8 +582,12 @@ impl Bridge {
                 return Ok(json!({ "reading": reading, "total": total }));
             }
             Request::LatestRelease { repo } => return self.latest_release(&repo),
-            Request::WebUrl { path } => {
-                let id = self.locate(&path)?;
+            Request::WebUrl { path, id } => {
+                let id = match (id.filter(|s| !s.is_empty()), path) {
+                    (Some(id), _) => id,
+                    (None, Some(path)) => self.locate(&path)?,
+                    (None, None) => return Err(Failure::new("bad_request", "missing path or id")),
+                };
                 let graph = self.graph()?;
                 let url = self
                     .runtime
@@ -2261,6 +2268,14 @@ mod tests {
         assert_eq!(
             ask(&b, json!({"op": "web_url", "path": "Docs"}))["code"],
             "not_signed_in"
+        );
+        assert_eq!(
+            ask(&b, json!({"op": "web_url", "id": "D"}))["code"],
+            "not_signed_in"
+        );
+        assert_eq!(
+            ask(&b, json!({"op": "web_url"}))["code"],
+            "bad_request"
         );
 
         // Marking an item/folder read-only (as learned from Graph 403) updates capabilities

@@ -86,7 +86,8 @@ final class HostServices: NSObject, UNUserNotificationCenterDelegate {
     private var knownDomainsLoaded = false
     private var checkingDomains = false
     private var reimportRequested: Set<String> = []
-    private static let domainReimportVersion = 1
+    private static let domainReimportVersion = 2
+    private var urlHandlerInstalled = false
     /// Preserves any menu summary/alert set before `ready()` builds the status item.
     private var currentSummary = "BetterDrive"
     private var currentAlert = false
@@ -542,6 +543,7 @@ final class HostServices: NSObject, UNUserNotificationCenterDelegate {
             // The resident parent already owns NSStatusItem, Sparkle, and notification delegation.
             return
         }
+        installURLHandler()
         if statusItem != nil {
             return
         }
@@ -703,6 +705,49 @@ final class HostServices: NSObject, UNUserNotificationCenterDelegate {
         return prop.typeCodeValue == keyAELaunchedAsLogInItem
     }
 
+    // MARK: SharePoint odopen:// Sync links
+
+    /// Registers an Apple Event handler (`kInternetEventClass`, `kAEGetURL`) so both
+    /// cold-start and warm-start `odopen://` link launches are captured reliably.
+    func installURLHandler() {
+        onMain {
+            guard !self.urlHandlerInstalled else { return }
+            self.urlHandlerInstalled = true
+            NSAppleEventManager.shared().setEventHandler(
+                self,
+                andSelector: #selector(self.handleGetURLEvent(_:withReplyEvent:)),
+                forEventClass: AEEventClass(kInternetEventClass),
+                andEventID: AEEventID(kAEGetURL)
+            )
+        }
+    }
+
+    @objc private func handleGetURLEvent(
+        _ event: NSAppleEventDescriptor,
+        withReplyEvent replyEvent: NSAppleEventDescriptor
+    ) {
+        guard let urlString = event.paramDescriptor(forKeyword: AEKeyword(keyDirectObject))?.stringValue else {
+            return
+        }
+        handleIncomingURL(urlString)
+    }
+
+    /// Forwards an incoming URL to Rust (`bd_app_open_link`) for validation and persistence,
+    /// then brings up the UI window when accepted.
+    func handleIncomingURL(_ urlString: String) {
+        let accepted = urlString.withCString { bd_app_open_link($0) }
+        if accepted != 0 && !isUIChild {
+            openUIWindow()
+        }
+    }
+
+    /// Registers BetterDrive as the default macOS handler for `odopen://` SharePoint Sync links
+    /// without prompting for administrator credentials.
+    func takeSyncLinks() {
+        let appURL = Bundle.main.bundleURL
+        NSWorkspace.shared.setDefaultApplication(at: appURL, toOpenURLsWithScheme: "odopen") { _ in }
+    }
+
     // MARK: UNUserNotificationCenterDelegate
 
     func userNotificationCenter(
@@ -845,8 +890,40 @@ final class HostServices: NSObject, UNUserNotificationCenterDelegate {
     }
 
     /// Resolves a relative OneDrive path inside the domain's security-scoped root URL
-    /// and opens or reveals it in Finder.
-    func openOrRevealItem(domainID: String, relativePath: String, reveal: Bool) -> Bool {
+    /// and opens or reveals it in Finder. When `!reveal` and `officeURI` is provided,
+    /// launches desktop Microsoft Office with AutoSave via the Office URI scheme,
+    /// falling back to `webURL` (when Office is not installed) or the local file.
+    func openOrRevealItem(
+        domainID: String,
+        relativePath: String,
+        reveal: Bool,
+        officeURI: String? = nil,
+        webURL: String? = nil
+    ) -> Bool {
+        if !reveal, let officeURI, let officeURL = OfficeURI.url(from: officeURI) {
+            let fallbackWebURL: URL? = webURL.flatMap { raw in
+                raw.hasPrefix("https://") ? URL(string: raw) : nil
+            }
+            onMain {
+                if NSWorkspace.shared.urlForApplication(toOpen: officeURL) != nil {
+                    NSWorkspace.shared.open(officeURL, configuration: NSWorkspace.OpenConfiguration()) { _, error in
+                        guard error != nil else { return }
+                        if let fallbackWebURL {
+                            DispatchQueue.main.async {
+                                NSWorkspace.shared.open(fallbackWebURL)
+                            }
+                        } else {
+                            _ = self.openOrRevealItem(domainID: domainID, relativePath: relativePath, reveal: false)
+                        }
+                    }
+                } else if let fallbackWebURL {
+                    NSWorkspace.shared.open(fallbackWebURL)
+                } else {
+                    _ = self.openOrRevealItem(domainID: domainID, relativePath: relativePath, reveal: false)
+                }
+            }
+            return true
+        }
         let dom = resolvedDomain(for: domainID)
         guard let manager = NSFileProviderManager(for: dom) else { return false }
         let parts = relativePath.split(separator: "/").map(String.init).filter { !$0.isEmpty && $0 != "." && $0 != ".." }
@@ -1310,6 +1387,11 @@ func bd_host_onedrive(_ action: Int32) -> Int32 {
     }
 }
 
+@_cdecl("bd_host_take_sync_links")
+func bd_host_take_sync_links() {
+    HostServices.shared.takeSyncLinks()
+}
+
 @_cdecl("bd_host_notify")
 func bd_host_notify(_ title: UnsafePointer<CChar>?, _ body: UnsafePointer<CChar>?) {
     guard let title, let body else { return }
@@ -1328,6 +1410,23 @@ func bd_host_open_item(_ domainID: UnsafePointer<CChar>?, _ relPath: UnsafePoint
         domainID: domainIDString(domainID),
         relativePath: String(cString: relPath),
         reveal: false
+    ) ? 1 : 0
+}
+
+@_cdecl("bd_host_open_office_item")
+func bd_host_open_office_item(
+    _ domainID: UnsafePointer<CChar>?,
+    _ relPath: UnsafePointer<CChar>?,
+    _ officeURI: UnsafePointer<CChar>?,
+    _ webURL: UnsafePointer<CChar>?
+) -> Int32 {
+    guard let relPath, let officeURI else { return 0 }
+    return HostServices.shared.openOrRevealItem(
+        domainID: domainIDString(domainID),
+        relativePath: String(cString: relPath),
+        reveal: false,
+        officeURI: String(cString: officeURI),
+        webURL: webURL.map { String(cString: $0) }
     ) ? 1 : 0
 }
 
