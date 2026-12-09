@@ -107,6 +107,7 @@ action:
   cancel: "Annuler"
   edit: "Modifier"
   done: "Terminé"
+  dismiss: "Fermer"
 reason:
   read_only: "le dossier est en lecture seule"
   out_of_scope: "hors du dossier ouvert en écriture"
@@ -259,6 +260,7 @@ exclude:
   detail: "Par exemple .tmp, *.db-wal ou Thumbs.db. Les fichiers portant ces noms restent sur cet ordinateur. Ce qui est déjà sur OneDrive reste affiché."
   placeholder: "Extension ou nom, par exemple .tmp"
   add: "Ajouter"
+  remove: "Retirer %{pattern}"
   summary_none: "Aucun"
   summary_one: "1 motif"
   summary_many: "%{count} motifs"

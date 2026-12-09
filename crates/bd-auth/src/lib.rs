@@ -1397,16 +1397,49 @@ fn callback_html(title: &str, message: &str, ok: bool) -> String {
          color:#fff;background:{accent}}}\
          h1{{margin:0 0 8px;font-size:19px;font-weight:600}}\
          .msg{{margin:0;font-size:14px;line-height:1.5;color:#4b5563}}\
-         </style></head><body><div class=\"card\">\
-         <div class=\"badge\">{symbol}</div>\
+         </style></head><body><main class=\"card\">\
+         <div class=\"badge\" aria-hidden=\"true\">{symbol}</div>\
          <h1>{title}</h1><p class=\"msg\">{message}</p>\
-         </div></body></html>"
+         </main></body></html>"
     )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn callback_html_uses_main_landmark_and_hides_decorative_badge() {
+        let ok_html = callback_html("Signed in", "You can close this tab.", true);
+        assert!(ok_html.contains("<main class=\"card\">"));
+        assert!(ok_html.contains("</main>"));
+        assert!(!ok_html.contains("<div class=\"card\">"));
+        assert!(ok_html.contains("<div class=\"badge\" aria-hidden=\"true\">&#10003;</div>"));
+
+        let err_html = callback_html("Sign-in failed", "Try again.", false);
+        assert!(err_html.contains("<main class=\"card\">"));
+        assert!(err_html.contains("</main>"));
+        assert!(!err_html.contains("<div class=\"card\">"));
+        assert!(err_html.contains("<div class=\"badge\" aria-hidden=\"true\">!</div>"));
+    }
+
+    #[test]
+    fn callback_html_escapes_title_and_message() {
+        let html = callback_html(
+            "Sign-in <script>&\"bad\"</script>",
+            "Error: <img src=\"x\" onerror=\"alert(1)\"> & details",
+            false,
+        );
+        assert!(html.contains("<title>Sign-in &lt;script&gt;&amp;&quot;bad&quot;&lt;/script&gt;</title>"));
+        assert!(html.contains("<h1>Sign-in &lt;script&gt;&amp;&quot;bad&quot;&lt;/script&gt;</h1>"));
+        assert!(
+            html.contains(
+                "<p class=\"msg\">Error: &lt;img src=&quot;x&quot; onerror=&quot;alert(1)&quot;&gt; &amp; details</p>"
+            )
+        );
+        assert!(!html.contains("<script>"));
+        assert!(!html.contains("<img"));
+    }
 
     #[test]
     fn default_scopes_avoid_admin_only_all_scopes() {

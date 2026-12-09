@@ -107,6 +107,7 @@ action:
   cancel: "Cancel"
   edit: "Edit"
   done: "Done"
+  dismiss: "Dismiss"
 reason:
   read_only: "folder is read-only"
   out_of_scope: "outside the folder open for writing"
@@ -259,6 +260,7 @@ exclude:
   detail: "For example .tmp, *.db-wal or Thumbs.db. Files with these names stay on this computer. What is already on OneDrive is still shown."
   placeholder: "Extension or name, for example .tmp"
   add: "Add"
+  remove: "Remove %{pattern}"
   summary_none: "None"
   summary_one: "1 pattern"
   summary_many: "%{count} patterns"
