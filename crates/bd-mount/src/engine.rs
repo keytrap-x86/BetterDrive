@@ -36,6 +36,76 @@ const PAGE: u32 = 500;
 const TICK: Duration = Duration::from_secs(2);
 /// OneDrive is asked for changes once in this many ticks (every 10 s).
 const POLL_EVERY: u32 = 5;
+/// Maximum incremental changes handled by targeted folder refresh before falling back to full walk.
+#[cfg(any(windows, test))]
+const MAX_INCREMENTAL_CHANGES: u32 = 256;
+
+#[cfg(any(windows, test))]
+#[derive(Debug, PartialEq, Eq)]
+enum RefreshPlan {
+    Full,
+    Incremental {
+        targets: Vec<(PathBuf, String)>,
+        anchor: i64,
+    },
+}
+
+#[cfg(any(windows, test))]
+fn rel_path_to_buf(rel: &str) -> PathBuf {
+    let mut buf = PathBuf::new();
+    for part in rel.split('/').filter(|p| !p.is_empty()) {
+        buf.push(part);
+    }
+    buf
+}
+
+#[cfg(any(windows, test))]
+fn plan_incremental_refresh(provider: &Provider, drive_id: i64, root_id: &str, from_anchor: i64) -> RefreshPlan {
+    let Ok(changes) = provider.changes_since(from_anchor, MAX_INCREMENTAL_CHANGES) else {
+        return RefreshPlan::Full;
+    };
+    if changes.more {
+        return RefreshPlan::Full;
+    }
+    let store = provider.store();
+    let mut targets: Vec<(PathBuf, String)> = Vec::new();
+    match store.root_changed_since(drive_id, from_anchor) {
+        Ok(true) => targets.push((PathBuf::new(), root_id.to_owned())),
+        Ok(false) => {}
+        Err(_) => return RefreshPlan::Full,
+    }
+    for item in changes.updated {
+        let Some(parent_id) = item.parent_id.as_deref() else {
+            return RefreshPlan::Full;
+        };
+        let Ok(Some(parent_rel)) = store.path_of(drive_id, parent_id) else {
+            return RefreshPlan::Full;
+        };
+        targets.push((rel_path_to_buf(&parent_rel), parent_id.to_owned()));
+        if item.is_folder {
+            let Ok(Some(folder_rel)) = store.path_of(drive_id, &item.id) else {
+                return RefreshPlan::Full;
+            };
+            targets.push((rel_path_to_buf(&folder_rel), item.id));
+        }
+    }
+    for deleted_id in changes.deleted {
+        let Ok(Some(row)) = store.remote_get(drive_id, &deleted_id) else {
+            return RefreshPlan::Full;
+        };
+        let Some(parent_id) = row.parent_id.as_deref() else {
+            return RefreshPlan::Full;
+        };
+        let Ok(Some(parent_rel)) = store.path_of(drive_id, parent_id) else {
+            return RefreshPlan::Full;
+        };
+        targets.push((rel_path_to_buf(&parent_rel), parent_id.to_owned()));
+    }
+    RefreshPlan::Incremental {
+        targets,
+        anchor: changes.anchor,
+    }
+}
 
 /// Where changes made in the folder may be sent to OneDrive.
 #[derive(Debug, Clone)]
@@ -898,11 +968,31 @@ async fn serve(
                 refresh = false;
                 continue;
             }
+            let plan = if !force_refresh && !stale && !skipped_due {
+                match (last_reconciled_anchor, current_anchor) {
+                    (Some(from_anchor), Some(cur)) if cur > from_anchor => drive
+                        .locked()
+                        .map(|provider| plan_incremental_refresh(&provider, drive_id, &drive.root_id, from_anchor))
+                        .unwrap_or(RefreshPlan::Full),
+                    _ => RefreshPlan::Full,
+                }
+            } else {
+                RefreshPlan::Full
+            };
             refresh = false;
             force_refresh = false;
             retry_skipped_at = None;
             // The refresh walks the folder: keep it off the async threads.
-            let refresh_result = tokio::task::block_in_place(|| mounted.refresh());
+            let (refresh_result, reconciled_anchor) = match plan {
+                RefreshPlan::Incremental { targets, anchor } => (
+                    tokio::task::block_in_place(|| mounted.refresh_folders(&targets)),
+                    Some(anchor),
+                ),
+                RefreshPlan::Full => (
+                    tokio::task::block_in_place(|| mounted.refresh()),
+                    current_anchor,
+                ),
+            };
             if let Ok(provider) = drive.locked() {
                 provider.store().shrink_memory();
             }
@@ -921,8 +1011,8 @@ async fn serve(
                     if done.skipped > 0 {
                         // Retry skipped (e.g. temporarily in-use) items in ~30 s.
                         retry_skipped_at = Some(tick + 15);
-                    } else if current_anchor.is_some() {
-                        last_reconciled_anchor = current_anchor;
+                    } else if reconciled_anchor.is_some() {
+                        last_reconciled_anchor = reconciled_anchor;
                     }
                     if done != Default::default() {
                         report(Event::Refreshed(done));
@@ -991,10 +1081,108 @@ pub fn unregister(data_dir: &Path) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+
+    use bd_model::{AccountKind, RemoteChange, RemoteItem};
+    use bd_provider::Provider;
+    use bd_store::Store;
+
+    use super::{plan_incremental_refresh, RefreshPlan, MAX_INCREMENTAL_CHANGES};
+
+    fn item(id: &str, parent: Option<&str>, name: &str, folder: bool) -> RemoteChange {
+        RemoteChange::Upsert(RemoteItem {
+            id: id.into(),
+            parent_id: parent.map(Into::into),
+            name: name.into(),
+            is_folder: folder,
+            size: if folder { 0 } else { 10 },
+            etag: None,
+            ctag: None,
+            quick_xor_hash: None,
+            modified: None,
+            package: false,
+            shared: false,
+            checked_out_by: None,
+        })
+    }
+
     #[test]
     fn graph_dates_become_unix_seconds() {
         assert_eq!(super::unix_seconds("2023-11-14T22:13:20Z"), Some(1_700_000_000));
         assert_eq!(super::unix_seconds("2023-11-14T22:13:20.123Z"), Some(1_700_000_000));
         assert_eq!(super::unix_seconds("yesterday"), None);
+    }
+
+    #[test]
+    fn plan_incremental_refresh_resolves_updates_deletes_and_cross_parent_moves() {
+        let mut store = Store::open_in_memory().unwrap();
+        let acc = store
+            .upsert_account(AccountKind::Personal, None, "a@example.com")
+            .unwrap();
+        let drive = store.upsert_drive(acc, "drive1").unwrap();
+        store
+            .apply_delta_page(
+                drive,
+                &[
+                    item("root", None, "root", true),
+                    item("dir_a", Some("root"), "DirA", true),
+                    item("dir_b", Some("root"), "DirB", true),
+                    item("f1", Some("dir_a"), "doc.txt", false),
+                    item("f2", Some("root"), "top.txt", false),
+                ],
+                None,
+                Some("d1"),
+            )
+            .unwrap();
+        let anchor1 = store.change_anchor(drive).unwrap();
+
+        // Cross-parent move f1 from dir_a -> dir_b, plus delete f2 from root.
+        store
+            .apply_delta_page(
+                drive,
+                &[
+                    item("f1", Some("dir_b"), "doc.txt", false),
+                    RemoteChange::Deleted { id: "f2".into() },
+                ],
+                None,
+                Some("d2"),
+            )
+            .unwrap();
+        let anchor2 = store.change_anchor(drive).unwrap();
+        let provider = Provider::new(store, drive);
+
+        match plan_incremental_refresh(&provider, drive, "root", anchor1) {
+            RefreshPlan::Incremental { targets, anchor } => {
+                assert_eq!(anchor, anchor2);
+                assert!(targets.contains(&(PathBuf::from("DirB"), "dir_b".into())));
+                assert!(targets.contains(&(PathBuf::from("DirA"), "dir_a".into())));
+                assert!(targets.contains(&(PathBuf::new(), "root".into())));
+            }
+            RefreshPlan::Full => panic!("expected incremental plan"),
+        }
+    }
+
+    #[test]
+    fn plan_incremental_refresh_falls_back_to_full_when_batch_exceeds_threshold() {
+        let mut store = Store::open_in_memory().unwrap();
+        let acc = store
+            .upsert_account(AccountKind::Personal, None, "a@example.com")
+            .unwrap();
+        let drive = store.upsert_drive(acc, "drive1").unwrap();
+        store
+            .apply_delta_page(drive, &[item("root", None, "root", true)], None, Some("d1"))
+            .unwrap();
+        let anchor1 = store.change_anchor(drive).unwrap();
+
+        let burst: Vec<RemoteChange> = (0..=MAX_INCREMENTAL_CHANGES)
+            .map(|i| item(&format!("f{i}"), Some("root"), &format!("file-{i}.txt"), false))
+            .collect();
+        store.apply_delta_page(drive, &burst, None, Some("d2")).unwrap();
+        let provider = Provider::new(store, drive);
+
+        assert_eq!(
+            plan_incremental_refresh(&provider, drive, "root", anchor1),
+            RefreshPlan::Full
+        );
     }
 }
