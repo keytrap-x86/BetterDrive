@@ -12,12 +12,16 @@ use gpui_kit::component::{
 };
 use gpui_kit::{
     canvas, div, point, prelude::FluentBuilder as _, px, AnyElement, App, Div, ElementId, FocusHandle,
-    FontWeight, Hsla, InteractiveElement as _, IntoElement, ParentElement as _, PathBuilder, SharedString,
+    FontWeight, Hsla, InteractiveElement as _, IntoElement, ParentElement as _, PathBuilder, SharedString, Stateful,
     StatefulInteractiveElement as _, Styled as _, Window,
 };
 
 use crate::motion;
 use crate::theme::Tokens;
+
+/// Minimum interactive pointer target size in logical pixels per WCAG 2.2 SC 2.5.8
+/// (Target Size (Minimum), Level AA).
+pub const MIN_POINTER_TARGET_PX: f32 = 24.0;
 
 /// Extension adding disabled-aware pointer cursor ergonomics to `gpui-component` buttons.
 pub trait ButtonCursorExt: Sized {
@@ -128,7 +132,7 @@ pub fn btn_danger(id: impl Into<ElementId>) -> Button {
         .cursor_pointer()
 }
 
-/// Comfortable square icon-only trigger (30px default; override with `.size(...)` for compact slots).
+/// Comfortable square icon-only trigger (30px default; use [`btn_icon_compact`] for compact 24px slots).
 /// Requires a localized `label` attached as a tooltip so every icon-only control has a visible label.
 pub fn btn_icon(id: impl Into<ElementId>, icon: IconName, label: impl Into<SharedString>) -> Button {
     Button::new(id)
@@ -138,6 +142,61 @@ pub fn btn_icon(id: impl Into<ElementId>, icon: IconName, label: impl Into<Share
         .icon(Icon::new(icon))
         .tooltip(label)
         .cursor_pointer()
+}
+
+/// Compact square icon-only trigger guaranteeing a minimum 24×24px WCAG 2.2 SC 2.5.8
+/// interactive hit area around a compact inner icon plate, with a required tooltip label.
+pub fn btn_icon_compact(id: impl Into<ElementId>, icon: IconName, label: impl Into<SharedString>) -> Button {
+    Button::new(id)
+        .ghost()
+        .xsmall()
+        .min_w(px(MIN_POINTER_TARGET_PX))
+        .min_h(px(MIN_POINTER_TARGET_PX))
+        .size(px(MIN_POINTER_TARGET_PX))
+        .rounded(px(6.))
+        .icon(Icon::new(icon))
+        .tooltip(label)
+        .cursor_pointer()
+}
+
+/// Compact interactive chip guaranteeing a minimum 24×24px WCAG 2.2 SC 2.5.8 hit target,
+/// with keyboard focus, Tab stop, Enter/Space activation, and focus-visible ring.
+#[allow(dead_code)]
+pub fn compact_chip<F>(
+    id: impl Into<ElementId>,
+    tokens: Tokens,
+    window: &mut Window,
+    cx: &mut App,
+    on_activate: F,
+) -> Stateful<Div>
+where
+    F: Fn(&mut Window, &mut App) + 'static,
+{
+    let el_id: ElementId = id.into();
+    let fh = focus_handle(el_id.clone(), window, cx);
+    let handler = std::rc::Rc::new(on_activate);
+    let key_handler = std::rc::Rc::clone(&handler);
+    h_flex()
+        .id(el_id)
+        .min_w(px(MIN_POINTER_TARGET_PX))
+        .min_h(px(MIN_POINTER_TARGET_PX))
+        .px_1p5()
+        .gap_1()
+        .items_center()
+        .justify_center()
+        .rounded(px(5.))
+        .border_1()
+        .border_color(gpui_kit::transparent_black())
+        .cursor_pointer()
+        .track_focus(&fh)
+        .tab_stop(true)
+        .focus_visible(|s| s.border_color(tokens.ring))
+        .on_click(move |_, window, cx| handler(window, cx))
+        .on_key_down(move |ev, window, cx| {
+            if matches!(ev.keystroke.key.as_str(), "enter" | "space") {
+                key_handler(window, cx);
+            }
+        })
 }
 
 /// Smooth animated toggle switch (160ms ease-out thumb glide + track color interpolation;
@@ -176,12 +235,13 @@ where
     let key_cb = std::rc::Rc::clone(&cb);
     div()
         .id(el_id)
-        .relative()
+        .flex()
         .flex_none()
-        .w(px(38.))
-        .h(px(22.))
+        .items_center()
+        .justify_center()
+        .min_w(px(38.))
+        .min_h(px(MIN_POINTER_TARGET_PX))
         .rounded_full()
-        .bg(track_bg)
         .border_1()
         .border_color(gpui_kit::transparent_black())
         .track_focus(&fh)
@@ -199,13 +259,22 @@ where
         .when(disabled, |el| el.cursor_default())
         .child(
             div()
-                .absolute()
-                .top(px(1.))
-                .left(px(thumb_x - 1.0))
-                .size(px(18.))
+                .relative()
+                .flex_none()
+                .w(px(38.))
+                .h(px(22.))
                 .rounded_full()
-                .bg(gpui_kit::white())
-                .shadow_xs(),
+                .bg(track_bg)
+                .child(
+                    div()
+                        .absolute()
+                        .top(px(2.))
+                        .left(px(thumb_x))
+                        .size(px(18.))
+                        .rounded_full()
+                        .bg(gpui_kit::white())
+                        .shadow_xs(),
+                ),
         )
 }
 
@@ -280,6 +349,7 @@ where
     )
     .size_full();
 
+    let has_label = label.is_some();
     let fh = focus_handle(el_id.clone(), window, cx);
     let cb = std::rc::Rc::new(on_toggle);
     let key_cb = std::rc::Rc::clone(&cb);
@@ -287,7 +357,9 @@ where
         .id(el_id)
         .gap_2()
         .items_center()
-        .min_w_0()
+        .min_w(px(MIN_POINTER_TARGET_PX))
+        .min_h(px(MIN_POINTER_TARGET_PX))
+        .when(!has_label, |el| el.justify_center())
         .rounded(px(6.))
         .p(px(2.))
         .border_1()
@@ -585,10 +657,13 @@ where
     let key_handler = std::rc::Rc::clone(&handler);
     h_flex()
         .id(el_id)
+        .min_w(px(MIN_POINTER_TARGET_PX))
+        .min_h(px(MIN_POINTER_TARGET_PX))
         .px_1p5()
         .py_0p5()
         .gap_1()
         .items_center()
+        .justify_center()
         .rounded(px(5.))
         .border_1()
         .border_color(gpui_kit::transparent_black())
@@ -891,4 +966,19 @@ pub fn empty_state(icon: IconName, title: SharedString, subtitle: SharedString, 
                         .child(div().text_xs().text_color(tokens.muted).child(subtitle)),
                 ),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::MIN_POINTER_TARGET_PX;
+
+    #[test]
+    fn min_pointer_target_meets_wcag_aa() {
+        const {
+            assert!(
+                MIN_POINTER_TARGET_PX >= 24.0,
+                "WCAG 2.2 SC 2.5.8 requires interactive pointer targets of at least 24×24px"
+            );
+        }
+    }
 }

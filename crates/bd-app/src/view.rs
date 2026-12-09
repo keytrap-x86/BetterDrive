@@ -32,11 +32,11 @@ use crate::state::{group_thousands, human_size, AppState, DiskUsage, DownloadChe
 use crate::telemetry::{format_net_rate, TelemetrySampler};
 use crate::theme::Tokens;
 use crate::ui::{
-    actions, alert_card, animated_checkbox, animated_switch, btn_danger, btn_ghost, btn_icon, btn_primary,
-    btn_primary_lg, btn_secondary, btn_secondary_lg, card, count_badge, detail, disclosure_header, divider,
-    divider_inset, empty_state, filter_toggle, focus_handle, heading, hero_card, icon_tile, row, sample_entrance,
-    section, segmented, severity_tag, state_detail, status_pill, telemetry_chip, tinted_row, ButtonCursorExt as _,
-    SemanticTone,
+    actions, alert_card, animated_checkbox, animated_switch, btn_danger, btn_ghost, btn_icon, btn_icon_compact,
+    btn_primary, btn_primary_lg, btn_secondary, btn_secondary_lg, card, count_badge, detail, disclosure_header,
+    divider, divider_inset, empty_state, filter_toggle, focus_handle, heading, hero_card, icon_tile, row,
+    sample_entrance, section, segmented, severity_tag, state_detail, status_pill, telemetry_chip, tinted_row,
+    ButtonCursorExt as _, SemanticTone,
 };
 
 /// Concise, localized recovery guidance shown inline beneath a write refusal.
@@ -1295,9 +1295,7 @@ impl MainView {
                                 .child(notice.text),
                         )
                         .child(
-                            btn_icon("dismiss-notice", IconName::Close, text(t!("action.dismiss")))
-                                .size(px(24.))
-                                .rounded(px(6.))
+                            btn_icon_compact("dismiss-notice", IconName::Close, text(t!("action.dismiss")))
                                 .on_click(cx.listener(|this, _, _, cx| this.clear_notices(cx))),
                         ),
                 )
@@ -3563,9 +3561,7 @@ impl MainView {
             )
             .when(can_add, |bar| {
                 bar.child(
-                    btn_icon("switcher-add-account", IconName::Plus, text(t!("accounts.add")))
-                        .size(px(24.))
-                        .rounded(px(6.))
+                    btn_icon_compact("switcher-add-account", IconName::Plus, text(t!("accounts.add")))
                         .on_click(cx.listener(|this, _, _, cx| {
                             let added = this.accounts.update(cx, |accounts, cx| accounts.add(cx));
                             if let Err(e) = added {
@@ -4181,9 +4177,7 @@ impl MainView {
                                         )
                                         .when(account_info.personal, |row| {
                                             row.child(
-                                                btn_icon("manage-storage", IconName::ExternalLink, text(t!("storage.manage")))
-                                                    .size(px(22.))
-                                                    .rounded(px(6.))
+                                                btn_icon_compact("manage-storage", IconName::ExternalLink, text(t!("storage.manage")))
                                                     .on_click(cx.listener(|this, _, _, cx| {
                                                         this.state.update(cx, |s, cx| s.manage_storage(cx))
                                                     })),
@@ -4299,13 +4293,11 @@ impl MainView {
                                                         .child(value_label),
                                                 )
                                                 .child(
-                                                    btn_icon(
+                                                    btn_icon_compact(
                                                         "refresh-disk-usage",
                                                         IconName::RefreshCw,
                                                         text(t!("storage.disk_refresh")),
                                                     )
-                                                    .size(px(22.))
-                                                    .rounded(px(6.))
                                                     .on_click(cx.listener(|this, _, _, cx| {
                                                         this.state.update(cx, |s, cx| s.refresh_disk_usage(cx));
                                                     })),
@@ -4387,13 +4379,11 @@ impl MainView {
                                                     .child(text(t!("ondemand.download_size_unknown"))),
                                             )
                                             .child(
-                                                btn_icon(
+                                                btn_icon_compact(
                                                     "refresh-disk-usage",
                                                     IconName::RefreshCw,
                                                     text(t!("storage.disk_refresh")),
                                                 )
-                                                .size(px(22.))
-                                                .rounded(px(6.))
                                                 .on_click(cx.listener(|this, _, _, cx| {
                                                     this.state.update(cx, |s, cx| s.refresh_disk_usage(cx));
                                                 })),
@@ -5235,8 +5225,9 @@ impl MainView {
                         .id(("exclusion", index))
                         .pl_2p5()
                         .pr_1()
-                        .py_0p5()
+                        .py(px(1.))
                         .gap_1()
+                        .items_center()
                         .rounded_full()
                         .bg(palette.surface_subtle)
                         .border_1()
@@ -5245,12 +5236,11 @@ impl MainView {
                         .font_family(mono_font.clone())
                         .child(SharedString::from(pattern.clone()))
                         .child(
-                            btn_icon(
+                            btn_icon_compact(
                                 ("remove-exclusion", index),
                                 IconName::Close,
                                 text(t!("exclude.remove", pattern = pattern.as_str())),
                             )
-                            .size(px(20.))
                             .rounded_full()
                             .on_click(cx.listener(move |this, _, _, cx| {
                                     this.state.update(cx, |s, cx| s.remove_exclusion(&removed, cx))
