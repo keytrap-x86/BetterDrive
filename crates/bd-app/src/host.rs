@@ -160,6 +160,19 @@ pub struct TakeoverSummary {
     pub unsynced_copied: u64,
 }
 
+/// One folder excluded via OneDrive's Selective Sync settings (e.g. from local `.ini` files).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SelectiveSyncExclusion {
+    /// OneDrive account email owning this exclusion, if known.
+    pub account_email: Option<String>,
+    /// Account kind (Personal vs Business), if known.
+    pub account_kind: Option<DetectedDriveKind>,
+    /// OneDrive item identifier if present in OneDrive's local settings.
+    pub item_id: Option<String>,
+    /// Folder name or relative path from the OneDrive root (using `/` separators).
+    pub relative_path: Option<String>,
+}
+
 /// The official OneDrive app as found on this computer.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct OneDriveFound {
@@ -185,6 +198,95 @@ pub struct OneDriveFound {
     pub download_limit_kbps: u64,
     pub upload_limit_kbps: u64,
     pub exclude: Vec<String>,
+    /// Folders left unselected in OneDrive's Selective Sync settings.
+    pub selective_sync_exclusions: Vec<SelectiveSyncExclusion>,
+}
+
+impl OneDriveFound {
+    /// Returns the selective sync folder exclusions that belong to the signed-in account.
+    ///
+    /// Matches by email (case-insensitive) and account kind so multi-account setups never
+    /// apply one account's exclusions to another. Unattributed exclusions (no email recorded)
+    /// are only included when they unambiguously match the signed-in account's kind.
+    pub fn selective_sync_exclusions_for(
+        &self,
+        account_email: Option<&str>,
+        is_personal: Option<bool>,
+    ) -> Vec<&SelectiveSyncExclusion> {
+        if self.selective_sync_exclusions.is_empty() {
+            return Vec::new();
+        }
+        let wanted_kind = is_personal.map(|p| {
+            if p {
+                DetectedDriveKind::Personal
+            } else {
+                DetectedDriveKind::Business
+            }
+        });
+        let kind_matches = |ex: &SelectiveSyncExclusion| match (ex.account_kind, wanted_kind) {
+            (Some(k), Some(w)) => k == w,
+            _ => true,
+        };
+        let email = account_email.map(str::trim).filter(|e| !e.is_empty());
+
+        if let Some(email) = email {
+            let exact: Vec<&SelectiveSyncExclusion> = self
+                .selective_sync_exclusions
+                .iter()
+                .filter(|ex| {
+                    kind_matches(ex)
+                        && ex
+                            .account_email
+                            .as_deref()
+                            .is_some_and(|owner| owner.eq_ignore_ascii_case(email))
+                })
+                .collect();
+            if !exact.is_empty() {
+                return exact;
+            }
+            // Fall back to unattributed (email-less) exclusions only if they match the
+            // wanted kind and no other account of that kind has a different email.
+            let has_other_owner = self.selective_sync_exclusions.iter().any(|ex| {
+                kind_matches(ex)
+                    && ex
+                        .account_email
+                        .as_deref()
+                        .is_some_and(|owner| !owner.eq_ignore_ascii_case(email))
+            }) || self.drives.iter().any(|d| {
+                wanted_kind.is_none_or(|w| d.kind == Some(w))
+                    && d.email
+                        .as_deref()
+                        .is_some_and(|owner| !owner.eq_ignore_ascii_case(email))
+            });
+            if has_other_owner {
+                return Vec::new();
+            }
+            return self
+                .selective_sync_exclusions
+                .iter()
+                .filter(|ex| ex.account_email.is_none() && kind_matches(ex))
+                .collect();
+        }
+
+        // No signed-in email yet: only return exclusions when they unambiguously belong
+        // to at most one account (filtered by kind if known).
+        let candidates: Vec<&SelectiveSyncExclusion> = self
+            .selective_sync_exclusions
+            .iter()
+            .filter(|ex| kind_matches(ex))
+            .collect();
+        let mut owners: Vec<&str> = candidates
+            .iter()
+            .filter_map(|ex| ex.account_email.as_deref())
+            .collect();
+        owners.sort_by_key(|o| o.to_ascii_lowercase());
+        owners.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
+        if owners.len() <= 1 {
+            candidates
+        } else {
+            Vec::new()
+        }
+    }
 }
 
 pub trait Host: Send + Sync + 'static {
