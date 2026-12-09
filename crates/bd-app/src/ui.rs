@@ -11,7 +11,7 @@ use gpui_kit::component::{
     h_flex, v_flex, Disableable as _, Icon, Sizable as _,
 };
 use gpui_kit::{
-    canvas, div, point, prelude::FluentBuilder as _, px, rgb, AnyElement, App, Div, ElementId, FocusHandle,
+    canvas, div, point, prelude::FluentBuilder as _, px, AnyElement, App, Div, ElementId, FocusHandle,
     FontWeight, Hsla, InteractiveElement as _, IntoElement, ParentElement as _, PathBuilder, SharedString,
     StatefulInteractiveElement as _, Styled as _, Window,
 };
@@ -160,11 +160,7 @@ where
         window,
         cx,
     );
-    let off_track: Hsla = if tokens.dark {
-        rgb(0x36334F).into()
-    } else {
-        rgb(0xCFCBE0).into()
-    };
+    let off_track = tokens.switch_off;
     let on_track = tokens.primary;
     let track_bg = Hsla {
         h: off_track.h + (on_track.h - off_track.h) * progress,

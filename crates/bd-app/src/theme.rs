@@ -58,6 +58,8 @@ pub struct Tokens {
     pub border_strong: Hsla,
     /// Quiet inner divider and segmented-track border.
     pub border_subtle: Hsla,
+    /// Off-state toggle switch track color (shared with `theme.switch`).
+    pub switch_off: Hsla,
     /// Primary text ink.
     pub fg: Hsla,
     /// Secondary text ink (WCAG AA >= 5:1 on both canvas and surface).
@@ -102,8 +104,9 @@ impl Tokens {
                 hover_subtle: rgb(0x2B2840).into(),
                 active_subtle: rgb(0x35314E).into(),
                 border: rgb(0x29263D).into(),
-                border_strong: rgb(0x3B3757).into(),
+                border_strong: rgb(0x726D91).into(),
                 border_subtle: rgb(0x211F33).into(),
+                switch_off: rgb(0x726D91).into(),
                 fg: rgb(0xF3F2FA).into(),
                 muted: rgb(0x9E99B8).into(),
                 icon: rgb(0x9892B3).into(),
@@ -130,8 +133,9 @@ impl Tokens {
                 hover_subtle: rgb(0xE6E3F3).into(),
                 active_subtle: rgb(0xDBD7EE).into(),
                 border: rgb(0xE3E0EE).into(),
-                border_strong: rgb(0xCEC9DF).into(),
+                border_strong: rgb(0x857F9E).into(),
                 border_subtle: rgb(0xECE9F5).into(),
+                switch_off: rgb(0x857F9E).into(),
                 fg: rgb(0x141223).into(),
                 muted: rgb(0x5E5A75).into(),
                 icon: rgb(0x696482).into(),
@@ -141,7 +145,7 @@ impl Tokens {
                 active_text: rgb(0x4338CA).into(),
                 ring: rgb(0x6366F1).into(),
                 orchid: rgb(0xD946B2).into(),
-                apricot: rgb(0xEA7A2E).into(),
+                apricot: rgb(0xC65910).into(),
                 success: rgb(0x15803D).into(),
                 warning: rgb(0xC2610C).into(),
                 danger: rgb(0xDC2626).into(),
@@ -236,7 +240,7 @@ pub fn apply_theme(cx: &mut App) {
         theme.button_danger_foreground = gpui_kit::white();
 
         // Controls: switches, progress bars, scrollbars, and links.
-        theme.switch = if dark { rgb(0x36334F).into() } else { rgb(0xCFCBE0).into() };
+        theme.switch = t.switch_off;
         theme.progress_bar = t.primary;
         theme.scrollbar_thumb = if dark {
             Hsla::from(rgb(0x6B668A)).opacity(0.55)
@@ -289,5 +293,81 @@ mod tests {
     fn bundled_font_names_are_non_generic() {
         assert_eq!(FONT_SANS, "IBM Plex Sans");
         assert_eq!(FONT_MONO, "IBM Plex Mono");
+    }
+
+    fn composite_over(fg: Hsla, bg: Hsla) -> (f64, f64, f64) {
+        let f = fg.to_rgb();
+        let b = bg.to_rgb();
+        let a = f64::from(f.a);
+        (
+            f64::from(f.r) * a + f64::from(b.r) * (1.0 - a),
+            f64::from(f.g) * a + f64::from(b.g) * (1.0 - a),
+            f64::from(f.b) * a + f64::from(b.b) * (1.0 - a),
+        )
+    }
+
+    fn linearize_srgb(channel: f64) -> f64 {
+        if channel <= 0.04045 {
+            channel / 12.92
+        } else {
+            ((channel + 0.055) / 1.055).powf(2.4)
+        }
+    }
+
+    fn relative_luminance((r, g, b): (f64, f64, f64)) -> f64 {
+        0.2126 * linearize_srgb(r) + 0.7152 * linearize_srgb(g) + 0.0722 * linearize_srgb(b)
+    }
+
+    fn contrast_ratio(fg: Hsla, bg: Hsla) -> f64 {
+        let l1 = relative_luminance(composite_over(fg, bg));
+        let l2 = relative_luminance(composite_over(bg, bg));
+        let (lighter, darker) = if l1 >= l2 { (l1, l2) } else { (l2, l1) };
+        (lighter + 0.05) / (darker + 0.05)
+    }
+
+    #[test]
+    fn non_text_control_and_sparkline_tokens_meet_wcag_aa_contrast() {
+        const MIN_NON_TEXT_CONTRAST: f64 = 3.0;
+        let thumb: Hsla = gpui_kit::white();
+
+        for dark in [false, true] {
+            let t = Tokens::for_mode(dark);
+            let mode = if dark { "dark" } else { "light" };
+
+            for (bg_name, bg) in [
+                ("surface", t.surface),
+                ("canvas", t.canvas),
+                ("surface_subtle", t.surface_subtle),
+            ] {
+                let border_cr = contrast_ratio(t.border_strong, bg);
+                assert!(
+                    border_cr >= MIN_NON_TEXT_CONTRAST,
+                    "{mode} border_strong on {bg_name} contrast {border_cr:.2}:1 < {MIN_NON_TEXT_CONTRAST:.1}:1"
+                );
+
+                let switch_cr = contrast_ratio(t.switch_off, bg);
+                assert!(
+                    switch_cr >= MIN_NON_TEXT_CONTRAST,
+                    "{mode} switch_off on {bg_name} contrast {switch_cr:.2}:1 < {MIN_NON_TEXT_CONTRAST:.1}:1"
+                );
+            }
+
+            let thumb_cr = contrast_ratio(thumb, t.switch_off);
+            assert!(
+                thumb_cr >= MIN_NON_TEXT_CONTRAST,
+                "{mode} white switch thumb on switch_off contrast {thumb_cr:.2}:1 < {MIN_NON_TEXT_CONTRAST:.1}:1"
+            );
+
+            for (label, fg) in [
+                ("apricot 100%", t.apricot),
+                ("apricot 90%", t.apricot.opacity(0.90)),
+            ] {
+                let sparkline_cr = contrast_ratio(fg, t.sidebar);
+                assert!(
+                    sparkline_cr >= MIN_NON_TEXT_CONTRAST,
+                    "{mode} {label} on sidebar contrast {sparkline_cr:.2}:1 < {MIN_NON_TEXT_CONTRAST:.1}:1"
+                );
+            }
+        }
     }
 }
