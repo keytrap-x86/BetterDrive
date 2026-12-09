@@ -486,8 +486,51 @@ where
         .child(label)
 }
 
+/// Semantic tone pairing an accent fill with WCAG AA-compliant ink and badge colors.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SemanticTone {
+    Info,
+    Success,
+    Warning,
+    Danger,
+}
+
+impl SemanticTone {
+    /// Accent color for leading dots, borders, and 14% tint backgrounds.
+    pub fn accent(self, tokens: Tokens) -> Hsla {
+        match self {
+            Self::Info => tokens.primary,
+            Self::Success => tokens.success,
+            Self::Warning => tokens.warning,
+            Self::Danger => tokens.danger,
+        }
+    }
+
+    /// High-contrast foreground ink for text rendered over a 14% accent tint.
+    pub fn ink(self, tokens: Tokens) -> Hsla {
+        match self {
+            Self::Info => tokens.active_text,
+            Self::Success => tokens.success_text,
+            Self::Warning => tokens.warning_text,
+            Self::Danger => tokens.danger_text,
+        }
+    }
+
+    /// Solid badge `(background, foreground)` pair meeting WCAG AA >= 4.5:1.
+    pub fn badge_colors(self, tokens: Tokens) -> (Hsla, Hsla) {
+        let on_accent = if tokens.dark { tokens.canvas } else { gpui_kit::white() };
+        match self {
+            Self::Info => (tokens.primary, on_accent),
+            Self::Success => (tokens.success, on_accent),
+            Self::Warning => (tokens.badge_warning, tokens.on_warning),
+            Self::Danger => (tokens.badge_danger, tokens.on_danger),
+        }
+    }
+}
+
 /// Compact status pill with a leading dot (e.g. Live / Paused badge in Logs).
-pub fn status_pill(dot_color: Hsla, label: SharedString) -> Div {
+pub fn status_pill(tone: SemanticTone, label: SharedString, tokens: Tokens) -> Div {
+    let dot_color = tone.accent(tokens);
     h_flex()
         .h(px(28.))
         .gap_1p5()
@@ -500,9 +543,49 @@ pub fn status_pill(dot_color: Hsla, label: SharedString) -> Div {
             div()
                 .text_xs()
                 .font_weight(FontWeight::MEDIUM)
-                .text_color(dot_color)
+                .text_color(tone.ink(tokens))
                 .child(label),
         )
+}
+
+/// Solid numeric count badge (e.g. sidebar refusal or error counts), clamped at `99+`.
+pub fn count_badge(count: usize, tone: SemanticTone, tokens: Tokens) -> Div {
+    let label = if count > 99 {
+        SharedString::from("99+")
+    } else {
+        SharedString::from(count.to_string())
+    };
+    let (bg, fg) = tone.badge_colors(tokens);
+    div()
+        .min_w(px(18.))
+        .h(px(18.))
+        .px_1p5()
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .rounded_full()
+        .bg(bg)
+        .text_size(px(11.))
+        .line_height(px(11.))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(fg)
+        .child(label)
+}
+
+/// Monospace severity tag rendered on a 14% semantic tint (e.g. `INFO`, `WARN`, `ERR` in Logs).
+pub fn severity_tag(label: impl Into<SharedString>, tone: SemanticTone, tokens: Tokens) -> Div {
+    div()
+        .px_1p5()
+        .py_0p5()
+        .rounded(px(4.))
+        .bg(tone.accent(tokens).opacity(0.14))
+        .text_xs()
+        .font_family(Tokens::mono_font())
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(tone.ink(tokens))
+        .flex_none()
+        .child(label.into())
 }
 
 /// Elevated surface container for grouped rows, lists, or summaries.
