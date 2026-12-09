@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 
 use bd_model::{extract_etag_guid, ItemPermissions, RemoteItem};
-use rusqlite::{params, OptionalExtension, Row};
+use rusqlite::{params, Connection, OptionalExtension, Row};
 
 use crate::{Result, Store};
 
@@ -186,6 +186,62 @@ const TOMBSTONE_MARK: &str = "/remplacé/";
 pub fn clean_name(name: &str) -> &str {
     name.split('/').next().unwrap_or(name)
 }
+
+/// Resolves the inherited permissions from a live parent folder (stripping
+/// `CHECKED_OUT_OTHER`, bit 8), falling back to `default_perms` when `parent_id`
+/// is `None` or no live parent row exists.
+pub(crate) fn resolve_parent_perms(
+    conn: &Connection,
+    drive_id: i64,
+    parent_id: Option<&str>,
+    default_perms: ItemPermissions,
+) -> Result<ItemPermissions> {
+    let Some(parent_id) = parent_id else {
+        return Ok(default_perms);
+    };
+    let bits: Option<i64> = conn
+        .prepare_cached(
+            "SELECT perms & ~8 FROM items WHERE drive_id = ?1 AND remote_id = ?2 AND remote_deleted = 0",
+        )?
+        .query_row(params![drive_id, parent_id], |r| r.get(0))
+        .optional()?;
+    Ok(match bits {
+        Some(b) => ItemPermissions::from_bits(u8::try_from(b).unwrap_or(default_perms.bits())),
+        None => default_perms,
+    })
+}
+
+pub(crate) const REMOTE_PUT_SQL: &str =
+    "INSERT INTO items (drive_id, remote_id, remote_parent_id, name, is_folder, remote_size,
+                        remote_etag, remote_ctag, remote_hash, remote_modified, package, shared,
+                        checked_out_by, unique_id, perms, read_only, remote_deleted, dirty, remote_epoch)
+     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, 0, 0,
+             (SELECT remote_epoch FROM drives WHERE drive_id = ?1))
+     ON CONFLICT (drive_id, remote_id) DO UPDATE SET
+        remote_parent_id = excluded.remote_parent_id, name = excluded.name,
+        is_folder = excluded.is_folder, remote_size = excluded.remote_size,
+        remote_etag = excluded.remote_etag, remote_ctag = excluded.remote_ctag,
+        remote_hash = excluded.remote_hash, remote_modified = excluded.remote_modified,
+        package = excluded.package, shared = excluded.shared,
+        checked_out_by = excluded.checked_out_by,
+        unique_id = COALESCE(excluded.unique_id, unique_id),
+        remote_deleted = 0, dirty = 0, remote_epoch = excluded.remote_epoch";
+
+pub(crate) const REMOTE_RECORD_WRITE_SQL: &str =
+    "INSERT INTO items (drive_id, remote_id, remote_parent_id, name, is_folder, remote_size,
+                        remote_etag, remote_ctag, remote_hash, remote_modified, package, shared,
+                        checked_out_by, unique_id, perms, read_only, remote_deleted, dirty, change_seq, remote_epoch)
+     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, 0, 0, ?17, ?18)
+     ON CONFLICT (drive_id, remote_id) DO UPDATE SET
+        remote_parent_id = excluded.remote_parent_id, name = excluded.name,
+        is_folder = excluded.is_folder, remote_size = excluded.remote_size,
+        remote_etag = excluded.remote_etag, remote_ctag = excluded.remote_ctag,
+        remote_hash = excluded.remote_hash, remote_modified = excluded.remote_modified,
+        package = excluded.package, shared = excluded.shared,
+        checked_out_by = excluded.checked_out_by,
+        unique_id = COALESCE(excluded.unique_id, unique_id),
+        remote_deleted = 0, dirty = 0, change_seq = excluded.change_seq,
+        remote_epoch = excluded.remote_epoch";
 
 const REMOTE_COLS: &str = "local_id, remote_id, remote_parent_id, name, is_folder, remote_size, remote_hash, remote_etag, remote_deleted, package, remote_modified, read_only, shared, perms, checked_out_by";
 const LOCAL_COLS: &str = "node_id, parent_node, name, is_folder, size, mtime_ns, hash, present, file_id, parked";
@@ -483,33 +539,10 @@ impl Store {
     /// immediately reflect the folder's effective permissions.
     pub fn remote_put(&self, drive: i64, it: &RemoteItem) -> Result<()> {
         let unique_id = it.etag.as_deref().and_then(extract_etag_guid);
-        let default_perms = ItemPermissions::FULL.bits() as i64;
+        let perms = resolve_parent_perms(&self.conn, drive, it.parent_id.as_deref(), ItemPermissions::FULL)?;
+        let read_only = perms.is_read_only(it.is_folder);
         self.conn
-            .prepare_cached(
-                "INSERT INTO items (drive_id, remote_id, remote_parent_id, name, is_folder, remote_size,
-                                    remote_etag, remote_ctag, remote_hash, remote_modified, package, shared,
-                                    checked_out_by, unique_id, perms, read_only, remote_deleted, dirty, remote_epoch)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14,
-                         COALESCE(
-                             (SELECT perms & ~8 FROM items WHERE drive_id = ?1 AND remote_id = ?3 AND remote_deleted = 0),
-                             ?15
-                         ),
-                         CASE
-                             WHEN ?5 != 0 THEN ((COALESCE((SELECT perms & ~8 FROM items WHERE drive_id = ?1 AND remote_id = ?3 AND remote_deleted = 0), ?15) & 1) = 0 OR (COALESCE((SELECT perms & ~8 FROM items WHERE drive_id = ?1 AND remote_id = ?3 AND remote_deleted = 0), ?15) & 16) != 0)
-                             ELSE ((COALESCE((SELECT perms & ~8 FROM items WHERE drive_id = ?1 AND remote_id = ?3 AND remote_deleted = 0), ?15) & 2) = 0 OR (COALESCE((SELECT perms & ~8 FROM items WHERE drive_id = ?1 AND remote_id = ?3 AND remote_deleted = 0), ?15) & 24) != 0)
-                         END,
-                         0, 0,
-                         (SELECT remote_epoch FROM drives WHERE drive_id = ?1))
-                 ON CONFLICT (drive_id, remote_id) DO UPDATE SET
-                    remote_parent_id = excluded.remote_parent_id, name = excluded.name,
-                    is_folder = excluded.is_folder, remote_size = excluded.remote_size,
-                    remote_etag = excluded.remote_etag, remote_ctag = excluded.remote_ctag,
-                    remote_hash = excluded.remote_hash, remote_modified = excluded.remote_modified,
-                    package = excluded.package, shared = excluded.shared,
-                    checked_out_by = excluded.checked_out_by,
-                    unique_id = COALESCE(excluded.unique_id, unique_id),
-                    remote_deleted = 0, dirty = 0, remote_epoch = excluded.remote_epoch",
-            )?
+            .prepare_cached(REMOTE_PUT_SQL)?
             .execute(params![
                 drive,
                 it.id,
@@ -525,7 +558,8 @@ impl Store {
                 it.shared,
                 it.checked_out_by,
                 unique_id,
-                default_perms
+                perms.bits() as i64,
+                read_only,
             ])?;
         Ok(())
     }
@@ -534,57 +568,35 @@ impl Store {
     /// integrations (Finder) will see it at the next “what is new?”.
     pub fn remote_record_write(&self, drive: i64, it: &RemoteItem) -> Result<()> {
         let unique_id = it.etag.as_deref().and_then(extract_etag_guid);
-        let default_perms = ItemPermissions::FULL.bits() as i64;
         self.immediate_tx(|conn| {
-            let seq: i64 = conn.query_row(
-                "UPDATE drives SET change_seq = change_seq + 1 WHERE drive_id = ?1 RETURNING change_seq",
+            let (seq, remote_epoch): (i64, i64) = conn.query_row(
+                "UPDATE drives SET change_seq = change_seq + 1 WHERE drive_id = ?1 RETURNING change_seq, remote_epoch",
                 [drive],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )?;
-            conn.prepare_cached(
-                "INSERT INTO items (drive_id, remote_id, remote_parent_id, name, is_folder, remote_size,
-                                    remote_etag, remote_ctag, remote_hash, remote_modified, package, shared,
-                                    checked_out_by, unique_id, perms, read_only, remote_deleted, dirty, change_seq, remote_epoch)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14,
-                         COALESCE(
-                             (SELECT perms & ~8 FROM items WHERE drive_id = ?1 AND remote_id = ?3 AND remote_deleted = 0),
-                             ?16
-                         ),
-                         CASE
-                             WHEN ?5 != 0 THEN ((COALESCE((SELECT perms & ~8 FROM items WHERE drive_id = ?1 AND remote_id = ?3 AND remote_deleted = 0), ?16) & 1) = 0 OR (COALESCE((SELECT perms & ~8 FROM items WHERE drive_id = ?1 AND remote_id = ?3 AND remote_deleted = 0), ?16) & 16) != 0)
-                             ELSE ((COALESCE((SELECT perms & ~8 FROM items WHERE drive_id = ?1 AND remote_id = ?3 AND remote_deleted = 0), ?16) & 2) = 0 OR (COALESCE((SELECT perms & ~8 FROM items WHERE drive_id = ?1 AND remote_id = ?3 AND remote_deleted = 0), ?16) & 24) != 0)
-                         END,
-                         0, 0, ?15,
-                         (SELECT remote_epoch FROM drives WHERE drive_id = ?1))
-                 ON CONFLICT (drive_id, remote_id) DO UPDATE SET
-                    remote_parent_id = excluded.remote_parent_id, name = excluded.name,
-                    is_folder = excluded.is_folder, remote_size = excluded.remote_size,
-                    remote_etag = excluded.remote_etag, remote_ctag = excluded.remote_ctag,
-                    remote_hash = excluded.remote_hash, remote_modified = excluded.remote_modified,
-                    package = excluded.package, shared = excluded.shared,
-                    checked_out_by = excluded.checked_out_by,
-                    unique_id = COALESCE(excluded.unique_id, unique_id),
-                    remote_deleted = 0, dirty = 0, change_seq = excluded.change_seq,
-                    remote_epoch = excluded.remote_epoch",
-            )?
-            .execute(params![
-                drive,
-                it.id,
-                it.parent_id,
-                it.name,
-                it.is_folder,
-                it.size as i64,
-                it.etag,
-                it.ctag,
-                it.quick_xor_hash,
-                it.modified,
-                it.package,
-                it.shared,
-                it.checked_out_by,
-                unique_id,
-                seq,
-                default_perms
-            ])?;
+            let perms = resolve_parent_perms(conn, drive, it.parent_id.as_deref(), ItemPermissions::FULL)?;
+            let read_only = perms.is_read_only(it.is_folder);
+            conn.prepare_cached(REMOTE_RECORD_WRITE_SQL)?
+                .execute(params![
+                    drive,
+                    it.id,
+                    it.parent_id,
+                    it.name,
+                    it.is_folder,
+                    it.size as i64,
+                    it.etag,
+                    it.ctag,
+                    it.quick_xor_hash,
+                    it.modified,
+                    it.package,
+                    it.shared,
+                    it.checked_out_by,
+                    unique_id,
+                    perms.bits() as i64,
+                    read_only,
+                    seq,
+                    remote_epoch,
+                ])?;
             Ok(())
         })
     }
