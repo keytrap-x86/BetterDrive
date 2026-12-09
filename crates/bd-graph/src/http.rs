@@ -15,7 +15,25 @@ use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt, BufWriter};
 
 use crate::limits::{self, Direction};
 use crate::wire::{parse_delta_page, parse_item};
-use crate::{DeltaSource, DownloadExpectation, DownloadReceipt, GraphError, RemoteDrive, Result};
+use crate::{CancelToken, DeltaSource, DownloadExpectation, DownloadReceipt, GraphError, RemoteDrive, Result};
+
+/// Races `fut` against an optional [`CancelToken`] so active HTTP streams and waits abort immediately.
+async fn run_cancellable<F, T>(cancel: Option<&CancelToken>, fut: F) -> Result<T>
+where
+    F: std::future::Future<Output = T>,
+{
+    let Some(token) = cancel else {
+        return Ok(fut.await);
+    };
+    if token.is_cancelled() {
+        return Err(GraphError::Cancelled);
+    }
+    tokio::select! {
+        biased;
+        () = token.cancelled() => Err(GraphError::Cancelled),
+        res = fut => Ok(res),
+    }
+}
 
 /// Above this, an upload session is used (Microsoft recommends 10 MiB per chunk).
 const SIMPLE_UPLOAD_MAX: u64 = 4 * 1024 * 1024;
@@ -324,9 +342,21 @@ impl GraphClient {
     /// `build` is called again for each attempt; `auth` is `false` for
     /// pre-authenticated URLs (upload sessions), which must not get the token.
     async fn send(&self, auth: bool, build: impl Fn() -> reqwest::RequestBuilder) -> Result<reqwest::Response> {
+        self.send_cancellable(auth, None, build).await
+    }
+
+    async fn send_cancellable(
+        &self,
+        auth: bool,
+        cancel: Option<&CancelToken>,
+        build: impl Fn() -> reqwest::RequestBuilder,
+    ) -> Result<reqwest::Response> {
         let mut refreshed = false;
         let mut backoff = Duration::from_secs(2);
         for attempt in 1..=MAX_ATTEMPTS {
+            if cancel.is_some_and(CancelToken::is_cancelled) {
+                return Err(GraphError::Cancelled);
+            }
             // Respect any active Retry-After window reported by another concurrent request.
             let shared_wait = self
                 .throttle_until
@@ -334,14 +364,15 @@ impl GraphClient {
                 .unwrap_or_else(|p| p.into_inner())
                 .and_then(|until| until.checked_duration_since(tokio::time::Instant::now()));
             if let Some(d) = shared_wait {
-                tokio::time::sleep(d).await;
+                run_cancellable(cancel, tokio::time::sleep(d)).await?;
             }
-            let permit = self.limiter.acquire().await.ok();
+            let permit = run_cancellable(cancel, self.limiter.acquire()).await?.ok();
             let mut req = build();
             if auth {
-                req = req.bearer_auth(self.tokens.access_token().await?);
+                let token = run_cancellable(cancel, self.tokens.access_token()).await??;
+                req = req.bearer_auth(token);
             }
-            let sent = req.send().await;
+            let sent = run_cancellable(cancel, req.send()).await?;
             drop(permit);
             let resp = match sent {
                 Ok(r) => r,
@@ -351,7 +382,7 @@ impl GraphClient {
                 {
                     tracing::warn!(attempt, error = %e, "network error, retrying");
                     bd_activity::waiting(bd_activity::Wait::Network, backoff);
-                    tokio::time::sleep(backoff).await;
+                    run_cancellable(cancel, tokio::time::sleep(backoff)).await?;
                     backoff = (backoff * 2).min(MAX_BACKOFF);
                     continue;
                 }
@@ -368,13 +399,13 @@ impl GraphClient {
                 StatusCode::PRECONDITION_FAILED => return Err(GraphError::PreconditionFailed),
                 StatusCode::UNAUTHORIZED if auth && !refreshed => {
                     refreshed = true;
-                    self.tokens.invalidate().await;
+                    run_cancellable(cancel, self.tokens.invalidate()).await?;
                     if attempt < MAX_ATTEMPTS {
                         continue;
                     }
                 }
                 StatusCode::UNAUTHORIZED if auth => {
-                    let body = resp.text().await.unwrap_or_default();
+                    let body = run_cancellable(cancel, resp.text()).await?.unwrap_or_default();
                     return Err(GraphError::Auth(bd_auth::AuthError::Rejected {
                         code: "unauthorized".into(),
                         description: body.chars().take(300).collect(),
@@ -416,14 +447,14 @@ impl GraphClient {
                 }
                 // The person sees why nothing moves, and for how long.
                 bd_activity::waiting(bd_activity::Wait::Throttled, wait);
-                tokio::time::sleep(wait).await;
+                run_cancellable(cancel, tokio::time::sleep(wait)).await?;
                 backoff = (backoff * 2).min(MAX_BACKOFF);
                 continue;
             }
             if retryable {
                 return Err(GraphError::Throttled { attempts: MAX_ATTEMPTS });
             }
-            let body = resp.text().await.unwrap_or_default();
+            let body = run_cancellable(cancel, resp.text()).await?.unwrap_or_default();
             let (code, message) = parse_graph_error(&body);
             match status {
                 StatusCode::FORBIDDEN => {
@@ -922,6 +953,7 @@ impl GraphClient {
 
     /// Upload by simple PUT (bounded to `simple_upload_max`), reading from the
     /// already-open handle, verifying file stability, and computing QuickXorHash.
+    #[allow(clippy::too_many_arguments)]
     async fn upload_simple(
         &self,
         url: &str,
@@ -929,11 +961,16 @@ impl GraphClient {
         src: &Path,
         mut file: tokio::fs::File,
         initial: FileStamp,
+        cancel: Option<&CancelToken>,
+        on_progress: Option<&(dyn Fn(u64, u64) + Send + Sync)>,
     ) -> Result<RemoteItem> {
+        if cancel.is_some_and(CancelToken::is_cancelled) {
+            return Err(GraphError::Cancelled);
+        }
         let limit = self.simple_upload_max.saturating_add(1);
         let cap = usize::try_from(initial.size).unwrap_or(0).min(1024 * 1024);
         let mut buf = Vec::with_capacity(cap);
-        (&mut file).take(limit).read_to_end(&mut buf).await?;
+        run_cancellable(cancel, (&mut file).take(limit).read_to_end(&mut buf)).await??;
         if (buf.len() as u64) > self.simple_upload_max || (buf.len() as u64) != initial.size {
             return Err(GraphError::LocalFileChanged);
         }
@@ -944,9 +981,9 @@ impl GraphClient {
         let uploaded_hash = hasher.finalize_base64();
 
         let content = bytes::Bytes::from(buf);
-        limits::pace(Direction::Upload, content.len() as u64).await;
+        run_cancellable(cancel, limits::pace(Direction::Upload, content.len() as u64)).await?;
         let resp = self
-            .send(true, || {
+            .send_cancellable(true, cancel, || {
                 let req = self
                     .http
                     .put(url)
@@ -959,13 +996,17 @@ impl GraphClient {
                 }
             })
             .await?;
-        let mut item = Self::item_from(resp).await?;
+        let mut item = run_cancellable(cancel, Self::item_from(resp)).await??;
         fill_missing_hash(&mut item, uploaded_hash);
+        if let Some(cb) = on_progress {
+            cb(initial.size, initial.size);
+        }
         Ok(item)
     }
 
-    /// Upload by session, in chunks: resumable, memory bounded to one chunk,
+    /// Upload by session, in chunks: resumable, cancellable, memory bounded to one chunk,
     /// with per-chunk stability checks and streaming QuickXorHash.
+    #[allow(clippy::too_many_arguments)]
     async fn upload_session(
         &self,
         create_url: String,
@@ -974,6 +1015,8 @@ impl GraphClient {
         src: &Path,
         mut file: tokio::fs::File,
         initial: FileStamp,
+        cancel: Option<&CancelToken>,
+        on_progress: Option<&(dyn Fn(u64, u64) + Send + Sync)>,
     ) -> Result<RemoteItem> {
         #[derive(Deserialize)]
         struct Session {
@@ -984,7 +1027,7 @@ impl GraphClient {
         verify_unchanged(&file, src, initial).await?;
         let body = serde_json::json!({ "item": { "@microsoft.graph.conflictBehavior": conflict } });
         let resp = self
-            .send(true, || {
+            .send_cancellable(true, cancel, || {
                 let req = self.http.post(&create_url).json(&body);
                 match if_match {
                     Some(etag) => req.header(header::IF_MATCH, etag),
@@ -992,13 +1035,22 @@ impl GraphClient {
                 }
             })
             .await?;
-        let session: Session = serde_json::from_slice(&resp.bytes().await?)?;
+        let session_bytes = run_cancellable(cancel, resp.bytes()).await??;
+        let session: Session = serde_json::from_slice(&session_bytes)?;
 
         let mut offset = 0u64;
         let mut resyncs = 0u32;
         let mut hasher = bd_hash::QuickXor::new();
         let mut hashed_offset = 0u64;
         loop {
+            if cancel.is_some_and(CancelToken::is_cancelled) {
+                let http = self.http.clone();
+                let url = session.upload_url.clone();
+                tokio::spawn(async move {
+                    let _ = http.delete(&url).send().await;
+                });
+                return Err(GraphError::Cancelled);
+            }
             if let Err(e) = verify_unchanged(&file, src, initial).await {
                 let _ = self.http.delete(&session.upload_url).send().await;
                 return Err(e);
@@ -1024,9 +1076,16 @@ impl GraphClient {
             let range = format!("bytes {}-{}/{}", offset, offset + want as u64 - 1, size);
             // Zero-copy conversion from Vec into Bytes (halves peak upload RAM).
             let chunk = bytes::Bytes::from(buf);
-            limits::pace(Direction::Upload, want as u64).await;
+            if let Err(e) = run_cancellable(cancel, limits::pace(Direction::Upload, want as u64)).await {
+                let http = self.http.clone();
+                let url = session.upload_url.clone();
+                tokio::spawn(async move {
+                    let _ = http.delete(&url).send().await;
+                });
+                return Err(e);
+            }
             let resp = self
-                .send(false, || {
+                .send_cancellable(false, cancel, || {
                     let req = self
                         .http
                         .put(&session.upload_url)
@@ -1044,6 +1103,14 @@ impl GraphClient {
                     resyncs = 0;
                     r
                 }
+                Err(GraphError::Cancelled) => {
+                    let http = self.http.clone();
+                    let url = session.upload_url.clone();
+                    tokio::spawn(async move {
+                        let _ = http.delete(&url).send().await;
+                    });
+                    return Err(GraphError::Cancelled);
+                }
                 Err(e) => {
                     let recoverable = matches!(
                         e,
@@ -1052,7 +1119,12 @@ impl GraphClient {
                             | GraphError::Status { status: 416, .. }
                     );
                     if recoverable && resyncs < 4 {
-                        if let Some(next_start) = self.session_next_offset(&session.upload_url).await {
+                        if let Some(next_start) =
+                            run_cancellable(cancel, self.session_next_offset(&session.upload_url))
+                                .await
+                                .ok()
+                                .flatten()
+                        {
                             if next_start < size && (next_start != offset || matches!(e, GraphError::Http(_))) {
                                 resyncs += 1;
                                 if let Err(sync_err) = sync_hasher_to(
@@ -1070,6 +1142,9 @@ impl GraphClient {
                                 }
                                 offset = next_start;
                                 bd_activity::progress(&src.to_string_lossy(), offset);
+                                if let Some(cb) = on_progress {
+                                    cb(offset, size);
+                                }
                                 continue;
                             }
                         }
@@ -1083,12 +1158,232 @@ impl GraphClient {
             hashed_offset += want as u64;
             offset += want as u64;
             bd_activity::progress(&src.to_string_lossy(), offset);
+            if let Some(cb) = on_progress {
+                cb(offset, size);
+            }
             if offset >= size {
-                let mut item = Self::item_from(resp).await?;
+                let mut item = run_cancellable(cancel, Self::item_from(resp)).await??;
                 fill_missing_hash(&mut item, hasher.finalize_base64());
                 return Ok(item);
             }
         }
+    }
+
+    /// Downloads an item to `dest` with integrity verification, optional cooperative cancellation,
+    /// and byte progress callbacks. Partial files are always deleted on cancellation or error.
+    pub async fn download_cancellable(
+        &self,
+        id: &str,
+        dest: &Path,
+        expected: &DownloadExpectation,
+        cancel: Option<&CancelToken>,
+        on_progress: Option<&(dyn Fn(u64, u64) + Send + Sync)>,
+    ) -> Result<DownloadReceipt> {
+        // Graph answers with a redirect to a pre-authenticated URL; reqwest
+        // follows it without sending the token there. Content goes to disk block by block
+        // while streaming QuickXor in constant memory.
+        let url = format!("{}/content", self.item_url(id));
+        let mut backoff = self.initial_backoff;
+        for attempt in 1..=MAX_ATTEMPTS {
+            if cancel.is_some_and(CancelToken::is_cancelled) {
+                return Err(GraphError::Cancelled);
+            }
+            let mut resp = self
+                .send_cancellable(true, cancel, || {
+                    let req = self.http.get(&url);
+                    match expected.if_match.as_deref() {
+                        Some(etag) if !etag.is_empty() => req.header(header::IF_MATCH, etag),
+                        _ => req,
+                    }
+                })
+                .await?;
+            let content_length = match parse_content_length(resp.headers()) {
+                Ok(cl) => cl,
+                Err(e) => {
+                    if attempt < MAX_ATTEMPTS {
+                        tracing::warn!(attempt, error = %e, "download header invalid, retrying");
+                        bd_activity::waiting(bd_activity::Wait::Network, backoff);
+                        run_cancellable(cancel, tokio::time::sleep(backoff)).await?;
+                        backoff = (backoff * 2).min(MAX_BACKOFF);
+                        continue;
+                    }
+                    return Err(e);
+                }
+            };
+            if let (Some(cl), Some(exp_size)) = (content_length, expected.size) {
+                if cl != exp_size {
+                    let e = GraphError::IntegrityMismatch(format!(
+                        "Content-Length ({cl}) does not match expected file size ({exp_size})"
+                    ));
+                    if attempt < MAX_ATTEMPTS {
+                        tracing::warn!(attempt, error = %e, "download size mismatch, retrying");
+                        bd_activity::waiting(bd_activity::Wait::Network, backoff);
+                        run_cancellable(cancel, tokio::time::sleep(backoff)).await?;
+                        backoff = (backoff * 2).min(MAX_BACKOFF);
+                        continue;
+                    }
+                    return Err(e);
+                }
+            }
+            let total = content_length.or(expected.size).unwrap_or(0);
+            let file = tokio::fs::File::create(dest).await?;
+            let mut writer = BufWriter::with_capacity(DOWNLOAD_WRITE_BUFFER_BYTES, file);
+            let write_res: Result<DownloadReceipt> = async {
+                let mut hasher = bd_hash::QuickXor::new();
+                let mut written = 0u64;
+                loop {
+                    let Some(chunk) = run_cancellable(cancel, resp.chunk()).await?? else {
+                        break;
+                    };
+                    run_cancellable(cancel, writer.write_all(&chunk)).await??;
+                    hasher.update(&chunk);
+                    written = written.saturating_add(chunk.len() as u64);
+                    if let Some(cb) = on_progress {
+                        cb(written, total);
+                    }
+                    run_cancellable(cancel, limits::pace(Direction::Download, chunk.len() as u64)).await?;
+                }
+                if let Some(token) = cancel {
+                    if token.is_cancelled() {
+                        return Err(GraphError::Cancelled);
+                    }
+                    tokio::select! {
+                        biased;
+                        () = token.cancelled() => return Err(GraphError::Cancelled),
+                        res = writer.flush() => res?,
+                    }
+                } else {
+                    writer.flush().await?;
+                }
+                if let Some(cl) = content_length {
+                    if written != cl {
+                        return Err(GraphError::IntegrityMismatch(format!(
+                            "Content-Length mismatch: expected {cl} bytes, received {written}"
+                        )));
+                    }
+                }
+                if let Some(exp_size) = expected.size {
+                    if written != exp_size {
+                        return Err(GraphError::IntegrityMismatch(format!(
+                            "file size mismatch: expected {exp_size} bytes, received {written}"
+                        )));
+                    }
+                }
+                let quick_xor_hash = hasher.finalize_base64();
+                if let Some(exp_hash) = expected.quick_xor_hash.as_deref().filter(|h| !h.is_empty()) {
+                    if quick_xor_hash != exp_hash {
+                        return Err(GraphError::IntegrityMismatch(format!(
+                            "quickXorHash mismatch: expected {exp_hash}, got {quick_xor_hash}"
+                        )));
+                    }
+                }
+                Ok(DownloadReceipt {
+                    bytes: written,
+                    quick_xor_hash,
+                })
+            }
+            .await;
+            match write_res {
+                Ok(receipt) => return Ok(receipt),
+                Err(GraphError::Cancelled) => {
+                    drop(writer);
+                    let _ = tokio::fs::remove_file(dest).await;
+                    return Err(GraphError::Cancelled);
+                }
+                Err(e) => {
+                    drop(writer);
+                    let _ = tokio::fs::remove_file(dest).await;
+                    let retryable = matches!(&e, GraphError::IntegrityMismatch(_))
+                        || matches!(&e, GraphError::Http(err) if {
+                            let is_transient = |r: &reqwest::Error| r.is_body() || r.is_decode() || r.is_timeout();
+                            is_transient(err)
+                                || std::error::Error::source(err)
+                                    .and_then(|s| s.downcast_ref::<reqwest::Error>())
+                                    .is_some_and(is_transient)
+                        });
+                    if retryable && attempt < MAX_ATTEMPTS {
+                        tracing::warn!(attempt, error = %e, "download interrupted or failed integrity check, retrying");
+                        bd_activity::waiting(bd_activity::Wait::Network, backoff);
+                        run_cancellable(cancel, tokio::time::sleep(backoff)).await?;
+                        backoff = (backoff * 2).min(MAX_BACKOFF);
+                        continue;
+                    }
+                    return Err(e);
+                }
+            }
+        }
+        Err(GraphError::Throttled { attempts: MAX_ATTEMPTS })
+    }
+
+    /// Uploads a new file with optional cooperative cancellation and byte progress callbacks.
+    pub async fn upload_new_cancellable(
+        &self,
+        parent_id: &str,
+        name: &str,
+        src: &Path,
+        cancel: Option<&CancelToken>,
+        on_progress: Option<&(dyn Fn(u64, u64) + Send + Sync)>,
+    ) -> Result<RemoteItem> {
+        if cancel.is_some_and(CancelToken::is_cancelled) {
+            return Err(GraphError::Cancelled);
+        }
+        let file = run_cancellable(cancel, tokio::fs::File::open(src)).await??;
+        let initial = stamp_from_file(&file).await?;
+        let base = self.child_url(parent_id, name);
+        if initial.size > 0 && initial.size > self.simple_upload_max {
+            return self
+                .upload_session(
+                    format!("{base}/createUploadSession"),
+                    None,
+                    "fail",
+                    src,
+                    file,
+                    initial,
+                    cancel,
+                    on_progress,
+                )
+                .await;
+        }
+        let url = format!("{base}/content?@microsoft.graph.conflictBehavior=fail");
+        self.upload_simple(&url, None, src, file, initial, cancel, on_progress)
+            .await
+    }
+
+    /// Replaces an existing file's content with optional cooperative cancellation and byte progress callbacks.
+    pub async fn upload_replace_cancellable(
+        &self,
+        id: &str,
+        if_match: &str,
+        src: &Path,
+        cancel: Option<&CancelToken>,
+        on_progress: Option<&(dyn Fn(u64, u64) + Send + Sync)>,
+    ) -> Result<RemoteItem> {
+        if cancel.is_some_and(CancelToken::is_cancelled) {
+            return Err(GraphError::Cancelled);
+        }
+        if if_match.is_empty() {
+            return Err(GraphError::PreconditionFailed);
+        }
+        let file = run_cancellable(cancel, tokio::fs::File::open(src)).await??;
+        let initial = stamp_from_file(&file).await?;
+        let base = self.item_url(id);
+        if initial.size > 0 && initial.size > self.simple_upload_max {
+            return self
+                .upload_session(
+                    format!("{base}/createUploadSession"),
+                    Some(if_match),
+                    "replace",
+                    src,
+                    file,
+                    initial,
+                    cancel,
+                    on_progress,
+                )
+                .await;
+        }
+        let url = format!("{base}/content");
+        self.upload_simple(&url, Some(if_match), src, file, initial, cancel, on_progress)
+            .await
     }
 }
 
@@ -1444,150 +1739,15 @@ impl RemoteDrive for GraphClient {
         dest: &Path,
         expected: &DownloadExpectation,
     ) -> Result<DownloadReceipt> {
-        // Graph answers with a redirect to a pre-authenticated URL; reqwest
-        // follows it without sending the token there. Content goes to disk block by block
-        // while streaming QuickXor in constant memory.
-        let url = format!("{}/content", self.item_url(id));
-        let mut backoff = self.initial_backoff;
-        for attempt in 1..=MAX_ATTEMPTS {
-            let mut resp = self
-                .send(true, || {
-                    let req = self.http.get(&url);
-                    match expected.if_match.as_deref() {
-                        Some(etag) if !etag.is_empty() => req.header(header::IF_MATCH, etag),
-                        _ => req,
-                    }
-                })
-                .await?;
-            let content_length = match parse_content_length(resp.headers()) {
-                Ok(cl) => cl,
-                Err(e) => {
-                    if attempt < MAX_ATTEMPTS {
-                        tracing::warn!(attempt, error = %e, "download header invalid, retrying");
-                        bd_activity::waiting(bd_activity::Wait::Network, backoff);
-                        tokio::time::sleep(backoff).await;
-                        backoff = (backoff * 2).min(MAX_BACKOFF);
-                        continue;
-                    }
-                    return Err(e);
-                }
-            };
-            if let (Some(cl), Some(exp_size)) = (content_length, expected.size) {
-                if cl != exp_size {
-                    let e = GraphError::IntegrityMismatch(format!(
-                        "Content-Length ({cl}) does not match expected file size ({exp_size})"
-                    ));
-                    if attempt < MAX_ATTEMPTS {
-                        tracing::warn!(attempt, error = %e, "download size mismatch, retrying");
-                        bd_activity::waiting(bd_activity::Wait::Network, backoff);
-                        tokio::time::sleep(backoff).await;
-                        backoff = (backoff * 2).min(MAX_BACKOFF);
-                        continue;
-                    }
-                    return Err(e);
-                }
-            }
-            let file = tokio::fs::File::create(dest).await?;
-            let mut writer = BufWriter::with_capacity(DOWNLOAD_WRITE_BUFFER_BYTES, file);
-            let write_res: Result<DownloadReceipt> = async {
-                let mut hasher = bd_hash::QuickXor::new();
-                let mut written = 0u64;
-                while let Some(chunk) = resp.chunk().await? {
-                    writer.write_all(&chunk).await?;
-                    hasher.update(&chunk);
-                    written = written.saturating_add(chunk.len() as u64);
-                    limits::pace(Direction::Download, chunk.len() as u64).await;
-                }
-                writer.flush().await?;
-                if let Some(cl) = content_length {
-                    if written != cl {
-                        return Err(GraphError::IntegrityMismatch(format!(
-                            "Content-Length mismatch: expected {cl} bytes, received {written}"
-                        )));
-                    }
-                }
-                if let Some(exp_size) = expected.size {
-                    if written != exp_size {
-                        return Err(GraphError::IntegrityMismatch(format!(
-                            "file size mismatch: expected {exp_size} bytes, received {written}"
-                        )));
-                    }
-                }
-                let quick_xor_hash = hasher.finalize_base64();
-                if let Some(exp_hash) = expected.quick_xor_hash.as_deref().filter(|h| !h.is_empty()) {
-                    if quick_xor_hash != exp_hash {
-                        return Err(GraphError::IntegrityMismatch(format!(
-                            "quickXorHash mismatch: expected {exp_hash}, got {quick_xor_hash}"
-                        )));
-                    }
-                }
-                Ok(DownloadReceipt {
-                    bytes: written,
-                    quick_xor_hash,
-                })
-            }
-            .await;
-            match write_res {
-                Ok(receipt) => return Ok(receipt),
-                Err(e) => {
-                    drop(writer);
-                    let _ = tokio::fs::remove_file(dest).await;
-                    let retryable = matches!(&e, GraphError::IntegrityMismatch(_))
-                        || matches!(&e, GraphError::Http(err) if {
-                            let is_transient = |r: &reqwest::Error| r.is_body() || r.is_decode() || r.is_timeout();
-                            is_transient(err)
-                                || std::error::Error::source(err)
-                                    .and_then(|s| s.downcast_ref::<reqwest::Error>())
-                                    .is_some_and(is_transient)
-                        });
-                    if retryable && attempt < MAX_ATTEMPTS {
-                        tracing::warn!(attempt, error = %e, "download interrupted or failed integrity check, retrying");
-                        bd_activity::waiting(bd_activity::Wait::Network, backoff);
-                        tokio::time::sleep(backoff).await;
-                        backoff = (backoff * 2).min(MAX_BACKOFF);
-                        continue;
-                    }
-                    return Err(e);
-                }
-            }
-        }
-        Err(GraphError::Throttled { attempts: MAX_ATTEMPTS })
+        self.download_cancellable(id, dest, expected, None, None).await
     }
 
     async fn upload_new(&mut self, parent_id: &str, name: &str, src: &Path) -> Result<RemoteItem> {
-        let file = tokio::fs::File::open(src).await?;
-        let initial = stamp_from_file(&file).await?;
-        let base = self.child_url(parent_id, name);
-        if initial.size > 0 && initial.size > self.simple_upload_max {
-            return self
-                .upload_session(format!("{base}/createUploadSession"), None, "fail", src, file, initial)
-                .await;
-        }
-        let url = format!("{base}/content?@microsoft.graph.conflictBehavior=fail");
-        self.upload_simple(&url, None, src, file, initial).await
+        self.upload_new_cancellable(parent_id, name, src, None, None).await
     }
 
     async fn upload_replace(&mut self, id: &str, if_match: &str, src: &Path) -> Result<RemoteItem> {
-        if if_match.is_empty() {
-            return Err(GraphError::PreconditionFailed);
-        }
-        let file = tokio::fs::File::open(src).await?;
-        let initial = stamp_from_file(&file).await?;
-        let base = self.item_url(id);
-        if initial.size > 0 && initial.size > self.simple_upload_max {
-            return self
-                .upload_session(
-                    format!("{base}/createUploadSession"),
-                    Some(if_match),
-                    "replace",
-                    src,
-                    file,
-                    initial,
-                )
-                .await;
-        }
-        let url = format!("{base}/content");
-        self.upload_simple(&url, Some(if_match), src, file, initial).await
+        self.upload_replace_cancellable(id, if_match, src, None, None).await
     }
 
     async fn create_folder(&mut self, parent_id: &str, name: &str) -> Result<RemoteItem> {
@@ -2059,7 +2219,10 @@ mod tests {
             .unwrap()
             .with_upload_limits(64, 32);
         let url = format!("{}/me/drive/items/P:/growing.bin:/content", server.uri());
-        let err = client.upload_simple(&url, None, &src, file, initial).await.unwrap_err();
+        let err = client
+            .upload_simple(&url, None, &src, file, initial, None, None)
+            .await
+            .unwrap_err();
         assert!(matches!(err, GraphError::LocalFileChanged), "got {err:?}");
         assert!(
             server.received_requests().await.unwrap().is_empty(),

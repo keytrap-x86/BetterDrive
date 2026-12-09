@@ -18,8 +18,49 @@ pub use sharepoint::{
 };
 pub use wire::parse_delta_page;
 
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
 use async_trait::async_trait;
 use bd_model::DeltaPage;
+
+/// Cooperative cancellation token for in-flight HTTP transfers.
+/// Safe to clone and cancel from any thread, including C/Swift FFI callbacks.
+#[derive(Clone, Default)]
+pub struct CancelToken {
+    cancelled: Arc<AtomicBool>,
+    notify: Arc<tokio::sync::Notify>,
+}
+
+impl CancelToken {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn cancel(&self) {
+        if !self.cancelled.swap(true, Ordering::SeqCst) {
+            self.notify.notify_waiters();
+        }
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::SeqCst)
+    }
+
+    /// Resolves immediately if already cancelled, or as soon as [`Self::cancel`] is called.
+    pub async fn cancelled(&self) {
+        if self.is_cancelled() {
+            return;
+        }
+        let notified = self.notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if self.is_cancelled() {
+            return;
+        }
+        notified.await;
+    }
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum GraphError {
@@ -64,6 +105,9 @@ pub enum GraphError {
     Status { status: u16, body: String },
     #[error("unreadable Graph response: {0}")]
     Decode(#[from] serde_json::Error),
+    /// Transfer was cancelled by the caller.
+    #[error("transfer cancelled")]
+    Cancelled,
 }
 
 pub type Result<T> = std::result::Result<T, GraphError>;

@@ -8,7 +8,7 @@
 
 use std::path::PathBuf;
 
-use bd_graph::{GraphError, RemoteDrive};
+use bd_graph::{CancelToken, GraphClient, GraphError, RemoteDrive};
 use bd_model::names::{check_name, is_ignored, NameProblem};
 use bd_model::RemoteItem;
 use bd_store::{RemoteRow, Store};
@@ -57,6 +57,8 @@ pub enum WriteError {
     Cycle,
     #[error("the folder is not empty")]
     NotEmpty,
+    #[error("transfer cancelled")]
+    Cancelled,
     #[error(transparent)]
     Remote(GraphError),
     #[error(transparent)]
@@ -72,6 +74,7 @@ impl From<GraphError> for WriteError {
             GraphError::AccessDenied(msg) => WriteError::AccessDenied(msg),
             GraphError::Locked(msg) => WriteError::Locked(msg),
             GraphError::QuotaExceeded(msg) => WriteError::QuotaExceeded(msg),
+            GraphError::Cancelled => WriteError::Cancelled,
             other => WriteError::Remote(other),
         }
     }
@@ -203,6 +206,64 @@ impl Plan {
                 }
                 Done::Deleted(id)
             }
+        })
+    }
+
+    /// Runs the write against a [`GraphClient`] with optional cooperative cancellation
+    /// and byte progress callbacks for file uploads (`CreateFile` and `Replace`).
+    pub async fn run_cancellable(
+        self,
+        remote: &mut GraphClient,
+        cancel: Option<&CancelToken>,
+        on_progress: Option<&(dyn Fn(u64, u64) + Send + Sync)>,
+    ) -> Result<Done> {
+        if cancel.is_some_and(CancelToken::is_cancelled) {
+            return Err(WriteError::Cancelled);
+        }
+        Ok(match self.op {
+            Op::CreateFile { parent, name, src } => Done::Wrote(
+                remote
+                    .upload_new_cancellable(&parent, &name, &src, cancel, on_progress)
+                    .await?,
+            ),
+            Op::Replace { id, src, .. } => {
+                let etag = self.if_match.ok_or(WriteError::Changed)?;
+                match remote
+                    .upload_replace_cancellable(&id, &etag, &src, cancel, on_progress)
+                    .await
+                {
+                    Ok(item) => Done::Wrote(item),
+                    Err(GraphError::PreconditionFailed) => {
+                        if cancel.is_some_and(CancelToken::is_cancelled) {
+                            return Err(WriteError::Cancelled);
+                        }
+                        // SharePoint frequently bumps a file's metadata `eTag` right after
+                        // creation or property indexing without modifying its content bytes.
+                        // Re-check the live server item: only retry once with the fresh `eTag`
+                        // if the server's content hash (or 0-byte size) is still unchanged,
+                        // so genuine concurrent edits are never overwritten.
+                        let latest = remote.get_item(&id).await.map_err(|_| WriteError::Changed)?;
+                        let content_unchanged = (self.cached_size == Some(0) && latest.size == 0)
+                            || (self.cached_hash.is_some()
+                                && latest.quick_xor_hash.as_deref() == self.cached_hash.as_deref());
+                        if !content_unchanged {
+                            return Err(WriteError::Changed);
+                        }
+                        let fresh_etag = latest
+                            .etag
+                            .as_deref()
+                            .filter(|e| !e.is_empty())
+                            .ok_or(WriteError::Changed)?;
+                        Done::Wrote(
+                            remote
+                                .upload_replace_cancellable(&id, fresh_etag, &src, cancel, on_progress)
+                                .await?,
+                        )
+                    }
+                    Err(e) => return Err(e.into()),
+                }
+            }
+            _ => return self.run(remote).await,
         })
     }
 }

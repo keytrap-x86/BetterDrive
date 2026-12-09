@@ -61,7 +61,7 @@ fn rel_path_to_buf(rel: &str) -> PathBuf {
 
 #[cfg(any(windows, test))]
 fn plan_incremental_refresh(provider: &Provider, drive_id: i64, root_id: &str, from_anchor: i64) -> RefreshPlan {
-    let Ok(changes) = provider.changes_since(from_anchor, MAX_INCREMENTAL_CHANGES) else {
+    let Ok(changes) = provider.changes_since(from_anchor, MAX_INCREMENTAL_CHANGES, None) else {
         return RefreshPlan::Full;
     };
     if changes.more {

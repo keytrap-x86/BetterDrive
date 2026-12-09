@@ -8,9 +8,63 @@ struct EngineError: Error, LocalizedError {
     var errorDescription: String? { message }
 }
 
+/// Thread-safe cancellation handle backed by a Rust `BdCancelToken`.
+final class CancelHandle: @unchecked Sendable {
+    private let lock = NSLock()
+    private let token: OpaquePointer?
+    private var cancelled = false
+
+    init() {
+        self.token = bd_cancel_token_new()
+    }
+
+    deinit {
+        if let token {
+            bd_cancel_token_free(token)
+        }
+    }
+
+    var isCancelled: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return cancelled
+    }
+
+    /// Signals cancellation to any in-flight `Engine.callTransfer` using this handle.
+    /// Safe to call from any thread (including `Progress.cancellationHandler`).
+    func cancel() {
+        lock.lock()
+        cancelled = true
+        lock.unlock()
+        if let token {
+            bd_cancel(token)
+        }
+    }
+
+    fileprivate func withRawToken<R>(_ body: (OpaquePointer?) throws -> R) rethrows -> R {
+        try withExtendedLifetime(self) {
+            try body(token)
+        }
+    }
+}
+
+private final class ProgressBox {
+    let handler: (UInt64, UInt64) -> Void
+    init(_ handler: @escaping (UInt64, UInt64) -> Void) {
+        self.handler = handler
+    }
+}
+
+private func bdProgressTrampoline(_ completed: UInt64, _ total: UInt64, _ ctx: UnsafeMutableRawPointer?) {
+    guard let ctx else { return }
+    let box = Unmanaged<ProgressBox>.fromOpaque(ctx).takeUnretainedValue()
+    box.handler(completed, total)
+}
+
 /// The BetterDrive engine (Rust), called through its C bridge in JSON.
 /// Calls can block on the network: never call from the main thread.
-/// The bridge protects its state with locks: one instance can serve several threads.
+/// The bridge protects its state with locks and a read-only SQLite WAL pool:
+/// one instance can safely serve concurrent threads.
 final class Engine: @unchecked Sendable {
     private let handle: OpaquePointer
 
@@ -67,6 +121,44 @@ final class Engine: @unchecked Sendable {
     /// Runs an operation and returns the value of `ok`.
     @discardableResult
     func call(_ op: String, _ params: [String: Any] = [:]) throws -> Any {
+        let text = try encodeRequest(op, params)
+        let raw = text.withCString { bd_call(handle, $0) }
+        return try decodeResponse(raw)
+    }
+
+    /// Runs a transfer operation (`fetch`, `create_file`, `replace`, …) with optional
+    /// cancellation and incremental byte progress callbacks.
+    /// `onProgress` is invoked on a worker thread without holding any Rust or Swift locks,
+    /// and is guaranteed never to be invoked after `callTransfer` returns.
+    @discardableResult
+    func callTransfer(
+        _ op: String,
+        _ params: [String: Any] = [:],
+        cancel: CancelHandle? = nil,
+        onProgress: ((UInt64, UInt64) -> Void)? = nil
+    ) throws -> Any {
+        let text = try encodeRequest(op, params)
+        let retainedBox: Unmanaged<ProgressBox>? = onProgress.map { Unmanaged.passRetained(ProgressBox($0)) }
+        defer { retainedBox?.release() }
+        let raw: UnsafeMutablePointer<CChar>? = text.withCString { cstr in
+            let ctx = retainedBox?.toOpaque()
+            if let cancel {
+                return cancel.withRawToken { token in
+                    if retainedBox != nil {
+                        return bd_call_transfer(handle, cstr, token, bdProgressTrampoline, ctx)
+                    }
+                    return bd_call_transfer(handle, cstr, token, nil, nil)
+                }
+            }
+            if retainedBox != nil {
+                return bd_call_transfer(handle, cstr, nil, bdProgressTrampoline, ctx)
+            }
+            return bd_call_transfer(handle, cstr, nil, nil, nil)
+        }
+        return try decodeResponse(raw)
+    }
+
+    private func encodeRequest(_ op: String, _ params: [String: Any]) throws -> String {
         var request = params
         request["op"] = op
         guard JSONSerialization.isValidJSONObject(request) else {
@@ -76,7 +168,11 @@ final class Engine: @unchecked Sendable {
         guard let text = String(data: body, encoding: .utf8) else {
             throw EngineError(code: "bad_request", message: "unreadable request")
         }
-        guard let raw = text.withCString({ bd_call(handle, $0) }) else {
+        return text
+    }
+
+    private func decodeResponse(_ raw: UnsafeMutablePointer<CChar>?) throws -> Any {
+        guard let raw else {
             throw EngineError(code: "internal", message: "no response from the engine")
         }
         defer { bd_string_free(raw) }

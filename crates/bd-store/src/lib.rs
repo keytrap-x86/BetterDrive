@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use bd_model::{extract_etag_guid, AccountKind, ItemPermissions, RemoteChange};
-use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension, TransactionBehavior};
 
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
@@ -19,7 +19,7 @@ pub enum StoreError {
 
 pub type Result<T> = std::result::Result<T, StoreError>;
 
-const SCHEMA_VERSION: i64 = 12;
+const SCHEMA_VERSION: i64 = 13;
 
 mod trees;
 pub use trees::{clean_name, DrivePermsState, LocalRow, RemoteRow, SyncedRow};
@@ -70,6 +70,16 @@ const APPLY_DELTA_UPSERT_SQL: &str =
                                    ELSE perms
                                END)
                           THEN change_seq ELSE excluded.change_seq END,
+        prev_parent_id = CASE
+            WHEN remote_deleted = 0 AND remote_parent_id IS NOT excluded.remote_parent_id
+            THEN remote_parent_id
+            ELSE prev_parent_id
+        END,
+        moved_seq = CASE
+            WHEN remote_deleted = 0 AND remote_parent_id IS NOT excluded.remote_parent_id
+            THEN excluded.change_seq
+            ELSE moved_seq
+        END,
         remote_parent_id = excluded.remote_parent_id,
         name             = excluded.name,
         is_folder        = excluded.is_folder,
@@ -187,6 +197,19 @@ impl Store {
         Ok(store)
     }
 
+    /// Opens a read-only SQLite WAL connection for concurrent metadata queries.
+    /// The database must already exist and have been initialized in WAL mode by [`Store::open`].
+    pub fn open_read_only(path: &Path) -> Result<Self> {
+        let conn = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        conn.busy_timeout(std::time::Duration::from_secs(15))?;
+        conn.pragma_update(None, "query_only", true)?;
+        conn.pragma_update(None, "cache_size", -1024)?;
+        Ok(Self { conn })
+    }
+
     pub fn open_in_memory() -> Result<Self> {
         Self::init(Connection::open_in_memory()?)
     }
@@ -206,7 +229,7 @@ impl Store {
         conn.pragma_update(None, "cache_size", -1024)?;
         let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         // Migrations in order: a database at version N gets steps N.. .
-        let steps: [&str; 12] = [
+        let steps: [&str; 13] = [
             SCHEMA_V1,
             trees::SCHEMA_V2,
             trees::SCHEMA_V3,
@@ -219,6 +242,7 @@ impl Store {
             trees::SCHEMA_V10,
             trees::SCHEMA_V11,
             trees::SCHEMA_V12,
+            trees::SCHEMA_V13,
         ];
         if !(0..=SCHEMA_VERSION).contains(&version) {
             return Err(StoreError::SchemaTooNew(version));
@@ -1389,8 +1413,8 @@ mod tests {
     }
 
     #[test]
-    fn incremental_migrations_from_v1_through_v11_preserve_data_and_apply_side_effects() {
-        let steps: [&str; 11] = [
+    fn incremental_migrations_from_v1_through_v12_preserve_data_and_apply_side_effects() {
+        let steps: [&str; 12] = [
             SCHEMA_V1,
             trees::SCHEMA_V2,
             trees::SCHEMA_V3,
@@ -1402,6 +1426,7 @@ mod tests {
             trees::SCHEMA_V9,
             trees::SCHEMA_V10,
             trees::SCHEMA_V11,
+            trees::SCHEMA_V12,
         ];
 
         for start_ver in 1..SCHEMA_VERSION {
