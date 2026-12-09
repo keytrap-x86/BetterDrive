@@ -159,8 +159,49 @@ enum Handle {
     Local {
         file: File,
         path: PathBuf,
+        write: bool,
     },
     Dir(Vec<(u64, FileType, OsString)>),
+}
+
+struct CreatedLocal {
+    entry: Entry,
+    len: u64,
+    modified: SystemTime,
+}
+
+#[derive(Default)]
+struct LocalState {
+    opens: u32,
+    writes: u32,
+    created: Option<CreatedLocal>,
+}
+
+impl LocalState {
+    fn is_empty(&self) -> bool {
+        self.opens == 0 && self.created.is_none()
+    }
+}
+
+fn clear_created(open: &mut HashMap<PathBuf, LocalState>, path: &Path) {
+    if let Some(state) = open.get_mut(path) {
+        state.created = None;
+        if state.is_empty() {
+            open.remove(path);
+        }
+    }
+}
+
+fn release_local(open: &mut HashMap<PathBuf, LocalState>, path: &Path, write: bool) {
+    if let Some(state) = open.get_mut(path) {
+        state.opens = state.opens.saturating_sub(1);
+        if write {
+            state.writes = state.writes.saturating_sub(1);
+        }
+        if state.is_empty() {
+            open.remove(path);
+        }
+    }
 }
 
 enum Found {
@@ -176,9 +217,9 @@ pub struct Shared {
     dirs: Mutex<HashMap<String, Arc<Listing>>>,
     handles: Mutex<HashMap<u64, Arc<Handle>>>,
     next_fh: AtomicU64,
-    /// Files aside that are open, and how many times. Also held while one
-    /// of them is being sent, so that nobody opens it meanwhile.
-    local: Mutex<HashMap<PathBuf, u32>>,
+    /// Files aside that are open (total and write counts) or have a deferred
+    /// remote entry waiting for writers to close before promotion.
+    local: Mutex<HashMap<PathBuf, LocalState>>,
     writable: Mutex<HashMap<String, (Instant, bool)>>,
     refusals: Mutex<HashMap<String, Instant>>,
     /// Files aside that the source refused, with the date they had then.
@@ -560,9 +601,23 @@ impl Shared {
                 let path = self.local_path(&node.parent_id, &name);
                 let mut open = lock(&self.local)?;
                 let file = File::options().read(true).write(write).open(&path).map_err(Errno::from)?;
-                *open.entry(path.clone()).or_insert(0) += 1;
+                let state = open.entry(path.clone()).or_default();
+                state.opens += 1;
+                if write {
+                    state.writes += 1;
+                }
                 drop(open);
-                self.register(Handle::Local { file, path })
+                let res = self.register(Handle::Local {
+                    file,
+                    path: path.clone(),
+                    write,
+                });
+                if res.is_err() {
+                    if let Ok(mut open) = self.local.lock() {
+                        release_local(&mut open, &path, write);
+                    }
+                }
+                res
             }
             Kind::Remote(entry) if entry.is_folder => Err(Errno::EISDIR),
             Kind::Remote(entry) => {
@@ -613,14 +668,9 @@ impl Shared {
         };
         match &*handle {
             Handle::Remote { id, .. } => self.cache.closed(id),
-            Handle::Local { path, .. } => {
+            Handle::Local { path, write, .. } => {
                 if let Ok(mut open) = self.local.lock() {
-                    if let Some(count) = open.get_mut(path) {
-                        *count -= 1;
-                        if *count == 0 {
-                            open.remove(path);
-                        }
-                    }
+                    release_local(&mut open, path, *write);
                 }
             }
             Handle::Dir(_) => {}
@@ -634,8 +684,10 @@ impl Shared {
         match self.find(&parent_id, name)?.ok_or(Errno::ENOENT)? {
             Found::Local(_) if folder => Err(Errno::ENOTDIR),
             Found::Local(_) => {
-                let _open = lock(&self.local)?;
-                std::fs::remove_file(self.local_path(&parent_id, name)).map_err(Errno::from)?;
+                let mut open = lock(&self.local)?;
+                let path = self.local_path(&parent_id, name);
+                std::fs::remove_file(&path).map_err(Errno::from)?;
+                clear_created(&mut open, &path);
                 lock(&self.nodes)?.drop_key(&local_key(&parent_id, name));
                 Ok(())
             }
@@ -673,7 +725,7 @@ impl Shared {
         }
         match source {
             Found::Local(_) => {
-                let _open = lock(&self.local)?;
+                let mut open = lock(&self.local)?;
                 let path = self.local_path(&from, name);
                 let ino = lock(&self.nodes)?.known(&local_key(&from, name));
                 match target {
@@ -697,6 +749,7 @@ impl Shared {
                             self.cache.evict_if_idle(&old.id);
                             return Err(e);
                         }
+                        clear_created(&mut open, &path);
                         if let Some(ino) = ino {
                             lock(&self.nodes)?.rebind(ino, Kind::Remote(old), &to);
                         }
@@ -707,8 +760,13 @@ impl Shared {
                                 return Err(self.failed("create_file", new_name, &reason));
                             }
                         }
+                        let target_path = self.local_path(&to, new_name);
                         std::fs::create_dir_all(self.aside_dir(&to)).map_err(Errno::from)?;
-                        std::fs::rename(&path, self.local_path(&to, new_name)).map_err(Errno::from)?;
+                        std::fs::rename(&path, &target_path).map_err(Errno::from)?;
+                        if path != target_path {
+                            clear_created(&mut open, &path);
+                            clear_created(&mut open, &target_path);
+                        }
                         let mut nodes = lock(&self.nodes)?;
                         nodes.drop_key(&local_key(&to, new_name));
                         if let Some(ino) = ino {
@@ -784,8 +842,10 @@ impl Shared {
                             return Err(self.failed("move", name, &reason));
                         }
                         if matches!(other, Some(Found::Local(_))) {
-                            let _open = lock(&self.local)?;
-                            let _ = std::fs::remove_file(self.local_path(&to, new_name));
+                            let mut open = lock(&self.local)?;
+                            let target_path = self.local_path(&to, new_name);
+                            let _ = std::fs::remove_file(&target_path);
+                            clear_created(&mut open, &target_path);
                             lock(&self.nodes)?.drop_key(&local_key(&to, new_name));
                         }
                         if let Err(reason) = self.source.move_item(&moved.id, &to, new_name) {
@@ -977,66 +1037,115 @@ impl Shared {
         self.invalidate(&how.parent_id);
     }
 
+    fn promote_created(
+        &self,
+        parent_id: &str,
+        name: &str,
+        path: &Path,
+        created: CreatedLocal,
+        mut open: MutexGuard<'_, HashMap<PathBuf, LocalState>>,
+        sent: &mut Sent,
+    ) {
+        let Ok(meta) = std::fs::metadata(path) else {
+            clear_created(&mut open, path);
+            drop(open);
+            self.invalidate(parent_id);
+            return;
+        };
+        let unchanged = meta.len() == created.len && meta.modified().unwrap_or(UNIX_EPOCH) == created.modified;
+        // The file sent is the content of the new item: keep it.
+        let kept = self.cache.get(&created.entry).and_then(|content| {
+            let mut content = content.lock().map_err(|_| libc::EIO)?;
+            let how = Dirty {
+                base: created.entry.version.clone(),
+                parent_id: parent_id.to_owned(),
+                name: name.to_owned(),
+            };
+            content.take(path, &how)?;
+            if unchanged {
+                content.sent(&created.entry);
+            }
+            Ok(())
+        });
+        if kept.is_err() && !unchanged {
+            let entry_id = created.entry.id.clone();
+            open.entry(path.to_owned()).or_default().created = Some(created);
+            drop(open);
+            self.cache.evict_if_idle(&entry_id);
+            self.invalidate(parent_id);
+            sent.waiting += 1;
+            return;
+        }
+        clear_created(&mut open, path);
+        if kept.is_err() && unchanged {
+            let _ = std::fs::remove_file(path);
+        }
+        if let Ok(mut nodes) = self.nodes.lock() {
+            if let Some(ino) = nodes.known(&local_key(parent_id, name)) {
+                nodes.rebind(ino, Kind::Remote(created.entry.clone()), parent_id);
+            }
+        }
+        drop(open);
+        if unchanged {
+            self.cache.evict_if_idle(&created.entry.id);
+        } else {
+            sent.waiting += 1;
+        }
+        self.invalidate(parent_id);
+    }
+
     fn send_created(&self, parent_id: &str, name: &str, path: &Path, sent: &mut Sent) {
-        let (len, modified) = {
-            let Ok(open) = self.local.lock() else { return };
+        let (len, modified, stage) = {
+            let Ok(mut open) = self.local.lock() else { return };
+            if open.get(path).is_some_and(|state| state.created.is_some()) {
+                if open.get(path).is_some_and(|state| state.writes > 0) {
+                    sent.waiting += 1;
+                    return;
+                }
+                if let Some(created) = open.get_mut(path).and_then(|state| state.created.take()) {
+                    self.promote_created(parent_id, name, path, created, open, sent);
+                }
+                return;
+            }
             let Ok(meta) = std::fs::metadata(path) else { return };
             if !meta.is_file() {
                 return;
             }
             let modified = meta.modified().unwrap_or(UNIX_EPOCH);
-            if open.contains_key(path) || modified.elapsed().is_ok_and(|age| age < SETTLE) {
+            let writes = open.get(path).map_or(0, |state| state.writes);
+            if writes > 0 || modified.elapsed().is_ok_and(|age| age < SETTLE) {
                 sent.waiting += 1;
                 return;
             }
-            (meta.len(), modified)
+            if self.refused_local.lock().is_ok_and(|r| r.get(path) == Some(&modified)) {
+                return;
+            }
+            let seq = self.next_fh.fetch_add(1, Ordering::Relaxed);
+            let stage = self.aside.join(format!("upload-{}-{seq}", std::process::id()));
+            if std::fs::copy(path, &stage).is_err() {
+                let _ = std::fs::remove_file(&stage);
+                sent.waiting += 1;
+                return;
+            }
+            (meta.len(), modified, stage)
         };
-        if self.refused_local.lock().is_ok_and(|r| r.get(path) == Some(&modified)) {
-            return;
-        }
         // Release `self.local` before network upload so other local files stay responsive.
-        match self.source.create_file(parent_id, name, path) {
+        let result = self.source.create_file(parent_id, name, &stage);
+        let _ = std::fs::remove_file(&stage);
+        match result {
             Ok(entry) => {
-                let Ok(open) = self.local.lock() else { return };
-                if open.contains_key(path) {
-                    // Re-opened while uploading: keep local file intact so open writes are not lost.
+                let Ok(mut open) = self.local.lock() else { return };
+                let created = CreatedLocal { entry, len, modified };
+                if open.get(path).is_some_and(|state| state.writes > 0) {
+                    // Re-opened for writing while uploading: defer promotion until writers close.
+                    open.entry(path.to_owned()).or_default().created = Some(created);
                     drop(open);
                     self.invalidate(parent_id);
                     sent.created += 1;
                     sent.waiting += 1;
                     return;
                 }
-                let unchanged = std::fs::metadata(path)
-                    .is_ok_and(|m| m.len() == len && m.modified().unwrap_or(UNIX_EPOCH) == modified);
-                // The file sent is the content of the new item: keep it.
-                let kept = self.cache.get(&entry).and_then(|content| {
-                    let mut content = content.lock().map_err(|_| libc::EIO)?;
-                    let how = Dirty {
-                        base: entry.version.clone(),
-                        parent_id: parent_id.to_owned(),
-                        name: name.to_owned(),
-                    };
-                    content.take(path, &how)?;
-                    if unchanged {
-                        content.sent(&entry);
-                    }
-                    Ok(())
-                });
-                drop(open);
-                if kept.is_err() && unchanged {
-                    let _ = std::fs::remove_file(path);
-                }
-                if unchanged {
-                    self.cache.evict_if_idle(&entry.id);
-                } else {
-                    sent.waiting += 1;
-                }
-                if let Ok(mut nodes) = self.nodes.lock() {
-                    if let Some(ino) = nodes.known(&local_key(parent_id, name)) {
-                        nodes.rebind(ino, Kind::Remote(entry), parent_id);
-                    }
-                }
-                self.invalidate(parent_id);
+                self.promote_created(parent_id, name, path, created, open, sent);
                 sent.created += 1;
             }
             Err(_) if self.source.passing() => sent.waiting += 1,
@@ -1263,6 +1372,7 @@ impl Filesystem for Fs {
             Handle::Remote { content, how, .. } => {
                 lock(content)?.write(&*s.source, offset, data, how).map_err(errno)
             }
+            Handle::Local { write: false, .. } => Err(Errno::EBADF),
             Handle::Local { file, .. } => file.write_all_at(data, offset).map_err(Errno::from),
             Handle::Dir(_) => Err(Errno::EISDIR),
         });
@@ -1380,15 +1490,32 @@ impl Filesystem for Fs {
         name: &OsStr,
         _mode: u32,
         _umask: u32,
-        _flags: i32,
+        flags: i32,
         _kill_suid_gid: bool,
         _owner: fuser::Owner,
         reply: ReplyCreate,
     ) {
         let s = &self.0;
+        let write = (flags & libc::O_ACCMODE) != libc::O_RDONLY;
         let made = s.make_local(parent, name).and_then(|(_, path, file, attr)| {
-            *lock(&s.local)?.entry(path.clone()).or_insert(0) += 1;
-            Ok((attr, s.register(Handle::Local { file, path })?))
+            let mut open = lock(&s.local)?;
+            let state = open.entry(path.clone()).or_default();
+            state.opens += 1;
+            if write {
+                state.writes += 1;
+            }
+            drop(open);
+            let res = s.register(Handle::Local {
+                file,
+                path: path.clone(),
+                write,
+            });
+            if res.is_err() {
+                if let Ok(mut open) = s.local.lock() {
+                    release_local(&mut open, &path, write);
+                }
+            }
+            Ok((attr, res?))
         });
         match made {
             Ok((attr, fh)) => reply.created(&TTL, &attr, Generation(0), fh, FopenFlags::empty()),
