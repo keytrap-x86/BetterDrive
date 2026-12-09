@@ -785,38 +785,85 @@ impl Source for Drive {
     }
 
     fn read(&self, file_id: &str, offset: u64, len: u64) -> Result<Vec<u8>, String> {
-        // Called from one of Windows' threads, never from the runtime's.
+        // Called from one of Windows'/FUSE's threads, never from the runtime's.
+        if len == 0 {
+            return Ok(Vec::new());
+        }
         let (what, size, etag, remote_target) = self.file(file_id, offset == 0);
         let (graph, target_id) = match &remote_target {
             Some((rd, ri)) => (self.graph.clone().for_drive(rd.clone()), ri.as_str()),
             None => (self.graph.clone(), file_id),
         };
-        let first = self
-            .runtime
-            .block_on(graph.download_range_matching(target_id, offset, len, etag.as_deref()));
-        // If SharePoint bumped the eTag right after creation or an Office AutoSave
-        // before our next delta poll, a fresh read starting at offset 0 refreshes
-        // the live eTag (or falls back to an unconditional read if unavailable);
-        // cross-version splicing protection remains active at offset > 0.
-        let (size, result) = match first {
-            Err(bd_graph::GraphError::PreconditionFailed) => self.downloading.recover_precondition_failed(
-                file_id,
-                offset,
-                &what,
-                size,
-                || {
-                    self.runtime
-                        .block_on(graph.get_item(target_id))
-                        .map(|item| (item.size, item.etag))
-                },
-                |fresh_etag| match fresh_etag {
-                    Some(etag) => self
-                        .runtime
-                        .block_on(graph.download_range_matching(target_id, offset, len, Some(etag))),
-                    None => self.runtime.block_on(graph.download_range(target_id, offset, len)),
-                },
-            ),
-            other => (size, other),
+        let (size, result) = if len > bd_cloudfiles::CHUNK {
+            let slices: Vec<(u64, u64)> = bd_cloudfiles::chunks(offset, offset.saturating_add(len)).collect();
+            let join_parts = |parts: Vec<Vec<u8>>| {
+                let mut out = Vec::with_capacity(parts.iter().map(Vec::len).sum());
+                for part in parts {
+                    out.extend_from_slice(&part);
+                }
+                out
+            };
+            let first = self
+                .runtime
+                .block_on(graph.download_ranges_matching(
+                    target_id,
+                    &slices,
+                    etag.as_deref(),
+                    bd_graph::DOWNLOAD_PIPELINE_CONCURRENCY,
+                ))
+                .map(join_parts);
+            match first {
+                Err(bd_graph::GraphError::PreconditionFailed) => self.downloading.recover_precondition_failed(
+                    file_id,
+                    offset,
+                    &what,
+                    size,
+                    || {
+                        self.runtime
+                            .block_on(graph.get_item(target_id))
+                            .map(|item| (item.size, item.etag))
+                    },
+                    |fresh_etag| {
+                        self.runtime
+                            .block_on(graph.download_ranges_matching(
+                                target_id,
+                                &slices,
+                                fresh_etag,
+                                bd_graph::DOWNLOAD_PIPELINE_CONCURRENCY,
+                            ))
+                            .map(join_parts)
+                    },
+                ),
+                other => (size, other),
+            }
+        } else {
+            let first = self
+                .runtime
+                .block_on(graph.download_range_matching(target_id, offset, len, etag.as_deref()));
+            // If SharePoint bumped the eTag right after creation or an Office AutoSave
+            // before our next delta poll, a fresh read starting at offset 0 refreshes
+            // the live eTag (or falls back to an unconditional read if unavailable);
+            // cross-version splicing protection remains active at offset > 0.
+            match first {
+                Err(bd_graph::GraphError::PreconditionFailed) => self.downloading.recover_precondition_failed(
+                    file_id,
+                    offset,
+                    &what,
+                    size,
+                    || {
+                        self.runtime
+                            .block_on(graph.get_item(target_id))
+                            .map(|item| (item.size, item.etag))
+                    },
+                    |fresh_etag| match fresh_etag {
+                        Some(etag) => self
+                            .runtime
+                            .block_on(graph.download_range_matching(target_id, offset, len, Some(etag))),
+                        None => self.runtime.block_on(graph.download_range(target_id, offset, len)),
+                    },
+                ),
+                other => (size, other),
+            }
         };
         match result {
             Ok(bytes) => {
@@ -836,6 +883,145 @@ impl Source for Drive {
                 Err(reason)
             }
         }
+    }
+
+    fn read_chunks(
+        &self,
+        file_id: &str,
+        start: u64,
+        end: u64,
+        on_chunk: &mut dyn FnMut(u64, Vec<u8>) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let mut iter = bd_cloudfiles::chunks(start, end);
+        let Some((first_offset, first_len)) = iter.next() else {
+            return Ok(());
+        };
+        // Fast-path single-chunk reads without spawning pipeline tasks.
+        let Some(second) = iter.next() else {
+            let bytes = self.read(file_id, first_offset, first_len)?;
+            return on_chunk(first_offset, bytes);
+        };
+
+        let (what, size, etag, remote_target) = self.file(file_id, first_offset == 0);
+        let (graph, target_id) = match &remote_target {
+            Some((rd, ri)) => (self.graph.clone().for_drive(rd.clone()), ri.as_str()),
+            None => (self.graph.clone(), file_id),
+        };
+        let mut remaining = std::collections::VecDeque::new();
+        remaining.push_back((first_offset, first_len));
+        remaining.push_back(second);
+        remaining.extend(iter);
+
+        // Prime the cached download URL with the first chunk before pipelining
+        // the rest, so all concurrent chunk fetches share the cached URL and
+        // preserve offset-0 PreconditionFailed retry semantics.
+        let (o0, l0) = remaining.pop_front().unwrap();
+        let (size, first_bytes, active_etag) = {
+            let first = self
+                .runtime
+                .block_on(graph.download_range_matching(target_id, o0, l0, etag.as_deref()));
+            let mut refreshed_etag = etag.clone();
+            let (size, res) = match first {
+                Err(bd_graph::GraphError::PreconditionFailed) => self.downloading.recover_precondition_failed(
+                    file_id,
+                    o0,
+                    &what,
+                    size,
+                    || {
+                        self.runtime
+                            .block_on(graph.get_item(target_id))
+                            .map(|item| (item.size, item.etag))
+                    },
+                    |fresh_etag| {
+                        refreshed_etag = fresh_etag.map(str::to_owned);
+                        match fresh_etag {
+                            Some(e) => self
+                                .runtime
+                                .block_on(graph.download_range_matching(target_id, o0, l0, Some(e))),
+                            None => self.runtime.block_on(graph.download_range(target_id, o0, l0)),
+                        }
+                    },
+                ),
+                other => (size, other),
+            };
+            match res {
+                Ok(bytes) => (size, bytes, refreshed_etag),
+                Err(e) => {
+                    let reason = e.to_string();
+                    bd_activity::note(
+                        &self.account,
+                        bd_activity::Kind::Download,
+                        &what,
+                        bd_activity::Outcome::Failed,
+                        0,
+                        &reason,
+                    );
+                    return Err(reason);
+                }
+            }
+        };
+        bd_activity::downloaded(&self.account, file_id, &what, first_bytes.len() as u64, size);
+        on_chunk(o0, first_bytes)?;
+
+        let window = bd_graph::DOWNLOAD_PIPELINE_CONCURRENCY.max(1);
+        let mut in_flight: std::collections::VecDeque<(u64, tokio::task::JoinHandle<bd_graph::Result<Vec<u8>>>)> =
+            std::collections::VecDeque::with_capacity(window);
+
+        let spawn_one = |offset: u64, len: u64| {
+            let graph = graph.clone();
+            let id = target_id.to_owned();
+            let etag = active_etag.clone();
+            let handle = self
+                .runtime
+                .spawn(async move { graph.download_range_matching(&id, offset, len, etag.as_deref()).await });
+            (offset, handle)
+        };
+
+        while in_flight.len() < window {
+            let Some((offset, len)) = remaining.pop_front() else {
+                break;
+            };
+            in_flight.push_back(spawn_one(offset, len));
+        }
+
+        while let Some((offset, handle)) = in_flight.pop_front() {
+            if let Some((next_offset, next_len)) = remaining.pop_front() {
+                in_flight.push_back(spawn_one(next_offset, next_len));
+            }
+            let fetched = self.runtime.block_on(handle);
+            let bytes = match fetched {
+                Ok(Ok(bytes)) => bytes,
+                Ok(Err(e)) => {
+                    for (_, h) in in_flight {
+                        h.abort();
+                    }
+                    let reason = e.to_string();
+                    bd_activity::note(
+                        &self.account,
+                        bd_activity::Kind::Download,
+                        &what,
+                        bd_activity::Outcome::Failed,
+                        0,
+                        &reason,
+                    );
+                    return Err(reason);
+                }
+                Err(e) => {
+                    for (_, h) in in_flight {
+                        h.abort();
+                    }
+                    return Err(format!("download task failed: {e}"));
+                }
+            };
+            bd_activity::downloaded(&self.account, file_id, &what, bytes.len() as u64, size);
+            if let Err(e) = on_chunk(offset, bytes) {
+                for (_, h) in in_flight {
+                    h.abort();
+                }
+                return Err(e);
+            }
+        }
+        Ok(())
     }
 
     fn check_delete(&self, id: &str) -> Result<(), SourceError> {

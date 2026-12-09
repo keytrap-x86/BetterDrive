@@ -145,6 +145,11 @@ impl Mount {
     pub fn item_status(&self, relative: &Path) -> crate::ItemStatus {
         self.shared.item_status(relative)
     }
+
+    /// Waits for queued background mutations (`mkdir`, `remove`, `rename`) to finish.
+    pub fn flush_mutations(&self) {
+        self.shared.flush_mutations();
+    }
 }
 
 impl Drop for Mount {

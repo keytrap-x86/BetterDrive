@@ -23,10 +23,11 @@ use crate::acl_win::{
     clear_all_readonly_state, is_file_readonly, set_dir_readonly_acl, set_file_readonly, WritableDirGuard,
     WritableFileGuard,
 };
+use crate::move_queue::{spawn_move_worker, MoveQueue, QueuedMove};
 use crate::pool::{DedupPool, EnqueueResult};
 use crate::{
     chunks, mark, read_mark, read_mark_locked, read_mark_read_only, read_mark_shared, safe_entry_path, Entry,
-    Presentation, Refreshed, Sent, Source, SourceError, Wakeup, SETTLE,
+    Presentation, Refreshed, Sent, Source, SourceError, Wakeup, CHUNK, SETTLE,
 };
 
 /// Custom state property ID registered on the Cloud Files sync root for the
@@ -109,15 +110,16 @@ pub struct Mount {
     hydrations: Arc<DedupPool<PathBuf>>,
     deletes: Arc<DeleteQueue>,
     delete_worker: Option<std::thread::JoinHandle<()>>,
+    moves: Arc<MoveQueue>,
+    move_worker: Option<std::thread::JoinHandle<()>>,
     path: PathBuf,
 }
 
 impl Drop for Mount {
     fn drop(&mut self) {
         // Stop watching first, close background worker queues, then disconnect CFAPI
-        // (cancelling any in-flight placeholder hydrations), and finally close the delete
-        // queue so the worker flushes any remaining queued deletes into the durable outbox
-        // before exiting.
+        // (cancelling any in-flight placeholder hydrations), and finally close the
+        // delete/move mutation queues and join all workers.
         self.watcher.take();
         self.uploads.close();
         self.hydrations.close();
@@ -125,7 +127,11 @@ impl Drop for Mount {
         self.uploads.shutdown();
         self.hydrations.shutdown();
         self.deletes.close();
+        self.moves.close();
         if let Some(worker) = self.delete_worker.take() {
+            let _ = worker.join();
+        }
+        if let Some(worker) = self.move_worker.take() {
             let _ = worker.join();
         }
     }
@@ -281,6 +287,7 @@ pub fn mount(
             let props = existing.item_property_definitions();
             !same_path(&existing.path(), path)
                 || !existing.allow_pinning()
+                || existing.hydration_type() != HydrationType::Partial
                 || !existing
                     .hydration_policy()
                     .contains(HydrationPolicy::AutoDehydrationAllowed)
@@ -293,8 +300,8 @@ pub fn mount(
             .with_icon(&presentation.icon)
             .with_version(&presentation.version)
             .with_allow_pinning(true)
-            // A file is downloaded whole the first time it is read.
-            .with_hydration_type(HydrationType::Full)
+            // Hydrate only the byte ranges Windows actually requests.
+            .with_hydration_type(HydrationType::Partial)
             .with_hydration_policy(HydrationPolicy::AutoDehydrationAllowed)
             // A folder is listed the first time it is opened.
             .with_population_type(PopulationType::Full)
@@ -325,6 +332,7 @@ pub fn mount(
     let scan_dirty = Arc::new(AtomicBool::new(true));
     let touched = Arc::new(Mutex::new(HashSet::new()));
     let deletes = Arc::new(DeleteQueue::new());
+    let moves = Arc::new(MoveQueue::new());
     let swap_bases = Arc::new(Mutex::new(HashMap::new()));
     let ctx = Arc::new(WorkerContext {
         source: source.clone(),
@@ -383,6 +391,7 @@ pub fn mount(
         last_refusal: Mutex::new(None),
         refused_dirs: Mutex::new(HashSet::new()),
         deletes: deletes.clone(),
+        moves: moves.clone(),
         shared_icon: presentation.shared_icon.clone(),
         shared_label: if presentation.shared_label.is_empty() {
             "Shared".to_owned()
@@ -423,9 +432,24 @@ pub fn mount(
     };
     let delete_worker = spawn_delete_worker(
         deletes.clone(),
+        source.clone(),
+        stale.clone(),
+        presentation.display_name.clone(),
+    );
+    let move_worker = spawn_move_worker(
+        moves.clone(),
         source,
         stale,
-        presentation.display_name.clone(),
+        Duration::from_secs(2),
+        |item| {
+            // Windows marks a renamed item as changed; its content is not.
+            if !item.path.is_dir()
+                && unmodified(&item.path)
+                && with_mark(&item.path, |p| p.mark_in_sync(true, None).map(|_| ())).is_ok()
+            {
+                tell_shell_item(item.path.clone());
+            }
+        },
     );
     bd_activity::log_info(
         "folder",
@@ -443,6 +467,8 @@ pub fn mount(
         hydrations,
         deletes,
         delete_worker,
+        moves,
+        move_worker,
         path: path.to_owned(),
     })
 }
@@ -1429,7 +1455,7 @@ fn reconcile_dir(
                 continue;
             };
             present.insert(id.to_owned());
-            if item.file_name().to_string_lossy() != entry.name.as_str() {
+            if item.file_name().to_string_lossy() != entry.name.as_str() && !filter.is_moving(id) {
                 let Some(target) = safe_entry_path(dir, entry) else {
                     filter.note(format!(
                         "skipped renaming {} to unsafe remote name {:?}",
@@ -2985,6 +3011,8 @@ struct Filter {
     refused_dirs: Mutex<HashSet<PathBuf>>,
     /// Coalesced delete queue that collapses bottom-up child deletes into their parent folder.
     deletes: Arc<DeleteQueue>,
+    /// Ordered background queue for remote renames and moves.
+    moves: Arc<MoveQueue>,
     /// Icon resource & tooltip for the Status-column Shared (`👤`) badge.
     shared_icon: String,
     shared_label: String,
@@ -3628,6 +3656,14 @@ impl Filter {
             )
     }
 
+    fn is_moving(&self, id: &str) -> bool {
+        self.moves.contains(id)
+            || matches!(
+                self.pending.lock().unwrap_or_else(|p| p.into_inner()).get(id),
+                Some(Pending::Move { .. })
+            )
+    }
+
     fn is_swap_backup(&self, id: &str) -> bool {
         self.swap_backups
             .lock()
@@ -3946,25 +3982,17 @@ impl Filter {
                     attempts: 0,
                 });
             }
-            Pending::Move { parent_id, name } => match self.source.move_item(&id, &parent_id, &name) {
-                // Windows marks a renamed item as changed; its content is not.
-                Ok(()) => {
-                    let path = request.path();
-                    if !path.is_dir()
-                        && unmodified(&path)
-                        && with_mark(&path, |p| p.mark_in_sync(true, None).map(|_| ())).is_ok()
-                    {
-                        tell_shell_item(path);
-                    }
-                }
-                Err(err) => {
-                    if !err.passing {
-                        // Permanent refusal: the folder now differs from the source, so the next refresh puts it back.
-                        self.ctx.stale.store(true, Ordering::SeqCst);
-                        self.source.refused("move", &Self::name_of(request), &err);
-                    }
-                }
-            },
+            Pending::Move { parent_id, name } => {
+                // Execute remote moves/renames off Windows' callback threadpool in strict
+                // FIFO causal order so File Explorer never freezes during folder edits.
+                self.moves.push(QueuedMove {
+                    id,
+                    parent_id,
+                    name,
+                    path: request.path(),
+                    attempts: 0,
+                });
+            }
         }
     }
 
@@ -4102,20 +4130,24 @@ impl SyncFilter for Filter {
                 format!("Downloading on demand: {} ({total} B)", self.rel_what(&request.path())),
             );
         }
-        for (offset, len) in chunks(range.start, range.end) {
-            let bytes = self
-                .source
-                .read(&id, offset, len)
-                .map_err(|_| CloudErrorKind::NetworkUnavailable)?;
-            if bytes.len() as u64 != len {
+        let mut cloud_err: Option<CloudErrorKind> = None;
+        let stream_res = self.source.read_chunks(&id, range.start, range.end, &mut |offset, bytes| {
+            let expected = CHUNK.min(range.end.saturating_sub(offset));
+            if bytes.len() as u64 != expected {
                 // The file is not the size Windows was told: trigger a refresh.
                 self.ctx.stale.store(true, Ordering::SeqCst);
-                return Err(CloudErrorKind::NotInSync);
+                cloud_err = Some(CloudErrorKind::NotInSync);
+                return Err("size mismatch".into());
             }
-            ticket
-                .write_at(&bytes, offset)
-                .map_err(|_| CloudErrorKind::Unsuccessful)?;
-            let _ = ticket.report_progress(total, offset + len - range.start);
+            if ticket.write_at(&bytes, offset).is_err() {
+                cloud_err = Some(CloudErrorKind::Unsuccessful);
+                return Err("ticket write failed".into());
+            }
+            let _ = ticket.report_progress(total, (offset + expected).saturating_sub(range.start));
+            Ok(())
+        });
+        if stream_res.is_err() {
+            return Err(cloud_err.unwrap_or(CloudErrorKind::NetworkUnavailable));
         }
         // Let Explorer refresh the Status icon once hydration finishes.
         tell_shell_item(request.path());
@@ -4588,6 +4620,7 @@ mod tests {
             last_refusal: Mutex::new(None),
             refused_dirs: Mutex::new(HashSet::new()),
             deletes: Arc::new(DeleteQueue::new()),
+            moves: Arc::new(MoveQueue::new()),
             shared_icon: String::new(),
             shared_label: String::new(),
             readonly_icon: String::new(),
