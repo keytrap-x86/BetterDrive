@@ -342,3 +342,58 @@ async fn empty_file_uploads_send_explicit_content_length() {
     let replaced = c.upload_replace("E1", "e1", &empty).await.unwrap();
     assert_eq!(replaced.etag.as_deref(), Some("e2"));
 }
+
+#[tokio::test]
+async fn web_url_and_item_web_actions_reject_non_https_and_encode_sharepoint_ids() {
+    let server = MockServer::start().await;
+    let mock_non_https = r#"{"id":"1","webUrl":"file:///tmp/canary.txt","sharepointIds":{"siteUrl":"https://contoso.sharepoint.com/sites/Team","listId":"1111&injected=1","listItemId":"42#frag"}}"#;
+    Mock::given(method("GET"))
+        .and(path("/me/drive/items/1"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(mock_non_https, "application/json"))
+        .mount(&server)
+        .await;
+
+    let mock_https_encoded = r#"{"id":"2","webUrl":"https://contoso.sharepoint.com/sites/Team/Doc.docx","sharepointIds":{"siteUrl":"https://contoso.sharepoint.com/sites/Team","listId":"1111&injected=1","listItemId":"42#frag"}}"#;
+    Mock::given(method("GET"))
+        .and(path("/me/drive/items/2"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(mock_https_encoded, "application/json"))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/me/drive/items/1/createLink"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({ "link": { "webUrl": "javascript:alert(1)" } })),
+        )
+        .mount(&server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/me/drive/items/2/createLink"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({ "link": { "webUrl": "https://1drv.ms/u/s!ValidLink" } })),
+        )
+        .mount(&server)
+        .await;
+
+    let c = client(&server);
+    assert!(c.web_url("1").await.is_err());
+    assert!(c.item_web_actions("1").await.is_err());
+    assert!(c.view_link("1", "organization").await.is_err());
+
+    let actions = c.item_web_actions("2").await.unwrap();
+    assert_eq!(actions.view_online, "https://contoso.sharepoint.com/sites/Team/Doc.docx");
+    assert!(actions.share.contains("listId=1111%26injected%3D1"));
+    assert!(actions.share.contains("listItemId=42%23frag"));
+    assert!(actions.manage_access.contains("listId=1111%26injected%3D1"));
+    assert!(actions.manage_access.contains("listItemId=42%23frag"));
+    assert!(actions.version_history.contains("list=%7B1111%26injected%3D1%7D"));
+    assert!(actions.version_history.contains("ID=42%23frag"));
+
+    assert_eq!(
+        c.view_link("2", "organization").await.unwrap(),
+        "https://1drv.ms/u/s!ValidLink"
+    );
+}

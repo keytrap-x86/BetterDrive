@@ -1619,9 +1619,10 @@ impl Bridge {
                     .collect()
             })
             .unwrap_or_default();
+        let page = validated_release_page(release["html_url"].as_str());
         Ok(json!({
             "version": release["tag_name"].as_str().unwrap_or_default().trim_start_matches('v'),
-            "page": release["html_url"],
+            "page": page,
             "assets": assets,
         }))
     }
@@ -1846,6 +1847,40 @@ fn write_atomic_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         return Err(e);
     }
     Ok(())
+}
+
+/// Returns true if `raw` parses as an `https` URL with a non-empty host.
+pub fn is_valid_https_url(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+        return false;
+    }
+    let Some(rest) = trimmed
+        .get(..8)
+        .filter(|prefix| prefix.eq_ignore_ascii_case("https://"))
+        .map(|_| &trimmed[8..])
+    else {
+        return false;
+    };
+    if rest.is_empty() || rest.starts_with(['/', '\\', '?', '#']) {
+        return false;
+    }
+    url::Url::parse(trimmed)
+        .ok()
+        .is_some_and(|u| u.scheme() == "https" && u.host_str().is_some_and(|h| !h.is_empty()))
+}
+
+fn validated_release_page(raw: Option<&str>) -> Option<String> {
+    let trimmed = raw?.trim();
+    if !is_valid_https_url(trimmed) {
+        return None;
+    }
+    let parsed = url::Url::parse(trimmed).ok()?;
+    if parsed.scheme() == "https" && parsed.host_str().is_some_and(|h| h.eq_ignore_ascii_case("github.com")) {
+        Some(trimmed.to_owned())
+    } else {
+        None
+    }
 }
 
 /// Is version `candidate` newer than `current`? Compares the numbers of
@@ -2452,5 +2487,46 @@ mod tests {
         });
         std::fs::write(root_path.join("token.json"), token_v2.to_string()).unwrap();
         assert_eq!(ask(&healed, json!({"op": "status"}))["ok"]["signedIn"], true);
+    }
+
+    #[test]
+    fn validated_release_page_enforces_https_github_host() {
+        assert_eq!(
+            validated_release_page(Some("https://github.com/keytrap-x86/BetterDrive/releases/tag/v1.0.0")).as_deref(),
+            Some("https://github.com/keytrap-x86/BetterDrive/releases/tag/v1.0.0")
+        );
+        for bad in [
+            None,
+            Some(""),
+            Some("file:///tmp/canary.txt"),
+            Some("javascript:alert(1)"),
+            Some("JavaScript:alert(1)"),
+            Some("http://github.com/keytrap-x86/BetterDrive/releases/tag/v1.0.0"),
+            Some("HTTP://github.com/keytrap-x86/BetterDrive/releases/tag/v1.0.0"),
+            Some("https://evil.example/keytrap-x86/BetterDrive"),
+            Some("https://github.com.evil.example/releases"),
+            Some("https://"),
+        ] {
+            assert_eq!(validated_release_page(bad), None, "expected {bad:?} to be rejected");
+        }
+    }
+
+    #[test]
+    fn is_valid_https_url_rejects_unsafe_and_hostless_urls() {
+        assert!(is_valid_https_url("https://onedrive.live.com/?v=managestorage"));
+        assert!(is_valid_https_url("https://contoso.sharepoint.com/sites/Team"));
+        for bad in [
+            "",
+            "file:///tmp/canary.txt",
+            "FILE:///tmp/canary.txt",
+            "javascript:alert(1)",
+            "JavaScript:alert(1)",
+            "http://example.com",
+            "HTTP://example.com",
+            "https://",
+            "https:///path",
+        ] {
+            assert!(!is_valid_https_url(bad), "expected {bad:?} to be rejected");
+        }
     }
 }
