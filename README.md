@@ -32,7 +32,7 @@ BetterDrive mounts your OneDrive and SharePoint libraries natively in **File Exp
 | **Native macOS 13+ integration** | ✅ | ✅ | Apple File Provider (`~/Library/CloudStorage`) |
 | **Native Linux desktop app & mount** | ✅ | ❌ | On-demand FUSE mount + GPUI desktop app + `.deb`/archive |
 | **Files on Demand (hydrate / free up space)** | ✅ | ✅ | Per-file & bulk *Download all* / *Free up space* with disk preflight check |
-| **Real-time delta sync (create, edit, move, delete)** | ✅ | ✅ | Automatic 10 s delta polling + safe conflict/refusal handling |
+| **Real-time delta sync (create, edit, move, delete)** | ✅ | ✅ | Direct Microsoft Graph Socket.IO push notifications with automatic polling fallback (60 s safety / 10 s fallback) + safe conflict/refusal handling |
 | **Personal, Work/School & SharePoint libraries** | ✅ | ✅ | Multi-account side by side + SharePoint browser *"Sync"* links |
 | **Explorer / Finder context actions** | ✅ | ✅ | Dedicated `BetterDrive ▸` Explorer submenu (Win) & Finder actions (macOS): *Share*, *Copy link*, *Manage access*, *View online*, *Version history* |
 | **Microsoft Office AutoSave & Co-Authoring** | ✅ Win / ⚠️ macOS | ✅ | Native Office URI (`ms-word:`/`ms-excel:`/`ms-powerpoint:`) + atomic safe-save on Windows with zero OneDrive dependency; macOS File Provider XPC bridge in progress |

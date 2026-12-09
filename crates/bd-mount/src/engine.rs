@@ -11,6 +11,7 @@ use bd_graph::{GraphClient, RemoteDrive};
 use bd_provider::Provider;
 use bd_store::Store;
 use bd_sync::observe_remote;
+use bd_sync::push::{PushConfig, PushHandle, PushWatcher};
 use tokio::sync::Notify;
 
 /// The adapter of this system, serving the folder.
@@ -34,8 +35,10 @@ thread_local! {
 const PAGE: u32 = 500;
 /// Local changes are looked at this often.
 const TICK: Duration = Duration::from_secs(2);
-/// OneDrive is asked for changes once in this many ticks (every 10 s).
-const POLL_EVERY: u32 = 5;
+/// Fallback polling cadence when Socket.IO push notifications are disconnected (every 10 s).
+const POLL_EVERY_FALLBACK: u32 = 5;
+/// Safety polling cadence while the Socket.IO push stream is connected and healthy (every 60 s).
+const POLL_EVERY_PUSH: u32 = 30;
 
 /// Where changes made in the folder may be sent to OneDrive.
 #[derive(Debug, Clone)]
@@ -72,8 +75,10 @@ pub struct Config {
     /// it is a mount point and stays empty on disk).
     pub folder: PathBuf,
     pub write_folder: WriteFolder,
-    /// Read OneDrive's changes every 10 s. `false` when someone else keeps
-    /// the database up to date and calls [`Engine::signal`] after each read.
+    /// Poll OneDrive for remote changes via Microsoft Graph push notifications
+    /// (60 s safety poll when connected, 10 s fallback when disconnected).
+    /// `false` when someone else keeps the database up to date and calls
+    /// [`Engine::signal`] after each read.
     pub poll: bool,
     /// Windows: the icon of the folder, for example `C:\\path\\app.exe,0`.
     pub icon: String,
@@ -832,14 +837,38 @@ async fn serve(
     let mut ticks = tokio::time::interval(TICK);
     ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut tick = 0u32;
+    let mut ticks_since_poll = POLL_EVERY_FALLBACK;
+    let mut push_due = false;
     let mut prefs = bd_ffi::prefs::sync(&config.data_dir);
+    let push_handle: Option<PushHandle> = if config.poll {
+        let data_dir = config.data_dir.clone();
+        Some(PushWatcher::spawn(
+            Arc::new(delta.clone()),
+            Arc::new(move || bd_ffi::prefs::sync(&data_dir).paused),
+            PushConfig::default(),
+        ))
+    } else {
+        None
+    };
     loop {
+        let push_wait = async {
+            match push_handle.as_ref() {
+                Some(h) => h.notified().await,
+                None => std::future::pending::<()>().await,
+            }
+        };
         tokio::select! {
             _ = stop.notified() => break,
             _ = nudge.notified() => {
                 refresh = true;
             }
-            _ = ticks.tick() => {}
+            _ = push_wait => {
+                push_due = true;
+            }
+            _ = ticks.tick() => {
+                tick = tick.wrapping_add(1);
+                ticks_since_poll = ticks_since_poll.saturating_add(1);
+            }
         }
         let now = bd_ffi::prefs::sync(&config.data_dir);
         if now.hidden_folders != prefs.hidden_folders || now.paused != prefs.paused {
@@ -851,12 +880,19 @@ async fn serve(
         }
         prefs = now;
         if prefs.paused {
+            push_due = false;
             continue;
         }
         // What was created or modified in the folder goes first.
         tokio::task::block_in_place(|| mounted.send_local_changes());
-        tick += 1;
-        if config.poll && tick % POLL_EVERY == 1 {
+        let poll_every = if push_handle.as_ref().is_some_and(|h| h.is_connected()) {
+            POLL_EVERY_PUSH
+        } else {
+            POLL_EVERY_FALLBACK
+        };
+        let should_poll = config.poll && (std::mem::take(&mut push_due) || ticks_since_poll >= poll_every);
+        if should_poll {
+            ticks_since_poll = 0;
             if let Some(updates) = updates.as_mut() {
                 match observe_remote(&mut delta, updates, drive_id, |_| {}).await {
                     Ok(scan) => {
@@ -939,6 +975,9 @@ async fn serve(
             // Folders are listed from the database: forgetting what was listed is enough.
             mounted.refresh();
         }
+    }
+    if let Some(handle) = push_handle {
+        handle.stop();
     }
     bd_activity::log_info("folder", &folder_label, "Folder engine stopped");
     drop(mounted);

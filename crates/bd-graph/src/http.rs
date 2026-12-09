@@ -14,7 +14,7 @@ use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 
 use crate::limits::{self, Direction};
 use crate::wire::{parse_delta_page, parse_item};
-use crate::{DeltaSource, GraphError, RemoteDrive, Result};
+use crate::{DeltaSource, GraphError, PushSubscriptionSource, RemoteDrive, Result, SocketIoSubscription};
 
 /// Above this, an upload session is used (Microsoft recommends 10 MiB per chunk).
 const SIMPLE_UPLOAD_MAX: u64 = 4 * 1024 * 1024;
@@ -133,6 +133,42 @@ impl GraphClient {
             Some(id) => format!("{}/drives/{}", self.base, encode(id)),
             None => format!("{}/me/drive", self.base),
         }
+    }
+
+    /// Requests a direct Microsoft Graph Socket.IO push-notification endpoint
+    /// (`/me/drive/root/subscriptions/socketIo` or `/drives/{drive_id}/root/subscriptions/socketIo`).
+    pub async fn socket_io_subscription(&self) -> Result<SocketIoSubscription> {
+        #[derive(Deserialize)]
+        struct Wire {
+            #[serde(default)]
+            id: Option<String>,
+            #[serde(rename = "notificationUrl", default)]
+            notification_url: String,
+            #[serde(rename = "expirationDateTime", default)]
+            expiration_date_time: Option<String>,
+        }
+        let url = format!("{}/root/subscriptions/socketIo", self.drive_path());
+        let body = self.get(&url).await?;
+        let w: Wire = serde_json::from_slice(&body)?;
+        if w.notification_url.trim().is_empty() {
+            return Err(GraphError::Status {
+                status: 502,
+                body: "missing notificationUrl in Graph socketIo subscription response".into(),
+            });
+        }
+        Ok(SocketIoSubscription {
+            id: w.id.filter(|s| !s.is_empty()),
+            notification_url: w.notification_url,
+            expiration_date_time: w.expiration_date_time.filter(|s| !s.is_empty()),
+        })
+    }
+
+    /// Returns the remaining shared `Retry-After` throttle duration, if any.
+    pub fn throttle_remaining(&self) -> Option<Duration> {
+        self.throttle_until
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .and_then(|until| until.checked_duration_since(tokio::time::Instant::now()))
     }
 
     pub async fn drive_info(&self) -> Result<DriveInfo> {
@@ -921,6 +957,17 @@ impl DeltaSource for GraphClient {
         };
         let body = self.get(url).await?;
         Ok(parse_delta_page(&body)?)
+    }
+}
+
+#[async_trait]
+impl PushSubscriptionSource for GraphClient {
+    async fn socket_io_subscription(&self) -> Result<Option<SocketIoSubscription>> {
+        GraphClient::socket_io_subscription(self).await.map(Some)
+    }
+
+    fn throttle_remaining(&self) -> Option<Duration> {
+        GraphClient::throttle_remaining(self)
     }
 }
 

@@ -35,7 +35,7 @@ BetterDrive keeps the entire remote file tree in an on-disk SQLite database rath
 ## Capabilities and Constraints
 
 - **Confirmed capabilities:**
-  - Full Microsoft Graph delta-feed reading with 10 s background polling and on-demand file downloads.
+  - Full Microsoft Graph delta-feed reading with direct Socket.IO push notifications, automatic polling fallback (60 s safety poll when connected, 10 s fallback when disconnected), and on-demand file downloads.
   - Guarded writes (create, modify, rename, move, delete) currently scoped to one user-chosen folder; changes outside the write folder are blocked before any network call and logged with translatable reasons.
   - Multi-account and SharePoint document library support on Windows and Linux.
   - Pause/resume, filename/extension exclusions, download/upload bandwidth limits, top-level folder selection, storage quota view, unlink computer, and desktop notifications.

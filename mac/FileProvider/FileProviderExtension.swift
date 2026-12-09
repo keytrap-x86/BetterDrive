@@ -24,7 +24,9 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
     }()
     private var engine: Engine?
     private var rootID: String?
-    private var watcher: DispatchSourceTimer?
+    private var lastSignaledAnchor: Int64?
+    private var watching = false
+    private let pushQueue = DispatchQueue(label: "betterdrive.push", qos: .utility)
     private var reimportChecked = false
     private static let reimportVersion = 1
 
@@ -59,8 +61,13 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
     }
 
     func invalidate() {
-        watcher?.cancel()
-        watcher = nil
+        let currentEngine: Engine? = queue.sync {
+            watching = false
+            return engine
+        }
+        if let currentEngine {
+            try? currentEngine.call("stop_push")
+        }
         transfers.cancelAllOperations()
     }
 
@@ -71,24 +78,60 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
         transfers.addOperation(op)
     }
 
-    /// While the extension runs, it reads OneDrive again every 10 seconds and
-    /// tells the system when something is new. A read with no change is a
-    /// single small request. The app does the same: the engine avoids duplicates.
+    /// Watches OneDrive via Microsoft Graph Socket.IO push notifications (with a
+    /// 60-second safety poll while connected, reverting to 10-second polling when
+    /// disconnected). Tracks `lastSignaledAnchor` so Finder is signaled even when
+    /// the desktop app wins `refresh.lock` and this process receives `skipped: true`.
     private func startWatching() {
-        let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
-        timer.schedule(deadline: .now() + 5, repeating: 10, leeway: .seconds(2))
-        timer.setEventHandler { [weak self] in
-            guard let self, let (engine, _) = try? self.queue.sync(execute: { try self.ready() }) else { return }
-            guard let reply = try? engine.call("refresh", ["min_interval": 8]) as? [String: Any] else { return }
+        queue.sync { watching = true }
+        pushQueue.asyncAfter(deadline: .now() + 5) { [weak self] in
+            self?.runWatchLoop()
+        }
+    }
+
+    private func isWatching() -> Bool {
+        queue.sync { watching }
+    }
+
+    private func runWatchLoop() {
+        while isWatching() {
+            guard let (engine, _) = try? queue.sync(execute: { try self.ready() }) else {
+                Thread.sleep(forTimeInterval: 10)
+                continue
+            }
+            let waitReply = try? engine.call(
+                "wait_push",
+                ["connected_ms": 60_000, "fallback_ms": 10_000]
+            ) as? [String: Any]
+            guard isWatching() else { break }
+            let reason = (waitReply?["reason"] as? String) ?? "poll"
+            if reason == "stopped" {
+                break
+            }
+            let minInterval = (reason == "push") ? 1 : 8
+            guard let reply = try? engine.call("refresh", ["min_interval": minInterval]) as? [String: Any] else {
+                continue
+            }
             let upserted = (reply["upserted"] as? NSNumber)?.intValue ?? 0
             let deleted = (reply["deleted"] as? NSNumber)?.intValue ?? 0
             let permsUpdated = (reply["permsUpdated"] as? NSNumber)?.intValue ?? 0
-            if upserted + deleted + permsUpdated > 0 {
+            let anchor = (reply["anchor"] as? NSNumber)?.int64Value
+            let anchorAdvanced: Bool = queue.sync {
+                guard let anchor else { return false }
+                let advanced = self.lastSignaledAnchor.map { anchor > $0 } ?? false
+                if let current = self.lastSignaledAnchor {
+                    if anchor > current {
+                        self.lastSignaledAnchor = anchor
+                    }
+                } else {
+                    self.lastSignaledAnchor = anchor
+                }
+                return advanced
+            }
+            if upserted + deleted + permsUpdated > 0 || anchorAdvanced {
                 NSFileProviderManager(for: self.domain)?.signalEnumerator(for: .workingSet) { _ in }
             }
         }
-        timer.resume()
-        watcher = timer
     }
 
     /// Opens the engine once (avoiding Tokio runtime churn) and verifies the active
@@ -115,9 +158,13 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
         }
         if let previous = rootID, previous != id {
             // Switched account: force Finder to re-enumerate under the new root.
+            lastSignaledAnchor = nil
             NSFileProviderManager(for: domain)?.signalEnumerator(for: .workingSet) { _ in }
         }
         rootID = id
+        if lastSignaledAnchor == nil, let anchor = (try? opened.call("anchor") as? NSNumber)?.int64Value {
+            lastSignaledAnchor = anchor
+        }
         reimportIfNeeded()
         return (opened, id)
     }

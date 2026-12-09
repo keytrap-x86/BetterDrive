@@ -50,6 +50,7 @@ use bd_auth::{Authenticator, BrowserLogin, DeviceCode, DEFAULT_SCOPES};
 use bd_graph::{GraphClient, RemoteDrive};
 use bd_provider::{Item, Provider, ProviderError};
 use bd_store::Store;
+pub use bd_sync::push::{PushConfig, WaitOutcome, FALLBACK_POLL_INTERVAL, SAFETY_POLL_INTERVAL};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -133,6 +134,14 @@ pub struct Bridge {
     failed_token_fp: Mutex<Option<Option<[u8; 32]>>>,
     /// Items received so far by the read of OneDrive in progress; 0 when idle.
     reading: AtomicU64,
+    /// Optional Socket.IO push-notification watcher for near-instant remote wake-ups.
+    push: Mutex<Option<bd_sync::push::PushHandle>>,
+}
+
+impl Drop for Bridge {
+    fn drop(&mut self) {
+        self.stop_push();
+    }
 }
 
 /// The database is open; the account may not be known yet.
@@ -254,6 +263,17 @@ enum Request {
         /// Do nothing if a read (by this process or another) happened less than this many seconds ago.
         min_interval: Option<u64>,
     },
+    /// Blocks until a push notification arrives or the adaptive safety/fallback poll timer elapses.
+    #[serde(rename = "wait_push")]
+    WaitPush {
+        #[serde(default)]
+        connected_ms: Option<u64>,
+        #[serde(default)]
+        fallback_ms: Option<u64>,
+    },
+    /// Stops the background push-notification watcher cleanly.
+    #[serde(rename = "stop_push")]
+    StopPush,
     Fetch {
         id: String,
         dest: PathBuf,
@@ -432,6 +452,7 @@ impl Bridge {
             needs_sign_in: AtomicBool::new(false),
             failed_token_fp: Mutex::new(None),
             reading: AtomicU64::new(0),
+            push: Mutex::new(None),
         })
     }
 
@@ -521,6 +542,31 @@ impl Bridge {
                 return self.write(write::Op::Delete { id, base, recursive })
             }
             Request::Refresh { min_interval } => return self.refresh(min_interval),
+            Request::WaitPush {
+                connected_ms,
+                fallback_ms,
+            } => {
+                let connected = connected_ms
+                    .map(std::time::Duration::from_millis)
+                    .unwrap_or(SAFETY_POLL_INTERVAL);
+                let fallback = fallback_ms
+                    .map(std::time::Duration::from_millis)
+                    .unwrap_or(FALLBACK_POLL_INTERVAL);
+                let outcome = self.wait_push(connected, fallback);
+                let reason = match outcome {
+                    WaitOutcome::Push => "push",
+                    WaitOutcome::Poll => "poll",
+                    WaitOutcome::Stopped => "stopped",
+                };
+                return Ok(json!({
+                    "reason": reason,
+                    "pushConnected": self.push_connected(),
+                }));
+            }
+            Request::StopPush => {
+                self.stop_push();
+                return Ok(Value::Null);
+            }
             other => other,
         };
         match req {
@@ -553,6 +599,13 @@ impl Bridge {
                     .collect();
                 let before = prefs::sync(&self.data_dir);
                 let after = prefs::store(&self.data_dir, wanted).map_err(internal)?;
+                if before.paused && !after.paused {
+                    if let Ok(slot) = self.push.lock() {
+                        if let Some(handle) = slot.as_ref() {
+                            handle.nudge();
+                        }
+                    }
+                }
                 // Folders shown or left out since: the system must list them again.
                 if let Ok(inner) = self.inner.lock() {
                     if let (Ok(provider), Ok(drive)) = (inner.provider(), inner.drive()) {
@@ -736,6 +789,7 @@ impl Bridge {
                     }
                 }
                 self.clear_needs_sign_in();
+                self.stop_push();
                 if let Ok(mut cached) = self.graph.lock() {
                     *cached = None;
                 }
@@ -831,7 +885,9 @@ impl Bridge {
                     "more": c.more,
                 }))
             }
-            Request::Refresh { .. } => unreachable!("handled above"),
+            Request::Refresh { .. } | Request::WaitPush { .. } | Request::StopPush => {
+                unreachable!("handled above")
+            }
             Request::CreateFolder { .. }
             | Request::CreateFile { .. }
             | Request::Replace { .. }
@@ -889,13 +945,90 @@ impl Bridge {
         Failure::new("network", e)
     }
 
+    /// Returns the current SQLite change anchor without holding locks across network I/O.
+    fn current_anchor(&self) -> Option<i64> {
+        let mut inner = self.inner.lock().ok()?;
+        inner.adopt_account();
+        inner.provider().ok()?.anchor().ok()
+    }
+
+    /// Returns `true` when the Socket.IO push stream for this drive is connected.
+    pub fn push_connected(&self) -> bool {
+        self.push
+            .lock()
+            .ok()
+            .and_then(|slot| slot.as_ref().map(|h| h.is_connected()))
+            .unwrap_or(false)
+    }
+
+    /// Starts the background Socket.IO push watcher if signed in and not already running.
+    fn ensure_push_started(&self) -> Option<bd_sync::push::PushHandle> {
+        if !self.auth.is_logged_in() || self.needs_sign_in_active() {
+            return None;
+        }
+        if let Ok(slot) = self.push.lock() {
+            if let Some(existing) = slot.as_ref() {
+                return Some(existing.clone());
+            }
+        }
+        let graph = self.graph().ok()?;
+        let data_dir = self.data_dir.clone();
+        let _guard = self.runtime.enter();
+        let handle = bd_sync::push::PushWatcher::spawn(
+            Arc::new(graph),
+            Arc::new(move || prefs::sync(&data_dir).paused),
+            PushConfig::default(),
+        );
+        if let Ok(mut slot) = self.push.lock() {
+            if let Some(existing) = slot.as_ref() {
+                handle.stop();
+                return Some(existing.clone());
+            }
+            *slot = Some(handle.clone());
+        }
+        Some(handle)
+    }
+
+    /// Waits for either a debounced Socket.IO push notification or the adaptive
+    /// safety/fallback poll timer (60 s while connected, 10 s when disconnected).
+    pub fn wait_push(
+        &self,
+        poll_when_connected: std::time::Duration,
+        poll_when_disconnected: std::time::Duration,
+    ) -> WaitOutcome {
+        if let Some(handle) = self.ensure_push_started() {
+            self.runtime
+                .block_on(handle.wait_for_sync(poll_when_connected, poll_when_disconnected))
+        } else {
+            self.runtime
+                .block_on(tokio::time::sleep(poll_when_disconnected));
+            WaitOutcome::Poll
+        }
+    }
+
+    /// Stops the background push watcher, if running.
+    pub fn stop_push(&self) {
+        if let Ok(mut slot) = self.push.lock() {
+            if let Some(handle) = slot.take() {
+                handle.stop();
+            }
+        }
+    }
+
     /// Runs a delta refresh on a dedicated SQLite WAL connection so `self.inner`
     /// is never held across network I/O (concurrent Finder/Explorer queries stay responsive).
     /// Serialized across processes with `refresh.lock` to prevent concurrent delta stampedes.
     fn refresh(&self, min_interval: Option<u64>) -> Reply {
         prefs::sync(&self.data_dir);
         if min_interval.is_some() && prefs::current().paused {
-            return Ok(json!({ "skipped": true, "pages": 0, "upserted": 0, "deleted": 0 }));
+            return Ok(json!({
+                "skipped": true,
+                "pages": 0,
+                "upserted": 0,
+                "deleted": 0,
+                "anchor": self.current_anchor(),
+                "pushConnected": self.push_connected(),
+            }));
         }
         let lock_path = self.data_dir.join("refresh.lock");
         let lock_file = std::fs::OpenOptions::new()
@@ -909,7 +1042,14 @@ impl Bridge {
             if min_interval.is_some() {
                 // Background / periodic refresh: skip immediately if another refresh is already in flight.
                 if matches!(f.try_lock(), Err(std::fs::TryLockError::WouldBlock)) {
-                    return Ok(json!({ "skipped": true, "pages": 0, "upserted": 0, "deleted": 0 }));
+                    return Ok(json!({
+                        "skipped": true,
+                        "pages": 0,
+                        "upserted": 0,
+                        "deleted": 0,
+                        "anchor": self.current_anchor(),
+                        "pushConnected": self.push_connected(),
+                    }));
                 }
             } else {
                 // Explicit user refresh: wait for any in-flight refresh to finish cleanly.
@@ -924,7 +1064,14 @@ impl Bridge {
                 .and_then(|t| t.elapsed().ok())
                 .is_some_and(|age| age.as_secs() < min);
             if recent {
-                return Ok(json!({ "skipped": true, "pages": 0, "upserted": 0, "deleted": 0 }));
+                return Ok(json!({
+                    "skipped": true,
+                    "pages": 0,
+                    "upserted": 0,
+                    "deleted": 0,
+                    "anchor": self.current_anchor(),
+                    "pushConnected": self.push_connected(),
+                }));
             }
         }
         let _ = std::fs::write(&stamp, b"");
@@ -1009,6 +1156,7 @@ impl Bridge {
             "deleted": scan.deleted,
             "permsUpdated": perms_updated,
             "anchor": anchor,
+            "pushConnected": self.push_connected(),
         }))
     }
 
@@ -2408,5 +2556,66 @@ mod tests {
         });
         std::fs::write(root_path.join("token.json"), token_v2.to_string()).unwrap();
         assert_eq!(ask(&healed, json!({"op": "status"}))["ok"]["signedIn"], true);
+    }
+
+    #[test]
+    fn skipped_refresh_always_returns_current_sqlite_anchor() {
+        let dir = data_dir();
+        let b = Bridge::open(dir.path()).unwrap();
+        let initial_anchor = ask(&b, json!({"op": "anchor"}))["ok"].as_i64().unwrap();
+        assert!(initial_anchor > 0);
+
+        // 1. Skipped due to recent refresh.stamp still returns the current anchor.
+        std::fs::write(dir.path().join("refresh.stamp"), b"").unwrap();
+        let reply = ask(&b, json!({"op": "refresh", "min_interval": 60}))["ok"].clone();
+        assert_eq!(reply["skipped"], true);
+        assert_eq!(reply["upserted"], 0);
+        assert_eq!(reply["deleted"], 0);
+        assert_eq!(reply["anchor"].as_i64(), Some(initial_anchor));
+
+        // Simulate another process (e.g. desktop app) advancing state.db while refresh.stamp is fresh.
+        {
+            let mut store = Store::open(&dir.path().join("state.db")).unwrap();
+            let drive = store.list_drives().unwrap()[0].drive_id;
+            store
+                .apply_delta_page(
+                    drive,
+                    &[item("NEW_FROM_APP", Some("D"), "remote-edit.txt", false)],
+                    None,
+                    Some("fin-app"),
+                )
+                .unwrap();
+        }
+        std::fs::write(dir.path().join("refresh.stamp"), b"").unwrap();
+        let reply2 = ask(&b, json!({"op": "refresh", "min_interval": 60}))["ok"].clone();
+        assert_eq!(reply2["skipped"], true);
+        let new_anchor = reply2["anchor"].as_i64().expect("anchor must be present on skipped refresh");
+        assert!(
+            new_anchor > initial_anchor,
+            "skipped refresh must expose the advanced SQLite anchor ({new_anchor} > {initial_anchor})"
+        );
+
+        // 2. Skipped due to refresh.lock contention still returns the advanced anchor.
+        let lock_file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(dir.path().join("refresh.lock"))
+            .unwrap();
+        lock_file.lock().unwrap();
+        let reply_locked = ask(&b, json!({"op": "refresh", "min_interval": 60}))["ok"].clone();
+        assert_eq!(reply_locked["skipped"], true);
+        assert_eq!(reply_locked["anchor"].as_i64(), Some(new_anchor));
+        drop(lock_file);
+
+        // 3. Skipped due to paused state still returns the advanced anchor.
+        assert_eq!(
+            ask(&b, json!({"op": "set_prefs", "prefs": {"paused": true}}))["ok"]["paused"],
+            true
+        );
+        let reply_paused = ask(&b, json!({"op": "refresh", "min_interval": 60}))["ok"].clone();
+        assert_eq!(reply_paused["skipped"], true);
+        assert_eq!(reply_paused["anchor"].as_i64(), Some(new_anchor));
     }
 }

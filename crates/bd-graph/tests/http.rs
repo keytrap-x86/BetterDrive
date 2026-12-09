@@ -342,3 +342,77 @@ async fn empty_file_uploads_send_explicit_content_length() {
     let replaced = c.upload_replace("E1", "e1", &empty).await.unwrap();
     assert_eq!(replaced.etag.as_deref(), Some("e2"));
 }
+
+#[tokio::test]
+async fn socket_io_subscription_fetches_personal_and_sharepoint_endpoints() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/me/drive/root/subscriptions/socketIo"))
+        .and(header("authorization", "Bearer jeton"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "id": "sub-personal",
+            "notificationUrl": "https://f3hb0mpua.svc.ms/zbaehwg/callback?snthgk=abc",
+            "expirationDateTime": "2026-12-09T12:34:56Z"
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/drives/b%21sp%2Ddrive/root/subscriptions/socketIo"))
+        .and(header("authorization", "Bearer jeton"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "id": "sub-sp",
+            "notificationUrl": "https://sp.svc.ms/callback?token=xyz",
+            "expirationDateTime": "2026-12-09T14:00:00.000Z"
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let personal = client(&server).socket_io_subscription().await.unwrap();
+    assert_eq!(personal.id.as_deref(), Some("sub-personal"));
+    assert_eq!(
+        personal.notification_url,
+        "https://f3hb0mpua.svc.ms/zbaehwg/callback?snthgk=abc"
+    );
+    assert_eq!(
+        personal.expiration_date_time.as_deref(),
+        Some("2026-12-09T12:34:56Z")
+    );
+
+    let sp = client(&server)
+        .for_drive("b!sp-drive")
+        .socket_io_subscription()
+        .await
+        .unwrap();
+    assert_eq!(sp.id.as_deref(), Some("sub-sp"));
+    assert_eq!(sp.notification_url, "https://sp.svc.ms/callback?token=xyz");
+    assert_eq!(
+        sp.expiration_date_time.as_deref(),
+        Some("2026-12-09T14:00:00.000Z")
+    );
+}
+
+#[tokio::test]
+async fn socket_io_subscription_errors_without_notification_url_and_test_doubles_return_none() {
+    use bd_graph::{FakeDrive, MemoryDrive, PushSubscriptionSource};
+
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/me/drive/root/subscriptions/socketIo"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "id": "sub-empty"
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let err = client(&server).socket_io_subscription().await.unwrap_err();
+    assert!(matches!(err, GraphError::Status { status: 502, .. }));
+
+    let fake = FakeDrive::new(10);
+    assert_eq!(fake.socket_io_subscription().await.unwrap(), None);
+    let mem = MemoryDrive::new();
+    assert_eq!(mem.socket_io_subscription().await.unwrap(), None);
+}
+

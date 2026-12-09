@@ -1,6 +1,8 @@
 //! Sync engine: remote delta observer and three-tree local/remote reconciliation.
 
 mod engine;
+pub mod push;
+mod ws;
 pub use engine::{Engine, Kind, Plan, SyncReport, Tally};
 
 use bd_graph::{DeltaSource, GraphError};
