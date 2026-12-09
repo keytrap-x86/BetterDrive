@@ -25,6 +25,8 @@ pub struct Entry {
     /// Changes when the content changes: a file whose version differs from
     /// the one seen before is downloaded again the next time it is read.
     pub version: String,
+    /// Expected `quickXorHash` from OneDrive for full-file download verification.
+    pub hash: Option<String>,
     /// True when the item is shared on OneDrive/SharePoint (renders the
     /// native Shared icon badge in Explorer / Finder).
     pub shared: bool,
@@ -38,6 +40,14 @@ pub struct Entry {
     pub can_edit: bool,
     /// True when the user can delete this item (`DeleteListItems`).
     pub can_delete: bool,
+    /// Precomputed effective writability (combining item permissions and active write scope).
+    /// `None` means the source did not precompute it, so adapters fall back to probing.
+    pub writable: Option<bool>,
+}
+
+/// Joins `entry.name` onto `dir` only if `entry.name` is a single safe path component.
+pub fn safe_entry_path(dir: &std::path::Path, entry: &Entry) -> Option<std::path::PathBuf> {
+    bd_model::names::is_safe_filename(&entry.name).then(|| dir.join(&entry.name))
 }
 
 /// What a placeholder remembers of its item: identifier, version, and compact
@@ -118,6 +128,14 @@ pub struct Refreshed {
 pub trait Source: Send + Sync + 'static {
     /// Every child of a folder.
     fn children(&self, folder_id: &str) -> Result<Vec<Entry>, String>;
+    /// A single child of a folder by name (case-insensitive).
+    fn child(&self, folder_id: &str, name: &str) -> Result<Option<Entry>, String> {
+        let wanted = name.to_lowercase();
+        Ok(self
+            .children(folder_id)?
+            .into_iter()
+            .find(|e| e.name.to_lowercase() == wanted))
+    }
     /// Optional metadata & permissions for the drive root folder itself.
     fn root_entry(&self) -> Option<Entry> {
         None
@@ -329,12 +347,14 @@ mod tests {
             size: 1,
             modified: None,
             version: "v2".into(),
+            hash: None,
             shared: false,
             read_only: false,
             locked: false,
             can_add: true,
             can_edit: true,
             can_delete: true,
+            writable: None,
         };
         assert_eq!(read_mark(&mark(&entry)), Some(("A!1", "v2")));
         assert!(!read_mark_shared(&mark(&entry)));
@@ -432,5 +452,116 @@ mod tests {
         });
         assert!(res.is_err());
         assert_eq!(*log.lock().unwrap(), vec!["cancel", "overlapped", "buffer"]);
+    }
+
+    fn test_entry(id: &str, name: &str, is_folder: bool) -> Entry {
+        Entry {
+            id: id.into(),
+            name: name.into(),
+            is_folder,
+            size: if is_folder { 0 } else { 12 },
+            modified: None,
+            version: "v1".into(),
+            hash: None,
+            shared: false,
+            read_only: false,
+            locked: false,
+            writable: Some(true),
+            can_add: true,
+            can_edit: true,
+            can_delete: true,
+        }
+    }
+
+    #[test]
+    fn source_child_default_falls_back_to_children_case_insensitively() {
+        struct DefaultOnly(Vec<Entry>);
+        impl Source for DefaultOnly {
+            fn children(&self, folder_id: &str) -> Result<Vec<Entry>, String> {
+                if folder_id == "root" {
+                    Ok(self.0.clone())
+                } else {
+                    Err("unknown".into())
+                }
+            }
+            fn read(&self, _file_id: &str, _offset: u64, _len: u64) -> Result<Vec<u8>, String> {
+                Ok(Vec::new())
+            }
+        }
+
+        let src = DefaultOnly(vec![
+            test_entry("1", "Report.docx", false),
+            test_entry("2", "résumé.txt", false),
+            test_entry("3", "Docs", true),
+        ]);
+        assert_eq!(src.child("root", "report.DOCX").unwrap().unwrap().id, "1");
+        assert_eq!(src.child("root", "RÉSUMÉ.TXT").unwrap().unwrap().id, "2");
+        assert_eq!(src.child("root", "docs").unwrap().unwrap().id, "3");
+        assert!(src.child("root", "missing.txt").unwrap().is_none());
+    }
+
+    #[test]
+    fn source_child_override_avoids_scanning_children() {
+        struct IndexedOnly {
+            children_calls: std::sync::atomic::AtomicUsize,
+            entry: Entry,
+        }
+        impl Source for IndexedOnly {
+            fn children(&self, _folder_id: &str) -> Result<Vec<Entry>, String> {
+                self.children_calls
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                panic!("Source::children must not be called when Source::child is overridden");
+            }
+            fn child(&self, folder_id: &str, name: &str) -> Result<Option<Entry>, String> {
+                if folder_id == "root" && self.entry.name.eq_ignore_ascii_case(name) {
+                    Ok(Some(self.entry.clone()))
+                } else {
+                    Ok(None)
+                }
+            }
+            fn read(&self, _file_id: &str, _offset: u64, _len: u64) -> Result<Vec<u8>, String> {
+                Ok(Vec::new())
+            }
+        }
+
+        let src = IndexedOnly {
+            children_calls: std::sync::atomic::AtomicUsize::new(0),
+            entry: test_entry("1", "Report.docx", false),
+        };
+        assert_eq!(src.child("root", "REPORT.DOCX").unwrap().unwrap().id, "1");
+        assert!(src.child("root", "missing.txt").unwrap().is_none());
+        assert_eq!(
+            src.children_calls.load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
+    }
+
+    #[test]
+    fn safe_entry_path_rejects_traversal_and_accepts_safe_names() {
+        let dir = std::path::Path::new("/sync/root");
+        let make_entry = |name: &str| Entry {
+            id: "id-1".into(),
+            name: name.into(),
+            is_folder: false,
+            size: 10,
+            modified: None,
+            version: "v1".into(),
+            hash: None,
+            shared: false,
+            read_only: false,
+            locked: false,
+            writable: Some(true),
+            can_add: true,
+            can_edit: true,
+            can_delete: true,
+        };
+
+        for bad in ["", ".", "..", "../../canary.txt", "..\\canary.txt", "C:canary.txt", "a/b", "a\\b", "x\0y"] {
+            assert_eq!(safe_entry_path(dir, &make_entry(bad)), None, "expected None for {bad:?}");
+        }
+        assert_eq!(
+            safe_entry_path(dir, &make_entry("report.docx")),
+            Some(dir.join("report.docx"))
+        );
     }
 }

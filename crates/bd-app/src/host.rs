@@ -111,6 +111,8 @@ pub struct MigrationReport {
     pub copied_files: u64,
     /// Folders that could not be migrated, with the reason.
     pub skipped: Vec<(String, String)>,
+    /// Local files or directories that could not be read, hashed, or copied during migration.
+    pub failed_files: Vec<(PathBuf, String)>,
 }
 
 /// Kind of synced drive discovered in an existing OneDrive installation.
@@ -426,7 +428,7 @@ pub struct StubHost {
 
 impl Host for StubHost {
     fn data_dir(&self) -> Result<PathBuf, String> {
-        std::fs::create_dir_all(&self.data_dir).map_err(|e| e.to_string())?;
+        bd_model::private_fs::create_private_dir_all(&self.data_dir).map_err(|e| e.to_string())?;
         Ok(self.data_dir.clone())
     }
     fn client_id(&self) -> String {

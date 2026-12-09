@@ -29,4 +29,5 @@ sha2 = "0.10"
 winreg = "0.56"
 
 [dev-dependencies]
+async-trait.workspace = true
 tempfile = "3"
