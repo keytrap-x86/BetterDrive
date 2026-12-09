@@ -1483,6 +1483,10 @@ impl RemoteDrive for GraphClient {
         Ok(())
     }
 
+    async fn get_item(&mut self, id: &str) -> Result<RemoteItem> {
+        GraphClient::get_item(self, id).await
+    }
+
     async fn has_children(&mut self, id: &str) -> Result<bool> {
         let url = format!("{}/children?$select=id&$top=1", self.item_url(id));
         let body = self.get(&url).await?;

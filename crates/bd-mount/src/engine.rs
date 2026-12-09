@@ -7,7 +7,7 @@ use bd_auth::Authenticator;
 use bd_cloudfiles::Presentation;
 use bd_cloudfiles::{Entry, Source};
 use bd_ffi::write::{self, Guard, Op, Plan, WriteError};
-use bd_graph::{GraphClient, RemoteDrive};
+use bd_graph::GraphClient;
 use bd_provider::Provider;
 use bd_store::Store;
 use bd_sync::observe_remote;
@@ -347,48 +347,10 @@ impl Drive {
             Op::Replace { id, .. } | Op::Delete { id, .. } | Op::Move { id, .. } => Some(id.clone()),
             _ => None,
         };
-        let replace_ctx = match &op {
-            Op::Replace { id, src, base } => {
-                let old_size = self
-                    .locked()
-                    .ok()
-                    .and_then(|p| p.store().remote_get(self.drive_id, id).ok().flatten())
-                    .map(|r| r.size);
-                Some((id.clone(), src.clone(), base.clone(), old_size))
-            }
-            _ => None,
-        };
         let plan = self.check(op)?;
         let doing = bd_activity::begin(&self.account, kind, &what, total).keyed(&key);
         // The lock is not held during the network call.
-        let mut run_result = self.runtime.block_on(plan.run(&mut self.graph.clone()));
-        // SharePoint frequently bumps a file's metadata `eTag` right after creation or
-        // property indexing without modifying its content bytes. If `upload_replace` hits
-        // `412 Precondition Failed` (`WriteError::Changed`), re-check the live server item:
-        // only retry once with the fresh `eTag` if the server's content hash (or 0-byte size)
-        // is still unchanged, so genuine concurrent edits are never overwritten.
-        if let (Err(WriteError::Changed), Some((id, src, base, old_size))) = (&run_result, replace_ctx) {
-            let mut graph = self.graph.clone();
-            if let Ok(latest) = self.runtime.block_on(graph.get_item(&id)) {
-                let content_unchanged = (old_size == Some(0) && latest.size == 0)
-                    || (base.is_some() && latest.quick_xor_hash.as_deref() == base.as_deref());
-                if content_unchanged {
-                    if let Some(fresh_etag) = latest.etag.as_deref().filter(|e| !e.is_empty()) {
-                        match self
-                            .runtime
-                            .block_on(graph.upload_replace(&id, fresh_etag, &src))
-                        {
-                            Ok(item) => run_result = Ok(bd_ffi::write::Done::Wrote(item)),
-                            Err(bd_graph::GraphError::LocalFileChanged) => {
-                                run_result = Err(WriteError::LocalFileChanged);
-                            }
-                            Err(_) => {}
-                        }
-                    }
-                }
-            }
-        }
-        let done = match run_result {
+        let done = match self.runtime.block_on(plan.run(&mut self.graph.clone())) {
             Ok(done) => done,
             Err(e) => {
                 if matches!(e, WriteError::AccessDenied(_)) {

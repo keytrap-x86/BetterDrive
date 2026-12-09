@@ -45,6 +45,9 @@ impl<R: DeltaSource> RemoteDrive for ReadOnly<R> {
     async fn delete(&mut self, _: &str, _: Option<&str>) -> Result<()> {
         refused("delete")
     }
+    async fn get_item(&mut self, _: &str) -> Result<RemoteItem> {
+        refused("get item")
+    }
     async fn has_children(&mut self, _: &str) -> Result<bool> {
         refused("list children")
     }

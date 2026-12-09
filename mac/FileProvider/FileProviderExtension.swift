@@ -154,6 +154,18 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
         return Enumerator.providerError(error)
     }
 
+    /// Refreshes remote state and signals Finder's working set after a `"changed"` conflict
+    /// so the newer server version appears immediately. Best-effort: refresh failures are
+    /// logged and never mask the original conflict error.
+    private func refreshAfterConflict(_ engine: Engine) {
+        do {
+            _ = try engine.call("refresh")
+        } catch {
+            log.error("conflict refresh failed: \(error.localizedDescription, privacy: .public)")
+        }
+        NSFileProviderManager(for: domain)?.signalEnumerator(for: .workingSet) { _ in }
+    }
+
     private func engineID(_ identifier: NSFileProviderItemIdentifier, rootID: String) -> String {
         identifier == .rootContainer ? rootID : identifier.rawValue
     }
@@ -373,7 +385,14 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
                     var params: [String: Any] = ["id": id, "src": newContents.path]
                     // After a move, the version changed because of us: stop comparing it.
                     if !moved, let base = Item.engineVersion(of: version) { params["base"] = base }
-                    reply = try engine.call("replace", params)
+                    do {
+                        reply = try engine.call("replace", params)
+                    } catch let error as EngineError where error.code == "changed" {
+                        self.log.error("modify \(name, privacy: .public): \(error.localizedDescription, privacy: .public)")
+                        self.refreshAfterConflict(engine)
+                        completionHandler(nil, [], false, Enumerator.providerError(error))
+                        return
+                    }
                 }
                 // Other fields (tags, last opened date…) do not go to OneDrive.
                 let current = try reply ?? engine.call("item", ["id": id])
@@ -409,7 +428,14 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
                 if let base = Item.engineVersion(of: version), !base.isEmpty {
                     params["base"] = base
                 }
-                try engine.call("delete", params)
+                do {
+                    try engine.call("delete", params)
+                } catch let error as EngineError where error.code == "changed" {
+                    self.log.error("delete: \(error.localizedDescription, privacy: .public)")
+                    self.refreshAfterConflict(engine)
+                    completionHandler(Enumerator.providerError(error))
+                    return
+                }
                 progress.completedUnitCount = 1
                 completionHandler(nil)
             } catch let error as EngineError where error.code == "not_found" {
