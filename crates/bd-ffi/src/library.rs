@@ -456,4 +456,17 @@ mod tests {
         assert_eq!(take(root).as_deref(), Some(LINK));
         assert!(take(root).is_none());
     }
+
+    #[test]
+    fn uppercase_scheme_and_percent_encoded_web_url_parse_cleanly() {
+        let encoded = LINK.replace("odopen://", "ODOPEN://").replace(
+            "contoso.sharepoint.com%2Fsites%2Fteam",
+            "contoso.sharepoint.com%2Fsites%2FTeam%2520Space",
+        );
+        assert!(is_link(&encoded));
+        let parsed = parse(&encoded).expect("should parse uppercase scheme with percent-encoded webUrl");
+        assert_eq!(parsed.host, "contoso.sharepoint.com");
+        assert_eq!(parsed.web_url, "https://contoso.sharepoint.com/sites/Team%20Space");
+        assert_eq!(parsed.title(), "Team Space - Documents");
+    }
 }

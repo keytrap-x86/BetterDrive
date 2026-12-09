@@ -42,6 +42,7 @@ extern "C" {
         quit: *const c_char,
     );
     fn bd_host_ready();
+    fn bd_host_take_sync_links();
     fn bd_host_onedrive(action: i32) -> i32;
     fn bd_host_notify(title: *const c_char, body: *const c_char);
     fn bd_host_open_folder(domain_id: *const c_char);
@@ -500,6 +501,11 @@ impl Host for MacHost {
     fn ready(self: Arc<Self>) {
         if self.primary {
             unsafe { bd_host_ready() }
+        }
+    }
+    fn take_sync_links(&self) {
+        if self.primary {
+            unsafe { bd_host_take_sync_links() }
         }
     }
     fn quit_on_close(&self) -> bool {

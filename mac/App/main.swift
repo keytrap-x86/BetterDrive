@@ -5,6 +5,8 @@ import AppKit
 /// the window releases 100% of GPU, shader compiler, and UI memory back to macOS.
 private final class HostAppDelegate: NSObject, NSApplicationDelegate {
     private var launchedInBackground = false
+    private var didFinishLaunching = false
+    private var pendingOpenURLs: [URL] = []
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         launchedInBackground =
@@ -12,7 +14,19 @@ private final class HostAppDelegate: NSObject, NSApplicationDelegate {
             || HostServices.shared.launchedAsLoginItem()
         HostServices.shared.ready()
         bd_app_daemon_start()
-        if !launchedInBackground {
+        didFinishLaunching = true
+
+        var initialURLs = pendingOpenURLs
+        pendingOpenURLs.removeAll()
+        for arg in CommandLine.arguments.dropFirst() {
+            if let url = URL(string: arg), HostServices.isSyncLinkURL(url) {
+                initialURLs.append(url)
+            }
+        }
+        let syncLinks = initialURLs.filter { HostServices.isSyncLinkURL($0) }
+        if !syncLinks.isEmpty {
+            HostServices.shared.handleOpenURLs(syncLinks)
+        } else if !launchedInBackground {
             HostServices.shared.openUIWindow()
         }
     }
@@ -23,10 +37,11 @@ private final class HostAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func application(_ application: NSApplication, open urls: [URL]) {
-        for url in urls {
-            url.absoluteString.withCString { bd_app_daemon_leave_link($0) }
+        if !didFinishLaunching {
+            pendingOpenURLs.append(contentsOf: urls)
+            return
         }
-        HostServices.shared.openUIWindow()
+        HostServices.shared.handleOpenURLs(urls)
     }
 
     func applicationWillTerminate(_ notification: Notification) {

@@ -93,14 +93,27 @@ pub fn system_host() -> Result<Arc<dyn Host>, bool> {
     }
 }
 
+/// Leaves the first `odopen:` SharePoint "Sync" link found in `args` inside `root`
+/// so the running app instance picks it up via [`take_link`].
+fn leave_link_from_args<I, S>(args: I, root: &std::path::Path) -> bool
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    if let Some(link) = args.into_iter().find(|arg| bd_ffi::library::is_link(arg.as_ref())) {
+        bd_ffi::library::leave(root, link.as_ref());
+        return true;
+    }
+    false
+}
+
 /// A "Sync" link of a SharePoint library given to this copy of the app is
 /// left in the data folder: the copy that runs (this one, or the one that
 /// is asked to show its window) picks it up.
 #[cfg(any(windows, target_os = "linux"))]
 fn leave_link() {
-    let link = std::env::args().skip(1).find(|arg| bd_ffi::library::is_link(arg));
-    if let (Some(link), Some(root)) = (link, dirs::data_local_dir()) {
-        bd_ffi::library::leave(&root.join("BetterDrive"), &link);
+    if let Some(root) = dirs::data_local_dir() {
+        leave_link_from_args(std::env::args().skip(1), &root.join("BetterDrive"));
     }
 }
 
@@ -703,6 +716,92 @@ pub fn run(host: Arc<dyn Host>, demo: bool) {
             })
             .detach();
         }
+        if !demo {
+            if let Ok(root) = host.data_dir() {
+                leave_link_from_args(std::env::args().skip(1), &root);
+            }
+        }
         take_link(cx);
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SAMPLE_LINK: &str = "odopen://sync/?userEmail=Sam%40contoso.com&siteId=%7B11111111-2222-3333-4444-555555555555%7D&webId=%7Baaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee%7D&webTitle=Team%20Space&webTemplate=64&webUrl=https%3A%2F%2Fcontoso.sharepoint.com%2Fsites%2Fteam%2520alpha&onPrem=0&libraryType=3&listId=%7B99999999-8888-7777-6666-555555555555%7D&listTitle=Documents&scope=OPENLIST&version=1";
+
+    struct TempDir(std::path::PathBuf);
+
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            let unique = format!(
+                "bd-app-test-{tag}-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_nanos())
+            );
+            let path = std::env::temp_dir().join(unique);
+            std::fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+
+        fn path(&self) -> &std::path::Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn leave_link_from_args_stages_exact_percent_encoded_url() {
+        let dir = TempDir::new("exact");
+        let args = ["--ui-window", "--background", SAMPLE_LINK];
+        assert!(leave_link_from_args(args, dir.path()));
+        let taken = bd_ffi::library::take(dir.path()).expect("staged link should be present");
+        assert_eq!(taken, SAMPLE_LINK);
+        assert!(bd_ffi::library::take(dir.path()).is_none(), "link should be consumed once");
+    }
+
+    #[test]
+    fn leave_link_from_args_ignores_non_odopen_arguments() {
+        let dir = TempDir::new("ignore");
+        let args = ["--ui-window", "https://contoso.sharepoint.com/sites/team"];
+        assert!(!leave_link_from_args(args, dir.path()));
+        assert!(bd_ffi::library::take(dir.path()).is_none());
+    }
+
+    #[test]
+    fn leave_link_from_args_accepts_uppercase_scheme() {
+        let dir = TempDir::new("upper");
+        let upper = SAMPLE_LINK.replacen("odopen://", "ODOPEN://", 1);
+        assert!(leave_link_from_args([upper.as_str()], dir.path()));
+        assert_eq!(bd_ffi::library::take(dir.path()).as_deref(), Some(upper.as_str()));
+    }
+
+    #[test]
+    fn library_error_and_notice_keys_exist_in_en_and_fr() {
+        let keys = [
+            "library.bad_link",
+            "library.already",
+            "library.no_account",
+            "library.needs_consent",
+            "library.no_access",
+            "library.not_found",
+        ];
+        for locale in ["en", "fr"] {
+            for key in keys {
+                let text = rust_i18n::t!(key, locale = locale);
+                assert!(
+                    !text.is_empty() && text.as_ref() != key,
+                    "missing translation for {key} in locale {locale}"
+                );
+            }
+        }
+    }
 }

@@ -286,7 +286,14 @@ impl Accounts {
                 let _ = this.update(cx, |this, cx| {
                     this.adding_links.remove(&link.list_id.to_lowercase());
                     // Re-check for duplicate after async network lookup.
-                    if library::find(&root, &link.list_id).is_some() {
+                    if let Some(dir) = library::find(&root, &link.list_id) {
+                        if let Some(index) = this
+                            .list
+                            .iter()
+                            .position(|state| state.read(cx).host.data_dir().ok().as_ref() == Some(&dir))
+                        {
+                            this.current = index;
+                        }
                         let told = t!("library.already", name = title.clone()).into_owned();
                         this.shown().update(cx, |state, cx| state.report(Ok(told), cx));
                         cx.notify();

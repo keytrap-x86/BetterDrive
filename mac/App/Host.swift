@@ -98,13 +98,16 @@ final class HostServices: NSObject, UNUserNotificationCenterDelegate {
 
     private var info: [String: Any] { Bundle.main.infoDictionary ?? [:] }
 
+    private var isDevBuild: Bool {
+        (Bundle.main.bundleIdentifier ?? "").hasSuffix(".dev")
+    }
+
     /// No updates without a public key and a feed, nor for the development build
     /// (.dev), which must not replace itself with a published version.
     var updatesAvailable: Bool {
         let key = info["SUPublicEDKey"] as? String ?? ""
         let feed = info["SUFeedURL"] as? String ?? ""
-        let isDev = (Bundle.main.bundleIdentifier ?? "").hasSuffix(".dev")
-        return !key.isEmpty && !feed.isEmpty && !isDev
+        return !key.isEmpty && !feed.isEmpty && !isDevBuild
     }
 
     var version: String {
@@ -343,6 +346,48 @@ final class HostServices: NSObject, UNUserNotificationCenterDelegate {
     func signal(domainID: String) {
         let dom = resolvedDomain(for: domainID)
         NSFileProviderManager(for: dom)?.signalEnumerator(for: .workingSet) { _ in }
+    }
+
+    // MARK: SharePoint sync links (odopen://)
+
+    static func isSyncLinkURL(_ url: URL) -> Bool {
+        url.scheme?.caseInsensitiveCompare("odopen") == .orderedSame
+    }
+
+    /// Stages incoming `odopen://` URLs preserving their exact percent-encoding
+    /// and brings the BetterDrive main window to the front so `Accounts::open_link`
+    /// processes them.
+    func handleOpenURLs(_ urls: [URL]) {
+        let syncLinks = urls.filter { Self.isSyncLinkURL($0) }
+        guard !syncLinks.isEmpty else { return }
+        for url in syncLinks {
+            url.absoluteString.withCString { bd_app_daemon_leave_link($0) }
+        }
+        openUIWindow()
+    }
+
+    /// Registers BetterDrive as the default macOS handler for `odopen://` SharePoint
+    /// sync links using the non-deprecated macOS 12+/13+ Launch Services API, off the
+    /// UI thread. Development (`.dev`) builds skip registration unless
+    /// `BD_TAKE_SYNC_LINKS_DEV=1` is set so they do not hijack production installs.
+    func takeSyncLinks() {
+        if isDevBuild && ProcessInfo.processInfo.environment["BD_TAKE_SYNC_LINKS_DEV"] != "1" {
+            return
+        }
+        let appURL = Bundle.main.bundleURL
+        guard appURL.pathExtension == "app" else { return }
+        DispatchQueue.global(qos: .utility).async {
+            if let probe = URL(string: "odopen://sync"),
+               let current = NSWorkspace.shared.urlForApplication(toOpen: probe),
+               current.standardizedFileURL == appURL.standardizedFileURL {
+                return
+            }
+            NSWorkspace.shared.setDefaultApplication(at: appURL, toOpenURLsWithScheme: "odopen") { error in
+                if let error {
+                    NSLog("BetterDrive: could not register odopen URL handler: %@", error.localizedDescription)
+                }
+            }
+        }
     }
 
     // MARK: On-demand UI child process (--ui-window)
@@ -1295,6 +1340,9 @@ func bd_host_menu_labels(
 
 @_cdecl("bd_host_ready")
 func bd_host_ready() { onMain { HostServices.shared.ready() } }
+
+@_cdecl("bd_host_take_sync_links")
+func bd_host_take_sync_links() { HostServices.shared.takeSyncLinks() }
 
 /// 0: state (bit 0 installed, bit 1 running). 1: quit, returns 1 when it no
 /// longer runs. 2: launch, returns 1 when found. 3: show the login items.

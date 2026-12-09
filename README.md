@@ -33,7 +33,7 @@ BetterDrive mounts your OneDrive and SharePoint libraries natively in **File Exp
 | **Native Linux desktop app & mount** | ✅ | ❌ | On-demand FUSE mount + GPUI desktop app + `.deb`/archive |
 | **Files on Demand (hydrate / free up space)** | ✅ | ✅ | Per-file & bulk *Download all* / *Free up space* with disk preflight check |
 | **Real-time delta sync (create, edit, move, delete)** | ✅ | ✅ | Automatic 10 s delta polling + safe conflict/refusal handling |
-| **Personal, Work/School & SharePoint libraries** | ✅ | ✅ | Multi-account side by side + SharePoint browser *"Sync"* links |
+| **Personal, Work/School & SharePoint libraries** | ✅ | ✅ | Multi-account side by side + SharePoint browser *"Sync"* (`odopen://`) links on Windows, macOS, and Linux |
 | **Explorer / Finder context actions** | ✅ | ✅ | Dedicated `BetterDrive ▸` Explorer submenu (Win) & Finder actions (macOS): *Share*, *Copy link*, *Manage access*, *View online*, *Version history* |
 | **Microsoft Office AutoSave & Co-Authoring** | ✅ Win / ⚠️ macOS | ✅ | Native Office URI (`ms-word:`/`ms-excel:`/`ms-powerpoint:`) + atomic safe-save on Windows with zero OneDrive dependency; macOS File Provider XPC bridge in progress |
 | **Windows Known Folder Move (Desktop, Documents…)** | ✅ | ✅ | Guided reversible profile folder migration & OneDrive handoff |
@@ -68,7 +68,7 @@ BetterDrive's native desktop window is built with [GPUI](https://www.gpui.rs) an
 | --- | --- | --- | --- |
 | On-demand folder in file manager | ✅ Cloud Files API | ✅ File Provider | ✅ FUSE |
 | Automatic remote sync & two-way writes | ✅ | ✅ | ✅ |
-| Multiple accounts & SharePoint libraries | ✅ | ✅ | ✅ |
+| Multiple accounts & SharePoint libraries | ✅ (`odopen://`) | ✅ (`odopen://`) | ✅ (`odopen://`) |
 | Context menu (*Share*, *Copy link*, *Manage access*, *View online*, *Version history*) | ✅ `BetterDrive ▸` submenu | ✅ Finder actions | ✅ In-app Activity menu |
 | Microsoft Office AutoSave & Co-Authoring | ✅ Double-click + context menu | ⚠️ In progress | — |
 | Local disk usage & *Free up space* / *Download all* | ✅ | ✅ Instant index + Finder | ✅ |
