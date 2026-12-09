@@ -126,6 +126,10 @@ pub struct Plan {
     op: Op,
     /// Version (eTag) required on the server, to replace or delete a file.
     if_match: Option<String>,
+    /// Cached remote size at check time, used for zero-byte 412 verification on `Op::Replace`.
+    cached_size: Option<u64>,
+    /// Cached remote QuickXorHash at check time, used for 412 verification on `Op::Replace`.
+    cached_hash: Option<String>,
     /// True when `Op::Delete` targets a folder.
     is_folder: bool,
 }
@@ -144,7 +148,30 @@ impl Plan {
             Op::CreateFile { parent, name, src } => Done::Wrote(remote.upload_new(&parent, &name, &src).await?),
             Op::Replace { id, src, .. } => {
                 let etag = self.if_match.ok_or(WriteError::Changed)?;
-                Done::Wrote(remote.upload_replace(&id, &etag, &src).await?)
+                match remote.upload_replace(&id, &etag, &src).await {
+                    Ok(item) => Done::Wrote(item),
+                    Err(GraphError::PreconditionFailed) => {
+                        // SharePoint frequently bumps a file's metadata `eTag` right after
+                        // creation or property indexing without modifying its content bytes.
+                        // Re-check the live server item: only retry once with the fresh `eTag`
+                        // if the server's content hash (or 0-byte size) is still unchanged,
+                        // so genuine concurrent edits are never overwritten.
+                        let latest = remote.get_item(&id).await.map_err(|_| WriteError::Changed)?;
+                        let content_unchanged = (self.cached_size == Some(0) && latest.size == 0)
+                            || (self.cached_hash.is_some()
+                                && latest.quick_xor_hash.as_deref() == self.cached_hash.as_deref());
+                        if !content_unchanged {
+                            return Err(WriteError::Changed);
+                        }
+                        let fresh_etag = latest
+                            .etag
+                            .as_deref()
+                            .filter(|e| !e.is_empty())
+                            .ok_or(WriteError::Changed)?;
+                        Done::Wrote(remote.upload_replace(&id, fresh_etag, &src).await?)
+                    }
+                    Err(e) => return Err(e.into()),
+                }
             }
             Op::Move { id, parent, name } => Done::Wrote(remote.move_item(&id, &parent, &name).await?),
             Op::Delete { id, recursive, .. } => {
@@ -258,6 +285,8 @@ impl Guard<'_> {
     /// Checks the write. No network call happens before this succeeds.
     pub fn check(&self, op: Op) -> Result<Plan> {
         let mut if_match = None;
+        let mut cached_size = None;
+        let mut cached_hash = None;
         let mut is_folder = false;
         match &op {
             Op::CreateFolder { parent, name } | Op::CreateFile { parent, name, .. } => {
@@ -299,6 +328,8 @@ impl Guard<'_> {
                         return Err(WriteError::Changed);
                     }
                 }
+                cached_size = Some(row.size);
+                cached_hash = row.hash;
                 if_match = Some(etag);
             }
             Op::Move { id, parent, name } => {
@@ -365,6 +396,8 @@ impl Guard<'_> {
         Ok(Plan {
             op,
             if_match,
+            cached_size,
+            cached_hash,
             is_folder,
         })
     }
@@ -741,5 +774,222 @@ mod tests {
             w.writer().move_item(&d.id, &e.id, "D").await,
             Err(WriteError::Cycle)
         ));
+    }
+
+    #[tokio::test]
+    async fn replace_retries_once_on_metadata_only_etag_bump() {
+        let mut w = world().await;
+        let test = w.test.clone();
+        let src_v1 = w.file(b"initial content");
+        let f = w.writer().create_file(&test, "doc.txt", &src_v1).await.unwrap();
+        let stale_etag = f.etag.clone().unwrap();
+
+        // Simulate SharePoint metadata-only eTag bump (content bytes unchanged).
+        w.remote.bump_etag(&f.id).unwrap();
+        let bumped_etag = w.remote.etag_of(&f.id).unwrap();
+        assert_ne!(stale_etag, bumped_etag);
+
+        // macOS passes the cached eTag as `base`; Plan::run must compare the live
+        // QuickXorHash against the cached SQLite hash, not `base`, and retry once.
+        let src_v2 = w.file(b"updated content");
+        let updated = w
+            .writer()
+            .replace(&f.id, Some(&stale_etag), &src_v2)
+            .await
+            .unwrap();
+        assert_ne!(updated.etag.as_deref(), Some(bumped_etag.as_str()));
+        assert_eq!(
+            w.remote.snapshot()["BetterDrive-Test/doc.txt"].as_deref(),
+            Some(&b"updated content"[..])
+        );
+        let row = w.store.remote_get(w.drive, &f.id).unwrap().unwrap();
+        assert_eq!(row.etag, updated.etag);
+        assert_eq!(row.size, b"updated content".len() as u64);
+    }
+
+    #[tokio::test]
+    async fn replace_retries_once_on_zero_byte_file_etag_bump() {
+        let mut w = world().await;
+        let test = w.test.clone();
+        let empty = w.file(b"");
+        let f = w.writer().create_file(&test, "empty.txt", &empty).await.unwrap();
+        let stale_etag = f.etag.clone().unwrap();
+
+        // Metadata-only eTag bump on a 0-byte file: retry succeeds.
+        w.remote.bump_etag(&f.id).unwrap();
+        let filled = w.file(b"now has bytes");
+        let updated = w
+            .writer()
+            .replace(&f.id, Some(&stale_etag), &filled)
+            .await
+            .unwrap();
+        assert_eq!(
+            w.remote.snapshot()["BetterDrive-Test/empty.txt"].as_deref(),
+            Some(&b"now has bytes"[..])
+        );
+        assert_eq!(w.store.remote_get(w.drive, &f.id).unwrap().unwrap().etag, updated.etag);
+
+        // A 0-byte file whose remote content grew (genuine remote edit) must NOT retry.
+        let empty2 = w.file(b"");
+        let f2 = w.writer().create_file(&test, "empty2.txt", &empty2).await.unwrap();
+        w.remote.write(&f2.id, b"remote wrote bytes").unwrap();
+        let local = w.file(b"local bytes");
+        assert!(matches!(
+            w.writer().replace(&f2.id, f2.etag.as_deref(), &local).await,
+            Err(WriteError::Changed)
+        ));
+        assert_eq!(
+            w.remote.snapshot()["BetterDrive-Test/empty2.txt"].as_deref(),
+            Some(&b"remote wrote bytes"[..])
+        );
+    }
+
+    #[tokio::test]
+    async fn replace_refuses_when_remote_content_changed() {
+        let mut w = world().await;
+        let test = w.test.clone();
+        let src_v1 = w.file(b"v1");
+        let f = w.writer().create_file(&test, "shared.txt", &src_v1).await.unwrap();
+
+        // Another device modifies the file's content bytes remotely.
+        w.remote.write(&f.id, b"remote edit").unwrap();
+
+        let src_local = w.file(b"local edit");
+        assert!(matches!(
+            w.writer().replace(&f.id, f.etag.as_deref(), &src_local).await,
+            Err(WriteError::Changed)
+        ));
+        assert_eq!(
+            w.remote.snapshot()["BetterDrive-Test/shared.txt"].as_deref(),
+            Some(&b"remote edit"[..])
+        );
+    }
+
+    #[tokio::test]
+    async fn replace_412_guardrails_never_overwrite_on_bad_get_item_or_second_412() {
+        use async_trait::async_trait;
+        use bd_graph::DeltaSource;
+        use bd_model::DeltaPage;
+
+        enum GetItemMode {
+            Fail,
+            EmptyEtag,
+            Normal,
+        }
+
+        struct FaultyDrive {
+            inner: MemoryDrive,
+            mode: GetItemMode,
+            always_412_replace: bool,
+            replace_calls: usize,
+        }
+
+        #[async_trait]
+        impl DeltaSource for FaultyDrive {
+            async fn delta_page(&mut self, link: Option<&str>) -> bd_graph::Result<DeltaPage> {
+                self.inner.delta_page(link).await
+            }
+        }
+
+        #[async_trait]
+        impl RemoteDrive for FaultyDrive {
+            async fn download(&mut self, id: &str, dest: &Path) -> bd_graph::Result<()> {
+                self.inner.download(id, dest).await
+            }
+            async fn upload_new(&mut self, parent_id: &str, name: &str, src: &Path) -> bd_graph::Result<RemoteItem> {
+                self.inner.upload_new(parent_id, name, src).await
+            }
+            async fn upload_replace(&mut self, id: &str, if_match: &str, src: &Path) -> bd_graph::Result<RemoteItem> {
+                self.replace_calls += 1;
+                if self.always_412_replace {
+                    return Err(GraphError::PreconditionFailed);
+                }
+                self.inner.upload_replace(id, if_match, src).await
+            }
+            async fn create_folder(&mut self, parent_id: &str, name: &str) -> bd_graph::Result<RemoteItem> {
+                self.inner.create_folder(parent_id, name).await
+            }
+            async fn move_item(&mut self, id: &str, new_parent_id: &str, new_name: &str) -> bd_graph::Result<RemoteItem> {
+                self.inner.move_item(id, new_parent_id, new_name).await
+            }
+            async fn delete(&mut self, id: &str, if_match: Option<&str>) -> bd_graph::Result<()> {
+                self.inner.delete(id, if_match).await
+            }
+            async fn get_item(&mut self, id: &str) -> bd_graph::Result<RemoteItem> {
+                match self.mode {
+                    GetItemMode::Fail => Err(GraphError::NotFound),
+                    GetItemMode::EmptyEtag => {
+                        let mut item = self.inner.get_item(id).await?;
+                        item.etag = Some(String::new());
+                        Ok(item)
+                    }
+                    GetItemMode::Normal => self.inner.get_item(id).await,
+                }
+            }
+            async fn has_children(&mut self, id: &str) -> bd_graph::Result<bool> {
+                self.inner.has_children(id).await
+            }
+        }
+
+        let mut w = world().await;
+        let test = w.test.clone();
+        let src_v1 = w.file(b"safe");
+        let f = w.writer().create_file(&test, "guard.txt", &src_v1).await.unwrap();
+        w.remote.bump_etag(&f.id).unwrap();
+        let src_v2 = w.file(b"overwrite attempt");
+
+        let guard = Guard {
+            store: &w.store,
+            drive: w.drive,
+            scope: WriteScope::Folder(&test),
+        };
+
+        // 1. get_item fails -> Err(WriteError::Changed), only 1 upload_replace call.
+        let mut faulty = FaultyDrive {
+            inner: w.remote,
+            mode: GetItemMode::Fail,
+            always_412_replace: false,
+            replace_calls: 0,
+        };
+        let plan = guard
+            .check(Op::Replace {
+                id: f.id.clone(),
+                src: src_v2.clone(),
+                base: f.etag.clone(),
+            })
+            .unwrap();
+        assert!(matches!(plan.run(&mut faulty).await, Err(WriteError::Changed)));
+        assert_eq!(faulty.replace_calls, 1);
+
+        // 2. get_item returns empty eTag -> Err(WriteError::Changed), no retry.
+        faulty.mode = GetItemMode::EmptyEtag;
+        faulty.replace_calls = 0;
+        let plan = guard
+            .check(Op::Replace {
+                id: f.id.clone(),
+                src: src_v2.clone(),
+                base: f.etag.clone(),
+            })
+            .unwrap();
+        assert!(matches!(plan.run(&mut faulty).await, Err(WriteError::Changed)));
+        assert_eq!(faulty.replace_calls, 1);
+
+        // 3. Retry also hits 412 -> fails after at most 1 retry (2 upload_replace calls total).
+        faulty.mode = GetItemMode::Normal;
+        faulty.always_412_replace = true;
+        faulty.replace_calls = 0;
+        let plan = guard
+            .check(Op::Replace {
+                id: f.id.clone(),
+                src: src_v2,
+                base: f.etag,
+            })
+            .unwrap();
+        assert!(matches!(plan.run(&mut faulty).await, Err(WriteError::Changed)));
+        assert_eq!(faulty.replace_calls, 2);
+        assert_eq!(
+            faulty.inner.snapshot()["BetterDrive-Test/guard.txt"].as_deref(),
+            Some(&b"safe"[..])
+        );
     }
 }

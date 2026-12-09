@@ -196,6 +196,14 @@ impl MemoryDrive {
         Ok(())
     }
 
+    /// Simulates a metadata-only eTag bump (such as SharePoint property indexing)
+    /// without changing the item's content bytes.
+    pub fn bump_etag(&mut self, id: &str) -> Result<()> {
+        self.live(id)?;
+        self.bump(id);
+        Ok(())
+    }
+
     pub fn remove(&mut self, id: &str) -> Result<()> {
         if id == ROOT_ID {
             return Err(GraphError::Status {
@@ -366,6 +374,11 @@ impl RemoteDrive for MemoryDrive {
         }
         self.log.push(format!("delete {}", n.name));
         self.remove(id)
+    }
+
+    async fn get_item(&mut self, id: &str) -> Result<RemoteItem> {
+        let n = self.live(id)?;
+        Ok(self.to_item(id, n))
     }
 
     async fn has_children(&mut self, id: &str) -> Result<bool> {
