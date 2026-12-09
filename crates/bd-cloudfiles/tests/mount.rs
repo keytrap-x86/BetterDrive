@@ -657,9 +657,9 @@ finally { $f.Dispose() }
         ));
         assert!(ok, "writing conflicting local edit failed: {text}");
         {
-            let mut children = memory.children.lock().unwrap();
+            let mut children = source.children.lock().unwrap();
             let entry = children
-                .get_mut("d-papers")
+                .get_mut("d-docs")
                 .unwrap()
                 .iter_mut()
                 .find(|e| e.name == "local.txt")
@@ -667,7 +667,7 @@ finally { $f.Dispose() }
             entry.version = "remote-v99".into();
             entry.size = b"server winning bytes".len() as u64;
             let id = entry.id.clone();
-            let mut contents = memory.contents.lock().unwrap();
+            let mut contents = source.contents.lock().unwrap();
             let key = *contents.keys().find(|k| **k == id).unwrap();
             contents.insert(key, b"server winning bytes".to_vec());
         }
