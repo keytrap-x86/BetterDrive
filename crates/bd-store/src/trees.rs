@@ -111,6 +111,14 @@ ALTER TABLE drives ADD COLUMN perms_synced_at INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE drives ADD COLUMN force_checkout INTEGER NOT NULL DEFAULT 0;
 "#;
 
+pub(crate) const SCHEMA_V11: &str = r#"
+-- Partial index for stale-epoch sweeps after full re-enumerations so
+-- `sweep_stale_epoch_chunked` avoids full-drive scans and temporary B-tree sorts.
+CREATE INDEX IF NOT EXISTS items_stale_epoch
+    ON items (drive_id, remote_epoch, local_id)
+    WHERE remote_deleted = 0 AND remote_parent_id IS NOT NULL;
+"#;
+
 pub(crate) const SCHEMA_V3: &str = r#"
 -- Node parked by the engine under a temporary name: not a rename by the user.
 ALTER TABLE local_nodes ADD COLUMN parked INTEGER NOT NULL DEFAULT 0;
