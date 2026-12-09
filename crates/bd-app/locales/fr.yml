@@ -59,6 +59,11 @@ error:
   folder_unavailable: "le dossier n'existe que dans l'app installée"
   migration_no_folders: "aucun dossier du profil correspondant n’a été trouvé à migrer"
   onedrive_kept_running: "OneDrive est resté en cours d’exécution car la migration des dossiers est incomplète"
+  migration_copy_failed_one: "1 fichier n’a pas pu être copié"
+  migration_copy_failed_many: "%{count} fichiers n’ont pas pu être copiés"
+  migration_files_failed_one: "1 fichier n’a pas pu être copié pendant la migration (%{files}). Fermez les applications ouvertes puis réessayez."
+  migration_files_failed_many: "%{count} fichiers n’ont pas pu être copiés pendant la migration (%{files}). Fermez les applications ouvertes puis réessayez."
+  migration_files_more: "%{files}, +%{more} autres"
 header:
   connected: "Connecté"
 account:

@@ -111,6 +111,8 @@ pub struct MigrationReport {
     pub copied_files: u64,
     /// Folders that could not be migrated, with the reason.
     pub skipped: Vec<(String, String)>,
+    /// Local files or directories that could not be read, hashed, or copied during migration.
+    pub failed_files: Vec<(PathBuf, String)>,
 }
 
 /// Kind of synced drive discovered in an existing OneDrive installation.
