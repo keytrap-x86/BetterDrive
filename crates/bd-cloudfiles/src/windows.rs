@@ -208,7 +208,6 @@ impl Mount {
                     sent.waiting += 1;
                 }
                 Outcome::Created => sent.created += 1,
-                Outcome::Replaced => sent.replaced += 1,
                 Outcome::Refused => sent.refused += 1,
                 Outcome::Wait(delay) => {
                     match delay {
@@ -2469,7 +2468,6 @@ enum Outcome {
     Dispatched,
     InFlight,
     Created,
-    Replaced,
     Refused,
     Wait(Option<Duration>),
 }
@@ -3510,5 +3508,11 @@ mod tests {
             decode(shell_path_wide(Path::new(r"\\?\UNC\server\share\Docs"))),
             r"\\server\share\Docs"
         );
+    }
+
+    #[test]
+    fn mount_is_send_and_sync() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<Mount>();
     }
 }

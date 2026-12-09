@@ -1006,7 +1006,7 @@ async fn serve(
             let m = remote_mounted.clone();
             let refresh_result = match tokio::task::spawn_blocking(move || m.refresh()).await {
                 Ok(res) => res,
-                Err(e) => Err(bd_cloudfiles::Error::Sync(e.to_string())),
+                Err(e) => Err(bd_cloudfiles::Error::System(format!("refresh task failed: {e}"))),
             };
             if let Ok(provider) = drive.locked() {
                 provider.store().shrink_memory();
