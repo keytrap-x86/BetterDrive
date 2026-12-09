@@ -1,6 +1,7 @@
 //! SQLite state database. It is the only local source of truth: no in-memory
 //! structure holds the whole tree.
 
+use std::collections::HashMap;
 use std::path::Path;
 
 use bd_model::{extract_etag_guid, AccountKind, ItemPermissions, RemoteChange};
@@ -20,6 +21,80 @@ const SCHEMA_VERSION: i64 = 10;
 
 mod trees;
 pub use trees::{clean_name, LocalRow, RemoteRow, SyncedRow};
+
+const APPLY_DELTA_UPSERT_SQL: &str =
+    "INSERT INTO items (drive_id, remote_id, remote_parent_id, name, is_folder,
+                        remote_size, remote_etag, remote_ctag, remote_hash,
+                        remote_modified, package, shared, checked_out_by, unique_id,
+                        perms, read_only, remote_deleted, dirty, change_seq, remote_epoch)
+     VALUES (
+        ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14,
+        ?15, ?16, 0, 1, ?18, ?19
+     )
+     ON CONFLICT (drive_id, remote_id) DO UPDATE SET
+        dirty = CASE WHEN remote_deleted = 0
+                          AND remote_parent_id IS excluded.remote_parent_id
+                          AND name IS excluded.name
+                          AND is_folder = excluded.is_folder
+                          AND remote_size = excluded.remote_size
+                          AND remote_etag IS excluded.remote_etag
+                          AND remote_ctag IS excluded.remote_ctag
+                          AND remote_hash IS excluded.remote_hash
+                          AND remote_modified IS excluded.remote_modified
+                          AND package = excluded.package
+                          AND shared = excluded.shared
+                          AND checked_out_by IS excluded.checked_out_by
+                          AND perms = (CASE
+                              WHEN ?17 != 0 THEN (perms | 8)
+                              WHEN checked_out_by IS NOT NULL THEN (perms & ~8)
+                              ELSE perms
+                          END)
+                     THEN dirty ELSE 1 END,
+        change_seq = CASE WHEN remote_deleted = 0
+                               AND remote_parent_id IS excluded.remote_parent_id
+                               AND name IS excluded.name
+                               AND is_folder = excluded.is_folder
+                               AND remote_size = excluded.remote_size
+                               AND remote_etag IS excluded.remote_etag
+                               AND remote_ctag IS excluded.remote_ctag
+                               AND remote_hash IS excluded.remote_hash
+                               AND remote_modified IS excluded.remote_modified
+                               AND package = excluded.package
+                               AND shared = excluded.shared
+                               AND checked_out_by IS excluded.checked_out_by
+                               AND perms = (CASE
+                                   WHEN ?17 != 0 THEN (perms | 8)
+                                   WHEN checked_out_by IS NOT NULL THEN (perms & ~8)
+                                   ELSE perms
+                               END)
+                          THEN change_seq ELSE excluded.change_seq END,
+        remote_parent_id = excluded.remote_parent_id,
+        name             = excluded.name,
+        is_folder        = excluded.is_folder,
+        remote_size      = excluded.remote_size,
+        remote_etag      = excluded.remote_etag,
+        remote_ctag      = excluded.remote_ctag,
+        remote_hash      = excluded.remote_hash,
+        remote_modified  = excluded.remote_modified,
+        package          = excluded.package,
+        shared           = excluded.shared,
+        checked_out_by   = excluded.checked_out_by,
+        unique_id        = COALESCE(excluded.unique_id, unique_id),
+        perms            = CASE
+            WHEN ?17 != 0 THEN (perms | 8)
+            WHEN checked_out_by IS NOT NULL THEN (perms & ~8)
+            ELSE perms
+        END,
+        read_only        = CASE
+            WHEN excluded.is_folder != 0 THEN ((perms & 1) = 0 OR (perms & 16) != 0)
+            ELSE ((perms & 2) = 0 OR ((CASE
+                WHEN ?17 != 0 THEN (perms | 8)
+                WHEN checked_out_by IS NOT NULL THEN (perms & ~8)
+                ELSE perms
+            END) & 24) != 0)
+        END,
+        remote_deleted   = 0,
+        remote_epoch     = excluded.remote_epoch";
 
 /// Remote columns only for now; the “local” and “synced” sets of the
 /// three-tree model come with `bd-sync`.
@@ -245,102 +320,23 @@ impl Store {
             )?;
         }
         let stamp_epoch = active_epoch.unwrap_or(remote_epoch);
-        let default_perms_bits = if force_checkout {
-            ItemPermissions::FULL.with(ItemPermissions::REQUIRE_CHECKOUT).bits() as i64
+        let default_perms = if force_checkout {
+            ItemPermissions::FULL.with(ItemPermissions::REQUIRE_CHECKOUT)
         } else {
-            ItemPermissions::FULL.bits() as i64
+            ItemPermissions::FULL
         };
         {
             // On INSERT of a brand-new item, inherit the parent folder's permissions (or drive default)
             // so new items inside read-only SharePoint folders are immediately protected before the next
-            // SharePoint REST permissions pass.
+            // SharePoint REST permissions pass. Parent permissions are cached per delta page in Rust so
+            // each distinct parent folder runs at most one SQLite lookup.
             // On UPDATE of an existing item, PRESERVE existing `perms` so SharePoint REST permissions
             // are never wiped out by routine Graph delta events. Update `CHECKED_OUT_OTHER` (bit 8)
             // when Graph reports a checkout by someone else, or clear bit 8 when Graph transitions
             // `checked_out_by` from non-NULL back to NULL (leaving SharePoint REST's bit 8 intact
             // when Graph omits the `publication` facet).
-            let mut upsert = tx.prepare_cached(
-                "INSERT INTO items (drive_id, remote_id, remote_parent_id, name, is_folder,
-                                    remote_size, remote_etag, remote_ctag, remote_hash,
-                                    remote_modified, package, shared, checked_out_by, unique_id,
-                                    perms, read_only, remote_deleted, dirty, change_seq, remote_epoch)
-                 VALUES (
-                    ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14,
-                    (COALESCE(
-                        (SELECT perms & ~8 FROM items WHERE drive_id = ?1 AND remote_id = ?3 AND remote_deleted = 0),
-                        ?15
-                    ) | (CASE WHEN ?16 != 0 THEN 8 ELSE 0 END)),
-                    CASE
-                        WHEN ?5 != 0 THEN (((COALESCE((SELECT perms & ~8 FROM items WHERE drive_id = ?1 AND remote_id = ?3 AND remote_deleted = 0), ?15)) & 1) = 0 OR ((COALESCE((SELECT perms & ~8 FROM items WHERE drive_id = ?1 AND remote_id = ?3 AND remote_deleted = 0), ?15)) & 16) != 0)
-                        ELSE (((COALESCE((SELECT perms & ~8 FROM items WHERE drive_id = ?1 AND remote_id = ?3 AND remote_deleted = 0), ?15)) & 2) = 0 OR (((COALESCE((SELECT perms & ~8 FROM items WHERE drive_id = ?1 AND remote_id = ?3 AND remote_deleted = 0), ?15)) | (CASE WHEN ?16 != 0 THEN 8 ELSE 0 END)) & 24) != 0)
-                    END,
-                    0, 1, ?17, ?18
-                 )
-                 ON CONFLICT (drive_id, remote_id) DO UPDATE SET
-                    dirty = CASE WHEN remote_deleted = 0
-                                      AND remote_parent_id IS excluded.remote_parent_id
-                                      AND name IS excluded.name
-                                      AND is_folder = excluded.is_folder
-                                      AND remote_size = excluded.remote_size
-                                      AND remote_etag IS excluded.remote_etag
-                                      AND remote_ctag IS excluded.remote_ctag
-                                      AND remote_hash IS excluded.remote_hash
-                                      AND remote_modified IS excluded.remote_modified
-                                      AND package = excluded.package
-                                      AND shared = excluded.shared
-                                      AND checked_out_by IS excluded.checked_out_by
-                                      AND perms = (CASE
-                                          WHEN ?16 != 0 THEN (perms | 8)
-                                          WHEN checked_out_by IS NOT NULL THEN (perms & ~8)
-                                          ELSE perms
-                                      END)
-                                 THEN dirty ELSE 1 END,
-                    change_seq = CASE WHEN remote_deleted = 0
-                                           AND remote_parent_id IS excluded.remote_parent_id
-                                           AND name IS excluded.name
-                                           AND is_folder = excluded.is_folder
-                                           AND remote_size = excluded.remote_size
-                                           AND remote_etag IS excluded.remote_etag
-                                           AND remote_ctag IS excluded.remote_ctag
-                                           AND remote_hash IS excluded.remote_hash
-                                           AND remote_modified IS excluded.remote_modified
-                                           AND package = excluded.package
-                                           AND shared = excluded.shared
-                                           AND checked_out_by IS excluded.checked_out_by
-                                           AND perms = (CASE
-                                               WHEN ?16 != 0 THEN (perms | 8)
-                                               WHEN checked_out_by IS NOT NULL THEN (perms & ~8)
-                                               ELSE perms
-                                           END)
-                                      THEN change_seq ELSE excluded.change_seq END,
-                    remote_parent_id = excluded.remote_parent_id,
-                    name             = excluded.name,
-                    is_folder        = excluded.is_folder,
-                    remote_size      = excluded.remote_size,
-                    remote_etag      = excluded.remote_etag,
-                    remote_ctag      = excluded.remote_ctag,
-                    remote_hash      = excluded.remote_hash,
-                    remote_modified  = excluded.remote_modified,
-                    package          = excluded.package,
-                    shared           = excluded.shared,
-                    checked_out_by   = excluded.checked_out_by,
-                    unique_id        = COALESCE(excluded.unique_id, unique_id),
-                    perms            = CASE
-                        WHEN ?16 != 0 THEN (perms | 8)
-                        WHEN checked_out_by IS NOT NULL THEN (perms & ~8)
-                        ELSE perms
-                    END,
-                    read_only        = CASE
-                        WHEN excluded.is_folder != 0 THEN ((perms & 1) = 0 OR (perms & 16) != 0)
-                        ELSE ((perms & 2) = 0 OR ((CASE
-                            WHEN ?16 != 0 THEN (perms | 8)
-                            WHEN checked_out_by IS NOT NULL THEN (perms & ~8)
-                            ELSE perms
-                        END) & 24) != 0)
-                    END,
-                    remote_deleted   = 0,
-                    remote_epoch     = excluded.remote_epoch",
-            )?;
+            let mut parent_perms_cache: HashMap<&str, ItemPermissions> = HashMap::new();
+            let mut upsert = tx.prepare_cached(APPLY_DELTA_UPSERT_SQL)?;
             let mut delete = tx.prepare_cached(
                 "UPDATE items SET remote_deleted = 1, dirty = 1, change_seq = ?3
                  WHERE drive_id = ?1 AND remote_id = ?2",
@@ -356,6 +352,24 @@ impl Store {
                             !who.is_empty()
                                 && (account_username.is_empty() || !who.eq_ignore_ascii_case(&account_username))
                         });
+                        let inherited_perms = match it.parent_id.as_deref() {
+                            Some(pid) => {
+                                if let Some(&cached) = parent_perms_cache.get(pid) {
+                                    cached
+                                } else {
+                                    let resolved = trees::resolve_parent_perms(&tx, drive_id, Some(pid), default_perms)?;
+                                    parent_perms_cache.insert(pid, resolved);
+                                    resolved
+                                }
+                            }
+                            None => default_perms,
+                        };
+                        let insert_perms = if checked_out_other {
+                            inherited_perms.with(ItemPermissions::CHECKED_OUT_OTHER)
+                        } else {
+                            inherited_perms
+                        };
+                        let insert_read_only = insert_perms.is_read_only(it.is_folder);
                         upsert.execute(params![
                             drive_id,
                             it.id,
@@ -371,11 +385,15 @@ impl Store {
                             it.shared,
                             it.checked_out_by,
                             unique_id,
-                            default_perms_bits,
+                            insert_perms.bits() as i64,
+                            insert_read_only,
                             checked_out_other,
                             seq,
                             stamp_epoch,
                         ])?;
+                        if it.is_folder {
+                            parent_perms_cache.remove(it.id.as_str());
+                        }
                         stats.upserted += 1;
                     }
                     RemoteChange::Deleted { id } => {
@@ -413,9 +431,11 @@ impl Store {
                                 seq += 1;
                                 stats.deleted += mark.execute(params![lid, seq])? as u64;
                             }
+                            parent_perms_cache.clear();
                         } else {
                             seq += 1;
                             stats.deleted += delete.execute(params![drive_id, id, seq])? as u64;
+                            parent_perms_cache.remove(id.as_str());
                         }
                     }
                 }
@@ -1000,5 +1020,302 @@ mod tests {
         assert!(!doc_checked_in.perms.can_delete());
         assert!(doc_checked_in.perms.can_edit());
         assert!(doc_checked_in.checked_out_by.is_none());
+    }
+
+    #[test]
+    fn same_page_folder_insert_and_revival_invalidates_parent_perms_cache() {
+        let mut s = Store::open_in_memory().unwrap();
+        let d = drive(&s);
+
+        // Seed a read-only folder and then mark it deleted (keeping its READ_ONLY perms in the tombstone).
+        s.apply_delta_page(
+            d,
+            &[
+                item("root", None, "root", true),
+                item("ro_dir", Some("root"), "Policies", true),
+            ],
+            None,
+            Some("d1"),
+        )
+        .unwrap();
+        s.remote_set_perms(d, "ro_dir", ItemPermissions::READ_ONLY).unwrap();
+        s.apply_delta_page(d, &[RemoteChange::Deleted { id: "ro_dir".into() }], None, Some("d2"))
+            .unwrap();
+
+        // In a single page:
+        // 1. Out-of-order child arrives before `ro_dir` is revived -> falls back to FULL and caches `ro_dir -> FULL`.
+        // 2. `ro_dir` is revived -> preserves READ_ONLY and invalidates `ro_dir` in the page cache.
+        // 3. Subsequent child under `ro_dir` must see READ_ONLY, not the stale cached FULL.
+        // 4. Nested brand-new folder `sub` under `ro_dir` inherits READ_ONLY, and its child `leaf` inherits READ_ONLY.
+        s.apply_delta_page(
+            d,
+            &[
+                item("early", Some("ro_dir"), "early.txt", false),
+                item("ro_dir", Some("root"), "Policies", true),
+                item("late", Some("ro_dir"), "late.txt", false),
+                item("sub", Some("ro_dir"), "Sub", true),
+                item("leaf", Some("sub"), "leaf.txt", false),
+            ],
+            None,
+            Some("d3"),
+        )
+        .unwrap();
+
+        let early = s.remote_get(d, "early").unwrap().unwrap();
+        assert_eq!(early.perms, ItemPermissions::FULL);
+        assert!(!early.read_only);
+
+        let late = s.remote_get(d, "late").unwrap().unwrap();
+        assert_eq!(late.perms, ItemPermissions::READ_ONLY);
+        assert!(late.read_only);
+
+        let sub = s.remote_get(d, "sub").unwrap().unwrap();
+        assert_eq!(sub.perms, ItemPermissions::READ_ONLY);
+        assert!(sub.read_only);
+
+        let leaf = s.remote_get(d, "leaf").unwrap().unwrap();
+        assert_eq!(leaf.perms, ItemPermissions::READ_ONLY);
+        assert!(leaf.read_only);
+    }
+
+    #[test]
+    fn mid_page_folder_cascade_delete_clears_parent_perms_cache() {
+        let mut s = Store::open_in_memory().unwrap();
+        let d = drive(&s);
+
+        s.apply_delta_page(
+            d,
+            &[
+                item("root", None, "root", true),
+                item("ro_dir", Some("root"), "Restricted", true),
+                item("sub", Some("ro_dir"), "Nested", true),
+            ],
+            None,
+            Some("d1"),
+        )
+        .unwrap();
+        s.remote_set_perms(d, "ro_dir", ItemPermissions::READ_ONLY).unwrap();
+        s.remote_set_perms(d, "sub", ItemPermissions::READ_ONLY).unwrap();
+
+        // Single page:
+        // 1. Insert `before_del` under `sub` -> populates cache with `sub -> READ_ONLY`.
+        // 2. Delete `ro_dir` -> cascade-deletes `ro_dir` and `sub` and clears the cache.
+        // 3. Insert `after_del` referencing deleted `sub` -> must fall back to FULL, not stale READ_ONLY.
+        s.apply_delta_page(
+            d,
+            &[
+                item("before_del", Some("sub"), "before.txt", false),
+                RemoteChange::Deleted { id: "ro_dir".into() },
+                item("after_del", Some("sub"), "after.txt", false),
+            ],
+            None,
+            Some("d2"),
+        )
+        .unwrap();
+
+        let before = s.remote_get(d, "before_del").unwrap().unwrap();
+        assert!(before.deleted);
+        assert_eq!(before.perms, ItemPermissions::READ_ONLY);
+
+        let after = s.remote_get(d, "after_del").unwrap().unwrap();
+        assert!(!after.deleted);
+        assert_eq!(after.perms, ItemPermissions::FULL);
+        assert!(!after.read_only);
+    }
+
+    #[test]
+    fn force_checkout_and_checked_out_other_apply_correctly_on_insert() {
+        let mut s = Store::open_in_memory().unwrap();
+        let d = drive(&s);
+        s.drive_set_perms_meta(d, 1_700_000_000, true).unwrap();
+
+        let mk_co = |id: &str, parent: Option<&str>, name: &str, folder: bool, co: Option<&str>| {
+            RemoteChange::Upsert(RemoteItem {
+                id: id.into(),
+                parent_id: parent.map(Into::into),
+                name: name.into(),
+                is_folder: folder,
+                size: if folder { 0 } else { 10 },
+                etag: None,
+                ctag: None,
+                quick_xor_hash: None,
+                modified: None,
+                package: false,
+                shared: false,
+                checked_out_by: co.map(Into::into),
+            })
+        };
+
+        // Root and orphan items inherit FULL | REQUIRE_CHECKOUT when force_checkout is enabled.
+        s.apply_delta_page(
+            d,
+            &[
+                mk_co("root", None, "root", true, None),
+                mk_co("orphan", Some("missing"), "orphan.docx", false, None),
+            ],
+            None,
+            Some("d1"),
+        )
+        .unwrap();
+
+        let expected_default = ItemPermissions::FULL.with(ItemPermissions::REQUIRE_CHECKOUT);
+        let root = s.remote_get(d, "root").unwrap().unwrap();
+        assert_eq!(root.perms, expected_default);
+        assert!(root.read_only);
+
+        let orphan = s.remote_get(d, "orphan").unwrap().unwrap();
+        assert_eq!(orphan.perms, expected_default);
+        assert!(orphan.read_only);
+
+        // Give a parent folder FULL | CHECKED_OUT_OTHER (without REQUIRE_CHECKOUT) and verify:
+        // - CHECKED_OUT_OTHER never leaks from parent to child.
+        // - Child checked out by someone else gets CHECKED_OUT_OTHER and read_only = true.
+        // - Child checked out by the account owner (case-insensitive) does NOT get CHECKED_OUT_OTHER.
+        s.apply_delta_page(d, &[mk_co("dir", Some("root"), "Dir", true, None)], None, Some("d2"))
+            .unwrap();
+        s.remote_set_perms(d, "dir", ItemPermissions::FULL.with(ItemPermissions::CHECKED_OUT_OTHER))
+            .unwrap();
+
+        s.apply_delta_page(
+            d,
+            &[
+                mk_co("normal", Some("dir"), "normal.docx", false, None),
+                mk_co("locked", Some("dir"), "locked.docx", false, Some("other@example.com")),
+                mk_co("mine", Some("dir"), "mine.docx", false, Some("A@EXAMPLE.COM")),
+            ],
+            None,
+            Some("d3"),
+        )
+        .unwrap();
+
+        let normal = s.remote_get(d, "normal").unwrap().unwrap();
+        assert_eq!(normal.perms, ItemPermissions::FULL);
+        assert!(!normal.read_only);
+
+        let locked = s.remote_get(d, "locked").unwrap().unwrap();
+        assert_eq!(locked.perms, ItemPermissions::FULL.with(ItemPermissions::CHECKED_OUT_OTHER));
+        assert!(locked.read_only);
+
+        let mine = s.remote_get(d, "mine").unwrap().unwrap();
+        assert_eq!(mine.perms, ItemPermissions::FULL);
+        assert!(!mine.read_only);
+    }
+
+    #[test]
+    fn remote_put_and_remote_record_write_inherit_parent_perms_and_epoch() {
+        let mut s = Store::open_in_memory().unwrap();
+        let d = drive(&s);
+
+        s.apply_delta_page(
+            d,
+            &[
+                item("root", None, "root", true),
+                item("contrib", Some("root"), "ContribNoDelete", true),
+                item("ro_dir", Some("root"), "ReadOnly", true),
+            ],
+            None,
+            Some("d1"),
+        )
+        .unwrap();
+
+        // Contribute without Delete + CHECKED_OUT_OTHER on parent: bit 8 must be stripped on inheritance.
+        let contrib_perms = ItemPermissions::from_bits(ItemPermissions::ADD | ItemPermissions::EDIT);
+        s.remote_set_perms(d, "contrib", contrib_perms.with(ItemPermissions::CHECKED_OUT_OTHER))
+            .unwrap();
+        s.remote_set_perms(d, "ro_dir", ItemPermissions::READ_ONLY).unwrap();
+
+        let mk_raw = |id: &str, parent: Option<&str>, name: &str, folder: bool| RemoteItem {
+            id: id.into(),
+            parent_id: parent.map(Into::into),
+            name: name.into(),
+            is_folder: folder,
+            size: if folder { 0 } else { 12 },
+            etag: None,
+            ctag: None,
+            quick_xor_hash: None,
+            modified: None,
+            package: false,
+            shared: false,
+            checked_out_by: None,
+        };
+
+        // remote_put inherits parent perms (minus CHECKED_OUT_OTHER) and falls back to FULL for orphans.
+        s.remote_put(d, &mk_raw("put_child", Some("contrib"), "a.txt", false))
+            .unwrap();
+        s.remote_put(d, &mk_raw("put_orphan", None, "root_item.txt", false))
+            .unwrap();
+
+        let put_child = s.remote_get(d, "put_child").unwrap().unwrap();
+        assert_eq!(put_child.perms, contrib_perms);
+        assert!(!put_child.read_only);
+
+        let put_orphan = s.remote_get(d, "put_orphan").unwrap().unwrap();
+        assert_eq!(put_orphan.perms, ItemPermissions::FULL);
+        assert!(!put_orphan.read_only);
+
+        // remote_record_write inherits parent perms, bumps change_seq, and stamps drive's remote_epoch.
+        let seq_before = s.change_anchor(d).unwrap();
+        s.remote_record_write(d, &mk_raw("rec_child", Some("ro_dir"), "b.txt", false))
+            .unwrap();
+        assert_eq!(s.change_anchor(d).unwrap(), seq_before + 1);
+
+        let rec_child = s.remote_get(d, "rec_child").unwrap().unwrap();
+        assert_eq!(rec_child.perms, ItemPermissions::READ_ONLY);
+        assert!(rec_child.read_only);
+
+        let (drive_epoch, item_epoch): (i64, i64) = s
+            .conn
+            .query_row(
+                "SELECT d.remote_epoch, i.remote_epoch
+                 FROM drives d JOIN items i ON i.drive_id = d.drive_id
+                 WHERE d.drive_id = ?1 AND i.remote_id = 'rec_child'",
+                [d],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(item_epoch, drive_epoch);
+        assert!(drive_epoch >= 1);
+    }
+
+    #[test]
+    fn upsert_query_plans_have_no_scalar_subqueries_on_items() {
+        let s = Store::open_in_memory().unwrap();
+
+        let explain = |sql: &str| -> Vec<(i64, i64, String)> {
+            let mut stmt = s.conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+            let nulls = rusqlite::params_from_iter(std::iter::repeat_n(rusqlite::types::Null, stmt.parameter_count()));
+            stmt.query_map(nulls, |r| Ok((r.get(0)?, r.get(1)?, r.get(3)?)))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap()
+        };
+
+        for (name, sql) in [
+            ("apply_delta_page", APPLY_DELTA_UPSERT_SQL),
+            ("remote_record_write", trees::REMOTE_RECORD_WRITE_SQL),
+        ] {
+            let plan = explain(sql);
+            assert!(
+                !plan.iter().any(|(_, _, detail)| detail.contains("SCALAR SUBQUERY")),
+                "{name} query plan unexpectedly contains a SCALAR SUBQUERY: {plan:?}"
+            );
+        }
+
+        // remote_put may have a primary-key lookup on `drives` for remote_epoch,
+        // but must have zero SCALAR SUBQUERY nodes referencing `items`.
+        let put_plan = explain(trees::REMOTE_PUT_SQL);
+        let scalar_ids: std::collections::HashSet<i64> = put_plan
+            .iter()
+            .filter(|(_, _, detail)| detail.contains("SCALAR SUBQUERY"))
+            .map(|(id, _, _)| *id)
+            .collect();
+        for (_, parent, detail) in &put_plan {
+            if scalar_ids.contains(parent) {
+                assert!(
+                    !detail.contains("items"),
+                    "remote_put query plan has a SCALAR SUBQUERY on items: {put_plan:?}"
+                );
+            }
+        }
     }
 }
