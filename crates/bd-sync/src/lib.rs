@@ -1,7 +1,13 @@
 //! Sync engine: remote delta observer and three-tree local/remote reconciliation.
 
+mod checks;
 mod engine;
+mod exec;
+mod fs;
+mod planner;
+mod preview;
 pub mod push;
+mod scan;
 mod ws;
 pub use engine::{Engine, Kind, Plan, SyncReport, Tally};
 
