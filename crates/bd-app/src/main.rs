@@ -24,7 +24,7 @@ fn main() {
         .with_max_level(log_level())
         .init();
     let demo = std::env::args().any(|a| a == "--demo");
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     if bd_app::run_helper() {
         return;
     }

@@ -1,0 +1,8 @@
+[Nemo Action]
+Name=BetterDrive: Free up space
+Comment=Remove the local cached copy of this file while keeping it on OneDrive
+Exec=betterdrive-app --free-file %F
+Icon-Name=betterdrive
+Selection=s
+Extensions=nodirs;
+Quote=double
