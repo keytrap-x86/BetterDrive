@@ -8,7 +8,6 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::os::unix::fs::{FileExt as _, MetadataExt as _};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -44,25 +43,7 @@ pub struct Content {
 }
 
 fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
-    use std::io::Write as _;
-    static SERIAL: AtomicU64 = AtomicU64::new(0);
-    let serial = SERIAL.fetch_add(1, Ordering::Relaxed);
-    let tmp = path.with_extension(format!("tmp-{}-{serial}", std::process::id()));
-    let write_res = (|| -> std::io::Result<()> {
-        let mut f = File::create(&tmp)?;
-        f.write_all(data)?;
-        f.sync_all()?;
-        Ok(())
-    })();
-    if let Err(e) = write_res {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e);
-    }
-    if let Err(e) = std::fs::rename(&tmp, path) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e);
-    }
-    Ok(())
+    bd_model::private_fs::write_private_atomic_synced(path, data)
 }
 
 /// Stable across versions of the program: the cache outlives upgrades.
@@ -203,7 +184,7 @@ impl Content {
     /// Takes the content of another file of this computer as a modification.
     pub fn take(&mut self, from: &Path, how: &Dirty) -> Result<(), i32> {
         std::fs::rename(from, &self.path)
-            .or_else(|_| std::fs::copy(from, &self.path).and_then(|_| std::fs::remove_file(from)))
+            .or_else(|_| bd_model::private_fs::copy_private(from, &self.path).and_then(|_| std::fs::remove_file(from)))
             .map_err(io)?;
         self.file = open(&self.path).map_err(io)?;
         let _ = self.file.sync_all();
@@ -246,7 +227,7 @@ impl Content {
     /// conflict) and goes back to holding nothing.
     pub fn set_aside(&mut self, to: &Path) -> std::io::Result<()> {
         if let Some(dir) = to.parent() {
-            std::fs::create_dir_all(dir)?;
+            bd_model::private_fs::create_private_dir_all(dir)?;
         }
         std::fs::rename(&self.path, to)?;
         self.file = open(&self.path)?;
@@ -260,7 +241,7 @@ impl Content {
 }
 
 fn open(path: &Path) -> std::io::Result<File> {
-    File::options().read(true).write(true).create(true).truncate(false).open(path)
+    bd_model::private_fs::open_private(path)
 }
 
 pub struct Cache {
@@ -271,7 +252,7 @@ pub struct Cache {
 impl Cache {
     /// Opens the cache and takes back the modifications that were not sent.
     pub fn open(dir: &Path) -> std::io::Result<Self> {
-        std::fs::create_dir_all(dir)?;
+        bd_model::private_fs::create_private_dir_all(dir)?;
         let mut live = HashMap::new();
         for file in std::fs::read_dir(dir)?.flatten() {
             let note = file.path();
@@ -475,5 +456,78 @@ impl Cache {
             }
         }
         freed
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    struct FakeSource;
+    impl Source for FakeSource {
+        fn children(&self, _folder_id: &str) -> Result<Vec<Entry>, String> {
+            Ok(Vec::new())
+        }
+        fn read(&self, _id: &str, _offset: u64, len: u64) -> Result<Vec<u8>, String> {
+            Ok(vec![b'x'; len as usize])
+        }
+    }
+
+    fn mode(path: &Path) -> u32 {
+        std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    #[test]
+    fn cache_dirs_and_files_enforce_private_permissions() {
+        let parent = std::env::temp_dir().join(format!("bd-fuse-cache-perms-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&parent);
+        std::fs::create_dir_all(&parent).unwrap();
+        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let cache_dir = parent.join("contents");
+        let cache = Cache::open(&cache_dir).unwrap();
+        assert_eq!(mode(&parent), 0o755, "parent above cache_dir must not be modified");
+        assert_eq!(mode(&cache_dir) & 0o077, 0);
+
+        let entry = Entry {
+            id: "file-1".into(),
+            name: "secret.txt".into(),
+            is_folder: false,
+            size: 16,
+            modified: Some(0),
+            version: "v1".into(),
+            shared: false,
+            read_only: false,
+            locked: false,
+            can_add: true,
+            can_edit: true,
+            can_delete: true,
+        };
+        let content = cache.get(&entry).unwrap();
+        {
+            let mut guard = content.lock().unwrap();
+            let _ = guard.read(&FakeSource, 0, 16).unwrap();
+            guard.persist();
+            assert_eq!(mode(guard.path()) & 0o077, 0, "cached content must be 0600");
+            assert_eq!(mode(&guard.meta()) & 0o077, 0, ".meta sidecar must be 0600");
+
+            let dirty = Dirty {
+                base: "v1".into(),
+                parent_id: "root".into(),
+                name: "secret.txt".into(),
+            };
+            guard.write(&FakeSource, 0, b"updated", &dirty).unwrap();
+            assert_eq!(mode(&guard.note()) & 0o077, 0, ".dirty sidecar must be 0600");
+
+            let aside_dir = parent.join("aside").join("root");
+            let aside_file = aside_dir.join("conflict.txt");
+            guard.set_aside(&aside_file).unwrap();
+            assert_eq!(mode(&aside_dir) & 0o077, 0, "aside dir must be 0700");
+            assert_eq!(mode(&aside_file) & 0o077, 0, "set_aside file must be 0600");
+        }
+
+        assert_eq!(mode(&parent), 0o755);
+        let _ = std::fs::remove_dir_all(&parent);
     }
 }

@@ -308,33 +308,15 @@ fn state() -> MutexGuard<'static, State> {
 }
 
 fn write_atomic(path: &Path, content: &[u8]) -> std::io::Result<()> {
-    static SERIAL: AtomicU64 = AtomicU64::new(0);
-    let serial = SERIAL.fetch_add(1, Ordering::Relaxed);
-    let tmp = path.with_extension(format!("jsonl.tmp-{}-{serial}", std::process::id()));
-    let write_res = std::fs::write(&tmp, content);
-    if let Err(e) = write_res {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e);
-    }
-    if let Err(e) = std::fs::rename(&tmp, path) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e);
-    }
-    Ok(())
+    bd_model::private_fs::write_private_atomic(path, content)
 }
 
 fn lock_journal(path: &Path) -> Option<std::fs::File> {
     if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
+        let _ = bd_model::private_fs::create_private_dir_all(parent);
     }
     let lock_path = path.with_extension("jsonl.lock");
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(lock_path)
-        .ok()?;
+    let file = bd_model::private_fs::open_private(&lock_path).ok()?;
     file.lock().ok()?;
     Some(file)
 }
@@ -363,11 +345,11 @@ impl State {
         mirror_past_to_log(&past);
         if let Some(path) = self.journal.clone() {
             if let Some(parent) = path.parent() {
-                let _ = std::fs::create_dir_all(parent);
+                let _ = bd_model::private_fs::create_private_dir_all(parent);
             }
             let _lock = lock_journal(&path);
             if let Ok(line) = serde_json::to_string(&past) {
-                if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+                if let Ok(mut file) = bd_model::private_fs::open_private_append(&path) {
                     let _ = writeln!(file, "{line}");
                     // Our own line is not read back.
                     self.seen = file.metadata().map_or(self.seen, |m| m.len());
@@ -899,5 +881,37 @@ mod tests {
         assert_eq!(entries[1].message, "Freed space: image.png");
         clear_logs();
         assert!(logs().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn journal_files_and_dir_are_private_without_touching_parent() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let parent = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(parent.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        let data_dir = parent.path().join("BetterDrive");
+        let journal = data_dir.join(JOURNAL_FILE);
+
+        let mut local = State {
+            journal: Some(journal.clone()),
+            ..State::default()
+        };
+        local.record(Past {
+            time: 1,
+            account: "alice@example.com".into(),
+            kind: Kind::Remote,
+            what: "Private.docx".into(),
+            outcome: Outcome::Done,
+            amount: 128,
+            reason: String::new(),
+        });
+        local.compact_locked(&journal);
+
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(parent.path()), 0o755, "parent dir above data_dir must not be modified");
+        assert_eq!(mode(&data_dir) & 0o077, 0);
+        assert_eq!(mode(&journal) & 0o077, 0);
+        assert_eq!(mode(&journal.with_extension("jsonl.lock")) & 0o077, 0);
     }
 }

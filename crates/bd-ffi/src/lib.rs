@@ -903,13 +903,7 @@ impl Bridge {
             return Ok(json!({ "skipped": true, "pages": 0, "upserted": 0, "deleted": 0 }));
         }
         let lock_path = self.data_dir.join("refresh.lock");
-        let lock_file = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&lock_path)
-            .ok();
+        let lock_file = bd_model::private_fs::open_private(&lock_path).ok();
         if let Some(ref f) = lock_file {
             if min_interval.is_some() {
                 // Background / periodic refresh: skip immediately if another refresh is already in flight.
@@ -932,7 +926,7 @@ impl Bridge {
                 return Ok(json!({ "skipped": true, "pages": 0, "upserted": 0, "deleted": 0 }));
             }
         }
-        let _ = std::fs::write(&stamp, b"");
+        let _ = bd_model::private_fs::write_private_atomic(&stamp, b"");
         let mut graph = self.graph()?;
         let (drive, before) = self.ensure_attached(&graph)?;
         // Dedicated WAL connection reused across refreshes so listing/item/anchor calls
@@ -994,7 +988,7 @@ impl Bridge {
                     page_items
                 };
                 self.reading.store(display_items, Ordering::Relaxed);
-                let _ = std::fs::write(&stamp, b"");
+                let _ = bd_model::private_fs::write_private_atomic(&stamp, b"");
                 if display_items > 0 {
                     let task = doing.get_or_insert_with(|| {
                         bd_activity::begin(&account, bd_activity::Kind::Read, "", expected_total)
@@ -1006,7 +1000,7 @@ impl Bridge {
         drop(doing);
         self.reading.store(0, Ordering::Relaxed);
         self.reading_total.store(0, Ordering::Relaxed);
-        let _ = std::fs::write(&stamp, b"");
+        let _ = bd_model::private_fs::write_private_atomic(&stamp, b"");
         let mut perms_updated = 0usize;
         if let Ok(scan) = &scan {
             self.clear_needs_sign_in();
@@ -1650,7 +1644,7 @@ impl Bridge {
         }
 
         let dir = profiles::shared_dir(&self.data_dir).join("updates");
-        std::fs::create_dir_all(&dir).map_err(|e| Failure::new("internal", e))?;
+        bd_model::private_fs::create_private_dir_all(&dir).map_err(|e| Failure::new("internal", e))?;
         let tmp = dir.join(format!(".{name}.tmp-{}", std::process::id()));
 
         let stream_res: Result<String, Failure> = self.runtime.block_on(async {
@@ -1662,9 +1656,9 @@ impl Bridge {
                 .map_err(|e| Failure::new("network", e))?
                 .error_for_status()
                 .map_err(|e| Failure::new("network", e))?;
-            let mut file = tokio::fs::File::create(&tmp)
-                .await
+            let std_file = bd_model::private_fs::open_private_truncate(&tmp)
                 .map_err(|e| Failure::new("internal", e))?;
+            let mut file = tokio::fs::File::from_std(std_file);
             let mut hasher = sha2::Sha256::new();
             let mut total = 0u64;
             while let Some(chunk) = resp.chunk().await.map_err(|e| Failure::new("network", e))? {
@@ -1834,18 +1828,7 @@ fn valid_repo(repo: &str) -> bool {
 }
 
 fn write_atomic_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    static SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let serial = SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let tmp = path.with_extension(format!("tmp-{}-{serial}", std::process::id()));
-    if let Err(e) = std::fs::write(&tmp, bytes) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e);
-    }
-    if let Err(e) = std::fs::rename(&tmp, path) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e);
-    }
-    Ok(())
+    bd_model::private_fs::write_private_atomic(path, bytes)
 }
 
 /// Is version `candidate` newer than `current`? Compares the numbers of
@@ -1897,15 +1880,10 @@ pub fn append_refusal(journal: &Path, action: &str, what: &str, code: &str, reas
     const MAX_LINES: usize = 200;
     const KEEP_LINES: usize = 50;
     if let Some(parent) = journal.parent() {
-        let _ = std::fs::create_dir_all(parent);
+        let _ = bd_model::private_fs::create_private_dir_all(parent);
     }
     let lock_path = journal.with_extension("jsonl.lock");
-    let _lock = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(&lock_path)
+    let _lock = bd_model::private_fs::open_private(&lock_path)
         .ok()
         .and_then(|f| f.lock().ok().map(|()| f));
     let when = std::time::SystemTime::now()
@@ -1913,7 +1891,7 @@ pub fn append_refusal(journal: &Path, action: &str, what: &str, code: &str, reas
         .map(|d| d.as_secs())
         .unwrap_or(0);
     let line = json!({ "when": when, "action": action, "what": what, "code": code, "reason": reason }).to_string();
-    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(journal) {
+    if let Ok(mut f) = bd_model::private_fs::open_private_append(journal) {
         let _ = writeln!(f, "{line}");
     }
     if let Ok(text) = std::fs::read_to_string(journal) {

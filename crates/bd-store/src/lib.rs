@@ -10,6 +10,8 @@ use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 pub enum StoreError {
     #[error("sqlite: {0}")]
     Sqlite(#[from] rusqlite::Error),
+    #[error("io: {0}")]
+    Io(#[from] std::io::Error),
     #[error("unknown database schema (version {0}), newer than this binary")]
     SchemaTooNew(i64),
 }
@@ -92,7 +94,21 @@ pub struct DriveSummary {
 
 impl Store {
     pub fn open(path: &Path) -> Result<Self> {
-        Self::init(Connection::open(path)?)
+        let is_file = !path.as_os_str().is_empty() && path != Path::new(":memory:");
+        if is_file {
+            // Pre-create with 0600 or tighten an existing DB file before SQLite opens it.
+            let _ = bd_model::private_fs::open_private(path)?;
+        }
+        let store = Self::init(Connection::open(path)?)?;
+        if is_file {
+            bd_model::private_fs::tighten_file_if_exists(path)?;
+            for suffix in ["-wal", "-shm"] {
+                let mut sidecar = path.as_os_str().to_os_string();
+                sidecar.push(suffix);
+                bd_model::private_fs::tighten_file_if_exists(Path::new(&sidecar))?;
+            }
+        }
+        Ok(store)
     }
 
     pub fn open_in_memory() -> Result<Self> {
@@ -1013,5 +1029,47 @@ mod tests {
         assert!(!doc_checked_in.perms.can_delete());
         assert!(doc_checked_in.perms.can_edit());
         assert!(doc_checked_in.checked_out_by.is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn store_open_enforces_0600_and_preserves_parent_dir_mode() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let parent = std::env::temp_dir().join(format!("bd-store-perms-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&parent);
+        std::fs::create_dir_all(&parent).unwrap();
+        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let data_dir = parent.join("data");
+        bd_model::private_fs::create_private_dir_all(&data_dir).unwrap();
+        let db_path = data_dir.join("state.db");
+
+        {
+            let store = Store::open(&db_path).unwrap();
+            let _ = store.upsert_account(AccountKind::Personal, None, "a@example.com").unwrap();
+            let db_mode = std::fs::metadata(&db_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(db_mode & 0o077, 0, "state.db must not be group/world readable: {db_mode:o}");
+            for suffix in ["-wal", "-shm"] {
+                let mut p = db_path.as_os_str().to_os_string();
+                p.push(suffix);
+                let sidecar = std::path::PathBuf::from(p);
+                if sidecar.exists() {
+                    let m = std::fs::metadata(&sidecar).unwrap().permissions().mode() & 0o777;
+                    assert_eq!(m & 0o077, 0, "sidecar {suffix} must be private: {m:o}");
+                }
+            }
+        }
+
+        // Pre-existing 0644 database is tightened to 0600 on re-open.
+        std::fs::set_permissions(&db_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let _reopened = Store::open(&db_path).unwrap();
+        let reopened_mode = std::fs::metadata(&db_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(reopened_mode, 0o600);
+
+        let parent_mode = std::fs::metadata(&parent).unwrap().permissions().mode() & 0o777;
+        assert_eq!(parent_mode, 0o755, "parent dir above data_dir must not be modified");
+
+        let _ = std::fs::remove_dir_all(&parent);
     }
 }

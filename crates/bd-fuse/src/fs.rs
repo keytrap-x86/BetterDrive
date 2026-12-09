@@ -540,13 +540,8 @@ impl Shared {
             }
         }
         let path = self.local_path(&parent_id, name);
-        std::fs::create_dir_all(self.aside_dir(&parent_id)).map_err(Errno::from)?;
-        let file = File::options()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .open(&path)
-            .map_err(Errno::from)?;
+        bd_model::private_fs::create_private_dir_all(&self.aside_dir(&parent_id)).map_err(Errno::from)?;
+        let file = bd_model::private_fs::open_private_new(&path).map_err(Errno::from)?;
         let meta = file.metadata().map_err(Errno::from)?;
         let attr = self.entry_of(&parent_id, name, Found::Local(meta))?;
         Ok((parent_id, path, file, attr))
@@ -707,7 +702,7 @@ impl Shared {
                                 return Err(self.failed("create_file", new_name, &reason));
                             }
                         }
-                        std::fs::create_dir_all(self.aside_dir(&to)).map_err(Errno::from)?;
+                        bd_model::private_fs::create_private_dir_all(&self.aside_dir(&to)).map_err(Errno::from)?;
                         std::fs::rename(&path, self.local_path(&to, new_name)).map_err(Errno::from)?;
                         let mut nodes = lock(&self.nodes)?;
                         nodes.drop_key(&local_key(&to, new_name));
@@ -740,7 +735,7 @@ impl Shared {
                         }
                         // The content of the moved file becomes a modification of the other one.
                         let copy = self.local_path(&to, &format!(".{new_name}.betterdrive-move"));
-                        std::fs::create_dir_all(self.aside_dir(&to)).map_err(Errno::from)?;
+                        bd_model::private_fs::create_private_dir_all(&self.aside_dir(&to)).map_err(Errno::from)?;
                         let copied = (|| -> Result<(), Errno> {
                             let content = self.cache.get(&moved).map_err(errno)?;
                             let mut content = lock(&content)?;
@@ -748,7 +743,7 @@ impl Shared {
                                 return Err(Errno::EBUSY);
                             }
                             content.hydrate(&*self.source).map_err(errno)?;
-                            std::fs::copy(content.path(), &copy).map_err(Errno::from)?;
+                            bd_model::private_fs::copy_private(content.path(), &copy).map_err(Errno::from)?;
                             Ok(())
                         })();
                         if let Err(e) = copied {
@@ -883,7 +878,7 @@ impl Shared {
             let stage = guard
                 .path()
                 .with_extension(format!("upload-{}-{seq}", std::process::id()));
-            if std::fs::copy(guard.path(), &stage).is_err() {
+            if bd_model::private_fs::copy_private(guard.path(), &stage).is_err() {
                 let _ = std::fs::remove_file(&stage);
                 sent.waiting += 1;
                 return;
@@ -1393,5 +1388,52 @@ impl Filesystem for Fs {
             Ok((attr, fh)) => reply.created(&TTL, &attr, Generation(0), fh, FopenFlags::empty()),
             Err(e) => reply.error(e),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    struct FakeSource;
+    impl Source for FakeSource {
+        fn children(&self, _folder_id: &str) -> Result<Vec<Entry>, String> {
+            Ok(Vec::new())
+        }
+        fn read(&self, _id: &str, _offset: u64, _len: u64) -> Result<Vec<u8>, String> {
+            Ok(Vec::new())
+        }
+        fn check_create(&self, _parent_id: &str, _name: &str) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn make_local_creates_private_aside_dir_and_staged_file() {
+        let parent = std::env::temp_dir().join(format!("bd-fuse-fs-perms-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&parent);
+        std::fs::create_dir_all(&parent).unwrap();
+        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let data = parent.join("folder");
+        bd_model::private_fs::create_private_dir_all(&data).unwrap();
+        let cache = Cache::open(&data.join("contents")).unwrap();
+        let aside = data.join("aside");
+        bd_model::private_fs::create_private_dir_all(&aside).unwrap();
+
+        let shared = Shared::new(Arc::new(FakeSource), "root", cache, aside.clone());
+        let (_parent_id, staged_path, _file, _attr) = shared
+            .make_local(INodeNo::ROOT, OsStr::new("draft.txt"))
+            .unwrap();
+
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&parent), 0o755, "parent dir above data must not be modified");
+        assert_eq!(mode(&data) & 0o077, 0);
+        assert_eq!(mode(&aside) & 0o077, 0);
+        assert_eq!(mode(staged_path.parent().unwrap()) & 0o077, 0);
+        assert_eq!(mode(&staged_path) & 0o077, 0);
+
+        let _ = std::fs::remove_dir_all(&parent);
     }
 }

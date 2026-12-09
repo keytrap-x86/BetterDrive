@@ -224,14 +224,9 @@ fn lock_file_path(cache_path: &Path) -> PathBuf {
 fn lock_token_file(cache_path: &Path) -> std::io::Result<std::fs::File> {
     let path = lock_file_path(cache_path);
     if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
+        bd_model::private_fs::create_private_dir_all(dir)?;
     }
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(&path)?;
+    let file = bd_model::private_fs::open_private(&path)?;
     file.lock()?;
     Ok(file)
 }
@@ -1035,44 +1030,9 @@ impl Authenticator {
 /// Writes a file readable by the current user only, atomically.
 fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
+        bd_model::private_fs::create_private_dir_all(dir)?;
     }
-    // Unique name: several threads or processes (the app and the system extension)
-    // can renew the token at the same moment without clobbering each other.
-    static SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let serial = SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let tmp = path.with_extension(format!("tmp-{}-{serial}", std::process::id()));
-    let write_res = (|| -> std::io::Result<()> {
-        let mut opts = std::fs::OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        use std::io::Write;
-        let mut f = opts.open(&tmp)?;
-        f.write_all(bytes)?;
-        f.sync_all()?;
-        Ok(())
-    })();
-    if let Err(e) = write_res {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e);
-    }
-    for attempt in 0..5 {
-        match std::fs::rename(&tmp, path) {
-            Ok(()) => return Ok(()),
-            Err(e) if attempt < 4 && is_transient_win_io(&e) => {
-                std::thread::sleep(Duration::from_millis(20));
-            }
-            Err(e) => {
-                let _ = std::fs::remove_file(&tmp);
-                return Err(e);
-            }
-        }
-    }
-    Ok(())
+    bd_model::private_fs::write_private_atomic_synced(path, bytes)
 }
 
 #[async_trait]

@@ -426,7 +426,7 @@ pub struct StubHost {
 
 impl Host for StubHost {
     fn data_dir(&self) -> Result<PathBuf, String> {
-        std::fs::create_dir_all(&self.data_dir).map_err(|e| e.to_string())?;
+        bd_model::private_fs::create_private_dir_all(&self.data_dir).map_err(|e| e.to_string())?;
         Ok(self.data_dir.clone())
     }
     fn client_id(&self) -> String {

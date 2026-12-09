@@ -148,10 +148,10 @@ pub struct LinuxHost {
 
 impl LinuxHost {
     pub fn new() -> Result<Arc<Self>, String> {
-        let data_dir = dirs::data_local_dir()
-            .ok_or_else(|| t!("error.no_data_dir").into_owned())?
-            .join("BetterDrive");
-        std::fs::create_dir_all(&data_dir).map_err(|e| e.to_string())?;
+        let base = dirs::data_local_dir().ok_or_else(|| t!("error.no_data_dir").into_owned())?;
+        std::fs::create_dir_all(&base).map_err(|e| e.to_string())?;
+        let data_dir = base.join("BetterDrive");
+        bd_model::private_fs::create_private_dir_all(&data_dir).map_err(|e| e.to_string())?;
         Self::serving(data_dir, true).map(Arc::new)
     }
 
@@ -412,7 +412,7 @@ impl Host for LinuxHost {
         let restore_folder_config = || {
             match &prev_place {
                 Some(b) => {
-                    let _ = std::fs::write(self.data_dir.join("folder-place"), b);
+                    let _ = bd_model::private_fs::write_private_atomic(&self.data_dir.join("folder-place"), b);
                 }
                 None => {
                     let _ = std::fs::remove_file(self.data_dir.join("folder-place"));
@@ -420,7 +420,7 @@ impl Host for LinuxHost {
             }
             match &prev_name {
                 Some(b) => {
-                    let _ = std::fs::write(self.data_dir.join("folder-name"), b);
+                    let _ = bd_model::private_fs::write_private_atomic(&self.data_dir.join("folder-name"), b);
                 }
                 None => {
                     let _ = std::fs::remove_file(self.data_dir.join("folder-name"));
@@ -602,7 +602,7 @@ impl Host for LinuxHost {
             .ok_or_else(|| t!("error.no_data_dir").into_owned())?
             .join("unpacked");
         let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        bd_model::private_fs::create_private_dir_all(&dir).map_err(|e| e.to_string())?;
         let run = |command: &mut std::process::Command| match command.status() {
             Ok(status) if status.success() => Ok(()),
             Ok(status) => Err(format!("{command:?}: {status}")),
