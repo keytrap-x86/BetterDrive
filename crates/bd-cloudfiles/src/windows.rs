@@ -3931,7 +3931,7 @@ mod tests {
             Ok(test_entry("created-id", name, 1, "v-created"))
         }
 
-        fn replace(&self, id: &str, version: &str, content: &Path) -> Result<Entry, String> {
+        fn replace(&self, id: &str, version: &str, content: &Path) -> Result<ReplaceOutcome, String> {
             self.replace_calls
                 .lock()
                 .unwrap()
@@ -3954,7 +3954,7 @@ mod tests {
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_default();
-            Ok(test_entry(id, &name, size, "v-uploaded"))
+            Ok(ReplaceOutcome::Replaced(test_entry(id, &name, size, "v-uploaded")))
         }
 
         fn passing(&self) -> bool {
