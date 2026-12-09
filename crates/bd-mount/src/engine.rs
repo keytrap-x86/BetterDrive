@@ -632,10 +632,11 @@ impl Source for Drive {
                 .is_some_and(|p| item.is_folder && p.hides(&item.id))
         };
         if let Some(item) = provider.child(folder_id, name).map_err(|e| e.to_string())? {
-            return Ok((!is_hidden_root_folder(&item)).then(|| {
-                let writable = Some(self.item_writable(provider.store(), &item));
-                entry_of(item, writable)
-            }));
+            if is_hidden_root_folder(&item) {
+                return Ok(None);
+            }
+            let writable = self.item_writable(provider.store(), &item);
+            return Ok(Some(entry_of(item, Some(writable))));
         }
         if name.is_ascii() {
             return Ok(None);
@@ -651,8 +652,8 @@ impl Source for Drive {
                 .into_iter()
                 .find(|item| !is_hidden_root_folder(item) && item.name.to_lowercase() == wanted)
             {
-                let writable = Some(self.item_writable(provider.store(), &item));
-                return Ok(Some(entry_of(item, writable)));
+                let writable = self.item_writable(provider.store(), &item);
+                return Ok(Some(entry_of(item, Some(writable))));
             }
             match page.next {
                 Some(next) => cursor = Some(next),
@@ -1620,20 +1621,7 @@ mod tests {
 
 
     fn item(id: &str, parent_id: Option<&str>, name: &str, is_folder: bool) -> RemoteChange {
-        RemoteChange::Upsert(RemoteItem {
-            id: id.into(),
-            parent_id: parent_id.map(str::to_owned),
-            name: name.into(),
-            is_folder,
-            size: if is_folder { 0 } else { 42 },
-            etag: Some(format!("etag-{id}")),
-            ctag: None,
-            quick_xor_hash: (!is_folder).then(|| format!("hash-{id}")),
-            modified: Some("2024-01-01T00:00:00Z".into()),
-            package: false,
-            shared: false,
-            checked_out_by: None,
-        })
+        remote_item(id, parent_id, name, is_folder, false)
     }
 
     fn build_drive(store: Store, drive_id: i64, write_folder: WriteFolder, fixed: Option<String>) -> (Drive, tokio::runtime::Runtime, tempfile::TempDir) {
