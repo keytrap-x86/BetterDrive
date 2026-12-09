@@ -388,6 +388,7 @@ async fn move_is_a_single_patch_and_reports_name_conflicts() {
     let server = MockServer::start().await;
     Mock::given(method("PATCH"))
         .and(path("/me/drive/items/F1"))
+        .and(header("if-match", "e1"))
         .and(body_json(
             serde_json::json!({"name": "b.txt", "parentReference": {"id": "DEST"}}),
         ))
@@ -402,16 +403,29 @@ async fn move_is_a_single_patch_and_reports_name_conflicts() {
         })))
         .mount(&server)
         .await;
+    Mock::given(method("PATCH"))
+        .and(path("/me/drive/items/F3"))
+        .and(header("if-match", "stale"))
+        .respond_with(ResponseTemplate::new(412).set_body_json(serde_json::json!({
+            "error": {"code": "resourceModified", "message": "etag mismatch"}
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
 
     let mut c = client(&server);
-    let moved = c.move_item("F1", "DEST", "b.txt").await.unwrap();
+    let moved = c.move_item("F1", "DEST", "b.txt", Some("e1")).await.unwrap();
     assert_eq!(
         (moved.id.as_str(), moved.name.as_str(), moved.etag.as_deref()),
         ("F1", "b.txt", Some("e2"))
     );
     assert!(matches!(
-        c.move_item("F2", "DEST", "b.txt").await,
+        c.move_item("F2", "DEST", "b.txt", None).await,
         Err(GraphError::NameConflict)
+    ));
+    assert!(matches!(
+        c.move_item("F3", "DEST", "b.txt", Some("stale")).await,
+        Err(GraphError::PreconditionFailed)
     ));
 }
 

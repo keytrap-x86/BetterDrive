@@ -523,6 +523,7 @@ impl Source for Drive {
             id: id.to_owned(),
             parent: parent_id.to_owned(),
             name: name.to_owned(),
+            base: None,
         })
         .map(|_| ())
     }
@@ -532,6 +533,7 @@ impl Source for Drive {
             id: id.to_owned(),
             parent: parent_id.to_owned(),
             name: name.to_owned(),
+            base: None,
         })?;
         (self.on_event)(Event::Sent {
             action: "move",

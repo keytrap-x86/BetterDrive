@@ -412,7 +412,17 @@ impl RemoteDrive for MemoryDrive {
         Ok(self.to_item(&id, &self.nodes[&id]))
     }
 
-    async fn move_item(&mut self, id: &str, new_parent_id: &str, new_name: &str) -> Result<RemoteItem> {
+    async fn move_item(
+        &mut self,
+        id: &str,
+        new_parent_id: &str,
+        new_name: &str,
+        if_match: Option<&str>,
+    ) -> Result<RemoteItem> {
+        let n = self.live(id)?;
+        if if_match.is_some_and(|m| Self::etag(id, n.version) != m) {
+            return Err(GraphError::PreconditionFailed);
+        }
         self.rename(id, new_parent_id, new_name)?;
         self.log.push(format!("move {new_name}"));
         Ok(self.to_item(id, &self.nodes[id]))

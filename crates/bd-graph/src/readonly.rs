@@ -39,7 +39,7 @@ impl<R: DeltaSource> RemoteDrive for ReadOnly<R> {
     async fn create_folder(&mut self, _: &str, _: &str) -> Result<RemoteItem> {
         refused("folder creation")
     }
-    async fn move_item(&mut self, _: &str, _: &str, _: &str) -> Result<RemoteItem> {
+    async fn move_item(&mut self, _: &str, _: &str, _: &str, _: Option<&str>) -> Result<RemoteItem> {
         refused("move")
     }
     async fn delete(&mut self, _: &str, _: Option<&str>) -> Result<()> {

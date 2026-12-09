@@ -100,10 +100,13 @@ pub enum Op {
         base: Option<String>,
     },
     /// Renames or moves, in a single call: the item keeps its identity.
+    /// For files, `base` (if provided) is checked against the known version
+    /// and the server eTag is enforced via `If-Match`.
     Move {
         id: String,
         parent: String,
         name: String,
+        base: Option<String>,
     },
     /// Deletes (OneDrive puts the item in its recycle bin). A file is only
     /// deleted if it still carries the known version (or `base` if provided).
@@ -176,7 +179,9 @@ impl Plan {
                     Err(e) => return Err(e.into()),
                 }
             }
-            Op::Move { id, parent, name } => Done::Wrote(remote.move_item(&id, &parent, &name).await?),
+            Op::Move { id, parent, name, .. } => {
+                Done::Wrote(remote.move_item(&id, &parent, &name, self.if_match.as_deref()).await?)
+            }
             Op::Delete { id, recursive, .. } => {
                 if self.is_folder && !recursive && remote.has_children(&id).await? {
                     return Err(WriteError::NotEmpty);
@@ -335,7 +340,7 @@ impl Guard<'_> {
                 cached_hash = row.hash;
                 if_match = Some(etag);
             }
-            Op::Move { id, parent, name } => {
+            Op::Move { id, parent, name, base } => {
                 let row = self.inside(id, true)?;
                 let dest = self.folder(parent)?;
                 if row.perms.is_locked() {
@@ -369,6 +374,15 @@ impl Guard<'_> {
                         steps += 1;
                         cur = self.store.remote_get(self.drive, &c)?.and_then(|r| r.parent_id);
                     }
+                } else {
+                    if let Some(b) = base.as_deref() {
+                        let matches_etag = row.etag.as_deref() == Some(b);
+                        let matches_hash = row.hash.as_deref() == Some(b);
+                        if !matches_etag && !matches_hash {
+                            return Err(WriteError::Changed);
+                        }
+                    }
+                    if_match = row.etag;
                 }
             }
             Op::Delete { id, base, recursive } => {
@@ -469,11 +483,21 @@ mod tests {
                 .unwrap())
         }
         async fn move_item(&mut self, id: &str, parent: &str, name: &str) -> Result<RemoteItem> {
+            self.move_item_versioned(id, parent, name, None).await
+        }
+        async fn move_item_versioned(
+            &mut self,
+            id: &str,
+            parent: &str,
+            name: &str,
+            base: Option<&str>,
+        ) -> Result<RemoteItem> {
             Ok(self
                 .apply(Op::Move {
                     id: id.into(),
                     parent: parent.into(),
                     name: name.into(),
+                    base: base.map(Into::into),
                 })
                 .await?
                 .unwrap())
@@ -1001,5 +1025,62 @@ mod tests {
             faulty.inner.snapshot()["BetterDrive-Test/guard.txt"].as_deref(),
             Some(&b"safe"[..])
         );
+    }
+
+    #[tokio::test]
+    async fn versioned_moves_guard_files_and_exempt_folders() {
+        let mut w = world().await;
+        let test = w.test.clone();
+        let src_v1 = w.file(b"v1");
+        let f = w.writer().create_file(&test, "doc.txt", &src_v1).await.unwrap();
+
+        // Stale base is rejected by Guard::check before any remote call.
+        w.remote.log.clear();
+        assert!(matches!(
+            w.writer()
+                .move_item_versioned(&f.id, &test, "renamed.txt", Some("stale-etag"))
+                .await,
+            Err(WriteError::Changed)
+        ));
+        assert!(w.remote.log.is_empty(), "stale move must not hit the server");
+
+        // Matching base succeeds and returns a new eTag that can be chained into replace.
+        let moved = w
+            .writer()
+            .move_item_versioned(&f.id, &test, "renamed.txt", f.etag.as_deref())
+            .await
+            .unwrap();
+        assert_ne!(moved.etag, f.etag);
+        let src_v2 = w.file(b"v2");
+        let replaced = w
+            .writer()
+            .replace(&moved.id, moved.etag.as_deref(), &src_v2)
+            .await
+            .unwrap();
+        assert_eq!(w.remote.snapshot()["BetterDrive-Test/renamed.txt"].as_deref(), Some(&b"v2"[..]));
+
+        // Concurrent remote edit unseen by SQLite: move fails on MemoryDrive with Changed
+        // before any coalesced replace can overwrite the remote content.
+        w.remote.write(&replaced.id, b"remote edit").unwrap();
+        assert!(matches!(
+            w.writer()
+                .move_item_versioned(&replaced.id, &test, "moved-again.txt", replaced.etag.as_deref())
+                .await,
+            Err(WriteError::Changed)
+        ));
+        assert_eq!(
+            w.remote.snapshot()["BetterDrive-Test/renamed.txt"].as_deref(),
+            Some(&b"remote edit"[..])
+        );
+
+        // Folders ignore base and do not send If-Match (their eTag changes when children change).
+        let dir = w.writer().create_folder(&test, "Dir").await.unwrap();
+        let _child = w.writer().create_file(&dir.id, "c.txt", &src_v1).await.unwrap();
+        let moved_dir = w
+            .writer()
+            .move_item_versioned(&dir.id, &test, "DirRenamed", Some("outdated-folder-etag"))
+            .await
+            .unwrap();
+        assert_eq!(moved_dir.name, "DirRenamed");
     }
 }
