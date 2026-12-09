@@ -75,7 +75,10 @@ bd_setup_ephemeral_keychain() {
     if [ -z "${MACOS_CERT_P12_BASE64:-}" ]; then
         return 0
     fi
-    : "${MACOS_CERT_PASSWORD:?set MACOS_CERT_PASSWORD when MACOS_CERT_P12_BASE64 is provided}"
+    if [ -z "${MACOS_CERT_PASSWORD:-}" ]; then
+        echo "error: set MACOS_CERT_PASSWORD when MACOS_CERT_P12_BASE64 is provided." >&2
+        return 1
+    fi
 
     tmp_dir="${RUNNER_TEMP:-/tmp}"
     KEYCHAIN_PATH="${KEYCHAIN_PATH:-$tmp_dir/betterdrive-signing.keychain-db}"

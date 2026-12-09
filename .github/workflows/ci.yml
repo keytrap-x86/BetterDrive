@@ -32,7 +32,7 @@ jobs:
         working-directory: mac
         run: xcodegen generate
       - name: Build app and File Provider extension (unsigned)
-        if: !(github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v'))
+        if: ${{ !(github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) }}
         working-directory: mac
         run: |
           xcodebuild -project BetterDrive.xcodeproj -scheme BetterDrive \
