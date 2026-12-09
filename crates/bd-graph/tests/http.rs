@@ -1457,7 +1457,11 @@ async fn download_rejects_persistent_hash_mismatch_and_removes_file() {
         quick_xor_hash: Some(bd_hash::hash_bytes(b"authentic")),
         if_match: None,
     };
-    let err = client(&server).download("CORRUPT", &dest, &expected).await.unwrap_err();
+    let err = client(&server)
+        .with_retry_backoff(Duration::from_millis(1))
+        .download("CORRUPT", &dest, &expected)
+        .await
+        .unwrap_err();
     assert!(matches!(err, GraphError::IntegrityMismatch(_)), "unexpected error: {err}");
     assert!(!dest.exists(), "incomplete or corrupted file must be deleted");
 }
@@ -1512,7 +1516,11 @@ async fn download_without_expected_hash_still_checks_size_and_computes_receipt()
         quick_xor_hash: None,
         if_match: None,
     };
-    let err = client(&server).download("NOHASH", &bad_dest, &wrong_size).await.unwrap_err();
+    let err = client(&server)
+        .with_retry_backoff(Duration::from_millis(1))
+        .download("NOHASH", &bad_dest, &wrong_size)
+        .await
+        .unwrap_err();
     assert!(matches!(err, GraphError::IntegrityMismatch(_)), "unexpected error: {err}");
     assert!(!bad_dest.exists());
 }
@@ -1558,7 +1566,7 @@ async fn range_download_rejects_missing_or_misaligned_content_range() {
         .mount(&server)
         .await;
 
-    let c = client(&server);
+    let c = client(&server).with_retry_backoff(Duration::from_millis(1));
     let err1 = c.download_range("MISSING", 10, 5).await.unwrap_err();
     assert!(matches!(err1, GraphError::IntegrityMismatch(_)), "unexpected error: {err1}");
     let err2 = c.download_range("MISALIGNED", 10, 5).await.unwrap_err();
