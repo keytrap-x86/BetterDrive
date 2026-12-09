@@ -32,10 +32,11 @@ use crate::state::{group_thousands, human_size, AppState, DiskUsage, DownloadChe
 use crate::telemetry::{format_net_rate, TelemetrySampler};
 use crate::theme::Tokens;
 use crate::ui::{
-    actions, alert_card, animated_checkbox, animated_switch, btn_danger, btn_ghost, btn_icon, btn_primary,
-    btn_primary_lg, btn_secondary, btn_secondary_lg, card, detail, divider, divider_inset, empty_state, filter_toggle,
-    focus_handle, heading, hero_card, icon_tile, row, sample_entrance, section, segmented, state_detail, status_pill,
-    tinted_row, ButtonCursorExt as _,
+    actions, alert_card, animated_checkbox, animated_switch, btn_danger, btn_ghost, btn_icon, btn_icon_compact,
+    btn_primary, btn_primary_lg, btn_secondary, btn_secondary_lg, card, count_badge, detail, disclosure_header,
+    divider, divider_inset, empty_state, filter_toggle, focus_handle, heading, hero_card, icon_tile, row,
+    sample_entrance, section, segmented, severity_tag, state_detail, status_pill, telemetry_chip, tinted_row,
+    ButtonCursorExt as _, SemanticTone,
 };
 
 /// Concise, localized recovery guidance shown inline beneath a write refusal.
@@ -538,12 +539,15 @@ impl ItemMenu {
     /// The "…" button of a row.
     fn button(&self, id: SharedString) -> impl IntoElement {
         let menu = self.clone();
-        btn_icon(id, IconName::Ellipsis)
-            .tooltip(text(t!(
+        btn_icon(
+            id,
+            IconName::Ellipsis,
+            text(t!(
                 "item.more",
                 name = self.what.rsplit('/').next().unwrap_or_default()
-            )))
-            .dropdown_menu(move |popup, _, _| menu.fill(popup))
+            )),
+        )
+        .dropdown_menu(move |popup, _, _| menu.fill(popup))
     }
 }
 
@@ -1224,6 +1228,230 @@ impl MainView {
         panel.child(buttons)
     }
 
+    /// Modal confirmation prompt displayed before an `odopen://` SharePoint link
+    /// can escalate OAuth scopes (`Files.ReadWrite.All`, `Sites.ReadWrite.All`) or
+    /// add a SharePoint library.
+    fn render_pending_link_dialog(
+        &self,
+        tokens: Tokens,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let pending = self.accounts.read(cx).pending_link().cloned()?;
+        let site_label = if pending.link.site.is_empty() {
+            "—".to_owned()
+        } else {
+            pending.link.site.clone()
+        };
+        let library_label = if pending.link.library.is_empty() {
+            "—".to_owned()
+        } else {
+            pending.link.library.clone()
+        };
+        let detail_row = |label: SharedString, value: String, mono: bool| {
+            h_flex()
+                .w_full()
+                .justify_between()
+                .items_start()
+                .gap_3()
+                .child(
+                    div()
+                        .flex_none()
+                        .text_xs()
+                        .text_color(tokens.muted)
+                        .child(label),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_right()
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(tokens.fg)
+                        .when(mono, |el| el.font_family(Tokens::mono_font()))
+                        .child(value),
+                )
+        };
+
+        let backdrop = if tokens.dark {
+            Hsla::from(rgb(0x06050B)).opacity(0.72)
+        } else {
+            Hsla::from(rgb(0x16142A)).opacity(0.42)
+        };
+
+        Some(
+            div()
+                .id("pending-link-backdrop")
+                .absolute()
+                .inset_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .p_5()
+                .bg(backdrop)
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.accounts.update(cx, |accounts, cx| accounts.cancel_pending_link(cx));
+                }))
+                .on_key_down(cx.listener(|this, ev: &gpui_kit::KeyDownEvent, _, cx| {
+                    if ev.keystroke.key.as_str() == "escape" {
+                        this.accounts.update(cx, |accounts, cx| accounts.cancel_pending_link(cx));
+                    }
+                }))
+                .child(
+                    v_flex()
+                        .id("pending-link-dialog")
+                        .w_full()
+                        .max_w(px(460.))
+                        .p_5()
+                        .gap_4()
+                        .rounded(px(14.))
+                        .bg(tokens.surface)
+                        .border_1()
+                        .border_color(if tokens.dark { tokens.border_strong } else { tokens.border })
+                        .shadow_lg()
+                        .on_click(|_, _, cx| cx.stop_propagation())
+                        .child(
+                            h_flex()
+                                .items_start()
+                                .justify_between()
+                                .gap_3()
+                                .child(
+                                    h_flex()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .items_center()
+                                        .gap_3()
+                                        .child(service_hero_badge(true, 36., tokens))
+                                        .child(
+                                            v_flex()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .gap_0p5()
+                                                .child(
+                                                    div()
+                                                        .text_base()
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(tokens.fg)
+                                                        .child(text(t!("library.confirm_title"))),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(tokens.muted)
+                                                        .child(text(t!("library.confirm_detail"))),
+                                                ),
+                                        ),
+                                )
+                                .child(
+                                    btn_icon("pending-link-close", IconName::Close, text(t!("action.dismiss")))
+                                        .size(px(26.))
+                                        .rounded(px(6.))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.accounts
+                                                .update(cx, |accounts, cx| accounts.cancel_pending_link(cx));
+                                        })),
+                                ),
+                        )
+                        .child(
+                            v_flex()
+                                .w_full()
+                                .p_3()
+                                .gap_2()
+                                .rounded(px(10.))
+                                .bg(tokens.surface_subtle)
+                                .border_1()
+                                .border_color(tokens.border_subtle)
+                                .child(detail_row(
+                                    text(t!("library.confirm_host")),
+                                    pending.link.host.clone(),
+                                    true,
+                                ))
+                                .child(divider(tokens))
+                                .child(detail_row(
+                                    text(t!("library.confirm_site")),
+                                    site_label,
+                                    false,
+                                ))
+                                .child(divider(tokens))
+                                .child(detail_row(
+                                    text(t!("library.confirm_library")),
+                                    library_label,
+                                    false,
+                                ))
+                                .child(divider(tokens))
+                                .child(detail_row(
+                                    text(t!("library.confirm_account")),
+                                    pending.account_email.clone(),
+                                    false,
+                                )),
+                        )
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .p_3()
+                                .gap_2p5()
+                                .items_start()
+                                .rounded(px(10.))
+                                .bg(tokens.warning.opacity(if tokens.dark { 0.12 } else { 0.10 }))
+                                .border_1()
+                                .border_color(tokens.warning.opacity(if tokens.dark { 0.34 } else { 0.28 }))
+                                .child(
+                                    Icon::new(IconName::CircleAlert)
+                                        .small()
+                                        .flex_none()
+                                        .mt(px(1.))
+                                        .text_color(tokens.warning),
+                                )
+                                .child(
+                                    v_flex()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .gap_1()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(tokens.fg)
+                                                .child(text(t!("library.confirm_permissions_title"))),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(tokens.muted)
+                                                .child(text(t!(
+                                                    "library.confirm_permissions_detail",
+                                                    account = pending.account_email
+                                                ))),
+                                        ),
+                                ),
+                        )
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .justify_end()
+                                .gap_2()
+                                .child(
+                                    btn_secondary("pending-link-cancel")
+                                        .label(text(t!("action.cancel")))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.accounts
+                                                .update(cx, |accounts, cx| accounts.cancel_pending_link(cx));
+                                        })),
+                                )
+                                .child(
+                                    btn_primary("pending-link-confirm")
+                                        .label(text(t!("library.confirm_action")))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.accounts
+                                                .update(cx, |accounts, cx| accounts.confirm_pending_link(cx));
+                                        })),
+                                ),
+                        ),
+                )
+                .into_any_element(),
+        )
+    }
+
     /// Zero-CLS floating bottom-right snackbar / toast (slides up 12px + fades in over 200ms;
     /// snaps cleanly when OS Reduce Motion is enabled).
     fn render_snackbar(
@@ -1291,9 +1519,7 @@ impl MainView {
                                 .child(notice.text),
                         )
                         .child(
-                            btn_icon("dismiss-notice", IconName::Close)
-                                .size(px(24.))
-                                .rounded(px(6.))
+                            btn_icon_compact("dismiss-notice", IconName::Close, text(t!("action.dismiss")))
                                 .on_click(cx.listener(|this, _, _, cx| this.clear_notices(cx))),
                         ),
                 )
@@ -3293,7 +3519,7 @@ impl TelemetryFooter {
 }
 
 impl Render for TelemetryFooter {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let tokens = Tokens::from_theme(cx.theme());
         let paused = self.accounts.read(cx).shown().read(cx).prefs.paused;
         let ram: Vec<f32> = self.telemetry.ram_mb.iter().copied().collect();
@@ -3358,38 +3584,53 @@ impl Render for TelemetryFooter {
                 linear_color_stop(tokens.sidebar.opacity(0.0), 1.0),
             ));
 
-        let legend_chip = |id: &'static str, idx: u8, color: Hsla, label: String| {
-            let is_focused = focused == Some(idx);
-            let dimmed = focused.is_some() && !is_focused;
-            h_flex()
-                .id(id)
-                .px_1p5()
-                .py_0p5()
-                .gap_1()
-                .items_center()
-                .rounded(px(5.))
-                .cursor_pointer()
-                .when(is_focused, |el| el.bg(color.opacity(0.14)))
-                .hover(|s| s.bg(tokens.row_hover))
-                .opacity(if dimmed { 0.45 } else { 1.0 })
-                .child(div().size(px(5.5)).flex_none().rounded_full().bg(color))
-                .child(
-                    div()
-                        .text_size(px(10.5))
-                        .font_family(Tokens::mono_font())
-                        .text_color(if is_focused { tokens.fg } else { tokens.muted })
-                        .whitespace_nowrap()
-                        .child(label),
-                )
-                .on_click(cx.listener(move |this, _, _, cx| {
+        let footer = cx.entity().clone();
+        let make_toggle = |idx: u8| {
+            let footer = footer.clone();
+            move |_: &mut Window, cx: &mut gpui_kit::App| {
+                footer.update(cx, |this, cx| {
                     this.focused_metric = if this.focused_metric == Some(idx) {
                         None
                     } else {
                         Some(idx)
                     };
                     cx.notify();
-                }))
+                });
+            }
         };
+        let ram_chip = telemetry_chip(
+            "m-ram",
+            ram_color,
+            format!("{:.0}M", last_ram),
+            focused == Some(0),
+            focused.is_some() && focused != Some(0),
+            tokens,
+            window,
+            cx,
+            make_toggle(0),
+        );
+        let cpu_chip = telemetry_chip(
+            "m-cpu",
+            cpu_color,
+            format!("{:.1}%", last_cpu),
+            focused == Some(1),
+            focused.is_some() && focused != Some(1),
+            tokens,
+            window,
+            cx,
+            make_toggle(1),
+        );
+        let net_chip = telemetry_chip(
+            "m-net",
+            net_color,
+            format_net_rate(last_net),
+            focused == Some(2),
+            focused.is_some() && focused != Some(2),
+            tokens,
+            window,
+            cx,
+            make_toggle(2),
+        );
 
         v_flex()
             .mx(px(-12.))
@@ -3413,9 +3654,9 @@ impl Render for TelemetryFooter {
                     .items_center()
                     .justify_between()
                     .gap_0p5()
-                    .child(legend_chip("m-ram", 0, ram_color, format!("{:.0}M", last_ram)))
-                    .child(legend_chip("m-cpu", 1, cpu_color, format!("{:.1}%", last_cpu)))
-                    .child(legend_chip("m-net", 2, net_color, format_net_rate(last_net))),
+                    .child(ram_chip)
+                    .child(cpu_chip)
+                    .child(net_chip),
             )
     }
 }
@@ -3678,10 +3919,7 @@ impl MainView {
             )
             .when(can_add, |bar| {
                 bar.child(
-                    btn_icon("switcher-add-account", IconName::Plus)
-                        .size(px(24.))
-                        .rounded(px(6.))
-                        .tooltip(text(t!("accounts.add")))
+                    btn_icon_compact("switcher-add-account", IconName::Plus, text(t!("accounts.add")))
                         .on_click(cx.listener(|this, _, _, cx| {
                             let added = this.accounts.update(cx, |accounts, cx| accounts.add(cx));
                             if let Err(e) = added {
@@ -3743,15 +3981,8 @@ impl MainView {
                         icon: IconName,
                         label: SharedString,
                         count: usize,
-                        badge_color: Hsla| {
+                        badge_tone: SemanticTone| {
             let active = current == page;
-            let badge = (count > 0).then(|| {
-                if count > 99 {
-                    SharedString::from("99+")
-                } else {
-                    SharedString::from(count.to_string())
-                }
-            });
             let fh = focus_handle(id, window, cx);
             h_flex()
                 .id(id)
@@ -3781,25 +4012,7 @@ impl MainView {
                     tokens.icon
                 }))
                 .child(div().flex_1().min_w_0().whitespace_nowrap().truncate().child(label))
-                .when_some(badge, |item, count_text| {
-                    item.child(
-                        div()
-                            .min_w(px(18.))
-                            .h(px(18.))
-                            .px_1p5()
-                            .flex()
-                            .flex_none()
-                            .items_center()
-                            .justify_center()
-                            .rounded_full()
-                            .bg(badge_color)
-                            .text_size(px(11.))
-                            .line_height(px(11.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(gpui_kit::white())
-                            .child(count_text),
-                    )
-                })
+                .when(count > 0, |item| item.child(count_badge(count, badge_tone, tokens)))
                 .on_click(cx.listener(move |this, _, _, cx| this.show(page, cx)))
                 .on_key_down(cx.listener(move |this, ev: &gpui_kit::KeyDownEvent, _, cx| {
                     if matches!(ev.keystroke.key.as_str(), "enter" | "space") {
@@ -3813,7 +4026,7 @@ impl MainView {
             IconName::RefreshCw,
             text(t!("page.sync")),
             refusal_count,
-            tokens.danger,
+            SemanticTone::Danger,
         );
         let nav_activity = item(
             "nav-activity",
@@ -3821,7 +4034,7 @@ impl MainView {
             IconName::Activity,
             text(t!("page.activity")),
             activity_error_count,
-            tokens.warning,
+            SemanticTone::Warning,
         );
         let nav_settings = item(
             "nav-settings",
@@ -3829,7 +4042,7 @@ impl MainView {
             IconName::Settings,
             text(t!("page.settings")),
             0,
-            tokens.danger,
+            SemanticTone::Danger,
         );
 
         let nav_group = div()
@@ -4015,16 +4228,14 @@ impl MainView {
                         })),
                 )
                 .child(
-                    btn_icon("refresh", IconName::RefreshCw)
-                        .tooltip(text(t!("folder.refresh")))
+                    btn_icon("refresh", IconName::RefreshCw, text(t!("folder.refresh")))
                         .disabled_cursor(busy || paused)
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.state.update(cx, |s, cx| s.refresh(cx))
                         })),
                 )
                 .child(
-                    btn_icon("hero-open-online", IconName::ExternalLink)
-                        .tooltip(text(t!("item.view_online")))
+                    btn_icon("hero-open-online", IconName::ExternalLink, text(t!("item.view_online")))
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.state.update(cx, |s, cx| s.view_online("", cx));
                         })),
@@ -4324,10 +4535,7 @@ impl MainView {
                                         )
                                         .when(account_info.personal, |row| {
                                             row.child(
-                                                btn_icon("manage-storage", IconName::ExternalLink)
-                                                    .size(px(22.))
-                                                    .rounded(px(6.))
-                                                    .tooltip(text(t!("storage.manage")))
+                                                btn_icon_compact("manage-storage", IconName::ExternalLink, text(t!("storage.manage")))
                                                     .on_click(cx.listener(|this, _, _, cx| {
                                                         this.state.update(cx, |s, cx| s.manage_storage(cx))
                                                     })),
@@ -4443,13 +4651,14 @@ impl MainView {
                                                         .child(value_label),
                                                 )
                                                 .child(
-                                                    btn_icon("refresh-disk-usage", IconName::RefreshCw)
-                                                        .size(px(22.))
-                                                        .rounded(px(6.))
-                                                        .tooltip(text(t!("storage.disk_refresh")))
-                                                        .on_click(cx.listener(|this, _, _, cx| {
-                                                            this.state.update(cx, |s, cx| s.refresh_disk_usage(cx));
-                                                        })),
+                                                    btn_icon_compact(
+                                                        "refresh-disk-usage",
+                                                        IconName::RefreshCw,
+                                                        text(t!("storage.disk_refresh")),
+                                                    )
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.state.update(cx, |s, cx| s.refresh_disk_usage(cx));
+                                                    })),
                                                 ),
                                         ),
                                 )
@@ -4528,13 +4737,14 @@ impl MainView {
                                                     .child(text(t!("ondemand.download_size_unknown"))),
                                             )
                                             .child(
-                                                btn_icon("refresh-disk-usage", IconName::RefreshCw)
-                                                    .size(px(22.))
-                                                    .rounded(px(6.))
-                                                    .tooltip(text(t!("storage.disk_refresh")))
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.state.update(cx, |s, cx| s.refresh_disk_usage(cx));
-                                                    })),
+                                                btn_icon_compact(
+                                                    "refresh-disk-usage",
+                                                    IconName::RefreshCw,
+                                                    text(t!("storage.disk_refresh")),
+                                                )
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.state.update(cx, |s, cx| s.refresh_disk_usage(cx));
+                                                })),
                                             ),
                                     ),
                             ),
@@ -4550,7 +4760,7 @@ impl MainView {
         {
             let state = self.state.read(cx);
             let acct_data = state.data_path.as_ref();
-            let frees_files = state.on_demand_actions;
+            let frees_files = state.frees_files;
             let recent_files: Vec<bd_activity::Past> = state
                 .activity
                 .recent
@@ -4708,50 +4918,24 @@ impl MainView {
         let on_demand_actions = state.on_demand_actions;
         let choosing_folders = self.choosing_folders;
 
-        let mut offline_card = card(palette).child(
-            h_flex()
-                .id("acc-offline")
-                .px_4()
-                .py_3()
-                .gap_3()
-                .items_center()
-                .cursor_pointer()
-                .rounded_t(px(11.))
-                .when(!open_offline, |el| el.rounded_b(px(11.)))
-                .hover(|s| s.bg(palette.row_hover))
-                .child(Icon::new(IconName::Folder).small().flex_none().text_color(palette.icon))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .text_sm()
-                        .font_weight(FontWeight::MEDIUM)
-                        .truncate()
-                        .child(text(t!("section.offline"))),
-                )
-                .child(
-                    div()
-                        .max_w(px(260.))
-                        .text_xs()
-                        .text_color(palette.muted)
-                        .truncate()
-                        .child(offline_summary),
-                )
-                .child(
-                    Icon::new(if open_offline {
-                        IconName::ChevronDown
-                    } else {
-                        IconName::ChevronRight
-                    })
-                    .xsmall()
-                    .flex_none()
-                    .text_color(palette.muted),
-                )
-                .on_click(cx.listener(|this, _, _, cx| {
+        let view_offline = cx.entity().clone();
+        let mut offline_card = card(palette).child(disclosure_header(
+            "acc-offline",
+            IconName::Folder,
+            text(t!("section.offline")),
+            offline_summary,
+            open_offline,
+            true,
+            palette,
+            window,
+            cx,
+            move |_, cx| {
+                view_offline.update(cx, |this, cx| {
                     this.open_offline = !this.open_offline;
                     cx.notify();
-                })),
-        );
+                });
+            },
+        ));
 
         let mut folder = v_flex()
             .rounded_b(px(11.))
@@ -5351,53 +5535,27 @@ impl MainView {
         };
         let rules_summary: SharedString = format!("{exclude_summary} · {limits_summary}").into();
 
-        let mut rules_card = card(palette).child(
-            h_flex()
-                .id("acc-rules")
-                .px_4()
-                .py_3()
-                .gap_3()
-                .items_center()
-                .cursor_pointer()
-                .rounded_t(px(11.))
-                .when(!open_rules, |el| el.rounded_b(px(11.)))
-                .hover(|s| s.bg(palette.row_hover))
-                .child(Icon::new(IconName::SlidersHorizontal).small().flex_none().text_color(palette.icon))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .text_sm()
-                        .font_weight(FontWeight::MEDIUM)
-                        .truncate()
-                        .child(text(t!("section.transfer_rules"))),
-                )
-                .child(
-                    div()
-                        .max_w(px(260.))
-                        .text_xs()
-                        .text_color(palette.muted)
-                        .truncate()
-                        .child(rules_summary),
-                )
-                .child(
-                    Icon::new(if open_rules {
-                        IconName::ChevronDown
-                    } else {
-                        IconName::ChevronRight
-                    })
-                    .xsmall()
-                    .flex_none()
-                    .text_color(palette.muted),
-                )
-                .on_click(cx.listener(|this, _, window, cx| {
+        let view_rules = cx.entity().clone();
+        let mut rules_card = card(palette).child(disclosure_header(
+            "acc-rules",
+            IconName::SlidersHorizontal,
+            text(t!("section.transfer_rules")),
+            rules_summary,
+            open_rules,
+            true,
+            palette,
+            window,
+            cx,
+            move |window, cx| {
+                view_rules.update(cx, |this, cx| {
                     if this.open_rules {
                         this.commit_limits(window, cx);
                     }
                     this.open_rules = !this.open_rules;
                     cx.notify();
-                })),
-        );
+                });
+            },
+        ));
 
         // Build transfer rules controls lazily only while the disclosure is visible;
         // once fully collapsed, drop the 3 InputState entities to keep memory minimal.
@@ -5425,8 +5583,9 @@ impl MainView {
                         .id(("exclusion", index))
                         .pl_2p5()
                         .pr_1()
-                        .py_0p5()
+                        .py(px(1.))
                         .gap_1()
+                        .items_center()
                         .rounded_full()
                         .bg(palette.surface_subtle)
                         .border_1()
@@ -5435,10 +5594,13 @@ impl MainView {
                         .font_family(mono_font.clone())
                         .child(SharedString::from(pattern.clone()))
                         .child(
-                            btn_icon(("remove-exclusion", index), IconName::Close)
-                                .size(px(20.))
-                                .rounded_full()
-                                .on_click(cx.listener(move |this, _, _, cx| {
+                            btn_icon_compact(
+                                ("remove-exclusion", index),
+                                IconName::Close,
+                                text(t!("exclude.remove", pattern = pattern.as_str())),
+                            )
+                            .rounded_full()
+                            .on_click(cx.listener(move |this, _, _, cx| {
                                     this.state.update(cx, |s, cx| s.remove_exclusion(&removed, cx))
                                 })),
                         )
@@ -5596,50 +5758,24 @@ impl MainView {
         } else {
             text(t!("header.connected"))
         };
-        let mut account_card = card(palette).child(
-            h_flex()
-                .id("acc-account")
-                .px_4()
-                .py_3()
-                .gap_3()
-                .items_center()
-                .cursor_pointer()
-                .rounded_t(px(11.))
-                .when(!open_account, |el| el.rounded_b(px(11.)))
-                .hover(|s| s.bg(palette.row_hover))
-                .child(Icon::new(IconName::CircleUser).small().flex_none().text_color(palette.icon))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .text_sm()
-                        .font_weight(FontWeight::MEDIUM)
-                        .truncate()
-                        .child(text(t!("section.account_connection"))),
-                )
-                .child(
-                    div()
-                        .max_w(px(260.))
-                        .text_xs()
-                        .text_color(palette.muted)
-                        .truncate()
-                        .child(account_summary),
-                )
-                .child(
-                    Icon::new(if open_account {
-                        IconName::ChevronDown
-                    } else {
-                        IconName::ChevronRight
-                    })
-                    .xsmall()
-                    .flex_none()
-                    .text_color(palette.muted),
-                )
-                .on_click(cx.listener(|this, _, _, cx| {
+        let view_account = cx.entity().clone();
+        let mut account_card = card(palette).child(disclosure_header(
+            "acc-account",
+            IconName::CircleUser,
+            text(t!("section.account_connection")),
+            account_summary,
+            open_account,
+            true,
+            palette,
+            window,
+            cx,
+            move |_, cx| {
+                view_account.update(cx, |this, cx| {
                     this.open_account = !this.open_account;
                     cx.notify();
-                })),
-        );
+                });
+            },
+        ));
         if let Some(panel) = animated_disclosure("panel-account", open_account, window, cx, |cx| {
             v_flex()
                 .rounded_b(px(11.))
@@ -5836,6 +5972,11 @@ impl MainView {
         }
         for task in &activity.running {
             let how_far = match task.kind {
+                Kind::Read if task.total > 0 => t!(
+                    "activity.read_progress_total",
+                    done = crate::state::group_thousands(task.done),
+                    total = crate::state::group_thousands(task.total.max(task.done))
+                ),
                 Kind::Read => t!(
                     "activity.read_progress",
                     items = crate::state::group_thousands(task.done)
@@ -5922,8 +6063,9 @@ impl MainView {
                             .map(|menu| menu.button(format!("task-menu-{}", task.id).into())),
                     ),
             );
-            let bar = if task.total > 0 && matches!(task.kind, Kind::Download | Kind::Upload) {
-                let pct = (task.done as f32 / task.total as f32 * 100.).clamp(0.0, 100.0);
+            let bar = if task.total > 0 && matches!(task.kind, Kind::Download | Kind::Upload | Kind::Read) {
+                let max_pct = if task.kind == Kind::Read { 99.0 } else { 100.0 };
+                let pct = (task.done as f32 / task.total as f32 * 100.).clamp(0.0, max_pct);
                 Progress::new(SharedString::from(format!("task-{}", task.id)))
                     .small()
                     .value(pct)
@@ -6453,8 +6595,13 @@ impl MainView {
                 .collect(),
         );
         let live_badge = status_pill(
-            if paused { palette.warning } else { palette.success },
+            if paused {
+                SemanticTone::Warning
+            } else {
+                SemanticTone::Success
+            },
             text(if paused { t!("logs.paused") } else { t!("logs.live") }),
+            palette,
         );
         let view_logs_filter = cx.entity().clone();
         let logs_filter_idx = match filter {
@@ -6635,10 +6782,10 @@ impl MainView {
                             .map(|t| t.with_timezone(&chrono::Local).format("%H:%M:%S").to_string())
                             .unwrap_or_default()
                             .into();
-                        let (lvl_text, lvl_color) = match entry.level {
-                            LogLevel::Info => ("INFO", palette.primary),
-                            LogLevel::Warn => ("WARN", palette.warning),
-                            LogLevel::Error => ("ERR", palette.danger),
+                        let (lvl_text, lvl_tone) = match entry.level {
+                            LogLevel::Info => ("INFO", SemanticTone::Info),
+                            LogLevel::Warn => ("WARN", SemanticTone::Warning),
+                            LogLevel::Error => ("ERR", SemanticTone::Danger),
                         };
                         let area = area_label(&entry.area);
                         let account_label: &str = account_names
@@ -6704,19 +6851,7 @@ impl MainView {
                                                     .flex_none()
                                                     .child(ts),
                                             )
-                                            .child(
-                                                div()
-                                                    .px_1p5()
-                                                    .py_0p5()
-                                                    .rounded(px(4.))
-                                                    .bg(lvl_color.opacity(0.14))
-                                                    .text_xs()
-                                                    .font_family(mono.clone())
-                                                    .font_weight(FontWeight::MEDIUM)
-                                                    .text_color(lvl_color)
-                                                    .flex_none()
-                                                    .child(lvl_text),
-                                            )
+                                            .child(severity_tag(lvl_text, lvl_tone, palette))
                                             .child(
                                                 div()
                                                     .flex_1()
@@ -7066,51 +7201,27 @@ impl MainView {
 
         let show_diag_row = has_onedrive || !data_path.is_empty();
         if show_diag_row {
-            about_card = about_card.child(divider(palette)).child(
-                h_flex()
-                    .id("acc-diag")
-                    .px_4()
-                    .py_3()
-                    .gap_3()
-                    .items_center()
-                    .cursor_pointer()
-                    .when(!open_diag, |el| el.rounded_b(px(11.)))
-                    .hover(|s| s.bg(palette.row_hover))
-                    .child(Icon::new(IconName::ScrollText).small().flex_none().text_color(palette.icon))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .text_sm()
-                            .font_weight(FontWeight::MEDIUM)
-                            .truncate()
-                            .child(text(t!("section.diagnostics"))),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(palette.muted)
-                            .truncate()
-                            .child(text(t!("section.diagnostics_summary"))),
-                    )
-                    .child(
-                        Icon::new(if open_diag {
-                            IconName::ChevronDown
-                        } else {
-                            IconName::ChevronRight
-                        })
-                        .xsmall()
-                        .flex_none()
-                        .text_color(palette.muted),
-                    )
-                    .on_click(cx.listener(|this, _, _, cx| {
+            let view_diag = cx.entity().clone();
+            about_card = about_card.child(divider(palette)).child(disclosure_header(
+                "acc-diag",
+                IconName::ScrollText,
+                text(t!("section.diagnostics")),
+                text(t!("section.diagnostics_summary")),
+                open_diag,
+                false,
+                palette,
+                window,
+                cx,
+                move |_, cx| {
+                    view_diag.update(cx, |this, cx| {
                         this.open_diagnostics = !this.open_diagnostics;
                         if this.open_diagnostics {
                             this.app.update(cx, |s, cx| s.refresh_onedrive(cx));
                         }
                         cx.notify();
-                    })),
-            );
+                    });
+                },
+            ));
 
             if let Some(panel) = animated_disclosure("panel-diag", open_diag, window, cx, |cx| {
                 let mut inner = v_flex()
@@ -7571,6 +7682,8 @@ impl Render for MainView {
                 .into_any_element()
         };
 
+        let pending_link_dialog = self.render_pending_link_dialog(palette, cx);
+
         image_cache(self.image_cache.clone()).size_full().child(
             v_flex()
                 .relative()
@@ -7592,6 +7705,7 @@ impl Render for MainView {
                         ),
                 )
                 .child(content)
+                .children(pending_link_dialog)
                 .children(snackbar),
         )
     }
