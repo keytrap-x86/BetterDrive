@@ -7,7 +7,7 @@ use std::sync::Arc;
 use gpui_kit::{AppContext, Context, Entity, Subscription};
 
 use crate::host::Host;
-use crate::state::AppState;
+use crate::state::{AppState, EngineClient};
 
 pub struct Accounts {
     pub list: Vec<Entity<AppState>>,
@@ -55,11 +55,11 @@ impl Accounts {
     }
 
     fn watch_account(entity: &Entity<AppState>, cx: &mut Context<Self>) -> Subscription {
-        let mut seen_sign_in_seq = entity.read(cx).sign_in_seq;
+        let mut seen_sign_in_seq = entity.read(cx).auth.sign_in_seq;
         cx.observe(entity, move |this, state, cx| {
             let (gone, new_seq) = {
                 let s = state.read(cx);
-                (s.secondary && s.unlinked && !s.busy, s.sign_in_seq)
+                (s.auth.secondary && s.auth.unlinked && !s.busy, s.auth.sign_in_seq)
             };
             if new_seq != seen_sign_in_seq {
                 seen_sign_in_seq = new_seq;
@@ -112,7 +112,7 @@ impl Accounts {
         for acc in &self.list {
             let s = acc.read(cx);
             let (status, alert) = s.tray_status();
-            if alert || s.activity.waiting.is_some() {
+            if alert || s.sync.activity.waiting.is_some() {
                 let summary = match s.tray_label().filter(|_| multiple) {
                     Some(label) => format!("{label} — {status}"),
                     None => status,
@@ -168,7 +168,7 @@ impl Accounts {
         // One addition at a time: a non-library secondary account still in setup is shown again.
         if let Some(waiting) = self.list.iter().enumerate().skip(1).find_map(|(idx, state)| {
             let s = state.read(cx);
-            (!s.library && !s.settings.onboarded).then_some(idx)
+            (!s.auth.library && !s.settings.onboarded).then_some(idx)
         }) {
             self.current = waiting;
             cx.notify();
@@ -238,16 +238,17 @@ impl Accounts {
             .list
             .iter()
             .enumerate()
-            .filter(|(_, state)| state.read(cx).signed_in)
+            .filter(|(_, state)| state.read(cx).auth.signed_in)
             .filter_map(|(idx, state)| {
                 let dir = dir_of(state, cx)?;
                 let account = state.read(cx);
                 let email = account
+                    .auth
                     .account
                     .as_ref()
                     .map(|a| a.email.to_lowercase())
                     .unwrap_or_default();
-                let personal = account.account.as_ref().is_some_and(|a| a.personal);
+                let personal = account.auth.account.as_ref().is_some_and(|a| a.personal);
                 Some((idx, dir, email, personal, account.bridge()?))
             })
             .filter(|(_, dir, ..)| library::load(dir).is_none())
@@ -277,7 +278,7 @@ impl Accounts {
                 let found = cx
                     .background_spawn(async move {
                         crate::state::call_detailed(
-                            &bridge,
+                            bridge.as_ref(),
                             "library_drive",
                             serde_json::json!({ "link": address }),
                         )
@@ -373,7 +374,7 @@ impl Accounts {
     /// without requiring a separate Entra app registration. Falls back silently if dismissed.
     fn request_sharepoint_rest_consent(
         &self,
-        owner_bridge: Arc<bd_ffi::Bridge>,
+        owner_bridge: Arc<dyn EngineClient>,
         library_entity: Entity<AppState>,
         scope: String,
         login_hint: String,
@@ -391,7 +392,7 @@ impl Accounts {
             let begin = cx
                 .background_spawn(async move {
                     crate::state::call(
-                        &begin_bridge,
+                        begin_bridge.as_ref(),
                         "consent_scope_begin",
                         serde_json::json!({
                             "client_id": client_id,
@@ -414,7 +415,7 @@ impl Accounts {
             });
             let finish = cx
                 .background_spawn(async move {
-                    crate::state::call(&owner_bridge, "consent_scope_finish", serde_json::json!({}))
+                    crate::state::call(owner_bridge.as_ref(), "consent_scope_finish", serde_json::json!({}))
                 })
                 .await;
             if finish.is_ok() {
@@ -440,7 +441,7 @@ impl Accounts {
             drop(self._watchers.remove(index));
         }
         let dir = state.read(cx).host.data_dir().ok();
-        let was_enabled = state.read(cx).folder_enabled == Some(true);
+        let was_enabled = state.read(cx).sync.folder_enabled == Some(true);
         let host = state.read(cx).host.clone();
         state.update(cx, |s, cx| s.cancel_sign_in(cx));
         if was_enabled {

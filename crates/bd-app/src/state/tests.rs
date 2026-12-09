@@ -1,0 +1,368 @@
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex};
+
+use bd_activity::{Kind, Running, Snapshot};
+use bd_ffi::prefs::Prefs;
+use gpui_kit::SharedString;
+use serde_json::{json, Value};
+
+use crate::host::{StubHost, TaskProgress, TaskProgressSnapshot};
+
+use super::engine::{call, call_detailed, EngineClient};
+use super::sync::read_remote;
+use super::transfers::save_prefs_via_engine;
+use super::types::{clean_reason_detail, parse_refusals};
+use super::{
+    Account, AppState, DiskUsage, DownloadCheck, DownloadEstimate, FolderList, Status, TopFolder,
+    TransferState,
+};
+
+struct FakeEngine {
+    responses: Mutex<VecDeque<String>>,
+    requests: Mutex<Vec<Value>>,
+}
+
+impl FakeEngine {
+    fn with_responses(responses: Vec<Value>) -> Self {
+        Self {
+            responses: Mutex::new(responses.into_iter().map(|v| v.to_string()).collect()),
+            requests: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn recorded(&self) -> Vec<Value> {
+        self.requests.lock().unwrap().clone()
+    }
+}
+
+impl EngineClient for FakeEngine {
+    fn call_raw(&self, request: &str) -> String {
+        if let Ok(val) = serde_json::from_str::<Value>(request) {
+            self.requests.lock().unwrap().push(val);
+        }
+        self.responses
+            .lock()
+            .unwrap()
+            .pop_front()
+            .unwrap_or_else(|| json!({ "ok": null }).to_string())
+    }
+}
+
+fn demo_state_with_engine(engine: Option<Arc<dyn EngineClient>>) -> AppState {
+    let mut state = AppState::demo(Arc::new(StubHost { data_dir: std::env::temp_dir() }), false);
+    state.bridge = engine;
+    state.sync.activity = Snapshot::default();
+    state.busy = false;
+    state.storage.downloading_all = false;
+    state.storage.cancelling_download_all = false;
+    state.storage.freeing_space = false;
+    state.sync.reading_items = 0;
+    state.sync.known_item_count = 0;
+    state
+}
+
+#[test]
+fn cleans_graph_html_and_json_error_details() {
+    let html = "Graph response 411: <!DOCTYPE HTML><HTML><HEAD><TITLE>Length Required</TITLE></HEAD></HTML>";
+    assert_eq!(clean_reason_detail(html).as_deref(), Some("HTTP 411: Length Required"));
+
+    let json = r#"Graph response 400: {"error":{"code":"invalidRequest","message":"The name is invalid"}}"#;
+    assert_eq!(
+        clean_reason_detail(json).as_deref(),
+        Some("HTTP 400: The name is invalid")
+    );
+
+    assert_eq!(clean_reason_detail("   "), None);
+}
+
+#[test]
+fn download_estimate_reports_fit_margin_and_shortage() {
+    const GB: u64 = 1024 * 1024 * 1024;
+
+    let comfortable = DownloadEstimate {
+        total_bytes: 20 * GB,
+        file_count: 100,
+        disk_free: Some(100 * GB),
+    };
+    assert_eq!(comfortable.fits(), Some(true));
+    assert_eq!(comfortable.remaining_after(), Some(80 * GB));
+    assert_eq!(comfortable.shortage(), None);
+    assert!(!comfortable.low_margin());
+
+    let tight = DownloadEstimate {
+        total_bytes: 20 * GB,
+        file_count: 100,
+        disk_free: Some(22 * GB),
+    };
+    assert_eq!(tight.fits(), Some(true));
+    assert_eq!(tight.remaining_after(), Some(2 * GB));
+    assert!(tight.low_margin());
+
+    let too_big = DownloadEstimate {
+        total_bytes: 120 * GB,
+        file_count: 500,
+        disk_free: Some(80 * GB),
+    };
+    assert_eq!(too_big.fits(), Some(false));
+    assert_eq!(too_big.remaining_after(), None);
+    assert_eq!(too_big.shortage(), Some(40 * GB));
+    assert!(!too_big.low_margin());
+
+    let unknown_disk = DownloadEstimate {
+        total_bytes: 20 * GB,
+        file_count: 50,
+        disk_free: None,
+    };
+    assert_eq!(unknown_disk.fits(), None);
+    assert_eq!(unknown_disk.remaining_after(), None);
+    assert_eq!(unknown_disk.shortage(), None);
+
+    // Current temp dir should yield a positive available disk size on supported OSes.
+    assert!(crate::host::available_disk_space_at(&std::env::temp_dir()).is_some());
+}
+
+#[test]
+fn task_progress_prefers_bytes_then_files_then_indeterminate() {
+    let p = TaskProgress::with_totals(10, 1_000);
+    p.update(2, 250, "report.pdf");
+    let snap = p.snapshot();
+    assert_eq!(snap.percent(), Some(25.0));
+    assert_eq!(snap.current_name, "report.pdf");
+
+    let by_files = TaskProgress::with_totals(4, 0);
+    by_files.update(3, 0, "");
+    assert_eq!(by_files.snapshot().percent(), Some(75.0));
+
+    let unknown = TaskProgress::default();
+    assert_eq!(unknown.snapshot().percent(), None);
+}
+
+#[test]
+fn parse_refusals_extracts_fields_and_reverse_indexed_keys() {
+    let raw = vec![
+        json!({
+            "when": 1_700_000_000.0,
+            "action": "create_file",
+            "what": "Docs/report?.txt",
+            "code": "bad_name",
+            "reason": "illegal char",
+        }),
+        json!({
+            "when": 1_700_000_060.0,
+            "action": "replace",
+            "what": "Shared/plan.docx",
+            "code": "access_denied",
+            "reason": "",
+        }),
+    ];
+    let parsed = parse_refusals(&raw);
+    assert_eq!(parsed.len(), 2);
+    assert_eq!(parsed[0].what(), "Docs/report?.txt");
+    assert_eq!(parsed[0].code(), "bad_name");
+    assert!(parsed[0].key.starts_with("2-"));
+    assert_eq!(parsed[1].what(), "Shared/plan.docx");
+    assert_eq!(parsed[1].code(), "access_denied");
+    assert!(parsed[1].key.starts_with("1-"));
+}
+
+#[test]
+fn preference_generation_guards_against_stale_saves_and_rolls_back_on_error() {
+    let mut transfers = TransferState {
+        prefs: Prefs::default(),
+        prefs_generation: 0,
+        prefs_in_flight: 0,
+        top_folders: FolderList::Loaded(vec![
+            TopFolder {
+                id: "f1".into(),
+                name: "Docs".into(),
+                shown: true,
+            },
+            TopFolder {
+                id: "f2".into(),
+                name: "Archive".into(),
+                shown: true,
+            },
+        ]),
+        paused_notice: None,
+    };
+
+    // Generation 1 pauses syncing; generation 2 unpauses and hides folder f2.
+    let gen1 = transfers.begin_pref_change(|p| p.paused = true);
+    transfers.prefs_in_flight += 1;
+    let gen2 = transfers.begin_pref_change(|p| {
+        p.paused = false;
+        p.hidden_folders.push("f2".into());
+    });
+    transfers.prefs_in_flight += 1;
+    assert_ne!(gen1, gen2);
+
+    // A stale Ok response from gen1 must NOT overwrite gen2's state.
+    let stale_reply = Prefs {
+        paused: true,
+        ..Prefs::default()
+    };
+    assert!(transfers
+        .finish_pref_save(gen1, Ok(stale_reply), Prefs::default)
+        .is_ok());
+    assert!(!transfers.prefs.paused);
+    assert_eq!(transfers.prefs.hidden_folders, vec!["f2".to_string()]);
+    assert_eq!(transfers.prefs_in_flight, 1);
+
+    // An error on gen2 rolls back prefs and syncs top_folders `shown` flags.
+    let actual_disk_prefs = Prefs {
+        paused: false,
+        hidden_folders: vec!["f1".into()],
+        ..Prefs::default()
+    };
+    let err = transfers.finish_pref_save(gen2, Err("disk full".into()), || actual_disk_prefs.clone());
+    assert_eq!(err.unwrap_err(), "disk full");
+    assert_eq!(transfers.prefs_in_flight, 0);
+    assert_eq!(transfers.prefs, actual_disk_prefs);
+    if let FolderList::Loaded(folders) = &transfers.top_folders {
+        assert!(!folders[0].shown);
+        assert!(folders[1].shown);
+    } else {
+        panic!("expected loaded folders");
+    }
+}
+
+#[test]
+fn sync_overview_covers_bulk_transfer_read_busy_and_idle_branches() {
+    let mut state = demo_state_with_engine(None);
+
+    // 1. Idle -> None
+    assert!(state.sync_overview().is_none());
+
+    // 2. Busy fallback
+    state.busy = true;
+    state.status = Status::info("Working...");
+    let busy_ov = state.sync_overview().expect("busy overview");
+    assert_eq!(busy_ov.title.as_ref(), "Working...");
+    assert!(busy_ov.percent.is_none());
+    assert!(!busy_ov.cancellable);
+    state.busy = false;
+
+    // 3. File-list read progress
+    state.sync.reading_items = 50;
+    state.sync.known_item_count = 100;
+    let read_ov = state.sync_overview().expect("reading overview");
+    assert_eq!(read_ov.percent, Some(50.0));
+    assert!(read_ov.detail.is_some());
+    assert!(!read_ov.show_activity_link);
+    state.sync.reading_items = 0;
+
+    // 4. Active file transfers
+    state.sync.activity.running.push(Running {
+        id: 1,
+        account: String::new(),
+        kind: Kind::Upload,
+        what: "Docs/Quarterly.xlsx".into(),
+        done: 500,
+        total: 1_000,
+        seconds: 1,
+    });
+    let xfer_ov = state.sync_overview().expect("transfer overview");
+    assert!(xfer_ov.title.contains("Quarterly.xlsx"));
+    assert_eq!(xfer_ov.percent, Some(50.0));
+    assert!(xfer_ov.show_activity_link);
+    assert!(!xfer_ov.cancellable);
+
+    // 5. Freeing space takes priority over file transfers
+    state.storage.freeing_space = true;
+    state.storage.op_progress = TaskProgressSnapshot {
+        files_done: 3,
+        total_files: 6,
+        bytes_done: 1024,
+        total_bytes: 0,
+        current_name: String::new(),
+    };
+    let free_ov = state.sync_overview().expect("freeing overview");
+    assert_eq!(free_ov.percent, Some(50.0));
+    assert!(!free_ov.cancellable);
+
+    // 6. Download all takes highest priority and is cancellable
+    state.storage.downloading_all = true;
+    state.storage.op_progress = TaskProgressSnapshot {
+        files_done: 1,
+        total_files: 4,
+        bytes_done: 250,
+        total_bytes: 1_000,
+        current_name: "Deck.pptx".into(),
+    };
+    let dl_ov = state.sync_overview().expect("download all overview");
+    assert!(dl_ov.title.contains("Deck.pptx"));
+    assert_eq!(dl_ov.percent, Some(25.0));
+    assert!(dl_ov.cancellable);
+}
+
+#[test]
+fn engine_client_backs_status_refusals_refresh_and_pref_save_transitions() {
+    let fake = Arc::new(FakeEngine::with_responses(vec![
+        json!({ "ok": { "signedIn": true, "ready": true, "itemCount": 42 } }),
+        json!({
+            "ok": [
+                {
+                    "when": 1_700_000_000.0,
+                    "action": "upload",
+                    "what": "bad?.txt",
+                    "code": "bad_name",
+                    "reason": "invalid"
+                }
+            ]
+        }),
+        json!({ "ok": { "upserted": 5, "deleted": 1 } }),
+        json!({ "ok": { "paused": true, "exclude": ["*.tmp"], "download_limit_kbps": 512, "upload_limit_kbps": 256, "hidden_folders": [] } }),
+        json!({ "error": "needs consent", "code": "needs_sharepoint_consent" }),
+    ]));
+
+    let mut state = demo_state_with_engine(Some(fake.clone()));
+    state.auth.signed_in = false;
+    state.sync.refusals.clear();
+    state.sync.known_item_count = 0;
+
+    // 1. load_status updates signed_in and idle status via EngineClient
+    state.load_status();
+    assert!(state.auth.signed_in);
+    assert!(!state.status.failed);
+
+    // 2. load_refusals parses refusals from EngineClient
+    state.load_refusals();
+    assert_eq!(state.sync.refusals.len(), 1);
+    assert_eq!(state.sync.refusals[0].what(), "bad?.txt");
+
+    // 3. read_remote returns (upserted, deleted) through EngineClient
+    let counts = read_remote(fake.as_ref(), &StubHost { data_dir: std::env::temp_dir() }).expect("refresh succeeds");
+    assert_eq!(counts, (5, 1));
+
+    // 4. save_prefs_via_engine round-trips Prefs through EngineClient
+    let wanted = Prefs {
+        paused: true,
+        exclude: vec!["*.tmp".into()],
+        download_limit_kbps: 512,
+        upload_limit_kbps: 256,
+        ..Prefs::default()
+    };
+    let saved = save_prefs_via_engine(fake.as_ref(), &wanted).expect("prefs saved");
+    assert_eq!(saved, wanted);
+
+    // 5. call_detailed surfaces structured (code, message) errors
+    let err = call_detailed(fake.as_ref(), "library_drive", json!({ "link": "https://example" }))
+        .expect_err("expected structured error");
+    assert_eq!(err.0, "needs_sharepoint_consent");
+    assert_eq!(err.1, "needs consent");
+
+    // Verify all 5 ops were dispatched cleanly
+    let ops: Vec<String> = fake
+        .recorded()
+        .into_iter()
+        .filter_map(|v| v["op"].as_str().map(str::to_owned))
+        .collect();
+    assert_eq!(
+        ops,
+        vec!["status", "refusals", "refresh", "set_prefs", "library_drive"]
+    );
+
+    // Verify call() on an empty/default response returns Ok(Null)
+    assert_eq!(call(fake.as_ref(), "noop", json!({})), Ok(Value::Null));
+    let _ = (Account::default(), DiskUsage::Idle, DownloadCheck::Idle, SharedString::from("ok"));
+}

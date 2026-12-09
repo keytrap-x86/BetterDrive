@@ -1,0 +1,651 @@
+//! Sidebar navigation, multi-account switcher, and isolated telemetry footer.
+
+use std::time::Duration;
+
+use gpui_kit::assets::IconName;
+use gpui_kit::base::motion::transition;
+use gpui_kit::component::{
+    h_flex,
+    progress::Progress,
+    v_flex, ActiveTheme, Icon, Sizable as _,
+};
+use gpui_kit::{
+    canvas, div, linear_color_stop, linear_gradient, prelude::FluentBuilder as _, px, Context, Div, Entity,
+    FontWeight, Hsla, InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, WeakEntity,
+    Window,
+};
+use rust_i18n::t;
+
+use crate::accounts::Accounts;
+use crate::telemetry::{format_net_rate, TelemetrySampler};
+use crate::theme::Tokens;
+use crate::ui::{
+    btn_icon,
+    focus_handle,
+};
+
+use super::components::{paint_series, service_icon, text};
+use super::{Layout, MainView, Page};
+
+pub(super) struct TelemetryFooter {
+    accounts: Entity<Accounts>,
+    telemetry: TelemetrySampler,
+    focused_metric: Option<u8>,
+    window_active: bool,
+    _activation_sub: Subscription,
+}
+
+impl TelemetryFooter {
+    pub(super) fn new(accounts: Entity<Accounts>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let mut telemetry = TelemetrySampler::new();
+        {
+            let shown = accounts.read(cx).shown();
+            telemetry.sample(&shown.read(cx).sync.activity.recent);
+        }
+        let activation_sub = cx.observe_window_activation(window, |this, window, cx| {
+            this.window_active = window.is_window_active();
+            if this.window_active {
+                this.sample_now(cx);
+            }
+        });
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut gpui_kit::AsyncApp| loop {
+            cx.background_executor().timer(Duration::from_secs(1)).await;
+            let alive = this.update(cx, |this, cx| {
+                if this.window_active {
+                    this.sample_now(cx);
+                }
+            });
+            if alive.is_err() {
+                break;
+            }
+        })
+        .detach();
+        Self {
+            accounts,
+            telemetry,
+            focused_metric: None,
+            window_active: window.is_window_active(),
+            _activation_sub: activation_sub,
+        }
+    }
+
+    fn sample_now(&mut self, cx: &mut Context<Self>) {
+        let shown = self.accounts.read(cx).shown();
+        let state = shown.read(cx);
+        self.telemetry.sample(&state.sync.activity.recent);
+        cx.notify();
+    }
+}
+
+impl Render for TelemetryFooter {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let tokens = Tokens::from_theme(cx.theme());
+        let paused = self.accounts.read(cx).shown().read(cx).transfers.prefs.paused;
+        let ram: Vec<f32> = self.telemetry.ram_mb.iter().copied().collect();
+        let cpu: Vec<f32> = self.telemetry.cpu_pct.iter().copied().collect();
+        let net: Vec<f32> = self.telemetry.net_kbps.iter().copied().collect();
+        let last_ram = self.telemetry.last_ram();
+        let last_cpu = self.telemetry.last_cpu();
+        let last_net = self.telemetry.last_net();
+        let focused = self.focused_metric;
+
+        let ram_color = tokens.primary;
+        let cpu_color = if paused { tokens.warning } else { tokens.orchid };
+        let net_color = tokens.apricot;
+        let base_fill = if tokens.dark { 0.20 } else { 0.14 };
+
+        let ram_min = (ram
+            .iter()
+            .copied()
+            .fold(f32::INFINITY, f32::min)
+            .min(last_ram)
+            - 8.0)
+            .max(0.0);
+        let ram_max = ram
+            .iter()
+            .copied()
+            .fold(0.0_f32, f32::max)
+            .max(ram_min + 24.0)
+            + 8.0;
+        let cpu_peak = cpu.iter().copied().fold(8.0_f32, f32::max).max(8.0);
+        let net_peak = net.iter().copied().fold(1024.0_f32, f32::max).max(1024.0);
+
+        let alpha_for = |idx: u8| -> (f32, f32) {
+            match focused {
+                None => (0.90, base_fill),
+                Some(f) if f == idx => (1.0, base_fill * 1.35),
+                Some(_) => (0.20, 0.03),
+            }
+        };
+        let (ram_a, ram_f) = alpha_for(0);
+        let (cpu_a, cpu_f) = alpha_for(1);
+        let (net_a, net_f) = alpha_for(2);
+
+        let chart_canvas = canvas(
+            |_, _, _| (),
+            move |bounds, (), window, _| {
+                paint_series(window, bounds, &ram, ram_min, ram_max, ram_color.opacity(ram_a), ram_f);
+                paint_series(window, bounds, &cpu, 0.0, cpu_peak * 1.15, cpu_color.opacity(cpu_a), cpu_f);
+                paint_series(window, bounds, &net, 0.0, net_peak * 1.15, net_color.opacity(net_a), net_f);
+            },
+        )
+        .size_full();
+
+        let top_fade = div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .right_0()
+            .h(px(30.))
+            .bg(linear_gradient(
+                180.0,
+                linear_color_stop(tokens.sidebar, 0.0),
+                linear_color_stop(tokens.sidebar.opacity(0.0), 1.0),
+            ));
+
+        let legend_chip = |id: &'static str, idx: u8, color: Hsla, label: String| {
+            let is_focused = focused == Some(idx);
+            let dimmed = focused.is_some() && !is_focused;
+            h_flex()
+                .id(id)
+                .px_1p5()
+                .py_0p5()
+                .gap_1()
+                .items_center()
+                .rounded(px(5.))
+                .cursor_pointer()
+                .when(is_focused, |el| el.bg(color.opacity(0.14)))
+                .hover(|s| s.bg(tokens.row_hover))
+                .opacity(if dimmed { 0.45 } else { 1.0 })
+                .child(div().size(px(5.5)).flex_none().rounded_full().bg(color))
+                .child(
+                    div()
+                        .text_size(px(10.5))
+                        .font_family(Tokens::mono_font())
+                        .text_color(if is_focused { tokens.fg } else { tokens.muted })
+                        .whitespace_nowrap()
+                        .child(label),
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.focused_metric = if this.focused_metric == Some(idx) {
+                        None
+                    } else {
+                        Some(idx)
+                    };
+                    cx.notify();
+                }))
+        };
+
+        v_flex()
+            .mx(px(-12.))
+            .mb(px(-12.))
+            .pt_1()
+            .gap_0p5()
+            .child(
+                div()
+                    .relative()
+                    .w_full()
+                    .h(px(58.))
+                    .overflow_hidden()
+                    .child(chart_canvas)
+                    .child(top_fade),
+            )
+            .child(
+                h_flex()
+                    .px(px(15.))
+                    .pb_2p5()
+                    .pt_0p5()
+                    .items_center()
+                    .justify_between()
+                    .gap_0p5()
+                    .child(legend_chip("m-ram", 0, ram_color, format!("{:.0}M", last_ram)))
+                    .child(legend_chip("m-cpu", 1, cpu_color, format!("{:.1}%", last_cpu)))
+                    .child(legend_chip("m-net", 2, net_color, format_net_rate(last_net))),
+            )
+    }
+}
+
+impl MainView {
+
+    // ---- Settings pages -------------------------------------------------
+
+    /// The accounts of this computer, shown at the top of the sidebar on a crisp 9px left grid
+    /// with a flush-right `+` trigger and smooth vertical sliding highlight plate.
+    pub(super) fn account_switcher(&self, tokens: Tokens, window: &mut Window, cx: &mut Context<Self>) -> Option<Div> {
+        let (account_list, shown, can_add) = {
+            let accounts = self.accounts.read(cx);
+            (accounts.list.clone(), accounts.current, accounts.can_add())
+        };
+        if account_list.is_empty() {
+            return None;
+        }
+        let multiple = account_list.len() > 1;
+        // Group SharePoint libraries directly beneath their owning OneDrive account
+        // without horizontal indent so every drive icon stays locked to the 9px sidebar grid.
+        let mut placed = vec![false; account_list.len()];
+        let mut ordered: Vec<(usize, bool)> = Vec::with_capacity(account_list.len());
+        for (index, account) in account_list.iter().enumerate() {
+            if placed[index] {
+                continue;
+            }
+            let read = account.read(cx);
+            if read.auth.library {
+                continue;
+            }
+            placed[index] = true;
+            ordered.push((index, false));
+            let owner_email = read
+                .auth
+                .account
+                .as_ref()
+                .map(|a| a.email.clone())
+                .filter(|e| !e.is_empty());
+            if let Some(email) = owner_email {
+                for (lib_index, candidate) in account_list.iter().enumerate() {
+                    if placed[lib_index] {
+                        continue;
+                    }
+                    let cand = candidate.read(cx);
+                    if cand.auth.library
+                        && cand
+                            .auth
+                            .account
+                            .as_ref()
+                            .is_some_and(|a| a.email.eq_ignore_ascii_case(&email))
+                    {
+                        placed[lib_index] = true;
+                        ordered.push((lib_index, true));
+                    }
+                }
+            }
+        }
+        for (index, was_placed) in placed.into_iter().enumerate() {
+            if !was_placed {
+                ordered.push((index, false));
+            }
+        }
+
+        const BASE_ROW_H: f32 = 44.0;
+        const PROGRESS_EXTRA_H: f32 = 24.0;
+        const ROW_GAP: f32 = 4.0;
+
+        let mut target_y = 0.0_f32;
+        let mut target_h = BASE_ROW_H;
+        let mut cursor_y = 0.0_f32;
+        let mut rows_data = Vec::with_capacity(ordered.len());
+        for (index, nested_library) in ordered {
+            let account = account_list[index].read(cx);
+            let is_library = account.auth.library;
+            let who = account
+                .auth
+                .account
+                .as_ref()
+                .map(|a| {
+                    if a.email.is_empty() {
+                        a.name.clone()
+                    } else {
+                        a.email.clone()
+                    }
+                })
+                .filter(|who| !who.is_empty())
+                .unwrap_or_else(|| text(t!("accounts.new")));
+            let folder = account.sync.folder_name.clone().unwrap_or_default();
+            let primary = if folder.is_empty() { who.clone() } else { folder };
+            let subtitle: Option<SharedString> = if nested_library {
+                Some(text(t!("account.type_library")))
+            } else if is_library {
+                if primary != who {
+                    Some(format!("{} · {who}", t!("account.type_library")).into())
+                } else {
+                    Some(text(t!("account.type_library")))
+                }
+            } else {
+                (primary != who).then_some(who)
+            };
+            let status_dot = if !account.sync.refusals.is_empty() || account.status.failed {
+                Some(tokens.danger)
+            } else if account.transfers.prefs.paused {
+                Some(tokens.warning)
+            } else if account.sync_overview().is_some() {
+                Some(tokens.primary)
+            } else {
+                None
+            };
+            let overview = account.sync_overview();
+            let row_h = if overview.is_some() {
+                BASE_ROW_H + PROGRESS_EXTRA_H
+            } else {
+                BASE_ROW_H
+            };
+            if index == shown {
+                target_y = cursor_y;
+                target_h = row_h;
+            }
+            cursor_y += row_h + ROW_GAP;
+            rows_data.push((index, is_library, primary, subtitle, status_dot, overview, row_h));
+        }
+
+        let pill_y = transition(
+            "sidebar-drive-pill-y",
+            target_y,
+            crate::motion::spatial(crate::motion::DURATION_NORMAL),
+            window,
+            cx,
+        );
+        let pill_h = transition(
+            "sidebar-drive-pill-h",
+            target_h,
+            crate::motion::spatial(crate::motion::DURATION_NORMAL),
+            window,
+            cx,
+        );
+        let sliding_bg = div()
+            .absolute()
+            .top(px(pill_y))
+            .left_0()
+            .right_0()
+            .h(px(pill_h))
+            .rounded(px(9.))
+            .bg(tokens.surface)
+            .border_1()
+            .border_color(tokens.border)
+            .when(!tokens.dark, |el| el.shadow_xs());
+
+        let mut drive_rows = v_flex().relative().gap(px(ROW_GAP));
+        for (index, is_library, primary, subtitle, status_dot, sync_overview, row_h) in rows_data {
+            let active = index == shown;
+            let item_id = SharedString::from(format!("account-{index}"));
+            let fh = focus_handle(item_id.clone(), window, cx);
+            drive_rows = drive_rows.child(
+                v_flex()
+                    .id(item_id)
+                    .h(px(row_h))
+                    .px(px(9.))
+                    .justify_center()
+                    .gap_1()
+                    .rounded(px(9.))
+                    .cursor_pointer()
+                    .track_focus(&fh)
+                    .tab_stop(true)
+                    .border_1()
+                    .border_color(gpui_kit::transparent_black())
+                    .when(!active, |item| {
+                        item.hover(|style| style.bg(tokens.row_hover))
+                            .active(|style| style.bg(tokens.active_subtle))
+                    })
+                    .focus_visible(|style| style.border_color(tokens.ring))
+                    .child(
+                        h_flex()
+                            .gap_2p5()
+                            .items_center()
+                            .child(service_icon(is_library, 17.))
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(if active {
+                                                FontWeight::SEMIBOLD
+                                            } else {
+                                                FontWeight::MEDIUM
+                                            })
+                                            .text_color(tokens.fg)
+                                            .truncate()
+                                            .child(primary),
+                                    )
+                                    .children(subtitle.map(|sub| {
+                                        div()
+                                            .text_size(px(11.))
+                                            .text_color(tokens.muted)
+                                            .truncate()
+                                            .child(sub)
+                                    })),
+                            )
+                            .when_some(status_dot, |item, color| {
+                                item.child(div().size(px(6.)).flex_none().rounded_full().bg(color))
+                            }),
+                    )
+                    .when_some(sync_overview, |item, overview| {
+                        let bar = match overview.percent {
+                            Some(pct) => Progress::new(("sidebar-account-progress", index))
+                                .xsmall()
+                                .value(pct)
+                                .color(tokens.primary),
+                            None => Progress::new(("sidebar-account-progress", index))
+                                .xsmall()
+                                .loading(true)
+                                .color(tokens.primary),
+                        };
+                        item.child(
+                            v_flex()
+                                .gap_0p5()
+                                .child(
+                                    div()
+                                        .text_size(px(10.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(tokens.active_text)
+                                        .truncate()
+                                        .child(overview.sidebar_label),
+                                )
+                                .child(bar),
+                        )
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if multiple {
+                            this.accounts.update(cx, |accounts, cx| accounts.show(index, cx));
+                        } else {
+                            this.show(Page::Sync, cx);
+                        }
+                    }))
+                    .on_key_down(cx.listener(move |this, ev: &gpui_kit::KeyDownEvent, _, cx| {
+                        if matches!(ev.keystroke.key.as_str(), "enter" | "space") {
+                            if multiple {
+                                this.accounts.update(cx, |accounts, cx| accounts.show(index, cx));
+                            } else {
+                                this.show(Page::Sync, cx);
+                            }
+                        }
+                    })),
+            );
+        }
+
+        let header = h_flex()
+            .pl(px(9.))
+            .pr(px(1.))
+            .pb_0p5()
+            .items_center()
+            .justify_between()
+            .child(
+                div()
+                    .text_size(px(11.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(tokens.muted)
+                    .child(text(t!("nav.drive"))),
+            )
+            .when(can_add, |bar| {
+                bar.child(
+                    btn_icon("switcher-add-account", IconName::Plus)
+                        .size(px(24.))
+                        .rounded(px(6.))
+                        .tooltip(text(t!("accounts.add")))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            let added = this.accounts.update(cx, |accounts, cx| accounts.add(cx));
+                            if let Err(e) = added {
+                                this.state.update(cx, |s, cx| s.report(Err(e), cx));
+                            }
+                        })),
+                )
+            });
+
+        Some(
+            v_flex()
+                .gap_1()
+                .pb_3()
+                .mb_2()
+                .border_b_1()
+                .border_color(tokens.border_subtle)
+                .child(header)
+                .child(div().relative().child(sliding_bg).child(drive_rows)),
+        )
+    }
+
+    pub(super) fn render_sidebar(&mut self, tokens: Tokens, layout: Layout, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        let switcher = self.account_switcher(tokens, window, cx);
+        let state = self.state.read(cx);
+        let current = self.motion.page;
+        let refusal_count = state.sync.refusals.len();
+        let activity_error_count = state
+            .sync
+            .activity
+            .recent
+            .iter()
+            .filter(|p| p.outcome != bd_activity::Outcome::Done)
+            .count();
+
+        const NAV_ROW_H: f32 = 36.0;
+        const NAV_GAP: f32 = 2.0;
+        let nav_idx = Self::page_index(current);
+        let nav_pill_y = transition(
+            "sidebar-nav-pill-y",
+            nav_idx as f32 * (NAV_ROW_H + NAV_GAP),
+            crate::motion::spatial(crate::motion::DURATION_NORMAL),
+            window,
+            cx,
+        );
+        let nav_sliding_bg = div()
+            .absolute()
+            .top(px(nav_pill_y))
+            .left_0()
+            .right_0()
+            .h(px(NAV_ROW_H))
+            .rounded(px(8.))
+            .bg(linear_gradient(
+                90.0,
+                linear_color_stop(tokens.primary.opacity(if tokens.dark { 0.19 } else { 0.11 }), 0.0),
+                linear_color_stop(tokens.orchid.opacity(if tokens.dark { 0.11 } else { 0.06 }), 1.0),
+            ));
+
+        let mut item = |id: &'static str,
+                        page: Page,
+                        icon: IconName,
+                        label: SharedString,
+                        count: usize,
+                        badge_color: Hsla| {
+            let active = current == page;
+            let badge = (count > 0).then(|| {
+                if count > 99 {
+                    SharedString::from("99+")
+                } else {
+                    SharedString::from(count.to_string())
+                }
+            });
+            let fh = focus_handle(id, window, cx);
+            h_flex()
+                .id(id)
+                .h(px(NAV_ROW_H))
+                .px(px(9.))
+                .gap_2p5()
+                .items_center()
+                .rounded(px(8.))
+                .text_sm()
+                .cursor_pointer()
+                .track_focus(&fh)
+                .tab_stop(true)
+                .border_1()
+                .border_color(gpui_kit::transparent_black())
+                .when(active, |item| {
+                    item.font_weight(FontWeight::MEDIUM).text_color(tokens.active_text)
+                })
+                .when(!active, |item| {
+                    item.text_color(tokens.fg)
+                        .hover(|style| style.bg(tokens.row_hover))
+                        .active(|style| style.bg(tokens.active_subtle))
+                })
+                .focus_visible(|style| style.border_color(tokens.ring))
+                .child(Icon::new(icon).small().flex_none().text_color(if active {
+                    tokens.primary
+                } else {
+                    tokens.icon
+                }))
+                .child(div().flex_1().min_w_0().whitespace_nowrap().truncate().child(label))
+                .when_some(badge, |item, count_text| {
+                    item.child(
+                        div()
+                            .min_w(px(18.))
+                            .h(px(18.))
+                            .px_1p5()
+                            .flex()
+                            .flex_none()
+                            .items_center()
+                            .justify_center()
+                            .rounded_full()
+                            .bg(badge_color)
+                            .text_size(px(11.))
+                            .line_height(px(11.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(gpui_kit::white())
+                            .child(count_text),
+                    )
+                })
+                .on_click(cx.listener(move |this, _, _, cx| this.show(page, cx)))
+                .on_key_down(cx.listener(move |this, ev: &gpui_kit::KeyDownEvent, _, cx| {
+                    if matches!(ev.keystroke.key.as_str(), "enter" | "space") {
+                        this.show(page, cx);
+                    }
+                }))
+        };
+        let nav_sync = item(
+            "nav-sync",
+            Page::Sync,
+            IconName::RefreshCw,
+            text(t!("page.sync")),
+            refusal_count,
+            tokens.danger,
+        );
+        let nav_activity = item(
+            "nav-activity",
+            Page::Activity,
+            IconName::Activity,
+            text(t!("page.sync.activity")),
+            activity_error_count,
+            tokens.warning,
+        );
+        let nav_settings = item(
+            "nav-settings",
+            Page::Settings,
+            IconName::Settings,
+            text(t!("page.settings")),
+            0,
+            tokens.danger,
+        );
+
+        let nav_group = div()
+            .relative()
+            .child(nav_sliding_bg)
+            .child(
+                v_flex()
+                    .relative()
+                    .gap(px(NAV_GAP))
+                    .child(nav_sync)
+                    .child(nav_activity)
+                    .child(nav_settings),
+            );
+
+        v_flex()
+            .w(px(layout.sidebar_w))
+            .flex_none()
+            .h_full()
+            .p_3()
+            .gap_0p5()
+            .bg(tokens.sidebar)
+            .border_r_1()
+            .border_color(tokens.border)
+            .children(switcher)
+            .child(nav_group)
+            .child(div().flex_1())
+            .child(self.telemetry_footer.clone())
+    }
+
+}
