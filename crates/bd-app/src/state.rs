@@ -528,6 +528,16 @@ fn startup_discovery_scope(secondary: bool, library: bool, onboarded: bool) -> O
     }
 }
 
+/// Shared process-global snapshots owned by [`crate::accounts::Accounts`] and
+/// distributed to every [`AppState`] via O(1) `Arc::clone`.
+#[derive(Clone)]
+pub(crate) struct SharedGlobalSnapshot {
+    pub activity: Arc<bd_activity::Snapshot>,
+    pub logs: Arc<Vec<bd_activity::LogEntry>>,
+    pub log_seq: u64,
+    pub prefs: Arc<Prefs>,
+}
+
 pub struct AppState {
     pub(crate) host: Arc<dyn Host>,
     bridge: Option<Arc<Bridge>>,
@@ -552,11 +562,11 @@ pub struct AppState {
     pub notice: Option<Status>,
     /// Can the local copy of one file be removed from its menu?
     pub frees_files: bool,
-    /// What is in progress and what happened lately.
-    pub activity: bd_activity::Snapshot,
-    /// Human-readable live log stream (newest first).
-    pub logs: Vec<bd_activity::LogEntry>,
-    log_seq: u64,
+    /// What is in progress and what happened lately (shared across accounts via `Arc`).
+    pub activity: Arc<bd_activity::Snapshot>,
+    /// Human-readable live log stream (newest first, shared across accounts via `Arc`).
+    pub logs: Arc<Vec<bd_activity::LogEntry>>,
+    pub(crate) log_seq: u64,
     pub folder_enabled: Option<bool>,
     /// The folder's name in the file manager; `None` where it cannot be chosen.
     pub folder_name: Option<SharedString>,
@@ -575,8 +585,8 @@ pub struct AppState {
     /// The account was just unlinked from this computer.
     pub unlinked: bool,
     pub account: Option<Account>,
-    /// Pause, exclusions, limits, folders left out: shared with the engine.
-    pub prefs: Prefs,
+    /// Pause, exclusions, limits, folders left out: shared with the engine and across accounts.
+    pub prefs: Arc<Prefs>,
     /// Generation counter and in-flight count to avoid racing poller overwrites.
     prefs_generation: u64,
     prefs_in_flight: usize,
@@ -803,7 +813,7 @@ fn read_remote(bridge: &Bridge, host: &dyn Host) -> Result<(u64, u64), String> {
 
 /// Compares two activity snapshots while ignoring per-second elapsed counters
 /// that the UI does not display, avoiding needless redraws every second.
-fn activity_changed(a: &bd_activity::Snapshot, b: &bd_activity::Snapshot) -> bool {
+pub(crate) fn activity_changed(a: &bd_activity::Snapshot, b: &bd_activity::Snapshot) -> bool {
     if a.waiting != b.waiting || a.recent != b.recent || a.running.len() != b.running.len() {
         return true;
     }
@@ -815,6 +825,12 @@ fn activity_changed(a: &bd_activity::Snapshot, b: &bd_activity::Snapshot) -> boo
             || x.done != y.done
             || x.total != y.total
     })
+}
+
+/// Returns true if a running activity task belongs to the account identified by `data_path`
+/// (including untagged tasks whose `account` is empty).
+pub(crate) fn task_belongs_to_account(task: &bd_activity::Running, data_path: &str) -> bool {
+    task.account.is_empty() || task.account == data_path
 }
 
 fn parse_refusals(list: &[Value]) -> Vec<Refusal> {
@@ -858,7 +874,7 @@ fn read_summary((items, deleted): (u64, u64)) -> String {
 }
 
 impl AppState {
-    pub fn new(host: Arc<dyn Host>, cx: &mut Context<Self>) -> Self {
+    pub(crate) fn new(host: Arc<dyn Host>, shared: SharedGlobalSnapshot, cx: &mut Context<Self>) -> Self {
         let data_dir = host.data_dir();
         let secondary = !host.is_primary();
         let settings = data_dir
@@ -896,21 +912,9 @@ impl AppState {
             last_refusal_sig: None,
             notice: None,
             frees_files: host.frees_files(),
-            activity: if crate::is_window_open() {
-                bd_activity::snapshot()
-            } else {
-                bd_activity::live_snapshot()
-            },
-            logs: if crate::is_window_open() {
-                bd_activity::logs()
-            } else {
-                Vec::new()
-            },
-            log_seq: if crate::is_window_open() {
-                bd_activity::log_seq()
-            } else {
-                0
-            },
+            activity: shared.activity,
+            logs: shared.logs,
+            log_seq: shared.log_seq,
             folder_enabled: host.folder_enabled(),
             folder_name: host.folder_name().map(Into::into),
             folder_place: place_of(host.as_ref()),
@@ -926,7 +930,7 @@ impl AppState {
                 .is_some_and(|dir| bd_ffi::library::load(&dir).is_some()),
             unlinked: false,
             account: None,
-            prefs: Prefs::default(),
+            prefs: shared.prefs,
             prefs_generation: 0,
             prefs_in_flight: 0,
             top_folders: FolderList::Idle,
@@ -962,8 +966,10 @@ impl AppState {
             host,
         };
         if let Some(bridge) = &this.bridge {
-            if let Ok(value) = call(bridge, "prefs", json!({})) {
-                this.prefs = serde_json::from_value(value).unwrap_or_default();
+            if !secondary {
+                if let Ok(value) = call(bridge, "prefs", json!({})) {
+                    this.prefs = Arc::new(serde_json::from_value(value).unwrap_or_default());
+                }
             }
             this.account = call(bridge, "account", json!({ "cached": true }))
                 .ok()
@@ -1062,87 +1068,8 @@ impl AppState {
             .detach();
         }
 
-        // What the engine is doing, as it happens (sampled off the UI thread).
-        // When the window is closed in the system tray / menu bar, skip cloning
-        // 300-entry activity history and 500-entry logs — poll only live tasks/waits.
-        let initial_log_seq = this.log_seq;
-        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
-            let mut half_tick = 0u64;
-            let mut seen_log_seq = initial_log_seq;
-            loop {
-                let window_open = crate::is_window_open();
-                let interval = if window_open {
-                    Duration::from_millis(500)
-                } else {
-                    Duration::from_secs(2)
-                };
-                cx.background_executor().timer(interval).await;
-                let window_open = crate::is_window_open();
-                half_tick = half_tick.wrapping_add(1);
-                let poll_activity = !window_open || half_tick.is_multiple_of(2);
-                let cur_log_seq = if window_open { bd_activity::log_seq() } else { seen_log_seq };
-                let logs_dirty = window_open && cur_log_seq != seen_log_seq;
-                if !poll_activity && !logs_dirty {
-                    continue;
-                }
-                let (activity_and_prefs, next_logs) = cx
-                    .background_spawn(async move {
-                        let ap = if poll_activity {
-                            let snap = if window_open {
-                                bd_activity::reload();
-                                bd_activity::snapshot()
-                            } else {
-                                bd_activity::live_snapshot()
-                            };
-                            Some((snap, bd_ffi::prefs::current()))
-                        } else {
-                            None
-                        };
-                        let logs = if logs_dirty { Some((cur_log_seq, bd_activity::logs())) } else { None };
-                        (ap, logs)
-                    })
-                    .await;
-                if let Some((seq, _)) = &next_logs {
-                    seen_log_seq = *seq;
-                }
-                let seen = this.update(cx, |this, cx| {
-                    let mut changed = false;
-                    if let Some((activity, prefs)) = activity_and_prefs {
-                        if activity_changed(&activity, &this.activity) {
-                            let finished_transfers =
-                                !this.activity.running.is_empty() && activity.running.is_empty();
-                            this.activity = activity;
-                            if finished_transfers && this.folder_enabled == Some(true) {
-                                this.refresh_disk_usage(cx);
-                            }
-                            this.update_menu();
-                            changed = true;
-                        }
-                        // Pause, limits and exclusions are the app's: another account
-                        // may have changed them. Ignore while our own save is in flight.
-                        if !this.busy && this.prefs_in_flight == 0 && *prefs != this.prefs {
-                            this.prefs = (*prefs).clone();
-                            this.update_menu();
-                            changed = true;
-                        }
-                    }
-                    if let Some((seq, logs)) = next_logs {
-                        if seq != this.log_seq {
-                            this.log_seq = seq;
-                            this.logs = logs;
-                            changed = true;
-                        }
-                    }
-                    if changed {
-                        cx.notify();
-                    }
-                });
-                if seen.is_err() {
-                    break;
-                }
-            }
-        })
-        .detach();
+        // Global activity, log, and preferences polling is owned centrally by `Accounts::new`
+        // so multi-account setups do O(1) polling and share `Arc` snapshots across accounts.
 
         // Automatic read of OneDrive every 10 seconds, window open or not.
         cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| loop {
@@ -1307,8 +1234,8 @@ impl AppState {
             last_refusal_sig: None,
             notice: None,
             frees_files: host.frees_files(),
-            activity: demo_activity(),
-            logs: Vec::new(),
+            activity: Arc::new(demo_activity()),
+            logs: Arc::new(Vec::new()),
             log_seq: 0,
             folder_enabled: Some(true),
             folder_place: None,
@@ -1350,11 +1277,11 @@ impl AppState {
                 quota_used: 372_530_000_000,
                 ..Account::default()
             }),
-            prefs: Prefs {
+            prefs: Arc::new(Prefs {
                 exclude: vec!["*.tmp".into(), "*.lnk".into(), "Thumbs.db".into()],
                 upload_limit_kbps: 2048,
                 ..Prefs::default()
-            },
+            }),
             prefs_generation: 0,
             prefs_in_flight: 0,
             top_folders: FolderList::Loaded(
@@ -1444,12 +1371,15 @@ impl AppState {
         self.host.file_manager()
     }
 
-    /// Drops UI-only buffers (activity history, live logs, cached folder list)
+    /// True when the centralized poller may replace `self.prefs` without racing an
+    /// in-flight optimistic write from `change_prefs` or an active busy operation.
+    pub(crate) fn can_accept_polled_prefs(&self) -> bool {
+        !self.busy && self.prefs_in_flight == 0
+    }
+
+    /// Drops per-account UI-only caches (cached folder list, download estimate)
     /// when the main window closes into the system tray / menu bar.
-    pub fn trim_for_background(&mut self) {
-        self.logs = Vec::new();
-        self.log_seq = 0;
-        self.activity.recent = Vec::new();
+    pub(crate) fn trim_per_account_caches(&mut self) {
         if matches!(self.top_folders, FolderList::Loaded(_) | FolderList::Failed(_)) {
             self.top_folders = FolderList::Idle;
         }
@@ -1458,28 +1388,6 @@ impl AppState {
         }
     }
 
-    /// Re-hydrates full activity history and live logs when the main window opens.
-    pub fn on_window_opened(&mut self, cx: &mut Context<Self>) {
-        if self.bridge.is_none() {
-            // Demo mode: preserve synthetic demo activity/logs.
-            return;
-        }
-        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
-            let (activity, log_seq, logs) = cx
-                .background_spawn(async move {
-                    bd_activity::reload();
-                    (bd_activity::snapshot(), bd_activity::log_seq(), bd_activity::logs())
-                })
-                .await;
-            let _ = this.update(cx, |this, cx| {
-                this.activity = activity;
-                this.log_seq = log_seq;
-                this.logs = logs;
-                cx.notify();
-            });
-        })
-        .detach();
-    }
 
     pub fn folder_path_display(&self) -> Option<SharedString> {
         self.host.folder_path().map(|p| p.display().to_string().into())
@@ -2181,14 +2089,14 @@ impl AppState {
 
     /// Changes the engine's preferences: shown at once, saved off the main thread.
     fn change_prefs(&mut self, cx: &mut Context<Self>, change: impl FnOnce(&mut Prefs)) {
-        change(&mut self.prefs);
+        change(Arc::make_mut(&mut self.prefs));
         self.prefs_generation = self.prefs_generation.wrapping_add(1);
         let gen = self.prefs_generation;
         self.update_menu();
         cx.notify();
         let Some(bridge) = self.bridge.clone() else { return };
         self.prefs_in_flight += 1;
-        let wanted = self.prefs.clone();
+        let wanted = (*self.prefs).clone();
         let host = self.host.clone();
         cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
             let saved = cx
@@ -2201,7 +2109,7 @@ impl AppState {
             let _ = this.update(cx, |this, cx| {
                 this.prefs_in_flight = this.prefs_in_flight.saturating_sub(1);
                 match saved.map(serde_json::from_value::<Prefs>) {
-                    Ok(Ok(prefs)) if this.prefs_generation == gen => this.prefs = prefs,
+                    Ok(Ok(prefs)) if this.prefs_generation == gen => this.prefs = Arc::new(prefs),
                     Ok(Ok(_)) => {}
                     Ok(Err(e)) => {
                         this.rollback_prefs();
@@ -2220,8 +2128,7 @@ impl AppState {
     }
 
     fn rollback_prefs(&mut self) {
-        let actual = (*bd_ffi::prefs::current()).clone();
-        self.prefs = actual;
+        self.prefs = bd_ffi::prefs::current();
         if let FolderList::Loaded(folders) = &mut self.top_folders {
             for f in folders.iter_mut() {
                 f.shown = !self.prefs.hides(&f.id);
@@ -2416,7 +2323,7 @@ impl AppState {
             .activity
             .running
             .iter()
-            .filter(|task| task.account.is_empty() || task.account == self.data_path.as_ref())
+            .filter(|task| task_belongs_to_account(task, self.data_path.as_ref()))
             .collect();
         let file_tasks: Vec<&bd_activity::Running> = account_tasks
             .iter()
@@ -2977,7 +2884,7 @@ impl AppState {
             && found
                 .as_ref()
                 .is_some_and(|f| !f.drives.is_empty() && !f.needs_folder_access);
-        let mut prefs = self.prefs.clone();
+        let mut prefs = (*self.prefs).clone();
         if self.bridge.is_none() {
             // Demo mode: complete the wizard cleanly without touching the host OS.
             self.settings.onboarded = true;
@@ -3251,7 +3158,7 @@ impl AppState {
                     self.account = Some(account);
                 }
                 self.launch_at_login = launch;
-                self.prefs = prefs;
+                self.prefs = Arc::new(prefs);
                 self.sync_host_takeover_state(host_state);
                 self.migrated_folders = migrated_folders;
                 self.last_sync = Some(now());
@@ -3504,19 +3411,6 @@ impl AppState {
             });
         })
         .detach();
-    }
-
-    pub fn clear_activity(&mut self, cx: &mut Context<Self>) {
-        bd_activity::clear();
-        self.activity.recent.clear();
-        cx.notify();
-    }
-
-    pub fn clear_logs(&mut self, cx: &mut Context<Self>) {
-        bd_activity::clear_logs();
-        self.logs.clear();
-        self.log_seq = bd_activity::log_seq();
-        cx.notify();
     }
 
     pub fn copy_logs(&mut self, entries: &[bd_activity::LogEntry], cx: &mut Context<Self>) {
@@ -4717,8 +4611,8 @@ mod tests {
             last_refusal_sig: None,
             notice: None,
             frees_files: false,
-            activity: bd_activity::Snapshot::default(),
-            logs: Vec::new(),
+            activity: Arc::new(bd_activity::Snapshot::default()),
+            logs: Arc::new(Vec::new()),
             log_seq: 0,
             folder_enabled: Some(true),
             folder_name: Some("OldFolder".into()),
@@ -4732,7 +4626,7 @@ mod tests {
             library: false,
             unlinked: false,
             account: None,
-            prefs: Prefs::default(),
+            prefs: Arc::new(Prefs::default()),
             prefs_generation: 0,
             prefs_in_flight: 0,
             top_folders: FolderList::Idle,

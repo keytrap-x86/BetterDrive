@@ -586,6 +586,7 @@ impl MainView {
         let mut subscriptions = vec![
             cx.observe_in(&accounts, window, |this, _, window, cx| {
                 this.follow(window, cx);
+                this.sync_inputs(window, cx);
                 cx.notify();
             }),
             cx.observe_in(&app, window, |this, _, window, cx| {
@@ -6980,7 +6981,7 @@ impl MainView {
                     btn_ghost("activity-clear", palette, cx)
                         .label(text(t!("refusals.clear")))
                         .on_click(
-                            cx.listener(|this, _, _, cx| this.state.update(cx, |s, cx| s.clear_activity(cx))),
+                            cx.listener(|this, _, _, cx| this.accounts.update(cx, |a, cx| a.clear_activity(cx))),
                         ),
                 )
             });
@@ -7209,7 +7210,7 @@ impl MainView {
                                     this.logs_frozen.shrink_to_fit();
                                 } else {
                                     this.logs_paused = true;
-                                    this.logs_frozen = this.state.read(cx).logs.clone();
+                                    this.logs_frozen = (*this.state.read(cx).logs).clone();
                                 }
                                 cx.notify();
                             })),
@@ -7279,7 +7280,7 @@ impl MainView {
                                 this.logs_frozen.clear();
                                 this.logs_frozen.shrink_to_fit();
                                 this.copied_log_id = None;
-                                this.state.update(cx, |s, cx| s.clear_logs(cx));
+                                this.accounts.update(cx, |a, cx| a.clear_logs(cx));
                             })),
                     ),
             );
