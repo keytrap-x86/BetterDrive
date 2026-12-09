@@ -85,6 +85,8 @@ final class HostServices: NSObject, UNUserNotificationCenterDelegate {
     ]
     private var knownDomainsLoaded = false
     private var checkingDomains = false
+    private var reimportRequested: Set<String> = []
+    private static let domainReimportVersion = 1
     /// Preserves any menu summary/alert set before `ready()` builds the status item.
     private var currentSummary = "BetterDrive"
     private var currentAlert = false
@@ -186,6 +188,28 @@ final class HostServices: NSObject, UNUserNotificationCenterDelegate {
             self.lock.unlock()
             for (id, dom) in toRefreshPath {
                 self.refreshFolderPath(domainID: id, domain: dom)
+                self.reimportDomainIfNeeded(domainID: id, domain: dom)
+            }
+        }
+    }
+
+    /// Nudges `fileproviderd` once per upgrade to re-read cached folder capabilities and
+    /// `userInfo` from local `state.db`, clearing stale read-only (`uchg`) locks from older versions.
+    private func reimportDomainIfNeeded(domainID: String, domain: NSFileProviderDomain) {
+        let key = "bd_host_reimport_v_\(domainID)"
+        let defaults = UserDefaults.standard
+        guard defaults.integer(forKey: key) < Self.domainReimportVersion else { return }
+        lock.lock()
+        let alreadyRequested = !reimportRequested.insert(domainID).inserted
+        lock.unlock()
+        guard !alreadyRequested else { return }
+        NSFileProviderManager(for: domain)?.reimportItems(below: .rootContainer) { [weak self] error in
+            if error == nil {
+                defaults.set(Self.domainReimportVersion, forKey: key)
+            } else {
+                self?.lock.lock()
+                self?.reimportRequested.remove(domainID)
+                self?.lock.unlock()
             }
         }
     }

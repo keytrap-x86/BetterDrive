@@ -3,6 +3,13 @@
 What changed in each version of BetterDrive. The release notes on GitHub are
 taken from this file.
 
+## [0.3.28]
+
+### Fixed
+- **macOS Finder stale read-only folder locks (`uchg`) after upgrading**:
+  - Triggers a one-time local `NSFileProviderManager.reimportItems(below: .rootContainer)` on upgrade (zero network traffic) so macOS `fileproviderd` refreshes cached folder capabilities and right-click action metadata (`userInfo`) for folders that haven't had a remote delta since earlier versions.
+  - Fixes deleting subfolders inside previously locked folders (such as `Bureau` / `Images`) where macOS deleted the subfolder's contents but refused to remove the subfolder itself with *"you don't have permission to access some of the items"*.
+
 ## [0.3.27]
 
 ### Added

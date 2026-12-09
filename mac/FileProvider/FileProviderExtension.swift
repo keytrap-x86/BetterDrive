@@ -25,6 +25,8 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
     private var engine: Engine?
     private var rootID: String?
     private var watcher: DispatchSourceTimer?
+    private var reimportChecked = false
+    private static let reimportVersion = 1
 
     required init(domain: NSFileProviderDomain) {
         self.domain = domain
@@ -116,7 +118,28 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
             NSFileProviderManager(for: domain)?.signalEnumerator(for: .workingSet) { _ in }
         }
         rootID = id
+        reimportIfNeeded()
         return (opened, id)
+    }
+
+    /// Triggers a one-time local `reimportItems(below: .rootContainer)` after upgrading
+    /// so macOS `fileproviderd` refreshes stale read-only `uchg` folder capabilities and
+    /// `userInfo` action metadata left over from earlier versions (zero network traffic).
+    private func reimportIfNeeded() {
+        guard !reimportChecked else { return }
+        reimportChecked = true
+        let key = "bd_fp_reimport_v_\(domain.identifier.rawValue)"
+        let defaults = UserDefaults.standard
+        guard defaults.integer(forKey: key) < Self.reimportVersion else { return }
+        guard let manager = NSFileProviderManager(for: domain) else { return }
+        manager.reimportItems(below: .rootContainer) { [weak self] error in
+            if let error {
+                self?.log.error("reimportItems failed: \(error.localizedDescription, privacy: .public)")
+                self?.queue.async { self?.reimportChecked = false }
+            } else {
+                defaults.set(Self.reimportVersion, forKey: key)
+            }
+        }
     }
 
     /// Maps `name_taken` into `NSFileProviderError.filenameCollision` with the colliding
