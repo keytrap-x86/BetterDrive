@@ -121,6 +121,18 @@ impl Mount {
     pub fn free_space(&self) -> (u64, u64) {
         self.shared.cache().free()
     }
+
+    /// Frees the disk space of one idle, clean file at `relative` path inside
+    /// the mount. Returns bytes freed (0 if online-only, open, dirty, or missing).
+    pub fn free_file(&self, relative: &Path) -> u64 {
+        self.shared.free_file(relative)
+    }
+
+    /// Returns the local sync/cache state of an item at `relative` path inside
+    /// the mount without triggering any download or hydration.
+    pub fn item_status(&self, relative: &Path) -> crate::ItemStatus {
+        self.shared.item_status(relative)
+    }
 }
 
 impl Drop for Mount {

@@ -69,7 +69,7 @@ BetterDrive's native desktop window is built with [GPUI](https://www.gpui.rs) an
 | On-demand folder in file manager | ✅ Cloud Files API | ✅ File Provider | ✅ FUSE |
 | Automatic remote sync & two-way writes | ✅ | ✅ | ✅ |
 | Multiple accounts & SharePoint libraries | ✅ | ✅ | ✅ |
-| Context menu (*Open with AutoSave*, *Share*, *Copy link*, *Manage access*, *View online*, *Version history*) | ✅ `BetterDrive ▸` submenu | ✅ Finder actions | ✅ In-app Activity menu |
+| Context menu (*Open with AutoSave*, *Share*, *Copy link*, *Manage access*, *View online*, *Version history*) | ✅ `BetterDrive ▸` submenu | ✅ Finder actions | ✅ Dolphin, Nemo, Nautilus & in-app menu (emblems via `nautilus-python` / `nemo-python`) |
 | Microsoft Office AutoSave & Co-Authoring | ✅ Double-click + context menu | ✅ Finder *Open with AutoSave* + in-app menu | — |
 | Local disk usage & *Free up space* / *Download all* | ✅ | ✅ Instant index + Finder | ✅ |
 | Pause, exclusions, bandwidth limits, folder picker | ✅ | ✅ | ✅ |

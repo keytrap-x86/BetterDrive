@@ -78,4 +78,13 @@ assets = [
     ["../../linux/betterdrive.desktop", "usr/share/applications/betterdrive.desktop", "644"],
     ["../../docs/icon.png", "usr/share/icons/hicolor/256x256/apps/betterdrive.png", "644"],
     ["../../linux/README.md", "usr/share/doc/betterdrive/README.md", "644"],
+    ["../../linux/file-managers/dolphin/betterdrive.desktop", "usr/share/kio/servicemenus/betterdrive.desktop", "644"],
+    ["../../linux/file-managers/nemo/betterdrive-share.nemo_action", "usr/share/nemo/actions/betterdrive-share.nemo_action", "644"],
+    ["../../linux/file-managers/nemo/betterdrive-copy-link.nemo_action", "usr/share/nemo/actions/betterdrive-copy-link.nemo_action", "644"],
+    ["../../linux/file-managers/nemo/betterdrive-manage-access.nemo_action", "usr/share/nemo/actions/betterdrive-manage-access.nemo_action", "644"],
+    ["../../linux/file-managers/nemo/betterdrive-view-online.nemo_action", "usr/share/nemo/actions/betterdrive-view-online.nemo_action", "644"],
+    ["../../linux/file-managers/nemo/betterdrive-version-history.nemo_action", "usr/share/nemo/actions/betterdrive-version-history.nemo_action", "644"],
+    ["../../linux/file-managers/nemo/betterdrive-free-file.nemo_action", "usr/share/nemo/actions/betterdrive-free-file.nemo_action", "644"],
+    ["../../linux/file-managers/nautilus/betterdrive_nautilus.py", "usr/share/nautilus-python/extensions/betterdrive_nautilus.py", "644"],
+    ["../../linux/file-managers/nemo/betterdrive_nemo.py", "usr/share/nemo-python/extensions/betterdrive_nemo.py", "644"],
 ]

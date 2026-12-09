@@ -211,6 +211,7 @@ enum Found {
 
 pub struct Shared {
     source: Arc<dyn Source>,
+    root_id: String,
     cache: Cache,
     aside: PathBuf,
     nodes: Mutex<Nodes>,
@@ -289,6 +290,7 @@ impl Shared {
             can_delete: false,
             writable: None,
         });
+        let root_id = root_entry.id.clone();
         let root = Node {
             kind: Kind::Remote(root_entry),
             parent_id: String::new(),
@@ -301,6 +303,7 @@ impl Shared {
         };
         Self {
             source,
+            root_id,
             cache,
             aside,
             nodes: Mutex::new(nodes),
@@ -325,6 +328,107 @@ impl Shared {
 
     pub fn cache(&self) -> &Cache {
         &self.cache
+    }
+
+    /// Frees the disk space of one idle, clean remote file at `relative` path
+    /// inside the mount. Never evicts open, dirty, or local-aside files.
+    pub fn free_file(&self, relative: &Path) -> u64 {
+        let mut names = Vec::new();
+        for comp in relative.components() {
+            match comp {
+                std::path::Component::CurDir => continue,
+                std::path::Component::Normal(n) => {
+                    let Some(s) = n.to_str() else { return 0 };
+                    names.push(s);
+                }
+                _ => return 0,
+            }
+        }
+        if names.is_empty() {
+            return 0;
+        }
+        let mut current_id = self.root_id.clone();
+        let last_idx = names.len() - 1;
+        for (i, name) in names.iter().enumerate() {
+            let Ok(local) = self.local_path(&current_id, name) else { return 0 };
+            if local.exists() {
+                return 0;
+            }
+            let Ok(listing) = self.listing(&current_id) else { return 0 };
+            let Some(&idx) = listing.by_name.get(*name) else { return 0 };
+            let entry = &listing.entries[idx];
+            if i < last_idx {
+                if !entry.is_folder {
+                    return 0;
+                }
+                current_id = entry.id.clone();
+            } else {
+                if entry.is_folder {
+                    return 0;
+                }
+                return self.cache.free_id(&entry.id);
+            }
+        }
+        0
+    }
+
+    /// Returns the local sync/cache state of `relative` path inside the mount
+    /// without hydrating or downloading any remote content.
+    pub fn item_status(&self, relative: &Path) -> crate::ItemStatus {
+        use crate::ItemStatus;
+        let mut names = Vec::new();
+        for comp in relative.components() {
+            match comp {
+                std::path::Component::CurDir => continue,
+                std::path::Component::Normal(n) => {
+                    let Some(s) = n.to_str() else { return ItemStatus::Unknown };
+                    names.push(s);
+                }
+                _ => return ItemStatus::Unknown,
+            }
+        }
+        let mut current_id = self.root_id.clone();
+        let mut current_is_folder = true;
+        let last_idx = names.len().saturating_sub(1);
+        for (i, name) in names.iter().enumerate() {
+            let Ok(local) = self.local_path(&current_id, name) else {
+                return ItemStatus::Unknown;
+            };
+            if std::fs::metadata(&local).is_ok_and(|m| m.is_file()) {
+                if i == last_idx {
+                    if is_scratch(name) || self.source.stays_local(name) {
+                        return ItemStatus::Unknown;
+                    }
+                    return ItemStatus::Syncing;
+                }
+                return ItemStatus::Unknown;
+            }
+            let Ok(listing) = self.listing(&current_id) else {
+                return ItemStatus::Unknown;
+            };
+            let Some(&idx) = listing.by_name.get(*name) else {
+                return ItemStatus::Unknown;
+            };
+            let entry = &listing.entries[idx];
+            if i < last_idx && !entry.is_folder {
+                return ItemStatus::Unknown;
+            }
+            current_id = entry.id.clone();
+            current_is_folder = entry.is_folder;
+        }
+        if current_is_folder {
+            let has_pending_local = self.locals(&current_id).into_iter().any(|(name, _)| {
+                let s = name.to_string_lossy();
+                !is_scratch(&s) && !self.source.stays_local(&s)
+            });
+            if has_pending_local {
+                ItemStatus::Syncing
+            } else {
+                ItemStatus::Folder
+            }
+        } else {
+            self.cache.status_of(&current_id)
+        }
     }
 
     /// Folders are listed again from the source at their next use.
