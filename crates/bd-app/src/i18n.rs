@@ -95,4 +95,28 @@ mod tests {
         assert!(missing_in_en.is_empty(), "keys missing in en.yml: {missing_in_en:?}");
         assert!(!en.is_empty());
     }
+
+    #[test]
+    fn setup_onedrive_copy_points_to_settings_instead_of_about() {
+        let en = include_str!("../locales/en.yml");
+        let fr = include_str!("../locales/fr.yml");
+        for key in ["onedrive_detail:", "onedrive_detail_macos:"] {
+            let en_line = en
+                .lines()
+                .find(|l| l.trim_start().starts_with(key))
+                .expect("missing en setup key");
+            assert!(
+                en_line.contains("Settings") && !en_line.contains("About"),
+                "en.yml {key} should reference Settings, not About: {en_line}"
+            );
+            let fr_line = fr
+                .lines()
+                .find(|l| l.trim_start().starts_with(key))
+                .expect("missing fr setup key");
+            assert!(
+                fr_line.contains("Réglages") && !fr_line.contains("À propos"),
+                "fr.yml {key} should reference Réglages, not À propos: {fr_line}"
+            );
+        }
+    }
 }

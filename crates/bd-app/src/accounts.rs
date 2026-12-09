@@ -158,6 +158,7 @@ impl Accounts {
             (!s.library && !s.settings.onboarded).then_some(idx)
         }) {
             self.current = waiting;
+            self.first().update(cx, |s, cx| s.refresh_onedrive(cx));
             cx.notify();
             return Ok(());
         }
@@ -171,6 +172,7 @@ impl Accounts {
         self._watchers.push(Self::watch_account(&entity, cx));
         self.list.push(entity);
         self.current = self.list.len() - 1;
+        self.first().update(cx, |s, cx| s.refresh_onedrive(cx));
         self.sync_tray(cx);
         cx.notify();
         Ok(())
