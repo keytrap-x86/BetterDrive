@@ -22,6 +22,10 @@ struct Node {
     /// Sequence number of the last change, for the delta feed.
     changed_at: u64,
     package: bool,
+    shared: bool,
+    remote_drive_id: Option<String>,
+    remote_item_id: Option<String>,
+    shortcut_size: Option<u64>,
 }
 
 pub struct MemoryDrive {
@@ -31,6 +35,16 @@ pub struct MemoryDrive {
     page_size: usize,
     /// Journal of the writes received through the RemoteDrive interface, for ordering tests.
     pub log: Vec<String>,
+    /// Secondary drives attached by remote `drive_id`, for cross-drive shortcut/shared-folder tests.
+    remote_drives: BTreeMap<String, MemoryDrive>,
+    /// Items returned by `shared_with_me()`.
+    shared_items: Vec<RemoteItem>,
+    /// When true, `item_delta_page` returns HTTP 501 (simulating Personal OneDrive).
+    reject_item_delta: bool,
+    /// When true, reads and writes fail with `GraphError::AccessDenied` (simulating a revoked share).
+    revoked: bool,
+    /// When true, writes fail with `GraphError::AccessDenied` (simulating a read-only share).
+    read_only: bool,
 }
 
 pub const ROOT_ID: &str = "ROOT";
@@ -54,6 +68,10 @@ impl MemoryDrive {
                 deleted: false,
                 changed_at: 1,
                 package: false,
+                shared: false,
+                remote_drive_id: None,
+                remote_item_id: None,
+                shortcut_size: None,
             },
         );
         Self {
@@ -62,12 +80,47 @@ impl MemoryDrive {
             next_id: 1,
             page_size: 50,
             log: Vec::new(),
+            remote_drives: BTreeMap::new(),
+            shared_items: Vec::new(),
+            reject_item_delta: false,
+            revoked: false,
+            read_only: false,
         }
     }
 
     pub fn page_size(mut self, n: usize) -> Self {
         self.page_size = n.max(1);
         self
+    }
+
+    /// Attaches a secondary drive reachable via `drives/{drive_id}/items/...`.
+    pub fn attach_remote_drive(&mut self, drive_id: impl Into<String>, drive: MemoryDrive) {
+        self.remote_drives.insert(drive_id.into(), drive);
+    }
+
+    /// Mutable access to an attached secondary drive for mutating remote state between sync passes.
+    pub fn remote_drive_mut(&mut self, drive_id: &str) -> Option<&mut MemoryDrive> {
+        self.remote_drives.get_mut(drive_id)
+    }
+
+    /// Simulates Personal OneDrive rejecting item-scoped delta (`501`).
+    pub fn set_reject_item_delta(&mut self, reject: bool) {
+        self.reject_item_delta = reject;
+    }
+
+    /// Simulates a revoked share returning `403 AccessDenied` on all operations.
+    pub fn set_revoked(&mut self, revoked: bool) {
+        self.revoked = revoked;
+    }
+
+    /// Simulates a read-only share returning `403 AccessDenied` on writes.
+    pub fn set_read_only(&mut self, read_only: bool) {
+        self.read_only = read_only;
+    }
+
+    /// Adds an item returned by `shared_with_me()`.
+    pub fn add_shared_with_me(&mut self, item: RemoteItem) {
+        self.shared_items.push(item);
     }
 
     fn etag(id: &str, version: u64) -> String {
@@ -80,14 +133,18 @@ impl MemoryDrive {
             parent_id: n.parent.clone(),
             name: n.name.clone(),
             is_folder: n.content.is_none(),
-            size: n.content.as_ref().map(|c| c.len() as u64).unwrap_or(0),
+            size: n
+                .shortcut_size
+                .unwrap_or_else(|| n.content.as_ref().map(|c| c.len() as u64).unwrap_or(0)),
             etag: Some(Self::etag(id, n.version)),
             ctag: Some(format!("c{}", n.version)),
             quick_xor_hash: n.content.as_ref().map(|c| bd_hash::hash_bytes(c)),
             modified: None,
             package: n.package,
-            shared: false,
+            shared: n.shared,
             checked_out_by: None,
+            remote_drive_id: n.remote_drive_id.clone(),
+            remote_item_id: n.remote_item_id.clone(),
         }
     }
 
@@ -136,6 +193,10 @@ impl MemoryDrive {
                 deleted: false,
                 changed_at: self.seq,
                 package: false,
+                shared: false,
+                remote_drive_id: None,
+                remote_item_id: None,
+                shortcut_size: None,
             },
         );
         Ok(id)
@@ -149,6 +210,26 @@ impl MemoryDrive {
 
     pub fn put_folder(&mut self, parent: &str, name: &str) -> Result<String> {
         self.insert(parent, name, None)
+    }
+
+    /// Creates a cross-drive shortcut (`remoteItem`) pointing to `(target_drive_id, target_item_id)`.
+    pub fn put_shortcut(
+        &mut self,
+        parent: &str,
+        name: &str,
+        target_drive_id: &str,
+        target_item_id: &str,
+        is_folder: bool,
+        size: u64,
+    ) -> Result<String> {
+        let content = if is_folder { None } else { Some(Vec::new()) };
+        let id = self.insert(parent, name, content)?;
+        let n = self.nodes.get_mut(&id).unwrap();
+        n.shared = true;
+        n.remote_drive_id = Some(target_drive_id.to_owned());
+        n.remote_item_id = Some(target_item_id.to_owned());
+        n.shortcut_size = Some(size);
+        Ok(id)
     }
 
     /// A OneNote notebook: a folder marked as a package.
@@ -258,11 +339,125 @@ impl MemoryDrive {
         }
         out
     }
+    /// Returns true if `id` is `root_id` or a descendant of `root_id` (including deleted items).
+    fn in_subtree(&self, id: &str, root_id: &str) -> bool {
+        let mut cur = Some(id.to_owned());
+        for _ in 0..4096 {
+            let Some(c) = cur else { return false };
+            if c == root_id {
+                return true;
+            }
+            cur = self.nodes.get(&c).and_then(|n| n.parent.clone());
+        }
+        false
+    }
+
+    fn item_delta_local(&self, root_id: &str, link: Option<&str>) -> Result<DeltaPage> {
+        if self.revoked {
+            return Err(GraphError::AccessDenied("share revoked".into()));
+        }
+        if self.reject_item_delta {
+            return Err(GraphError::Status {
+                status: 501,
+                body: "item-scoped delta not supported on personal drive".into(),
+            });
+        }
+        self.live(root_id)?;
+        let (since, until, offset) = match link {
+            None => (0, self.seq, 0),
+            Some(l) => {
+                let parts: Vec<u64> = l
+                    .strip_prefix("mem:")
+                    .map(|r| r.split(':').filter_map(|p| p.parse().ok()).collect())
+                    .unwrap_or_default();
+                match parts.as_slice() {
+                    [since] => (*since, self.seq, 0),
+                    [since, until, offset] => (*since, *until, *offset as usize),
+                    _ => {
+                        return Err(GraphError::Status {
+                            status: 400,
+                            body: format!("lien inconnu {l}"),
+                        })
+                    }
+                }
+            }
+        };
+        let mut changed: Vec<(&String, &Node)> = self
+            .nodes
+            .iter()
+            .filter(|(id, _)| self.in_subtree(id, root_id))
+            .filter(|(_, n)| n.changed_at > since && n.changed_at <= until)
+            .filter(|(_, n)| !(since == 0 && n.deleted))
+            .collect();
+        changed.sort_by_key(|(id, n)| (n.changed_at, (*id).clone()));
+        let total = changed.len();
+        let changes = changed
+            .into_iter()
+            .skip(offset)
+            .take(self.page_size)
+            .map(|(id, n)| {
+                if n.deleted {
+                    RemoteChange::Deleted { id: id.clone() }
+                } else {
+                    RemoteChange::Upsert(self.to_item(id, n))
+                }
+            })
+            .collect();
+        let end = (offset + self.page_size).min(total);
+        Ok(if end >= total {
+            DeltaPage {
+                changes,
+                next_link: None,
+                delta_link: Some(format!("mem:{until}")),
+            }
+        } else {
+            DeltaPage {
+                changes,
+                next_link: Some(format!("mem:{since}:{until}:{end}")),
+                delta_link: None,
+            }
+        })
+    }
+
+    fn list_children_local(&self, parent_id: &str, next_link: Option<&str>) -> Result<(Vec<RemoteItem>, Option<String>)> {
+        if self.revoked {
+            return Err(GraphError::AccessDenied("share revoked".into()));
+        }
+        self.live(parent_id)?;
+        let offset = match next_link {
+            None => 0usize,
+            Some(l) => l
+                .strip_prefix("memchildren:")
+                .and_then(|s| s.parse::<usize>().ok())
+                .ok_or_else(|| GraphError::Status {
+                    status: 400,
+                    body: format!("unknown children link {l}"),
+                })?,
+        };
+        let children: Vec<(&String, &Node)> = self
+            .nodes
+            .iter()
+            .filter(|(_, n)| !n.deleted && n.parent.as_deref() == Some(parent_id))
+            .collect();
+        let total = children.len();
+        let items: Vec<RemoteItem> = children
+            .into_iter()
+            .skip(offset)
+            .take(self.page_size)
+            .map(|(id, n)| self.to_item(id, n))
+            .collect();
+        let end = (offset + self.page_size).min(total);
+        let next = (end < total).then(|| format!("memchildren:{end}"));
+        Ok((items, next))
+    }
 }
 
 #[async_trait]
 impl DeltaSource for MemoryDrive {
     async fn delta_page(&mut self, link: Option<&str>) -> Result<DeltaPage> {
+        if self.revoked {
+            return Err(GraphError::AccessDenied("drive revoked".into()));
+        }
         // Link: “mem:<from>:<to>:<offset>”. The snapshot is frozen at “to”
         // so that pagination stays consistent.
         let (since, until, offset) = match link {
@@ -321,17 +516,60 @@ impl DeltaSource for MemoryDrive {
             }
         })
     }
+
+    async fn item_delta_page(
+        &mut self,
+        remote_drive_id: &str,
+        remote_item_id: &str,
+        link: Option<&str>,
+    ) -> Result<DeltaPage> {
+        let drive = self
+            .remote_drives
+            .get(remote_drive_id)
+            .ok_or(GraphError::NotFound)?;
+        drive.item_delta_local(remote_item_id, link)
+    }
+
+    async fn list_children_page(
+        &mut self,
+        remote_drive_id: &str,
+        remote_item_id: &str,
+        next_link: Option<&str>,
+    ) -> Result<(Vec<RemoteItem>, Option<String>)> {
+        let drive = self
+            .remote_drives
+            .get(remote_drive_id)
+            .ok_or(GraphError::NotFound)?;
+        drive.list_children_local(remote_item_id, next_link)
+    }
+
+    async fn shared_with_me(&mut self) -> Result<Vec<RemoteItem>> {
+        Ok(self.shared_items.clone())
+    }
 }
 
 #[async_trait]
 impl RemoteDrive for MemoryDrive {
     async fn download(&mut self, id: &str, dest: &Path) -> Result<()> {
-        let content = self.live(id)?.content.clone().ok_or(GraphError::NotFound)?;
+        if self.revoked {
+            return Err(GraphError::AccessDenied("share revoked".into()));
+        }
+        let n = self.live(id)?;
+        if n.remote_drive_id.is_some() && n.remote_item_id.is_some() {
+            return Err(GraphError::Status {
+                status: 400,
+                body: "attempted direct download of shortcut stub instead of target drive".into(),
+            });
+        }
+        let content = n.content.clone().ok_or(GraphError::NotFound)?;
         std::fs::write(dest, content)?;
         Ok(())
     }
 
     async fn upload_new(&mut self, parent_id: &str, name: &str, src: &Path) -> Result<RemoteItem> {
+        if self.revoked || self.read_only {
+            return Err(GraphError::AccessDenied("read-only share".into()));
+        }
         let content = std::fs::read(src)?;
         let id = self.insert(parent_id, name, Some(content))?;
         self.log.push(format!("upload {name}"));
@@ -339,6 +577,9 @@ impl RemoteDrive for MemoryDrive {
     }
 
     async fn upload_replace(&mut self, id: &str, if_match: &str, src: &Path) -> Result<RemoteItem> {
+        if self.revoked || self.read_only {
+            return Err(GraphError::AccessDenied("read-only share".into()));
+        }
         let n = self.live(id)?;
         if Self::etag(id, n.version) != if_match {
             return Err(GraphError::PreconditionFailed);
@@ -349,17 +590,26 @@ impl RemoteDrive for MemoryDrive {
     }
 
     async fn create_folder(&mut self, parent_id: &str, name: &str) -> Result<RemoteItem> {
+        if self.revoked || self.read_only {
+            return Err(GraphError::AccessDenied("read-only share".into()));
+        }
         let id = self.insert(parent_id, name, None)?;
         Ok(self.to_item(&id, &self.nodes[&id]))
     }
 
     async fn move_item(&mut self, id: &str, new_parent_id: &str, new_name: &str) -> Result<RemoteItem> {
+        if self.revoked || self.read_only {
+            return Err(GraphError::AccessDenied("read-only share".into()));
+        }
         self.rename(id, new_parent_id, new_name)?;
         self.log.push(format!("move {new_name}"));
         Ok(self.to_item(id, &self.nodes[id]))
     }
 
     async fn delete(&mut self, id: &str, if_match: Option<&str>) -> Result<()> {
+        if self.revoked || self.read_only {
+            return Err(GraphError::AccessDenied("read-only share".into()));
+        }
         let n = self.live(id)?;
         if if_match.is_some_and(|m| Self::etag(id, n.version) != m) {
             return Err(GraphError::PreconditionFailed);
@@ -369,11 +619,103 @@ impl RemoteDrive for MemoryDrive {
     }
 
     async fn has_children(&mut self, id: &str) -> Result<bool> {
+        if self.revoked {
+            return Err(GraphError::AccessDenied("share revoked".into()));
+        }
         self.live(id)?;
         Ok(self
             .nodes
             .values()
             .any(|n| !n.deleted && n.parent.as_deref() == Some(id)))
+    }
+
+    async fn download_from_drive(
+        &mut self,
+        remote_drive_id: &str,
+        remote_item_id: &str,
+        dest: &Path,
+    ) -> Result<()> {
+        let drive = self
+            .remote_drives
+            .get_mut(remote_drive_id)
+            .ok_or(GraphError::NotFound)?;
+        drive.download(remote_item_id, dest).await
+    }
+
+    async fn upload_new_in_drive(
+        &mut self,
+        remote_drive_id: &str,
+        parent_item_id: &str,
+        name: &str,
+        src: &Path,
+    ) -> Result<RemoteItem> {
+        let drive = self
+            .remote_drives
+            .get_mut(remote_drive_id)
+            .ok_or(GraphError::NotFound)?;
+        drive.upload_new(parent_item_id, name, src).await
+    }
+
+    async fn upload_replace_in_drive(
+        &mut self,
+        remote_drive_id: &str,
+        remote_item_id: &str,
+        if_match: &str,
+        src: &Path,
+    ) -> Result<RemoteItem> {
+        let drive = self
+            .remote_drives
+            .get_mut(remote_drive_id)
+            .ok_or(GraphError::NotFound)?;
+        drive.upload_replace(remote_item_id, if_match, src).await
+    }
+
+    async fn create_folder_in_drive(
+        &mut self,
+        remote_drive_id: &str,
+        parent_item_id: &str,
+        name: &str,
+    ) -> Result<RemoteItem> {
+        let drive = self
+            .remote_drives
+            .get_mut(remote_drive_id)
+            .ok_or(GraphError::NotFound)?;
+        drive.create_folder(parent_item_id, name).await
+    }
+
+    async fn move_item_in_drive(
+        &mut self,
+        remote_drive_id: &str,
+        remote_item_id: &str,
+        new_parent_item_id: &str,
+        new_name: &str,
+    ) -> Result<RemoteItem> {
+        let drive = self
+            .remote_drives
+            .get_mut(remote_drive_id)
+            .ok_or(GraphError::NotFound)?;
+        drive.move_item(remote_item_id, new_parent_item_id, new_name).await
+    }
+
+    async fn delete_in_drive(
+        &mut self,
+        remote_drive_id: &str,
+        remote_item_id: &str,
+        if_match: Option<&str>,
+    ) -> Result<()> {
+        let drive = self
+            .remote_drives
+            .get_mut(remote_drive_id)
+            .ok_or(GraphError::NotFound)?;
+        drive.delete(remote_item_id, if_match).await
+    }
+
+    async fn has_children_in_drive(&mut self, remote_drive_id: &str, remote_item_id: &str) -> Result<bool> {
+        let drive = self
+            .remote_drives
+            .get_mut(remote_drive_id)
+            .ok_or(GraphError::NotFound)?;
+        drive.has_children(remote_item_id).await
     }
 }
 

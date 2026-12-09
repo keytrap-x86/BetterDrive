@@ -14,7 +14,7 @@ pub use http::{AccountInfo, DriveInfo, GraphClient, ItemWebActions, GRAPH_BASE};
 pub use memory::{MemoryDrive, ROOT_ID as MEMORY_ROOT_ID};
 pub use readonly::ReadOnly;
 pub use sharepoint::{sharepoint_scope_for_url, SharePointClient, SharePointListMeta, SharePointPermsPage};
-pub use wire::parse_delta_page;
+pub use wire::{parse_delta_page, parse_items_page};
 
 use async_trait::async_trait;
 use bd_model::DeltaPage;
@@ -62,6 +62,36 @@ pub type Result<T> = std::result::Result<T, GraphError>;
 #[async_trait]
 pub trait DeltaSource: Send {
     async fn delta_page(&mut self, link: Option<&str>) -> Result<DeltaPage>;
+
+    /// Item-scoped delta page on a target drive (used for Business/SharePoint mounted shares).
+    async fn item_delta_page(
+        &mut self,
+        remote_drive_id: &str,
+        remote_item_id: &str,
+        link: Option<&str>,
+    ) -> Result<DeltaPage> {
+        let _ = (remote_drive_id, remote_item_id, link);
+        Err(GraphError::Status {
+            status: 501,
+            body: "item-scoped delta not supported".into(),
+        })
+    }
+
+    /// Paged children listing on a target drive (fallback for Personal OneDrive shares).
+    async fn list_children_page(
+        &mut self,
+        remote_drive_id: &str,
+        remote_item_id: &str,
+        next_link: Option<&str>,
+    ) -> Result<(Vec<bd_model::RemoteItem>, Option<String>)> {
+        let _ = (remote_drive_id, remote_item_id, next_link);
+        Err(GraphError::NotFound)
+    }
+
+    /// Discovers items shared directly with the signed-in user (`/me/drive/sharedWithMe`).
+    async fn shared_with_me(&mut self) -> Result<Vec<bd_model::RemoteItem>> {
+        Ok(Vec::new())
+    }
 }
 
 /// A whole drive: delta feed plus content reads and writes.
@@ -92,4 +122,79 @@ pub trait RemoteDrive: DeltaSource {
     /// Returns `true` if a remote folder currently has at least one live child.
     /// Used before non-recursive folder deletes so unseen remote children are never destroyed.
     async fn has_children(&mut self, id: &str) -> Result<bool>;
+
+    /// Downloads an item from another drive (`drives/{remote_drive_id}/items/{remote_item_id}`).
+    async fn download_from_drive(
+        &mut self,
+        remote_drive_id: &str,
+        remote_item_id: &str,
+        dest: &std::path::Path,
+    ) -> Result<()> {
+        let _ = (remote_drive_id, remote_item_id, dest);
+        Err(GraphError::NotFound)
+    }
+
+    /// Creates a new file inside a folder on another drive.
+    async fn upload_new_in_drive(
+        &mut self,
+        remote_drive_id: &str,
+        parent_item_id: &str,
+        name: &str,
+        src: &std::path::Path,
+    ) -> Result<bd_model::RemoteItem> {
+        let _ = (remote_drive_id, parent_item_id, name, src);
+        Err(GraphError::NotFound)
+    }
+
+    /// Replaces a file's content on another drive.
+    async fn upload_replace_in_drive(
+        &mut self,
+        remote_drive_id: &str,
+        remote_item_id: &str,
+        if_match: &str,
+        src: &std::path::Path,
+    ) -> Result<bd_model::RemoteItem> {
+        let _ = (remote_drive_id, remote_item_id, if_match, src);
+        Err(GraphError::NotFound)
+    }
+
+    /// Creates a folder inside a parent folder on another drive.
+    async fn create_folder_in_drive(
+        &mut self,
+        remote_drive_id: &str,
+        parent_item_id: &str,
+        name: &str,
+    ) -> Result<bd_model::RemoteItem> {
+        let _ = (remote_drive_id, parent_item_id, name);
+        Err(GraphError::NotFound)
+    }
+
+    /// Renames or moves an item within another drive.
+    async fn move_item_in_drive(
+        &mut self,
+        remote_drive_id: &str,
+        remote_item_id: &str,
+        new_parent_item_id: &str,
+        new_name: &str,
+    ) -> Result<bd_model::RemoteItem> {
+        let _ = (remote_drive_id, remote_item_id, new_parent_item_id, new_name);
+        Err(GraphError::NotFound)
+    }
+
+    /// Deletes an item on another drive.
+    async fn delete_in_drive(
+        &mut self,
+        remote_drive_id: &str,
+        remote_item_id: &str,
+        if_match: Option<&str>,
+    ) -> Result<()> {
+        let _ = (remote_drive_id, remote_item_id, if_match);
+        Err(GraphError::NotFound)
+    }
+
+    /// Checks whether a folder on another drive currently has live children.
+    async fn has_children_in_drive(&mut self, remote_drive_id: &str, remote_item_id: &str) -> Result<bool> {
+        let _ = (remote_drive_id, remote_item_id);
+        Err(GraphError::NotFound)
+    }
 }

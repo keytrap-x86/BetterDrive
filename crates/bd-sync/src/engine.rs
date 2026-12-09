@@ -21,7 +21,7 @@ use bd_store::{LocalRow, RemoteRow, Store, SyncedRow};
 use bd_model::names::{self, NameProblem};
 use unicode_normalization::UnicodeNormalization;
 
-use crate::{observe_remote, SyncError};
+use crate::{observe_mounts, observe_remote, SyncError};
 
 type Result<T> = std::result::Result<T, SyncError>;
 
@@ -318,6 +318,7 @@ impl<R: RemoteDrive> Engine<R> {
         std::fs::create_dir_all(&self.trash)?;
         self.store.local_root(self.drive)?;
         observe_remote(&mut self.remote, &mut self.store, self.drive, |_| {}).await?;
+        observe_mounts(&mut self.remote, &mut self.store, self.drive, |_| {}).await?;
         self.scan_local()?;
         if let Some((path, why)) = self.unreadable.iter().next() {
             // Syncing without seeing the whole folder would put the files we did
@@ -393,6 +394,7 @@ impl<R: RemoteDrive> Engine<R> {
         self.package_cache.clear();
         self.store.local_root(self.drive)?;
         observe_remote(&mut self.remote, &mut self.store, self.drive, |_| {}).await?;
+        observe_mounts(&mut self.remote, &mut self.store, self.drive, |_| {}).await?;
         self.scan_local()?;
         let mut plan = Plan::default();
 
@@ -1048,9 +1050,13 @@ impl<R: RemoteDrive> Engine<R> {
                     if self.store.remote_has_live_children(self.drive, &r.id)? {
                         return Ok(Outcome::Deferred);
                     }
-                    match self.remote.delete(&r.id, None).await {
+                    match self.delete_remote(r, None).await {
                         Ok(()) | Err(GraphError::NotFound) => {}
                         Err(GraphError::PreconditionFailed) => return Ok(Outcome::Deferred),
+                        Err(GraphError::AccessDenied(_)) => {
+                            self.note_access_denied(r)?;
+                            return Ok(Outcome::Blocked);
+                        }
                         Err(e) => return Err(e.into()),
                     }
                     self.forget(Some(r), Some(&s), l_row.as_ref())?;
@@ -1065,10 +1071,14 @@ impl<R: RemoteDrive> Engine<R> {
                     self.store.remote_set_dirty(self.drive, &r.id, true)?;
                     Ok(Outcome::Requeued)
                 } else {
-                    match self.remote.delete(&r.id, r.etag.as_deref()).await {
+                    match self.delete_remote(r, r.etag.as_deref()).await {
                         Ok(()) | Err(GraphError::NotFound) => {}
                         // Modified in the meantime: the next delta will tell us.
                         Err(GraphError::PreconditionFailed) => return Ok(Outcome::Deferred),
+                        Err(GraphError::AccessDenied(_)) => {
+                            self.note_access_denied(r)?;
+                            return Ok(Outcome::Blocked);
+                        }
                         Err(e) => return Err(e.into()),
                     }
                     self.forget(Some(r), Some(&s), l_row.as_ref())?;
@@ -1189,7 +1199,7 @@ impl<R: RemoteDrive> Engine<R> {
                 }
                 let dest = self.path_of(l.node_id)?;
                 let mut tmp = TempGuard::new(self.tmp_beside(&dest, &r.id));
-                self.remote.download(&r.id, tmp.path()).await?;
+                self.download_remote(r, tmp.path()).await?;
                 // Re-verify after download: never clobber local edits made while downloading.
                 if !self.unchanged_on_disk(&l)? {
                     return Ok(Outcome::Deferred);
@@ -1206,15 +1216,22 @@ impl<R: RemoteDrive> Engine<R> {
                 Ok(Outcome::Done)
             }
             (false, true) => {
+                if r.read_only || !r.perms.can_edit() {
+                    return Ok(Outcome::Blocked);
+                }
                 let path = self.path_of(l.node_id)?;
                 let etag = r.etag.clone().unwrap_or_default();
-                match self.remote.upload_replace(&r.id, &etag, &path).await {
+                match self.upload_replace_remote(r, &etag, &path).await {
                     Ok(item) => {
                         self.after_upload(&item, &l)?;
                         Ok(Outcome::Done)
                     }
                     // The server has a version we have not seen: at the next delta.
                     Err(GraphError::PreconditionFailed | GraphError::NotFound) => Ok(Outcome::Deferred),
+                    Err(GraphError::AccessDenied(_)) => {
+                        self.note_access_denied(r)?;
+                        Ok(Outcome::Blocked)
+                    }
                     Err(GraphError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => Ok(Outcome::Deferred),
                     Err(e) => Err(e.into()),
                 }
@@ -1271,11 +1288,39 @@ impl<R: RemoteDrive> Engine<R> {
         let Some(parent) = r.parent_id.clone() else {
             return Ok(Outcome::Deferred);
         };
+        let parent_row = self.store.remote_get(self.drive, &parent)?;
         for n in 1..=20 {
             let name = format!("{} (move in progress {n})", r.name);
-            match self.remote.move_item(&r.id, &parent, &name).await {
-                Ok(item) => {
-                    self.store.remote_put(self.drive, &item)?;
+            let moved = if let (Some(mid), Some(rd), Some(ri)) = (
+                r.mount_id,
+                r.remote_drive_id.as_deref(),
+                r.remote_item_id.as_deref(),
+            ) {
+                let Some(parent_ri) = parent_row.as_ref().and_then(|p| p.remote_item_id.as_deref()) else {
+                    return Ok(Outcome::Deferred);
+                };
+                self.remote
+                    .move_item_in_drive(rd, ri, parent_ri, &name)
+                    .await
+                    .map(|item| (item, Some((mid, rd.to_owned()))))
+            } else {
+                self.remote
+                    .move_item(&r.id, &parent, &name)
+                    .await
+                    .map(|item| (item, None))
+            };
+            match moved {
+                Ok((mut item, mount_ctx)) => {
+                    if let Some((mid, rd)) = mount_ctx {
+                        let target_id = item.id.clone();
+                        item.id = bd_store::mount_item_id(mid, &target_id);
+                        item.parent_id = Some(parent.clone());
+                        item.remote_drive_id = Some(rd);
+                        item.remote_item_id = Some(target_id);
+                        self.store.remote_record_write_in_mount(self.drive, mid, &item)?;
+                    } else {
+                        self.store.remote_put(self.drive, &item)?;
+                    }
                     s.name = item.name.clone();
                     s.etag = item.etag.clone();
                     self.store.synced_put(self.drive, &s)?;
@@ -1284,6 +1329,10 @@ impl<R: RemoteDrive> Engine<R> {
                 }
                 Err(GraphError::NameConflict) => continue,
                 Err(GraphError::NotFound) => return Ok(Outcome::Deferred),
+                Err(GraphError::AccessDenied(_)) => {
+                    self.note_access_denied(r)?;
+                    return Ok(Outcome::Blocked);
+                }
                 Err(e) => return Err(e.into()),
             }
         }
@@ -1379,8 +1428,8 @@ impl<R: RemoteDrive> Engine<R> {
             // Moved into a folder not created on the server yet.
             return Ok(Outcome::Deferred);
         };
-        match self.store.remote_get(self.drive, &ps.remote_id)? {
-            Some(p) if !p.deleted && p.is_folder => {}
+        let dest_row = match self.store.remote_get(self.drive, &ps.remote_id)? {
+            Some(p) if !p.deleted && p.is_folder => p,
             Some(p) if !p.deleted => return Ok(Outcome::Deferred),
             _ => {
                 // Moved into a folder deleted on the server: as for a new item,
@@ -1391,10 +1440,45 @@ impl<R: RemoteDrive> Engine<R> {
                 self.store.local_set_dirty(parent, true)?;
                 return Ok(Outcome::Requeued);
             }
-        }
-        match self.remote.move_item(&r.id, &ps.remote_id, &l.name).await {
-            Ok(item) => {
-                self.store.remote_put(self.drive, &item)?;
+        };
+        let moved = if let (Some(mid), Some(rd), Some(ri)) = (
+            r.mount_id,
+            r.remote_drive_id.as_deref(),
+            r.remote_item_id.as_deref(),
+        ) {
+            // Moves inside a mounted share must stay on the same target drive.
+            let dest_same_drive = dest_row.remote_drive_id.as_deref() == Some(rd);
+            let Some(dest_ri) = dest_same_drive
+                .then_some(dest_row.remote_item_id.as_deref())
+                .flatten()
+            else {
+                return Ok(Outcome::Blocked);
+            };
+            self.remote
+                .move_item_in_drive(rd, ri, dest_ri, &l.name)
+                .await
+                .map(|item| (item, Some((mid, rd.to_owned()))))
+        } else if dest_row.remote_drive_id.is_some() {
+            // Cannot move a primary-drive item into a mounted remote drive.
+            return Ok(Outcome::Blocked);
+        } else {
+            self.remote
+                .move_item(&r.id, &ps.remote_id, &l.name)
+                .await
+                .map(|item| (item, None))
+        };
+        match moved {
+            Ok((mut item, mount_ctx)) => {
+                if let Some((mid, rd)) = mount_ctx {
+                    let target_id = item.id.clone();
+                    item.id = bd_store::mount_item_id(mid, &target_id);
+                    item.parent_id = Some(ps.remote_id.clone());
+                    item.remote_drive_id = Some(rd);
+                    item.remote_item_id = Some(target_id);
+                    self.store.remote_record_write_in_mount(self.drive, mid, &item)?;
+                } else {
+                    self.store.remote_put(self.drive, &item)?;
+                }
                 s.parent_remote_id = item.parent_id.clone();
                 s.name = item.name.clone();
                 s.etag = item.etag.clone();
@@ -1403,6 +1487,10 @@ impl<R: RemoteDrive> Engine<R> {
                 self.store.local_set_dirty(l.node_id, true)?;
                 self.report.moved_remote += 1;
                 Ok(Outcome::Requeued)
+            }
+            Err(GraphError::AccessDenied(_)) => {
+                self.note_access_denied(r)?;
+                Ok(Outcome::Blocked)
             }
             Err(GraphError::NameConflict) => {
                 // The name is taken on the server. If it is by an item we know,
@@ -1465,9 +1553,10 @@ impl<R: RemoteDrive> Engine<R> {
                 return Ok(Outcome::Deferred);
             }
             let mut tmp = TempGuard::new(self.tmp_beside(&dest, &r.id));
-            match self.remote.download(&r.id, tmp.path()).await {
+            match self.download_remote(r, tmp.path()).await {
                 Ok(()) => {}
                 Err(GraphError::NotFound) => return Ok(Outcome::Deferred),
+                Err(GraphError::AccessDenied(_)) => return Ok(Outcome::Blocked),
                 Err(e) => return Err(e.into()),
             }
             // Place without overwriting a file created during the download.
@@ -1532,8 +1621,8 @@ impl<R: RemoteDrive> Engine<R> {
             self.store.local_set_dirty(l.node_id, false)?;
             return Ok(Outcome::Done);
         }
-        match self.store.remote_get(self.drive, &ps.remote_id)? {
-            Some(p) if !p.deleted => {}
+        let parent_row = match self.store.remote_get(self.drive, &ps.remote_id)? {
+            Some(p) if !p.deleted => p,
             _ => {
                 // New local content in a folder deleted on the server: the folder
                 // becomes a purely local folder again and will be recreated there.
@@ -1542,32 +1631,127 @@ impl<R: RemoteDrive> Engine<R> {
                 self.store.local_set_dirty(parent, true)?;
                 return Ok(Outcome::Requeued);
             }
+        };
+        if parent_row.read_only || !parent_row.perms.can_add() {
+            return Ok(Outcome::Blocked);
         }
         let path = self.path_of(l.node_id)?;
-        let result = if l.is_folder {
-            self.remote.create_folder(&ps.remote_id, &l.name).await
+        let mount_ctx = if let Some(mid) = parent_row.mount_id {
+            parent_row
+                .remote_drive_id
+                .as_deref()
+                .zip(parent_row.remote_item_id.as_deref())
+                .map(|(rd, ri)| (mid, rd.to_owned(), ri.to_owned()))
+        } else if let (Some(rd), Some(ri)) = (
+            parent_row.remote_drive_id.as_deref(),
+            parent_row.remote_item_id.as_deref(),
+        ) {
+            self.store
+                .get_mount_by_anchor(self.drive, &parent_row.id)?
+                .map(|m| (m.mount_id, rd.to_owned(), ri.to_owned()))
         } else {
-            self.remote.upload_new(&ps.remote_id, &l.name, &path).await
+            None
+        };
+        let result = if let Some((mid, rd, target_parent)) = mount_ctx {
+            let res = if l.is_folder {
+                self.remote.create_folder_in_drive(&rd, &target_parent, &l.name).await
+            } else {
+                self.remote.upload_new_in_drive(&rd, &target_parent, &l.name, &path).await
+            };
+            res.map(|mut item| {
+                let raw_id = item.id;
+                item.id = bd_store::mount_item_id(mid, &raw_id);
+                item.parent_id = Some(ps.remote_id.clone());
+                item.remote_drive_id = Some(rd);
+                item.remote_item_id = Some(raw_id);
+                item.shared = true;
+                (Some(mid), item)
+            })
+        } else {
+            let res = if l.is_folder {
+                self.remote.create_folder(&ps.remote_id, &l.name).await
+            } else {
+                self.remote.upload_new(&ps.remote_id, &l.name, &path).await
+            };
+            res.map(|item| (None, item))
         };
         match result {
-            Ok(item) => {
+            Ok((mount_id, item)) => {
                 if l.is_folder {
-                    self.store.remote_put(self.drive, &item)?;
+                    if let Some(mid) = mount_id {
+                        self.store.remote_record_write_in_mount(self.drive, mid, &item)?;
+                    } else {
+                        self.store.remote_put(self.drive, &item)?;
+                    }
                     self.link_item(&item, l)?;
                     self.report.folders_created_remote += 1;
                 } else {
+                    if let Some(mid) = mount_id {
+                        self.store.remote_record_write_in_mount(self.drive, mid, &item)?;
+                    }
                     self.after_upload(&item, l)?;
                 }
                 Ok(Outcome::Done)
             }
             // Name already taken or parent gone on the server, not seen yet: at the next delta.
             Err(GraphError::NameConflict | GraphError::NotFound) => Ok(Outcome::Deferred),
+            Err(GraphError::AccessDenied(_)) => {
+                self.note_access_denied(&parent_row)?;
+                Ok(Outcome::Blocked)
+            }
             Err(GraphError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => Ok(Outcome::Deferred),
             Err(e) => Err(e.into()),
         }
     }
 
     // ----- Building blocks -----
+
+    async fn download_remote(&mut self, r: &RemoteRow, dest: &Path) -> bd_graph::Result<()> {
+        if let (Some(rd), Some(ri)) = (r.remote_drive_id.as_deref(), r.remote_item_id.as_deref()) {
+            self.remote.download_from_drive(rd, ri, dest).await
+        } else {
+            self.remote.download(&r.id, dest).await
+        }
+    }
+
+    async fn delete_remote(&mut self, r: &RemoteRow, if_match: Option<&str>) -> bd_graph::Result<()> {
+        if r.mount_id.is_some() {
+            if let (Some(rd), Some(ri)) = (r.remote_drive_id.as_deref(), r.remote_item_id.as_deref()) {
+                return self.remote.delete_in_drive(rd, ri, if_match).await;
+            }
+        }
+        self.remote.delete(&r.id, if_match).await
+    }
+
+    async fn upload_replace_remote(
+        &mut self,
+        r: &RemoteRow,
+        etag: &str,
+        path: &Path,
+    ) -> bd_graph::Result<RemoteItem> {
+        if let (Some(rd), Some(ri)) = (r.remote_drive_id.as_deref(), r.remote_item_id.as_deref()) {
+            let mut item = self.remote.upload_replace_in_drive(rd, ri, etag, path).await?;
+            item.id = r.id.clone();
+            item.parent_id = r.parent_id.clone();
+            item.remote_drive_id = Some(rd.to_owned());
+            item.remote_item_id = Some(ri.to_owned());
+            item.shared = true;
+            Ok(item)
+        } else {
+            self.remote.upload_replace(&r.id, etag, path).await
+        }
+    }
+
+    fn note_access_denied(&self, r: &RemoteRow) -> Result<()> {
+        if let Some(mid) = r.mount_id {
+            self.store.mark_mount_read_only(self.drive, mid)?;
+        } else if let Some(m) = self.store.get_mount_by_anchor(self.drive, &r.id)? {
+            self.store.mark_mount_read_only(self.drive, m.mount_id)?;
+        } else {
+            self.store.remote_set_read_only(self.drive, &r.id, true)?;
+        }
+        Ok(())
+    }
 
     fn path_of(&self, node: i64) -> Result<PathBuf> {
         let mut p = self.root.clone();

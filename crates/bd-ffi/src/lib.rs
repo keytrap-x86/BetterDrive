@@ -862,12 +862,23 @@ impl Bridge {
                     .filter(|p| !p.is_empty())
                     .unwrap_or_else(|| item.name.clone());
                 let size = item.size;
+                let remote_target = item
+                    .remote_drive_id
+                    .clone()
+                    .zip(item.remote_item_id.clone());
                 // The download does not touch the database: release the lock during the network call.
                 drop(inner);
                 let mut graph = self.graph()?;
                 let account = self.data_dir.to_string_lossy().into_owned();
                 let doing = bd_activity::begin(&account, bd_activity::Kind::Download, &rel_path, size);
-                match self.runtime.block_on(graph.download(&id, &dest)) {
+                let download = match remote_target {
+                    Some((rd, ri)) => {
+                        let mut target_graph = graph.for_drive(rd);
+                        self.runtime.block_on(target_graph.download(&ri, &dest))
+                    }
+                    None => self.runtime.block_on(graph.download(&id, &dest)),
+                };
+                match download {
                     Ok(()) => {
                         doing.done();
                         Ok(json!({ "dest": dest }))
@@ -975,7 +986,7 @@ impl Bridge {
                 }
                 task
             });
-        let scan = self.runtime.block_on(bd_sync::observe_remote(
+        let mut scan = self.runtime.block_on(bd_sync::observe_remote(
             &mut graph,
             scan_provider.store_mut(),
             drive,
@@ -1003,6 +1014,18 @@ impl Bridge {
                 }
             },
         ));
+        if let Ok(primary_scan) = &mut scan {
+            if let Ok(mount_scan) = self.runtime.block_on(bd_sync::observe_mounts(
+                &mut graph,
+                scan_provider.store_mut(),
+                drive,
+                |_| {},
+            )) {
+                primary_scan.pages += mount_scan.pages;
+                primary_scan.upserted += mount_scan.upserted;
+                primary_scan.deleted += mount_scan.deleted;
+            }
+        }
         drop(doing);
         self.reading.store(0, Ordering::Relaxed);
         self.reading_total.store(0, Ordering::Relaxed);
@@ -1242,6 +1265,13 @@ impl Bridge {
                 if let (Some((target, bit)), Ok(inner)) = (reactive_perm_target, self.locked()) {
                     if let (Ok(provider), Ok(drive)) = (inner.provider(), inner.drive()) {
                         let _ = provider.store().remote_clear_perm_bit(drive, &target, bit);
+                        if let Ok(Some(row)) = provider.store().remote_get(drive, &target) {
+                            if let Some(mid) = row.mount_id {
+                                let _ = provider.store().mark_mount_read_only(drive, mid);
+                            } else if let Ok(Some(m)) = provider.store().get_mount_by_anchor(drive, &target) {
+                                let _ = provider.store().mark_mount_read_only(drive, m.mount_id);
+                            }
+                        }
                     }
                 }
             } else if matches!(e, write::WriteError::Locked(_)) {
@@ -2143,6 +2173,8 @@ mod tests {
             package: false,
             shared: false,
             checked_out_by: None,
+            remote_drive_id: None,
+            remote_item_id: None,
         })
     }
 

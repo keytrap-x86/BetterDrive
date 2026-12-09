@@ -1259,6 +1259,8 @@ mod tests {
                         package: false,
                         shared: false,
                         checked_out_by: None,
+                        remote_drive_id: None,
+                        remote_item_id: None,
                     }),
                     RemoteChange::Upsert(RemoteItem {
                         id: "BUREAU".into(),
@@ -1273,6 +1275,8 @@ mod tests {
                         package: false,
                         shared: false,
                         checked_out_by: None,
+                        remote_drive_id: None,
+                        remote_item_id: None,
                     }),
                     RemoteChange::Upsert(RemoteItem {
                         id: "CONGES".into(),
@@ -1287,6 +1291,8 @@ mod tests {
                         package: false,
                         shared: false,
                         checked_out_by: None,
+                        remote_drive_id: None,
+                        remote_item_id: None,
                     }),
                     RemoteChange::Upsert(RemoteItem {
                         id: "FILE1".into(),
@@ -1301,6 +1307,8 @@ mod tests {
                         package: false,
                         shared: false,
                         checked_out_by: None,
+                        remote_drive_id: None,
+                        remote_item_id: None,
                     }),
                 ],
                 None,

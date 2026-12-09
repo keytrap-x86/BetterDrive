@@ -140,6 +140,12 @@ pub struct RemoteRow {
     pub perms: ItemPermissions,
     /// Email/ID of the user who currently has this item checked out on SharePoint, if any.
     pub checked_out_by: Option<String>,
+    /// Target drive ID for cross-drive shortcuts and mounted shared items.
+    pub remote_drive_id: Option<String>,
+    /// Target item ID in `remote_drive_id` for cross-drive shortcuts and mounted shared items.
+    pub remote_item_id: Option<String>,
+    /// Foreign key to `shared_mounts.mount_id` for items living inside a mounted share.
+    pub mount_id: Option<i64>,
 }
 
 #[derive(Debug, Clone)]
@@ -179,7 +185,7 @@ pub fn clean_name(name: &str) -> &str {
     name.split('/').next().unwrap_or(name)
 }
 
-const REMOTE_COLS: &str = "local_id, remote_id, remote_parent_id, name, is_folder, remote_size, remote_hash, remote_etag, remote_deleted, package, remote_modified, read_only, shared, perms, checked_out_by";
+const REMOTE_COLS: &str = "local_id, remote_id, remote_parent_id, name, is_folder, remote_size, remote_hash, remote_etag, remote_deleted, package, remote_modified, read_only, shared, perms, checked_out_by, remote_drive_id, remote_item_id, mount_id";
 const LOCAL_COLS: &str = "node_id, parent_node, name, is_folder, size, mtime_ns, hash, present, file_id, parked";
 const SYNCED_COLS: &str =
     "remote_id, node_id, parent_remote_id, name, is_folder, hash, etag, local_size, local_mtime_ns";
@@ -203,6 +209,9 @@ fn remote_row(r: &Row<'_>) -> rusqlite::Result<RemoteRow> {
         shared: r.get(12)?,
         perms,
         checked_out_by: r.get(14)?,
+        remote_drive_id: r.get(15)?,
+        remote_item_id: r.get(16)?,
+        mount_id: r.get(17)?,
     })
 }
 
@@ -398,6 +407,9 @@ impl Store {
                     shared: r.get(13)?,
                     perms,
                     checked_out_by: r.get(15)?,
+                    remote_drive_id: r.get(16)?,
+                    remote_item_id: r.get(17)?,
+                    mount_id: r.get(18)?,
                 },
             ))
         })?;
@@ -480,7 +492,9 @@ impl Store {
             .prepare_cached(
                 "INSERT INTO items (drive_id, remote_id, remote_parent_id, name, is_folder, remote_size,
                                     remote_etag, remote_ctag, remote_hash, remote_modified, package, shared,
-                                    checked_out_by, unique_id, perms, read_only, remote_deleted, dirty, remote_epoch)
+                                    checked_out_by, unique_id, perms, read_only,
+                                    remote_drive_id, remote_item_id,
+                                    remote_deleted, dirty, remote_epoch)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14,
                          COALESCE(
                              (SELECT perms & ~8 FROM items WHERE drive_id = ?1 AND remote_id = ?3 AND remote_deleted = 0),
@@ -490,6 +504,7 @@ impl Store {
                              WHEN ?5 != 0 THEN ((COALESCE((SELECT perms & ~8 FROM items WHERE drive_id = ?1 AND remote_id = ?3 AND remote_deleted = 0), ?15) & 1) = 0 OR (COALESCE((SELECT perms & ~8 FROM items WHERE drive_id = ?1 AND remote_id = ?3 AND remote_deleted = 0), ?15) & 16) != 0)
                              ELSE ((COALESCE((SELECT perms & ~8 FROM items WHERE drive_id = ?1 AND remote_id = ?3 AND remote_deleted = 0), ?15) & 2) = 0 OR (COALESCE((SELECT perms & ~8 FROM items WHERE drive_id = ?1 AND remote_id = ?3 AND remote_deleted = 0), ?15) & 24) != 0)
                          END,
+                         ?16, ?17,
                          0, 0,
                          (SELECT remote_epoch FROM drives WHERE drive_id = ?1))
                  ON CONFLICT (drive_id, remote_id) DO UPDATE SET
@@ -500,6 +515,8 @@ impl Store {
                     package = excluded.package, shared = excluded.shared,
                     checked_out_by = excluded.checked_out_by,
                     unique_id = COALESCE(excluded.unique_id, unique_id),
+                    remote_drive_id = COALESCE(excluded.remote_drive_id, remote_drive_id),
+                    remote_item_id = COALESCE(excluded.remote_item_id, remote_item_id),
                     remote_deleted = 0, dirty = 0, remote_epoch = excluded.remote_epoch",
             )?
             .execute(params![
@@ -517,7 +534,9 @@ impl Store {
                 it.shared,
                 it.checked_out_by,
                 unique_id,
-                default_perms
+                default_perms,
+                it.remote_drive_id,
+                it.remote_item_id
             ])?;
         Ok(())
     }
@@ -536,7 +555,9 @@ impl Store {
             conn.prepare_cached(
                 "INSERT INTO items (drive_id, remote_id, remote_parent_id, name, is_folder, remote_size,
                                     remote_etag, remote_ctag, remote_hash, remote_modified, package, shared,
-                                    checked_out_by, unique_id, perms, read_only, remote_deleted, dirty, change_seq, remote_epoch)
+                                    checked_out_by, unique_id, perms, read_only,
+                                    remote_drive_id, remote_item_id,
+                                    remote_deleted, dirty, change_seq, remote_epoch)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14,
                          COALESCE(
                              (SELECT perms & ~8 FROM items WHERE drive_id = ?1 AND remote_id = ?3 AND remote_deleted = 0),
@@ -546,6 +567,7 @@ impl Store {
                              WHEN ?5 != 0 THEN ((COALESCE((SELECT perms & ~8 FROM items WHERE drive_id = ?1 AND remote_id = ?3 AND remote_deleted = 0), ?16) & 1) = 0 OR (COALESCE((SELECT perms & ~8 FROM items WHERE drive_id = ?1 AND remote_id = ?3 AND remote_deleted = 0), ?16) & 16) != 0)
                              ELSE ((COALESCE((SELECT perms & ~8 FROM items WHERE drive_id = ?1 AND remote_id = ?3 AND remote_deleted = 0), ?16) & 2) = 0 OR (COALESCE((SELECT perms & ~8 FROM items WHERE drive_id = ?1 AND remote_id = ?3 AND remote_deleted = 0), ?16) & 24) != 0)
                          END,
+                         ?17, ?18,
                          0, 0, ?15,
                          (SELECT remote_epoch FROM drives WHERE drive_id = ?1))
                  ON CONFLICT (drive_id, remote_id) DO UPDATE SET
@@ -556,6 +578,8 @@ impl Store {
                     package = excluded.package, shared = excluded.shared,
                     checked_out_by = excluded.checked_out_by,
                     unique_id = COALESCE(excluded.unique_id, unique_id),
+                    remote_drive_id = COALESCE(excluded.remote_drive_id, remote_drive_id),
+                    remote_item_id = COALESCE(excluded.remote_item_id, remote_item_id),
                     remote_deleted = 0, dirty = 0, change_seq = excluded.change_seq,
                     remote_epoch = excluded.remote_epoch",
             )?
@@ -575,7 +599,9 @@ impl Store {
                 it.checked_out_by,
                 unique_id,
                 seq,
-                default_perms
+                default_perms,
+                it.remote_drive_id,
+                it.remote_item_id
             ])?;
             Ok(())
         })

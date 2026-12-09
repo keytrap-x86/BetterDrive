@@ -160,6 +160,15 @@ impl Drop for Engine {
     }
 }
 
+#[derive(Default)]
+struct DownloadCache {
+    id: String,
+    path: String,
+    size: u64,
+    etag: Option<String>,
+    remote_target: Option<(String, String)>,
+}
+
 struct Drive {
     provider: Mutex<Provider>,
     graph: GraphClient,
@@ -171,8 +180,8 @@ struct Drive {
     fixed: Option<String>,
     data_dir: PathBuf,
     on_event: Arc<dyn Fn(Event) + Send + Sync>,
-    /// The file whose content was last asked for: identifier, path, size, etag.
-    downloading: Mutex<(String, String, u64, Option<String>)>,
+    /// The file whose content was last asked for.
+    downloading: Mutex<DownloadCache>,
     /// The account's data folder, as the activity list names accounts.
     account: String,
 }
@@ -210,19 +219,31 @@ impl Drive {
         guard.check(op).map_err(|e| self.fail(e))
     }
 
-    /// Path, size, and eTag of a file being downloaded. Its pieces are asked one
-    /// by one: the answer is kept for the next piece.
-    fn file(&self, id: &str) -> (String, u64, Option<String>) {
+    /// Path, size, eTag, and optional cross-drive target of a file being downloaded.
+    /// Its pieces are asked one by one: the answer is kept for the next piece.
+    fn file(&self, id: &str) -> (String, u64, Option<String>, Option<(String, String)>) {
         let mut last = self.downloading.lock().unwrap_or_else(|p| p.into_inner());
-        if last.0 != id {
-            let (size, etag) = self
+        if last.id != id {
+            let (size, etag, remote_target) = self
                 .locked()
                 .ok()
                 .and_then(|p| p.store().remote_get(self.drive_id, id).ok().flatten())
-                .map_or((0, None), |row| (row.size, row.etag));
-            *last = (id.to_owned(), self.path_of(id), size, etag);
+                .map_or((0, None, None), |row| {
+                    (
+                        row.size,
+                        row.etag,
+                        row.remote_drive_id.zip(row.remote_item_id),
+                    )
+                });
+            *last = DownloadCache {
+                id: id.to_owned(),
+                path: self.path_of(id),
+                size,
+                etag,
+                remote_target,
+            };
         }
-        (last.1.clone(), last.2, last.3.clone())
+        (last.path.clone(), last.size, last.etag.clone(), last.remote_target.clone())
     }
 
     /// The path of an item in OneDrive, for the person to read.
@@ -284,12 +305,18 @@ impl Drive {
         };
         let replace_ctx = match &op {
             Op::Replace { id, src, base } => {
-                let old_size = self
+                let row = self
                     .locked()
                     .ok()
-                    .and_then(|p| p.store().remote_get(self.drive_id, id).ok().flatten())
-                    .map(|r| r.size);
-                Some((id.clone(), src.clone(), base.clone(), old_size))
+                    .and_then(|p| p.store().remote_get(self.drive_id, id).ok().flatten());
+                let old_size = row.as_ref().map(|r| r.size);
+                let cross = row.as_ref().and_then(|r| {
+                    r.remote_drive_id
+                        .clone()
+                        .zip(r.remote_item_id.clone())
+                        .map(|(rd, ri)| (rd, ri, r.mount_id, r.parent_id.clone()))
+                });
+                Some((id.clone(), src.clone(), base.clone(), old_size, cross))
             }
             _ => None,
         };
@@ -302,18 +329,49 @@ impl Drive {
         // `412 Precondition Failed` (`WriteError::Changed`), re-check the live server item:
         // only retry once with the fresh `eTag` if the server's content hash (or 0-byte size)
         // is still unchanged, so genuine concurrent edits are never overwritten.
-        if let (Err(WriteError::Changed), Some((id, src, base, old_size))) = (&run_result, replace_ctx) {
-            let mut graph = self.graph.clone();
-            if let Ok(latest) = self.runtime.block_on(graph.get_item(&id)) {
+        if let (Err(WriteError::Changed), Some((id, src, base, old_size, cross))) = (&run_result, replace_ctx) {
+            let mut graph = match &cross {
+                Some((rd, _, _, _)) => self.graph.clone().for_drive(rd.clone()),
+                None => self.graph.clone(),
+            };
+            let target_id = cross.as_ref().map_or(id.as_str(), |(_, ri, _, _)| ri.as_str());
+            if let Ok(latest) = self.runtime.block_on(graph.get_item(target_id)) {
                 let content_unchanged = (old_size == Some(0) && latest.size == 0)
                     || (base.is_some() && latest.quick_xor_hash.as_deref() == base.as_deref());
                 if content_unchanged {
                     if let Some(fresh_etag) = latest.etag.as_deref().filter(|e| !e.is_empty()) {
-                        if let Ok(item) = self
+                        if let Ok(mut item) = self
                             .runtime
-                            .block_on(graph.upload_replace(&id, fresh_etag, &src))
+                            .block_on(graph.upload_replace(target_id, fresh_etag, &src))
                         {
-                            run_result = Ok(bd_ffi::write::Done::Wrote(item));
+                            run_result = Ok(match cross {
+                                Some((rd, _, Some(mid), local_parent)) => {
+                                    let raw_id = item.id.clone();
+                                    item.id = bd_store::mount_item_id(mid, &raw_id);
+                                    if let Some(ref lp) = local_parent {
+                                        item.parent_id = Some(lp.clone());
+                                    }
+                                    item.remote_drive_id = Some(rd.clone());
+                                    item.remote_item_id = Some(raw_id);
+                                    bd_ffi::write::Done::WroteInMount {
+                                        item,
+                                        mount_id: mid,
+                                        target_drive_id: rd,
+                                        local_parent_id: local_parent.unwrap_or_default(),
+                                    }
+                                }
+                                Some((rd, _, None, local_parent)) => {
+                                    let raw_id = item.id.clone();
+                                    item.id = id.clone();
+                                    if let Some(lp) = local_parent {
+                                        item.parent_id = Some(lp);
+                                    }
+                                    item.remote_drive_id = Some(rd);
+                                    item.remote_item_id = Some(raw_id);
+                                    bd_ffi::write::Done::Wrote(item)
+                                }
+                                None => bd_ffi::write::Done::Wrote(item),
+                            });
                         }
                     }
                 }
@@ -325,6 +383,15 @@ impl Drive {
                 if matches!(e, WriteError::AccessDenied(_)) {
                     if let (Some((target, bit)), Ok(provider)) = (reactive_perm_target, self.locked()) {
                         let _ = provider.store().remote_clear_perm_bit(self.drive_id, &target, bit);
+                        if let Ok(Some(row)) = provider.store().remote_get(self.drive_id, &target) {
+                            if let Some(mid) = row.mount_id {
+                                let _ = provider.store().mark_mount_read_only(self.drive_id, mid);
+                            } else if let Ok(Some(m)) =
+                                provider.store().get_mount_by_anchor(self.drive_id, &target)
+                            {
+                                let _ = provider.store().mark_mount_read_only(self.drive_id, m.mount_id);
+                            }
+                        }
                     }
                 } else if matches!(e, WriteError::Locked(_)) {
                     if let (Some(target), Ok(provider)) = (lock_target, self.locked()) {
@@ -405,16 +472,20 @@ impl Source for Drive {
 
     fn read(&self, file_id: &str, offset: u64, len: u64) -> Result<Vec<u8>, String> {
         // Called from one of Windows' threads, never from the runtime's.
-        let (what, size, etag) = self.file(file_id);
+        let (what, size, etag, remote_target) = self.file(file_id);
+        let (graph, target_id) = match &remote_target {
+            Some((rd, ri)) => (self.graph.clone().for_drive(rd.clone()), ri.as_str()),
+            None => (self.graph.clone(), file_id),
+        };
         let first = self
             .runtime
-            .block_on(self.graph.download_range_matching(file_id, offset, len, etag.as_deref()));
+            .block_on(graph.download_range_matching(target_id, offset, len, etag.as_deref()));
         // If SharePoint bumped the eTag right after creation or an Office AutoSave
         // before our next delta poll, a fresh read starting at offset 0 can safely
         // retry without the stale `If-Match` (cross-version splicing only applies at offset > 0).
         let result = match first {
             Err(bd_graph::GraphError::PreconditionFailed) if offset == 0 => {
-                self.runtime.block_on(self.graph.download_range(file_id, offset, len))
+                self.runtime.block_on(graph.download_range(target_id, offset, len))
             }
             other => other,
         };
@@ -861,6 +932,11 @@ async fn serve(
                 match observe_remote(&mut delta, updates, drive_id, |_| {}).await {
                     Ok(scan) => {
                         refresh |= scan.upserted + scan.deleted > 0;
+                        if let Ok(mount_scan) =
+                            bd_sync::observe_mounts(&mut delta, updates, drive_id, |_| {}).await
+                        {
+                            refresh |= mount_scan.upserted + mount_scan.deleted > 0;
+                        }
                         if bd_ffi::library::load(&config.data_dir).is_some() {
                             if let Ok(changed) = bd_ffi::library::sync_permissions(
                                 &config.data_dir,

@@ -46,6 +46,10 @@ pub struct Item {
     pub perms: ItemPermissions,
     /// True when Graph reports a `shared` facet on this item or folder.
     pub shared: bool,
+    /// Target drive ID for cross-drive shortcuts and mounted shared items.
+    pub remote_drive_id: Option<String>,
+    /// Target item ID in `remote_drive_id` for cross-drive shortcuts and mounted shared items.
+    pub remote_item_id: Option<String>,
 }
 
 /// One page of a folder's children.
@@ -140,9 +144,18 @@ impl Provider {
             });
         }
         self.sync_package_cache()?;
-        // If the parent itself is a OneNote package (or inside one), none of its children are shown.
+        // If the parent itself is a OneNote package (or inside one) or an inaccessible shared mount,
+        // none of its children are shown.
         if let Some(parent) = self.store.remote_get(self.drive, parent_id)? {
             if self.hidden(&parent)? {
+                return Ok(Page {
+                    items: Vec::new(),
+                    next: None,
+                });
+            }
+        }
+        if let Some(mount) = self.store.get_mount_by_anchor(self.drive, parent_id)? {
+            if mount.inaccessible {
                 return Ok(Page {
                     items: Vec::new(),
                     next: None,
@@ -218,6 +231,11 @@ impl Provider {
         if r.package {
             return Ok(true);
         }
+        if let Some(mid) = r.mount_id {
+            if self.store.is_mount_inaccessible(mid)? {
+                return Ok(true);
+            }
+        }
         let mut chain = Vec::new();
         let mut cur = r.parent_id.clone();
         let mut found = false;
@@ -270,6 +288,8 @@ fn to_item(r: RemoteRow) -> Item {
         read_only: r.read_only || r.perms.is_read_only(r.is_folder),
         perms: r.perms,
         shared: r.shared,
+        remote_drive_id: r.remote_drive_id,
+        remote_item_id: r.remote_item_id,
     }
 }
 
@@ -292,6 +312,8 @@ mod tests {
             package,
             shared: false,
             checked_out_by: None,
+            remote_drive_id: None,
+            remote_item_id: None,
         })
     }
 
@@ -376,5 +398,62 @@ mod tests {
         assert!(!rest.more);
         assert_eq!(rest.anchor, p.anchor().unwrap());
         assert!(p.changes_since(rest.anchor, 2).unwrap().updated.is_empty());
+    }
+
+    #[test]
+    fn cross_drive_mount_children_changes_and_inaccessible_hiding() {
+        let mut shortcut = match item("SC1", Some("R"), "Team Folder", true, false) {
+            RemoteChange::Upsert(it) => it,
+            _ => unreachable!(),
+        };
+        shortcut.remote_drive_id = Some("DRV_OWNER".into());
+        shortcut.remote_item_id = Some("REMOTE_ROOT".into());
+        shortcut.shared = true;
+
+        let (_dir, mut p) = provider(&[
+            item("R", None, "root", true, false),
+            RemoteChange::Upsert(shortcut),
+        ]);
+        let drive = p.drive;
+        let anchor_before = p.anchor().unwrap();
+
+        let mount = p.store.get_mount_by_anchor(drive, "SC1").unwrap().unwrap();
+        let mut child = match item(
+            &bd_store::mount_item_id(mount.mount_id, "F1"),
+            Some("SC1"),
+            "Budget.xlsx",
+            false,
+            false,
+        ) {
+            RemoteChange::Upsert(it) => it,
+            _ => unreachable!(),
+        };
+        child.shared = true;
+        child.remote_drive_id = Some("DRV_OWNER".into());
+        child.remote_item_id = Some("F1".into());
+        p.store
+            .apply_mount_delta_page(
+                drive,
+                mount.mount_id,
+                &[RemoteChange::Upsert(child)],
+                None,
+                Some("d-mount-1"),
+            )
+            .unwrap();
+
+        let children = p.children("SC1", None, 100).unwrap().items;
+        assert_eq!(names(&children), vec!["Budget.xlsx"]);
+        assert_eq!(children[0].remote_drive_id.as_deref(), Some("DRV_OWNER"));
+        assert_eq!(children[0].remote_item_id.as_deref(), Some("F1"));
+
+        let diff = p.changes_since(anchor_before, 100).unwrap();
+        assert_eq!(names(&diff.updated), vec!["Budget.xlsx"]);
+
+        // Marking the mount inaccessible hides its items from browsing and item lookup.
+        p.store
+            .mark_mount_inaccessible(mount.mount_id, "403 Forbidden")
+            .unwrap();
+        assert!(p.children("SC1", None, 100).unwrap().items.is_empty());
+        assert!(p.item(&children[0].id).unwrap().is_none());
     }
 }
