@@ -1,6 +1,7 @@
 //! The Graph client against a local fake HTTP server: checks the requests
 //! sent (paths, headers, chunks) and how responses are mapped.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -107,7 +108,10 @@ async fn download_follows_the_redirect_and_writes_the_file() {
         .await;
     let dir = tempfile::tempdir().unwrap();
     let dest = dir.path().join("f.bin");
-    client(&server).download("A!1", &dest).await.unwrap();
+    client(&server)
+        .download("A!1", &dest, &DownloadExpectation::default())
+        .await
+        .unwrap();
     assert_eq!(std::fs::read(&dest).unwrap(), vec![7u8; 300_000]);
 }
 
@@ -136,11 +140,15 @@ async fn download_handles_empty_file_and_multi_mib_payload() {
     let mut c = client(&server);
 
     let empty_dest = dir.path().join("empty.bin");
-    c.download("EMPTY", &empty_dest).await.unwrap();
+    c.download("EMPTY", &empty_dest, &DownloadExpectation::default())
+        .await
+        .unwrap();
     assert_eq!(std::fs::read(&empty_dest).unwrap(), Vec::<u8>::new());
 
     let large_dest = dir.path().join("large.bin");
-    c.download("LARGE", &large_dest).await.unwrap();
+    c.download("LARGE", &large_dest, &DownloadExpectation::default())
+        .await
+        .unwrap();
     assert_eq!(std::fs::read(&large_dest).unwrap(), large_payload);
 }
 
@@ -196,7 +204,9 @@ async fn download_removes_partial_file_before_retrying_interrupted_stream() {
     });
 
     let mut c = GraphClient::with_base(Arc::new(StaticToken("jeton".into())), &format!("http://{addr}")).unwrap();
-    c.download("RETRY1", &dest).await.unwrap();
+    c.download("RETRY1", &dest, &DownloadExpectation::default())
+        .await
+        .unwrap();
     server_task.await.unwrap();
 
     assert_eq!(attempts.load(Ordering::SeqCst), 2);
@@ -500,7 +510,12 @@ impl Respond for RangeResponder {
         };
         let end_exclusive = (end + 1).min(self.data.len());
         let slice = self.data.get(start..end_exclusive).unwrap_or_default().to_vec();
-        let mut resp = ResponseTemplate::new(206).set_body_bytes(slice);
+        let mut resp = ResponseTemplate::new(206)
+            .insert_header(
+                "Content-Range",
+                format!("bytes {start}-{}/{}", end_exclusive.saturating_sub(1), self.data.len()),
+            )
+            .set_body_bytes(slice);
         if !self.delay.is_zero() {
             resp = resp.set_delay(self.delay);
         }

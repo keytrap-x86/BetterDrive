@@ -1523,47 +1523,6 @@ async fn pre_stranded_folder_recovers_automatically_on_next_sync() {
     );
 }
 
-#[allow(dead_code)]
-fn describe(t: &Tree) -> Vec<String> {
-    t.iter()
-        .map(|(k, v)| match v {
-            None => format!("{k}/"),
-            Some(c) => format!(
-                "{k}={}",
-                String::from_utf8_lossy(c).chars().take(22).collect::<String>()
-            ),
-        })
-        .collect()
-}
-
-/// A measurement, not a regression test: `cargo test --release -p bd-sync --test engine big_flat -- --ignored --nocapture`.
-#[ignore]
-#[tokio::test]
-async fn big_flat_folder_preview_timing() {
-    let n: usize = std::env::var("BD_FLAT")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(20_000);
-    let mut h = Harness::new();
-    let photos = h.remote().put_folder(ROOT, "Pellicule").unwrap();
-    std::fs::create_dir(h.root.join("Pellicule")).unwrap();
-    for i in 0..n {
-        let name = format!("IMG_{i:06}.jpg");
-        h.remote().put_file(&photos, &name, b"x").unwrap();
-        std::fs::write(h.root.join("Pellicule").join(&name), b"x").unwrap();
-    }
-    let t = std::time::Instant::now();
-    let plan = h.engine.preview().await.unwrap();
-    eprintln!(
-        "preview of {n} files in a single folder: {:.2} s",
-        t.elapsed().as_secs_f64()
-    );
-    assert_eq!(plan.count(bd_sync::Kind::Compare), n as u64);
-    let t = std::time::Instant::now();
-    h.sync().await;
-    eprintln!("synchro (adoption) : {:.2} s", t.elapsed().as_secs_f64());
-}
-
 type UploadHook = Box<dyn FnOnce(&Path) + Send>;
 
 /// Wrapper around `MemoryDrive` that can inject concurrent local edits during
@@ -1585,8 +1544,13 @@ impl bd_graph::DeltaSource for FaultyUploadDrive {
 
 #[async_trait::async_trait]
 impl bd_graph::RemoteDrive for FaultyUploadDrive {
-    async fn download(&mut self, id: &str, dest: &Path) -> bd_graph::Result<()> {
-        self.inner.download(id, dest).await
+    async fn download(
+        &mut self,
+        id: &str,
+        dest: &Path,
+        expected: &bd_graph::DownloadExpectation,
+    ) -> bd_graph::Result<bd_graph::DownloadReceipt> {
+        self.inner.download(id, dest, expected).await
     }
 
     async fn upload_new(&mut self, parent_id: &str, name: &str, src: &Path) -> bd_graph::Result<bd_model::RemoteItem> {
@@ -1631,8 +1595,9 @@ impl bd_graph::RemoteDrive for FaultyUploadDrive {
         id: &str,
         new_parent_id: &str,
         new_name: &str,
+        if_match: Option<&str>,
     ) -> bd_graph::Result<bd_model::RemoteItem> {
-        self.inner.move_item(id, new_parent_id, new_name).await
+        self.inner.move_item(id, new_parent_id, new_name, if_match).await
     }
 
     async fn delete(&mut self, id: &str, if_match: Option<&str>) -> bd_graph::Result<()> {
@@ -1641,6 +1606,10 @@ impl bd_graph::RemoteDrive for FaultyUploadDrive {
 
     async fn has_children(&mut self, id: &str) -> bd_graph::Result<bool> {
         self.inner.has_children(id).await
+    }
+
+    async fn get_item(&mut self, id: &str) -> bd_graph::Result<bd_model::RemoteItem> {
+        self.inner.get_item(id).await
     }
 }
 
@@ -1749,47 +1718,6 @@ async fn local_file_changed_during_upload_defers_and_uploads_next_pass() {
     );
 }
 
-#[allow(dead_code)]
-fn describe(t: &Tree) -> Vec<String> {
-    t.iter()
-        .map(|(k, v)| match v {
-            None => format!("{k}/"),
-            Some(c) => format!(
-                "{k}={}",
-                String::from_utf8_lossy(c).chars().take(22).collect::<String>()
-            ),
-        })
-        .collect()
-}
-
-/// A measurement, not a regression test: `cargo test --release -p bd-sync --test engine big_flat -- --ignored --nocapture`.
-#[ignore]
-#[tokio::test]
-async fn big_flat_folder_preview_timing() {
-    let n: usize = std::env::var("BD_FLAT")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(20_000);
-    let mut h = Harness::new();
-    let photos = h.remote().put_folder(ROOT, "Pellicule").unwrap();
-    std::fs::create_dir(h.root.join("Pellicule")).unwrap();
-    for i in 0..n {
-        let name = format!("IMG_{i:06}.jpg");
-        h.remote().put_file(&photos, &name, b"x").unwrap();
-        std::fs::write(h.root.join("Pellicule").join(&name), b"x").unwrap();
-    }
-    let t = std::time::Instant::now();
-    let plan = h.engine.preview().await.unwrap();
-    eprintln!(
-        "preview of {n} files in a single folder: {:.2} s",
-        t.elapsed().as_secs_f64()
-    );
-    assert_eq!(plan.count(bd_sync::Kind::Compare), n as u64);
-    let t = std::time::Instant::now();
-    h.sync().await;
-    eprintln!("synchro (adoption) : {:.2} s", t.elapsed().as_secs_f64());
-}
-
 enum DownloadFault {
     None,
     IntegrityMismatch,
@@ -1869,8 +1797,9 @@ impl bd_graph::RemoteDrive for FaultyDrive {
         id: &str,
         new_parent_id: &str,
         new_name: &str,
+        if_match: Option<&str>,
     ) -> bd_graph::Result<bd_model::RemoteItem> {
-        self.inner.move_item(id, new_parent_id, new_name).await
+        self.inner.move_item(id, new_parent_id, new_name, if_match).await
     }
 
     async fn delete(&mut self, id: &str, if_match: Option<&str>) -> bd_graph::Result<()> {
@@ -1879,6 +1808,10 @@ impl bd_graph::RemoteDrive for FaultyDrive {
 
     async fn has_children(&mut self, id: &str) -> bd_graph::Result<bool> {
         self.inner.has_children(id).await
+    }
+
+    async fn get_item(&mut self, id: &str) -> bd_graph::Result<bd_model::RemoteItem> {
+        self.inner.get_item(id).await
     }
 }
 

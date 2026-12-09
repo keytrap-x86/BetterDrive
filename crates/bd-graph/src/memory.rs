@@ -216,14 +216,6 @@ impl MemoryDrive {
         Ok(())
     }
 
-    /// Simulates a metadata-only eTag bump (such as SharePoint property indexing)
-    /// without changing the item's content bytes.
-    pub fn bump_etag(&mut self, id: &str) -> Result<()> {
-        self.live(id)?;
-        self.bump(id);
-        Ok(())
-    }
-
     pub fn remove(&mut self, id: &str) -> Result<()> {
         if id == ROOT_ID {
             return Err(GraphError::Status {

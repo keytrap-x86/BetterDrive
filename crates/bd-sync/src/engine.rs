@@ -1695,11 +1695,14 @@ impl<R: RemoteDrive> Engine<R> {
     }
 
     /// `Some(true)` if the local content differs from the last synced state,
-    /// `Some(false)` if unchanged, or `None` if the file disappeared from disk
-    /// since the scan.
+    /// `Some(false)` if unchanged, or `None` if the file disappeared or changed
+    /// on disk since the scan.
     fn local_changed(&mut self, l: &LocalRow, s: &mut SyncedRow) -> Result<Option<bool>> {
         if l.is_folder {
             return Ok(Some(false));
+        }
+        if !self.unchanged_on_disk(l)? {
+            return Ok(None);
         }
         let Some(hash) = self.local_hash(l)? else {
             return Ok(None);

@@ -927,8 +927,13 @@ mod tests {
 
         #[async_trait]
         impl RemoteDrive for FaultyDrive {
-            async fn download(&mut self, id: &str, dest: &Path) -> bd_graph::Result<()> {
-                self.inner.download(id, dest).await
+            async fn download(
+                &mut self,
+                id: &str,
+                dest: &Path,
+                expected: &bd_graph::DownloadExpectation,
+            ) -> bd_graph::Result<bd_graph::DownloadReceipt> {
+                self.inner.download(id, dest, expected).await
             }
             async fn upload_new(&mut self, parent_id: &str, name: &str, src: &Path) -> bd_graph::Result<RemoteItem> {
                 self.inner.upload_new(parent_id, name, src).await
@@ -943,8 +948,14 @@ mod tests {
             async fn create_folder(&mut self, parent_id: &str, name: &str) -> bd_graph::Result<RemoteItem> {
                 self.inner.create_folder(parent_id, name).await
             }
-            async fn move_item(&mut self, id: &str, new_parent_id: &str, new_name: &str) -> bd_graph::Result<RemoteItem> {
-                self.inner.move_item(id, new_parent_id, new_name).await
+            async fn move_item(
+                &mut self,
+                id: &str,
+                new_parent_id: &str,
+                new_name: &str,
+                if_match: Option<&str>,
+            ) -> bd_graph::Result<RemoteItem> {
+                self.inner.move_item(id, new_parent_id, new_name, if_match).await
             }
             async fn delete(&mut self, id: &str, if_match: Option<&str>) -> bd_graph::Result<()> {
                 self.inner.delete(id, if_match).await
