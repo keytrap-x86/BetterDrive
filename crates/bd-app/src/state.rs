@@ -3305,6 +3305,12 @@ impl AppState {
         .detach();
     }
 
+    /// Number of active OneDrive migration warnings (running/autostarting OneDrive
+    /// and/or Windows profile folders still redirected into the old OneDrive folder).
+    pub fn onedrive_warning_count(&self) -> usize {
+        onedrive_warning_count(self.onedrive.as_ref(), self.supports_profile_migration)
+    }
+
     /// Re-reads the live OneDrive and migrated profile-folder state off the UI thread.
     /// Concurrent calls are deduplicated so rapid Settings / Diagnostics clicks never
     /// launch overlapping probes.
@@ -3317,11 +3323,12 @@ impl AppState {
         };
         let host = self.host.clone();
         cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
-            let (found, stopped, migrated) = cx
+            let (found, stopped, takeover, migrated) = cx
                 .background_spawn(async move {
                     (
                         host.find_onedrive_status(),
                         host.onedrive_stopped(),
+                        host.takeover_active(),
                         host.migrated_folders(),
                     )
                 })
@@ -3330,9 +3337,14 @@ impl AppState {
                 if !this.onedrive_refresh.finish(token) {
                     return;
                 }
-                if this.onedrive != found || this.onedrive_stopped != stopped || this.migrated_folders != migrated {
+                if this.onedrive != found
+                    || this.onedrive_stopped != stopped
+                    || this.takeover_active != takeover
+                    || this.migrated_folders != migrated
+                {
                     this.onedrive = found;
                     this.onedrive_stopped = stopped;
+                    this.takeover_active = takeover;
                     this.migrated_folders = migrated;
                     cx.notify();
                 }
@@ -4061,6 +4073,43 @@ fn apply_setup_folder(
     }
 }
 
+/// Counts active OneDrive migration warnings:
+/// - +1 when official OneDrive is running or configured to start automatically
+/// - +1 when Windows profile folders (Desktop, Documents, …) still point to OneDrive
+pub fn onedrive_warning_count(onedrive: Option<&OneDriveFound>, supports_profile_migration: bool) -> usize {
+    let Some(found) = onedrive else {
+        return 0;
+    };
+    let mut count = 0;
+    if found.running || found.autostart {
+        count += 1;
+    }
+    if supports_profile_migration && !found.redirected.is_empty() {
+        count += 1;
+    }
+    count
+}
+
+/// Whether the Overview OneDrive migration warning card should be shown.
+/// Hidden when dismissed for the current session or when no warnings are active.
+pub fn show_overview_onedrive_card(
+    onedrive: Option<&OneDriveFound>,
+    supports_profile_migration: bool,
+    dismissed: bool,
+) -> bool {
+    !dismissed && onedrive_warning_count(onedrive, supports_profile_migration) > 0
+}
+
+/// Whether the dedicated Settings "OneDrive migration" section should be shown.
+pub fn show_settings_onedrive_section(
+    onedrive: Option<&OneDriveFound>,
+    takeover_active: bool,
+    supports_profile_migration: bool,
+    migrated_folders: &[String],
+) -> bool {
+    onedrive.is_some() || takeover_active || (supports_profile_migration && !migrated_folders.is_empty())
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::{Path, PathBuf};
@@ -4071,9 +4120,10 @@ mod tests {
 
     use super::{
         apply_setup_folder, clean_reason_detail, format_migration_outcome, format_profile_folders, normalize_web_url,
-        profile_folder_label, resolve_local_path, select_matching_takeover_drive, should_stop_onedrive, Account,
-        AppState, DiskUsage, DownloadCheck, DownloadEstimate, FolderList, HostTakeoverSnapshot, MigrationOutcome,
-        SetupChoices, SetupOutcome, Status,
+        onedrive_warning_count, profile_folder_label, resolve_local_path, select_matching_takeover_drive,
+        should_stop_onedrive, show_overview_onedrive_card, show_settings_onedrive_section, Account, AppState,
+        DiskUsage, DownloadCheck, DownloadEstimate, FolderList, HostTakeoverSnapshot, MigrationOutcome, SetupChoices,
+        SetupOutcome, Status,
     };
     use crate::host::{
         DetectedDrive, DetectedDriveKind, FolderConfigSnapshot, Host, MigrationReport, OneDriveFound,
@@ -5113,5 +5163,74 @@ mod tests {
         assert!(host.find_onedrive_status().is_some());
         assert_eq!(host.status_calls.load(Ordering::SeqCst), 1);
         assert_eq!(host.full_calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn onedrive_warning_count_tracks_active_app_and_redirected_folders() {
+        assert_eq!(onedrive_warning_count(None, true), 0);
+
+        let idle = OneDriveFound::default();
+        assert_eq!(onedrive_warning_count(Some(&idle), true), 0);
+
+        let running_only = OneDriveFound {
+            running: true,
+            ..Default::default()
+        };
+        assert_eq!(onedrive_warning_count(Some(&running_only), true), 1);
+
+        let autostart_only = OneDriveFound {
+            autostart: true,
+            ..Default::default()
+        };
+        assert_eq!(onedrive_warning_count(Some(&autostart_only), false), 1);
+
+        let redirected_only = OneDriveFound {
+            redirected: vec!["Desktop".into(), "Documents".into()],
+            ..Default::default()
+        };
+        assert_eq!(onedrive_warning_count(Some(&redirected_only), true), 1);
+        assert_eq!(onedrive_warning_count(Some(&redirected_only), false), 0);
+
+        let both = OneDriveFound {
+            running: true,
+            autostart: true,
+            redirected: vec!["Desktop".into()],
+            ..Default::default()
+        };
+        assert_eq!(onedrive_warning_count(Some(&both), true), 2);
+        assert_eq!(onedrive_warning_count(Some(&both), false), 1);
+    }
+
+    #[test]
+    fn overview_onedrive_card_respects_warnings_and_session_dismissal() {
+        let settled = OneDriveFound::default();
+        assert!(!show_overview_onedrive_card(None, true, false));
+        assert!(!show_overview_onedrive_card(Some(&settled), true, false));
+
+        let active = OneDriveFound {
+            running: true,
+            redirected: vec!["Documents".into()],
+            ..Default::default()
+        };
+        assert!(show_overview_onedrive_card(Some(&active), true, false));
+        // Dismissing hides the Overview card without affecting the warning count or Settings section.
+        assert!(!show_overview_onedrive_card(Some(&active), true, true));
+        assert_eq!(onedrive_warning_count(Some(&active), true), 2);
+        assert!(show_settings_onedrive_section(Some(&active), false, true, &[]));
+    }
+
+    #[test]
+    fn settings_onedrive_section_visibility_covers_install_takeover_and_migrated() {
+        assert!(!show_settings_onedrive_section(None, false, true, &[]));
+        assert!(show_settings_onedrive_section(
+            Some(&OneDriveFound::default()),
+            false,
+            false,
+            &[]
+        ));
+        assert!(show_settings_onedrive_section(None, true, false, &[]));
+        let migrated = vec!["Desktop".to_string()];
+        assert!(show_settings_onedrive_section(None, false, true, &migrated));
+        assert!(!show_settings_onedrive_section(None, false, false, &migrated));
     }
 }
