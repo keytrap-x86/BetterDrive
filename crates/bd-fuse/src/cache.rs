@@ -527,6 +527,64 @@ impl Cache {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct MockSource {
+        data: Vec<u8>,
+        reads: Mutex<Vec<(u64, u64)>>,
+    }
+
+    impl MockSource {
+        fn new(data: Vec<u8>) -> Self {
+            Self {
+                data,
+                reads: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn take_reads(&self) -> Vec<(u64, u64)> {
+            std::mem::take(&mut *self.reads.lock().unwrap())
+        }
+    }
+
+    impl Source for MockSource {
+        fn children(&self, _folder_id: &str) -> Result<Vec<Entry>, String> {
+            Ok(Vec::new())
+        }
+
+        fn read(&self, _file_id: &str, offset: u64, len: u64) -> Result<Vec<u8>, String> {
+            self.reads.lock().unwrap().push((offset, len));
+            let end = (offset + len).min(self.data.len() as u64);
+            Ok(self.data[offset as usize..end as usize].to_vec())
+        }
+    }
+
+    fn temp_cache_dir(label: &str) -> PathBuf {
+        static NEXT: AtomicUsize = AtomicUsize::new(1);
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("bd-fuse-cache-{label}-{}-{n}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
+    fn entry(id: &str, size: u64, version: &str) -> Entry {
+        Entry {
+            id: id.into(),
+            name: "file.bin".into(),
+            is_folder: false,
+            size,
+            modified: None,
+            version: version.into(),
+            hash: None,
+            shared: false,
+            read_only: false,
+            locked: false,
+            writable: Some(true),
+            can_add: true,
+            can_edit: true,
+            can_delete: true,
+        }
+    }
 
     struct StaticSource(Vec<u8>);
 
@@ -561,6 +619,47 @@ mod tests {
     }
 
     #[test]
+    fn sparse_read_fetches_only_needed_chunk_and_persists_meta_across_reopen() {
+        let dir = temp_cache_dir("sparse");
+        let total = 2 * CHUNK as usize + 512;
+        let payload: Vec<u8> = (0..total).map(|i| (i % 251) as u8).collect();
+        let source = MockSource::new(payload.clone());
+        let e = entry("item-1", total as u64, "v1");
+
+        {
+            let cache = Cache::open(&dir).unwrap();
+            let content = cache.get(&e).unwrap();
+            let mut guard = content.lock().unwrap();
+            guard.opens += 1;
+            assert!(!guard.is_complete());
+
+            // Read only inside chunk 2: chunks 0 and 1 must NOT be fetched.
+            let got = guard.read(&source, 2 * CHUNK + 10, 64).unwrap();
+            assert_eq!(got, payload[2 * CHUNK as usize + 10..][..64]);
+            assert_eq!(source.take_reads(), vec![(2 * CHUNK, 512)]);
+            assert!(!guard.is_complete());
+            drop(guard);
+            cache.closed(&e.id);
+        }
+
+        // Reopen cache: chunk 2 bitmap is restored from `.meta` so reading it does 0 fetches.
+        let cache = Cache::open(&dir).unwrap();
+        let content = cache.get(&e).unwrap();
+        let mut guard = content.lock().unwrap();
+        let got_again = guard.read(&source, 2 * CHUNK + 10, 64).unwrap();
+        assert_eq!(got_again, payload[2 * CHUNK as usize + 10..][..64]);
+        assert!(source.take_reads().is_empty());
+
+        // Hydrate fetches only the missing chunks (0 and 1).
+        guard.hydrate(&source).unwrap();
+        assert!(guard.is_complete());
+        assert_eq!(source.take_reads(), vec![(0, CHUNK), (CHUNK, CHUNK)]);
+        drop(guard);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn hydrate_verifies_quick_xor_hash_and_rejects_corrupted_bytes() {
         let dir = std::env::temp_dir().join(format!("bd-fuse-hash-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -585,6 +684,117 @@ mod tests {
         assert_eq!(guard.hydrate(&StaticSource(good_data.clone())), Ok(()));
         assert!(guard.is_complete());
         drop(guard);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn version_change_resets_idle_file_and_marks_open_file_stale() {
+        let dir = temp_cache_dir("version");
+        let source = MockSource::new(vec![b'A'; 2 * CHUNK as usize]);
+        let cache = Cache::open(&dir).unwrap();
+        let v1 = entry("item-v", 2 * CHUNK, "v1");
+        let v2 = entry("item-v", 2 * CHUNK, "v2");
+
+        // Open file + version change => stale, unfetched chunk returns ESTALE.
+        let content = cache.get(&v1).unwrap();
+        {
+            let mut guard = content.lock().unwrap();
+            guard.opens = 1;
+            let _ = guard.read(&source, 0, 16).unwrap();
+        }
+        let _ = cache.get(&v2).unwrap();
+        {
+            let mut guard = content.lock().unwrap();
+            assert!(guard.stale);
+            assert_eq!(guard.read(&source, CHUNK, 16), Err(libc::ESTALE));
+        }
+
+        // Closing evicts idle handle; next get with v2 resets cleanly.
+        cache.closed(&v1.id);
+        let fresh = cache.get(&v2).unwrap();
+        let guard = fresh.lock().unwrap();
+        assert!(!guard.stale);
+        assert_eq!(guard.version, "v2");
+        drop(guard);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dirty_write_truncate_rebase_sent_recovery_and_set_aside() {
+        let dir = temp_cache_dir("dirty");
+        let source = MockSource::new(b"hello world".to_vec());
+        let e = entry("item-d", 11, "v1");
+        let how = Dirty {
+            base: "v1".into(),
+            parent_id: "root".into(),
+            name: "file.txt".into(),
+        };
+
+        {
+            let cache = Cache::open(&dir).unwrap();
+            let content = cache.get(&e).unwrap();
+            let mut guard = content.lock().unwrap();
+            guard.write(&source, 6, b"rust!", &how).unwrap();
+            assert!(guard.dirty.is_some());
+            assert_eq!(guard.read(&source, 0, 11).unwrap(), b"hello rust!");
+            drop(guard);
+            assert!(cache.modified(&e.id).is_some());
+            assert_eq!(cache.dirty().len(), 1);
+            // Closing a dirty file must NOT evict it from `live`.
+            cache.evict_if_idle(&e.id);
+            assert_eq!(cache.dirty().len(), 1);
+        }
+
+        // Reopen cache: dirty modification is recovered from `.dirty` note.
+        let cache = Cache::open(&dir).unwrap();
+        assert_eq!(cache.dirty().len(), 1);
+        let recovered = cache.get(&e).unwrap();
+        {
+            let mut guard = recovered.lock().unwrap();
+            assert_eq!(guard.dirty.as_ref(), Some(&how));
+            assert_eq!(guard.read(&source, 0, 11).unwrap(), b"hello rust!");
+
+            // Rebase updates version and dirty.base without clearing dirty state.
+            let v2 = entry("item-d", 11, "v2");
+            guard.rebased(&v2);
+            assert_eq!(guard.version, "v2");
+            assert_eq!(guard.dirty.as_ref().unwrap().base, "v2");
+
+            // Truncate to 5 bytes updates size.
+            guard.truncate(&source, 5, &how).unwrap();
+            assert_eq!(guard.size, 5);
+            assert_eq!(guard.read(&source, 0, 10).unwrap(), b"hello");
+
+            // Mark sent clears dirty and persists `.meta`.
+            let v3 = entry("item-d", 5, "v3");
+            guard.sent(&v3);
+            assert!(guard.dirty.is_none());
+            assert_eq!(guard.version, "v3");
+        }
+        assert!(cache.modified(&e.id).is_none());
+        assert!(cache.dirty().is_empty());
+
+        // `take` adopts an external file and `set_aside` moves it to conflict path.
+        let staged = dir.join("staged.tmp");
+        std::fs::write(&staged, b"from temp").unwrap();
+        let aside_target = dir.join("aside").join("conflict.txt");
+        {
+            let mut guard = recovered.lock().unwrap();
+            guard.take(&staged, &how).unwrap();
+            assert_eq!(guard.size, 9);
+            assert!(guard.dirty.is_some());
+            guard.set_aside(&aside_target).unwrap();
+            assert!(guard.dirty.is_none());
+            assert_eq!(guard.size, 0);
+        }
+        assert_eq!(std::fs::read(&aside_target).unwrap(), b"from temp");
+
+        // `forget` and `free` remove idle cached files.
+        cache.evict_if_idle(&e.id);
+        let _ = cache.free();
+        cache.forget(&e.id);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

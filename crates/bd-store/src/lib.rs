@@ -1293,6 +1293,59 @@ mod tests {
     }
 
     #[test]
+    fn fresh_migration_creates_full_schema_and_indexes() {
+        let store = Store::open_in_memory().unwrap();
+        let version: i64 = store
+            .conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
+
+        let tables: Vec<String> = store
+            .conn
+            .prepare("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        for required in ["accounts", "drives", "items", "local_nodes", "synced"] {
+            assert!(tables.iter().any(|t| t == required), "missing table {required}: {tables:?}");
+        }
+
+        let indexes: Vec<String> = store
+            .conn
+            .prepare("SELECT name FROM sqlite_master WHERE type = 'index' ORDER BY name")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        for required in [
+            "items_child",
+            "items_dirty",
+            "items_parent_live",
+            "items_seq",
+            "items_stale_epoch",
+            "items_unique_id",
+            "local_nodes_dirty",
+            "local_nodes_file",
+            "local_nodes_parent",
+            "local_nodes_path",
+            "local_nodes_root",
+        ] {
+            assert!(
+                indexes.iter().any(|i| i == required),
+                "missing index {required}: {indexes:?}"
+            );
+        }
+        assert!(
+            !indexes.iter().any(|i| i == "items_parent" || i == "synced_parent"),
+            "dropped legacy indexes still present: {indexes:?}"
+        );
+    }
+
+    #[test]
     fn sweep_stale_epoch_uses_partial_index_without_temp_btree() {
         let mut s = Store::open_in_memory().unwrap();
         let d = drive(&s);
@@ -1332,6 +1385,102 @@ mod tests {
             !plans.iter().any(|p| p.to_ascii_uppercase().contains("TEMP B-TREE")),
             "expected no temporary B-tree sort in query plan, got:\n{joined}"
         );
+    }
+
+    #[test]
+    fn incremental_migrations_from_v1_through_v10_preserve_data_and_apply_side_effects() {
+        let steps: [&str; 10] = [
+            SCHEMA_V1,
+            trees::SCHEMA_V2,
+            trees::SCHEMA_V3,
+            trees::SCHEMA_V4,
+            trees::SCHEMA_V5,
+            trees::SCHEMA_V6,
+            trees::SCHEMA_V7,
+            trees::SCHEMA_V8,
+            trees::SCHEMA_V9,
+            trees::SCHEMA_V10,
+        ];
+
+        for start_ver in 1..SCHEMA_VERSION {
+            let conn = Connection::open_in_memory().unwrap();
+            let prefix = steps[..start_ver as usize].join("\n");
+            conn.execute_batch(&format!("{prefix}\nPRAGMA user_version = {start_ver};"))
+                .unwrap();
+
+            // Seed baseline account, drive (with a delta_link), and items at `start_ver`.
+            conn.execute(
+                "INSERT INTO accounts (account_id, kind, username) VALUES (1, 'business', 'alice@example.com')",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO drives (drive_id, account_id, remote_id, delta_link, resume_link)
+                 VALUES (1, 1, 'drv-1', 'delta-old', 'resume-old')",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO items (drive_id, remote_id, remote_parent_id, name, is_folder, remote_size, remote_etag)
+                 VALUES (1, 'root', NULL, 'root', 1, 0, NULL)",
+                [],
+            )
+            .unwrap();
+            if start_ver >= 10 {
+                conn.execute(
+                    "INSERT INTO items (drive_id, remote_id, remote_parent_id, name, is_folder, remote_size, read_only, perms)
+                     VALUES (1, 'ro-item', 'root', 'locked.txt', 0, 12, 1, 0)",
+                    [],
+                )
+                .unwrap();
+            } else if start_ver >= 8 {
+                conn.execute(
+                    "INSERT INTO items (drive_id, remote_id, remote_parent_id, name, is_folder, remote_size, read_only)
+                     VALUES (1, 'ro-item', 'root', 'locked.txt', 0, 12, 1)",
+                    [],
+                )
+                .unwrap();
+            } else {
+                conn.execute(
+                    "INSERT INTO items (drive_id, remote_id, remote_parent_id, name, is_folder, remote_size)
+                     VALUES (1, 'doc-1', 'root', 'hello.txt', 0, 5)",
+                    [],
+                )
+                .unwrap();
+            }
+
+            let store = Store::init(conn).unwrap();
+            let final_ver: i64 = store
+                .conn
+                .query_row("PRAGMA user_version", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(final_ver, SCHEMA_VERSION, "upgrade from v{start_ver}");
+
+            // V5 and V9 both reset delta_link and resume_link; upgrades starting at V1..=V8 pass through V9.
+            let next_delta = store.next_delta_request(1).unwrap();
+            if start_ver < 9 {
+                assert!(
+                    next_delta.is_none(),
+                    "v{start_ver} -> v{SCHEMA_VERSION} should reset delta/resume cursors"
+                );
+            } else {
+                assert_eq!(next_delta.as_deref(), Some("resume-old"));
+            }
+
+            // V10 maps legacy `read_only = 1` rows to `perms = 0`.
+            if start_ver >= 8 {
+                let row = store.remote_get(1, "ro-item").unwrap().unwrap();
+                assert_eq!(row.perms, bd_model::ItemPermissions::READ_ONLY);
+                assert!(row.read_only);
+            } else {
+                let row = store.remote_get(1, "doc-1").unwrap().unwrap();
+                assert_eq!(row.name, "hello.txt");
+                assert_eq!(row.perms, bd_model::ItemPermissions::FULL);
+                assert!(!row.read_only);
+                assert!(!row.shared);
+                assert!(!row.package);
+            }
+        }
     }
 
     #[test]
@@ -1964,6 +2113,22 @@ mod tests {
                     "remote_put query plan has a SCALAR SUBQUERY on items: {put_plan:?}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn schema_too_new_and_negative_version_are_rejected() {
+        for bad in [SCHEMA_VERSION + 1, -1] {
+            let conn = Connection::open_in_memory().unwrap();
+            conn.execute_batch(&format!("PRAGMA user_version = {bad};")).unwrap();
+            let err = match Store::init(conn) {
+                Err(e) => e,
+                Ok(_) => panic!("expected SchemaTooNew for version {bad}"),
+            };
+            assert!(
+                matches!(err, StoreError::SchemaTooNew(v) if v == bad),
+                "unexpected error for version {bad}: {err:?}"
+            );
         }
     }
 

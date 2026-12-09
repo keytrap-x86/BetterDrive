@@ -1811,6 +1811,357 @@ mod tests {
         let _ = std::fs::remove_file(lock_file_path(&cache));
     }
 
+    fn unique_cache_path(label: &str) -> PathBuf {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        std::env::temp_dir().join(format!("bd-auth-{label}-{}-{n}.json", std::process::id()))
+    }
+
+    fn cleanup_cache(path: &Path) {
+        let _ = std::fs::remove_file(path);
+        let _ = std::fs::remove_file(lock_file_path(path));
+    }
+
+    async fn spawn_mock_http(
+        responses: Vec<(&'static str, &'static str)>,
+    ) -> (
+        u16,
+        std::sync::Arc<tokio::sync::Mutex<Vec<String>>>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let captured = std::sync::Arc::new(tokio::sync::Mutex::new(Vec::new()));
+        let captured_srv = captured.clone();
+        let handle = tokio::spawn(async move {
+            for (status, body) in responses {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut req = vec![0u8; 8192];
+                let n = sock.read(&mut req).await.unwrap();
+                captured_srv
+                    .lock()
+                    .await
+                    .push(String::from_utf8_lossy(&req[..n]).into_owned());
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                sock.write_all(resp.as_bytes()).await.unwrap();
+            }
+        });
+        (port, captured, handle)
+    }
+
+    #[tokio::test]
+    async fn refresh_reuses_fresh_on_disk_token_and_rotates_when_expired() {
+        let (port, captured, server) = spawn_mock_http(vec![(
+            "200 OK",
+            r#"{"access_token":"acc-refreshed","refresh_token":"ref-rotated","expires_in":3600,"scope":"Files.ReadWrite User.Read offline_access"}"#,
+        )])
+        .await;
+
+        let cache = unique_cache_path("refresh");
+        cleanup_cache(&cache);
+        let auth = Authenticator::with_authority(&cache, &format!("http://127.0.0.1:{port}"));
+
+        // 1. Fresh on-disk token written by another process is reused without hitting /token.
+        auth.save(&StoredToken {
+            client_id: "cid".into(),
+            refresh_token: "ref-1".into(),
+            scopes: DEFAULT_SCOPES.into(),
+            access_token: Some("acc-from-disk".into()),
+            access_expires_at: Some(now_unix() + 3600),
+        })
+        .unwrap();
+        let reused = auth.refresh().await.unwrap();
+        assert_eq!(reused.access_token, "acc-from-disk");
+        assert!(captured.lock().await.is_empty());
+
+        // 2. Expired on-disk token triggers refresh_locked and persists rotated refresh_token.
+        auth.save(&StoredToken {
+            client_id: "cid".into(),
+            refresh_token: "ref-1".into(),
+            scopes: DEFAULT_SCOPES.into(),
+            access_token: Some("acc-old".into()),
+            access_expires_at: Some(1),
+        })
+        .unwrap();
+        let fresh = auth.refresh().await.unwrap();
+        assert_eq!(fresh.access_token, "acc-refreshed");
+        server.await.unwrap();
+
+        let saved = auth.load().unwrap();
+        assert_eq!(saved.refresh_token, "ref-rotated");
+        assert_eq!(saved.access_token.as_deref(), Some("acc-refreshed"));
+        let reqs = captured.lock().await;
+        assert_eq!(reqs.len(), 1);
+        assert!(reqs[0].contains("grant_type=refresh_token"));
+        assert!(reqs[0].contains("refresh_token=ref-1"));
+
+        cleanup_cache(&cache);
+    }
+
+    #[tokio::test]
+    async fn refresh_locked_does_not_resurrect_deleted_token_file() {
+        let (port, _captured, server) = spawn_mock_http(vec![(
+            "200 OK",
+            r#"{"access_token":"acc-2","refresh_token":"ref-2","expires_in":3600,"scope":"Files.ReadWrite User.Read"}"#,
+        )])
+        .await;
+
+        let cache = unique_cache_path("refresh-no-resurrect");
+        cleanup_cache(&cache);
+        let auth = Authenticator::with_authority(&cache, &format!("http://127.0.0.1:{port}"));
+        let stored = StoredToken {
+            client_id: "cid".into(),
+            refresh_token: "ref-1".into(),
+            scopes: DEFAULT_SCOPES.into(),
+            access_token: None,
+            access_expires_at: None,
+        };
+        // File does not exist (simulating logout before save): refresh_locked must not recreate it.
+        let fresh = auth.refresh_locked(&stored, None).await.unwrap();
+        assert_eq!(fresh.access_token, "acc-2");
+        assert!(!cache.exists());
+        server.await.unwrap();
+        cleanup_cache(&cache);
+    }
+
+    #[tokio::test]
+    async fn ensure_scopes_skips_when_satisfied_and_upgrades_when_missing() {
+        let (port, captured, server) = spawn_mock_http(vec![(
+            "200 OK",
+            r#"{"access_token":"acc-sp","refresh_token":"ref-sp","expires_in":3600,"scope":"Files.ReadWrite.All Sites.ReadWrite.All User.Read offline_access"}"#,
+        )])
+        .await;
+
+        let cache = unique_cache_path("ensure-scopes");
+        cleanup_cache(&cache);
+        let auth = Authenticator::with_authority(&cache, &format!("http://127.0.0.1:{port}"));
+        auth.save(&StoredToken {
+            client_id: "cid".into(),
+            refresh_token: "ref-1".into(),
+            scopes: DEFAULT_SCOPES.into(),
+            access_token: Some("acc-1".into()),
+            access_expires_at: Some(now_unix() + 3600),
+        })
+        .unwrap();
+
+        // Already has DEFAULT_SCOPES: zero HTTP calls.
+        auth.ensure_scopes(DEFAULT_SCOPES).await.unwrap();
+        assert!(captured.lock().await.is_empty());
+
+        // Missing SHAREPOINT_SCOPES: upgrades silently via /token.
+        auth.ensure_scopes(SHAREPOINT_SCOPES).await.unwrap();
+        server.await.unwrap();
+        assert_eq!(auth.access_token().await.unwrap(), "acc-sp");
+        let saved = auth.load().unwrap();
+        assert!(has_all_scopes(&saved.scopes, SHAREPOINT_SCOPES));
+        assert_eq!(saved.refresh_token, "ref-sp");
+
+        cleanup_cache(&cache);
+    }
+
+    #[tokio::test]
+    async fn invalidate_clears_matching_disk_token_and_preserves_newer_disk_token() {
+        let (port, _captured, server) = spawn_mock_http(vec![(
+            "200 OK",
+            r#"{"access_token":"acc-new","refresh_token":"ref-new","expires_in":3600,"scope":"Files.ReadWrite User.Read"}"#,
+        )])
+        .await;
+
+        let cache = unique_cache_path("invalidate");
+        cleanup_cache(&cache);
+        let auth = Authenticator::with_authority(&cache, &format!("http://127.0.0.1:{port}"));
+        auth.save(&StoredToken {
+            client_id: "cid".into(),
+            refresh_token: "ref-1".into(),
+            scopes: DEFAULT_SCOPES.into(),
+            access_token: Some("acc-bad".into()),
+            access_expires_at: Some(now_unix() + 3600),
+        })
+        .unwrap();
+
+        assert_eq!(auth.access_token().await.unwrap(), "acc-bad");
+        auth.invalidate().await;
+        // On-disk token matching the invalidated one was cleared.
+        assert!(auth.load().unwrap().access_token.is_none());
+        // Next call refreshes from /token.
+        assert_eq!(auth.access_token().await.unwrap(), "acc-new");
+        server.await.unwrap();
+
+        // If another process updated the on-disk token before invalidate(), don't wipe the newer one.
+        auth.save(&StoredToken {
+            client_id: "cid".into(),
+            refresh_token: "ref-new".into(),
+            scopes: DEFAULT_SCOPES.into(),
+            access_token: Some("acc-other-process".into()),
+            access_expires_at: Some(now_unix() + 3600),
+        })
+        .unwrap();
+        auth.invalidate().await;
+        assert_eq!(
+            auth.load().unwrap().access_token.as_deref(),
+            Some("acc-other-process")
+        );
+
+        cleanup_cache(&cache);
+    }
+
+    #[tokio::test]
+    async fn parse_classifies_transient_and_rejected_errors() {
+        let (port, _captured, server) = spawn_mock_http(vec![
+            ("503 Service Unavailable", r#"{"error":"service_down","error_description":"try later"}"#),
+            ("429 Too Many Requests", "rate limited"),
+            ("408 Request Timeout", "timed out"),
+            ("400 Bad Request", r#"{"error":"temporarily_unavailable","error_description":"busy"}"#),
+            ("400 Bad Request", r#"{"error":"server_error","error_description":""}"#),
+            ("400 Bad Request", r#"{"error":"invalid_grant","error_description":"revoked"}"#),
+            ("401 Unauthorized", "unauthorized plain text"),
+        ])
+        .await;
+
+        let http = build_http();
+        let url = format!("http://127.0.0.1:{port}/token");
+
+        for expected_status in [503u16, 429, 408, 400, 400] {
+            let resp = http.post(&url).send().await.unwrap();
+            let err = Authenticator::parse::<serde_json::Value>(resp).await.unwrap_err();
+            assert!(!err.is_permanent_rejection(), "expected transient for {expected_status}, got {err:?}");
+            match err {
+                AuthError::Transient { status, description } => {
+                    assert_eq!(status, expected_status);
+                    assert!(!description.is_empty());
+                }
+                other => panic!("expected Transient({expected_status}), got {other:?}"),
+            }
+        }
+
+        let resp_grant = http.post(&url).send().await.unwrap();
+        let err_grant = Authenticator::parse::<serde_json::Value>(resp_grant).await.unwrap_err();
+        assert!(err_grant.is_permanent_rejection());
+        assert!(matches!(err_grant, AuthError::Rejected { ref code, .. } if code == "invalid_grant"));
+
+        let resp_401 = http.post(&url).send().await.unwrap();
+        let err_401 = Authenticator::parse::<serde_json::Value>(resp_401).await.unwrap_err();
+        assert!(err_401.is_permanent_rejection());
+        assert!(matches!(err_401, AuthError::Rejected { ref code, .. } if code == "http_401"));
+
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn logout_removes_token_clears_caches_and_is_idempotent() {
+        let cache = unique_cache_path("logout");
+        cleanup_cache(&cache);
+        let auth = Authenticator::with_authority(&cache, "http://127.0.0.1:1");
+        assert!(!auth.is_logged_in());
+
+        auth.save(&StoredToken {
+            client_id: "cid".into(),
+            refresh_token: "ref-1".into(),
+            scopes: DEFAULT_SCOPES.into(),
+            access_token: Some("acc-1".into()),
+            access_expires_at: Some(now_unix() + 3600),
+        })
+        .unwrap();
+        assert!(auth.is_logged_in());
+        assert_eq!(auth.access_token().await.unwrap(), "acc-1");
+
+        auth.logout().unwrap();
+        assert!(!auth.is_logged_in());
+        assert!(!cache.exists());
+        assert!(matches!(auth.access_token().await, Err(AuthError::NotLoggedIn)));
+
+        // Second logout when already logged out succeeds cleanly.
+        auth.logout().unwrap();
+        cleanup_cache(&cache);
+    }
+
+    #[test]
+    fn write_private_creates_parents_writes_bytes_and_restricts_unix_permissions() {
+        let dir = std::env::temp_dir().join(format!("bd-auth-priv-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let target = dir.join("nested").join("secret.json");
+
+        write_private(&target, b"{\"secret\":true}").unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"{\"secret\":true}");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "expected 0600 permissions, got {mode:o}");
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn device_code_flow_polls_until_confirmed_and_handles_cancel_and_expiration() {
+        let (port, _captured, server) = spawn_mock_http(vec![
+            (
+                "200 OK",
+                r#"{"device_code":"dev-1","user_code":"ABCD-1234","verification_uri":"https://example.invalid/device","expires_in":60,"interval":1}"#,
+            ),
+            ("400 Bad Request", r#"{"error":"authorization_pending","error_description":"waiting"}"#),
+            (
+                "200 OK",
+                r#"{"access_token":"acc-dev","refresh_token":"ref-dev","expires_in":3600,"scope":"Files.ReadWrite User.Read offline_access"}"#,
+            ),
+            ("400 Bad Request", r#"{"error":"expired_token","error_description":"expired"}"#),
+        ])
+        .await;
+
+        let cache = unique_cache_path("device-code");
+        cleanup_cache(&cache);
+        let auth = Authenticator::with_authority(&cache, &format!("http://127.0.0.1:{port}"));
+
+        // 1. Happy path: begin_device_login -> authorization_pending -> 200 OK.
+        let code = auth.begin_device_login("cid-dev", DEFAULT_SCOPES).await.unwrap();
+        assert_eq!(code.user_code, "ABCD-1234");
+        assert_eq!(code.interval, 1);
+
+        let never = AtomicBool::new(false);
+        auth.finish_device_login_cancellable("cid-dev", &code, &never)
+            .await
+            .unwrap();
+        assert_eq!(auth.access_token().await.unwrap(), "acc-dev");
+
+        // 2. Immediate cancellation returns AuthError::Cancelled without waiting for the poll interval.
+        let cancelled = AtomicBool::new(true);
+        let err_cancel = auth
+            .finish_device_login_cancellable("cid-dev", &code, &cancelled)
+            .await
+            .unwrap_err();
+        assert!(matches!(err_cancel, AuthError::Cancelled));
+
+        // 3. Server returning `expired_token` surfaces AuthError::DeviceCodeExpired.
+        let err_expired_srv = auth
+            .finish_device_login_cancellable("cid-dev", &code, &never)
+            .await
+            .unwrap_err();
+        assert!(matches!(err_expired_srv, AuthError::DeviceCodeExpired));
+
+        // 4. Past-deadline device code (expires_in: 0) returns AuthError::DeviceCodeExpired without HTTP call.
+        let expired_code = DeviceCode {
+            device_code: "dev-old".into(),
+            user_code: "OLD".into(),
+            verification_uri: "https://example.invalid".into(),
+            expires_in: 0,
+            interval: 1,
+            message: String::new(),
+        };
+        let err_deadline = auth
+            .finish_device_login_cancellable("cid-dev", &expired_code, &never)
+            .await
+            .unwrap_err();
+        assert!(matches!(err_deadline, AuthError::DeviceCodeExpired));
+
+        server.await.unwrap();
+        cleanup_cache(&cache);
+    }
+
     #[tokio::test]
     async fn invalidate_handles_corrupt_unreadable_and_missing_token_files() {
         let dir = std::env::temp_dir().join(format!("bd-auth-invalidate-errors-{}", std::process::id()));

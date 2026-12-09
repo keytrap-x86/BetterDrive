@@ -426,3 +426,122 @@ fn kind_label(kind: AccountKind) -> &'static str {
         AccountKind::Business => "work",
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_valid_subcommands_and_global_flags() {
+        let cli = Cli::try_parse_from(["betterdrive", "--data-dir", "/tmp/bd", "status"]).unwrap();
+        assert_eq!(cli.data_dir, Some(PathBuf::from("/tmp/bd")));
+        assert!(matches!(cli.command, Command::Status));
+
+        let cli = Cli::try_parse_from(["betterdrive", "bench"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Bench {
+                items: 1_000_000,
+                keep: false
+            }
+        ));
+
+        let cli = Cli::try_parse_from(["betterdrive", "bench", "--items", "250", "--keep"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Bench {
+                items: 250,
+                keep: true
+            }
+        ));
+
+        let cli = Cli::try_parse_from(["betterdrive", "preview", "--folder", "/tmp/local"]).unwrap();
+        match cli.command {
+            Command::Preview { folder } => assert_eq!(folder, PathBuf::from("/tmp/local")),
+            _ => panic!("expected Preview"),
+        }
+
+        let cli =
+            Cli::try_parse_from(["betterdrive", "login", "--client-id", "abc-123", "--device-code"]).unwrap();
+        match cli.command {
+            Command::Login {
+                client_id,
+                device_code,
+            } => {
+                assert_eq!(client_id, "abc-123");
+                assert!(device_code);
+            }
+            _ => panic!("expected Login"),
+        }
+
+        let cli = Cli::try_parse_from(["betterdrive", "scan", "--page-size", "200"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Scan {
+                page_size: Some(200)
+            }
+        ));
+
+        let cli = Cli::try_parse_from(["betterdrive", "mount", "--read-only"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Mount {
+                folder: None,
+                read_only: true,
+                write_folder: None
+            }
+        ));
+
+        let cli = Cli::try_parse_from(["betterdrive", "mount", "--write-folder", "Docs/Sub"]).unwrap();
+        match cli.command {
+            Command::Mount {
+                read_only,
+                write_folder,
+                ..
+            } => {
+                assert!(!read_only);
+                assert_eq!(write_folder.as_deref(), Some("Docs/Sub"));
+            }
+            _ => panic!("expected Mount"),
+        }
+
+        let cli = Cli::try_parse_from(["betterdrive", "unmount", "--all"]).unwrap();
+        assert!(matches!(cli.command, Command::Unmount { all: true }));
+    }
+
+    #[test]
+    fn rejects_conflicting_and_invalid_cli_flags() {
+        // --read-only conflicts with --write-folder
+        assert!(
+            Cli::try_parse_from(["betterdrive", "mount", "--read-only", "--write-folder", "Docs"]).is_err()
+        );
+        // preview requires --folder
+        assert!(Cli::try_parse_from(["betterdrive", "preview"]).is_err());
+        // inspect requires --path
+        assert!(Cli::try_parse_from(["betterdrive", "inspect"]).is_err());
+        // unknown subcommand
+        assert!(Cli::try_parse_from(["betterdrive", "bogus"]).is_err());
+        // non-numeric bench --items
+        assert!(Cli::try_parse_from(["betterdrive", "bench", "--items", "abc"]).is_err());
+    }
+
+    #[test]
+    fn helpers_format_account_kind_and_create_data_dir() {
+        assert_eq!(kind_label(AccountKind::Personal), "personal");
+        assert_eq!(kind_label(AccountKind::Business), "work");
+
+        let tmp = std::env::temp_dir().join(format!("bd-cli-datadir-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let cli = Cli {
+            data_dir: Some(tmp.clone()),
+            command: Command::Status,
+        };
+        let resolved = data_dir(&cli).unwrap();
+        assert_eq!(resolved, tmp);
+        assert!(tmp.is_dir());
+        let _ = std::fs::remove_dir_all(&tmp);
+
+        // Smoke test print_plan on an empty plan.
+        print_plan(&Plan::default());
+    }
+}

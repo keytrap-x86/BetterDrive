@@ -1,8 +1,9 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use bd_cloudfiles::{Sent, Source};
-use fuser::{BackgroundSession, Config, MountOption};
+use fuser::{BackgroundSession, Config, INodeNo, MountOption};
 
 use crate::cache::Cache;
 use crate::fs::{Fs, Shared};
@@ -14,6 +15,9 @@ pub struct Options {
     pub data: PathBuf,
     /// Identifier of the folder of the source shown at the top.
     pub root_id: String,
+    /// How long a written file must stay quiet before being uploaded.
+    /// `None` uses the production default (`bd_cloudfiles::SETTLE`, 2 seconds).
+    pub settle: Option<Duration>,
 }
 
 /// The folder being served. Dropping it takes the folder away; what was
@@ -62,7 +66,11 @@ pub fn mount(options: &Options, source: Arc<dyn Source>) -> Result<Mount, String
     let aside = options.data.join("aside");
     bd_model::private_fs::create_private_dir_all(&aside)
         .map_err(|e| format!("creating {}: {e}", aside.display()))?;
-    let shared = Arc::new(Shared::new(source, &options.root_id, cache, aside));
+    let mut shared = Shared::new(source, &options.root_id, cache, aside);
+    if let Some(settle) = options.settle {
+        shared = shared.with_settle(settle);
+    }
+    let shared = Arc::new(shared);
     let mut config = Config::default();
     config.mount_options = vec![
         MountOption::FSName("betterdrive".into()),
@@ -100,6 +108,12 @@ impl Mount {
     /// The source changed: folders are listed again at their next use.
     pub fn refresh(&self) {
         self.shared.refresh();
+        if let Some(session) = &self.session {
+            let notifier = session.notifier();
+            for ino in self.shared.remote_inodes() {
+                let _ = notifier.inval_inode(INodeNo(ino), 0, 0);
+            }
+        }
     }
 
     /// Frees the disk space of the contents that are safely in the source.

@@ -224,6 +224,7 @@ pub struct Shared {
     refusals: Mutex<HashMap<String, Instant>>,
     /// Files aside that the source refused, with the date they had then.
     refused_local: Mutex<HashMap<PathBuf, SystemTime>>,
+    settle: Duration,
     uid: u32,
     gid: u32,
 }
@@ -310,10 +311,16 @@ impl Shared {
             writable: Mutex::new(HashMap::new()),
             refusals: Mutex::new(HashMap::new()),
             refused_local: Mutex::new(HashMap::new()),
+            settle: SETTLE,
             // SAFETY: these calls cannot fail and touch no memory.
             uid: unsafe { libc::getuid() },
             gid: unsafe { libc::getgid() },
         }
+    }
+
+    pub fn with_settle(mut self, settle: Duration) -> Self {
+        self.settle = settle;
+        self
     }
 
     pub fn cache(&self) -> &Cache {
@@ -328,6 +335,19 @@ impl Shared {
         if let Ok(mut writable) = self.writable.lock() {
             writable.clear();
         }
+    }
+
+    /// Inode numbers currently known for remote items, so `Mount::refresh` can
+    /// invalidate cached kernel attributes and page cache immediately.
+    pub fn remote_inodes(&self) -> Vec<u64> {
+        let Ok(nodes) = self.nodes.lock() else {
+            return Vec::new();
+        };
+        nodes
+            .by_ino
+            .iter()
+            .filter_map(|(&ino, node)| matches!(node.kind, Kind::Remote(_)).then_some(ino))
+            .collect()
     }
 
     fn invalidate(&self, folder_id: &str) {
@@ -626,6 +646,18 @@ impl Shared {
             }
             Kind::Remote(entry) if entry.is_folder => Err(Errno::EISDIR),
             Kind::Remote(entry) => {
+                let entry = self
+                    .listing(&node.parent_id)
+                    .ok()
+                    .and_then(|listing| listing.by_id.get(&entry.id).map(|&i| listing.entries[i].clone()))
+                    .inspect(|fresh| {
+                        if let Ok(mut nodes) = self.nodes.lock() {
+                            if let Some(kept) = nodes.by_ino.get_mut(&ino.0) {
+                                kept.kind = Kind::Remote(fresh.clone());
+                            }
+                        }
+                    })
+                    .unwrap_or(entry);
                 if write && self.source.check_replace(&entry.id).is_err() {
                     // Told to the program at once; not worth a line in the journal.
                     return Err(Errno::EACCES);
@@ -941,7 +973,7 @@ impl Shared {
         let (id, how, snap_wrote, snap_size, stage) = {
             let Ok(guard) = content.lock() else { return };
             let Some(how) = guard.dirty.clone() else { return };
-            if guard.opens > 0 || guard.wrote.elapsed() < SETTLE {
+            if guard.opens > 0 || guard.wrote.elapsed() < self.settle {
                 sent.waiting += 1;
                 return;
             }
@@ -992,6 +1024,11 @@ impl Shared {
                 };
                 if evict {
                     self.cache.evict_if_idle(&id);
+                }
+                if let Ok(mut nodes) = self.nodes.lock() {
+                    if let Some(ino) = nodes.known(&remote_key(&id)) {
+                        nodes.rebind(ino, Kind::Remote(entry), &how.parent_id);
+                    }
                 }
                 sent.replaced += 1;
             }
@@ -1129,7 +1166,7 @@ impl Shared {
             }
             let modified = meta.modified().unwrap_or(UNIX_EPOCH);
             let writes = open.get(path).map_or(0, |state| state.writes);
-            if writes > 0 || modified.elapsed().is_ok_and(|age| age < SETTLE) {
+            if writes > 0 || modified.elapsed().is_ok_and(|age| age < self.settle) {
                 sent.waiting += 1;
                 return;
             }
@@ -1547,6 +1584,38 @@ mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
 
+    fn test_entry(id: &str, name: &str, is_folder: bool) -> Entry {
+        Entry {
+            id: id.into(),
+            name: name.into(),
+            is_folder,
+            size: if is_folder { 0 } else { 10 },
+            modified: None,
+            version: "v1".into(),
+            hash: None,
+            shared: false,
+            read_only: false,
+            locked: false,
+            writable: Some(true),
+            can_add: true,
+            can_edit: true,
+            can_delete: true,
+        }
+    }
+
+    fn new_nodes() -> Nodes {
+        let root = Node {
+            kind: Kind::Remote(test_entry("root", "", true)),
+            parent_id: String::new(),
+            lookups: 1,
+        };
+        Nodes {
+            by_key: HashMap::from([(root.key(), 1)]),
+            by_ino: HashMap::from([(1, root)]),
+            next: 1,
+        }
+    }
+
     struct CountingSource {
         root: Entry,
         entries: Vec<Entry>,
@@ -1768,6 +1837,90 @@ mod tests {
             can_delete: true,
             writable: Some(true),
         }
+    }
+
+    #[test]
+    fn nodes_remember_assigns_and_reuses_inodes_and_tracks_lookups() {
+        let mut nodes = new_nodes();
+        let entry1 = test_entry("f1", "a.txt", false);
+
+        // Remember without lookup: inode allocated, lookups == 0.
+        let ino = nodes.remember(Kind::Remote(entry1.clone()), "root", false);
+        assert_eq!(ino, 2);
+        assert_eq!(nodes.known(&remote_key("f1")), Some(2));
+        assert_eq!(nodes.by_ino[&2].lookups, 0);
+
+        // Lookup same key: reuses inode 2, increments lookups, updates entry metadata.
+        let mut updated = entry1;
+        updated.version = "v2".into();
+        let ino_again = nodes.remember(Kind::Remote(updated), "root", true);
+        assert_eq!(ino_again, 2);
+        assert_eq!(nodes.by_ino[&2].lookups, 1);
+        match &nodes.by_ino[&2].kind {
+            Kind::Remote(e) => assert_eq!(e.version, "v2"),
+            Kind::Local { .. } => panic!("expected Remote"),
+        }
+
+        // Local file gets a distinct inode.
+        let local_ino = nodes.remember(Kind::Local { name: "new.txt".into() }, "root", true);
+        assert_eq!(local_ino, 3);
+        assert_eq!(nodes.known(&local_key("root", "new.txt")), Some(3));
+    }
+
+    #[test]
+    fn nodes_rebind_switches_key_and_preserves_inode_and_lookups() {
+        let mut nodes = new_nodes();
+        let ino = nodes.remember(Kind::Local { name: "draft.txt".into() }, "root", true);
+        nodes.remember(Kind::Local { name: "draft.txt".into() }, "root", true);
+        assert_eq!(nodes.by_ino[&ino].lookups, 2);
+
+        // After upload, local file is rebound to its remote Entry under the same inode.
+        let remote = test_entry("f-uploaded", "draft.txt", false);
+        nodes.rebind(ino, Kind::Remote(remote), "root");
+
+        assert!(nodes.known(&local_key("root", "draft.txt")).is_none());
+        assert_eq!(nodes.known(&remote_key("f-uploaded")), Some(ino));
+        assert_eq!(nodes.by_ino[&ino].lookups, 2);
+        assert!(matches!(nodes.by_ino[&ino].kind, Kind::Remote(ref e) if e.id == "f-uploaded"));
+    }
+
+    #[test]
+    fn nodes_drop_key_and_forget_respect_lookup_counts_and_protect_root() {
+        let mut nodes = new_nodes();
+        let unlooked = nodes.remember(Kind::Remote(test_entry("f1", "a.txt", false)), "root", false);
+        let looked = nodes.remember(Kind::Remote(test_entry("f2", "b.txt", false)), "root", true);
+        nodes.remember(Kind::Remote(test_entry("f2", "b.txt", false)), "root", true);
+
+        // Dropping key with 0 lookups removes both by_key and by_ino immediately.
+        nodes.drop_key(&remote_key("f1"));
+        assert!(nodes.known(&remote_key("f1")).is_none());
+        assert!(!nodes.by_ino.contains_key(&unlooked));
+
+        // Dropping key with active lookups removes by_key but retains by_ino until forgotten.
+        nodes.drop_key(&remote_key("f2"));
+        assert!(nodes.known(&remote_key("f2")).is_none());
+        assert!(nodes.by_ino.contains_key(&looked));
+
+        // Partial forget keeps node; forgetting remaining lookups removes it.
+        nodes.forget(looked, 1);
+        assert_eq!(nodes.by_ino[&looked].lookups, 1);
+        nodes.forget(looked, 5); // saturates safely to 0
+        assert!(!nodes.by_ino.contains_key(&looked));
+
+        // Root inode 1 is never forgotten.
+        nodes.forget(1, 100);
+        assert!(nodes.by_ino.contains_key(&1));
+    }
+
+    #[test]
+    fn encode_and_decode_round_trip_special_characters() {
+        for raw in ["root", "ABC!123-def_456", "drive/with spaces%and:colons"] {
+            let enc = encode(raw);
+            assert!(!enc.contains('/'));
+            assert_eq!(decode(&enc).as_deref(), Some(raw));
+        }
+        assert!(decode("bad%ZZ").is_none());
+        assert!(decode("truncated%2").is_none());
     }
 
     #[test]

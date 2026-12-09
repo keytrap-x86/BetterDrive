@@ -1331,3 +1331,318 @@ impl Store {
             })? as u64)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bd_model::AccountKind;
+
+    fn setup() -> (Store, i64) {
+        let store = Store::open_in_memory().unwrap();
+        let acc = store
+            .upsert_account(AccountKind::Business, Some("tenant-1"), "alice@example.com")
+            .unwrap();
+        let drive = store.upsert_drive(acc, "drive-1").unwrap();
+        (store, drive)
+    }
+
+    fn remote_item(id: &str, parent: Option<&str>, name: &str, is_folder: bool) -> RemoteItem {
+        RemoteItem {
+            id: id.into(),
+            parent_id: parent.map(str::to_owned),
+            name: name.into(),
+            is_folder,
+            size: if is_folder { 0 } else { 128 },
+            etag: Some("\"{11111111-2222-3333-4444-555555555555},1\"".into()),
+            ctag: Some("c1".into()),
+            quick_xor_hash: Some("hash-1".into()),
+            modified: Some("2026-01-01T00:00:00Z".into()),
+            package: false,
+            shared: false,
+            checked_out_by: None,
+        }
+    }
+
+    #[test]
+    fn clean_name_strips_tombstone_suffix() {
+        assert_eq!(clean_name("report.docx"), "report.docx");
+        assert_eq!(clean_name(&format!("report.docx{TOMBSTONE_MARK}42")), "report.docx");
+    }
+
+    #[test]
+    fn transactions_commit_rollback_and_nest_with_savepoints() {
+        let (store, drive) = setup();
+        store.begin().unwrap();
+        store.remote_put(drive, &remote_item("r1", None, "root", true)).unwrap();
+        store.rollback().unwrap();
+        assert!(store.remote_get(drive, "r1").unwrap().is_none());
+
+        store.begin().unwrap();
+        store.remote_put(drive, &remote_item("r1", None, "root", true)).unwrap();
+        store.commit().unwrap();
+        assert!(store.remote_get(drive, "r1").unwrap().is_some());
+
+        // Scoped transaction with nested failing savepoint preserves outer work.
+        store
+            .in_transaction::<_, crate::StoreError>(|| {
+                store
+                    .remote_put(drive, &remote_item("outer", Some("r1"), "outer.txt", false))
+                    .unwrap();
+                let inner: Result<()> = store.in_transaction(|| {
+                    store
+                        .remote_put(drive, &remote_item("inner", Some("r1"), "inner.txt", false))
+                        .unwrap();
+                    Err(crate::StoreError::SchemaTooNew(999))
+                });
+                assert!(inner.is_err());
+                Ok(())
+            })
+            .unwrap();
+        assert!(store.remote_get(drive, "outer").unwrap().is_some());
+        assert!(store.remote_get(drive, "inner").unwrap().is_none());
+    }
+
+    #[test]
+    fn remote_tree_crud_queries_pagination_and_cascade_delete() {
+        let (store, drive) = setup();
+        store.remote_put(drive, &remote_item("root", None, "root", true)).unwrap();
+        assert_eq!(store.remote_root(drive).unwrap().as_deref(), Some("root"));
+
+        let mut pkg = remote_item("onenote", Some("root"), "Notebook", true);
+        pkg.package = true;
+        store.remote_record_write(drive, &remote_item("dir_b", Some("root"), "beta", true)).unwrap();
+        store.remote_record_write(drive, &remote_item("dir_a", Some("root"), "Alpha", true)).unwrap();
+        store.remote_record_write(drive, &pkg).unwrap();
+        store.remote_record_write(drive, &remote_item("f1", Some("dir_a"), "Doc.txt", false)).unwrap();
+        store.remote_record_write(drive, &remote_item("f2", Some("dir_a"), "Notes.txt", false)).unwrap();
+
+        // Case-insensitive lookup and child folder listing (excludes packages and files, sorted NOCASE).
+        assert_eq!(
+            store.remote_child(drive, "dir_a", "doc.TXT").unwrap().unwrap().id,
+            "f1"
+        );
+        let folders: Vec<String> = store
+            .remote_child_folders(drive, "root")
+            .unwrap()
+            .into_iter()
+            .map(|r| r.id)
+            .collect();
+        assert_eq!(folders, vec!["dir_a", "dir_b"]);
+        assert!(store.remote_has_live_children(drive, "dir_a").unwrap());
+        assert!(!store.remote_has_live_children(drive, "dir_b").unwrap());
+
+        // Paginated children listing.
+        let page1 = store.remote_children_page(drive, "root", 0, 2).unwrap();
+        assert_eq!(page1.len(), 2);
+        let page2 = store
+            .remote_children_page(drive, "root", page1.last().unwrap().local_id, 2)
+            .unwrap();
+        assert_eq!(page2.len(), 1);
+
+        // Dirty flag helpers.
+        assert!(!store.remote_is_dirty(drive, "f1").unwrap());
+        store.remote_set_dirty(drive, "f1", true).unwrap();
+        assert!(store.remote_is_dirty(drive, "f1").unwrap());
+        let dirty = store.dirty_remote(drive, 0, 10).unwrap();
+        assert_eq!(dirty.len(), 1);
+        assert_eq!(dirty[0].id, "f1");
+
+        // Cascade delete marks direct children deleted and dirty.
+        let cascaded = store.remote_cascade_delete(drive, "dir_a").unwrap();
+        assert_eq!(cascaded, 2);
+        assert!(store.remote_get(drive, "f1").unwrap().unwrap().deleted);
+        assert!(store.remote_is_dirty(drive, "f2").unwrap());
+        assert!(!store.remote_has_live_children(drive, "dir_a").unwrap());
+
+        // Recursive remote_record_delete deletes folder + descendants cleanly (dirty = 0).
+        store.remote_record_write(drive, &remote_item("sub", Some("dir_b"), "Sub", true)).unwrap();
+        store.remote_record_write(drive, &remote_item("leaf", Some("sub"), "leaf.txt", false)).unwrap();
+        let before_seq = store.change_anchor(drive).unwrap();
+        let deleted_count = store.remote_record_delete(drive, "dir_b").unwrap();
+        assert_eq!(deleted_count, 3);
+        let changes = store.remote_changes_since(drive, before_seq, 10).unwrap();
+        assert_eq!(changes.len(), 3);
+        assert!(changes.iter().all(|(_, r)| r.deleted));
+
+        // remote_forget removes row entirely.
+        store.remote_forget(drive, "leaf").unwrap();
+        assert!(store.remote_get(drive, "leaf").unwrap().is_none());
+    }
+
+    #[test]
+    fn remote_permissions_backfill_and_drive_perms_meta() {
+        let (store, drive) = setup();
+        store.remote_put(drive, &remote_item("root", None, "root", true)).unwrap();
+        store.remote_put(drive, &remote_item("f1", Some("root"), "a.txt", false)).unwrap();
+        store.remote_put(drive, &remote_item("f2", Some("root"), "b.txt", false)).unwrap();
+
+        // Clear/set individual bits and read-only toggle.
+        assert!(store.remote_clear_perm_bit(drive, "f1", ItemPermissions::DELETE).unwrap());
+        assert!(!store.remote_clear_perm_bit(drive, "f1", ItemPermissions::DELETE).unwrap());
+        let f1 = store.remote_get(drive, "f1").unwrap().unwrap();
+        assert!(!f1.perms.can_delete());
+        assert!(f1.perms.can_edit());
+
+        assert!(store.remote_set_perm_bit(drive, "f1", ItemPermissions::CHECKED_OUT_OTHER).unwrap());
+        assert!(store.remote_get(drive, "f1").unwrap().unwrap().read_only);
+
+        store.remote_set_read_only(drive, "f2", true).unwrap();
+        assert!(store.remote_get(drive, "f2").unwrap().unwrap().read_only);
+
+        // remote_clear_read_only restores FULL bits while preserving CHECKED_OUT_OTHER lock.
+        let cleared = store.remote_clear_read_only(drive).unwrap();
+        assert_eq!(cleared, 2);
+        let f1_after = store.remote_get(drive, "f1").unwrap().unwrap();
+        assert_ne!(f1_after.perms.bits() & ItemPermissions::DELETE, 0);
+        assert!(f1_after.perms.is_checked_out_other());
+        assert!(!f1_after.perms.can_delete()); // still locked by another user's checkout
+        let f2_after = store.remote_get(drive, "f2").unwrap().unwrap();
+        assert!(!f2_after.read_only);
+
+        // Drive-wide default perms fallback.
+        let applied = store
+            .remote_apply_drive_default_perms(drive, ItemPermissions::READ_ONLY)
+            .unwrap();
+        assert_eq!(applied, 3);
+        assert_eq!(
+            store.remote_apply_drive_default_perms(drive, ItemPermissions::READ_ONLY).unwrap(),
+            0
+        );
+
+        // Drive perms metadata.
+        assert_eq!(store.drive_perms_synced_at(drive).unwrap(), 0);
+        store.drive_set_perms_meta(drive, 1_700_000_000, true).unwrap();
+        assert_eq!(store.drive_perms_synced_at(drive).unwrap(), 1_700_000_000);
+
+        // Backfill unique_id when NULL on upgraded rows.
+        store
+            .conn
+            .execute("UPDATE items SET unique_id = NULL WHERE drive_id = ?1", [drive])
+            .unwrap();
+        let backfilled = store.backfill_unique_ids(drive).unwrap();
+        assert_eq!(backfilled, 3);
+        assert_eq!(store.backfill_unique_ids(drive).unwrap(), 0);
+    }
+
+    #[test]
+    fn local_tree_scan_tombstones_renames_paths_and_forget() {
+        let (store, drive) = setup();
+        let root = store.local_root(drive).unwrap();
+        assert_eq!(store.local_root(drive).unwrap(), root);
+
+        let scan1 = store.next_scan_id(drive).unwrap();
+        assert_eq!(scan1, 1);
+
+        let dir = store.local_seen(drive, root, "Docs", true, 0, 100, 10, scan1).unwrap();
+        let file = store.local_seen(drive, dir, "a.txt", false, 50, 200, 20, scan1).unwrap();
+        store.local_set_hash(file, "h1").unwrap();
+        store.local_set_dirty(file, false).unwrap();
+        assert_eq!(store.local_path(file).unwrap(), vec!["Docs", "a.txt"]);
+        assert!(store.local_has_present_children(dir).unwrap());
+        assert!(store.local_has_children(dir).unwrap());
+
+        // Rescanning identical file preserves hash and clean state.
+        let scan2 = store.next_scan_id(drive).unwrap();
+        assert_eq!(store.local_seen(drive, root, "Docs", true, 0, 100, 10, scan2).unwrap(), dir);
+        assert_eq!(store.local_seen(drive, dir, "a.txt", false, 50, 200, 20, scan2).unwrap(), file);
+        let row = store.local_get(file).unwrap().unwrap();
+        assert_eq!(row.hash.as_deref(), Some("h1"));
+        assert!(store.dirty_local(drive, 0, 10).unwrap().iter().all(|r| r.node_id != file));
+
+        // Modifying size/mtime clears hash and marks dirty.
+        store.local_seen(drive, dir, "a.txt", false, 60, 250, 20, scan2).unwrap();
+        let row = store.local_get(file).unwrap().unwrap();
+        assert!(row.hash.is_none());
+        assert_eq!(row.size, 60);
+        assert!(store.dirty_local(drive, 0, 10).unwrap().iter().any(|r| r.node_id == file));
+
+        // Replacing a file with a folder of the same name tombstones the old file.
+        let dir_replacing = store.local_seen(drive, dir, "a.txt", true, 0, 300, 30, scan2).unwrap();
+        assert_ne!(dir_replacing, file);
+        let old = store.local_get(file).unwrap().unwrap();
+        assert!(old.name.contains(TOMBSTONE_MARK));
+        assert_eq!(store.local_path(file).unwrap(), vec!["Docs", "a.txt"]);
+
+        // local_keep_subtree preserves unread subtrees across local_finish_scan.
+        let scan3 = store.next_scan_id(drive).unwrap();
+        assert_eq!(store.local_rename_candidates(drive, 0, false, scan3).unwrap().len(), 0);
+        let candidates = store.local_rename_candidates(drive, 20, false, scan3).unwrap();
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].node_id, file);
+
+        store.local_renamed(file, root, "renamed.txt", 400, scan3).unwrap();
+        assert_eq!(store.local_path(file).unwrap(), vec!["renamed.txt"]);
+
+        store.local_keep_subtree(drive, dir, scan3).unwrap();
+        let vanished = store.local_finish_scan(drive, scan3).unwrap();
+        assert_eq!(vanished, 0);
+
+        // Mark absent, revive, move (parked), insert, set_stat, and forget cascade.
+        store.local_mark_absent(file).unwrap();
+        assert!(!store.local_get(file).unwrap().unwrap().present);
+        store.local_revive(file).unwrap();
+        assert!(store.local_get(file).unwrap().unwrap().present);
+
+        store.local_move(file, dir, ".parked", true).unwrap();
+        let moved = store.local_get(file).unwrap().unwrap();
+        assert!(moved.parked);
+        assert_eq!(moved.parent_node, Some(dir));
+
+        let inserted = store
+            .local_insert(drive, dir, "written.txt", false, 10, 500, 99, Some("h99"))
+            .unwrap();
+        store.local_set_stat(inserted, 15, 550, 100, Some("h100")).unwrap();
+        let ins = store.local_get(inserted).unwrap().unwrap();
+        assert_eq!((ins.size, ins.file_id, ins.hash.as_deref()), (15, 100, Some("h100")));
+
+        store.local_forget(dir).unwrap();
+        assert!(store.local_get(dir).unwrap().is_none());
+        assert!(store.local_get(inserted).unwrap().is_none());
+    }
+
+    #[test]
+    fn synced_tree_put_upsert_lookup_count_and_forget() {
+        let (store, drive) = setup();
+        let root = store.local_root(drive).unwrap();
+        let node = store
+            .local_insert(drive, root, "doc.txt", false, 42, 1000, 7, Some("h1"))
+            .unwrap();
+
+        let initial = SyncedRow {
+            remote_id: "rem-1".into(),
+            node_id: node,
+            parent_remote_id: Some("root".into()),
+            name: "doc.txt".into(),
+            is_folder: false,
+            hash: Some("h1".into()),
+            etag: Some("e1".into()),
+            local_size: 42,
+            local_mtime_ns: 1000,
+        };
+        store.synced_put(drive, &initial).unwrap();
+        assert_eq!(store.synced_count(drive).unwrap(), 1);
+
+        let by_rem = store.synced_by_remote(drive, "rem-1").unwrap().unwrap();
+        assert_eq!(by_rem.node_id, node);
+        assert_eq!(by_rem.etag.as_deref(), Some("e1"));
+
+        let by_node = store.synced_by_node(node).unwrap().unwrap();
+        assert_eq!(by_node.remote_id, "rem-1");
+
+        // Upsert updates existing synced row in place.
+        let updated = SyncedRow {
+            etag: Some("e2".into()),
+            local_size: 84,
+            ..initial
+        };
+        store.synced_put(drive, &updated).unwrap();
+        assert_eq!(store.synced_count(drive).unwrap(), 1);
+        let after = store.synced_by_remote(drive, "rem-1").unwrap().unwrap();
+        assert_eq!(after.etag.as_deref(), Some("e2"));
+        assert_eq!(after.local_size, 84);
+
+        store.synced_forget(drive, "rem-1").unwrap();
+        assert_eq!(store.synced_count(drive).unwrap(), 0);
+        assert!(store.synced_by_node(node).unwrap().is_none());
+    }
+}

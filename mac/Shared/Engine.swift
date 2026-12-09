@@ -26,23 +26,30 @@ final class Engine: @unchecked Sendable {
         return dir
     }
 
-    /// Per-domain data folder matching `bd_ffi::profiles`:
-    /// `"onedrive"` uses the root BetterDrive folder; `"onedrive-<N>"` uses `accounts/<N>`.
-    static func dataDirectory(for domain: NSFileProviderDomain) throws -> URL {
-        let root = try dataDirectory()
-        let raw = domain.identifier.rawValue
+    /// Pure per-domain folder resolution matching `bd_ffi::profiles`:
+    /// `"onedrive"` uses `root`; `"onedrive-<N>"` (with `N > 1`) uses `root/accounts/<N>`.
+    static func domainDirectory(root: URL, domainIdentifier raw: String) -> URL {
         if raw == "onedrive" {
             return root
         }
         let prefix = "onedrive-"
         if raw.hasPrefix(prefix), let num = Int(raw.dropFirst(prefix.count)), num > 1 {
-            let dir = root
+            return root
                 .appendingPathComponent("accounts", isDirectory: true)
                 .appendingPathComponent(String(num), isDirectory: true)
-            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-            return dir
         }
         return root
+    }
+
+    /// Per-domain data folder matching `bd_ffi::profiles`:
+    /// `"onedrive"` uses the root BetterDrive folder; `"onedrive-<N>"` uses `accounts/<N>`.
+    static func dataDirectory(for domain: NSFileProviderDomain) throws -> URL {
+        let root = try dataDirectory()
+        let dir = domainDirectory(root: root, domainIdentifier: domain.identifier.rawValue)
+        if dir != root {
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        }
+        return dir
     }
 
     init(dataDirectory: URL) throws {

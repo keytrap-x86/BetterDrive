@@ -1007,6 +1007,7 @@ fn prepare(config: &Config) -> Result<Prepared, String> {
             folder: config.folder.clone(),
             data: config.data_dir.join("folder"),
             root_id: root.id.clone(),
+            settle: None,
         };
         let mounted = Arc::new(bd_fuse::mount(&options, drive.clone())?);
         // Remembered only AFTER mounting succeeds so `is_registered` never lies.
