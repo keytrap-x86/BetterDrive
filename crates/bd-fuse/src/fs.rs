@@ -353,7 +353,10 @@ impl Shared {
             }
         }
         let listing = self.listing(parent_id)?;
-        Ok(listing.by_name.get(name).map(|&i| Found::Remote(listing.entries[i].clone())))
+        Ok(listing
+            .by_name
+            .get(name)
+            .map(|&i| Found::Remote(listing.entries[i].clone())))
     }
 
     fn cache_writable(&self, key: String, answer: bool) {
@@ -559,7 +562,11 @@ impl Shared {
             Kind::Local { name } => {
                 let path = self.local_path(&node.parent_id, &name);
                 let mut open = lock(&self.local)?;
-                let file = File::options().read(true).write(write).open(&path).map_err(Errno::from)?;
+                let file = File::options()
+                    .read(true)
+                    .write(write)
+                    .open(&path)
+                    .map_err(Errno::from)?;
                 *open.entry(path.clone()).or_insert(0) += 1;
                 drop(open);
                 self.register(Handle::Local { file, path })
@@ -660,7 +667,14 @@ impl Shared {
         }
     }
 
-    fn rename(&self, parent: INodeNo, name: &OsStr, new_parent: INodeNo, new_name: &OsStr, flags: RenameFlags) -> Result<(), Errno> {
+    fn rename(
+        &self,
+        parent: INodeNo,
+        name: &OsStr,
+        new_parent: INodeNo,
+        new_name: &OsStr,
+        flags: RenameFlags,
+    ) -> Result<(), Errno> {
         let (from, to) = (self.folder(parent)?, self.folder(new_parent)?);
         let (name, new_name) = (Self::name(name)?, Self::name(new_name)?);
         if flags.intersects(RenameFlags::RENAME_EXCHANGE | RenameFlags::RENAME_WHITEOUT) {
@@ -854,9 +868,13 @@ impl Shared {
             let Some(parent_id) = folder.file_name().to_str().and_then(decode) else {
                 continue;
             };
-            let Ok(files) = std::fs::read_dir(folder.path()) else { continue };
+            let Ok(files) = std::fs::read_dir(folder.path()) else {
+                continue;
+            };
             for file in files.flatten() {
-                let Ok(name) = file.file_name().into_string() else { continue };
+                let Ok(name) = file.file_name().into_string() else {
+                    continue;
+                };
                 if !self.stays_aside(&name) {
                     self.send_created(&parent_id, &name, &file.path(), &mut sent);
                 }
@@ -1101,7 +1119,15 @@ impl Filesystem for Fs {
         let s = &self.0;
         let done = size.map_or(Ok(()), |size| s.resize(ino, size)).and_then(|()| {
             // Dates are kept for files that stay here; OneDrive sets its own.
-            if let (Some(mtime), Ok(Node { kind: Kind::Local { name }, parent_id, .. })) = (mtime, s.node(ino)) {
+            if let (
+                Some(mtime),
+                Ok(Node {
+                    kind: Kind::Local { name },
+                    parent_id,
+                    ..
+                }),
+            ) = (mtime, s.node(ino))
+            {
                 let when = match mtime {
                     TimeOrNow::SpecificTime(when) => when,
                     TimeOrNow::Now => SystemTime::now(),
@@ -1155,7 +1181,11 @@ impl Filesystem for Fs {
                 return Err(Errno::EEXIST);
             }
             if s.stays_aside(name) {
-                s.refuse("create_folder", name, "folders that are not synced cannot be created in this folder");
+                s.refuse(
+                    "create_folder",
+                    name,
+                    "folders that are not synced cannot be created in this folder",
+                );
                 return Err(Errno::EPERM);
             }
             let entry = s
@@ -1259,9 +1289,7 @@ impl Filesystem for Fs {
         let s = &self.0;
         let done = s.handle(fh).and_then(|handle| match &*handle {
             Handle::Remote { write: false, .. } => Err(Errno::EBADF),
-            Handle::Remote { content, how, .. } => {
-                lock(content)?.write(&*s.source, offset, data, how).map_err(errno)
-            }
+            Handle::Remote { content, how, .. } => lock(content)?.write(&*s.source, offset, data, how).map_err(errno),
             Handle::Local { file, .. } => file.write_all_at(data, offset).map_err(Errno::from),
             Handle::Dir(_) => Err(Errno::EISDIR),
         });
@@ -1313,19 +1341,27 @@ impl Filesystem for Fs {
             let listing = s.listing(&folder_id)?;
             let locals = s.locals(&folder_id);
             let nodes = lock(&s.nodes)?;
-            let up = nodes.by_ino.get(&ino.0).map_or(1, |node| {
-                nodes.known(&remote_key(&node.parent_id)).unwrap_or(1)
-            });
+            let up = nodes
+                .by_ino
+                .get(&ino.0)
+                .map_or(1, |node| nodes.known(&remote_key(&node.parent_id)).unwrap_or(1));
             let mut rows = vec![
                 (ino.0, FileType::Directory, OsString::from(".")),
                 (up, FileType::Directory, OsString::from("..")),
             ];
             for (name, _) in &locals {
                 let key = local_key(&folder_id, &name.to_string_lossy());
-                rows.push((nodes.known(&key).unwrap_or(UNKNOWN_INO), FileType::RegularFile, name.clone()));
+                rows.push((
+                    nodes.known(&key).unwrap_or(UNKNOWN_INO),
+                    FileType::RegularFile,
+                    name.clone(),
+                ));
             }
             for entry in &listing.entries {
-                if locals.iter().any(|(name, _)| name.to_str() == Some(entry.name.as_str())) {
+                if locals
+                    .iter()
+                    .any(|(name, _)| name.to_str() == Some(entry.name.as_str()))
+                {
                     continue;
                 }
                 let kind = if entry.is_folder {

@@ -570,8 +570,7 @@ fn a_folder_is_listed_downloaded_on_read_and_follows_the_source() {
         const FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS: u32 = 0x0040_0000;
 
         let local_path = root.join("Papers").join("local.txt");
-        let (ok, text) = act(
-            r#"
+        let (ok, text) = act(r#"
 Add-Type -TypeDefinition @'
 using System;
 using System.Runtime.InteropServices;
@@ -586,8 +585,7 @@ $p = Join-Path $env:BD_ROOT 'Papers\local.txt'
 $f = [IO.File]::Open($p, [IO.FileMode]::Open, [IO.FileAccess]::ReadWrite, [IO.FileShare]::ReadWrite)
 try { [Runtime.InteropServices.Marshal]::ThrowExceptionForHR([CfPinTest]::CfSetPinState($f.SafeFileHandle.DangerousGetHandle(), 2, 0, [IntPtr]::Zero)) }
 finally { $f.Dispose() }
-"#,
-        );
+"#);
         assert!(ok, "setting unpinned state failed: {text}");
         let mut dehydrated = false;
         for _ in 0..40 {
@@ -608,9 +606,11 @@ finally { $f.Dispose() }
         // Re-hydrate and verify direct external CfDehydratePlaceholder succeeds
         // through SyncFilter::dehydrate without deadlocking or rejecting.
         let (ok, text) = act(&format!("[IO.File]::ReadAllText({})", at("Papers\\local.txt")));
-        assert!(ok && text.contains("made here"), "re-hydrating unpinned file failed: {text}");
-        let (ok, text) = act(
-            r#"
+        assert!(
+            ok && text.contains("made here"),
+            "re-hydrating unpinned file failed: {text}"
+        );
+        let (ok, text) = act(r#"
 Add-Type -TypeDefinition @'
 using System;
 using System.Runtime.InteropServices;
@@ -623,8 +623,7 @@ $p = Join-Path $env:BD_ROOT 'Papers\local.txt'
 $f = [IO.File]::Open($p, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::None)
 try { [Runtime.InteropServices.Marshal]::ThrowExceptionForHR([CfDehydrateTest]::CfDehydratePlaceholder($f.SafeFileHandle.DangerousGetHandle(), 0, -1, 0, [IntPtr]::Zero)) }
 finally { $f.Dispose() }
-"#,
-        );
+"#);
         assert!(ok, "external CfDehydratePlaceholder failed: {text}");
         let attrs = std::fs::symlink_metadata(&local_path).unwrap().file_attributes();
         assert_ne!(

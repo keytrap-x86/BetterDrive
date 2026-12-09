@@ -34,8 +34,7 @@ const BETTERDRIVE_PROVIDER_KEY: &str = r"SOFTWARE\SyncEngines\Providers\BetterDr
 const LEGACY_ONEDRIVE_PROVIDER_KEY: &str = r"SOFTWARE\SyncEngines\Providers\OneDrive";
 const ONEDRIVE_BUSINESS1_SCOPE_KEY: &str =
     r"SOFTWARE\Microsoft\OneDrive\Accounts\Business1\ScopeIdToMountPointPathCache";
-const ONEDRIVE_BUSINESS1_TENANTS_KEY: &str =
-    r"SOFTWARE\Microsoft\OneDrive\Accounts\Business1\Tenants\BetterDrive";
+const ONEDRIVE_BUSINESS1_TENANTS_KEY: &str = r"SOFTWARE\Microsoft\OneDrive\Accounts\Business1\Tenants\BetterDrive";
 const LEGACY_SUBKEY_PREFIX: &str = "BetterDrive_";
 const LEGACY_ORIGINAL_HANDLER_VALUE: &str = "BetterDriveOriginalHandler";
 const TAKEOVER_MARKER_VALUE: &str = "BetterDriveTakeover";
@@ -251,7 +250,9 @@ impl Default for WindowsOfficeIntegration {
 
 impl WindowsOfficeIntegration {
     pub fn new() -> Self {
-        Self { core: OfficeCore::new() }
+        Self {
+            core: OfficeCore::new(),
+        }
     }
 
     pub fn core(&self) -> &OfficeCore {
@@ -307,7 +308,12 @@ mod tests {
     use bd_model::{AccountKind, RemoteChange, RemoteItem};
     use bd_store::Store;
 
-    fn setup_fixture(dir: &Path, filename: &str, local_bytes: &[u8], remote_bytes: Option<&[u8]>) -> (PathBuf, PathBuf) {
+    fn setup_fixture(
+        dir: &Path,
+        filename: &str,
+        local_bytes: &[u8],
+        remote_bytes: Option<&[u8]>,
+    ) -> (PathBuf, PathBuf) {
         let mount = dir.join("mount");
         let sub = mount.join("Répertoires partagés").join("Éléna Moreau");
         std::fs::create_dir_all(&sub).unwrap();

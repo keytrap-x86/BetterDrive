@@ -807,8 +807,8 @@ impl<R: RemoteDrive> Engine<R> {
             // the directory listing actually contains the exact old filename before treating
             // it as a hard link.
             let old_path = self.path_of(cand.node_id)?;
-            let still_there = stat(&old_path).is_ok_and(|old| old.file_id == st.file_id)
-                && exact_entry_exists(&old_path);
+            let still_there =
+                stat(&old_path).is_ok_and(|old| old.file_id == st.file_id) && exact_entry_exists(&old_path);
             if still_there {
                 continue;
             }
@@ -1892,9 +1892,7 @@ fn exact_entry_exists(path: &Path) -> bool {
     let Ok(entries) = std::fs::read_dir(parent) else {
         return false;
     };
-    entries
-        .flatten()
-        .any(|entry| entry.file_name() == wanted)
+    entries.flatten().any(|entry| entry.file_name() == wanted)
 }
 
 #[cfg(test)]

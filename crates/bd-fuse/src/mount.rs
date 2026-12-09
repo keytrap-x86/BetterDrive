@@ -54,7 +54,10 @@ pub fn mount(options: &Options, source: Arc<dyn Source>) -> Result<Mount, String
         .next()
         .is_some();
     if occupied {
-        return Err(format!("{} is not empty: the drive needs an empty folder", folder.display()));
+        return Err(format!(
+            "{} is not empty: the drive needs an empty folder",
+            folder.display()
+        ));
     }
     let cache = Cache::open(&options.data.join("contents")).map_err(|e| format!("opening the cache: {e}"))?;
     let aside = options.data.join("aside");

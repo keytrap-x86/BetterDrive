@@ -223,10 +223,7 @@ impl DownloadEstimate {
 
     /// True when the download fits on disk but leaves very little breathing room.
     pub fn low_margin(&self) -> bool {
-        self.total_bytes > 0
-            && self
-                .remaining_after()
-                .is_some_and(|rem| rem < Self::LOW_MARGIN_BYTES)
+        self.total_bytes > 0 && self.remaining_after().is_some_and(|rem| rem < Self::LOW_MARGIN_BYTES)
     }
 }
 
@@ -245,7 +242,10 @@ pub enum DiskUsage {
     #[default]
     Idle,
     Loading,
-    Ready { files: u64, bytes: u64 },
+    Ready {
+        files: u64,
+        bytes: u64,
+    },
     Unavailable,
 }
 
@@ -305,7 +305,10 @@ pub fn profile_folder_label(id: &str) -> String {
 
 /// Formats a list of Windows profile folder identifiers in the current language.
 pub fn format_profile_folders(ids: &[String]) -> String {
-    ids.iter().map(|id| profile_folder_label(id)).collect::<Vec<_>>().join(", ")
+    ids.iter()
+        .map(|id| profile_folder_label(id))
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 /// A size for people, in the units of the current language: 1.5 GB, 320 MB.
@@ -439,8 +442,8 @@ pub struct AppState {
 /// Calls the engine and returns the value of `ok`, or `(code, message)` on failure.
 pub(crate) fn call_detailed(bridge: &Bridge, op: &str, mut params: Value) -> Result<Value, (String, String)> {
     params["op"] = json!(op);
-    let reply: Value = serde_json::from_str(&bridge.call(&params.to_string()))
-        .map_err(|e| ("internal".to_owned(), e.to_string()))?;
+    let reply: Value =
+        serde_json::from_str(&bridge.call(&params.to_string())).map_err(|e| ("internal".to_owned(), e.to_string()))?;
     match reply.get("error").and_then(Value::as_str) {
         Some(message) => {
             let code = reply
@@ -804,11 +807,7 @@ impl AppState {
             cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
                 let (found, stopped, migrated) = cx
                     .background_spawn(async move {
-                        (
-                            host.find_onedrive(),
-                            host.onedrive_stopped(),
-                            host.migrated_folders(),
-                        )
+                        (host.find_onedrive(), host.onedrive_stopped(), host.migrated_folders())
                     })
                     .await;
                 let _ = this.update(cx, |this, cx| {
@@ -851,7 +850,11 @@ impl AppState {
                 let window_open = crate::is_window_open();
                 half_tick = half_tick.wrapping_add(1);
                 let poll_activity = !window_open || half_tick.is_multiple_of(2);
-                let cur_log_seq = if window_open { bd_activity::log_seq() } else { seen_log_seq };
+                let cur_log_seq = if window_open {
+                    bd_activity::log_seq()
+                } else {
+                    seen_log_seq
+                };
                 let logs_dirty = window_open && cur_log_seq != seen_log_seq;
                 if !poll_activity && !logs_dirty {
                     continue;
@@ -868,7 +871,11 @@ impl AppState {
                         } else {
                             None
                         };
-                        let logs = if logs_dirty { Some((cur_log_seq, bd_activity::logs())) } else { None };
+                        let logs = if logs_dirty {
+                            Some((cur_log_seq, bd_activity::logs()))
+                        } else {
+                            None
+                        };
                         (ap, logs)
                     })
                     .await;
@@ -879,8 +886,7 @@ impl AppState {
                     let mut changed = false;
                     if let Some((activity, prefs)) = activity_and_prefs {
                         if activity_changed(&activity, &this.activity) {
-                            let finished_transfers =
-                                !this.activity.running.is_empty() && activity.running.is_empty();
+                            let finished_transfers = !this.activity.running.is_empty() && activity.running.is_empty();
                             this.activity = activity;
                             if finished_transfers && this.folder_enabled == Some(true) {
                                 this.refresh_disk_usage(cx);
@@ -1018,10 +1024,7 @@ impl AppState {
                     }
                     changed = true;
                 }
-                if this.signed_in
-                    && this.folder_enabled == Some(true)
-                    && matches!(this.disk_usage, DiskUsage::Idle)
-                {
+                if this.signed_in && this.folder_enabled == Some(true) && matches!(this.disk_usage, DiskUsage::Idle) {
                     this.refresh_disk_usage(cx);
                     changed = true;
                 }
@@ -1233,9 +1236,7 @@ impl AppState {
         }
         cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
             let (activity, log_seq, logs) = cx
-                .background_spawn(async move {
-                    (bd_activity::snapshot(), bd_activity::log_seq(), bd_activity::logs())
-                })
+                .background_spawn(async move { (bd_activity::snapshot(), bd_activity::log_seq(), bd_activity::logs()) })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 this.activity = activity;
@@ -1378,7 +1379,13 @@ impl AppState {
         }
         self.account
             .as_ref()
-            .map(|a| if a.email.is_empty() { a.name.as_ref() } else { a.email.as_ref() })
+            .map(|a| {
+                if a.email.is_empty() {
+                    a.name.as_ref()
+                } else {
+                    a.email.as_ref()
+                }
+            })
             .filter(|s| !s.is_empty())
             .map(str::to_owned)
     }
@@ -1437,12 +1444,9 @@ impl AppState {
         cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
             let recovered = cx
                 .background_spawn(async move {
-                    call(&bridge, "status", json!({}))
-                        .ok()
-                        .is_some_and(|reply| {
-                            reply["signedIn"].as_bool().unwrap_or(false)
-                                && reply["ready"].as_bool().unwrap_or(false)
-                        })
+                    call(&bridge, "status", json!({})).ok().is_some_and(|reply| {
+                        reply["signedIn"].as_bool().unwrap_or(false) && reply["ready"].as_bool().unwrap_or(false)
+                    })
                 })
                 .await;
             if recovered {
@@ -1613,12 +1617,7 @@ impl AppState {
 
     /// Best human-readable identifier of the Microsoft account expected for this space.
     fn sign_in_account_label(&self) -> Option<String> {
-        if let Some(email) = self
-            .account
-            .as_ref()
-            .map(|a| a.email.trim())
-            .filter(|e| !e.is_empty())
-        {
+        if let Some(email) = self.account.as_ref().map(|a| a.email.trim()).filter(|e| !e.is_empty()) {
             return Some(email.to_owned());
         }
         if let Ok(dir) = self.host.data_dir() {
@@ -1826,11 +1825,7 @@ impl AppState {
             cx,
             move |_, host| {
                 host.set_folder(enabled)?;
-                let usage = if enabled {
-                    host.local_disk_usage()
-                } else {
-                    Some((0, 0))
-                };
+                let usage = if enabled { host.local_disk_usage() } else { Some((0, 0)) };
                 Ok(usage)
             },
             move |this, usage| {
@@ -2115,11 +2110,8 @@ impl AppState {
             .iter()
             .filter(|task| task.account.is_empty() || task.account == self.data_path.as_ref())
             .collect();
-        let file_tasks: Vec<&bd_activity::Running> = account_tasks
-            .iter()
-            .copied()
-            .filter(|t| t.kind != Kind::Read)
-            .collect();
+        let file_tasks: Vec<&bd_activity::Running> =
+            account_tasks.iter().copied().filter(|t| t.kind != Kind::Read).collect();
         let read_task = account_tasks.iter().copied().find(|t| t.kind == Kind::Read);
 
         if self.downloading_all {
@@ -2230,8 +2222,8 @@ impl AppState {
                     (d, tot)
                 }
             });
-            let pct = (total_bytes > 0)
-                .then(|| ((done_bytes as f64 / total_bytes as f64) * 100.0).clamp(0.0, 100.0) as f32);
+            let pct =
+                (total_bytes > 0).then(|| ((done_bytes as f64 / total_bytes as f64) * 100.0).clamp(0.0, 100.0) as f32);
             let title: SharedString = match current_name {
                 Some(name) if count > 1 => format!("{count_label} · {name} +{}", count - 1).into(),
                 Some(name) => format!("{count_label} · {name}").into(),
@@ -2246,9 +2238,7 @@ impl AppState {
                 ))
             });
             let sidebar_label: SharedString = match (count, pct) {
-                (1, Some(p)) => t!("sync.sidebar_one_pct", pct = format!("{p:.0}%"))
-                    .into_owned()
-                    .into(),
+                (1, Some(p)) => t!("sync.sidebar_one_pct", pct = format!("{p:.0}%")).into_owned().into(),
                 (n, Some(p)) => t!(
                     "sync.sidebar_many_pct",
                     count = group_thousands(n as u64),
@@ -2273,9 +2263,8 @@ impl AppState {
 
         let read_items = read_task.map(|r| r.done).unwrap_or(self.reading_items);
         if read_task.is_some() || self.reading_items > 0 {
-            let pct = (self.known_item_count > 0 && read_items > 0).then(|| {
-                ((read_items as f64 / self.known_item_count as f64) * 100.0).clamp(2.0, 98.0) as f32
-            });
+            let pct = (self.known_item_count > 0 && read_items > 0)
+                .then(|| ((read_items as f64 / self.known_item_count as f64) * 100.0).clamp(2.0, 98.0) as f32);
             let title: SharedString = if read_items > 0 {
                 t!("sync.progress_reading", items = group_thousands(read_items))
                     .into_owned()
@@ -2548,9 +2537,7 @@ impl AppState {
         let candidates: Vec<&crate::host::DetectedDrive> = found
             .drives
             .iter()
-            .filter(|d| {
-                d.can_take_over_in_place && d.kind != Some(crate::host::DetectedDriveKind::SharePointLibrary)
-            })
+            .filter(|d| d.can_take_over_in_place && d.kind != Some(crate::host::DetectedDriveKind::SharePointLibrary))
             .collect();
         if candidates.is_empty() {
             return None;
@@ -2717,8 +2704,7 @@ impl AppState {
                 let mut synced_items = first_read["upserted"].as_u64().unwrap_or(0);
                 if synced_items == 0 {
                     if let Ok(stats) = call(&bridge, "drive_stats", json!({})) {
-                        synced_items =
-                            stats["files"].as_u64().unwrap_or(0) + stats["folders"].as_u64().unwrap_or(0);
+                        synced_items = stats["files"].as_u64().unwrap_or(0) + stats["folders"].as_u64().unwrap_or(0);
                     }
                 }
                 let mut takeover_notice: Option<String> = None;
@@ -2775,7 +2761,18 @@ impl AppState {
                     synced_items,
                 ))
             },
-            |this, (launch, prefs, onedrive, onedrive_stopped, takeover_active, migrated_folders, takeover_notice, setup_err, synced_items)| {
+            |this,
+             (
+                launch,
+                prefs,
+                onedrive,
+                onedrive_stopped,
+                takeover_active,
+                migrated_folders,
+                takeover_notice,
+                setup_err,
+                synced_items,
+            )| {
                 this.settings.onboarded = true;
                 this.settings.save();
                 this.launch_at_login = launch;
@@ -2801,12 +2798,7 @@ impl AppState {
                         .folder_name
                         .as_deref()
                         .filter(|s| !s.is_empty())
-                        .or_else(|| {
-                            this.account
-                                .as_ref()
-                                .map(|a| a.name.as_ref())
-                                .filter(|s| !s.is_empty())
-                        })
+                        .or_else(|| this.account.as_ref().map(|a| a.name.as_ref()).filter(|s| !s.is_empty()))
                         .unwrap_or("SharePoint");
                     t!("notify.first_sync_library_title", name = name).into_owned()
                 } else {
@@ -3045,13 +3037,9 @@ impl AppState {
         let host = self.host.clone();
         cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
             let (found, stopped, migrated) = cx
-                .background_spawn(async move {
-                    (
-                        host.find_onedrive(),
-                        host.onedrive_stopped(),
-                        host.migrated_folders(),
-                    )
-                })
+                .background_spawn(
+                    async move { (host.find_onedrive(), host.onedrive_stopped(), host.migrated_folders()) },
+                )
                 .await;
             let _ = this.update(cx, |this, cx| {
                 if this.onedrive != found || this.onedrive_stopped != stopped || this.migrated_folders != migrated {

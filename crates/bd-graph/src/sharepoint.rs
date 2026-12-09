@@ -293,8 +293,8 @@ fn parse_perms_page(json: &Value, force_checkout: bool, current_user_id: Option<
             };
             let is_folder = row.get("FSObjType").and_then(parse_i64) == Some(1);
             let checkout_uid = row.get("CheckoutUserId").and_then(parse_i64).filter(|&id| id > 0);
-            let checked_out_other = !is_folder
-                && checkout_uid.is_some_and(|uid| current_user_id.is_none_or(|me| me != uid));
+            let checked_out_other =
+                !is_folder && checkout_uid.is_some_and(|uid| current_user_id.is_none_or(|me| me != uid));
             items.insert(
                 guid,
                 ItemPermissions::from_sp_low_mask(low, force_checkout, checked_out_other),
@@ -364,7 +364,10 @@ mod tests {
             sharepoint_scope_for_url("https://contoso.sharepoint.com/sites/Team").as_deref(),
             Some("https://contoso.sharepoint.com/AllSites.Read")
         );
-        assert_eq!(sharepoint_scope_for_url("http://insecure.sharepoint.com/sites/Team"), None);
+        assert_eq!(
+            sharepoint_scope_for_url("http://insecure.sharepoint.com/sites/Team"),
+            None
+        );
         assert_eq!(sharepoint_scope_for_url("https://evil.example.com/sites/Team"), None);
         assert_eq!(
             sharepoint_scope_for_url("https://CONTOSO.SHAREPOINT.COM:443/sites/Team").as_deref(),
@@ -477,7 +480,10 @@ mod tests {
         assert!(meta.root_perms.is_read_only(true));
         assert_eq!(meta.current_user_id, Some(7));
 
-        let p1 = client.perms_page(None, meta.force_checkout, meta.current_user_id).await.unwrap();
+        let p1 = client
+            .perms_page(None, meta.force_checkout, meta.current_user_id)
+            .await
+            .unwrap();
         assert_eq!(p1.items["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"], ItemPermissions::FULL);
         assert!(p1.next_link.is_some());
 

@@ -202,8 +202,16 @@ pub fn apply_theme(cx: &mut App) {
 
         // Default (secondary bordered) buttons.
         theme.button = if dark { rgb(0x211F33).into() } else { t.surface };
-        theme.button_hover = if dark { rgb(0x2B2840).into() } else { rgb(0xF2F0FA).into() };
-        theme.button_active = if dark { rgb(0x35314E).into() } else { rgb(0xE8E5F5).into() };
+        theme.button_hover = if dark {
+            rgb(0x2B2840).into()
+        } else {
+            rgb(0xF2F0FA).into()
+        };
+        theme.button_active = if dark {
+            rgb(0x35314E).into()
+        } else {
+            rgb(0xE8E5F5).into()
+        };
         theme.button_foreground = t.fg;
 
         // Secondary filled buttons.
@@ -218,12 +226,32 @@ pub fn apply_theme(cx: &mut App) {
 
         // Primary CTA buttons & Horizon Indigo brand accent.
         theme.primary = t.primary;
-        theme.primary_hover = if dark { rgb(0x9B95FF).into() } else { rgb(0x473DD4).into() };
-        theme.primary_active = if dark { rgb(0x635BFF).into() } else { rgb(0x3B31BD).into() };
+        theme.primary_hover = if dark {
+            rgb(0x9B95FF).into()
+        } else {
+            rgb(0x473DD4).into()
+        };
+        theme.primary_active = if dark {
+            rgb(0x635BFF).into()
+        } else {
+            rgb(0x3B31BD).into()
+        };
         theme.primary_foreground = gpui_kit::white();
-        theme.button_primary = if dark { rgb(0x635BFF).into() } else { rgb(0x564CE6).into() };
-        theme.button_primary_hover = if dark { rgb(0x756EFF).into() } else { rgb(0x473DD4).into() };
-        theme.button_primary_active = if dark { rgb(0x5249EA).into() } else { rgb(0x3B31BD).into() };
+        theme.button_primary = if dark {
+            rgb(0x635BFF).into()
+        } else {
+            rgb(0x564CE6).into()
+        };
+        theme.button_primary_hover = if dark {
+            rgb(0x756EFF).into()
+        } else {
+            rgb(0x473DD4).into()
+        };
+        theme.button_primary_active = if dark {
+            rgb(0x5249EA).into()
+        } else {
+            rgb(0x3B31BD).into()
+        };
         theme.button_primary_foreground = gpui_kit::white();
 
         // Semantic statuses & danger buttons.
@@ -231,12 +259,24 @@ pub fn apply_theme(cx: &mut App) {
         theme.warning = t.warning;
         theme.danger = t.danger;
         theme.button_danger = rgb(0xDC2626).into();
-        theme.button_danger_hover = if dark { rgb(0xEF4444).into() } else { rgb(0xB91C1C).into() };
-        theme.button_danger_active = if dark { rgb(0xB91C1C).into() } else { rgb(0x991B1B).into() };
+        theme.button_danger_hover = if dark {
+            rgb(0xEF4444).into()
+        } else {
+            rgb(0xB91C1C).into()
+        };
+        theme.button_danger_active = if dark {
+            rgb(0xB91C1C).into()
+        } else {
+            rgb(0x991B1B).into()
+        };
         theme.button_danger_foreground = gpui_kit::white();
 
         // Controls: switches, progress bars, scrollbars, and links.
-        theme.switch = if dark { rgb(0x36334F).into() } else { rgb(0xCFCBE0).into() };
+        theme.switch = if dark {
+            rgb(0x36334F).into()
+        } else {
+            rgb(0xCFCBE0).into()
+        };
         theme.progress_bar = t.primary;
         theme.scrollbar_thumb = if dark {
             Hsla::from(rgb(0x6B668A)).opacity(0.55)
@@ -280,8 +320,14 @@ mod tests {
                 t.hover_subtle, t.active_subtle,
                 "dark={dark}: active press state must differ from hover"
             );
-            assert_ne!(t.primary, t.orchid, "dark={dark}: primary and orchid accents must differ");
-            assert_ne!(t.orchid, t.apricot, "dark={dark}: orchid and apricot accents must differ");
+            assert_ne!(
+                t.primary, t.orchid,
+                "dark={dark}: primary and orchid accents must differ"
+            );
+            assert_ne!(
+                t.orchid, t.apricot,
+                "dark={dark}: orchid and apricot accents must differ"
+            );
         }
     }
 

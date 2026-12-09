@@ -71,11 +71,7 @@ pub fn unmount(data_dir: &Path) -> Result<()> {
 pub fn unmount_all(root: &Path) -> Result<()> {
     let mut dirs = vec![root.to_owned()];
     if let Ok(entries) = std::fs::read_dir(root.join("accounts")) {
-        let mut extra: Vec<_> = entries
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| p.is_dir())
-            .collect();
+        let mut extra: Vec<_> = entries.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
         extra.sort();
         dirs.extend(extra);
     }

@@ -333,10 +333,12 @@ impl Host for LinuxHost {
         if self.engine.lock().is_ok_and(|engine| engine.is_none()) {
             return Err(t!("error.folder_unavailable").into_owned());
         }
-        Ok(bd_mount::read_everything_with_progress(&self.folder(), cancel, |files, bytes, name| {
-            progress.update(files, bytes, name);
-        })
-        .1)
+        Ok(
+            bd_mount::read_everything_with_progress(&self.folder(), cancel, |files, bytes, name| {
+                progress.update(files, bytes, name);
+            })
+            .1,
+        )
     }
     fn available_disk_space(&self) -> Option<u64> {
         // On Linux, FUSE stores downloaded file contents in `data_dir/contents`.
@@ -393,7 +395,8 @@ impl Host for LinuxHost {
             return Err(t!("error.folder_place_invalid").into_owned());
         }
         let home = dirs::home_dir().ok_or_else(|| t!("error.no_data_dir").into_owned())?;
-        let canon_od = std::fs::canonicalize(onedrive_folder).map_err(|_| t!("error.folder_place_invalid").into_owned())?;
+        let canon_od =
+            std::fs::canonicalize(onedrive_folder).map_err(|_| t!("error.folder_place_invalid").into_owned())?;
         let canon_home = std::fs::canonicalize(&home).unwrap_or_else(|_| home.clone());
         let canon_data = std::fs::canonicalize(&self.data_dir).unwrap_or_else(|_| self.data_dir.clone());
         // Never allow renaming `$HOME`, `/`, or any directory containing/inside BetterDrive's own data dir.
@@ -589,8 +592,7 @@ impl Host for LinuxHost {
         let exe = std::env::current_exe().ok()?;
         let home = dirs::home_dir()?;
         let expected = home.join(".local/bin/betterdrive-app");
-        let matches = exe == expected
-            || std::fs::canonicalize(&exe).ok() == std::fs::canonicalize(&expected).ok();
+        let matches = exe == expected || std::fs::canonicalize(&exe).ok() == std::fs::canonicalize(&expected).ok();
         matches.then_some("-linux-x86_64.tar.gz")
     }
     fn install_update(&self, file: &std::path::Path) -> Result<(), String> {
@@ -748,7 +750,11 @@ fn is_quick_xor_hash(s: &str) -> bool {
 /// Copies any truly local-only or hash-differing files from `backup_root` into the
 /// newly mounted BetterDrive folder `dst_root`, checking `state.db` via `bd_ffi::Bridge`
 /// so already-synced files are never redundantly uploaded.
-fn copy_unsynced_from_backup(backup_root: &std::path::Path, dst_root: &std::path::Path, data_dir: &std::path::Path) -> u64 {
+fn copy_unsynced_from_backup(
+    backup_root: &std::path::Path,
+    dst_root: &std::path::Path,
+    data_dir: &std::path::Path,
+) -> u64 {
     let Ok(bridge) = bd_ffi::Bridge::open(data_dir) else {
         return 0;
     };
@@ -785,10 +791,7 @@ fn copy_unsynced_dir(
         }
         let name = entry.file_name();
         let name_str = name.to_string_lossy();
-        if bd_ffi::write::stays_local(&name_str)
-            || bd_fuse::is_scratch(&name_str)
-            || prefs.excludes(&name_str)
-        {
+        if bd_ffi::write::stays_local(&name_str) || bd_fuse::is_scratch(&name_str) || prefs.excludes(&name_str) {
             continue;
         }
         let src_path = entry.path();
@@ -812,7 +815,10 @@ fn copy_unsynced_dir(
             continue;
         }
         let Ok(meta) = entry.metadata() else { continue };
-        let should_copy = match remote.as_ref().filter(|v| v.get("folder").and_then(serde_json::Value::as_bool) != Some(true)) {
+        let should_copy = match remote
+            .as_ref()
+            .filter(|v| v.get("folder").and_then(serde_json::Value::as_bool) != Some(true))
+        {
             None => true,
             Some(item) => {
                 let remote_size = item.get("size").and_then(serde_json::Value::as_u64).unwrap_or(0);
@@ -824,7 +830,9 @@ fn copy_unsynced_dir(
                 if meta.len() != remote_size {
                     true
                 } else if let Some(expected) = remote_hash {
-                    bd_hash::hash_file(&src_path).ok().is_some_and(|actual| actual != expected)
+                    bd_hash::hash_file(&src_path)
+                        .ok()
+                        .is_some_and(|actual| actual != expected)
                 } else {
                     false
                 }

@@ -235,10 +235,7 @@ impl GraphClient {
             drop(permit);
             let resp = match sent {
                 Ok(r) => r,
-                Err(e)
-                    if attempt < MAX_ATTEMPTS
-                        && (e.is_timeout() || e.is_connect() || e.is_request()) =>
-                {
+                Err(e) if attempt < MAX_ATTEMPTS && (e.is_timeout() || e.is_connect() || e.is_request()) => {
                     tracing::warn!(attempt, error = %e, "network error, retrying");
                     bd_activity::waiting(bd_activity::Wait::Network, backoff);
                     tokio::time::sleep(backoff).await;
@@ -620,9 +617,7 @@ impl GraphClient {
                 Err(e) => {
                     let recoverable = matches!(
                         e,
-                        GraphError::NameConflict
-                            | GraphError::Http(_)
-                            | GraphError::Status { status: 416, .. }
+                        GraphError::NameConflict | GraphError::Http(_) | GraphError::Status { status: 416, .. }
                     );
                     if recoverable && resyncs < 4 {
                         if let Some(next_start) = self.session_next_offset(&session.upload_url).await {
@@ -664,7 +659,13 @@ fn parse_graph_error(body: &str) -> (Option<String>, String) {
     if let Some(title) = extract_html_title(body) {
         return (None, title);
     }
-    let fallback: String = body.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(300).collect();
+    let fallback: String = body
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(300)
+        .collect();
     (None, fallback)
 }
 
@@ -824,13 +825,7 @@ impl RemoteDrive for GraphClient {
         let etag = (!if_match.is_empty()).then_some(if_match);
         if size > 0 && size > self.simple_upload_max {
             return self
-                .upload_session(
-                    format!("{base}/createUploadSession"),
-                    etag,
-                    "replace",
-                    src,
-                    size,
-                )
+                .upload_session(format!("{base}/createUploadSession"), etag, "replace", src, size)
                 .await;
         }
         let content = bytes::Bytes::from(tokio::fs::read(src).await?);
@@ -940,16 +935,18 @@ fn parse_item_web_actions(v: &serde_json::Value) -> Result<ItemWebActions> {
         .unwrap_or_default()
         .trim_matches(|c| c == '{' || c == '}');
     let item_id = sp["listItemId"].as_str().unwrap_or_default().trim();
-    let (share, manage_access, version_history) =
-        if site.starts_with("https://") && !list.is_empty() && !item_id.is_empty() {
-            (
-                format!("{site}/_layouts/15/sharedialog.aspx?listId={list}&listItemId={item_id}&clientId=sharePoint&ma=0"),
-                format!("{site}/_layouts/15/sharedialog.aspx?listId={list}&listItemId={item_id}&clientId=sharePoint&ma=1"),
-                format!("{site}/_layouts/15/Versions.aspx?list=%7B{list}%7D&ID={item_id}"),
-            )
-        } else {
-            (view_online.clone(), view_online.clone(), view_online.clone())
-        };
+    let (share, manage_access, version_history) = if site.starts_with("https://")
+        && !list.is_empty()
+        && !item_id.is_empty()
+    {
+        (
+            format!("{site}/_layouts/15/sharedialog.aspx?listId={list}&listItemId={item_id}&clientId=sharePoint&ma=0"),
+            format!("{site}/_layouts/15/sharedialog.aspx?listId={list}&listItemId={item_id}&clientId=sharePoint&ma=1"),
+            format!("{site}/_layouts/15/Versions.aspx?list=%7B{list}%7D&ID={item_id}"),
+        )
+    } else {
+        (view_online.clone(), view_online.clone(), view_online.clone())
+    };
     Ok(ItemWebActions {
         view_online,
         share,
@@ -974,7 +971,10 @@ mod tests {
             }
         });
         let a = parse_item_web_actions(&v).unwrap();
-        assert_eq!(a.view_online, "https://contoso.sharepoint.com/sites/Team/Documents/Plan.xlsx");
+        assert_eq!(
+            a.view_online,
+            "https://contoso.sharepoint.com/sites/Team/Documents/Plan.xlsx"
+        );
         assert_eq!(
             a.share,
             "https://contoso.sharepoint.com/sites/Team/_layouts/15/sharedialog.aspx?listId=11111111-2222-3333-4444-555555555555&listItemId=42&clientId=sharePoint&ma=0"

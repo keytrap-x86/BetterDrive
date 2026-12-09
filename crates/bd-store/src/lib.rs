@@ -473,7 +473,9 @@ impl Store {
                     return Ok(0u64);
                 }
                 let mut seq: i64 =
-                    conn.query_row("SELECT change_seq FROM drives WHERE drive_id = ?1", [drive_id], |r| r.get(0))?;
+                    conn.query_row("SELECT change_seq FROM drives WHERE drive_id = ?1", [drive_id], |r| {
+                        r.get(0)
+                    })?;
                 let mut mark_stale = conn.prepare_cached(
                     "UPDATE items SET remote_deleted = 1, dirty = 1, change_seq = ?2 WHERE local_id = ?1",
                 )?;
@@ -737,7 +739,10 @@ mod tests {
         let stats = s
             .apply_delta_page(
                 d,
-                &[item("root", None, "root", true), item("keep", Some("root"), "keep.txt", false)],
+                &[
+                    item("root", None, "root", true),
+                    item("keep", Some("root"), "keep.txt", false),
+                ],
                 None,
                 Some("d2"),
             )
@@ -896,30 +901,45 @@ mod tests {
 
         let mut s = Store::open_in_memory().unwrap();
         let d = drive(&s);
-        let mk_item = |id: &str, parent: Option<&str>, name: &str, is_folder: bool, etag: Option<&str>, co: Option<&str>| {
-            RemoteChange::Upsert(RemoteItem {
-                id: id.into(),
-                parent_id: parent.map(str::to_owned),
-                name: name.into(),
-                is_folder,
-                size: if is_folder { 0 } else { 42 },
-                etag: etag.map(str::to_owned),
-                ctag: Some("c1".into()),
-                quick_xor_hash: None,
-                modified: None,
-                package: false,
-                shared: false,
-                checked_out_by: co.map(str::to_owned),
-            })
-        };
+        let mk_item =
+            |id: &str, parent: Option<&str>, name: &str, is_folder: bool, etag: Option<&str>, co: Option<&str>| {
+                RemoteChange::Upsert(RemoteItem {
+                    id: id.into(),
+                    parent_id: parent.map(str::to_owned),
+                    name: name.into(),
+                    is_folder,
+                    size: if is_folder { 0 } else { 42 },
+                    etag: etag.map(str::to_owned),
+                    ctag: Some("c1".into()),
+                    quick_xor_hash: None,
+                    modified: None,
+                    package: false,
+                    shared: false,
+                    checked_out_by: co.map(str::to_owned),
+                })
+            };
 
         // Initial delta sync with SharePoint-style GUID eTags.
         s.apply_delta_page(
             d,
             &[
                 mk_item("root", None, "root", true, None, None),
-                mk_item("ro_dir", Some("root"), "Policies", true, Some("\"{AAAAAAAA-BBBB-CCCC-DDDD-111111111111},1\""), None),
-                mk_item("doc", Some("ro_dir"), "Handbook.docx", false, Some("\"{22222222-3333-4444-5555-666666666666},3\""), None),
+                mk_item(
+                    "ro_dir",
+                    Some("root"),
+                    "Policies",
+                    true,
+                    Some("\"{AAAAAAAA-BBBB-CCCC-DDDD-111111111111},1\""),
+                    None,
+                ),
+                mk_item(
+                    "doc",
+                    Some("ro_dir"),
+                    "Handbook.docx",
+                    false,
+                    Some("\"{22222222-3333-4444-5555-666666666666},3\""),
+                    None,
+                ),
             ],
             None,
             Some("d1"),
@@ -968,8 +988,22 @@ mod tests {
         s.apply_delta_page(
             d,
             &[
-                mk_item("doc", Some("ro_dir"), "Handbook.docx", false, Some("\"{22222222-3333-4444-5555-666666666666},4\""), Some("bob@contoso.com")),
-                mk_item("new_child", Some("ro_dir"), "NewPolicy.pdf", false, Some("\"{77777777-8888-9999-AAAA-BBBBBBBBBBBB},1\""), None),
+                mk_item(
+                    "doc",
+                    Some("ro_dir"),
+                    "Handbook.docx",
+                    false,
+                    Some("\"{22222222-3333-4444-5555-666666666666},4\""),
+                    Some("bob@contoso.com"),
+                ),
+                mk_item(
+                    "new_child",
+                    Some("ro_dir"),
+                    "NewPolicy.pdf",
+                    false,
+                    Some("\"{77777777-8888-9999-AAAA-BBBBBBBBBBBB},1\""),
+                    None,
+                ),
             ],
             None,
             Some("d2"),
@@ -990,7 +1024,14 @@ mod tests {
         // Checking the file back in clears CHECKED_OUT_OTHER while still preserving non-delete rights.
         s.apply_delta_page(
             d,
-            &[mk_item("doc", Some("ro_dir"), "Handbook.docx", false, Some("\"{22222222-3333-4444-5555-666666666666},5\""), None)],
+            &[mk_item(
+                "doc",
+                Some("ro_dir"),
+                "Handbook.docx",
+                false,
+                Some("\"{22222222-3333-4444-5555-666666666666},5\""),
+                None,
+            )],
             None,
             Some("d3"),
         )

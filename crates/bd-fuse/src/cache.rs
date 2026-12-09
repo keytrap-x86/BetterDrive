@@ -67,8 +67,9 @@ fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
 
 /// Stable across versions of the program: the cache outlives upgrades.
 fn fnv(text: &str) -> u64 {
-    text.bytes()
-        .fold(0xcbf2_9ce4_8422_2325, |h, b| (h ^ b as u64).wrapping_mul(0x0000_0100_0000_01b3))
+    text.bytes().fold(0xcbf2_9ce4_8422_2325, |h, b| {
+        (h ^ b as u64).wrapping_mul(0x0000_0100_0000_01b3)
+    })
 }
 
 fn key(id: &str) -> String {
@@ -260,7 +261,12 @@ impl Content {
 }
 
 fn open(path: &Path) -> std::io::Result<File> {
-    File::options().read(true).write(true).create(true).truncate(false).open(path)
+    File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)
 }
 
 pub struct Cache {
@@ -278,7 +284,9 @@ impl Cache {
             if note.extension().is_none_or(|e| e != "dirty") {
                 continue;
             }
-            let Ok(text) = std::fs::read_to_string(&note) else { continue };
+            let Ok(text) = std::fs::read_to_string(&note) else {
+                continue;
+            };
             let mut lines = text.lines();
             let (Some(id), Some(base), Some(parent_id), Some(name)) =
                 (lines.next(), lines.next(), lines.next(), lines.next())
@@ -417,10 +425,7 @@ impl Cache {
         if idle {
             let Ok(mut live) = self.live.lock() else { return };
             let still_idle = live.get(id).is_some_and(|cur| {
-                Arc::ptr_eq(cur, &entry)
-                    && cur
-                        .try_lock()
-                        .is_ok_and(|c| c.opens == 0 && c.dirty.is_none())
+                Arc::ptr_eq(cur, &entry) && cur.try_lock().is_ok_and(|c| c.opens == 0 && c.dirty.is_none())
             });
             if still_idle {
                 live.remove(id);
@@ -455,7 +460,9 @@ impl Cache {
     /// to be sent. Returns files and bytes freed.
     pub fn free(&self) -> (u64, u64) {
         let mut freed = (0, 0);
-        let Ok(files) = std::fs::read_dir(&self.dir) else { return freed };
+        let Ok(files) = std::fs::read_dir(&self.dir) else {
+            return freed;
+        };
         let paths: Vec<PathBuf> = files.flatten().map(|f| f.path()).collect();
         // Hold `live` while checking and unlinking idle files so `Cache::get()`
         // cannot open a file concurrently with its removal.

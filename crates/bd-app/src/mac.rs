@@ -624,12 +624,10 @@ fn daemon_loop(control: Arc<(Mutex<DaemonState>, Condvar)>) {
             if !bridges.iter().any(|(d, _, _, _)| d == dir) {
                 if let Ok(bridge) = bd_ffi::Bridge::open(dir) {
                     let domain = domain_id_for(dir);
-                    let refusal_count = serde_json::from_str::<serde_json::Value>(
-                        &bridge.call(r#"{"op":"refusals"}"#),
-                    )
-                    .ok()
-                    .and_then(|v| v["ok"].as_array().map(|a| a.len()))
-                    .unwrap_or(0);
+                    let refusal_count = serde_json::from_str::<serde_json::Value>(&bridge.call(r#"{"op":"refusals"}"#))
+                        .ok()
+                        .and_then(|v| v["ok"].as_array().map(|a| a.len()))
+                        .unwrap_or(0);
                     bridges.push((dir.clone(), domain, bridge, refusal_count));
                 }
             }
@@ -679,9 +677,7 @@ fn daemon_loop(control: Arc<(Mutex<DaemonState>, Condvar)>) {
                         }
                     }
                 }
-                if let Ok(reply) = serde_json::from_str::<serde_json::Value>(
-                    &bridge.call(r#"{"op":"refusals"}"#),
-                ) {
+                if let Ok(reply) = serde_json::from_str::<serde_json::Value>(&bridge.call(r#"{"op":"refusals"}"#)) {
                     if let Some(list) = reply["ok"].as_array() {
                         let count = list.len();
                         if count > *known_refusals && settings.notify_refused {

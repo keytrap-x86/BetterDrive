@@ -40,10 +40,8 @@ use crate::host::{DetectedDrive, DetectedDriveKind, MigrationReport, OneDriveFou
 const ONEDRIVE_KEY: &str = r"Software\Microsoft\OneDrive";
 const POLICY_KEY: &str = r"SOFTWARE\Policies\Microsoft\OneDrive";
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
-const STARTUP_APPROVED_RUN_KEY: &str =
-    r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run";
-const DESKTOP_NAMESPACE_KEY: &str =
-    r"Software\Microsoft\Windows\CurrentVersion\Explorer\Desktop\NameSpace";
+const STARTUP_APPROVED_RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run";
+const DESKTOP_NAMESPACE_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Explorer\Desktop\NameSpace";
 const SYNC_ENGINES_ONEDRIVE_KEY: &str = r"SOFTWARE\SyncEngines\Providers\OneDrive";
 const RUN_NAME: &str = "OneDrive";
 const SHELL_FOLDERS_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders";
@@ -121,11 +119,7 @@ const KNOWN_FOLDERS: &[KnownFolderDef] = &[
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(untagged)]
 enum SavedRegValue {
-    Typed {
-        name: String,
-        vtype: u32,
-        bytes: Vec<u8>,
-    },
+    Typed { name: String, vtype: u32, bytes: Vec<u8> },
     LegacyString(String, String),
 }
 
@@ -556,7 +550,11 @@ fn onedrive_accounts_raw() -> Vec<RawOneDriveAccount> {
         let display_name = get_str("DisplayName");
         if let Some(folder_str) = get_str("UserFolder") {
             let folder = PathBuf::from(folder_str);
-            if folder.is_dir() && !out.iter().any(|existing: &RawOneDriveAccount| same_path(&existing.folder, &folder)) {
+            if folder.is_dir()
+                && !out
+                    .iter()
+                    .any(|existing: &RawOneDriveAccount| same_path(&existing.folder, &folder))
+            {
                 out.push(RawOneDriveAccount {
                     key_name: name,
                     is_business,
@@ -633,7 +631,8 @@ fn discover_sharepoint_libraries(accounts: &[RawOneDriveAccount]) -> Vec<(PathBu
             if existing.2.is_none() {
                 existing.2 = url;
             }
-        } else if lib_type.as_deref().is_some_and(|t| t.eq_ignore_ascii_case("teamsite")) && !already_known(&mp, &libs) {
+        } else if lib_type.as_deref().is_some_and(|t| t.eq_ignore_ascii_case("teamsite")) && !already_known(&mp, &libs)
+        {
             let email = accounts.iter().find(|a| a.is_business).and_then(|a| a.email.clone());
             libs.push((mp, email, url));
         }
@@ -692,13 +691,9 @@ fn build_detected_drive(
         warnings.push(rust_i18n::t!("wizard.warn_personal_vault").into_owned());
     }
     if !audit.office_lock_files.is_empty() {
-        warnings.push(
-            rust_i18n::t!("wizard.warn_office_locks", count = audit.office_lock_files.len()).into_owned(),
-        );
+        warnings.push(rust_i18n::t!("wizard.warn_office_locks", count = audit.office_lock_files.len()).into_owned());
     } else if !open_office_apps.is_empty() {
-        warnings.push(
-            rust_i18n::t!("wizard.warn_office_running", apps = open_office_apps.join(", ")).into_owned(),
-        );
+        warnings.push(rust_i18n::t!("wizard.warn_office_running", apps = open_office_apps.join(", ")).into_owned());
     }
     if !audit.partial_modified_files.is_empty() {
         warnings.push(
@@ -710,9 +705,7 @@ fn build_detected_drive(
         );
     }
     if !gpo_policies.is_empty() {
-        warnings.push(
-            rust_i18n::t!("wizard.warn_gpo", policies = gpo_policies.join(", ")).into_owned(),
-        );
+        warnings.push(rust_i18n::t!("wizard.warn_gpo", policies = gpo_policies.join(", ")).into_owned());
     }
     let sync_root_id = audit.sync_root.as_ref().map(|r| r.id.clone());
     let owned_by_onedrive = audit.sync_root.as_ref().is_some_and(|r| r.is_onedrive());
@@ -1376,8 +1369,7 @@ fn copy_unsynced_files(
         };
         let attrs = src_meta.file_attributes();
         if ft.is_dir() {
-            if attrs & FILE_ATTRIBUTE_RECALL_ON_OPEN != 0
-                || bd_cloudfiles::takeover::is_dir_unpopulated_path(&src_path)
+            if attrs & FILE_ATTRIBUTE_RECALL_ON_OPEN != 0 || bd_cloudfiles::takeover::is_dir_unpopulated_path(&src_path)
             {
                 continue;
             }
@@ -1501,13 +1493,8 @@ pub fn migrate_profile_folders(
             .as_ref()
             .zip(root_id.as_deref())
             .and_then(|(b, root)| bridge_resolve_folder(b, root, &pf.relative));
-        report.copied_files += copy_unsynced_files(
-            &pf.current,
-            &destination,
-            bridge.as_ref(),
-            remote_dir_id.as_deref(),
-            0,
-        );
+        report.copied_files +=
+            copy_unsynced_files(&pf.current, &destination, bridge.as_ref(), remote_dir_id.as_deref(), 0);
 
         if let Err(e) = set_known_folder_path(&kf.guid, &destination) {
             report.skipped.push((pf.id.clone(), e));

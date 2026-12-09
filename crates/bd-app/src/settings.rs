@@ -92,7 +92,9 @@ impl Settings {
     pub fn save(&self) {
         static SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let Some(path) = &self.path else { return };
-        let Ok(text) = serde_json::to_vec_pretty(self) else { return };
+        let Ok(text) = serde_json::to_vec_pretty(self) else {
+            return;
+        };
         let serial = SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let tmp = path.with_extension(format!("json.tmp-{}-{serial}", std::process::id()));
         if std::fs::write(&tmp, text).is_ok() {

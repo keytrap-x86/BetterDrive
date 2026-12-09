@@ -126,11 +126,7 @@ impl Mount {
     pub fn refresh(&self) -> Result<Refreshed, Error> {
         let filter = self.filter();
         filter.stale.store(false, Ordering::SeqCst);
-        filter
-            .refused_dirs
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .clear();
+        filter.refused_dirs.lock().unwrap_or_else(|p| p.into_inner()).clear();
         let mut done = Refreshed::default();
         if let Some(root_entry) = filter.source.root_entry() {
             let _ = set_dir_readonly_acl(&self.path, root_entry.read_only);
@@ -193,11 +189,7 @@ impl Mount {
                 Outcome::Refused => sent.refused += 1,
                 Outcome::Wait => {
                     sent.waiting += 1;
-                    filter
-                        .touched
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .insert(path);
+                    filter.touched.lock().unwrap_or_else(|p| p.into_inner()).insert(path);
                 }
             }
         }
@@ -312,24 +304,17 @@ pub fn mount(path: &Path, presentation: &Presentation, root_id: &str, source: Ar
         .block_implicit_hydration()
         .connect(path, filter)
         .map_err(system("connecting to the folder"))?;
-    let watcher = spawn_root_watcher(
-        path.to_owned(),
-        touched,
-        scan_dirty,
-        presentation.display_name.clone(),
-    )
-    .map_err(system("watching the folder"))?;
-    let delete_worker = spawn_delete_worker(
-        deletes.clone(),
-        source,
-        stale,
-        presentation.display_name.clone(),
-    );
+    let watcher = spawn_root_watcher(path.to_owned(), touched, scan_dirty, presentation.display_name.clone())
+        .map_err(system("watching the folder"))?;
+    let delete_worker = spawn_delete_worker(deletes.clone(), source, stale, presentation.display_name.clone());
     bd_activity::log_info(
         "folder",
         &presentation.display_name,
         if needs_register {
-            format!("Mounted folder {} (registration updated for pinning & dehydration)", path.display())
+            format!(
+                "Mounted folder {} (registration updated for pinning & dehydration)",
+                path.display()
+            )
         } else {
             format!("Mounted folder {}", path.display())
         },
@@ -649,8 +634,11 @@ fn mark_at(path: &Path) -> Option<Vec<u8>> {
 pub(crate) fn set_pin_state(path: &Path, state: PinState) -> Result<(), String> {
     let first = match open_attr_placeholder(path, true)
         .map_err(|e| e.to_string())
-        .and_then(|mut p| p.mark_pin(state, PinOptions::default()).map(|_| ()).map_err(|e| e.to_string()))
-    {
+        .and_then(|mut p| {
+            p.mark_pin(state, PinOptions::default())
+                .map(|_| ())
+                .map_err(|e| e.to_string())
+        }) {
         Ok(()) => return Ok(()),
         Err(e) => e,
     };
@@ -658,7 +646,11 @@ pub(crate) fn set_pin_state(path: &Path, state: PinState) -> Result<(), String> 
         .write_access()
         .open(path)
         .map_err(|e| e.to_string())
-        .and_then(|mut p| p.mark_pin(state, PinOptions::default()).map(|_| ()).map_err(|e| e.to_string()))
+        .and_then(|mut p| {
+            p.mark_pin(state, PinOptions::default())
+                .map(|_| ())
+                .map_err(|e| e.to_string())
+        })
         .map_err(|second| format!("{first}; then {second}"))
 }
 
@@ -779,8 +771,7 @@ fn in_sync(path: &Path) -> bool {
 /// True when `path` is a BetterDrive Cloud Files placeholder marked in-sync
 /// with zero locally modified bytes (`InSync && ModifiedDataSize == 0`).
 pub fn is_placeholder_in_sync(path: &Path) -> bool {
-    placeholder_info(path)
-        .is_some_and(|i| !i.blob().is_empty() && i.is_in_sync() && i.modified_data_size() == 0)
+    placeholder_info(path).is_some_and(|i| !i.blob().is_empty() && i.is_in_sync() && i.modified_data_size() == 0)
 }
 
 /// Frees the disk space of every file under `root` that is safely at the
@@ -1161,8 +1152,7 @@ fn reconcile(dir: &Path, folder_id: &str, filter: &Filter, done: &mut Refreshed)
                 subdirs.push((path, entry.id.clone()));
             } else if version != entry.version
                 || (in_sync(&path)
-                    && std::fs::symlink_metadata(&path)
-                        .is_ok_and(|m| m.is_file() && m.len() != entry.size))
+                    && std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_file() && m.len() != entry.size))
             {
                 // Never dehydrate or take an exclusive placeholder lock on an Office
                 // document while Word/Excel/PowerPoint holds a `~$` companion lock file:
@@ -1173,8 +1163,8 @@ fn reconcile(dir: &Path, folder_id: &str, filter: &Filter, done: &mut Refreshed)
                     continue;
                 }
                 let new_mark = mark(entry);
-                let is_pinned = std::fs::symlink_metadata(&path)
-                    .is_ok_and(|m| m.file_attributes() & FILE_ATTRIBUTE_PINNED != 0);
+                let is_pinned =
+                    std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_attributes() & FILE_ATTRIBUTE_PINNED != 0);
                 // Cohabitation with Office direct uploads (AutoSave / Co-Authoring):
                 // if Office uploaded the new version to OneDrive AND wrote the identical
                 // bytes locally, adopt the new mark in-sync without dehydrating or conflicting.
@@ -1292,12 +1282,9 @@ fn reconcile(dir: &Path, folder_id: &str, filter: &Filter, done: &mut Refreshed)
             // `placeholder.create` over it. Adopt as in-sync only if BOTH size and
             // QuickXorHash match OneDrive; otherwise leave it for `send_one` to upload.
             if !entry.is_folder && std::fs::symlink_metadata(&local).is_ok() {
-                let hash_matches = std::fs::metadata(&local)
-                    .is_ok_and(|m| m.is_file() && m.len() == entry.size)
+                let hash_matches = std::fs::metadata(&local).is_ok_and(|m| m.is_file() && m.len() == entry.size)
                     && !entry.version.is_empty()
-                    && bd_hash::hash_file(&local)
-                        .ok()
-                        .is_some_and(|h| h == entry.version);
+                    && bd_hash::hash_file(&local).ok().is_some_and(|h| h == entry.version);
                 if hash_matches {
                     match mark_file(&local, mark(entry)) {
                         Ok(()) => {
@@ -1313,10 +1300,7 @@ fn reconcile(dir: &Path, folder_id: &str, filter: &Filter, done: &mut Refreshed)
                     }
                 }
                 if !has_office_lock_file(&local) {
-                    filter.note(format!(
-                        "kept {}: local file differs from OneDrive",
-                        local.display()
-                    ));
+                    filter.note(format!("kept {}: local file differs from OneDrive", local.display()));
                 }
                 done.skipped += 1;
                 continue;
@@ -1646,10 +1630,10 @@ fn spawn_root_watcher(
         FILE_NOTIFY_CHANGE_DIR_NAME, FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_WRITE,
         FILE_NOTIFY_CHANGE_SIZE,
     };
-    use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
     use windows_sys::Win32::System::Threading::{
         CreateEventW, ResetEvent, WaitForMultipleObjects, WaitForSingleObject, INFINITE,
     };
+    use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 
     let directory = std::fs::OpenOptions::new()
         .access_mode(FILE_LIST_DIRECTORY)
@@ -1868,10 +1852,7 @@ fn is_atomic_swap_backup(source_name: &str, target_name: &str) -> bool {
     if target_name.is_empty() {
         return false;
     }
-    if source_name.contains('.')
-        && target_name.len() == 8
-        && target_name.bytes().all(|b| b.is_ascii_hexdigit())
-    {
+    if source_name.contains('.') && target_name.len() == 8 && target_name.bytes().all(|b| b.is_ascii_hexdigit()) {
         return true;
     }
     if target_name.starts_with('~') && is_office_ooxml(source_name) {
@@ -1993,10 +1974,7 @@ impl Filter {
     }
 
     fn clear_pin_retry(&self, key: &str) {
-        self.pin_retries
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .remove(key);
+        self.pin_retries.lock().unwrap_or_else(|p| p.into_inner()).remove(key);
     }
 
     /// Walks already-listed directories under `root` to pick up unsent local
@@ -2058,10 +2036,7 @@ impl Filter {
             }
         }
         if !found.is_empty() {
-            self.touched
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .extend(found);
+            self.touched.lock().unwrap_or_else(|p| p.into_inner()).extend(found);
         }
     }
 
@@ -2233,11 +2208,14 @@ impl Filter {
                 .ok()
                 .and_then(|list| list.into_iter().find(|e| e.is_folder && same_name(&e.name, &name)));
             if let Some(entry) = existing {
-                let converted = Placeholder::options().write_access().open(path).and_then(|mut placeholder| {
-                    placeholder
-                        .convert_to_placeholder(ConvertOptions::default().blob(mark(&entry)).mark_in_sync(), None)
-                        .map(|_| ())
-                });
+                let converted = Placeholder::options()
+                    .write_access()
+                    .open(path)
+                    .and_then(|mut placeholder| {
+                        placeholder
+                            .convert_to_placeholder(ConvertOptions::default().blob(mark(&entry)).mark_in_sync(), None)
+                            .map(|_| ())
+                    });
                 match converted {
                     Ok(()) => tell_shell_item(path.to_owned()),
                     Err(e) => self.note(format!("marking folder {}: {e}", path.display())),
@@ -2251,11 +2229,17 @@ impl Filter {
             }
             return match self.source.create_folder(&parent_id, &name) {
                 Ok(entry) => {
-                    let converted = Placeholder::options().write_access().open(path).and_then(|mut placeholder| {
-                        placeholder
-                            .convert_to_placeholder(ConvertOptions::default().blob(mark(&entry)).mark_in_sync(), None)
-                            .map(|_| ())
-                    });
+                    let converted = Placeholder::options()
+                        .write_access()
+                        .open(path)
+                        .and_then(|mut placeholder| {
+                            placeholder
+                                .convert_to_placeholder(
+                                    ConvertOptions::default().blob(mark(&entry)).mark_in_sync(),
+                                    None,
+                                )
+                                .map(|_| ())
+                        });
                     match converted {
                         Ok(()) => tell_shell_item(path.to_owned()),
                         Err(e) => {
@@ -2370,7 +2354,9 @@ impl Filter {
                 }
             }
             Some((id, version)) => {
-                let Some(info) = info.as_ref() else { return Outcome::Nothing };
+                let Some(info) = info.as_ref() else {
+                    return Outcome::Nothing;
+                };
                 if info.is_in_sync() {
                     if attrs & (FILE_ATTRIBUTE_UNPINNED | FILE_ATTRIBUTE_PINNED) == 0 {
                         self.clear_pin_retry(&path_key(path));
@@ -2463,9 +2449,7 @@ impl Filter {
         let server_rewrote = entry.size != local_len
             || (is_office_ooxml(name)
                 && !entry.version.is_empty()
-                && bd_hash::hash_file(path)
-                    .ok()
-                    .is_some_and(|h| h != entry.version));
+                && bd_hash::hash_file(path).ok().is_some_and(|h| h != entry.version));
         if !server_rewrote {
             return;
         }
@@ -2612,10 +2596,7 @@ impl Filter {
                 self.0.lock().unwrap_or_else(|p| p.into_inner()).remove(&self.1);
             }
         }
-        self.own
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .insert(id.to_owned());
+        self.own.lock().unwrap_or_else(|p| p.into_inner()).insert(id.to_owned());
         let _guard = OwnGuard(&self.own, id.to_owned());
         change()
     }
@@ -2643,10 +2624,7 @@ impl Filter {
     ) -> CResult<()> {
         match asked {
             Ok(()) => {
-                self.pending
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .insert(id, then);
+                self.pending.lock().unwrap_or_else(|p| p.into_inner()).insert(id, then);
                 Ok(())
             }
             Err(reason) => {
@@ -2811,7 +2789,11 @@ impl SyncFilter for Filter {
         bd_activity::log_info(
             "folder",
             &self.folder_label(),
-            format!("Explorer listed folder {} ({} item(s))", if rel.is_empty() { "/" } else { &rel }, entries.len()),
+            format!(
+                "Explorer listed folder {} ({} item(s))",
+                if rel.is_empty() { "/" } else { &rel },
+                entries.len()
+            ),
         );
         tell_shell(dir_path);
         Ok(())
@@ -2855,7 +2837,10 @@ impl SyncFilter for Filter {
         bd_activity::log_info(
             "folder",
             &self.folder_label(),
-            format!("Windows requested dehydration (allowed): {}", self.rel_what(&request.path())),
+            format!(
+                "Windows requested dehydration (allowed): {}",
+                self.rel_what(&request.path())
+            ),
         );
         ticket.pass().map_err(|_| CloudErrorKind::Unsuccessful)
     }
@@ -2882,11 +2867,7 @@ impl SyncFilter for Filter {
             self.pending.lock().unwrap_or_else(|p| p.into_inner()).remove(&id);
         } else if !self.is_own(&request, &id) {
             let current_name = Self::name_of(&request);
-            let swap_orig = self
-                .swap_backups
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .remove(&id);
+            let swap_orig = self.swap_backups.lock().unwrap_or_else(|p| p.into_inner()).remove(&id);
             if swap_orig.is_some() || self.source.stays_local(&current_name) {
                 // Deleting a temporary backup from an atomic safe-save (`ReplaceFileW` / Office):
                 // allow the local delete WITHOUT deleting the remote item on OneDrive.
@@ -2940,11 +2921,7 @@ impl SyncFilter for Filter {
                         .insert(id.clone(), source_name);
                     swap_undo = Some(prev);
                 } else {
-                    let prev_swap = self
-                        .swap_backups
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .remove(&id);
+                    let prev_swap = self.swap_backups.lock().unwrap_or_else(|p| p.into_inner()).remove(&id);
                     let is_rollback = prev_swap.as_deref().is_some_and(|orig| same_name(orig, &name));
                     if is_rollback {
                         // App aborted its atomic save and restored the backup to its original name.
@@ -2963,13 +2940,9 @@ impl SyncFilter for Filter {
                             }
                         };
                         let asked = self.source.check_move(&id, &parent_id, &name);
-                        if let Err(err) = self.allow(
-                            &request,
-                            id.clone(),
-                            "move",
-                            asked,
-                            Pending::Move { parent_id, name },
-                        ) {
+                        if let Err(err) =
+                            self.allow(&request, id.clone(), "move", asked, Pending::Move { parent_id, name })
+                        {
                             if let Some(orig) = prev_swap {
                                 self.swap_backups
                                     .lock()
@@ -3081,7 +3054,10 @@ mod tests {
             assert_eq!(w.last(), Some(&0));
             String::from_utf16(&w[..w.len() - 1]).unwrap()
         };
-        assert_eq!(decode(shell_path_wide(Path::new(r"C:\Users\Alice\Docs"))), r"C:\Users\Alice\Docs");
+        assert_eq!(
+            decode(shell_path_wide(Path::new(r"C:\Users\Alice\Docs"))),
+            r"C:\Users\Alice\Docs"
+        );
         assert_eq!(
             decode(shell_path_wide(Path::new(r"\\?\C:\Users\Alice\Docs"))),
             r"C:\Users\Alice\Docs"

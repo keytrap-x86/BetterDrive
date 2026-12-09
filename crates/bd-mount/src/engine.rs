@@ -309,10 +309,7 @@ impl Drive {
                     || (base.is_some() && latest.quick_xor_hash.as_deref() == base.as_deref());
                 if content_unchanged {
                     if let Some(fresh_etag) = latest.etag.as_deref().filter(|e| !e.is_empty()) {
-                        if let Ok(item) = self
-                            .runtime
-                            .block_on(graph.upload_replace(&id, fresh_etag, &src))
-                        {
+                        if let Ok(item) = self.runtime.block_on(graph.upload_replace(&id, fresh_etag, &src)) {
                             run_result = Ok(bd_ffi::write::Done::Wrote(item));
                         }
                     }
@@ -406,9 +403,10 @@ impl Source for Drive {
     fn read(&self, file_id: &str, offset: u64, len: u64) -> Result<Vec<u8>, String> {
         // Called from one of Windows' threads, never from the runtime's.
         let (what, size, etag) = self.file(file_id);
-        let first = self
-            .runtime
-            .block_on(self.graph.download_range_matching(file_id, offset, len, etag.as_deref()));
+        let first = self.runtime.block_on(
+            self.graph
+                .download_range_matching(file_id, offset, len, etag.as_deref()),
+        );
         // If SharePoint bumped the eTag right after creation or an Office AutoSave
         // before our next delta poll, a fresh read starting at offset 0 can safely
         // retry without the stale `If-Match` (cross-version splicing only applies at offset > 0).
@@ -738,10 +736,8 @@ fn prepare(config: &Config) -> Result<Prepared, String> {
                 tokio::spawn(async move {
                     if let Ok(info) = graph_bg.drive_info().await {
                         bd_ffi::cache_drive_metadata(&office_dir, &info);
-                        let _ = bd_ffi::office_integration::windows::register_betterdrive_root(
-                            &office_dir,
-                            &office_folder,
-                        );
+                        let _ =
+                            bd_ffi::office_integration::windows::register_betterdrive_root(&office_dir, &office_folder);
                     }
                 });
             }
@@ -814,7 +810,11 @@ async fn serve(
             return;
         }
     };
-    bd_activity::log_info("folder", &folder_label, format!("Folder engine started ({})", config.folder.display()));
+    bd_activity::log_info(
+        "folder",
+        &folder_label,
+        format!("Folder engine started ({})", config.folder.display()),
+    );
     #[cfg(windows)]
     let _ = ready.send(Ok(()));
     #[cfg(target_os = "linux")]
@@ -894,7 +894,12 @@ async fn serve(
                 None => drive.locked().ok().and_then(|p| p.store().change_anchor(drive_id).ok()),
             };
             // Skip redundant full folder walks when a nudge fired with no new remote changes.
-            if !force_refresh && !stale && !skipped_due && current_anchor.is_some() && current_anchor == last_reconciled_anchor {
+            if !force_refresh
+                && !stale
+                && !skipped_due
+                && current_anchor.is_some()
+                && current_anchor == last_reconciled_anchor
+            {
                 refresh = false;
                 continue;
             }
@@ -910,12 +915,15 @@ async fn serve(
                 Ok(done) => {
                     let pending_pins = crate::take_pending_pins(&config.data_dir);
                     if !pending_pins.is_empty() {
-                        let (restored, skipped) =
-                            tokio::task::block_in_place(|| bd_cloudfiles::takeover::restore_pin_states(&config.folder, &pending_pins));
+                        let (restored, skipped) = tokio::task::block_in_place(|| {
+                            bd_cloudfiles::takeover::restore_pin_states(&config.folder, &pending_pins)
+                        });
                         bd_activity::log_info(
                             "folder",
                             &folder_label,
-                            format!("Restored offline pin state on {restored} item(s) after takeover ({skipped} skipped)"),
+                            format!(
+                                "Restored offline pin state on {restored} item(s) after takeover ({skipped} skipped)"
+                            ),
                         );
                     }
                     if done.skipped > 0 {

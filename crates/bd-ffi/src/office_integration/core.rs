@@ -221,12 +221,7 @@ impl RootConfig {
                 .as_deref()
                 .map(normalize_url_namespace)
                 .filter(|s| !s.is_empty());
-            (
-                "teamsite".to_owned(),
-                ns,
-                Some(library.web_url.clone()),
-                None,
-            )
+            ("teamsite".to_owned(), ns, Some(library.web_url.clone()), None)
         } else if account_kind == AccountKind::Personal {
             let cid_val = (!drive_remote_id.is_empty()).then(|| normalize_personal_cid(&drive_remote_id));
             // Modern Personal OneDrive accounts migrated to SharePoint Personal Content return a
@@ -445,7 +440,10 @@ pub fn extract_jwt_oid_for_data_dir(data_dir: &Path, lib: Option<&crate::library
     }
     // SharePoint libraries live under `<root>/accounts/<N>` and share the token of their
     // parent account profile (`account_profile = Some(1)` → `<root>`, `Some(k)` → `<root>/accounts/<k>`).
-    if let Some(parent) = data_dir.parent().filter(|p| p.file_name().is_some_and(|n| n == "accounts")) {
+    if let Some(parent) = data_dir
+        .parent()
+        .filter(|p| p.file_name().is_some_and(|n| n == "accounts"))
+    {
         if let Some(root) = parent.parent() {
             if let Some(profile) = lib.and_then(|l| l.account_profile) {
                 let owner_dir = if profile <= 1 {
@@ -492,8 +490,22 @@ pub fn deterministic_uuid(seed: &str) -> String {
     let d = Sha256::digest(seed.as_bytes());
     format!(
         "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
-        d[0], d[1], d[2], d[3], d[4], d[5], (d[6] & 0x0f) | 0x40, d[7], (d[8] & 0x3f) | 0x80, d[9],
-        d[10], d[11], d[12], d[13], d[14], d[15],
+        d[0],
+        d[1],
+        d[2],
+        d[3],
+        d[4],
+        d[5],
+        (d[6] & 0x0f) | 0x40,
+        d[7],
+        (d[8] & 0x3f) | 0x80,
+        d[9],
+        d[10],
+        d[11],
+        d[12],
+        d[13],
+        d[14],
+        d[15],
     )
 }
 
@@ -541,7 +553,9 @@ pub fn is_coauth_supported_filename(name: &str) -> bool {
     let Some(ext) = Path::new(name).extension().and_then(|e| e.to_str()) else {
         return false;
     };
-    COAUTH_EXTENSIONS.iter().any(|allowed| ext.eq_ignore_ascii_case(allowed))
+    COAUTH_EXTENSIONS
+        .iter()
+        .any(|allowed| ext.eq_ignore_ascii_case(allowed))
 }
 
 /// Computes the raw digest bytes of `data` using `algorithm`.
@@ -677,9 +691,10 @@ pub fn build_office_view_uri(remote_url: &str, name: &str) -> Option<String> {
 }
 
 fn percent_encode_url_path(url: &str) -> String {
-    let Some((scheme_rest, path)) = url.split_once("://").and_then(|(s, r)| {
-        r.find('/').map(|idx| (format!("{s}://{}", &r[..idx]), &r[idx..]))
-    }) else {
+    let Some((scheme_rest, path)) = url
+        .split_once("://")
+        .and_then(|(s, r)| r.find('/').map(|idx| (format!("{s}://{}", &r[..idx]), &r[idx..])))
+    else {
         return url.to_owned();
     };
     let mut out = String::with_capacity(url.len() + 16);
@@ -784,11 +799,7 @@ impl OfficeCore {
             let lower_ns = norm_ns.to_ascii_lowercase();
             if lower_uri.starts_with(&lower_ns) && decoded.len() > norm_ns.len() {
                 let tail = &decoded[norm_ns.len()..];
-                let segs: Vec<String> = tail
-                    .split('/')
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned)
-                    .collect();
+                let segs: Vec<String> = tail.split('/').filter(|s| !s.is_empty()).map(str::to_owned).collect();
                 if !segs.is_empty() && best.as_ref().is_none_or(|(len, _, _)| norm_ns.len() > *len) {
                     best = Some((norm_ns.len(), root.clone(), segs));
                 }
@@ -1033,11 +1044,7 @@ impl OfficeCore {
             Some(p) => {
                 let meta = std::fs::metadata(p).ok();
                 let size = meta.as_ref().map_or(row.size, std::fs::Metadata::len);
-                let ft = meta
-                    .as_ref()
-                    .map(filetime_from_meta)
-                    .filter(|&v| v > 0)
-                    .unwrap_or(0);
+                let ft = meta.as_ref().map(filetime_from_meta).filter(|&v| v > 0).unwrap_or(0);
                 let cleaned = p
                     .to_string_lossy()
                     .strip_prefix(r"\\?\")
@@ -1342,7 +1349,10 @@ mod tests {
         assert_eq!(props.file_identifier, "c24f0b0e5dcb4eb689468f30f7604d5d");
         assert_eq!(props.hash_algorithm, "QuickXorHash");
         assert_eq!(props.hash.len(), 20);
-        assert_eq!(props.hash, compute_bytes_hash(&HashAlgorithm::QuickXorHash, content).unwrap());
+        assert_eq!(
+            props.hash,
+            compute_bytes_hash(&HashAlgorithm::QuickXorHash, content).unwrap()
+        );
         assert!(props.supports_coauth);
         assert!(props.is_ready_for_windows());
 
@@ -1397,7 +1407,10 @@ mod tests {
             cfg.url_namespace.as_deref(),
             Some("https://contoso.sharepoint.com/sites/Team/Documents partages/")
         );
-        assert_eq!(cfg.web_url.as_deref(), Some("https://contoso.sharepoint.com/sites/Team"));
+        assert_eq!(
+            cfg.web_url.as_deref(),
+            Some("https://contoso.sharepoint.com/sites/Team")
+        );
 
         // Personal OneDrive (legacy without ODSP webUrl -> falls back to d.docs.live.net)
         let pdir = tempfile::tempdir().unwrap();
@@ -1525,9 +1538,7 @@ mod tests {
         let guid = file_guid_bytes("c24f0b0e5dcb4eb689468f30f7604d5d");
         assert_eq!(
             guid,
-            [
-                0x0E, 0x0B, 0x4F, 0xC2, 0xCB, 0x5D, 0xB6, 0x4E, 0x89, 0x46, 0x8F, 0x30, 0xF7, 0x60, 0x4D, 0x5D,
-            ]
+            [0x0E, 0x0B, 0x4F, 0xC2, 0xCB, 0x5D, 0xB6, 0x4E, 0x89, 0x46, 0x8F, 0x30, 0xF7, 0x60, 0x4D, 0x5D,]
         );
         assert_eq!(
             extract_etag_version(Some("\"{C24F0B0E-5DCB-4EB6-8946-8F30F7604D5D},10\"")),

@@ -207,10 +207,7 @@ async fn main() -> Result<()> {
     let db_path = dir.join("state.db");
 
     match &cli.command {
-        Command::Login {
-            client_id,
-            device_code,
-        } => {
+        Command::Login { client_id, device_code } => {
             let auth = Authenticator::new(&token_path);
             if *device_code {
                 let code = auth.begin_device_login(client_id, DEFAULT_SCOPES).await?;

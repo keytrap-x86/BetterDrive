@@ -151,7 +151,9 @@ impl Source for Drive {
 
     fn check_move(&self, id: &str, parent_id: &str, name: &str) -> Result<(), String> {
         self.allowed(id != "d-test" && self.inside(id) && self.inside(parent_id))?;
-        (!self.taken(parent_id, name, Some(id))).then_some(()).ok_or("name taken".into())
+        (!self.taken(parent_id, name, Some(id)))
+            .then_some(())
+            .ok_or("name taken".into())
     }
 
     fn move_item(&self, id: &str, parent_id: &str, name: &str) -> Result<(), String> {
@@ -167,7 +169,9 @@ impl Source for Drive {
 
     fn check_create(&self, parent_id: &str, name: &str) -> Result<(), String> {
         self.allowed(self.inside(parent_id))?;
-        (!self.taken(parent_id, name, None)).then_some(()).ok_or("name taken".into())
+        (!self.taken(parent_id, name, None))
+            .then_some(())
+            .ok_or("name taken".into())
     }
 
     fn create_folder(&self, parent_id: &str, name: &str) -> Result<Entry, String> {
@@ -294,7 +298,10 @@ fn a_folder_is_listed_read_on_demand_and_follows_the_source() {
     // Listing and reading: only what is read is downloaded.
     assert_eq!(names(&root), ["Docs", "Test", "hello.txt"]);
     assert_eq!(std::fs::read(root.join("hello.txt")).unwrap(), b"hello");
-    assert_eq!(std::fs::metadata(root.join("Docs/big.bin")).unwrap().len(), big.len() as u64);
+    assert_eq!(
+        std::fs::metadata(root.join("Docs/big.bin")).unwrap().len(),
+        big.len() as u64
+    );
     drive.take_log();
     let mut file = std::fs::File::open(root.join("Docs/big.bin")).unwrap();
     file.seek(SeekFrom::Start(2 * CHUNK + 10)).unwrap();
@@ -302,18 +309,30 @@ fn a_folder_is_listed_read_on_demand_and_follows_the_source() {
     file.read_exact(&mut piece).unwrap();
     assert_eq!(piece[..], big[2 * CHUNK as usize + 10..][..100]);
     let reads = drive.take_log();
-    assert!(!reads.is_empty() && reads.iter().all(|r| !r.starts_with("read f-big 0+")), "{reads:?}");
+    assert!(
+        !reads.is_empty() && reads.iter().all(|r| !r.starts_with("read f-big 0+")),
+        "{reads:?}"
+    );
     drop(file);
     assert_eq!(std::fs::read(root.join("Docs/big.bin")).unwrap(), big);
 
     // Outside the write folder everything is refused at once, nothing is sent.
-    assert!(std::fs::metadata(root.join("hello.txt")).unwrap().permissions().readonly());
-    assert!(!std::fs::metadata(root.join("Test/a.txt")).unwrap().permissions().readonly());
+    assert!(std::fs::metadata(root.join("hello.txt"))
+        .unwrap()
+        .permissions()
+        .readonly());
+    assert!(!std::fs::metadata(root.join("Test/a.txt"))
+        .unwrap()
+        .permissions()
+        .readonly());
     assert!(denied(std::fs::write(root.join("hello.txt"), "mine")));
     assert!(denied(std::fs::remove_file(root.join("hello.txt"))));
     assert!(denied(std::fs::write(root.join("Docs/new.txt"), "mine")));
     assert!(denied(std::fs::create_dir(root.join("Docs/Sub"))));
-    assert!(denied(std::fs::rename(root.join("hello.txt"), root.join("Test/hello.txt"))));
+    assert!(denied(std::fs::rename(
+        root.join("hello.txt"),
+        root.join("Test/hello.txt")
+    )));
     assert!(denied(std::fs::rename(root.join("Test"), root.join("Test2"))));
     assert_eq!(drive.data_of("f-hello"), b"hello");
     assert!(drive.take_log().iter().all(|l| l.starts_with("read ")));
@@ -331,7 +350,10 @@ fn a_folder_is_listed_read_on_demand_and_follows_the_source() {
     assert_eq!(names(&root.join("Test")), ["a.txt", "c.txt", "new.txt"]);
 
     // A modification in place keeps the item and sends the whole content.
-    let mut file = std::fs::OpenOptions::new().append(true).open(root.join("Test/a.txt")).unwrap();
+    let mut file = std::fs::OpenOptions::new()
+        .append(true)
+        .open(root.join("Test/a.txt"))
+        .unwrap();
     file.write_all(b" second").unwrap();
     drop(file);
     assert_eq!(std::fs::read(root.join("Test/a.txt")).unwrap(), b"first second");
@@ -365,7 +387,11 @@ fn a_folder_is_listed_read_on_demand_and_follows_the_source() {
     assert!(std::fs::remove_dir(root.join("Test/Sub")).is_err());
     std::fs::remove_file(root.join("Test/Sub/b.txt")).unwrap();
     std::fs::remove_dir(root.join("Test/Sub")).unwrap();
-    let log: Vec<String> = drive.take_log().into_iter().filter(|l| !l.starts_with("read ")).collect();
+    let log: Vec<String> = drive
+        .take_log()
+        .into_iter()
+        .filter(|l| !l.starts_with("read "))
+        .collect();
     assert_eq!(
         log,
         [
@@ -431,8 +457,14 @@ fn a_folder_is_listed_read_on_demand_and_follows_the_source() {
     drop(mounted);
     assert!(names(&root).is_empty());
     let mounted = start(&base, &drive).unwrap();
-    assert_eq!(std::fs::read(root.join("Test/new.txt")).unwrap(), b"edited before stopping");
-    assert_eq!(std::fs::read(root.join("Test/unsent.txt")).unwrap(), b"created before stopping");
+    assert_eq!(
+        std::fs::read(root.join("Test/new.txt")).unwrap(),
+        b"edited before stopping"
+    );
+    assert_eq!(
+        std::fs::read(root.join("Test/unsent.txt")).unwrap(),
+        b"created before stopping"
+    );
     let sent = settle_and_send(&mounted);
     assert_eq!((sent.created, sent.replaced), (1, 1));
     assert_eq!(drive.data_of(&new_id), b"edited before stopping");

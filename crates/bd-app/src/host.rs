@@ -274,11 +274,7 @@ pub trait Host: Send + Sync + 'static {
         Err(rust_i18n::t!("error.not_on_this_system").into_owned())
     }
     /// Downloads every file of the folder. May take very long. Stops early when `cancel` becomes `true`.
-    fn download_all(
-        &self,
-        _cancel: &std::sync::atomic::AtomicBool,
-        _progress: &TaskProgress,
-    ) -> Result<u64, String> {
+    fn download_all(&self, _cancel: &std::sync::atomic::AtomicBool, _progress: &TaskProgress) -> Result<u64, String> {
         Err(rust_i18n::t!("error.not_on_this_system").into_owned())
     }
     /// Free bytes available to the user on the disk volume where downloaded files are stored.
@@ -291,9 +287,7 @@ pub trait Host: Send + Sync + 'static {
     /// `Some((files_on_disk, bytes_on_disk))`, or `None` if unavailable.
     /// May walk the folder or cache; call off the main thread.
     fn local_disk_usage(&self) -> Option<(u64, u64)> {
-        self.folder_path()
-            .filter(|p| p.is_dir())
-            .map(|p| dir_disk_usage(&p))
+        self.folder_path().filter(|p| p.is_dir()).map(|p| dir_disk_usage(&p))
     }
 
     /// Looks for the official OneDrive app. `None`: not installed, or unknown here.

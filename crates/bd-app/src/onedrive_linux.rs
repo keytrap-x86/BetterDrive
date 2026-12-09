@@ -167,7 +167,11 @@ fn is_known_unit(name: &str) -> bool {
         || name
             .strip_prefix("onedrive@")
             .and_then(|s| s.strip_suffix(".service"))
-            .is_some_and(|u| !u.is_empty() && u.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.')))
+            .is_some_and(|u| {
+                !u.is_empty()
+                    && u.chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+            })
 }
 
 fn find_autostart_files() -> Vec<PathBuf> {
@@ -191,7 +195,11 @@ fn find_autostart_files() -> Vec<PathBuf> {
 
 fn system_onedrive_unit() -> Option<String> {
     let user = std::env::var("USER").ok()?;
-    if user.is_empty() || !user.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.')) {
+    if user.is_empty()
+        || !user
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+    {
         return None;
     }
     let unit = format!("onedrive@{user}.service");
@@ -211,7 +219,13 @@ pub fn find() -> Option<OneDriveFound> {
     let autostart_files = find_autostart_files();
     let sys_unit = system_onedrive_unit();
     let proc_running = onedrive_process_running();
-    if !installed() && text.is_none() && services.is_empty() && autostart_files.is_empty() && sys_unit.is_none() && !proc_running {
+    if !installed()
+        && text.is_none()
+        && services.is_empty()
+        && autostart_files.is_empty()
+        && sys_unit.is_none()
+        && !proc_running
+    {
         return None;
     }
     let config = parse_config(text.as_deref().unwrap_or(""));
@@ -312,9 +326,7 @@ pub fn stop(data_dir: &Path) -> Result<(), String> {
         if let Some(name) = file.file_name() {
             let _ = std::fs::create_dir_all(&backup_dir);
             let dst = backup_dir.join(name);
-            if std::fs::rename(&file, &dst).is_ok()
-                && !undo.disabled_autostart.iter().any(|(orig, _)| orig == &file)
-            {
+            if std::fs::rename(&file, &dst).is_ok() && !undo.disabled_autostart.iter().any(|(orig, _)| orig == &file) {
                 undo.disabled_autostart.push((file, dst));
             }
         }

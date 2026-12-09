@@ -115,7 +115,12 @@ const OFFICE_PROGIDS: &[(&str, &str, &str, &str)] = &[
     (".xlsm", "Excel.SheetMacroEnabled.12", "excel.exe", "ms-excel"),
     (".xlsb", "Excel.SheetBinaryMacroEnabled.12", "excel.exe", "ms-excel"),
     (".pptx", "PowerPoint.Show.12", "powerpnt.exe", "ms-powerpoint"),
-    (".pptm", "PowerPoint.ShowMacroEnabled.12", "powerpnt.exe", "ms-powerpoint"),
+    (
+        ".pptm",
+        "PowerPoint.ShowMacroEnabled.12",
+        "powerpnt.exe",
+        "ms-powerpoint",
+    ),
 ];
 
 fn verb_key(class: &str, verb: &str) -> String {
@@ -369,17 +374,12 @@ fn register_office_double_click(exe: &str, inside_applies_to: &str, label: &str)
                 match hkcr_default {
                     Some(ref c) if progid_is_ms_office(&hkcr, &hklm, c, exe_hint) => c.clone(),
                     Some(_) => continue,
-                    None if progid_is_ms_office(&hkcr, &hklm, default_progid, exe_hint) => {
-                        default_progid.to_owned()
-                    }
+                    None if progid_is_ms_office(&hkcr, &hklm, default_progid, exe_hint) => default_progid.to_owned(),
                     None => continue,
                 }
             }
         };
-        if let Some((_, exts)) = active
-            .iter_mut()
-            .find(|(p, _)| p.eq_ignore_ascii_case(&target_progid))
-        {
+        if let Some((_, exts)) = active.iter_mut().find(|(p, _)| p.eq_ignore_ascii_case(&target_progid)) {
             if !exts.contains(&ext) {
                 exts.push(ext);
             }
@@ -391,10 +391,7 @@ fn register_office_double_click(exe: &str, inside_applies_to: &str, label: &str)
     // Clean up any previously hooked or default ProgId that is no longer active.
     let mut stale_candidates = load_hooked_progids(&hkcu);
     for &(_, default_progid, _, _) in OFFICE_PROGIDS {
-        if !stale_candidates
-            .iter()
-            .any(|p| p.eq_ignore_ascii_case(default_progid))
-        {
+        if !stale_candidates.iter().any(|p| p.eq_ignore_ascii_case(default_progid)) {
             stale_candidates.push(default_progid.to_owned());
         }
     }
@@ -517,7 +514,12 @@ fn notify_shell_assoc_changed() {
     use windows_sys::Win32::UI::Shell::{SHChangeNotify, SHCNE_ASSOCCHANGED, SHCNF_IDLIST};
     // SAFETY: Standard Win32 notification with null item pointers for `SHCNE_ASSOCCHANGED`.
     unsafe {
-        SHChangeNotify(SHCNE_ASSOCCHANGED as i32, SHCNF_IDLIST, std::ptr::null(), std::ptr::null());
+        SHChangeNotify(
+            SHCNE_ASSOCCHANGED as i32,
+            SHCNF_IDLIST,
+            std::ptr::null(),
+            std::ptr::null(),
+        );
     }
 }
 
@@ -635,24 +637,19 @@ pub fn open_office_smart(item: &Path) {
         ) && seed_and_upload_new_office_file(&data_dir, &rel, item)
         {
             decision = bd_ffi::office_integration::windows::resolve_office_open_uri_with_sync_state(
-                &data_dir,
-                &folder,
-                item,
-                true,
+                &data_dir, &folder, item, true,
             );
         }
         match decision {
-            bd_ffi::office_integration::windows::OfficeOpenDecision::OpenCloudUri(uri) => {
-                match open_url_shell(&uri) {
-                    Ok(()) => {
-                        log_office_open(&format!("CLOUD \"{}\" => \"{uri}\"", item.display()));
-                        return;
-                    }
-                    Err(e) => {
-                        log_office_open(&format!("CLOUD_ERR \"{}\" ({e}) => fallback local", item.display()));
-                    }
+            bd_ffi::office_integration::windows::OfficeOpenDecision::OpenCloudUri(uri) => match open_url_shell(&uri) {
+                Ok(()) => {
+                    log_office_open(&format!("CLOUD \"{}\" => \"{uri}\"", item.display()));
+                    return;
                 }
-            }
+                Err(e) => {
+                    log_office_open(&format!("CLOUD_ERR \"{}\" ({e}) => fallback local", item.display()));
+                }
+            },
             bd_ffi::office_integration::windows::OfficeOpenDecision::OpenLocal(reason) => {
                 log_office_open(&format!("LOCAL({reason}) \"{}\"", item.display()));
             }
@@ -686,10 +683,11 @@ fn strip_prefix_ci(item: &Path, folder: &Path) -> Option<std::path::PathBuf> {
     if folder_comps.is_empty() || item_comps.len() < folder_comps.len() {
         return None;
     }
-    let matches = item_comps
-        .iter()
-        .zip(&folder_comps)
-        .all(|(a, b)| a.as_os_str().to_string_lossy().eq_ignore_ascii_case(&b.as_os_str().to_string_lossy()));
+    let matches = item_comps.iter().zip(&folder_comps).all(|(a, b)| {
+        a.as_os_str()
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&b.as_os_str().to_string_lossy())
+    });
     if !matches {
         return None;
     }
@@ -742,15 +740,10 @@ fn act(flag: &str, item: &Path) -> Result<Option<String>, String> {
         let url = reply["ok"]["url"]
             .as_str()
             .filter(|u| u.starts_with("https://"))
-            .ok_or_else(|| {
-                reply["error"]
-                    .as_str()
-                    .unwrap_or("no answer from OneDrive")
-                    .to_owned()
-            })?;
+            .ok_or_else(|| reply["error"].as_str().unwrap_or("no answer from OneDrive").to_owned())?;
         let name = item.file_name().and_then(|n| n.to_str()).unwrap_or_default();
-        let target = bd_ffi::office_integration::core::build_office_open_uri(url, name)
-            .unwrap_or_else(|| url.to_owned());
+        let target =
+            bd_ffi::office_integration::core::build_office_open_uri(url, name).unwrap_or_else(|| url.to_owned());
         open_url_shell(&target)?;
         return Ok(None);
     }
@@ -760,12 +753,7 @@ fn act(flag: &str, item: &Path) -> Result<Option<String>, String> {
                 .map_err(|e| e.to_string())?;
         let url = match reply["ok"]["url"].as_str() {
             Some(url) if url.starts_with("https://") => url.to_owned(),
-            _ => {
-                return Err(reply["error"]
-                    .as_str()
-                    .unwrap_or("no answer from OneDrive")
-                    .to_owned())
-            }
+            _ => return Err(reply["error"].as_str().unwrap_or("no answer from OneDrive").to_owned()),
         };
         copy_text(&url)?;
         let msg = if reply["ok"]["scope"].as_str() == Some("organization") {
@@ -786,12 +774,7 @@ fn act(flag: &str, item: &Path) -> Result<Option<String>, String> {
             .map_err(|e| e.to_string())?;
     let url = match reply["ok"][field].as_str() {
         Some(url) if url.starts_with("https://") => url.to_owned(),
-        _ => {
-            return Err(reply["error"]
-                .as_str()
-                .unwrap_or("no answer from OneDrive")
-                .to_owned())
-        }
+        _ => return Err(reply["error"].as_str().unwrap_or("no answer from OneDrive").to_owned()),
     };
     open_url_shell(&url)?;
     Ok(None)

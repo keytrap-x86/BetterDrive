@@ -286,17 +286,26 @@ impl Store {
     }
 
     /// Public scoped transaction helper with automatic rollback on error.
-    pub fn in_transaction<T, E: From<crate::StoreError>>(&self, f: impl FnOnce() -> std::result::Result<T, E>) -> std::result::Result<T, E> {
+    pub fn in_transaction<T, E: From<crate::StoreError>>(
+        &self,
+        f: impl FnOnce() -> std::result::Result<T, E>,
+    ) -> std::result::Result<T, E> {
         let nested = !self.conn.is_autocommit();
         if nested {
-            self.conn.execute_batch("SAVEPOINT bd_tx").map_err(crate::StoreError::from)?;
+            self.conn
+                .execute_batch("SAVEPOINT bd_tx")
+                .map_err(crate::StoreError::from)?;
         } else {
-            self.conn.execute_batch("BEGIN IMMEDIATE").map_err(crate::StoreError::from)?;
+            self.conn
+                .execute_batch("BEGIN IMMEDIATE")
+                .map_err(crate::StoreError::from)?;
         }
         match f() {
             Ok(v) => {
                 if nested {
-                    self.conn.execute_batch("RELEASE SAVEPOINT bd_tx").map_err(crate::StoreError::from)?;
+                    self.conn
+                        .execute_batch("RELEASE SAVEPOINT bd_tx")
+                        .map_err(crate::StoreError::from)?;
                 } else {
                     self.conn.execute_batch("COMMIT").map_err(crate::StoreError::from)?;
                 }
@@ -452,8 +461,9 @@ impl Store {
             if ids.is_empty() {
                 return Ok(0);
             }
-            let mut seq: i64 =
-                conn.query_row("SELECT change_seq FROM drives WHERE drive_id = ?1", [drive], |r| r.get(0))?;
+            let mut seq: i64 = conn.query_row("SELECT change_seq FROM drives WHERE drive_id = ?1", [drive], |r| {
+                r.get(0)
+            })?;
             let mut upd = conn.prepare_cached(
                 "UPDATE items SET remote_deleted = 1, dirty = 1, change_seq = ?2 WHERE local_id = ?1",
             )?;
@@ -606,7 +616,9 @@ impl Store {
         for chunk in ids.chunks(2000) {
             self.immediate_tx(|conn| {
                 let mut seq: i64 =
-                    conn.query_row("SELECT change_seq FROM drives WHERE drive_id = ?1", [drive], |r| r.get(0))?;
+                    conn.query_row("SELECT change_seq FROM drives WHERE drive_id = ?1", [drive], |r| {
+                        r.get(0)
+                    })?;
                 let mut upd = conn.prepare_cached(
                     "UPDATE items SET remote_deleted = 1, dirty = 0, change_seq = ?2 WHERE local_id = ?1",
                 )?;
@@ -649,7 +661,9 @@ impl Store {
         for chunk in ids.chunks(2000) {
             self.immediate_tx(|conn| {
                 let mut seq: i64 =
-                    conn.query_row("SELECT change_seq FROM drives WHERE drive_id = ?1", [drive], |r| r.get(0))?;
+                    conn.query_row("SELECT change_seq FROM drives WHERE drive_id = ?1", [drive], |r| {
+                        r.get(0)
+                    })?;
                 let mut upd = conn.prepare_cached("UPDATE items SET change_seq = ?2 WHERE local_id = ?1")?;
                 for lid in chunk {
                     seq += 1;
@@ -711,10 +725,9 @@ impl Store {
             if old_bits == new_bits && old_read_only == read_only {
                 return Ok(false);
             }
-            let seq: i64 =
-                conn.query_row("SELECT change_seq FROM drives WHERE drive_id = ?1", [drive], |r| {
-                    r.get::<_, i64>(0)
-                })? + 1;
+            let seq: i64 = conn.query_row("SELECT change_seq FROM drives WHERE drive_id = ?1", [drive], |r| {
+                r.get::<_, i64>(0)
+            })? + 1;
             conn.execute(
                 "UPDATE items SET perms = ?3, read_only = ?4, change_seq = ?5
                  WHERE drive_id = ?1 AND remote_id = ?2",
@@ -740,11 +753,11 @@ impl Store {
 
     /// Unix timestamp (seconds) when SharePoint REST permissions were last synced for this drive.
     pub fn drive_perms_synced_at(&self, drive: i64) -> Result<i64> {
-        Ok(self.conn.query_row(
-            "SELECT perms_synced_at FROM drives WHERE drive_id = ?1",
-            [drive],
-            |r| r.get(0),
-        )?)
+        Ok(self
+            .conn
+            .query_row("SELECT perms_synced_at FROM drives WHERE drive_id = ?1", [drive], |r| {
+                r.get(0)
+            })?)
     }
 
     /// Records the last SharePoint REST permission sync timestamp and library `ForceCheckout` flag.
@@ -795,8 +808,9 @@ impl Store {
         by_unique_id: &HashMap<String, ItemPermissions>,
     ) -> Result<usize> {
         self.immediate_tx(|conn| {
-            let mut seq: i64 =
-                conn.query_row("SELECT change_seq FROM drives WHERE drive_id = ?1", [drive], |r| r.get(0))?;
+            let mut seq: i64 = conn.query_row("SELECT change_seq FROM drives WHERE drive_id = ?1", [drive], |r| {
+                r.get(0)
+            })?;
             let start_seq = seq;
             let mut changed = 0usize;
 
@@ -873,7 +887,9 @@ impl Store {
         for chunk in targets.chunks(2000) {
             self.immediate_tx(|conn| {
                 let mut seq: i64 =
-                    conn.query_row("SELECT change_seq FROM drives WHERE drive_id = ?1", [drive], |r| r.get(0))?;
+                    conn.query_row("SELECT change_seq FROM drives WHERE drive_id = ?1", [drive], |r| {
+                        r.get(0)
+                    })?;
                 let mut upd = conn.prepare_cached(
                     "UPDATE items SET perms = ?2, read_only = ?3, change_seq = ?4 WHERE local_id = ?1",
                 )?;
@@ -902,7 +918,9 @@ impl Store {
                  WHERE drive_id = ?1 AND remote_deleted = 0 AND ((perms & ?2) != ?2 OR (read_only = 1 AND (perms & 24) = 0))
                  ORDER BY local_id",
             )?;
-            let rows = sel.query_map(params![drive, full], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
+            let rows = sel.query_map(params![drive, full], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            })?;
             rows.collect::<rusqlite::Result<_>>()?
         };
         if targets.is_empty() {
@@ -912,14 +930,17 @@ impl Store {
         for chunk in targets.chunks(2000) {
             self.immediate_tx(|conn| {
                 let mut seq: i64 =
-                    conn.query_row("SELECT change_seq FROM drives WHERE drive_id = ?1", [drive], |r| r.get(0))?;
+                    conn.query_row("SELECT change_seq FROM drives WHERE drive_id = ?1", [drive], |r| {
+                        r.get(0)
+                    })?;
                 let start_seq = seq;
                 let mut upd = conn.prepare_cached(
                     "UPDATE items SET perms = ?2, read_only = ?3, change_seq = ?4 WHERE local_id = ?1",
                 )?;
                 for &(lid, is_folder, old_bits, old_ro) in chunk {
                     let restored = ItemPermissions::from_bits(
-                        (u8::try_from(old_bits).unwrap_or(0) & (ItemPermissions::CHECKED_OUT_OTHER | ItemPermissions::REQUIRE_CHECKOUT))
+                        (u8::try_from(old_bits).unwrap_or(0)
+                            & (ItemPermissions::CHECKED_OUT_OTHER | ItemPermissions::REQUIRE_CHECKOUT))
                             | ItemPermissions::FULL.bits(),
                     );
                     let new_bits = restored.bits() as i64;

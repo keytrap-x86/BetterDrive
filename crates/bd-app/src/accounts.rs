@@ -63,12 +63,8 @@ impl Accounts {
             };
             if new_seq != seen_sign_in_seq {
                 seen_sign_in_seq = new_seq;
-                let others: Vec<Entity<AppState>> = this
-                    .list
-                    .iter()
-                    .filter(|other| *other != &state)
-                    .cloned()
-                    .collect();
+                let others: Vec<Entity<AppState>> =
+                    this.list.iter().filter(|other| *other != &state).cloned().collect();
                 for other in others {
                     other.update(cx, |s, cx| s.check_recovered_auth(cx));
                 }
@@ -276,11 +272,7 @@ impl Accounts {
             async move |this: gpui_kit::WeakEntity<Self>, cx: &mut gpui_kit::AsyncApp| {
                 let found = cx
                     .background_spawn(async move {
-                        crate::state::call_detailed(
-                            &bridge,
-                            "library_drive",
-                            serde_json::json!({ "link": address }),
-                        )
+                        crate::state::call_detailed(&bridge, "library_drive", serde_json::json!({ "link": address }))
                     })
                     .await;
                 let _ = this.update(cx, |this, cx| {
@@ -308,7 +300,12 @@ impl Accounts {
                     }
                     let sp_consent_scope = found.as_ref().ok().and_then(|reply| {
                         (reply["needsSharepointRestConsent"].as_bool() == Some(true))
-                            .then(|| reply["sharepointScope"].as_str().filter(|s| !s.is_empty()).map(str::to_owned))
+                            .then(|| {
+                                reply["sharepointScope"]
+                                    .as_str()
+                                    .filter(|s| !s.is_empty())
+                                    .map(str::to_owned)
+                            })
                             .flatten()
                     });
                     let drive = found.map_err(|(_, msg)| msg).and_then(|reply| {

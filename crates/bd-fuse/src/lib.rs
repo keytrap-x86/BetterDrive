@@ -81,7 +81,13 @@ mod tests {
 
     #[test]
     fn working_files_of_programs_are_recognised() {
-        for name in [".goutputstream-AB12CD", ".~lock.report.odt#", "notes.txt~", ".notes.txt.swp", "4913"] {
+        for name in [
+            ".goutputstream-AB12CD",
+            ".~lock.report.odt#",
+            "notes.txt~",
+            ".notes.txt.swp",
+            "4913",
+        ] {
             assert!(is_scratch(name), "{name}");
         }
         for name in ["report.odt", "swp", "part", "a~b.txt"] {

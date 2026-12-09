@@ -183,7 +183,16 @@ mod tests {
         assert_eq!(check_name("fin "), Some(NameProblem::EdgeSpace));
         assert_eq!(check_name("fin."), Some(NameProblem::TrailingDot));
         assert_eq!(check_name(""), Some(NameProblem::Reserved));
-        for reserved in ["CON", "nul", "Com1", "LPT9", ".lock", "CON.txt", "nul.docx", "com1.tar.gz"] {
+        for reserved in [
+            "CON",
+            "nul",
+            "Com1",
+            "LPT9",
+            ".lock",
+            "CON.txt",
+            "nul.docx",
+            "com1.tar.gz",
+        ] {
             assert_eq!(check_name(reserved), Some(NameProblem::Reserved), "{reserved}");
         }
         assert_eq!(check_name("mon_VTI_dossier"), Some(NameProblem::ContainsVti));

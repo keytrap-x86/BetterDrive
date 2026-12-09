@@ -517,9 +517,7 @@ impl Bridge {
             }
             Request::Replace { id, src, base } => return self.write(write::Op::Replace { id, src, base }),
             Request::Move { id, parent, name } => return self.write(write::Op::Move { id, parent, name }),
-            Request::Delete { id, base, recursive } => {
-                return self.write(write::Op::Delete { id, base, recursive })
-            }
+            Request::Delete { id, base, recursive } => return self.write(write::Op::Delete { id, base, recursive }),
             Request::Refresh { min_interval } => return self.refresh(min_interval),
             other => other,
         };
@@ -1146,14 +1144,7 @@ impl Bridge {
                     .ok()
                     .flatten()
                     .filter(|p| !p.is_empty())
-                    .or_else(|| {
-                        provider
-                            .store()
-                            .remote_get(drive, id)
-                            .ok()
-                            .flatten()
-                            .map(|r| r.name)
-                    })
+                    .or_else(|| provider.store().remote_get(drive, id).ok().flatten().map(|r| r.name))
                     .unwrap_or_else(|| id.to_owned())
             };
             let child_path = |parent: &str, name: &str| match provider.store().path_of(drive, parent).ok().flatten() {
@@ -1203,9 +1194,11 @@ impl Bridge {
             } else if matches!(e, write::WriteError::Locked(_)) {
                 if let (Some(target), Ok(inner)) = (lock_target, self.locked()) {
                     if let (Ok(provider), Ok(drive)) = (inner.provider(), inner.drive()) {
-                        let _ = provider
-                            .store()
-                            .remote_set_perm_bit(drive, &target, bd_model::ItemPermissions::CHECKED_OUT_OTHER);
+                        let _ = provider.store().remote_set_perm_bit(
+                            drive,
+                            &target,
+                            bd_model::ItemPermissions::CHECKED_OUT_OTHER,
+                        );
                     }
                 }
             }
@@ -1220,14 +1213,7 @@ impl Bridge {
                 self.note_refusal(action, &what, code, &e.to_string());
                 if !matches!(code, "network" | "not_signed_in" | "internal") {
                     let account = self.data_dir.to_string_lossy().into_owned();
-                    bd_activity::note(
-                        &account,
-                        kind,
-                        &what,
-                        bd_activity::Outcome::Refused,
-                        0,
-                        &e.to_string(),
-                    );
+                    bd_activity::note(&account, kind, &what, bd_activity::Outcome::Refused, 0, &e.to_string());
                 }
             }
         }
@@ -1459,10 +1445,7 @@ impl Bridge {
                 self.mark_needs_sign_in();
                 return Err(Failure::new(
                     "wrong_account",
-                    format!(
-                        "signed in as {}, expected {expected}",
-                        info.owner
-                    ),
+                    format!("signed in as {}, expected {expected}", info.owner),
                 ));
             }
             return Ok(json!({ "owner": info.owner, "kind": info.kind.as_str() }));
@@ -1472,7 +1455,11 @@ impl Bridge {
                 id: lib.drive_id,
                 kind: bd_model::AccountKind::Business,
                 owner: lib.email,
-                web_url: if info.web_url.is_empty() { lib.web_url } else { info.web_url },
+                web_url: if info.web_url.is_empty() {
+                    lib.web_url
+                } else {
+                    info.web_url
+                },
             },
             None => info,
         };
@@ -1535,9 +1522,10 @@ impl Bridge {
         if let Ok(mut active) = self.active_consent_cancel.lock() {
             *active = Some(cancel.clone());
         }
-        let finished = self
-            .runtime
-            .block_on(self.auth.finish_scope_consent_cancellable(&client_id, &scope, login, &cancel));
+        let finished = self.runtime.block_on(
+            self.auth
+                .finish_scope_consent_cancellable(&client_id, &scope, login, &cancel),
+        );
         if let Ok(mut active) = self.active_consent_cancel.lock() {
             *active = None;
         }
@@ -1598,9 +1586,7 @@ impl Bridge {
         let wanted = digest.strip_prefix("sha256:").unwrap_or_default().to_lowercase();
         let valid_digest = wanted.len() == 64 && wanted.bytes().all(|b| b.is_ascii_hexdigit());
         let expected_prefix = format!("https://github.com/{}/releases/download/", repo.to_lowercase());
-        let from_releases = valid_repo(repo)
-            && url.to_lowercase().starts_with(&expected_prefix)
-            && !url.contains("..");
+        let from_releases = valid_repo(repo) && url.to_lowercase().starts_with(&expected_prefix) && !url.contains("..");
         if !from_releases || !plain_name || !valid_digest {
             return Err(Failure::new("bad_request", "not a checkable file of the releases"));
         }
@@ -1629,9 +1615,7 @@ impl Bridge {
                     return Err(Failure::new("network", "update file exceeds maximum allowed size"));
                 }
                 hasher.update(&chunk);
-                file.write_all(&chunk)
-                    .await
-                    .map_err(|e| Failure::new("internal", e))?;
+                file.write_all(&chunk).await.map_err(|e| Failure::new("internal", e))?;
             }
             file.sync_all().await.map_err(|e| Failure::new("internal", e))?;
             let found: String = hasher.finalize().iter().map(|b| format!("{b:02x}")).collect();
@@ -2177,7 +2161,11 @@ mod tests {
         assert_eq!(begin["code"], "");
         let uri = begin["uri"].as_str().unwrap();
         assert!(uri.contains("code_challenge_method=S256"), "{uri}");
-        assert!(uri.contains("Files.ReadWrite+User.Read+offline_access") || uri.contains("Files.ReadWrite%20User.Read%20offline_access"), "{uri}");
+        assert!(
+            uri.contains("Files.ReadWrite+User.Read+offline_access")
+                || uri.contains("Files.ReadWrite%20User.Read%20offline_access"),
+            "{uri}"
+        );
         assert!(!uri.contains("Files.ReadWrite.All"), "{uri}");
         assert_eq!(ask(&b, json!({"op": "login_cancel"}))["ok"], Value::Null);
         assert_eq!(ask(&b, json!({"op": "login_finish"}))["code"], "bad_request");
@@ -2194,9 +2182,15 @@ mod tests {
         // Rights by default: the drive root allows adding items (not deleting root);
         // normal folders allow both adding and editing/renaming/deleting.
         let root = ask(&b, json!({"op": "root"}))["ok"].clone();
-        assert_eq!((root["canAdd"].clone(), root["canWrite"].clone()), (json!(true), json!(false)));
+        assert_eq!(
+            (root["canAdd"].clone(), root["canWrite"].clone()),
+            (json!(true), json!(false))
+        );
         let docs = ask(&b, json!({"op": "item", "id": "D"}))["ok"].clone();
-        assert_eq!((docs["canAdd"].clone(), docs["canWrite"].clone()), (json!(true), json!(true)));
+        assert_eq!(
+            (docs["canAdd"].clone(), docs["canWrite"].clone()),
+            (json!(true), json!(true))
+        );
         assert_eq!(ask(&b, json!({"op": "item", "id": "A"}))["ok"]["canWrite"], true);
 
         // No token in this folder: valid writes proceed past local guard and fail with "not_signed_in",
@@ -2227,7 +2221,10 @@ mod tests {
             store.remote_set_read_only(drive, "D", true).unwrap();
         }
         let docs_ro = ask(&b, json!({"op": "item", "id": "D"}))["ok"].clone();
-        assert_eq!((docs_ro["canAdd"].clone(), docs_ro["canWrite"].clone()), (json!(false), json!(false)));
+        assert_eq!(
+            (docs_ro["canAdd"].clone(), docs_ro["canWrite"].clone()),
+            (json!(false), json!(false))
+        );
         assert_eq!(
             ask(&b, json!({"op": "create_folder", "parent": "D", "name": "Blocked"}))["code"],
             "access_denied"

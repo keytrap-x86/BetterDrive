@@ -47,7 +47,10 @@ impl QuickXor {
 
         if self.offset != 0 {
             let take = (WIDTH_BITS - self.offset).min(data.len());
-            for (dst, &src) in self.lanes[self.offset..self.offset + take].iter_mut().zip(&data[..take]) {
+            for (dst, &src) in self.lanes[self.offset..self.offset + take]
+                .iter_mut()
+                .zip(&data[..take])
+            {
                 *dst ^= src;
             }
             self.offset = (self.offset + take) % WIDTH_BITS;

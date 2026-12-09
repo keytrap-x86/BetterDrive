@@ -144,7 +144,11 @@ fn mirror_past_to_log(past: &Past) {
         Outcome::Refused => LogLevel::Warn,
         Outcome::Failed => LogLevel::Error,
     };
-    let area = if past.kind == Kind::Throttled { "network" } else { "sync" };
+    let area = if past.kind == Kind::Throttled {
+        "network"
+    } else {
+        "sync"
+    };
     let msg = match (past.kind, past.outcome) {
         (Kind::Download, Outcome::Done) => format!("Downloaded {} ({})", past.what, format_bytes_short(past.amount)),
         (Kind::Upload, Outcome::Done) => format!("Uploaded {} ({})", past.what, format_bytes_short(past.amount)),
@@ -429,7 +433,9 @@ impl State {
         }
         let _lock = lock_journal(&path);
         // Keep existing `recent` intact on transient read error (e.g. concurrent atomic rename).
-        let Ok(text) = std::fs::read_to_string(&path) else { return };
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            return;
+        };
         self.seen = std::fs::metadata(&path).map_or(len, |m| m.len());
         let lines: Vec<&str> = text.lines().collect();
         let kept = &lines[lines.len().saturating_sub(RECENT)..];
@@ -704,7 +710,11 @@ pub fn waiting(why: Wait, wait: Duration) {
         state.waiting = Some((why, until));
     }
     if why == Wait::Network {
-        log_warn("network", "", format!("OneDrive unreachable — retrying in {}s", wait.as_secs().max(1)));
+        log_warn(
+            "network",
+            "",
+            format!("OneDrive unreachable — retrying in {}s", wait.as_secs().max(1)),
+        );
     }
     if why == Wait::Throttled {
         let repeated = state

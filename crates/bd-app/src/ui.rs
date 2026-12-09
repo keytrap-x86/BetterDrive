@@ -11,8 +11,8 @@ use gpui_kit::component::{
     h_flex, v_flex, Disableable as _, Icon, Sizable as _,
 };
 use gpui_kit::{
-    canvas, div, point, prelude::FluentBuilder as _, px, rgb, AnyElement, App, Div, ElementId, FocusHandle,
-    FontWeight, Hsla, InteractiveElement as _, IntoElement, ParentElement as _, PathBuilder, SharedString,
+    canvas, div, point, prelude::FluentBuilder as _, px, rgb, AnyElement, App, Div, ElementId, FocusHandle, FontWeight,
+    Hsla, InteractiveElement as _, IntoElement, ParentElement as _, PathBuilder, SharedString,
     StatefulInteractiveElement as _, Styled as _, Window,
 };
 
@@ -263,17 +263,11 @@ where
             stroke.move_to(point(px(p0.0), px(p0.1)));
             if progress <= SPLIT {
                 let u = (progress / SPLIT).clamp(0.0, 1.0);
-                stroke.line_to(point(
-                    px(p0.0 + (p1.0 - p0.0) * u),
-                    px(p0.1 + (p1.1 - p0.1) * u),
-                ));
+                stroke.line_to(point(px(p0.0 + (p1.0 - p0.0) * u), px(p0.1 + (p1.1 - p0.1) * u)));
             } else {
                 stroke.line_to(point(px(p1.0), px(p1.1)));
                 let u = ((progress - SPLIT) / (1.0 - SPLIT)).clamp(0.0, 1.0);
-                stroke.line_to(point(
-                    px(p1.0 + (p2.0 - p1.0) * u),
-                    px(p1.1 + (p2.1 - p1.1) * u),
-                ));
+                stroke.line_to(point(px(p1.0 + (p2.0 - p1.0) * u), px(p1.1 + (p2.1 - p1.1) * u)));
             }
             if let Ok(path) = stroke.build() {
                 window.paint_path(path, gpui_kit::white().opacity((progress * 1.4).min(1.0)));
@@ -313,7 +307,15 @@ where
                 .child(check_canvas),
         )
         .when_some(label, |row, text| {
-            row.child(div().flex_1().min_w_0().text_sm().text_color(tokens.fg).truncate().child(text))
+            row.child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_sm()
+                    .text_color(tokens.fg)
+                    .truncate()
+                    .child(text),
+            )
         })
 }
 
@@ -402,7 +404,9 @@ where
                 .cursor_pointer()
                 .track_focus(&fh)
                 .tab_stop(true)
-                .when(active, |pill| pill.text_color(tokens.fg).font_weight(FontWeight::SEMIBOLD))
+                .when(active, |pill| {
+                    pill.text_color(tokens.fg).font_weight(FontWeight::SEMIBOLD)
+                })
                 .when(!active, |pill| {
                     pill.text_color(tokens.muted)
                         .font_weight(FontWeight::MEDIUM)
@@ -518,7 +522,11 @@ pub fn card(tokens: Tokens) -> Div {
 /// Anchored hero summary card with subtle depth separation from standard settings cards.
 pub fn hero_card(tokens: Tokens) -> Div {
     card(tokens)
-        .border_color(if tokens.dark { tokens.border_strong } else { tokens.border })
+        .border_color(if tokens.dark {
+            tokens.border_strong
+        } else {
+            tokens.border
+        })
         .when(!tokens.dark, |c| c.shadow_xs())
 }
 

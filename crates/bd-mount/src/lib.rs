@@ -48,10 +48,7 @@ pub fn read_everything(folder: &std::path::Path) -> (u64, u64) {
 
 /// Like [`read_everything`], stopping promptly when `cancel` becomes `true`.
 #[cfg(any(windows, target_os = "linux"))]
-pub fn read_everything_cancellable(
-    folder: &std::path::Path,
-    cancel: &std::sync::atomic::AtomicBool,
-) -> (u64, u64) {
+pub fn read_everything_cancellable(folder: &std::path::Path, cancel: &std::sync::atomic::AtomicBool) -> (u64, u64) {
     bd_cloudfiles::read_everything_cancellable(folder, cancel)
 }
 
@@ -208,8 +205,7 @@ pub fn rename_folder(
         .iter()
         .any(|other| {
             other != data_dir
-                && (folder_name(other).eq_ignore_ascii_case(&name)
-                    || paths_overlap(&folder_path(other, home), &wanted))
+                && (folder_name(other).eq_ignore_ascii_case(&name) || paths_overlap(&folder_path(other, home), &wanted))
         });
     if taken {
         return Err(NameError::Taken);
@@ -234,7 +230,9 @@ pub fn adopt_existing_folder(
     folder: &std::path::Path,
 ) -> Result<std::path::PathBuf, NameError> {
     if !folder.is_absolute()
-        || folder.components().any(|c| matches!(c, std::path::Component::ParentDir))
+        || folder
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
         || !folder.is_dir()
         || std::fs::symlink_metadata(folder).is_ok_and(|m| m.file_type().is_symlink())
     {

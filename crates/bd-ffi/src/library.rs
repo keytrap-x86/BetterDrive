@@ -316,7 +316,9 @@ pub async fn sync_permissions(
                 bd_activity::log_warn(
                     "sync",
                     &lib.title,
-                    format!("SharePoint REST item permissions access denied; applying library-level permissions: {msg}"),
+                    format!(
+                        "SharePoint REST item permissions access denied; applying library-level permissions: {msg}"
+                    ),
                 );
                 first_page_denied = true;
                 break;
@@ -350,7 +352,11 @@ pub async fn sync_permissions(
             &lib.title,
             format!(
                 "Updated SharePoint permissions on {total_changed} item(s){}",
-                if meta.force_checkout { " (Require Check-Out)" } else { "" }
+                if meta.force_checkout {
+                    " (Require Check-Out)"
+                } else {
+                    ""
+                }
             ),
         );
     }

@@ -242,10 +242,7 @@ pub fn read_everything(root: &std::path::Path) -> (u64, u64) {
 }
 
 /// Like [`read_everything`], stopping promptly between chunks/files when `cancel` becomes `true`.
-pub fn read_everything_cancellable(
-    root: &std::path::Path,
-    cancel: &std::sync::atomic::AtomicBool,
-) -> (u64, u64) {
+pub fn read_everything_cancellable(root: &std::path::Path, cancel: &std::sync::atomic::AtomicBool) -> (u64, u64) {
     read_everything_with_progress(root, cancel, |_, _, _| {})
 }
 
