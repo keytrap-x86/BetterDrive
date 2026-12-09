@@ -31,21 +31,23 @@ jobs:
       - name: Generate Xcode project
         working-directory: mac
         run: xcodegen generate
-      - name: Build app and File Provider extension (unsigned)
+      - name: Build app and File Provider extension (ad-hoc signed)
         if: ${{ !(github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) }}
         working-directory: mac
         run: |
-          xcodebuild -project BetterDrive.xcodeproj -scheme BetterDrive \
+          xcodebuild -quiet -project BetterDrive.xcodeproj -scheme BetterDrive \
             -configuration Debug -derivedDataPath dist/ci-build \
-            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO \
-            CODE_SIGN_IDENTITY="" DEVELOPMENT_TEAM="" build
+            CODE_SIGN_STYLE=Manual CODE_SIGN_IDENTITY="-" \
+            PROVISIONING_PROFILE_SPECIFIER="" CODE_SIGNING_REQUIRED=NO \
+            DEVELOPMENT_TEAM="" BD_APP_GROUP="0000000000.betterdrive.dev" build
       - name: Run macOS unit tests
         working-directory: mac
         run: |
-          xcodebuild -project BetterDrive.xcodeproj -scheme BetterDriveTests \
+          xcodebuild -quiet -project BetterDrive.xcodeproj -scheme BetterDriveTests \
             -configuration Debug -derivedDataPath dist/ci-build \
-            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO \
-            CODE_SIGN_IDENTITY="" DEVELOPMENT_TEAM="" test
+            CODE_SIGN_STYLE=Manual CODE_SIGN_IDENTITY="-" \
+            PROVISIONING_PROFILE_SPECIFIER="" CODE_SIGNING_REQUIRED=NO \
+            DEVELOPMENT_TEAM="" BD_APP_GROUP="0000000000.betterdrive.dev" test
       - name: Build, sign, notarise and package macOS release
         if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
         working-directory: mac
