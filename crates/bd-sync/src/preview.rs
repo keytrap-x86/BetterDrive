@@ -12,7 +12,7 @@ use crate::planner::{
     classify_synced_remote_collision, plan_three_tree, CompareMode, ContentDecision, Decision, LocalCollision,
     MoveDecision, StoreFacts,
 };
-use crate::{observe_remote, SyncError};
+use crate::{observe_mounts, observe_remote, SyncError};
 
 type Result<T> = std::result::Result<T, SyncError>;
 
@@ -94,6 +94,7 @@ impl<R: RemoteDrive> Engine<R> {
         self.package_cache.clear();
         self.store.local_root(self.drive)?;
         observe_remote(&mut self.remote, &mut self.store, self.drive, |_| {}).await?;
+        observe_mounts(&mut self.remote, &mut self.store, self.drive, |_| {}).await?;
         self.scan_local()?;
         let mut plan = Plan::default();
 

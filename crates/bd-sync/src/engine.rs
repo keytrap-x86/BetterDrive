@@ -19,7 +19,7 @@ use bd_model::names::NameProblem;
 use bd_store::Store;
 
 pub use crate::preview::{Kind, Plan, Tally};
-use crate::{observe_remote, SyncError};
+use crate::{observe_mounts, observe_remote, SyncError};
 
 type Result<T> = std::result::Result<T, SyncError>;
 
@@ -139,6 +139,7 @@ impl<R: RemoteDrive> Engine<R> {
         std::fs::create_dir_all(&self.trash)?;
         self.store.local_root(self.drive)?;
         observe_remote(&mut self.remote, &mut self.store, self.drive, |_| {}).await?;
+        observe_mounts(&mut self.remote, &mut self.store, self.drive, |_| {}).await?;
         self.scan_local()?;
         if let Some((path, why)) = self.unreadable.iter().next() {
             // Syncing without seeing the whole folder would put the files we did

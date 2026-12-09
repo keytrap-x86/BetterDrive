@@ -162,10 +162,23 @@ pub struct RemoteItem {
     /// When `publication.level == "checkout"`, the email/UPN or user ID of who
     /// currently has the file checked out on SharePoint (`None` when published/unchecked-out).
     pub checked_out_by: Option<String>,
+    /// Target drive ID when this item is a cross-drive shortcut (`remoteItem`) or mounted shared item.
+    pub remote_drive_id: Option<String>,
+    /// Target item ID in `remote_drive_id` when this item is a cross-drive shortcut or mounted shared item.
+    pub remote_item_id: Option<String>,
+}
+
+impl RemoteItem {
+    /// True when this item points to a target item in another drive (`remoteItem` facet or mounted child).
+    pub fn is_remote_shortcut(&self) -> bool {
+        self.remote_drive_id.as_deref().is_some_and(|s| !s.is_empty())
+            && self.remote_item_id.as_deref().is_some_and(|s| !s.is_empty())
+    }
 }
 
 /// One change in the delta feed.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(clippy::large_enum_variant)]
 pub enum RemoteChange {
     Upsert(RemoteItem),
     /// Graph only sends the id (and not always the name) for a deletion.

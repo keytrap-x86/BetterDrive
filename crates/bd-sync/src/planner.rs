@@ -415,6 +415,9 @@ mod tests {
             shared: false,
             perms: bd_model::ItemPermissions::default(),
             checked_out_by: None,
+            remote_drive_id: None,
+            remote_item_id: None,
+            mount_id: None,
         }
     }
 

@@ -3,6 +3,27 @@
 What changed in each version of BetterDrive. The release notes on GitHub are
 taken from this file.
 
+## [0.3.34]
+
+### Added
+- **Real-time Microsoft Graph Socket.IO push notifications** (#35): Listens to OneDrive/SharePoint Socket.IO change notifications for near-instant remote sync updates with automatic 10 s fallback polling when disconnected and 60 s safety polling while connected.
+- **Durable SQLite offline outbox & causal replay** (#63): Persists structural mutations (`CreateFolder`, `Move`, `Delete`) when paused, offline, or hitting transient Graph errors, projecting pending state immediately in the local view and replaying in causal order on reconnect.
+- **Unified cross-drive shared folders & shortcuts** (#65): Syncs shared folders and shortcuts across drives seamlessly with per-mount delta tracking, cross-drive download/upload routing, and read-only enforcement.
+- **Enterprise policy, fleet packaging & sovereign clouds** (#62): Reads native OS MDM policies (macOS `CFPreferences`, Windows Registry, Linux `/etc/betterdrive/policy.toml`), adds sovereign cloud presets (GCC High, DoD, 21Vianet China), maps Entra ID conditional-access errors cleanly, and ships fleet packaging templates.
+- **Unified engine-level conflict copy workflow** (#76): Handles concurrent edit conflicts consistently across macOS File Provider, Windows Cloud Files, and Linux FUSE by keeping the server file under its original name and uploading the local edit as a conflict copy without creating spurious conflict files on permission or lock errors.
+- **Windows OneDrive migration & takeover suite** (#1, #3, #6, #8, #11, #13, #39): Adds single-pass takeover preflight with Office lock checks, pin-state capture & restore, one-click batch migration for OneDrive + SharePoint libraries, in-place takeover wizard with cancellation/resume, and automatic Office AutoSave registry cleanup.
+- **macOS Finder & Office integration** (#36, #66): Adds macOS `odopen://` deep-link handling, native Microsoft Office AutoSave/co-authoring support, and CloudStorage folder auditing & migration.
+- **Linux desktop parity** (#19, #61): Adds per-file eviction & status inspection, Nautilus/Dolphin/Nemo file-manager extensions, OneDrive-for-Linux multi-profile detection, `sync_list` import, and relative-path exclusion rules across all platforms.
+
+### Performance & Architecture
+- **Event-driven wakeups, bounded worker pools & partial hydration** (#52, #67): Splits local upload dispatch from remote delta polling with exact settle deadlines, caps concurrent uploads/hydrations with deduplicating worker pools, adds pipelined multi-chunk downloads, and moves Windows/Linux structural mutations off OS callback threads into causal queues.
+- **Concurrent SQLite WAL readers & cancellable FFI transfers** (#69): Opens pooled read-only WAL connections for non-blocking enumerations, wires `CancelToken` + byte progress callbacks into File Provider transfers, and scopes folder change enumeration by parent.
+- **Incremental SharePoint permission sync** (#2): Uses SharePoint `GetChanges` change tokens to fetch only modified item permissions while preserving idle-crawl protection on large libraries.
+- **Centralized app polling** (#17): Consolidates activity, logs, and preference polling into shared `Arc` snapshots in `Accounts`.
+
+### Testing & CI
+- **Expanded unit, integration & Windows/Linux CI coverage** (#45, #48, #50, #60, #68): Adds workspace dependency inheritance checks, Windows Cloud Files & Linux FUSE test coverage, CLI & Swift unit tests, and automated cross-platform CI matrices.
+
 ## [0.3.33]
 
 ### Security
