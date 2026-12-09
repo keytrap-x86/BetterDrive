@@ -10,4 +10,5 @@ bd-store.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
+bd-graph.workspace = true
 tempfile = "3"
