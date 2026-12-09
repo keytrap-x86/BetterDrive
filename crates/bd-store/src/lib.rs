@@ -1901,4 +1901,50 @@ mod tests {
             }
         }
     }
+
+    fn local_finish_scan_repairs_stranded_unlinked_clean_nodes() {
+        let s = Store::open_in_memory().unwrap();
+        let acc = s.upsert_account(AccountKind::Personal, None, "u@example.com").unwrap();
+        let d = s.upsert_drive(acc, "drive").unwrap();
+        let root = s.local_root(d).unwrap();
+
+        // Synced clean folder: should stay clean.
+        let scan1 = s.next_scan_id(d).unwrap();
+        let synced_dir = s.local_seen(d, root, "Synced", true, 0, 10, 1, scan1).unwrap();
+        s.synced_put(
+            d,
+            &SyncedRow {
+                remote_id: "r_synced".into(),
+                node_id: synced_dir,
+                parent_remote_id: Some("ROOT".into()),
+                name: "Synced".into(),
+                is_folder: true,
+                hash: None,
+                etag: Some("e1".into()),
+                local_size: 0,
+                local_mtime_ns: 10,
+            },
+        )
+        .unwrap();
+        s.local_set_dirty(synced_dir, false).unwrap();
+
+        // Stranded folder: present = 1, dirty = 0, no synced row.
+        let stranded_dir = s.local_seen(d, root, "Stranded", true, 0, 20, 2, scan1).unwrap();
+        s.local_set_dirty(stranded_dir, false).unwrap();
+
+        // Next scan sees both folders (local_seen skips present folders and leaves dirty = 0).
+        let scan2 = s.next_scan_id(d).unwrap();
+        s.local_seen(d, root, "Synced", true, 0, 10, 1, scan2).unwrap();
+        s.local_seen(d, root, "Stranded", true, 0, 20, 2, scan2).unwrap();
+
+        let absent = s.local_finish_scan(d, scan2).unwrap();
+        assert_eq!(absent, 0);
+
+        let dirty_ids: Vec<i64> = s.dirty_local(d, 0, 100).unwrap().into_iter().map(|n| n.node_id).collect();
+        assert_eq!(
+            dirty_ids,
+            vec![stranded_dir],
+            "only the unlinked present non-root node should be marked dirty; root and synced nodes must stay clean"
+        );
+    }
 }

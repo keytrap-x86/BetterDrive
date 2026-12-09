@@ -17,6 +17,7 @@ struct Harness {
     _tmp: tempfile::TempDir,
     root: PathBuf,
     trash: PathBuf,
+    db_path: Option<PathBuf>,
     drive: i64,
     engine: Engine<MemoryDrive>,
     clock: u64,
@@ -46,10 +47,40 @@ impl Harness {
             _tmp: tmp,
             root,
             trash,
+            db_path: None,
             drive,
             engine,
             clock: 0,
         }
+    }
+
+    fn new_file_backed() -> Self {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("OneDrive");
+        let trash = tmp.path().join("trash");
+        let db_path = tmp.path().join("state.db");
+        std::fs::create_dir_all(&root).unwrap();
+        let store = Store::open(&db_path).unwrap();
+        let acc = store
+            .upsert_account(AccountKind::Personal, None, "test@example.invalid")
+            .unwrap();
+        let drive = store.upsert_drive(acc, "drive").unwrap();
+        let engine = Engine::new(store, MemoryDrive::new().page_size(7), drive, &root, &trash, "PC");
+        Self {
+            _tmp: tmp,
+            root,
+            trash,
+            db_path: Some(db_path),
+            drive,
+            engine,
+            clock: 0,
+        }
+    }
+
+    fn exec_sql(&self, sql: &str) {
+        let db_path = self.db_path.as_ref().expect("requires file-backed harness");
+        let conn = rusqlite::Connection::open(db_path).unwrap();
+        conn.execute_batch(sql).unwrap();
     }
 
     fn remote(&mut self) -> &mut MemoryDrive {
@@ -1204,4 +1235,289 @@ async fn hashless_legacy_null_baseline_recovers_and_backfills_without_false_edit
     let tree = h.local_tree();
     assert_eq!(tree["edit.txt"].as_deref(), Some(&b"new"[..]));
     assert_eq!(tree["local_mod.txt"].as_deref(), Some(&b"modified locally"[..]));
+
+#[tokio::test]
+async fn fault_injection_push_new_rolls_back_deleted_parent_unlink() {
+    let mut h = Harness::new_file_backed();
+    h.write_local("Docs/a.txt", b"initial");
+    h.sync().await;
+    h.assert_same();
+
+    let root_node = h.engine.store.local_root(h.drive).unwrap();
+    let docs_node = h.engine.store.local_child(h.drive, root_node, "Docs").unwrap().unwrap();
+    let docs_sync = h.engine.store.synced_by_node(docs_node.node_id).unwrap().unwrap();
+
+    // Remote deletes Docs; local adds a new file inside Docs.
+    h.remote().remove(&docs_sync.remote_id).unwrap();
+    h.write_local("Docs/new.txt", b"fresh local content");
+
+    // Inject a SQLite error on the 3rd statement of push_new's deleted-parent unlink
+    // (`local_set_dirty(parent, true)`), after `synced_forget` and `remote_forget`.
+    h.exec_sql(&format!(
+        "CREATE TRIGGER fail_push_new_dirty
+         BEFORE UPDATE OF dirty ON local_nodes
+         WHEN NEW.node_id = {} AND NEW.dirty = 1
+         BEGIN
+             SELECT RAISE(ABORT, 'injected push_new fault');
+         END;",
+        docs_node.node_id
+    ));
+
+    let err = h.engine.sync_once().await.unwrap_err();
+    assert!(
+        matches!(err, bd_sync::SyncError::Store(_)),
+        "expected injected SQLite error, got {err}"
+    );
+
+    // Full rollback: Docs must still be linked in `synced` and present in `items` (zero stranding).
+    assert!(
+        h.engine.store.synced_by_node(docs_node.node_id).unwrap().is_some(),
+        "synced_forget must have rolled back"
+    );
+    assert!(
+        h.engine.store.remote_get(h.drive, &docs_sync.remote_id).unwrap().is_some(),
+        "remote_forget must have rolled back"
+    );
+
+    // Clear the fault and verify full convergence.
+    h.exec_sql("DROP TRIGGER fail_push_new_dirty;");
+    h.sync().await;
+    h.assert_same();
+    assert_eq!(
+        h.local_tree().get("Docs/new.txt").and_then(|v| v.as_deref()),
+        Some(b"fresh local content".as_slice())
+    );
+}
+
+#[tokio::test]
+async fn fault_injection_push_move_rolls_back_deleted_parent_unlink() {
+    let mut h = Harness::new_file_backed();
+    h.write_local("Dest/keep.txt", b"keep");
+    h.write_local("Src/move_me.txt", b"payload");
+    h.sync().await;
+    h.assert_same();
+
+    let root_node = h.engine.store.local_root(h.drive).unwrap();
+    let dest_node = h.engine.store.local_child(h.drive, root_node, "Dest").unwrap().unwrap();
+    let dest_sync = h.engine.store.synced_by_node(dest_node.node_id).unwrap().unwrap();
+
+    // Remote deletes Dest; local moves Src/move_me.txt into Dest/move_me.txt.
+    h.remote().remove(&dest_sync.remote_id).unwrap();
+    std::fs::rename(h.root.join("Src/move_me.txt"), h.root.join("Dest/move_me.txt")).unwrap();
+
+    // Inject a SQLite error on the 3rd statement of push_move's deleted-parent unlink
+    // (`local_set_dirty(parent, true)`), after `synced_forget` and `remote_forget`.
+    h.exec_sql(&format!(
+        "CREATE TRIGGER fail_push_move_dirty
+         BEFORE UPDATE OF dirty ON local_nodes
+         WHEN NEW.node_id = {} AND NEW.dirty = 1
+         BEGIN
+             SELECT RAISE(ABORT, 'injected push_move fault');
+         END;",
+        dest_node.node_id
+    ));
+
+    let err = h.engine.sync_once().await.unwrap_err();
+    assert!(
+        matches!(err, bd_sync::SyncError::Store(_)),
+        "expected injected SQLite error, got {err}"
+    );
+
+    // Full rollback: Dest must remain linked in `synced` and present in `items`.
+    assert!(
+        h.engine.store.synced_by_node(dest_node.node_id).unwrap().is_some(),
+        "synced_forget must have rolled back"
+    );
+    assert!(
+        h.engine.store.remote_get(h.drive, &dest_sync.remote_id).unwrap().is_some(),
+        "remote_forget must have rolled back"
+    );
+
+    // Clear the fault and verify full convergence.
+    h.exec_sql("DROP TRIGGER fail_push_move_dirty;");
+    h.sync().await;
+    h.assert_same();
+    assert_eq!(
+        h.local_tree().get("Dest/move_me.txt").and_then(|v| v.as_deref()),
+        Some(b"payload".as_slice())
+    );
+}
+
+#[tokio::test]
+async fn fault_injection_after_upload_rolls_back_all_three_tables() {
+    let mut h = Harness::new_file_backed();
+    h.sync().await;
+
+    h.write_local("upload.txt", b"hello atomic upload");
+
+    // Inject a SQLite error on the final statement inside `after_upload` -> `link_item`
+    // (`local_set_dirty(node_id, false)`), after `remote_put`, `local_set_hash`, and `synced_put`.
+    h.exec_sql(
+        "CREATE TRIGGER fail_after_upload_clean
+         BEFORE UPDATE OF dirty ON local_nodes
+         WHEN NEW.name = 'upload.txt' AND NEW.dirty = 0
+         BEGIN
+             SELECT RAISE(ABORT, 'injected after_upload fault');
+         END;",
+    );
+
+    let err = h.engine.sync_once().await.unwrap_err();
+    assert!(
+        matches!(err, bd_sync::SyncError::Store(_)),
+        "expected injected SQLite error, got {err}"
+    );
+
+    let root_node = h.engine.store.local_root(h.drive).unwrap();
+    let local_row = h
+        .engine
+        .store
+        .local_child(h.drive, root_node, "upload.txt")
+        .unwrap()
+        .unwrap();
+
+    // Full rollback: no `synced` row, no `items` row for upload.txt, and local node stays dirty.
+    assert!(
+        h.engine.store.synced_by_node(local_row.node_id).unwrap().is_none(),
+        "synced_put must have rolled back"
+    );
+    let remote_root = h.engine.store.remote_root(h.drive).unwrap().unwrap();
+    assert!(
+        h.engine
+            .store
+            .remote_child(h.drive, &remote_root, "upload.txt")
+            .unwrap()
+            .is_none(),
+        "remote_put must have rolled back"
+    );
+    let dirty_ids: Vec<i64> = h
+        .engine
+        .store
+        .dirty_local(h.drive, 0, 100)
+        .unwrap()
+        .into_iter()
+        .map(|n| n.node_id)
+        .collect();
+    assert!(
+        dirty_ids.contains(&local_row.node_id),
+        "upload.txt must remain dirty after rollback"
+    );
+
+    // Clear the fault and verify convergence.
+    h.exec_sql("DROP TRIGGER fail_after_upload_clean;");
+    h.sync().await;
+    h.assert_same();
+    assert_eq!(
+        h.local_tree().get("upload.txt").and_then(|v| v.as_deref()),
+        Some(b"hello atomic upload".as_slice())
+    );
+}
+
+#[tokio::test]
+async fn fault_injection_materialize_rolls_back_local_insert_and_link() {
+    let mut h = Harness::new_file_backed();
+    h.sync().await;
+
+    let remote_dir = h.remote().put_folder(ROOT, "RemoteDir").unwrap();
+
+    // Inject a SQLite error during `materialize` -> `link` -> `synced_put`,
+    // after `local_insert` has already inserted the clean local_nodes row.
+    h.exec_sql(
+        "CREATE TRIGGER fail_materialize_synced_put
+         BEFORE INSERT ON synced
+         WHEN NEW.name = 'RemoteDir'
+         BEGIN
+             SELECT RAISE(ABORT, 'injected materialize fault');
+         END;",
+    );
+
+    let err = h.engine.sync_once().await.unwrap_err();
+    assert!(
+        matches!(err, bd_sync::SyncError::Store(_)),
+        "expected injected SQLite error, got {err}"
+    );
+
+    let root_node = h.engine.store.local_root(h.drive).unwrap();
+    // Full rollback: `local_insert` rolled back (no unlinked clean folder left in local_nodes),
+    // no `synced` row, and remote item remains dirty.
+    assert!(
+        h.engine
+            .store
+            .local_child(h.drive, root_node, "RemoteDir")
+            .unwrap()
+            .is_none(),
+        "local_insert must have rolled back"
+    );
+    assert!(
+        h.engine
+            .store
+            .synced_by_remote(h.drive, &remote_dir)
+            .unwrap()
+            .is_none(),
+        "synced_put must have rolled back"
+    );
+    assert!(
+        h.engine.store.remote_is_dirty(h.drive, &remote_dir).unwrap(),
+        "remote item must remain dirty after rollback"
+    );
+
+    // Clear the fault and verify convergence.
+    h.exec_sql("DROP TRIGGER fail_materialize_synced_put;");
+    h.sync().await;
+    h.assert_same();
+    assert!(h.root.join("RemoteDir").is_dir());
+}
+
+#[tokio::test]
+async fn pre_stranded_folder_recovers_automatically_on_next_sync() {
+    let mut h = Harness::new_file_backed();
+    h.write_local("Stranded/child.txt", b"must not be stranded");
+    h.sync().await;
+    h.assert_same();
+
+    let root_node = h.engine.store.local_root(h.drive).unwrap();
+    let folder = h
+        .engine
+        .store
+        .local_child(h.drive, root_node, "Stranded")
+        .unwrap()
+        .unwrap();
+    let child = h
+        .engine
+        .store
+        .local_child(h.drive, folder.node_id, "child.txt")
+        .unwrap()
+        .unwrap();
+    let folder_sync = h.engine.store.synced_by_node(folder.node_id).unwrap().unwrap();
+    let child_sync = h.engine.store.synced_by_node(child.node_id).unwrap().unwrap();
+
+    // Simulate a pre-existing crash from an older version:
+    // Remote folder is gone, and SQLite has Stranded as present = 1, dirty = 0, with no `synced` row.
+    h.remote().remove(&folder_sync.remote_id).unwrap();
+    h.engine.store.synced_forget(h.drive, &folder_sync.remote_id).unwrap();
+    h.engine.store.synced_forget(h.drive, &child_sync.remote_id).unwrap();
+    h.engine.store.remote_forget(h.drive, &folder_sync.remote_id).unwrap();
+    h.engine.store.remote_forget(h.drive, &child_sync.remote_id).unwrap();
+    h.engine.store.local_set_dirty(folder.node_id, false).unwrap();
+    h.engine.store.local_set_dirty(child.node_id, false).unwrap();
+
+    // Confirm pre-stranded state before sync.
+    assert!(h.engine.store.synced_by_node(folder.node_id).unwrap().is_none());
+    assert!(h.engine.store.dirty_local(h.drive, 0, 100).unwrap().is_empty());
+
+    // Next sync must detect the stranded folder and its child during scan_local -> local_finish_scan
+    // and upload both to OneDrive.
+    h.sync().await;
+    h.assert_same();
+    assert!(
+        h.engine.store.synced_by_node(folder.node_id).unwrap().is_some(),
+        "Stranded folder should be re-synced"
+    );
+    assert!(
+        h.engine.store.synced_by_node(child.node_id).unwrap().is_some(),
+        "Stranded child should be re-synced"
+    );
+    assert_eq!(
+        h.engine.remote.snapshot().get("Stranded/child.txt").and_then(|v| v.as_deref()),
+        Some(b"must not be stranded".as_slice())
+    );
 }
