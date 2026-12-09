@@ -72,3 +72,20 @@ targets:
       - name: Rust engine
         script: '"$SRCROOT/build-rust.sh" bd-ffi'
         basedOnDependencyAnalysis: false
+  BetterDriveTests:
+    type: bundle.unit-test
+    platform: macOS
+    sources:
+      - Tests
+      - Shared
+      - path: FileProvider/Item.swift
+      - path: FileProvider/Enumerator.swift
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: $(BD_BUNDLE_ID)$(BD_ID_SUFFIX).tests
+        GENERATE_INFOPLIST_FILE: YES
+        OTHER_LDFLAGS: -lbd_ffi @$(SRCROOT)/../target/xcode/libbd_ffi.ldflags
+    preBuildScripts:
+      - name: Rust engine
+        script: '"$SRCROOT/build-rust.sh" bd-ffi'
+        basedOnDependencyAnalysis: false
