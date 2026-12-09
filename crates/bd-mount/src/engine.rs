@@ -160,6 +160,68 @@ impl Drop for Engine {
     }
 }
 
+/// Caches `(id, path, size, etag)` for the file currently being downloaded so
+/// consecutive chunks reuse metadata without re-querying `state.db`, while
+/// supporting offset-zero reload, invalidation on writes/syncs, and 412 recovery.
+#[derive(Default)]
+struct DownloadCache {
+    current: Mutex<(String, String, u64, Option<String>)>,
+}
+
+impl DownloadCache {
+    fn clear(&self) {
+        let mut last = self.current.lock().unwrap_or_else(|p| p.into_inner());
+        *last = Default::default();
+    }
+
+    fn get_or_load<F>(&self, id: &str, force_reload: bool, load: F) -> (String, u64, Option<String>)
+    where
+        F: FnOnce() -> (String, u64, Option<String>),
+    {
+        let mut last = self.current.lock().unwrap_or_else(|p| p.into_inner());
+        if last.0 != id || force_reload {
+            let (path, size, etag) = load();
+            *last = (id.to_owned(), path, size, etag);
+        }
+        (last.1.clone(), last.2, last.3.clone())
+    }
+
+    fn recover_precondition_failed<FetchItem, Retry>(
+        &self,
+        file_id: &str,
+        offset: u64,
+        path: &str,
+        size: u64,
+        fetch_item: FetchItem,
+        retry: Retry,
+    ) -> (u64, Result<Vec<u8>, bd_graph::GraphError>)
+    where
+        FetchItem: FnOnce() -> Result<(u64, Option<String>), bd_graph::GraphError>,
+        Retry: FnOnce(Option<&str>) -> Result<Vec<u8>, bd_graph::GraphError>,
+    {
+        if offset > 0 {
+            self.clear();
+            return (size, Err(bd_graph::GraphError::PreconditionFailed));
+        }
+        let refreshed = fetch_item()
+            .ok()
+            .and_then(|(fresh_size, fresh_etag)| fresh_etag.filter(|e| !e.is_empty()).map(|e| (fresh_size, e)));
+        if let Some((fresh_size, fresh_etag)) = refreshed {
+            {
+                let mut last = self.current.lock().unwrap_or_else(|p| p.into_inner());
+                *last = (file_id.to_owned(), path.to_owned(), fresh_size, Some(fresh_etag.clone()));
+            }
+            (fresh_size, retry(Some(fresh_etag.as_str())))
+        } else {
+            {
+                let mut last = self.current.lock().unwrap_or_else(|p| p.into_inner());
+                *last = (file_id.to_owned(), path.to_owned(), size, None);
+            }
+            (size, retry(None))
+        }
+    }
+}
+
 struct Drive {
     provider: Mutex<Provider>,
     graph: GraphClient,
@@ -172,7 +234,7 @@ struct Drive {
     data_dir: PathBuf,
     on_event: Arc<dyn Fn(Event) + Send + Sync>,
     /// The file whose content was last asked for: identifier, path, size, etag.
-    downloading: Mutex<(String, String, u64, Option<String>)>,
+    downloading: DownloadCache,
     /// The account's data folder, as the activity list names accounts.
     account: String,
 }
@@ -210,19 +272,22 @@ impl Drive {
         guard.check(op).map_err(|e| self.fail(e))
     }
 
+    fn clear_downloading(&self) {
+        self.downloading.clear();
+    }
+
     /// Path, size, and eTag of a file being downloaded. Its pieces are asked one
-    /// by one: the answer is kept for the next piece.
-    fn file(&self, id: &str) -> (String, u64, Option<String>) {
-        let mut last = self.downloading.lock().unwrap_or_else(|p| p.into_inner());
-        if last.0 != id {
+    /// by one: the answer is kept for the next piece, and reloaded on offset zero
+    /// or after cache invalidation.
+    fn file(&self, id: &str, force_reload: bool) -> (String, u64, Option<String>) {
+        self.downloading.get_or_load(id, force_reload, || {
             let (size, etag) = self
                 .locked()
                 .ok()
                 .and_then(|p| p.store().remote_get(self.drive_id, id).ok().flatten())
                 .map_or((0, None), |row| (row.size, row.etag));
-            *last = (id.to_owned(), self.path_of(id), size, etag);
-        }
-        (last.1.clone(), last.2, last.3.clone())
+            (self.path_of(id), size, etag)
+        })
     }
 
     /// The path of an item in OneDrive, for the person to read.
@@ -341,15 +406,20 @@ impl Drive {
             }
         };
         doing.done();
-        let provider = self.locked()?;
-        let guard = Guard {
-            store: provider.store(),
-            drive: self.drive_id,
-            scope: self.scope(),
+        let recorded = {
+            let provider = self.locked()?;
+            let guard = Guard {
+                store: provider.store(),
+                drive: self.drive_id,
+                scope: self.scope(),
+            };
+            guard.record(done).map_err(|e| self.fail(e))?
         };
-        let Some(item) = guard.record(done).map_err(|e| self.fail(e))? else {
+        self.clear_downloading();
+        let Some(item) = recorded else {
             return Ok(None);
         };
+        let provider = self.locked()?;
         let item = provider.item(&item.id).map_err(|e| e.to_string())?;
         Ok(item.map(entry_of))
     }
@@ -405,18 +475,33 @@ impl Source for Drive {
 
     fn read(&self, file_id: &str, offset: u64, len: u64) -> Result<Vec<u8>, String> {
         // Called from one of Windows' threads, never from the runtime's.
-        let (what, size, etag) = self.file(file_id);
+        let (what, size, etag) = self.file(file_id, offset == 0);
         let first = self
             .runtime
             .block_on(self.graph.download_range_matching(file_id, offset, len, etag.as_deref()));
         // If SharePoint bumped the eTag right after creation or an Office AutoSave
-        // before our next delta poll, a fresh read starting at offset 0 can safely
-        // retry without the stale `If-Match` (cross-version splicing only applies at offset > 0).
-        let result = match first {
-            Err(bd_graph::GraphError::PreconditionFailed) if offset == 0 => {
-                self.runtime.block_on(self.graph.download_range(file_id, offset, len))
-            }
-            other => other,
+        // before our next delta poll, a fresh read starting at offset 0 refreshes
+        // the live eTag (or falls back to an unconditional read if unavailable);
+        // cross-version splicing protection remains active at offset > 0.
+        let (size, result) = match first {
+            Err(bd_graph::GraphError::PreconditionFailed) => self.downloading.recover_precondition_failed(
+                file_id,
+                offset,
+                &what,
+                size,
+                || {
+                    self.runtime
+                        .block_on(self.graph.get_item(file_id))
+                        .map(|item| (item.size, item.etag))
+                },
+                |fresh_etag| match fresh_etag {
+                    Some(etag) => self
+                        .runtime
+                        .block_on(self.graph.download_range_matching(file_id, offset, len, Some(etag))),
+                    None => self.runtime.block_on(self.graph.download_range(file_id, offset, len)),
+                },
+            ),
+            other => (size, other),
         };
         match result {
             Ok(bytes) => {
@@ -707,7 +792,7 @@ fn prepare(config: &Config) -> Result<Prepared, String> {
         fixed,
         data_dir: config.data_dir.clone(),
         on_event: config.on_event.clone(),
-        downloading: Mutex::new(Default::default()),
+        downloading: DownloadCache::default(),
         account: config.data_dir.to_string_lossy().into_owned(),
     });
     #[cfg(windows)]
@@ -799,7 +884,6 @@ async fn serve(
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| config.folder.display().to_string());
     let Prepared {
-        #[cfg_attr(target_os = "linux", allow(unused_variables))]
         drive,
         mounted,
         mut updates,
@@ -837,6 +921,7 @@ async fn serve(
         tokio::select! {
             _ = stop.notified() => break,
             _ = nudge.notified() => {
+                drive.clear_downloading();
                 refresh = true;
             }
             _ = ticks.tick() => {}
@@ -860,7 +945,10 @@ async fn serve(
             if let Some(updates) = updates.as_mut() {
                 match observe_remote(&mut delta, updates, drive_id, |_| {}).await {
                     Ok(scan) => {
-                        refresh |= scan.upserted + scan.deleted > 0;
+                        if scan.upserted + scan.deleted > 0 {
+                            drive.clear_downloading();
+                            refresh = true;
+                        }
                         if bd_ffi::library::load(&config.data_dir).is_some() {
                             if let Ok(changed) = bd_ffi::library::sync_permissions(
                                 &config.data_dir,
@@ -991,10 +1079,195 @@ pub fn unregister(data_dir: &Path) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
+
+    use bd_graph::GraphError;
+
+    use super::DownloadCache;
+
     #[test]
     fn graph_dates_become_unix_seconds() {
         assert_eq!(super::unix_seconds("2023-11-14T22:13:20Z"), Some(1_700_000_000));
         assert_eq!(super::unix_seconds("2023-11-14T22:13:20.123Z"), Some(1_700_000_000));
         assert_eq!(super::unix_seconds("yesterday"), None);
+    }
+
+    #[test]
+    fn offset_zero_reloads_and_later_chunks_reuse_cache() {
+        let cache = DownloadCache::default();
+        let loads = Cell::new(0usize);
+
+        // Initial chunk 0 loads v1 metadata.
+        let (path, size, etag) = cache.get_or_load("file-1", true, || {
+            loads.set(loads.get() + 1);
+            ("docs/a.bin".into(), 2_000_000, Some("etag-v1".into()))
+        });
+        assert_eq!((path.as_str(), size, etag.as_deref()), ("docs/a.bin", 2_000_000, Some("etag-v1")));
+        assert_eq!(loads.get(), 1);
+
+        // Chunk 1 (force_reload == false) reuses cached v1 metadata without reloading.
+        let (path, size, etag) = cache.get_or_load("file-1", false, || {
+            loads.set(loads.get() + 1);
+            ("docs/a.bin".into(), 3_000_000, Some("etag-v2".into()))
+        });
+        assert_eq!((path.as_str(), size, etag.as_deref()), ("docs/a.bin", 2_000_000, Some("etag-v1")));
+        assert_eq!(loads.get(), 1);
+
+        // Fresh read at offset 0 (force_reload == true) reloads v2 metadata from state.db.
+        let (path, size, etag) = cache.get_or_load("file-1", true, || {
+            loads.set(loads.get() + 1);
+            ("docs/a.bin".into(), 3_000_000, Some("etag-v2".into()))
+        });
+        assert_eq!((path.as_str(), size, etag.as_deref()), ("docs/a.bin", 3_000_000, Some("etag-v2")));
+        assert_eq!(loads.get(), 2);
+
+        // Subsequent chunk 1 now reuses v2 without reloading.
+        let (_, size, etag) = cache.get_or_load("file-1", false, || {
+            loads.set(loads.get() + 1);
+            ("docs/a.bin".into(), 9_999_999, Some("etag-v3".into()))
+        });
+        assert_eq!((size, etag.as_deref()), (3_000_000, Some("etag-v2")));
+        assert_eq!(loads.get(), 2);
+    }
+
+    #[test]
+    fn clear_invalidates_cache_for_sync_and_write() {
+        let cache = DownloadCache::default();
+        let loads = Cell::new(0usize);
+
+        let _ = cache.get_or_load("file-1", true, || {
+            loads.set(loads.get() + 1);
+            ("docs/a.bin".into(), 1_048_576, Some("etag-v1".into()))
+        });
+        assert_eq!(loads.get(), 1);
+
+        // Simulate write completion or remote sync invalidation.
+        cache.clear();
+
+        // Even a non-zero offset lookup (force_reload == false) reloads after invalidation.
+        let (path, size, etag) = cache.get_or_load("file-1", false, || {
+            loads.set(loads.get() + 1);
+            ("docs/a.bin".into(), 2_097_152, Some("etag-v2".into()))
+        });
+        assert_eq!((path.as_str(), size, etag.as_deref()), ("docs/a.bin", 2_097_152, Some("etag-v2")));
+        assert_eq!(loads.get(), 2);
+    }
+
+    #[test]
+    fn precondition_failed_at_offset_zero_refreshes_etag_and_size() {
+        let cache = DownloadCache::default();
+        let (path, size, etag) = cache.get_or_load("file-1", true, || {
+            ("docs/a.bin".into(), 2_000_000, Some("etag-stale".into()))
+        });
+        assert_eq!(etag.as_deref(), Some("etag-stale"));
+
+        let mut retried_with = None;
+        let (updated_size, res) = cache.recover_precondition_failed(
+            "file-1",
+            0,
+            &path,
+            size,
+            || Ok((2_500_000, Some("etag-live".into()))),
+            |fresh_etag| {
+                retried_with = fresh_etag.map(str::to_owned);
+                Ok(vec![1, 2, 3])
+            },
+        );
+        assert_eq!(updated_size, 2_500_000);
+        assert_eq!(retried_with.as_deref(), Some("etag-live"));
+        assert_eq!(res.unwrap(), vec![1, 2, 3]);
+
+        // Chunk 1 (force_reload == false) must reuse the refreshed live eTag and size
+        // rather than reloading stale metadata from state.db.
+        let loads = Cell::new(0usize);
+        let (chunk1_path, chunk1_size, chunk1_etag) = cache.get_or_load("file-1", false, || {
+            loads.set(loads.get() + 1);
+            ("docs/a.bin".into(), 2_000_000, Some("etag-stale".into()))
+        });
+        assert_eq!(loads.get(), 0);
+        assert_eq!(
+            (chunk1_path.as_str(), chunk1_size, chunk1_etag.as_deref()),
+            ("docs/a.bin", 2_500_000, Some("etag-live"))
+        );
+    }
+
+    #[test]
+    fn precondition_failed_at_offset_zero_falls_back_to_none_when_get_item_fails_or_omits_etag() {
+        for case in [
+            Err(GraphError::Status {
+                status: 500,
+                body: "boom".into(),
+            }),
+            Ok((2_500_000, None)),
+            Ok((2_500_000, Some(String::new()))),
+        ] {
+            let cache = DownloadCache::default();
+            let (path, size, _) = cache.get_or_load("file-1", true, || {
+                ("docs/a.bin".into(), 2_000_000, Some("etag-stale".into()))
+            });
+
+            let mut retried_with = Some("unexpected".to_owned());
+            let (updated_size, res) = cache.recover_precondition_failed(
+                "file-1",
+                0,
+                &path,
+                size,
+                || case,
+                |fresh_etag| {
+                    retried_with = fresh_etag.map(str::to_owned);
+                    Ok(vec![4, 5, 6])
+                },
+            );
+            assert_eq!(updated_size, 2_000_000);
+            assert_eq!(retried_with, None);
+            assert_eq!(res.unwrap(), vec![4, 5, 6]);
+
+            // Chunk 1 must keep last.0 == "file-1" with etag == None so it does NOT
+            // reload the stale eTag from state.db.
+            let loads = Cell::new(0usize);
+            let (_, chunk1_size, chunk1_etag) = cache.get_or_load("file-1", false, || {
+                loads.set(loads.get() + 1);
+                ("docs/a.bin".into(), 2_000_000, Some("etag-stale".into()))
+            });
+            assert_eq!(loads.get(), 0);
+            assert_eq!((chunk1_size, chunk1_etag), (2_000_000, None));
+        }
+    }
+
+    #[test]
+    fn precondition_failed_at_nonzero_offset_clears_cache_and_preserves_error() {
+        let cache = DownloadCache::default();
+        let (path, size, _) = cache.get_or_load("file-1", true, || {
+            ("docs/a.bin".into(), 2_000_000, Some("etag-v1".into()))
+        });
+
+        let fetch_called = Cell::new(false);
+        let retry_called = Cell::new(false);
+        let (_, res) = cache.recover_precondition_failed(
+            "file-1",
+            1_048_576,
+            &path,
+            size,
+            || {
+                fetch_called.set(true);
+                Ok((2_000_000, Some("etag-v2".into())))
+            },
+            |_| {
+                retry_called.set(true);
+                Ok(Vec::new())
+            },
+        );
+        assert!(!fetch_called.get());
+        assert!(!retry_called.get());
+        assert!(matches!(res, Err(GraphError::PreconditionFailed)));
+
+        // Cache was cleared, so a subsequent lookup reloads from state.db.
+        let loads = Cell::new(0usize);
+        let (_, reloaded_size, reloaded_etag) = cache.get_or_load("file-1", false, || {
+            loads.set(loads.get() + 1);
+            ("docs/a.bin".into(), 3_000_000, Some("etag-v2".into()))
+        });
+        assert_eq!(loads.get(), 1);
+        assert_eq!((reloaded_size, reloaded_etag.as_deref()), (3_000_000, Some("etag-v2")));
     }
 }
