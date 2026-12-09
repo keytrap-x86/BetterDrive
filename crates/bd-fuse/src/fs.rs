@@ -245,6 +245,7 @@ impl Shared {
             can_add: true,
             can_edit: true,
             can_delete: false,
+            writable: None,
         });
         let root = Node {
             kind: Kind::Remote(root_entry),
@@ -422,11 +423,10 @@ impl Shared {
     fn remote_attr(&self, ino: u64, entry: &Entry, _parent_id: &str) -> FileAttr {
         let mut modified = UNIX_EPOCH + Duration::from_secs(entry.modified.unwrap_or(0).max(0) as u64);
         if entry.is_folder {
-            let perm = if entry.can_add && self.is_writable(&entry.id) {
-                0o755
-            } else {
-                0o555
-            };
+            let writable = entry
+                .writable
+                .unwrap_or_else(|| entry.can_add && self.is_writable(&entry.id));
+            let perm = if writable { 0o755 } else { 0o555 };
             return self.attr(ino, FileType::Directory, 4096, modified, perm);
         }
         let mut size = entry.size;
@@ -434,11 +434,10 @@ impl Shared {
             size = local_size;
             modified = local_date.unwrap_or(modified);
         }
-        let perm = if entry.can_edit && self.is_file_writable(&entry.id) {
-            0o644
-        } else {
-            0o444
-        };
+        let writable = entry
+            .writable
+            .unwrap_or_else(|| entry.can_edit && self.is_file_writable(&entry.id));
+        let perm = if writable { 0o644 } else { 0o444 };
         self.attr(ino, FileType::RegularFile, size, modified, perm)
     }
 
@@ -795,6 +794,7 @@ impl Shared {
                         if let Some(ino) = ino {
                             let entry = Entry {
                                 name: new_name.to_owned(),
+                                writable: None,
                                 ..moved
                             };
                             lock(&self.nodes)?.rebind(ino, Kind::Remote(entry), &to);
@@ -1394,5 +1394,197 @@ impl Filesystem for Fs {
             Ok((attr, fh)) => reply.created(&TTL, &attr, Generation(0), fh, FopenFlags::empty()),
             Err(e) => reply.error(e),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    struct CountingSource {
+        root: Entry,
+        entries: Vec<Entry>,
+        check_create_calls: AtomicUsize,
+        check_replace_calls: AtomicUsize,
+        check_move_calls: AtomicUsize,
+    }
+
+    impl Source for CountingSource {
+        fn root_entry(&self) -> Option<Entry> {
+            Some(self.root.clone())
+        }
+
+        fn children(&self, folder_id: &str) -> Result<Vec<Entry>, String> {
+            if folder_id == self.root.id {
+                Ok(self.entries.clone())
+            } else {
+                Ok(Vec::new())
+            }
+        }
+
+        fn read(&self, _file_id: &str, _offset: u64, _len: u64) -> Result<Vec<u8>, String> {
+            Ok(Vec::new())
+        }
+
+        fn check_create(&self, _parent_id: &str, _name: &str) -> Result<(), String> {
+            self.check_create_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+
+        fn check_replace(&self, _id: &str) -> Result<(), String> {
+            self.check_replace_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+
+        fn check_move(&self, _id: &str, _parent_id: &str, _name: &str) -> Result<(), String> {
+            self.check_move_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+
+        fn move_item(&self, _id: &str, _parent_id: &str, _name: &str) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    fn make_entry(id: &str, name: &str, is_folder: bool, writable: Option<bool>) -> Entry {
+        Entry {
+            id: id.into(),
+            name: name.into(),
+            is_folder,
+            size: if is_folder { 0 } else { 128 },
+            modified: Some(1_700_000_000),
+            version: "v1".into(),
+            shared: false,
+            read_only: writable == Some(false),
+            locked: false,
+            can_add: true,
+            can_edit: true,
+            can_delete: true,
+            writable,
+        }
+    }
+
+    fn temp_shared(source: Arc<CountingSource>, tag: &str) -> (Shared, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("bd-fuse-test-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cache = Cache::open(&dir.join("cache")).unwrap();
+        let aside = dir.join("aside");
+        std::fs::create_dir_all(&aside).unwrap();
+        let shared = Shared::new(source, "root", cache, aside);
+        (shared, dir)
+    }
+
+    #[test]
+    fn lookup_and_getattr_skip_write_probes_when_writable_is_precomputed() {
+        let mut entries = Vec::with_capacity(1000);
+        for i in 0..500 {
+            entries.push(make_entry(&format!("d-{i}"), &format!("dir-{i}"), true, Some(i % 2 == 0)));
+        }
+        for i in 0..500 {
+            entries.push(make_entry(
+                &format!("f-{i}"),
+                &format!("file-{i}.txt"),
+                false,
+                Some(i % 2 == 0),
+            ));
+        }
+        let source = Arc::new(CountingSource {
+            root: make_entry("root", "", true, Some(true)),
+            entries,
+            check_create_calls: AtomicUsize::new(0),
+            check_replace_calls: AtomicUsize::new(0),
+            check_move_calls: AtomicUsize::new(0),
+        });
+        let (shared, dir) = temp_shared(source.clone(), "precomputed");
+
+        // Root getattr
+        let root_attr = shared.current_attr(INodeNo(1)).unwrap();
+        assert_eq!(root_attr.perm, 0o755);
+
+        // Lookup + getattr across all 500 folders and 500 files
+        for i in 0..500 {
+            let name = format!("dir-{i}");
+            let found = shared.find("root", &name).unwrap().unwrap();
+            let attr = shared.entry_of("root", &name, found).unwrap();
+            let expected_perm = if i % 2 == 0 { 0o755 } else { 0o555 };
+            assert_eq!(attr.perm, expected_perm);
+            let ga = shared.current_attr(attr.ino).unwrap();
+            assert_eq!(ga.perm, expected_perm);
+        }
+        for i in 0..500 {
+            let name = format!("file-{i}.txt");
+            let found = shared.find("root", &name).unwrap().unwrap();
+            let attr = shared.entry_of("root", &name, found).unwrap();
+            let expected_perm = if i % 2 == 0 { 0o644 } else { 0o444 };
+            assert_eq!(attr.perm, expected_perm);
+            let ga = shared.current_attr(attr.ino).unwrap();
+            assert_eq!(ga.perm, expected_perm);
+        }
+
+        assert_eq!(source.check_create_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(source.check_replace_calls.load(Ordering::SeqCst), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn remote_attr_falls_back_to_probes_when_writable_is_none() {
+        let source = Arc::new(CountingSource {
+            root: make_entry("root", "", true, None),
+            entries: vec![
+                make_entry("d-1", "Docs", true, None),
+                make_entry("f-1", "a.txt", false, None),
+            ],
+            check_create_calls: AtomicUsize::new(0),
+            check_replace_calls: AtomicUsize::new(0),
+            check_move_calls: AtomicUsize::new(0),
+        });
+        let (shared, dir) = temp_shared(source.clone(), "fallback");
+
+        let d_found = shared.find("root", "Docs").unwrap().unwrap();
+        let d_attr = shared.entry_of("root", "Docs", d_found).unwrap();
+        assert_eq!(d_attr.perm, 0o755);
+
+        let f_found = shared.find("root", "a.txt").unwrap().unwrap();
+        let f_attr = shared.entry_of("root", "a.txt", f_found).unwrap();
+        assert_eq!(f_attr.perm, 0o644);
+
+        assert_eq!(source.check_create_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(source.check_replace_calls.load(Ordering::SeqCst), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rename_clears_precomputed_writable_on_rebound_entry() {
+        let source = Arc::new(CountingSource {
+            root: make_entry("root", "", true, Some(true)),
+            entries: vec![make_entry("f-1", "old.txt", false, Some(true))],
+            check_create_calls: AtomicUsize::new(0),
+            check_replace_calls: AtomicUsize::new(0),
+            check_move_calls: AtomicUsize::new(0),
+        });
+        let (shared, dir) = temp_shared(source.clone(), "rename");
+
+        let found = shared.find("root", "old.txt").unwrap().unwrap();
+        let attr = shared.entry_of("root", "old.txt", found).unwrap();
+        shared
+            .rename(
+                INodeNo(1),
+                OsStr::new("old.txt"),
+                INodeNo(1),
+                OsStr::new("new.txt"),
+                RenameFlags::empty(),
+            )
+            .unwrap();
+
+        let node = shared.node(attr.ino).unwrap();
+        match node.kind {
+            Kind::Remote(entry) => {
+                assert_eq!(entry.name, "new.txt");
+                assert_eq!(entry.writable, None);
+            }
+            Kind::Local { .. } => panic!("expected remote node after rename"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

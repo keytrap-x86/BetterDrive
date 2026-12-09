@@ -387,7 +387,34 @@ impl Drive {
         };
         let provider = self.locked()?;
         let item = provider.item(&item.id).map_err(|e| e.to_string())?;
-        Ok(item.map(entry_of))
+        Ok(item.map(|item| {
+            let writable = Some(self.item_writable(provider.store(), &item));
+            entry_of(item, writable)
+        }))
+    }
+
+    fn item_writable(&self, store: &Store, item: &bd_provider::Item) -> bool {
+        match self.scope() {
+            write::WriteScope::All => {
+                if item.is_folder {
+                    item.perms.can_add()
+                } else {
+                    item.perms.can_edit()
+                }
+            }
+            write::WriteScope::ReadOnly => false,
+            write::WriteScope::Folder(scope_id) => {
+                if item.is_folder {
+                    item.perms.can_add() && is_in_scope(store, self.drive_id, &item.id, scope_id)
+                } else {
+                    item.perms.can_edit()
+                        && item
+                            .parent_id
+                            .as_deref()
+                            .is_some_and(|parent| is_in_scope(store, self.drive_id, parent, scope_id))
+                }
+            }
+        }
     }
 
     fn write(&self, action: &'static str, op: Op) -> Result<Entry, String> {
@@ -413,11 +440,22 @@ impl Source for Drive {
     fn root_entry(&self) -> Option<Entry> {
         let provider = self.locked().ok()?;
         let item = provider.root().ok()?;
-        Some(entry_of(item))
+        let writable = match self.scope() {
+            write::WriteScope::All => item.perms.can_add(),
+            write::WriteScope::ReadOnly => false,
+            write::WriteScope::Folder(scope_id) => item.perms.can_add() && item.id == scope_id,
+        };
+        Some(entry_of(item, Some(writable)))
     }
 
     fn children(&self, folder_id: &str) -> Result<Vec<Entry>, String> {
         let provider = self.locked()?;
+        let scope = self.scope();
+        let parent_in_scope = match scope {
+            write::WriteScope::All => true,
+            write::WriteScope::ReadOnly => false,
+            write::WriteScope::Folder(scope_id) => is_in_scope(provider.store(), self.drive_id, folder_id, scope_id),
+        };
         let is_root = folder_id == self.root_id;
         let prefs = is_root.then(bd_ffi::prefs::current);
         let mut entries = Vec::new();
@@ -430,7 +468,24 @@ impl Source for Drive {
                         return None;
                     }
                 }
-                Some(entry_of(item))
+                let writable = match scope {
+                    write::WriteScope::All => {
+                        if item.is_folder {
+                            item.perms.can_add()
+                        } else {
+                            item.perms.can_edit()
+                        }
+                    }
+                    write::WriteScope::ReadOnly => false,
+                    write::WriteScope::Folder(scope_id) => {
+                        if item.is_folder {
+                            item.perms.can_add() && (parent_in_scope || item.id == scope_id)
+                        } else {
+                            item.perms.can_edit() && parent_in_scope
+                        }
+                    }
+                };
+                Some(entry_of(item, Some(writable)))
             }));
             match page.next {
                 Some(next) => cursor = Some(next),
@@ -666,7 +721,29 @@ impl Source for Drive {
     }
 }
 
-fn entry_of(item: bd_provider::Item) -> Entry {
+/// Returns `true` if `id` equals `scope_id` or is a descendant of `scope_id`
+/// with no deleted or OneNote-package ancestors along the path.
+fn is_in_scope(store: &Store, drive_id: i64, id: &str, scope_id: &str) -> bool {
+    let mut cur = id.to_owned();
+    for _ in 0..4096 {
+        let Ok(Some(row)) = store.remote_get(drive_id, &cur) else {
+            return false;
+        };
+        if row.deleted || row.package {
+            return false;
+        }
+        if row.id == scope_id {
+            return true;
+        }
+        match row.parent_id {
+            Some(parent) => cur = parent,
+            None => return false,
+        }
+    }
+    false
+}
+
+fn entry_of(item: bd_provider::Item, writable: Option<bool>) -> Entry {
     Entry {
         modified: item.modified.as_deref().and_then(unix_seconds),
         id: item.id,
@@ -681,6 +758,7 @@ fn entry_of(item: bd_provider::Item) -> Entry {
         can_add: item.perms.can_add(),
         can_edit: item.perms.can_edit(),
         can_delete: item.perms.can_delete(),
+        writable,
     }
 }
 
@@ -1090,7 +1168,7 @@ mod tests {
     use std::cell::Cell;
 
     use bd_graph::GraphError;
-    use bd_model::{AccountKind, RemoteChange, RemoteItem};
+    use bd_model::{AccountKind, ItemPermissions, RemoteChange, RemoteItem};
 
     use super::*;
 
@@ -1371,5 +1449,263 @@ mod tests {
 
         // Restore default prefs so global process state is clean for other tests.
         bd_ffi::prefs::store(dir.path(), bd_ffi::prefs::Prefs::default()).unwrap();
+    }
+
+
+    fn remote_item(id: &str, parent_id: Option<&str>, name: &str, is_folder: bool) -> RemoteChange {
+        RemoteChange::Upsert(RemoteItem {
+            id: id.into(),
+            parent_id: parent_id.map(str::to_owned),
+            name: name.into(),
+            is_folder,
+            size: if is_folder { 0 } else { 42 },
+            etag: Some(format!("etag-{id}")),
+            ctag: None,
+            quick_xor_hash: (!is_folder).then(|| format!("hash-{id}")),
+            modified: Some("2024-01-01T00:00:00Z".into()),
+            package: false,
+            shared: false,
+            checked_out_by: None,
+        })
+    }
+
+    fn build_drive(store: Store, drive_id: i64, write_folder: WriteFolder, fixed: Option<String>) -> (Drive, tokio::runtime::Runtime, tempfile::TempDir) {
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let auth = Arc::new(Authenticator::new(dir.path().join("token.json")));
+        let graph = GraphClient::new(auth).unwrap();
+        let drive = Drive {
+            provider: Mutex::new(Provider::new(store, drive_id)),
+            graph,
+            runtime: rt.handle().clone(),
+            drive_id,
+            root_id: "root".into(),
+            write_folder,
+            fixed,
+            data_dir: dir.path().to_path_buf(),
+            on_event: Arc::new(|_| {}),
+            downloading: DownloadCache::default(),
+            account: "test".into(),
+        };
+        (drive, rt, dir)
+    }
+
+    fn seed_permission_tree() -> (Store, i64) {
+        let mut store = Store::open_in_memory().unwrap();
+        let acc = store.upsert_account(AccountKind::Business, None, "user@example.com").unwrap();
+        let drive_id = store.upsert_drive(acc, "drive-1").unwrap();
+        let changes = vec![
+            remote_item("root", None, "root", true),
+            remote_item("root_file", Some("root"), "root.txt", false),
+            remote_item("outside_dir", Some("root"), "Outside", true),
+            remote_item("outside_file", Some("outside_dir"), "out.txt", false),
+            remote_item("scope_dir", Some("root"), "Scope", true),
+            remote_item("scope_file", Some("scope_dir"), "in_scope.txt", false),
+            remote_item("inside_dir", Some("scope_dir"), "Inside", true),
+            remote_item("inside_file", Some("inside_dir"), "editable.txt", false),
+            remote_item("inside_ro_file", Some("inside_dir"), "readonly.txt", false),
+            remote_item("inside_locked_other", Some("inside_dir"), "checked_out.txt", false),
+            remote_item("inside_locked_req", Some("inside_dir"), "force_checkout.txt", false),
+            remote_item("inside_add_only_dir", Some("inside_dir"), "AddOnly", true),
+            remote_item("inside_edit_only_dir", Some("inside_dir"), "EditOnly", true),
+            remote_item("inside_locked_dir", Some("inside_dir"), "LockedDir", true),
+            remote_item("inside_ro_dir", Some("inside_dir"), "ReadOnlyDir", true),
+        ];
+        store.apply_delta_page(drive_id, &changes, None, Some("delta")).unwrap();
+
+        store.remote_set_perms(drive_id, "inside_ro_file", ItemPermissions::READ_ONLY).unwrap();
+        store
+            .remote_set_perms(
+                drive_id,
+                "inside_locked_other",
+                ItemPermissions::FULL.with(ItemPermissions::CHECKED_OUT_OTHER),
+            )
+            .unwrap();
+        store
+            .remote_set_perms(
+                drive_id,
+                "inside_locked_req",
+                ItemPermissions::FULL.with(ItemPermissions::REQUIRE_CHECKOUT),
+            )
+            .unwrap();
+        store
+            .remote_set_perms(drive_id, "inside_add_only_dir", ItemPermissions::from_bits(ItemPermissions::ADD))
+            .unwrap();
+        store
+            .remote_set_perms(
+                drive_id,
+                "inside_edit_only_dir",
+                ItemPermissions::from_bits(ItemPermissions::EDIT),
+            )
+            .unwrap();
+        store
+            .remote_set_perms(
+                drive_id,
+                "inside_locked_dir",
+                ItemPermissions::FULL.with(ItemPermissions::REQUIRE_CHECKOUT),
+            )
+            .unwrap();
+        store.remote_set_perms(drive_id, "inside_ro_dir", ItemPermissions::READ_ONLY).unwrap();
+
+        (store, drive_id)
+    }
+
+    fn assert_writable_matches_guard(drive: &Drive) {
+        // Verify root_entry matches Guard::check
+        let root = drive.root_entry().expect("root_entry should exist");
+        let root_guard = drive.check_create(&root.id, "betterdrive-write-probe").is_ok();
+        assert_eq!(root.writable, Some(root_guard), "root_entry writable mismatch");
+
+        for folder_id in ["root", "outside_dir", "scope_dir", "inside_dir"] {
+            let children = drive.children(folder_id).unwrap();
+            for entry in children {
+                let expected = if entry.is_folder {
+                    drive.check_create(&entry.id, "betterdrive-write-probe").is_ok()
+                } else {
+                    drive.check_replace(&entry.id).is_ok()
+                };
+                assert_eq!(
+                    entry.writable,
+                    Some(expected),
+                    "writable mismatch for {} (is_folder={}, parent={folder_id})",
+                    entry.id,
+                    entry.is_folder
+                );
+                // Also verify Drive::item_writable matches
+                let provider = drive.locked().unwrap();
+                let item = provider.item(&entry.id).unwrap().unwrap();
+                assert_eq!(
+                    drive.item_writable(provider.store(), &item),
+                    expected,
+                    "item_writable mismatch for {}",
+                    entry.id
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn entry_writable_matches_guard_under_all_scopes_and_permissions() {
+        // 1. WriteScope::All
+        let (store, drive_id) = seed_permission_tree();
+        let (drive, _rt, _dir) = build_drive(store, drive_id, WriteFolder::All, None);
+        assert_writable_matches_guard(&drive);
+
+        // Spot-check locked & read-only items explicitly under WriteScope::All
+        let inside = drive.children("inside_dir").unwrap();
+        let by_id = |id: &str| inside.iter().find(|e| e.id == id).unwrap().writable;
+        assert_eq!(by_id("inside_file"), Some(true));
+        assert_eq!(by_id("inside_ro_file"), Some(false));
+        assert_eq!(by_id("inside_locked_other"), Some(false));
+        assert_eq!(by_id("inside_locked_req"), Some(false));
+        assert_eq!(by_id("inside_add_only_dir"), Some(true));
+        assert_eq!(by_id("inside_edit_only_dir"), Some(false));
+        assert_eq!(by_id("inside_locked_dir"), Some(false));
+        assert_eq!(by_id("inside_ro_dir"), Some(false));
+
+        // 2. WriteScope::ReadOnly
+        let (store, drive_id) = seed_permission_tree();
+        let (drive, _rt, _dir) = build_drive(store, drive_id, WriteFolder::None, None);
+        assert_writable_matches_guard(&drive);
+        assert_eq!(drive.root_entry().unwrap().writable, Some(false));
+        for entry in drive.children("inside_dir").unwrap() {
+            assert_eq!(entry.writable, Some(false));
+        }
+
+        // 3. WriteScope::Folder("scope_dir")
+        let (store, drive_id) = seed_permission_tree();
+        let (drive, _rt, _dir) = build_drive(
+            store,
+            drive_id,
+            WriteFolder::Path("Scope".into()),
+            Some("scope_dir".into()),
+        );
+        assert_writable_matches_guard(&drive);
+
+        // Spot-check scope boundary: root children have scope_dir writable, outside_dir & root_file not writable
+        let root_children = drive.children("root").unwrap();
+        assert_eq!(
+            root_children.iter().find(|e| e.id == "scope_dir").unwrap().writable,
+            Some(true)
+        );
+        assert_eq!(
+            root_children.iter().find(|e| e.id == "outside_dir").unwrap().writable,
+            Some(false)
+        );
+        assert_eq!(
+            root_children.iter().find(|e| e.id == "root_file").unwrap().writable,
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn depth5_listing_precomputed_writability_benchmark() {
+        let build_depth5 = |write_folder: WriteFolder, fixed: Option<String>| {
+            let mut store = Store::open_in_memory().unwrap();
+            let acc = store.upsert_account(AccountKind::Business, None, "bench@example.com").unwrap();
+            let drive_id = store.upsert_drive(acc, "drive-bench").unwrap();
+            let mut changes = Vec::with_capacity(506);
+            changes.push(remote_item("root", None, "root", true));
+            let mut parent = "root".to_string();
+            for depth in 1..=5 {
+                let id = format!("lvl-{depth}");
+                changes.push(remote_item(&id, Some(&parent), &format!("Level{depth}"), true));
+                parent = id;
+            }
+            for i in 0..200 {
+                changes.push(remote_item(&format!("sub-{i}"), Some(&parent), &format!("Sub{i}"), true));
+            }
+            for i in 0..300 {
+                changes.push(remote_item(
+                    &format!("file-{i}"),
+                    Some(&parent),
+                    &format!("file-{i}.txt"),
+                    false,
+                ));
+            }
+            store.apply_delta_page(drive_id, &changes, None, Some("delta")).unwrap();
+            build_drive(store, drive_id, write_folder, fixed)
+        };
+
+        // Measure WriteScope::All: before (probing every entry via check_create/check_replace) vs after (children only)
+        let (drive_all, _rt1, _d1) = build_depth5(WriteFolder::All, None);
+        let t0 = std::time::Instant::now();
+        let entries_all = drive_all.children("lvl-5").unwrap();
+        let after_all = t0.elapsed();
+        assert_eq!(entries_all.len(), 500);
+        assert!(entries_all.iter().all(|e| e.writable == Some(true)));
+
+        let t1 = std::time::Instant::now();
+        for e in &entries_all {
+            if e.is_folder {
+                assert!(drive_all.check_create(&e.id, "betterdrive-write-probe").is_ok());
+            } else {
+                assert!(drive_all.check_replace(&e.id).is_ok());
+            }
+        }
+        let before_probes_all = t1.elapsed();
+
+        // Measure WriteScope::Folder("lvl-2")
+        let (drive_scoped, _rt2, _d2) = build_depth5(WriteFolder::Path("Level1/Level2".into()), Some("lvl-2".into()));
+        let t2 = std::time::Instant::now();
+        let entries_scoped = drive_scoped.children("lvl-5").unwrap();
+        let after_scoped = t2.elapsed();
+        assert_eq!(entries_scoped.len(), 500);
+        assert!(entries_scoped.iter().all(|e| e.writable == Some(true)));
+
+        let t3 = std::time::Instant::now();
+        for e in &entries_scoped {
+            if e.is_folder {
+                assert!(drive_scoped.check_create(&e.id, "betterdrive-write-probe").is_ok());
+            } else {
+                assert!(drive_scoped.check_replace(&e.id).is_ok());
+            }
+        }
+        let before_probes_scoped = t3.elapsed();
+
+        eprintln!(
+            "depth-5 listing (200 folders + 300 files): WriteScope::All children={:?} vs probes={:?}; WriteScope::Folder children={:?} vs probes={:?}",
+            after_all, before_probes_all, after_scoped, before_probes_scoped
+        );
     }
 }
