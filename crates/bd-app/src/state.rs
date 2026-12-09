@@ -12,7 +12,7 @@ use serde_json::{json, Value};
 
 use bd_ffi::prefs::Prefs;
 
-use crate::host::{Host, MenuLabels, OneDriveFound, TaskProgress, TaskProgressSnapshot};
+use crate::host::{Host, MenuLabels, MigrationReport, OneDriveFound, TaskProgress, TaskProgressSnapshot};
 use crate::i18n::{self, Language};
 use crate::settings::{Appearance, Settings};
 
@@ -306,6 +306,146 @@ pub fn profile_folder_label(id: &str) -> String {
 /// Formats a list of Windows profile folder identifiers in the current language.
 pub fn format_profile_folders(ids: &[String]) -> String {
     ids.iter().map(|id| profile_folder_label(id)).collect::<Vec<_>>().join(", ")
+}
+
+/// Whether `finish_setup` should stop OneDrive given the user's choice and any
+/// requested profile-folder migration result.
+///
+/// Stopping OneDrive is skipped when migration was requested and either failed,
+/// skipped any folder, failed to copy any file, or migrated zero folders so the
+/// user's unmigrated profile folders do not silently stop syncing.
+fn should_stop_onedrive(stop_onedrive: bool, migration: Option<&Result<MigrationReport, String>>) -> bool {
+    if !stop_onedrive {
+        return false;
+    }
+    match migration {
+        None => true,
+        Some(Ok(report)) => {
+            !report.migrated.is_empty() && report.skipped.is_empty() && report.failed_files.is_empty()
+        }
+        Some(Err(_)) => false,
+    }
+}
+
+/// Formats a concise user-facing error notice when a Windows profile folder
+/// migration report contains failed file copies or skipped folders.
+fn migration_report_error(report: &crate::host::MigrationReport) -> Option<String> {
+    const MAX_FILES_SHOWN: usize = 3;
+
+    if !report.failed_files.is_empty() {
+        let total = report.failed_files.len();
+        let shown: Vec<String> = report
+            .failed_files
+            .iter()
+            .take(MAX_FILES_SHOWN)
+            .map(|(path, _)| {
+                path.file_name()
+                    .unwrap_or_else(|| path.as_os_str())
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        let files_joined = shown.join(", ");
+        let files = if total > MAX_FILES_SHOWN {
+            t!(
+                "error.migration_files_more",
+                files = files_joined,
+                more = total - MAX_FILES_SHOWN
+            )
+            .into_owned()
+        } else {
+            files_joined
+        };
+        let msg = if total == 1 {
+            t!("error.migration_files_failed_one", files = files).into_owned()
+        } else {
+            t!("error.migration_files_failed_many", count = total, files = files).into_owned()
+        };
+        return Some(msg);
+    }
+
+    if !report.skipped.is_empty() {
+        let details: Vec<String> = report
+            .skipped
+            .iter()
+            .map(|(folder, reason)| format!("{}: {reason}", profile_folder_label(folder)))
+            .collect();
+        return Some(details.join("; "));
+    }
+
+    None
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct MigrationOutcome {
+    status: Option<String>,
+    error: Option<String>,
+}
+
+/// Converts a profile-folder migration result and any OneDrive stop error into
+/// a localized status line (when folders moved) and an optional combined error notice.
+fn format_migration_outcome(
+    migration: Option<&Result<MigrationReport, String>>,
+    onedrive_err: Option<&str>,
+    onedrive_kept_running: bool,
+) -> MigrationOutcome {
+    let mut status = None;
+    let mut errors = Vec::new();
+
+    match migration {
+        None => {}
+        Some(Err(err)) => errors.push(err.clone()),
+        Some(Ok(report)) => {
+            if !report.migrated.is_empty() {
+                let names = format_profile_folders(&report.migrated);
+                status = Some(if report.copied_files > 0 {
+                    t!(
+                        "status.folders_migrated_copied",
+                        folders = names,
+                        copied = report.copied_files
+                    )
+                    .into_owned()
+                } else {
+                    t!("status.folders_migrated", folders = names).into_owned()
+                });
+            }
+            if !report.failed_files.is_empty() {
+                if let Some(msg) = migration_report_error(report) {
+                    errors.push(msg);
+                }
+            }
+            for (folder, reason) in &report.skipped {
+                errors.push(format!("{}: {reason}", profile_folder_label(folder)));
+            }
+            if report.migrated.is_empty() && report.skipped.is_empty() && report.failed_files.is_empty() {
+                errors.push(t!("error.migration_no_folders").into_owned());
+            }
+        }
+    }
+
+    if onedrive_kept_running {
+        errors.push(t!("error.onedrive_kept_running").into_owned());
+    }
+    if let Some(err) = onedrive_err {
+        errors.push(err.to_owned());
+    }
+
+    let error = (!errors.is_empty()).then(|| errors.join(" · "));
+    MigrationOutcome { status, error }
+}
+
+struct FinishSetupResult {
+    launch: bool,
+    prefs: Prefs,
+    onedrive: Option<OneDriveFound>,
+    onedrive_stopped: bool,
+    takeover_active: bool,
+    migrated_folders: Vec<String>,
+    takeover_notice: Option<String>,
+    migrate_result: Option<Result<MigrationReport, String>>,
+    onedrive_err: Option<String>,
+    onedrive_kept_running: bool,
+    synced_items: u64,
 }
 
 /// A size for people, in the units of the current language: 1.5 GB, 320 MB.
@@ -861,6 +1001,7 @@ impl AppState {
                     .background_spawn(async move {
                         let ap = if poll_activity {
                             let snap = if window_open {
+                                bd_activity::reload();
                                 bd_activity::snapshot()
                             } else {
                                 bd_activity::live_snapshot()
@@ -1235,6 +1376,7 @@ impl AppState {
         cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
             let (activity, log_seq, logs) = cx
                 .background_spawn(async move {
+                    bd_activity::reload();
                     (bd_activity::snapshot(), bd_activity::log_seq(), bd_activity::logs())
                 })
                 .await;
@@ -2765,19 +2907,24 @@ impl AppState {
                 }
                 // Migrate Windows profile folders AFTER the BetterDrive folder is ready
                 // and BEFORE stopping OneDrive so Explorer stops touching OneDrive's root.
-                let migrate_err = if migrate_folders {
+                let migrate_result: Option<Result<MigrationReport, String>> = if migrate_folders {
                     match (host.data_dir(), host.folder_path()) {
-                        (Ok(account_data_dir), Some(folder)) => host
-                            .migrate_profile_folders(&account_data_dir, &folder, account_email.as_deref())
-                            .err(),
-                        _ => Some(t!("error.folder_unavailable").into_owned()),
+                        (Ok(account_data_dir), Some(folder)) => Some(host.migrate_profile_folders(
+                            &account_data_dir,
+                            &folder,
+                            account_email.as_deref(),
+                        )),
+                        _ => Some(Err(t!("error.folder_unavailable").into_owned())),
                     }
                 } else {
                     None
                 };
                 // Stopping the official OneDrive app is best-effort: never abort initial
-                // sync or folder registration if the OS prevents terminating it.
-                let onedrive_err = if stop_onedrive {
+                // sync or folder registration if the OS prevents terminating it, and never
+                // stop OneDrive if a requested profile-folder migration did not complete.
+                let stop_allowed = should_stop_onedrive(stop_onedrive, migrate_result.as_ref());
+                let onedrive_kept_running = stop_onedrive && !stop_allowed;
+                let onedrive_err = if stop_allowed {
                     host.stop_onedrive().err()
                 } else {
                     None
@@ -2787,37 +2934,44 @@ impl AppState {
                 let onedrive_stopped = host.onedrive_stopped();
                 let takeover_active = host.takeover_active();
                 let migrated_folders = host.migrated_folders();
-                Ok((
+                Ok(FinishSetupResult {
                     launch,
-                    serde_json::from_value::<Prefs>(saved).unwrap_or_default(),
+                    prefs: serde_json::from_value::<Prefs>(saved).unwrap_or_default(),
                     onedrive,
                     onedrive_stopped,
                     takeover_active,
                     migrated_folders,
                     takeover_notice,
-                    migrate_err.or(onedrive_err),
+                    migrate_result,
+                    onedrive_err,
+                    onedrive_kept_running,
                     synced_items,
-                ))
+                })
             },
-            |this, (launch, prefs, onedrive, onedrive_stopped, takeover_active, migrated_folders, takeover_notice, setup_err, synced_items)| {
+            |this, res| {
                 this.settings.onboarded = true;
                 this.settings.save();
-                this.launch_at_login = launch;
-                this.prefs = prefs;
+                this.launch_at_login = res.launch;
+                this.prefs = res.prefs;
                 this.folder_enabled = this.host.folder_enabled().or(this.folder_enabled);
                 this.folder_name = this.host.folder_name().map(Into::into);
                 this.folder_place = place_of(this.host.as_ref());
-                this.onedrive = onedrive;
-                this.onedrive_stopped = onedrive_stopped;
-                this.takeover_active = takeover_active;
-                this.migrated_folders = migrated_folders;
+                this.onedrive = res.onedrive;
+                this.onedrive_stopped = res.onedrive_stopped;
+                this.takeover_active = res.takeover_active;
+                this.migrated_folders = res.migrated_folders;
                 this.last_sync = Some(now());
                 if !this.secondary {
                     this.host.take_sync_links();
                 }
-                if let Some(err) = setup_err {
+                let outcome = format_migration_outcome(
+                    res.migrate_result.as_ref(),
+                    res.onedrive_err.as_deref(),
+                    res.onedrive_kept_running,
+                );
+                if let Some(err) = outcome.error {
                     this.notice = Some(Status::error(err));
-                } else if let Some(msg) = takeover_notice {
+                } else if let Some(msg) = res.takeover_notice {
                     this.notice = Some(Status::info(msg));
                 }
                 let notify_title = if this.library {
@@ -2836,10 +2990,10 @@ impl AppState {
                 } else {
                     t!("notify.first_sync_title").into_owned()
                 };
-                let notify_body = if synced_items > 0 {
+                let notify_body = if res.synced_items > 0 {
                     t!(
                         "notify.first_sync_body",
-                        items = group_thousands(synced_items),
+                        items = group_thousands(res.synced_items),
                         app = this.file_manager()
                     )
                     .into_owned()
@@ -2847,7 +3001,7 @@ impl AppState {
                     t!("notify.first_sync_body_empty", app = this.file_manager()).into_owned()
                 };
                 this.host.notify(&notify_title, &notify_body);
-                this.idle_status().text.to_string()
+                outcome.status.unwrap_or_else(|| this.idle_status().text.to_string())
             },
         );
     }
@@ -2858,9 +3012,7 @@ impl AppState {
 
     /// Where an item of OneDrive is on this computer.
     pub fn local_path(&self, what: &str) -> Option<std::path::PathBuf> {
-        let mut path = self.host.folder_path()?;
-        path.extend(what.split('/').filter(|part| !part.is_empty()));
-        Some(path)
+        resolve_local_path(self.host.folder_path(), what)
     }
 
     /// Says what a file's menu did, for a few seconds.
@@ -2900,6 +3052,9 @@ impl AppState {
 
     /// Opens a file or a folder of the BetterDrive folder.
     pub fn open_item(&mut self, what: &str, cx: &mut Context<Self>) {
+        if !bd_model::names::is_safe_relative_path(what) {
+            return;
+        }
         if self.host.open_item(what) {
             return;
         }
@@ -2910,6 +3065,9 @@ impl AppState {
 
     /// Shows an item in the file manager.
     pub fn reveal_item(&mut self, what: &str, cx: &mut Context<Self>) {
+        if !bd_model::names::is_safe_relative_path(what) {
+            return;
+        }
         if self.host.reveal_item(what) {
             return;
         }
@@ -2957,7 +3115,13 @@ impl AppState {
 
     /// Opens the item on the OneDrive website.
     pub fn view_online(&mut self, what: &str, cx: &mut Context<Self>) {
-        self.item_address("web_url", what, cx, |_, url, _, cx| cx.open_url(&url));
+        self.item_address("web_url", what, cx, |this, url, _, cx| {
+            if is_safe_https_url(&url) {
+                cx.open_url(&url);
+            } else {
+                this.tell(Status::error(t!("error.engine_unavailable")), cx);
+            }
+        });
     }
 
     /// Puts a view-only sharing link of the item in the clipboard.
@@ -3177,23 +3341,11 @@ impl AppState {
                 this.onedrive = onedrive;
                 this.onedrive_stopped = stopped;
                 this.migrated_folders = migrated;
-                if let Some((folder, reason)) = report.skipped.first() {
-                    this.notice = Some(Status::error(format!("{}: {reason}", profile_folder_label(folder))));
+                let outcome = format_migration_outcome(Some(&Ok(report)), None, false);
+                if let Some(err) = outcome.error {
+                    this.notice = Some(Status::error(err));
                 }
-                if report.migrated.is_empty() {
-                    return this.idle_status().text.to_string();
-                }
-                let names = format_profile_folders(&report.migrated);
-                if report.copied_files > 0 {
-                    t!(
-                        "status.folders_migrated_copied",
-                        folders = names,
-                        copied = report.copied_files
-                    )
-                    .into_owned()
-                } else {
-                    t!("status.folders_migrated", folders = names).into_owned()
-                }
+                outcome.status.unwrap_or_else(|| this.idle_status().text.to_string())
             },
         );
     }
@@ -3237,7 +3389,9 @@ impl AppState {
     }
 
     pub fn open_url(&self, url: &str, cx: &mut Context<Self>) {
-        cx.open_url(url);
+        if is_safe_https_url(url) {
+            cx.open_url(url);
+        }
     }
 
     /// Shows the BetterDrive folder in the file manager.
@@ -3345,7 +3499,7 @@ impl AppState {
                                 Some(file) => this.install_update(version, file, asked, cx),
                                 None => {
                                     if asked {
-                                        if let Some(page) = release["page"].as_str() {
+                                        if let Some(page) = release["page"].as_str().filter(|u| is_safe_https_url(u)) {
                                             cx.open_url(page);
                                         }
                                     } else {
@@ -3525,9 +3679,55 @@ fn select_update_asset(release: &serde_json::Value, ending: &str) -> Option<Upda
     })
 }
 
+fn resolve_local_path(base: Option<std::path::PathBuf>, what: &str) -> Option<std::path::PathBuf> {
+    let base = base?;
+    bd_model::names::safe_join(&base, what)
+}
+
+fn is_safe_https_url(url: &str) -> bool {
+    bd_ffi::is_valid_https_url(url)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{clean_reason_detail, select_update_asset, DownloadEstimate, UpdateAsset};
+    use super::{
+        clean_reason_detail, format_migration_outcome, format_profile_folders, profile_folder_label,
+        resolve_local_path, select_update_asset, should_stop_onedrive, DownloadEstimate,
+        MigrationOutcome, UpdateAsset,
+    };
+    use crate::host::MigrationReport;
+    use rust_i18n::t;
+
+    #[test]
+    fn resolve_local_path_rejects_traversal_and_unsafe_segments() {
+        let root = std::path::PathBuf::from("/sync/root");
+        for bad in [
+            "..",
+            ".",
+            "../../canary.txt",
+            "..\\canary.txt",
+            "Documents/../secret.txt",
+            "Documents\\..\\secret.txt",
+            "C:canary.txt",
+            "Documents/C:canary.txt",
+            "Documents/file\0.txt",
+        ] {
+            assert_eq!(
+                resolve_local_path(Some(root.clone()), bad),
+                None,
+                "expected None for {bad:?}"
+            );
+        }
+        assert_eq!(resolve_local_path(None, "Documents/report.docx"), None);
+        assert_eq!(
+            resolve_local_path(Some(root.clone()), "Documents/report.docx"),
+            Some(root.join("Documents").join("report.docx"))
+        );
+        assert_eq!(
+            resolve_local_path(Some(root.clone()), ""),
+            Some(root)
+        );
+    }
 
     #[test]
     fn cleans_graph_html_and_json_error_details() {
@@ -3646,5 +3846,234 @@ mod tests {
             select_update_asset(&unsigned_release, "-windows-x64-setup.exe"),
             None
         );
+    }
+
+    #[test]
+    fn migration_outcome_formats_full_migration_with_and_without_copied_files() {
+        let no_copies = Ok(MigrationReport {
+            migrated: vec!["Desktop".into(), "Documents".into()],
+            copied_files: 0,
+            skipped: Vec::new(),
+            failed_files: Vec::new(),
+        });
+        let expected_names = format_profile_folders(&["Desktop".into(), "Documents".into()]);
+        assert_eq!(
+            format_migration_outcome(Some(&no_copies), None, false),
+            MigrationOutcome {
+                status: Some(t!("status.folders_migrated", folders = expected_names.clone()).into_owned()),
+                error: None,
+            }
+        );
+
+        let with_copies = Ok(MigrationReport {
+            migrated: vec!["Desktop".into(), "Documents".into()],
+            copied_files: 7,
+            skipped: Vec::new(),
+            failed_files: Vec::new(),
+        });
+        assert_eq!(
+            format_migration_outcome(Some(&with_copies), None, false),
+            MigrationOutcome {
+                status: Some(
+                    t!(
+                        "status.folders_migrated_copied",
+                        folders = expected_names,
+                        copied = 7u64
+                    )
+                    .into_owned()
+                ),
+                error: None,
+            }
+        );
+    }
+
+    #[test]
+    fn migration_outcome_surfaces_all_skipped_reasons_and_kept_running_warning() {
+        let partial = Ok(MigrationReport {
+            migrated: vec!["Desktop".into()],
+            copied_files: 3,
+            skipped: vec![
+                ("Documents".into(), "permission denied".into()),
+                ("Pictures".into(), "path locked".into()),
+            ],
+            failed_files: Vec::new(),
+        });
+        let outcome = format_migration_outcome(Some(&partial), None, true);
+        let expected_names = format_profile_folders(&["Desktop".into()]);
+        assert_eq!(
+            outcome.status,
+            Some(
+                t!(
+                    "status.folders_migrated_copied",
+                    folders = expected_names,
+                    copied = 3u64
+                )
+                .into_owned()
+            )
+        );
+        let expected_error = [
+            format!("{}: permission denied", profile_folder_label("Documents")),
+            format!("{}: path locked", profile_folder_label("Pictures")),
+            t!("error.onedrive_kept_running").into_owned(),
+        ]
+        .join(" · ");
+        assert_eq!(outcome.error, Some(expected_error));
+    }
+
+    #[test]
+    fn migration_outcome_warns_on_zero_folder_unmatched_report() {
+        let empty = Ok(MigrationReport::default());
+
+        let settings_outcome = format_migration_outcome(Some(&empty), None, false);
+        assert_eq!(settings_outcome.status, None);
+        assert_eq!(
+            settings_outcome.error,
+            Some(t!("error.migration_no_folders").into_owned())
+        );
+
+        let setup_outcome = format_migration_outcome(Some(&empty), None, true);
+        assert_eq!(setup_outcome.status, None);
+        assert_eq!(
+            setup_outcome.error,
+            Some(
+                [
+                    t!("error.migration_no_folders").into_owned(),
+                    t!("error.onedrive_kept_running").into_owned(),
+                ]
+                .join(" · ")
+            )
+        );
+    }
+
+    #[test]
+    fn should_stop_onedrive_gates_on_complete_migration() {
+        let full = Ok(MigrationReport {
+            migrated: vec!["Desktop".into()],
+            copied_files: 0,
+            skipped: Vec::new(),
+            failed_files: Vec::new(),
+        });
+        let partial = Ok(MigrationReport {
+            migrated: vec!["Desktop".into()],
+            copied_files: 0,
+            skipped: vec![("Documents".into(), "locked".into())],
+            failed_files: Vec::new(),
+        });
+        let empty = Ok(MigrationReport::default());
+        let failed: Result<MigrationReport, String> = Err("folder unavailable".into());
+
+        // User did not ask to stop OneDrive.
+        assert!(!should_stop_onedrive(false, None));
+        assert!(!should_stop_onedrive(false, Some(&full)));
+
+        // Setup without folder migration requested still stops OneDrive.
+        assert!(should_stop_onedrive(true, None));
+
+        // Full migration allows stopping OneDrive.
+        assert!(should_stop_onedrive(true, Some(&full)));
+
+        // Partial, unmatched zero-folder, or errored migration blocks stopping OneDrive.
+        assert!(!should_stop_onedrive(true, Some(&partial)));
+        assert!(!should_stop_onedrive(true, Some(&empty)));
+        assert!(!should_stop_onedrive(true, Some(&failed)));
+    }
+
+    #[test]
+    fn migration_outcome_combines_migration_and_onedrive_errors() {
+        let failed: Result<MigrationReport, String> = Err("migration failed".into());
+        let combined = format_migration_outcome(Some(&failed), Some("OneDrive is still running"), false);
+        assert_eq!(combined.status, None);
+        assert_eq!(
+            combined.error,
+            Some("migration failed · OneDrive is still running".to_owned())
+        );
+
+        let full = Ok(MigrationReport {
+            migrated: vec!["Desktop".into()],
+            copied_files: 0,
+            skipped: Vec::new(),
+            failed_files: Vec::new(),
+        });
+        let full_with_od_err = format_migration_outcome(Some(&full), Some("OneDrive is still running"), false);
+        assert_eq!(
+            full_with_od_err.status,
+            Some(
+                t!(
+                    "status.folders_migrated",
+                    folders = format_profile_folders(&["Desktop".into()])
+                )
+                .into_owned()
+            )
+        );
+        assert_eq!(
+            full_with_od_err.error,
+            Some("OneDrive is still running".to_owned())
+        );
+
+        let no_migration_od_err = format_migration_outcome(None, Some("OneDrive is still running"), false);
+        assert_eq!(no_migration_od_err.status, None);
+        assert_eq!(
+            no_migration_od_err.error,
+            Some("OneDrive is still running".to_owned())
+        );
+    }
+
+    #[test]
+    fn migration_report_error_summarizes_failed_files_and_skipped_folders() {
+        use std::path::PathBuf;
+
+        let empty = crate::host::MigrationReport::default();
+        assert_eq!(super::migration_report_error(&empty), None);
+
+        let skipped_only = crate::host::MigrationReport {
+            skipped: vec![("Desktop".into(), "access denied".into())],
+            ..Default::default()
+        };
+        let skipped_msg = super::migration_report_error(&skipped_only).expect("skipped notice");
+        assert!(skipped_msg.contains("access denied"));
+
+        let one_failed = crate::host::MigrationReport {
+            failed_files: vec![(PathBuf::from("C:/Users/me/OneDrive/Documents/report.docx"), "locked".into())],
+            ..Default::default()
+        };
+        let one_msg = super::migration_report_error(&one_failed).expect("single failure notice");
+        assert!(one_msg.contains("report.docx"));
+
+        let many_failed = crate::host::MigrationReport {
+            failed_files: vec![
+                (PathBuf::from("a.docx"), "locked".into()),
+                (PathBuf::from("b.xlsx"), "locked".into()),
+                (PathBuf::from("c.pptx"), "locked".into()),
+                (PathBuf::from("d.pdf"), "locked".into()),
+                (PathBuf::from("e.txt"), "locked".into()),
+            ],
+            ..Default::default()
+        };
+        let many_msg = super::migration_report_error(&many_failed).expect("capped failure notice");
+        assert!(many_msg.contains("a.docx"));
+        assert!(many_msg.contains("b.xlsx"));
+        assert!(many_msg.contains("c.pptx"));
+        assert!(!many_msg.contains("d.pdf"));
+        assert!(many_msg.contains("+2"));
+    }
+
+
+    #[test]
+    fn open_url_guard_allows_only_https_with_host() {
+        assert!(super::is_safe_https_url("https://onedrive.live.com/"));
+        assert!(super::is_safe_https_url("https://github.com/keytrap-x86/BetterDrive/releases"));
+        for bad in [
+            "",
+            "file:///tmp/canary.txt",
+            "FILE:///tmp/canary.txt",
+            "javascript:alert(1)",
+            "JavaScript:alert(1)",
+            "http://onedrive.live.com/",
+            "HTTP://onedrive.live.com/",
+            "https://",
+            "https:///path",
+        ] {
+            assert!(!super::is_safe_https_url(bad), "expected {bad:?} to be rejected");
+        }
     }
 }

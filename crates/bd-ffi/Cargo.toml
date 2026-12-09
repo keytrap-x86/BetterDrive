@@ -30,4 +30,5 @@ ring = "0.17"
 winreg = "0.56"
 
 [dev-dependencies]
+async-trait.workspace = true
 tempfile = "3"

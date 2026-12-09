@@ -3,6 +3,25 @@
 What changed in each version of BetterDrive. The release notes on GitHub are
 taken from this file.
 
+## [0.3.33]
+
+### Security
+- **Remote filename & path traversal hardening** (#73): Validates every remote item name in `bd-provider` and all local path adapters (`bd-cloudfiles`, `bd-fuse`, `bd-app`) to reject `..`, path separators, drive prefixes, and NUL bytes.
+- **Private Unix file permissions** (#74): Enforces `0700` on app/cache/data directories and `0600` on SQLite state, activity journals, tokens, and cached files on macOS and Linux without modifying existing parent directories.
+- **HTTPS & SharePoint host validation** (#70, #72): Enforces strict `https://` URLs with encoded SharePoint query parameters, validates SharePoint hostnames, and prompts for user confirmation before attaching `odopen://` links.
+
+### Performance
+- **Faster downloads & streaming I/O** (#12, #14, #33): Buffers download writes (dropping per-file `sync_all`), caches pre-authenticated Graph download URLs per eTag with automatic 412/stale eviction, and invalidates mount eTag caches cleanly.
+- **Faster SQLite & delta processing** (#4, #9, #21, #49, #75): Resolves parent folder permissions in Rust with a per-page cache, forces indexed `CROSS JOIN` in `visible_counts`, adds a partial `remote_epoch` index for stale sweeps, skips no-op `change_seq` bumps, and moves activity journal disk I/O onto a background worker thread with fallible file locking.
+- **Incremental Windows folder refresh & indexed lookups** (#7, #18, #75): Reconciles only changed folders on Windows without walking unchanged subtrees, automatically restarts the Windows folder watcher on failure, precomputes `Entry` writability, and uses O(1) indexed child lookups during upload sync.
+
+### Fixed
+- **Upload & download data integrity** (#23, #24, #32, #34, #40, #41, #42, #43): Streams `QuickXorHash` and `Content-Length`/`Content-Range` integrity checks on downloads, adds upload file-stability guards + `If-Match` on every chunked upload PUT, wraps sync reconciliation writes in atomic SQLite transactions, populates local hash baselines on download, unifies 412 metadata-eTag retries with macOS Finder refresh, enforces versioned moves & zero-byte truncations in File Provider, and protects Windows atomic safe-save base versions in memory.
+- **Linux FUSE & cache accounting** (#22, #55): Stages created uploads with active write-handle tracking and fixes Linux cache disk-usage accounting and Overview free-file menu state.
+- **Windows OneDrive migration & error handling** (#5, #16, #47): Preserves full `MigrationReport` details, tracks per-file copy failures, guards stopping OneDrive until migration completes cleanly, and logs/guards stateful write and registry errors across `bd-app` and `bd-auth`.
+- **Accessibility & UI polish** (#26, #27, #28, #29, #30, #31): Recalibrates WCAG 2.2 AA contrast tokens and semantic badge/pill ink colors, adds focus-visible rings on checkboxes, keyboard-accessible disclosure headers & telemetry chips, required icon-button labels, OAuth callback HTML semantics, and 24×24px minimum pointer hit targets.
+- **Documentation** (#38): Reconciled `DESIGN.md`, `PRODUCT.md`, and `mac/README.md` with the current codebase.
+
 ## [0.3.32]
 
 ### Fixed
