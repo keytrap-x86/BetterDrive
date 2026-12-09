@@ -1132,10 +1132,12 @@ fn reconcile(dir: &Path, folder_id: &str, filter: &Filter, done: &mut Refreshed)
                     done.skipped += 1;
                     continue;
                 }
-                if !entry.is_folder {
+                if entry.is_folder {
+                    let _ = filter.relocate_dir_swap_bases(&path, &target);
+                } else {
                     let _ = set_file_readonly(&target, entry.read_only || entry.locked);
+                    let _ = filter.move_swap_base(id, &path, &target, version, None);
                 }
-                filter.clear_swap_base(&path_key(&path));
                 done.renamed += 1;
                 dir_changed = true;
                 path = target;
@@ -1221,7 +1223,7 @@ fn reconcile(dir: &Path, folder_id: &str, filter: &Filter, done: &mut Refreshed)
                 };
                 match changed {
                     Ok(()) => {
-                        filter.clear_swap_base(&path_key(&path));
+                        filter.record_swap_base(&path, &entry.id, &entry.version);
                         let ro_badge = entry.read_only || entry.locked;
                         let _ = set_file_readonly(&path, ro_badge);
                         if flags_changed {
@@ -1263,11 +1265,11 @@ fn reconcile(dir: &Path, folder_id: &str, filter: &Filter, done: &mut Refreshed)
                     &filter.readonly_label,
                 );
                 if in_sync(&path) {
-                    filter.clear_swap_base(&path_key(&path));
+                    filter.record_swap_base(&path, &entry.id, &entry.version);
                 }
                 updated_items.push(path);
             } else if in_sync(&path) {
-                filter.clear_swap_base(&path_key(&path));
+                filter.record_swap_base(&path, &entry.id, &entry.version);
             }
         }
         for entry in wanted.iter().filter(|e| !present.contains(&e.id)) {
@@ -1311,7 +1313,7 @@ fn reconcile(dir: &Path, folder_id: &str, filter: &Filter, done: &mut Refreshed)
                 if hash_matches {
                     match mark_file(&local, mark(entry)) {
                         Ok(()) => {
-                            filter.clear_swap_base(&path_key(&local));
+                            filter.record_swap_base(&local, &entry.id, &entry.version);
                             apply_item_permissions(&local, entry, filter);
                             updated_items.push(local);
                             continue;
@@ -1334,7 +1336,11 @@ fn reconcile(dir: &Path, folder_id: &str, filter: &Filter, done: &mut Refreshed)
             }
             match placeholder(entry).create(dir) {
                 Ok(_) => {
-                    filter.clear_swap_base(&path_key(&local));
+                    if entry.is_folder {
+                        filter.clear_swap_base(&path_key(&local));
+                    } else {
+                        filter.record_swap_base(&local, &entry.id, &entry.version);
+                    }
                     apply_item_permissions(&local, entry, filter);
                     done.created += 1;
                     dir_changed = true;
@@ -1809,8 +1815,9 @@ struct SwapBackup {
     base_version: String,
 }
 
-/// Base item identity and version handed off from an atomic safe-save rename/delete
-/// to `Filter::send_one` so `Source::replace` checks against the original remote
+/// Base item identity and version remembered for a local file placeholder (across
+/// normal lifecycle, renames, atomic safe-saves, and `CREATE_ALWAYS` overwrites)
+/// so `Filter::send_one` checks `Source::replace` against the last-known synced
 /// version instead of the live catalog version.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct SwapBase {
@@ -1823,7 +1830,7 @@ struct SwapBase {
 #[derive(Default)]
 struct SwapUndo {
     backup: Option<Option<SwapBackup>>,
-    base: Option<(String, Option<SwapBase>)>,
+    bases: Vec<(String, Option<SwapBase>)>,
 }
 
 struct Filter {
@@ -1843,8 +1850,9 @@ struct Filter {
     ///
     /// Lock ordering: always acquire `swap_backups` before `swap_bases`.
     swap_backups: Mutex<HashMap<String, SwapBackup>>,
-    /// Base `(id, base_version)` handed off across local backup deletion, keyed by
-    /// normalized original path (`path_key`), until `Filter::send_one` completes.
+    /// Last-known synced file placeholder `(id, base_version)` keyed by normalized
+    /// path (`path_key`), updated whenever a file placeholder is created, reconciled
+    /// in-sync, renamed, uploaded, or starts an atomic safe-save swap.
     swap_bases: Mutex<HashMap<String, SwapBase>>,
     stale: Arc<AtomicBool>,
     /// Set on startup and on watcher overflow so unsent local edits are rescanned safely.
@@ -2376,7 +2384,7 @@ impl Filter {
                     {
                         match mark_file(path, mark(old)) {
                             Ok(()) => {
-                                self.clear_swap_base(&key);
+                                self.record_swap_base(path, &old.id, &old.version);
                                 tell_shell_item(path.to_owned());
                             }
                             Err(e) => {
@@ -2406,7 +2414,11 @@ impl Filter {
                 };
                 match sent {
                     Ok(entry) => {
-                        self.clear_swap_base(&key);
+                        if !entry.version.is_empty() {
+                            self.record_swap_base(path, &entry.id, &entry.version);
+                        } else {
+                            self.clear_swap_base(&key);
+                        }
                         // Guard against edits written while the upload was in flight:
                         // never mark in-sync if the file changed during upload.
                         let unchanged = before_stat.is_some()
@@ -2445,7 +2457,7 @@ impl Filter {
                 let Some(info) = info.as_ref() else { return Outcome::Nothing };
                 if info.is_in_sync() {
                     let key = path_key(path);
-                    self.clear_swap_base(&key);
+                    self.record_swap_base(path, id, version);
                     if attrs & (FILE_ATTRIBUTE_UNPINNED | FILE_ATTRIBUTE_PINNED) == 0 {
                         self.clear_pin_retry(&key);
                         return Outcome::Nothing;
@@ -2463,7 +2475,7 @@ impl Filter {
                     if let Err(e) = with_mark(path, |p| p.mark_in_sync(true, None).map(|_| ())) {
                         return self.record_pin_failure(key, path, "marking in sync", &e);
                     }
-                    self.clear_swap_base(&key);
+                    self.record_swap_base(path, id, version);
                     tell_shell_item(path.to_owned());
                     return self.apply_pin_intent(path, &meta, info);
                 }
@@ -2474,7 +2486,7 @@ impl Filter {
                 // the known remote QuickXorHash, mark in-sync without a redundant upload.
                 if !version.is_empty() && bd_hash::hash_file(path).ok().is_some_and(|h| h == version) {
                     if with_mark(path, |p| p.mark_in_sync(true, None).map(|_| ())).is_ok() {
-                        self.clear_swap_base(&path_key(path));
+                        self.record_swap_base(path, id, version);
                         tell_shell_item(path.to_owned());
                     }
                     return Outcome::Nothing;
@@ -2482,7 +2494,11 @@ impl Filter {
                 let before_stat = std::fs::metadata(path).ok().map(|m| (m.len(), m.modified().ok()));
                 match self.source.replace(id, version, path) {
                     Ok(entry) => {
-                        self.clear_swap_base(&path_key(path));
+                        if !entry.version.is_empty() {
+                            self.record_swap_base(path, &entry.id, &entry.version);
+                        } else {
+                            self.clear_swap_base(&path_key(path));
+                        }
                         let unchanged = before_stat.is_some()
                             && std::fs::metadata(path).ok().map(|m| (m.len(), m.modified().ok())) == before_stat;
                         let new_mark = mark(&entry);
@@ -2757,6 +2773,20 @@ impl Filter {
             .contains_key(id)
     }
 
+    /// Records the last-known synced `(id, base_version)` for a file placeholder at `path`.
+    fn record_swap_base(&self, path: &Path, id: &str, base_version: &str) {
+        if id.is_empty() || base_version.is_empty() {
+            return;
+        }
+        self.swap_bases.lock().unwrap_or_else(|p| p.into_inner()).insert(
+            path_key(path),
+            SwapBase {
+                id: id.to_owned(),
+                base_version: base_version.to_owned(),
+            },
+        );
+    }
+
     /// Records the start of an atomic safe-save swap for `id`, storing backup metadata
     /// and handing off `(id, base_version)` into `swap_bases` while preserving the
     /// earliest `base_version` across repeated swaps before upload completes.
@@ -2784,9 +2814,8 @@ impl Filter {
         let preserve_existing = bases
             .get(&orig_key)
             .is_some_and(|existing| existing.id == id && !existing.base_version.is_empty());
-        let base_undo = if preserve_existing {
-            None
-        } else {
+        let mut undo_bases = Vec::new();
+        if !preserve_existing && !base_version.is_empty() {
             let prev_base = bases.insert(
                 orig_key.clone(),
                 SwapBase {
@@ -2794,11 +2823,11 @@ impl Filter {
                     base_version,
                 },
             );
-            Some((orig_key, prev_base))
-        };
+            undo_bases.push((orig_key, prev_base));
+        }
         SwapUndo {
             backup: Some(None),
-            base: base_undo,
+            bases: undo_bases,
         }
     }
 
@@ -2816,24 +2845,167 @@ impl Filter {
             .insert(id, backup);
     }
 
-    fn take_swap_base_if_id(&self, key: &str, id: &str) -> Option<SwapBase> {
-        let mut bases = self.swap_bases.lock().unwrap_or_else(|p| p.into_inner());
-        if bases.get(key).is_some_and(|b| b.id == id) {
-            bases.remove(key)
+    /// Completes a swap rollback (restoring a backup placeholder to its original path),
+    /// removing `swap_backups` while keeping `(id, base_version)` in `swap_bases` at the
+    /// restored path, and returning a `SwapUndo` in case `ticket.pass()` fails.
+    fn rollback_swap_backup(&self, id: &str, backup: SwapBackup, base_version: &str) -> SwapUndo {
+        let orig_key = backup.original_path_key.clone();
+        let version = if !base_version.is_empty() {
+            base_version
         } else {
-            None
+            backup.base_version.as_str()
+        };
+        let mut undo_bases = Vec::new();
+        if !version.is_empty() {
+            let mut bases = self.swap_bases.lock().unwrap_or_else(|p| p.into_inner());
+            let already_tracked = bases
+                .get(&orig_key)
+                .is_some_and(|existing| existing.id == id && !existing.base_version.is_empty());
+            if !already_tracked {
+                let prev = bases.insert(
+                    orig_key.clone(),
+                    SwapBase {
+                        id: id.to_owned(),
+                        base_version: version.to_owned(),
+                    },
+                );
+                undo_bases.push((orig_key, prev));
+            }
+        }
+        SwapUndo {
+            backup: Some(Some(backup)),
+            bases: undo_bases,
         }
     }
 
-    /// Completes a swap rollback (restoring a backup placeholder to its original path),
-    /// removing both `swap_backups` and `swap_bases` entries and returning a `SwapUndo`
-    /// in case `ticket.pass()` fails.
-    fn rollback_swap_backup(&self, id: &str, backup: SwapBackup) -> SwapUndo {
-        let orig_key = backup.original_path_key.clone();
-        let removed_base = self.take_swap_base_if_id(&orig_key, id);
+    /// Transfers/records `(id, base_version)` when a file placeholder is moved or renamed
+    /// to a new in-scope path, returning a `SwapUndo` in case `ticket.pass()` fails.
+    fn move_swap_base(
+        &self,
+        id: &str,
+        source_path: &Path,
+        target_path: &Path,
+        base_version: &str,
+        prev_swap: Option<SwapBackup>,
+    ) -> SwapUndo {
+        let source_key = path_key(source_path);
+        let target_key = path_key(target_path);
+        let mut undo_bases = Vec::new();
+        let mut bases = self.swap_bases.lock().unwrap_or_else(|p| p.into_inner());
+        let mut fallback_version = String::new();
+        if let Some(orig) = prev_swap.as_ref() {
+            if orig.original_path_key != target_key
+                && bases.get(&orig.original_path_key).is_some_and(|b| b.id == id)
+            {
+                if let Some(removed) = bases.remove(&orig.original_path_key) {
+                    if fallback_version.is_empty() {
+                        fallback_version = removed.base_version.clone();
+                    }
+                    undo_bases.push((orig.original_path_key.clone(), Some(removed)));
+                }
+            }
+            if fallback_version.is_empty() {
+                fallback_version = orig.base_version.clone();
+            }
+        }
+        if source_key != target_key && bases.get(&source_key).is_some_and(|b| b.id == id) {
+            if let Some(removed) = bases.remove(&source_key) {
+                if fallback_version.is_empty() {
+                    fallback_version = removed.base_version.clone();
+                }
+                undo_bases.push((source_key, Some(removed)));
+            }
+        }
+        let version = if !base_version.is_empty() {
+            base_version.to_owned()
+        } else {
+            fallback_version
+        };
+        if !version.is_empty() {
+            let prev_target = bases.insert(
+                target_key.clone(),
+                SwapBase {
+                    id: id.to_owned(),
+                    base_version: version,
+                },
+            );
+            undo_bases.push((target_key, prev_target));
+        }
         SwapUndo {
-            backup: Some(Some(backup)),
-            base: removed_base.map(|b| (orig_key, Some(b))),
+            backup: prev_swap.map(Some),
+            bases: undo_bases,
+        }
+    }
+
+    /// Relocates tracked child file `swap_bases` keys when a directory is renamed or moved.
+    fn relocate_dir_swap_bases(&self, source_dir: &Path, target_dir: &Path) -> SwapUndo {
+        let source_key = path_key(source_dir);
+        let target_key = path_key(target_dir);
+        if source_key == target_key {
+            return SwapUndo::default();
+        }
+        let source_prefix = format!("{}\\", source_key.trim_end_matches(['\\', '/']));
+        let target_prefix = format!("{}\\", target_key.trim_end_matches(['\\', '/']));
+        let mut bases = self.swap_bases.lock().unwrap_or_else(|p| p.into_inner());
+        let moving: Vec<String> = bases
+            .keys()
+            .filter(|k| k.starts_with(&source_prefix))
+            .cloned()
+            .collect();
+        let mut undo_bases = Vec::with_capacity(moving.len() * 2);
+        let mut relocated = Vec::with_capacity(moving.len());
+        for old_key in moving {
+            if let Some(base) = bases.remove(&old_key) {
+                let new_key = format!("{target_prefix}{}", &old_key[source_prefix.len()..]);
+                undo_bases.push((old_key, Some(base.clone())));
+                relocated.push((new_key, base));
+            }
+        }
+        for (new_key, base) in relocated {
+            let prev = bases.insert(new_key.clone(), base);
+            undo_bases.push((new_key, prev));
+        }
+        SwapUndo {
+            backup: None,
+            bases: undo_bases,
+        }
+    }
+
+    /// Removes `swap_bases` for `path` (if matching `id`) and returns a `SwapUndo`.
+    fn remove_swap_base_for_id(&self, path: &Path, id: &str) -> SwapUndo {
+        let key = path_key(path);
+        let mut bases = self.swap_bases.lock().unwrap_or_else(|p| p.into_inner());
+        let mut undo_bases = Vec::new();
+        if bases.get(&key).is_some_and(|b| b.id == id) {
+            if let Some(removed) = bases.remove(&key) {
+                undo_bases.push((key, Some(removed)));
+            }
+        }
+        SwapUndo {
+            backup: None,
+            bases: undo_bases,
+        }
+    }
+
+    /// Removes all `swap_bases` entries under `dir` and returns a `SwapUndo`.
+    fn remove_dir_swap_bases(&self, dir: &Path) -> SwapUndo {
+        let dir_key = path_key(dir);
+        let prefix = format!("{}\\", dir_key.trim_end_matches(['\\', '/']));
+        let mut bases = self.swap_bases.lock().unwrap_or_else(|p| p.into_inner());
+        let removing: Vec<String> = bases
+            .keys()
+            .filter(|k| k.starts_with(&prefix))
+            .cloned()
+            .collect();
+        let mut undo_bases = Vec::with_capacity(removing.len());
+        for key in removing {
+            if let Some(removed) = bases.remove(&key) {
+                undo_bases.push((key, Some(removed)));
+            }
+        }
+        SwapUndo {
+            backup: None,
+            bases: undo_bases,
         }
     }
 
@@ -2849,14 +3021,16 @@ impl Filter {
                 }
             }
         }
-        if let Some((key, prev_base)) = undo.base {
+        if !undo.bases.is_empty() {
             let mut bases = self.swap_bases.lock().unwrap_or_else(|p| p.into_inner());
-            match prev_base {
-                Some(base) => {
-                    bases.insert(key, base);
-                }
-                None => {
-                    bases.remove(&key);
+            for (key, prev_base) in undo.bases.into_iter().rev() {
+                match prev_base {
+                    Some(base) => {
+                        bases.insert(key, base);
+                    }
+                    None => {
+                        bases.remove(&key);
+                    }
                 }
             }
         }
@@ -2897,11 +3071,14 @@ impl Filter {
         };
         match pending {
             Pending::Delete => {
+                let path = request.path();
+                let _ = self.remove_swap_base_for_id(&path, &id);
+                let _ = self.remove_dir_swap_bases(&path);
                 // Coalesce deletes off Windows' callback threadpool so deleting a folder
                 // with hundreds of files collapses into a single recursive folder DELETE.
                 self.deletes.push(QueuedDelete {
                     id,
-                    path: request.path(),
+                    path,
                     name: Self::name_of(request),
                     attempts: 0,
                 });
@@ -3011,8 +3188,11 @@ impl SyncFilter for Filter {
             }
         }
         let dir_path = request.path();
-        for entry in &entries {
+        for (entry, created) in entries.iter().zip(placeholders.iter()) {
             let child_path = dir_path.join(&entry.name);
+            if !entry.is_folder && created.result().is_ok() {
+                self.record_swap_base(&child_path, &entry.id, &entry.version);
+            }
             apply_item_permissions(&child_path, entry, self);
         }
         // Explorer listed the folder before its content had its cloud
@@ -3150,7 +3330,7 @@ impl SyncFilter for Filter {
                     if is_rollback {
                         // App aborted its atomic save and restored the backup to its original name.
                         if let Some(orig) = prev_swap {
-                            swap_undo = Some(self.rollback_swap_backup(&id, orig));
+                            swap_undo = Some(self.rollback_swap_backup(&id, orig, &base_version));
                         }
                     } else {
                         let parent_id = match target.parent().and_then(|p| self.folder_id(p)) {
@@ -3176,9 +3356,11 @@ impl SyncFilter for Filter {
                             return Err(err);
                         }
                         recorded = true;
-                        if let Some(orig) = prev_swap {
-                            swap_undo = Some(self.rollback_swap_backup(&id, orig));
-                        }
+                        swap_undo = Some(if info.is_directory() {
+                            self.relocate_dir_swap_bases(&request.path(), &target)
+                        } else {
+                            self.move_swap_base(&id, &request.path(), &target, &base_version, prev_swap)
+                        });
                     }
                 }
             } else {
@@ -3186,6 +3368,11 @@ impl SyncFilter for Filter {
                 let asked = self.source.check_delete(&id);
                 self.allow(&request, id.clone(), "delete", asked, Pending::Delete)?;
                 recorded = true;
+                swap_undo = Some(if info.is_directory() {
+                    self.remove_dir_swap_bases(&request.path())
+                } else {
+                    self.remove_swap_base_for_id(&request.path(), &id)
+                });
             }
         }
         if ticket.pass().is_err() {
@@ -3495,7 +3682,7 @@ mod tests {
     }
 
     #[test]
-    fn swap_rollback_clears_and_failed_ticket_restores_both_maps() {
+    fn swap_rollback_clears_backup_keeps_base_and_failed_ticket_restores_both_maps() {
         let root = PathBuf::from(r"C:\Sync");
         let filter = test_filter(root.clone(), TestSource::with_children(vec![]));
         let doc_path = root.join("Notes.txt");
@@ -3503,9 +3690,15 @@ mod tests {
 
         let _ = filter.begin_swap_backup("item-2", &doc_path, "Notes.txt".into(), "v1".into());
         let backup = filter.take_swap_backup("item-2").unwrap();
-        let rollback_undo = filter.rollback_swap_backup("item-2", backup);
+        let rollback_undo = filter.rollback_swap_backup("item-2", backup, "v1");
         assert!(!filter.is_swap_backup("item-2"));
-        assert_eq!(filter.get_swap_base(&key), None);
+        assert_eq!(
+            filter.get_swap_base(&key),
+            Some(SwapBase {
+                id: "item-2".into(),
+                base_version: "v1".into(),
+            })
+        );
 
         // Failed ticket.pass() during rollback restores both swap_backups and swap_bases.
         filter.restore_swap_undo("item-2", rollback_undo);
@@ -3564,9 +3757,173 @@ mod tests {
             vec![("item-1".into(), "v1-orig".into())]
         );
         assert!(source.create_calls.lock().unwrap().is_empty());
-        assert_eq!(filter.get_swap_base(&path_key(&file)), None);
+        assert_eq!(
+            filter.get_swap_base(&path_key(&file)),
+            Some(SwapBase {
+                id: "item-1".into(),
+                base_version: "v-uploaded".into(),
+            })
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn create_always_overwrite_after_placeholder_creation_and_rename_succeeds() {
+        let dir = temp_test_dir("create-always-rename");
+        let orig_path = dir.join("deep.txt");
+        let renamed_path = make_settled_temp_file(&dir, "deep2.txt", b"changed here");
+        let source = TestSource::with_children(vec![test_entry("f-deep", "deep2.txt", 4, "v1")]);
+        source.enforce_base_match.store(true, Ordering::SeqCst);
+        let filter = test_filter(dir.clone(), source.clone());
+
+        // Placeholder originally created at deep.txt with (f-deep, v1).
+        filter.record_swap_base(&orig_path, "f-deep", "v1");
+
+        // Rename deep.txt -> deep2.txt transfers base tracking; failed ticket.pass() restores it.
+        let undo = filter.move_swap_base("f-deep", &orig_path, &renamed_path, "v1", None);
+        assert_eq!(filter.get_swap_base(&path_key(&orig_path)), None);
+        assert_eq!(
+            filter.get_swap_base(&path_key(&renamed_path)),
+            Some(SwapBase {
+                id: "f-deep".into(),
+                base_version: "v1".into(),
+            })
+        );
+        filter.restore_swap_undo("f-deep", undo);
+        assert_eq!(
+            filter.get_swap_base(&path_key(&orig_path)),
+            Some(SwapBase {
+                id: "f-deep".into(),
+                base_version: "v1".into(),
+            })
+        );
+        assert_eq!(filter.get_swap_base(&path_key(&renamed_path)), None);
+
+        // Successful rename deep.txt -> deep2.txt followed by CREATE_ALWAYS overwrite (no swap backup).
+        let _ = filter.move_swap_base("f-deep", &orig_path, &renamed_path, "v1", None);
+        let mut queue = std::collections::VecDeque::new();
+        assert_eq!(filter.send_one(&renamed_path, &mut queue), Outcome::Replaced);
+        assert_eq!(
+            *source.replace_calls.lock().unwrap(),
+            vec![("f-deep".into(), "v1".into())]
+        );
+        assert_eq!(
+            filter.get_swap_base(&path_key(&renamed_path)),
+            Some(SwapBase {
+                id: "f-deep".into(),
+                base_version: "v-uploaded".into(),
+            })
+        );
+
+        // Subsequent CREATE_ALWAYS overwrite uses the updated base version ("v-uploaded").
+        *source.children_result.lock().unwrap() = Ok(vec![test_entry("f-deep", "deep2.txt", 12, "v-uploaded")]);
+        let _ = make_settled_temp_file(&dir, "deep2.txt", b"changed again");
+        assert_eq!(filter.send_one(&renamed_path, &mut queue), Outcome::Replaced);
+        assert_eq!(
+            *source.replace_calls.lock().unwrap(),
+            vec![
+                ("f-deep".into(), "v1".into()),
+                ("f-deep".into(), "v-uploaded".into()),
+            ]
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn create_always_overwrite_after_rename_fails_closed_on_concurrent_remote_edit() {
+        let dir = temp_test_dir("create-always-conflict");
+        let orig_path = dir.join("deep.txt");
+        let local_bytes = b"local create_always edit";
+        let renamed_path = make_settled_temp_file(&dir, "deep2.txt", local_bytes);
+        // Remote concurrently advanced from v1 to v2-remote.
+        let source = TestSource::with_children(vec![test_entry("f-deep", "deep2.txt", 4, "v2-remote")]);
+        source.enforce_base_match.store(true, Ordering::SeqCst);
+        let filter = test_filter(dir.clone(), source.clone());
+
+        filter.record_swap_base(&orig_path, "f-deep", "v1");
+        let _ = filter.move_swap_base("f-deep", &orig_path, &renamed_path, "v1", None);
+
+        let mut queue = std::collections::VecDeque::new();
+        assert_eq!(filter.send_one(&renamed_path, &mut queue), Outcome::Refused);
+        assert_eq!(
+            *source.replace_calls.lock().unwrap(),
+            vec![("f-deep".into(), "v1".into())]
+        );
+        assert_eq!(source.refused_calls.lock().unwrap().len(), 1);
+        assert_eq!(std::fs::read(&renamed_path).unwrap(), local_bytes);
+        assert_eq!(
+            filter.get_swap_base(&path_key(&renamed_path)),
+            Some(SwapBase {
+                id: "f-deep".into(),
+                base_version: "v1".into(),
+            })
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn create_file_records_swap_base_for_subsequent_create_always_overwrite() {
+        let dir = temp_test_dir("create-file-swap-base");
+        let file = make_settled_temp_file(&dir, "new.txt", b"initial");
+        let source = TestSource::with_children(vec![]);
+        source.enforce_base_match.store(true, Ordering::SeqCst);
+        let filter = test_filter(dir.clone(), source.clone());
+
+        let mut queue = std::collections::VecDeque::new();
+        assert_eq!(filter.send_one(&file, &mut queue), Outcome::Created);
+        assert_eq!(*source.create_calls.lock().unwrap(), vec!["new.txt".to_owned()]);
+        assert_eq!(
+            filter.get_swap_base(&path_key(&file)),
+            Some(SwapBase {
+                id: "created-id".into(),
+                base_version: "v-created".into(),
+            })
+        );
+
+        // Remote now has created-id at v-created; a subsequent CREATE_ALWAYS overwrite succeeds.
+        *source.children_result.lock().unwrap() = Ok(vec![test_entry("created-id", "new.txt", 7, "v-created")]);
+        let _ = make_settled_temp_file(&dir, "new.txt", b"overwritten");
+        assert_eq!(filter.send_one(&file, &mut queue), Outcome::Replaced);
+        assert_eq!(
+            *source.replace_calls.lock().unwrap(),
+            vec![("created-id".into(), "v-created".into())]
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dir_rename_relocates_child_swap_bases_and_undo_restores() {
+        let root = PathBuf::from(r"C:\Sync");
+        let filter = test_filter(root.clone(), TestSource::with_children(vec![]));
+        let old_dir = root.join("Later");
+        let new_dir = root.join("Archive");
+        let old_file = old_dir.join("deep.txt");
+        let new_file = new_dir.join("deep.txt");
+
+        filter.record_swap_base(&old_file, "f-deep", "v1");
+        let undo = filter.relocate_dir_swap_bases(&old_dir, &new_dir);
+        assert_eq!(filter.get_swap_base(&path_key(&old_file)), None);
+        assert_eq!(
+            filter.get_swap_base(&path_key(&new_file)),
+            Some(SwapBase {
+                id: "f-deep".into(),
+                base_version: "v1".into(),
+            })
+        );
+
+        filter.restore_swap_undo("d-later", undo);
+        assert_eq!(
+            filter.get_swap_base(&path_key(&old_file)),
+            Some(SwapBase {
+                id: "f-deep".into(),
+                base_version: "v1".into(),
+            })
+        );
+        assert_eq!(filter.get_swap_base(&path_key(&new_file)), None);
     }
 
     #[test]
