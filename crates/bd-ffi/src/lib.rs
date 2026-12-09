@@ -2799,4 +2799,46 @@ mod tests {
             assert!(!is_valid_https_url(bad), "expected {bad:?} to be rejected");
         }
     }
+
+
+    #[test]
+    fn library_drive_rejects_untrusted_hosts_before_scope_escalation() {
+        let dir = tempfile::tempdir().unwrap();
+        // Seed a signed-in token with only least-privilege OneDrive scopes (no SharePoint scopes).
+        let token = json!({
+            "client_id": "cid-demo",
+            "refresh_token": "ref-basic",
+            "scopes": "Files.ReadWrite User.Read offline_access",
+            "access_token": "acc-basic",
+            "access_expires_at": 4_000_000_000u64,
+        });
+        let token_path = dir.path().join("token.json");
+        std::fs::write(&token_path, token.to_string()).unwrap();
+
+        let bridge = Bridge::open(dir.path()).unwrap();
+
+        let untrusted_link = "odopen://sync/?webUrl=https%3A%2F%2Funtrusted.example&siteId=%7B11111111-2222-3333-4444-555555555555%7D&webId=%7Baaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee%7D&listId=%7B99999999-8888-7777-6666-555555555555%7D&webTitle=Test&listTitle=Docs";
+        assert!(library::parse(untrusted_link).is_none());
+        let reply = ask(&bridge, json!({ "op": "library_drive", "link": untrusted_link }));
+        assert_eq!(reply["code"], "bad_request");
+
+        for bad_web_url in [
+            "https%3A%2F%2Fevilsharepoint.com%2Fsites%2Fteam",
+            "https%3A%2F%2Fattacker-sharepoint.com%2Fsites%2Fteam",
+            "https%3A%2F%2Fsharepoint.com%2Fsites%2Fteam",
+            "https%3A%2F%2F127.0.0.1%2Fsites%2Fteam",
+            "https%3A%2F%2Fuser%40contoso.sharepoint.com%2Fsites%2Fteam",
+        ] {
+            let link = format!(
+                "odopen://sync/?webUrl={bad_web_url}&siteId=%7B11111111-2222-3333-4444-555555555555%7D&webId=%7Baaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee%7D&listId=%7B99999999-8888-7777-6666-555555555555%7D&webTitle=Test&listTitle=Docs"
+            );
+            assert!(library::parse(&link).is_none(), "expected rejected link: {bad_web_url}");
+            let reply = ask(&bridge, json!({ "op": "library_drive", "link": link }));
+            assert_eq!(reply["code"], "bad_request", "expected bad_request for {bad_web_url}");
+        }
+
+        // Token on disk must remain untouched (no scope upgrade attempted).
+        let after: Value = serde_json::from_str(&std::fs::read_to_string(&token_path).unwrap()).unwrap();
+        assert_eq!(after["scopes"], "Files.ReadWrite User.Read offline_access");
+    }
 }

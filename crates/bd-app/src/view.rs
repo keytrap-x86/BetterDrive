@@ -1228,6 +1228,230 @@ impl MainView {
         panel.child(buttons)
     }
 
+    /// Modal confirmation prompt displayed before an `odopen://` SharePoint link
+    /// can escalate OAuth scopes (`Files.ReadWrite.All`, `Sites.ReadWrite.All`) or
+    /// add a SharePoint library.
+    fn render_pending_link_dialog(
+        &self,
+        tokens: Tokens,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let pending = self.accounts.read(cx).pending_link().cloned()?;
+        let site_label = if pending.link.site.is_empty() {
+            "—".to_owned()
+        } else {
+            pending.link.site.clone()
+        };
+        let library_label = if pending.link.library.is_empty() {
+            "—".to_owned()
+        } else {
+            pending.link.library.clone()
+        };
+        let detail_row = |label: SharedString, value: String, mono: bool| {
+            h_flex()
+                .w_full()
+                .justify_between()
+                .items_start()
+                .gap_3()
+                .child(
+                    div()
+                        .flex_none()
+                        .text_xs()
+                        .text_color(tokens.muted)
+                        .child(label),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_right()
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(tokens.fg)
+                        .when(mono, |el| el.font_family(Tokens::mono_font()))
+                        .child(value),
+                )
+        };
+
+        let backdrop = if tokens.dark {
+            Hsla::from(rgb(0x06050B)).opacity(0.72)
+        } else {
+            Hsla::from(rgb(0x16142A)).opacity(0.42)
+        };
+
+        Some(
+            div()
+                .id("pending-link-backdrop")
+                .absolute()
+                .inset_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .p_5()
+                .bg(backdrop)
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.accounts.update(cx, |accounts, cx| accounts.cancel_pending_link(cx));
+                }))
+                .on_key_down(cx.listener(|this, ev: &gpui_kit::KeyDownEvent, _, cx| {
+                    if ev.keystroke.key.as_str() == "escape" {
+                        this.accounts.update(cx, |accounts, cx| accounts.cancel_pending_link(cx));
+                    }
+                }))
+                .child(
+                    v_flex()
+                        .id("pending-link-dialog")
+                        .w_full()
+                        .max_w(px(460.))
+                        .p_5()
+                        .gap_4()
+                        .rounded(px(14.))
+                        .bg(tokens.surface)
+                        .border_1()
+                        .border_color(if tokens.dark { tokens.border_strong } else { tokens.border })
+                        .shadow_lg()
+                        .on_click(|_, _, cx| cx.stop_propagation())
+                        .child(
+                            h_flex()
+                                .items_start()
+                                .justify_between()
+                                .gap_3()
+                                .child(
+                                    h_flex()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .items_center()
+                                        .gap_3()
+                                        .child(service_hero_badge(true, 36., tokens))
+                                        .child(
+                                            v_flex()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .gap_0p5()
+                                                .child(
+                                                    div()
+                                                        .text_base()
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(tokens.fg)
+                                                        .child(text(t!("library.confirm_title"))),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(tokens.muted)
+                                                        .child(text(t!("library.confirm_detail"))),
+                                                ),
+                                        ),
+                                )
+                                .child(
+                                    btn_icon("pending-link-close", IconName::Close)
+                                        .size(px(26.))
+                                        .rounded(px(6.))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.accounts
+                                                .update(cx, |accounts, cx| accounts.cancel_pending_link(cx));
+                                        })),
+                                ),
+                        )
+                        .child(
+                            v_flex()
+                                .w_full()
+                                .p_3()
+                                .gap_2()
+                                .rounded(px(10.))
+                                .bg(tokens.surface_subtle)
+                                .border_1()
+                                .border_color(tokens.border_subtle)
+                                .child(detail_row(
+                                    text(t!("library.confirm_host")),
+                                    pending.link.host.clone(),
+                                    true,
+                                ))
+                                .child(divider(tokens))
+                                .child(detail_row(
+                                    text(t!("library.confirm_site")),
+                                    site_label,
+                                    false,
+                                ))
+                                .child(divider(tokens))
+                                .child(detail_row(
+                                    text(t!("library.confirm_library")),
+                                    library_label,
+                                    false,
+                                ))
+                                .child(divider(tokens))
+                                .child(detail_row(
+                                    text(t!("library.confirm_account")),
+                                    pending.account_email.clone(),
+                                    false,
+                                )),
+                        )
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .p_3()
+                                .gap_2p5()
+                                .items_start()
+                                .rounded(px(10.))
+                                .bg(tokens.warning.opacity(if tokens.dark { 0.12 } else { 0.10 }))
+                                .border_1()
+                                .border_color(tokens.warning.opacity(if tokens.dark { 0.34 } else { 0.28 }))
+                                .child(
+                                    Icon::new(IconName::CircleAlert)
+                                        .small()
+                                        .flex_none()
+                                        .mt(px(1.))
+                                        .text_color(tokens.warning),
+                                )
+                                .child(
+                                    v_flex()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .gap_1()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(tokens.fg)
+                                                .child(text(t!("library.confirm_permissions_title"))),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(tokens.muted)
+                                                .child(text(t!(
+                                                    "library.confirm_permissions_detail",
+                                                    account = pending.account_email
+                                                ))),
+                                        ),
+                                ),
+                        )
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .justify_end()
+                                .gap_2()
+                                .child(
+                                    btn_secondary("pending-link-cancel")
+                                        .label(text(t!("action.cancel")))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.accounts
+                                                .update(cx, |accounts, cx| accounts.cancel_pending_link(cx));
+                                        })),
+                                )
+                                .child(
+                                    btn_primary("pending-link-confirm")
+                                        .label(text(t!("library.confirm_action")))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.accounts
+                                                .update(cx, |accounts, cx| accounts.confirm_pending_link(cx));
+                                        })),
+                                ),
+                        ),
+                )
+                .into_any_element(),
+        )
+    }
+
     /// Zero-CLS floating bottom-right snackbar / toast (slides up 12px + fades in over 200ms;
     /// snaps cleanly when OS Reduce Motion is enabled).
     fn render_snackbar(
@@ -7324,6 +7548,8 @@ impl Render for MainView {
                 .into_any_element()
         };
 
+        let pending_link_dialog = self.render_pending_link_dialog(palette, cx);
+
         image_cache(self.image_cache.clone()).size_full().child(
             v_flex()
                 .relative()
@@ -7345,6 +7571,7 @@ impl Render for MainView {
                         ),
                 )
                 .child(content)
+                .children(pending_link_dialog)
                 .children(snackbar),
         )
     }
