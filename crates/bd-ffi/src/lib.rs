@@ -1014,7 +1014,7 @@ impl Bridge {
                 if min_interval.is_none() {
                     self.auth.clear_scope_cooldowns();
                 }
-                let force_perms = min_interval.is_none() || scan.upserted > 0;
+                let force_perms = min_interval.is_none();
                 perms_updated = self
                     .runtime
                     .block_on(library::sync_permissions(
