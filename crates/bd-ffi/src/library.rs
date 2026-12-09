@@ -67,6 +67,32 @@ fn guid(text: &str) -> Option<String> {
     well_formed.then_some(id)
 }
 
+const SHAREPOINT_HOST_SUFFIXES: &[&str] = &[
+    ".sharepoint.com",
+    ".sharepoint.us",
+    ".sharepoint.cn",
+    ".sharepoint.de",
+    ".sharepoint-df.com",
+    ".sharepoint-mil.us",
+    ".sharepoint.microsoftonline.us",
+];
+
+fn is_sharepoint_host(host: &str) -> bool {
+    let Some(prefix) = SHAREPOINT_HOST_SUFFIXES
+        .iter()
+        .find_map(|suffix| host.strip_suffix(suffix))
+    else {
+        return false;
+    };
+    !prefix.is_empty()
+        && prefix.split('.').all(|label| {
+            !label.is_empty()
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+}
+
 /// Reads a "Sync" link. `None` for anything that does not name a library of
 /// a SharePoint site reached over https.
 pub fn parse(link: &str) -> Option<SyncLink> {
@@ -81,11 +107,22 @@ pub fn parse(link: &str) -> Option<SyncLink> {
             .unwrap_or_default()
     };
     let web = url::Url::parse(&value("webUrl")).ok()?;
-    if web.scheme() != "https" {
+    if web.scheme() != "https"
+        || !web.username().is_empty()
+        || web.password().is_some()
+        || web.port().is_some()
+    {
+        return None;
+    }
+    let url::Host::Domain(domain) = web.host()? else {
+        return None;
+    };
+    let host = domain.to_ascii_lowercase();
+    if !is_sharepoint_host(&host) {
         return None;
     }
     Some(SyncLink {
-        host: web.host_str()?.to_lowercase(),
+        host,
         web_url: web.as_str().trim_end_matches('/').to_owned(),
         site_id: guid(&value("siteId"))?,
         web_id: guid(&value("webId"))?,
@@ -193,11 +230,12 @@ pub fn create(root: &Path, account_dir: &Path, library: &Library) -> Result<Path
             return Err("the owning account is not signed in".into());
         }
         let json = serde_json::to_vec_pretty(&library).map_err(|e| e.to_string())?;
-        std::fs::write(dir.join(FILE), json).map_err(|e| e.to_string())?;
+        bd_model::private_fs::write_private_atomic(&dir.join(FILE), &json).map_err(|e| e.to_string())?;
         // Shown before anything is read from the network.
         let shown =
             serde_json::json!({ "name": library.title, "email": library.email, "driveType": "documentLibrary" });
-        std::fs::write(dir.join(crate::ACCOUNT_FILE), shown.to_string()).map_err(|e| e.to_string())?;
+        bd_model::private_fs::write_private_atomic(&dir.join(crate::ACCOUNT_FILE), shown.to_string().as_bytes())
+            .map_err(|e| e.to_string())?;
         let store = Store::open(&dir.join("state.db")).map_err(|e| e.to_string())?;
         let account = store
             .upsert_account(AccountKind::Business, None, &library.email)
@@ -1113,8 +1151,8 @@ pub async fn sync_permissions_or_schedule(
 
 /// Leaves a link for the copy of the app that runs (or is about to).
 pub fn leave(root: &Path, link: &str) {
-    let _ = std::fs::create_dir_all(root);
-    let _ = std::fs::write(root.join(PENDING_FILE), link.trim());
+    let _ = bd_model::private_fs::create_private_dir_all(root);
+    let _ = bd_model::private_fs::write_private_atomic(&root.join(PENDING_FILE), link.trim().as_bytes());
 }
 
 /// The link left by [`leave`], once.
@@ -1150,6 +1188,54 @@ mod tests {
         // An id that could slip something else into a request is refused.
         assert!(parse(&LINK.replace("11111111-2222-3333-4444-555555555555", "x/../../me")).is_none());
         assert!(parse(&LINK.replace("https%3A", "http%3A")).is_none());
+    }
+
+    #[test]
+    fn accepts_legitimate_sharepoint_clouds_and_rejects_untrusted_hosts() {
+        let with_web_url = |web_url: &str| {
+            let encoded = url::form_urlencoded::byte_serialize(web_url.as_bytes()).collect::<String>();
+            format!(
+                "odopen://sync/?userEmail=Sam%40contoso.com&siteId=%7B11111111-2222-3333-4444-555555555555%7D&webId=%7Baaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee%7D&listId=%7B99999999-8888-7777-6666-555555555555%7D&webTitle=Team&listTitle=Documents&webUrl={encoded}"
+            )
+        };
+
+        // Legitimate Microsoft 365 and sovereign SharePoint cloud hosts.
+        for valid in [
+            "https://contoso.sharepoint.com/sites/team",
+            "https://CONTOSO-my.SHAREPOINT.COM:443/personal/sam",
+            "https://tenant.sharepoint.us/sites/gov",
+            "https://tenant.sharepoint.cn/sites/cn",
+            "https://tenant.sharepoint.de/sites/de",
+            "https://tenant.sharepoint-df.com/sites/df",
+            "https://tenant.sharepoint-mil.us/sites/dod",
+            "https://tenant.sharepoint.microsoftonline.us/sites/us",
+        ] {
+            assert!(parse(&with_web_url(valid)).is_some(), "expected valid SharePoint URL: {valid}");
+        }
+
+        // Untrusted domains, suffix tricks, bare hosts, IP literals, non-default ports, and userinfo.
+        for invalid in [
+            "https://untrusted.example/sites/team",
+            "https://evilsharepoint.com/sites/team",
+            "https://attacker-sharepoint.com/sites/team",
+            "https://contoso.sharepoint.com.evil.com/sites/team",
+            "https://sharepoint.com/sites/team",
+            "https://sharepoint.us/sites/team",
+            "https://sharepoint.cn/sites/team",
+            "https://sharepoint.de/sites/team",
+            "https://sharepoint-df.com/sites/team",
+            "https://.sharepoint.com/sites/team",
+            "https://a..sharepoint.com/sites/team",
+            "https://-bad.sharepoint.com/sites/team",
+            "https://127.0.0.1/sites/team",
+            "https://[::1]/sites/team",
+            "https://user@contoso.sharepoint.com/sites/team",
+            "https://user:pass@contoso.sharepoint.com/sites/team",
+            "https://:pass@contoso.sharepoint.com/sites/team",
+            "https://contoso.sharepoint.com:8443/sites/team",
+        ] {
+            assert!(parse(&with_web_url(invalid)).is_none(), "expected rejected URL: {invalid}");
+        }
     }
 
     #[test]
@@ -1822,5 +1908,40 @@ mod tests {
         assert_eq!(d2.as_secs(), 600);
         clear_perms_failure(key);
         assert!(!perms_backoff_active(key));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn library_and_refusal_files_are_private_without_touching_parent() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let parent = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(parent.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        let root = parent.path().join("BetterDrive");
+        bd_model::private_fs::create_private_dir_all(&root).unwrap();
+        bd_model::private_fs::write_private_atomic(&root.join("token.json"), b"{}").unwrap();
+
+        let library = Library {
+            drive_id: "b!drive".into(),
+            list_id: "99999999-8888-7777-6666-555555555555".into(),
+            title: "Team Space - Documents".into(),
+            web_url: "https://contoso.sharepoint.com/sites/team".into(),
+            email: "sam@contoso.com".into(),
+            account_profile: None,
+        };
+        let dir = create(&root, &root, &library).unwrap();
+        leave(&root, LINK);
+        let refusal_journal = root.join(crate::REFUSALS_FILE);
+        crate::append_refusal(&refusal_journal, "upload", "secret.docx", "read_only", "locked");
+
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(parent.path()), 0o755, "parent dir above data_dir must not be modified");
+        assert_eq!(mode(&dir) & 0o077, 0);
+        assert_eq!(mode(&dir.join(FILE)) & 0o077, 0);
+        assert_eq!(mode(&dir.join(crate::ACCOUNT_FILE)) & 0o077, 0);
+        assert_eq!(mode(&dir.join("state.db")) & 0o077, 0);
+        assert_eq!(mode(&root.join(PENDING_FILE)) & 0o077, 0);
+        assert_eq!(mode(&refusal_journal) & 0o077, 0);
+        assert_eq!(mode(&refusal_journal.with_extension("jsonl.lock")) & 0o077, 0);
     }
 }
