@@ -80,6 +80,21 @@ void bd_string_free(char *s);
 
 char *bd_last_error(void);
 
+// Returns the primary File Provider domain ID (`"onedrive"`). Must be freed with `bd_string_free`.
+char *bd_primary_domain_id(void);
+
+// # Safety
+// `data_dir` must be a valid NUL-terminated C string (or null).
+char *bd_domain_id_for_profile(const char *data_dir);
+
+// # Safety
+// `root_dir` and `domain_id` must be valid NUL-terminated C strings (or null).
+char *bd_profile_dir_for_domain(const char *root_dir, const char *domain_id);
+
+// # Safety
+// `domain_id` must be a valid NUL-terminated C string (or null).
+char *bd_domain_default_display_name(const char *domain_id);
+
 // Zero-network C entrypoint for the macOS File Provider extension to query Office
 // co-authoring properties for a local path or item identifier.
 //

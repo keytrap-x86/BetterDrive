@@ -733,6 +733,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "bd-adapter-core"
+version = "0.3.35"
+
+[[package]]
 name = "bd-app"
 version = "0.3.35"
 dependencies = [
@@ -793,6 +797,7 @@ name = "bd-cloudfiles"
 version = "0.3.35"
 dependencies = [
  "bd-activity",
+ "bd-adapter-core",
  "bd-hash",
  "bd-model",
  "cloud-filter",
@@ -831,7 +836,7 @@ dependencies = [
 name = "bd-fuse"
 version = "0.3.35"
 dependencies = [
- "bd-cloudfiles",
+ "bd-adapter-core",
  "bd-hash",
  "bd-model",
  "fuser",
@@ -879,6 +884,7 @@ name = "bd-mount"
 version = "0.3.35"
 dependencies = [
  "bd-activity",
+ "bd-adapter-core",
  "bd-auth",
  "bd-cloudfiles",
  "bd-ffi",
@@ -948,6 +954,7 @@ version = "0.3.35"
 dependencies = [
  "anyhow",
  "bd-auth",
+ "bd-ffi",
  "bd-graph",
  "bd-model",
  "bd-mount",

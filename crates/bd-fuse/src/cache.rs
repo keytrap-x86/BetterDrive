@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use bd_cloudfiles::{Entry, Source, CHUNK};
+use bd_adapter_core::{Entry, Source, CHUNK};
 
 /// Non-hydrating local sync/cache state of an item inside a BetterDrive mount.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

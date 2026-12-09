@@ -2,10 +2,10 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use bd_adapter_core::{Entry, ReplaceOutcome, Source, SourceError};
 use bd_auth::Authenticator;
 #[cfg(windows)]
 use bd_cloudfiles::Presentation;
-use bd_cloudfiles::{Entry, ReplaceOutcome, Source, SourceError};
 use bd_ffi::write::{self, Guard, Op, Plan, WriteError};
 use bd_graph::GraphClient;
 use bd_provider::Provider;
@@ -138,7 +138,7 @@ pub enum Event {
         reason: String,
     },
     /// The folder was brought in line with OneDrive.
-    Refreshed(bd_cloudfiles::Refreshed),
+    Refreshed(bd_adapter_core::Refreshed),
     /// OneDrive could not be read or the folder could not be refreshed.
     Trouble(String),
 }
@@ -870,8 +870,8 @@ impl Source for Drive {
             Some((rd, ri)) => (self.graph.clone().for_drive(rd.clone()), ri.as_str()),
             None => (self.graph.clone(), file_id),
         };
-        let (size, result) = if len > bd_cloudfiles::CHUNK {
-            let slices: Vec<(u64, u64)> = bd_cloudfiles::chunks(offset, offset.saturating_add(len)).collect();
+        let (size, result) = if len > bd_adapter_core::CHUNK {
+            let slices: Vec<(u64, u64)> = bd_adapter_core::chunks(offset, offset.saturating_add(len)).collect();
             let join_parts = |parts: Vec<Vec<u8>>| {
                 let mut out = Vec::with_capacity(parts.iter().map(Vec::len).sum());
                 for part in parts {
@@ -968,7 +968,7 @@ impl Source for Drive {
         end: u64,
         on_chunk: &mut dyn FnMut(u64, Vec<u8>) -> Result<(), String>,
     ) -> Result<(), String> {
-        let mut iter = bd_cloudfiles::chunks(start, end);
+        let mut iter = bd_adapter_core::chunks(start, end);
         let Some((first_offset, first_len)) = iter.next() else {
             return Ok(());
         };
@@ -1445,7 +1445,7 @@ fn prepare(config: &Config, local_nudge: Arc<Notify>) -> Result<Prepared, String
         downloading: DownloadCache::default(),
         account: config.data_dir.to_string_lossy().into_owned(),
     });
-    let wakeup: bd_cloudfiles::Wakeup = Arc::new(move || local_nudge.notify_one());
+    let wakeup: bd_adapter_core::Wakeup = Arc::new(move || local_nudge.notify_one());
     #[cfg(windows)]
     let mounted = {
         let mounted = Arc::new(
@@ -1534,7 +1534,7 @@ async fn run_local_loop<P, F, Fut>(
 ) where
     P: FnMut() -> bool,
     F: FnMut() -> Fut,
-    Fut: std::future::Future<Output = bd_cloudfiles::Sent>,
+    Fut: std::future::Future<Output = bd_adapter_core::Sent>,
 {
     let mut ticks = tokio::time::interval(fallback_tick);
     ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -1931,7 +1931,7 @@ mod tests {
     use std::sync::Arc;
     use std::time::{Duration, Instant};
 
-    use bd_cloudfiles::Sent;
+    use bd_adapter_core::Sent;
     use bd_ffi::write::WriteError;
     use bd_graph::GraphError;
     use bd_model::{AccountKind, ItemPermissions, RemoteChange, RemoteItem};

@@ -5,15 +5,16 @@
 use std::io::{Read as _, Write as _};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
-use bd_mount::{Config, Engine, Event, ItemStatus, WriteFolder};
+use bd_mount::ItemStatus;
 use ksni::blocking::TrayMethods as _;
 use rust_i18n::t;
 use serde_json::json;
 
 use crate::host::{Host, MenuLabels, OneDriveFound};
+use crate::mounted_host::MountedHost;
 use crate::Command;
 
 /// Passed by the desktop at sign-in: start without a window.
@@ -296,90 +297,40 @@ impl ksni::Tray for Tray {
 }
 
 pub struct LinuxHost {
-    data_dir: PathBuf,
-    /// Where the folder is: the person's folder, then the name they chose.
-    folder: Mutex<PathBuf>,
-    engine: Mutex<Option<Engine>>,
-    enabled: AtomicBool,
-    labels: Mutex<Option<MenuLabels>>,
-    summary: Mutex<Option<String>>,
+    mounted: MountedHost,
     tray: Mutex<Option<ksni::blocking::Handle<Tray>>>,
-    /// The engine reports from its own thread; the app shows it later.
-    trouble: Arc<Mutex<Option<String>>>,
-    /// False for a further account: the tray icon, the autostart and the
-    /// single instance belong to the first host.
-    primary: bool,
 }
 
 impl LinuxHost {
     pub fn new() -> Result<Arc<Self>, String> {
-        let base = dirs::data_local_dir().ok_or_else(|| t!("error.no_data_dir").into_owned())?;
-        std::fs::create_dir_all(&base).map_err(|e| e.to_string())?;
-        let data_dir = base.join("BetterDrive");
-        bd_model::private_fs::create_private_dir_all(&data_dir).map_err(|e| e.to_string())?;
-        let host = Arc::new(Self::serving(data_dir, true)?);
+        let host = Arc::new(Self {
+            mounted: MountedHost::primary_default()?,
+            tray: Mutex::new(None),
+        });
         register_host(&host);
         Ok(host)
     }
 
     fn item_status(&self, relative: &Path) -> ItemStatus {
-        let Ok(engine) = self.engine.lock() else {
-            return ItemStatus::Unknown;
-        };
-        match engine.as_ref() {
-            Some(engine) => engine.item_status(relative),
-            None => ItemStatus::Unknown,
-        }
+        self.mounted
+            .with_engine(|engine| Ok(engine.map_or(ItemStatus::Unknown, |e| e.item_status(relative))))
+            .unwrap_or(ItemStatus::Unknown)
     }
 
     fn serving(data_dir: PathBuf, primary: bool) -> Result<Self, String> {
-        let home = dirs::home_dir().ok_or_else(|| t!("error.no_data_dir").into_owned())?;
-        let folder = bd_mount::folder_path(&data_dir, &home);
         Ok(Self {
-            enabled: AtomicBool::new(bd_mount::is_registered(&data_dir)),
-            data_dir,
-            folder: Mutex::new(folder),
-            engine: Mutex::new(None),
-            labels: Mutex::new(None),
-            summary: Mutex::new(None),
+            mounted: MountedHost::new(data_dir, primary)?,
             tray: Mutex::new(None),
-            trouble: Arc::new(Mutex::new(None)),
-            primary,
         })
     }
 
     fn folder(&self) -> PathBuf {
-        self.folder.lock().map(|folder| folder.clone()).unwrap_or_default()
+        self.mounted.folder()
     }
 
     /// Starts serving the folder. Waits for the mount: not for the main thread.
     fn start_engine(&self) -> Result<(), String> {
-        let mut engine = self
-            .engine
-            .lock()
-            .map_err(|_| t!("error.engine_unavailable").into_owned())?;
-        if engine.is_some() {
-            return Ok(());
-        }
-        let trouble = self.trouble.clone();
-        let started = Engine::start(Config {
-            data_dir: self.data_dir.clone(),
-            folder: self.folder(),
-            write_folder: WriteFolder::All,
-            // The app reads OneDrive itself and signals after each read.
-            poll: false,
-            icon: String::new(),
-            on_event: Arc::new(move |event| {
-                if let Event::Trouble(text) = event {
-                    if let Ok(mut slot) = trouble.lock() {
-                        *slot = Some(text);
-                    }
-                }
-            }),
-        })?;
-        *engine = Some(started);
-        self.enabled.store(true, Ordering::Relaxed);
-        Ok(())
+        self.mounted.start_engine(String::new())
     }
 
     fn autostart_file() -> Option<PathBuf> {
@@ -409,10 +360,10 @@ impl Host for LinuxHost {
         Some(host)
     }
     fn is_primary(&self) -> bool {
-        self.primary
+        self.mounted.is_primary()
     }
     fn data_dir(&self) -> Result<PathBuf, String> {
-        Ok(self.data_dir.clone())
+        Ok(self.mounted.data_dir().to_path_buf())
     }
     fn client_id(&self) -> String {
         self.policy().client_id
@@ -440,67 +391,28 @@ impl Host for LinuxHost {
     }
 
     fn folder_enabled(&self) -> Option<bool> {
-        Some(self.enabled.load(Ordering::Relaxed))
+        Some(self.mounted.folder_enabled())
     }
     fn set_folder(&self, enabled: bool) -> Result<(), String> {
-        if enabled {
-            return self.start_engine();
-        }
-        let running = self
-            .engine
-            .lock()
-            .map_err(|_| t!("error.engine_unavailable").into_owned())?
-            .take();
-        if let Some(engine) = running {
-            engine.stop();
-        }
-        if bd_mount::is_registered(&self.data_dir) {
-            bd_mount::unregister(&self.data_dir)?;
-        }
-        self.enabled.store(false, Ordering::Relaxed);
-        Ok(())
+        self.mounted.set_folder(enabled, String::new())
     }
     fn signal(&self) {
-        if let Ok(engine) = self.engine.lock() {
-            if let Some(engine) = engine.as_ref() {
-                engine.signal();
-            }
-        }
+        self.mounted.signal();
     }
     fn folder_name(&self) -> Option<String> {
-        Some(bd_mount::folder_name(&self.data_dir))
+        Some(self.mounted.folder_name())
     }
     fn set_folder_name(&self, name: &str) -> Result<(), String> {
-        if self.enabled.load(Ordering::Relaxed) {
-            return Err(t!("error.folder_name_in_use").into_owned());
-        }
-        let home = dirs::home_dir().ok_or_else(|| t!("error.no_data_dir").into_owned())?;
-        let folder = bd_mount::rename_folder(&self.data_dir, &home, name).map_err(|e| match e {
-            bd_mount::NameError::Invalid => t!("error.folder_name_invalid").into_owned(),
-            bd_mount::NameError::Taken => t!("error.folder_name_taken").into_owned(),
-        })?;
-        if let Ok(mut current) = self.folder.lock() {
-            *current = folder;
-        }
-        Ok(())
+        self.mounted.set_folder_name(name)
     }
     fn set_folder_place(&self, place: &std::path::Path) -> Result<(), String> {
-        if self.enabled.load(Ordering::Relaxed) {
-            return Err(t!("error.folder_name_in_use").into_owned());
-        }
-        let home = dirs::home_dir().ok_or_else(|| t!("error.no_data_dir").into_owned())?;
-        let folder = bd_mount::set_folder_place(&self.data_dir, &home, place)
-            .map_err(|_| t!("error.folder_place_invalid").into_owned())?;
-        if let Ok(mut current) = self.folder.lock() {
-            *current = folder;
-        }
-        Ok(())
+        self.mounted.set_folder_place(place)
     }
     fn folder_path(&self) -> Option<PathBuf> {
-        Some(self.folder())
+        Some(self.mounted.folder_path())
     }
     fn take_trouble(&self) -> Option<String> {
-        self.trouble.lock().ok()?.take()
+        self.mounted.take_trouble()
     }
 
     fn on_demand_actions(&self) -> bool {
@@ -513,29 +425,21 @@ impl Host for LinuxHost {
         let folder = self.folder();
         let rel = strip_folder_prefix(path, &folder)
             .ok_or_else(|| t!("error.folder_unavailable").into_owned())?;
-        let engine = self
-            .engine
-            .lock()
-            .map_err(|_| t!("error.engine_unavailable").into_owned())?;
-        let engine = engine
-            .as_ref()
-            .ok_or_else(|| t!("error.folder_unavailable").into_owned())?;
-        Ok(engine.free_file(&rel))
+        self.mounted.with_engine(|engine| {
+            let engine = engine.ok_or_else(|| t!("error.folder_unavailable").into_owned())?;
+            Ok(engine.free_file(&rel))
+        })
     }
     fn free_space(&self, progress: &crate::host::TaskProgress) -> Result<u64, String> {
-        let engine = self
-            .engine
-            .lock()
-            .map_err(|_| t!("error.engine_unavailable").into_owned())?;
-        let engine = engine
-            .as_ref()
-            .ok_or_else(|| t!("error.folder_unavailable").into_owned())?;
-        let (files, bytes) = engine.free_space();
-        progress.update(files, bytes, "");
-        Ok(bytes)
+        self.mounted.with_engine(|engine| {
+            let engine = engine.ok_or_else(|| t!("error.folder_unavailable").into_owned())?;
+            let (files, bytes) = engine.free_space();
+            progress.update(files, bytes, "");
+            Ok(bytes)
+        })
     }
     fn download_all(&self, cancel: &AtomicBool, progress: &crate::host::TaskProgress) -> Result<u64, String> {
-        if self.engine.lock().is_ok_and(|engine| engine.is_none()) {
+        if !self.mounted.is_engine_running() {
             return Err(t!("error.folder_unavailable").into_owned());
         }
         Ok(bd_mount::read_everything_with_progress(&self.folder(), cancel, |files, bytes, name| {
@@ -545,12 +449,12 @@ impl Host for LinuxHost {
     }
     fn available_disk_space(&self) -> Option<u64> {
         // On Linux, FUSE stores downloaded file contents in `data_dir/folder/contents`.
-        crate::host::available_disk_space_at(&self.data_dir)
+        crate::host::available_disk_space_at(self.mounted.data_dir())
     }
     fn local_disk_usage(&self) -> Option<(u64, u64)> {
         let mut files = 0u64;
         let mut bytes = 0u64;
-        let folder_state = self.data_dir.join("folder");
+        let folder_state = self.mounted.data_dir().join("folder");
         let contents = folder_state.join("contents");
         if contents.is_dir() {
             let (f, b) = contents_disk_usage(&contents);
@@ -582,30 +486,32 @@ impl Host for LinuxHost {
             .status();
     }
     fn stop_onedrive(&self) -> Result<(), String> {
-        crate::onedrive_linux::stop(&self.data_dir)
+        crate::onedrive_linux::stop(self.mounted.data_dir())
     }
     fn restore_onedrive(&self) -> Result<(), String> {
-        crate::onedrive_linux::restore(&self.data_dir)
+        crate::onedrive_linux::restore(self.mounted.data_dir())
     }
     fn onedrive_stopped(&self) -> bool {
-        crate::onedrive_linux::stopped(&self.data_dir)
+        crate::onedrive_linux::stopped(self.mounted.data_dir())
     }
     fn supports_in_place_takeover(&self) -> bool {
         true
     }
     fn takeover_active(&self) -> bool {
-        crate::onedrive_linux::takeover_active(&self.data_dir)
-            || (self.primary && crate::takeover_journal::has_active_takeover(&self.data_dir))
+        let data_dir = self.mounted.data_dir();
+        crate::onedrive_linux::takeover_active(data_dir)
+            || (self.mounted.is_primary() && crate::takeover_journal::has_active_takeover(data_dir))
     }
     fn take_over_onedrive_folder(
         &self,
         onedrive_folder: &std::path::Path,
         account_data_dir: &std::path::Path,
     ) -> Result<crate::host::TakeoverSummary, String> {
-        crate::onedrive_linux::stop(&self.data_dir)?;
+        let data_dir = self.mounted.data_dir();
+        crate::onedrive_linux::stop(data_dir)?;
         let res = self.take_over_onedrive_folder_without_stopping(onedrive_folder, account_data_dir);
         if res.is_err() {
-            let _ = crate::onedrive_linux::restore(&self.data_dir);
+            let _ = crate::onedrive_linux::restore(data_dir);
         }
         res
     }
@@ -617,10 +523,11 @@ impl Host for LinuxHost {
         if !onedrive_folder.is_dir() {
             return Err(t!("error.folder_place_invalid").into_owned());
         }
+        let data_dir = self.mounted.data_dir();
         let home = dirs::home_dir().ok_or_else(|| t!("error.no_data_dir").into_owned())?;
         let canon_od = std::fs::canonicalize(onedrive_folder).map_err(|_| t!("error.folder_place_invalid").into_owned())?;
         let canon_home = std::fs::canonicalize(&home).unwrap_or_else(|_| home.clone());
-        let canon_data = std::fs::canonicalize(&self.data_dir).unwrap_or_else(|_| self.data_dir.clone());
+        let canon_data = std::fs::canonicalize(data_dir).unwrap_or_else(|_| data_dir.to_path_buf());
         // Never allow renaming `$HOME`, `/`, or any directory containing/inside BetterDrive's own data dir.
         if canon_od == canon_home
             || canon_od.parent().is_none()
@@ -631,37 +538,31 @@ impl Host for LinuxHost {
         }
 
         // Snapshot previous folder config so any failure restores everything cleanly.
-        let prev_place = std::fs::read(self.data_dir.join("folder-place")).ok();
-        let prev_name = std::fs::read(self.data_dir.join("folder-name")).ok();
+        let prev_place = std::fs::read(data_dir.join("folder-place")).ok();
+        let prev_name = std::fs::read(data_dir.join("folder-name")).ok();
         let prev_folder = self.folder();
         let restore_folder_config = || {
             match &prev_place {
                 Some(b) => {
-                    let _ = bd_model::private_fs::write_private_atomic(&self.data_dir.join("folder-place"), b);
+                    let _ = bd_model::private_fs::write_private_atomic(&data_dir.join("folder-place"), b);
                 }
                 None => {
-                    let _ = std::fs::remove_file(self.data_dir.join("folder-place"));
+                    let _ = std::fs::remove_file(data_dir.join("folder-place"));
                 }
             }
             match &prev_name {
                 Some(b) => {
-                    let _ = bd_model::private_fs::write_private_atomic(&self.data_dir.join("folder-name"), b);
+                    let _ = bd_model::private_fs::write_private_atomic(&data_dir.join("folder-name"), b);
                 }
                 None => {
-                    let _ = std::fs::remove_file(self.data_dir.join("folder-name"));
+                    let _ = std::fs::remove_file(data_dir.join("folder-name"));
                 }
             }
-            if let Ok(mut current) = self.folder.lock() {
-                *current = prev_folder.clone();
-            }
+            self.mounted.set_folder_cached(prev_folder.clone());
         };
 
         // 1. Stop any active FUSE mount on this account (OneDrive was already stopped in Phase 3).
-        if let Ok(mut guard) = self.engine.lock() {
-            if let Some(engine) = guard.take() {
-                engine.stop();
-            }
-        }
+        self.mounted.stop_engine();
 
         // 2. Measure the existing directory, then move it safely aside to `<name>.onedrive-backup`
         //    so FUSE mounts over a clean empty directory at the exact original path without hiding files.
@@ -699,19 +600,19 @@ impl Host for LinuxHost {
             folder: onedrive_folder.to_path_buf(),
             backup: backup.clone(),
         };
-        if let Err(e) = crate::onedrive_linux::save_takeover_record(&self.data_dir, &record) {
-            rollback(&self.data_dir, onedrive_folder, &backup);
+        if let Err(e) = crate::onedrive_linux::save_takeover_record(data_dir, &record) {
+            rollback(data_dir, onedrive_folder, &backup);
             return Err(e);
         }
-        let kind_label = if bd_ffi::library::load(&self.data_dir).is_some() {
+        let kind_label = if bd_ffi::library::load(data_dir).is_some() {
             Some("sharepoint".to_owned())
         } else {
             None
         };
         let _ = crate::takeover_journal::upsert_root(
-            &self.data_dir,
+            data_dir,
             crate::takeover_journal::TakenOverRoot {
-                account_data_dir: self.data_dir.clone(),
+                account_data_dir: data_dir.to_path_buf(),
                 folder: onedrive_folder.to_path_buf(),
                 backup: Some(backup.clone()),
                 kind: kind_label.clone(),
@@ -719,18 +620,16 @@ impl Host for LinuxHost {
             },
         );
 
-        let adopted = match bd_mount::adopt_existing_folder(&self.data_dir, &home, onedrive_folder) {
+        let adopted = match bd_mount::adopt_existing_folder(data_dir, &home, onedrive_folder) {
             Ok(p) => p,
             Err(_) => {
-                rollback(&self.data_dir, onedrive_folder, &backup);
+                rollback(data_dir, onedrive_folder, &backup);
                 return Err(t!("error.folder_place_invalid").into_owned());
             }
         };
-        if let Ok(mut current) = self.folder.lock() {
-            *current = adopted.clone();
-        }
+        self.mounted.set_folder_cached(adopted.clone());
         if let Err(e) = self.start_engine() {
-            rollback(&self.data_dir, onedrive_folder, &backup);
+            rollback(data_dir, onedrive_folder, &backup);
             return Err(e);
         }
 
@@ -738,16 +637,16 @@ impl Host for LinuxHost {
         //    mounted BetterDrive folder, verified via QuickXorHash against state.db.
         let unsynced_copied = copy_unsynced_from_backup(&backup, &adopted, account_data_dir);
         let _ = crate::takeover_journal::upsert_root(
-            &self.data_dir,
+            data_dir,
             crate::takeover_journal::TakenOverRoot {
-                account_data_dir: self.data_dir.clone(),
+                account_data_dir: data_dir.to_path_buf(),
                 folder: adopted.clone(),
                 backup: Some(backup.clone()),
                 kind: kind_label,
                 phase: "mounted".into(),
             },
         );
-        if self.primary {
+        if self.mounted.is_primary() {
             self.take_sync_links();
         }
 
@@ -762,7 +661,8 @@ impl Host for LinuxHost {
         })
     }
     fn revert_takeover_root_only(&self) -> Result<(), String> {
-        let rec = crate::onedrive_linux::load_takeover_record(&self.data_dir);
+        let data_dir = self.mounted.data_dir();
+        let rec = crate::onedrive_linux::load_takeover_record(data_dir);
         self.set_folder(false)?;
         if let Some(rec) = rec {
             if rec.backup.is_dir() {
@@ -801,19 +701,18 @@ impl Host for LinuxHost {
             }
         }
         if let Some(home) = dirs::home_dir() {
-            let default_folder = bd_mount::reset_folder_location(&self.data_dir, &home);
-            if let Ok(mut current) = self.folder.lock() {
-                *current = default_folder;
-            }
+            let default_folder = bd_mount::reset_folder_location(data_dir, &home);
+            self.mounted.set_folder_cached(default_folder);
         }
-        crate::onedrive_linux::clear_takeover_record(&self.data_dir);
-        let _ = crate::takeover_journal::remove_root(&self.data_dir, &self.data_dir);
+        crate::onedrive_linux::clear_takeover_record(data_dir);
+        let _ = crate::takeover_journal::remove_root(data_dir, data_dir);
         Ok(())
     }
     fn revert_onedrive_takeover(&self) -> Result<(), String> {
         self.revert_takeover_root_only()?;
-        if crate::onedrive_linux::stopped(&self.data_dir) {
-            crate::onedrive_linux::restore(&self.data_dir)?;
+        let data_dir = self.mounted.data_dir();
+        if crate::onedrive_linux::stopped(data_dir) {
+            crate::onedrive_linux::restore(data_dir)?;
         }
         Ok(())
     }
@@ -913,14 +812,11 @@ impl Host for LinuxHost {
     }
 
     fn set_menu(&self, summary: &str, _alert: bool) {
-        if !self.primary {
+        if !self.mounted.is_primary() {
             return;
         }
-        if let Ok(mut slot) = self.summary.lock() {
-            if slot.as_deref() == Some(summary) {
-                return;
-            }
-            *slot = Some(summary.to_owned());
+        if !self.mounted.update_summary_if_changed(summary) {
+            return;
         }
         let summary = summary.to_owned();
         self.update_tray(|tray| tray.summary = summary);
@@ -928,37 +824,28 @@ impl Host for LinuxHost {
     fn set_menu_labels(&self, labels: &MenuLabels) {
         let wanted = labels.clone();
         self.update_tray(|tray| tray.labels = wanted);
-        if let Ok(mut slot) = self.labels.lock() {
-            *slot = Some(labels.clone());
-        }
+        self.mounted.set_labels(labels.clone());
     }
 
     fn ready(self: Arc<Self>) {
         // The folder enabled earlier is served again, off the main thread.
-        if self.enabled.load(Ordering::Relaxed) {
+        if self.mounted.folder_enabled() {
             let host = self.clone();
             std::thread::spawn(move || {
                 if let Err(e) = host.start_engine() {
-                    host.enabled.store(false, Ordering::Relaxed);
-                    if let Ok(mut slot) = host.trouble.lock() {
-                        *slot = Some(e);
-                    }
+                    host.mounted.set_enabled(false);
+                    host.mounted.record_trouble(e);
                 }
             });
         }
-        if !self.primary {
+        if !self.mounted.is_primary() {
             return;
         }
         // Spawn the tray independently of `start_engine` so a slow/failed FUSE mount
         // never blocks the tray icon from appearing.
         std::thread::spawn(move || {
-            let labels = self.labels.lock().ok().and_then(|slot| slot.clone());
-            let initial_summary = self
-                .summary
-                .lock()
-                .ok()
-                .and_then(|slot| slot.clone())
-                .unwrap_or_else(|| "BetterDrive".to_owned());
+            let labels = self.mounted.snapshot_labels();
+            let initial_summary = self.mounted.snapshot_summary();
             let tray = Tray {
                 summary: initial_summary,
                 labels: labels.unwrap_or(MenuLabels {
@@ -980,18 +867,15 @@ impl Host for LinuxHost {
 
     fn stop(&self) {
         // A mount left behind would show an unreachable folder.
-        let running = self.engine.lock().ok().and_then(|mut engine| engine.take());
-        if let Some(engine) = running {
-            engine.stop();
-        }
-        if self.primary {
+        self.mounted.stop_engine();
+        if self.mounted.is_primary() {
             let _ = std::fs::remove_file(socket_path());
         }
     }
 
     fn quit_on_close(&self) -> bool {
         // Without a tray icon there would be no way to reach the app again.
-        self.primary && self.tray.lock().is_ok_and(|tray| tray.is_none())
+        self.mounted.is_primary() && self.tray.lock().is_ok_and(|tray| tray.is_none())
     }
 }
 
@@ -1365,7 +1249,7 @@ fn contents_disk_usage(dir: &std::path::Path) -> (u64, u64) {
 mod tests {
     use super::*;
     use std::os::unix::fs::MetadataExt as _;
-    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     fn temp_dir(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(

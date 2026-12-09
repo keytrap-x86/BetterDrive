@@ -137,17 +137,6 @@ unsafe extern "C" fn is_cancelled(ctx: *mut c_void) -> i32 {
 /// Present while OneDrive is stopped at BetterDrive's request.
 const STOPPED_FILE: &str = "onedrive-stopped";
 
-const PRIMARY_DOMAIN_ID: &str = "onedrive";
-
-fn domain_id_for(data_dir: &Path) -> String {
-    let num = bd_ffi::profiles::number(data_dir);
-    if num <= 1 {
-        PRIMARY_DOMAIN_ID.to_owned()
-    } else {
-        format!("{PRIMARY_DOMAIN_ID}-{num}")
-    }
-}
-
 fn sanitize_domain_name(raw: &str) -> String {
     raw.chars()
         .map(|c| match c {
@@ -172,7 +161,7 @@ impl MacHost {
         let data_dir = host_vtable().and_then(|host| take(unsafe { (host.data_dir)() })).map(PathBuf::from);
         Self {
             data_dir,
-            domain_id: PRIMARY_DOMAIN_ID.to_owned(),
+            domain_id: bd_ffi::profiles::PRIMARY_DOMAIN_ID.to_owned(),
             primary: true,
         }
     }
@@ -207,12 +196,9 @@ impl MacHost {
                     }
                 }
             }
-            let num = bd_ffi::profiles::number(dir);
-            if num > 1 {
-                return format!("OneDrive {num}");
-            }
+            return bd_ffi::profiles::default_domain_display_name(&self.domain_id);
         }
-        "OneDrive".to_owned()
+        bd_ffi::profiles::default_domain_display_name(&self.domain_id)
     }
 }
 
@@ -261,7 +247,7 @@ impl Host for MacHost {
     fn for_account(&self, data_dir: &Path) -> Option<Arc<dyn Host>> {
         Some(Arc::new(MacHost {
             data_dir: Some(data_dir.to_owned()),
-            domain_id: domain_id_for(data_dir),
+            domain_id: bd_ffi::profiles::domain_id(data_dir),
             primary: false,
         }))
     }
@@ -823,7 +809,7 @@ fn daemon_loop(control: Arc<(Mutex<DaemonState>, Condvar)>) {
         for dir in &active_dirs {
             if !bridges.iter().any(|(d, _, _, _)| d == dir) {
                 if let Ok(bridge) = bd_ffi::Bridge::open(dir) {
-                    let domain = domain_id_for(dir);
+                    let domain = bd_ffi::profiles::domain_id(dir);
                     let refusal_count = serde_json::from_str::<serde_json::Value>(
                         &bridge.call(r#"{"op":"refusals"}"#),
                     )

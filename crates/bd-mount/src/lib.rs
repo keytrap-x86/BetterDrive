@@ -45,7 +45,7 @@ pub fn is_placeholder_in_sync(path: &std::path::Path) -> bool {
 /// On Windows, for a helper process, never the one serving the folder.
 #[cfg(any(windows, target_os = "linux"))]
 pub fn read_everything(folder: &std::path::Path) -> (u64, u64) {
-    bd_cloudfiles::read_everything(folder)
+    bd_adapter_core::read_everything(folder)
 }
 
 /// Like [`read_everything`], stopping promptly when `cancel` becomes `true`.
@@ -54,7 +54,7 @@ pub fn read_everything_cancellable(
     folder: &std::path::Path,
     cancel: &std::sync::atomic::AtomicBool,
 ) -> (u64, u64) {
-    bd_cloudfiles::read_everything_cancellable(folder, cancel)
+    bd_adapter_core::read_everything_cancellable(folder, cancel)
 }
 
 /// Like [`read_everything_cancellable`], reporting `(files_done, bytes_done, current_file_name)`.
@@ -64,7 +64,7 @@ pub fn read_everything_with_progress(
     cancel: &std::sync::atomic::AtomicBool,
     on_progress: impl FnMut(u64, u64, &str),
 ) -> (u64, u64) {
-    bd_cloudfiles::read_everything_with_progress(folder, cancel, on_progress)
+    bd_adapter_core::read_everything_with_progress(folder, cancel, on_progress)
 }
 
 /// The folder's name when the person has not chosen one.

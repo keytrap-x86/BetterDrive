@@ -75,7 +75,7 @@ final class HostServices: NSObject, UNUserNotificationCenterDelegate {
 
     private let lock = NSLock()
     private var domains: [String: DomainEntry] = [
-        "onedrive": DomainEntry()
+        Engine.primaryDomainID: DomainEntry()
     ]
     private var knownDomainsLoaded = false
     private var checkingDomains = false
@@ -137,14 +137,7 @@ final class HostServices: NSObject, UNUserNotificationCenterDelegate {
     // MARK: Finder folders (per-account File Provider domains)
 
     private static func defaultDisplayName(for domainID: String) -> String {
-        if domainID == "onedrive" {
-            return "OneDrive"
-        }
-        let prefix = "onedrive-"
-        if domainID.hasPrefix(prefix) {
-            return "OneDrive \(domainID.dropFirst(prefix.count))"
-        }
-        return "OneDrive"
+        Engine.defaultDisplayName(forDomainID: domainID)
     }
 
     private func resolvedDomain(for domainID: String, displayName: String? = nil) -> NSFileProviderDomain {
@@ -312,7 +305,7 @@ final class HostServices: NSObject, UNUserNotificationCenterDelegate {
             }
             // If another domain or preserved folder already took this displayName, disambiguate once.
             if let nsErr = err,
-               domainID != "onedrive",
+               domainID != Engine.primaryDomainID,
                nsErr.domain == NSCocoaErrorDomain,
                nsErr.code == NSFileWriteFileExistsError {
                 target = NSFileProviderDomain(
@@ -659,7 +652,7 @@ final class HostServices: NSObject, UNUserNotificationCenterDelegate {
         if running {
             sendCommandLine("open_folder", via: pipe)
         } else {
-            openFolder(domainID: "onedrive")
+            openFolder(domainID: Engine.primaryDomainID)
         }
     }
 
@@ -1876,7 +1869,7 @@ private func onMain(_ work: @escaping () -> Void) {
 }
 
 private func domainIDString(_ raw: UnsafePointer<CChar>?) -> String {
-    guard let raw else { return "onedrive" }
+    guard let raw else { return Engine.primaryDomainID }
     let s = String(cString: raw)
-    return s.isEmpty ? "onedrive" : s
+    return s.isEmpty ? Engine.primaryDomainID : s
 }

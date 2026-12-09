@@ -293,27 +293,44 @@ final class Engine: @unchecked Sendable {
         return dir
     }
 
-    /// Pure per-domain folder resolution matching `bd_ffi::profiles`:
-    /// `"onedrive"` uses `root`; `"onedrive-<N>"` (with `N > 1`) uses `root/accounts/<N>`.
-    static func domainDirectory(root: URL, domainIdentifier raw: String) -> URL {
-        if raw == "onedrive" {
-            return root
+    /// Canonical primary File Provider domain identifier from `bd_ffi::profiles`.
+    static let primaryDomainID: String = {
+        guard let raw = bd_primary_domain_id() else { return "onedrive" }
+        defer { bd_string_free(raw) }
+        return String(cString: raw)
+    }()
+
+    /// Canonical default Finder display name for a File Provider domain ID from `bd_ffi::profiles`.
+    static func defaultDisplayName(forDomainID domainID: String) -> String {
+        guard let raw = domainID.withCString({ bd_domain_default_display_name($0) }) else {
+            return "OneDrive"
         }
-        let prefix = "onedrive-"
-        if raw.hasPrefix(prefix), let num = Int(raw.dropFirst(prefix.count)), num > 1 {
-            return root
-                .appendingPathComponent("accounts", isDirectory: true)
-                .appendingPathComponent(String(num), isDirectory: true)
-        }
-        return root
+        defer { bd_string_free(raw) }
+        return String(cString: raw)
     }
 
-    /// Per-domain data folder matching `bd_ffi::profiles`:
+    /// Pure per-domain folder resolution via `bd_ffi::profiles`:
+    /// `"onedrive"` uses `root`; `"onedrive-<N>"` (with `N > 1`) uses `root/accounts/<N>`.
+    static func domainDirectory(root: URL, domainIdentifier raw: String) -> URL {
+        let resolved: String? = root.path.withCString { rootPtr in
+            raw.withCString { domainPtr in
+                guard let out = bd_profile_dir_for_domain(rootPtr, domainPtr) else { return nil }
+                defer { bd_string_free(out) }
+                return String(cString: out)
+            }
+        }
+        guard let path = resolved, !path.isEmpty else {
+            return root
+        }
+        return URL(fileURLWithPath: path, isDirectory: true)
+    }
+
+    /// Per-domain data folder resolved via `bd_ffi::profiles`:
     /// `"onedrive"` uses the root BetterDrive folder; `"onedrive-<N>"` uses `accounts/<N>`.
     static func dataDirectory(for domain: NSFileProviderDomain) throws -> URL {
         let root = try dataDirectory()
         let dir = domainDirectory(root: root, domainIdentifier: domain.identifier.rawValue)
-        if dir != root {
+        if dir.standardizedFileURL != root.standardizedFileURL {
             try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         }
         return dir

@@ -67,18 +67,9 @@ pub fn unmount(data_dir: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Removes registrations for the main account and every additional account under `accounts/`.
+/// Removes registrations for the main account and every additional account profile.
 pub fn unmount_all(root: &Path) -> Result<()> {
-    let mut dirs = vec![root.to_owned()];
-    if let Ok(entries) = std::fs::read_dir(root.join("accounts")) {
-        let mut extra: Vec<_> = entries
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| p.is_dir())
-            .collect();
-        extra.sort();
-        dirs.extend(extra);
-    }
+    let dirs = bd_ffi::profiles::all(root);
     let mut first_err: Option<anyhow::Error> = None;
     for dir in dirs {
         if let Err(e) = bd_mount::unregister(&dir) {

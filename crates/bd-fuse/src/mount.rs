@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use bd_cloudfiles::{Sent, Source, Wakeup, SETTLE};
+use bd_adapter_core::{Sent, Source, Wakeup, SETTLE};
 use fuser::{BackgroundSession, Config, INodeNo, MountOption};
 
 use crate::cache::Cache;
@@ -16,7 +16,7 @@ pub struct Options {
     /// Identifier of the folder of the source shown at the top.
     pub root_id: String,
     /// How long a written file must stay quiet before being uploaded.
-    /// `None` uses the production default (`bd_cloudfiles::SETTLE`, 2 seconds).
+    /// `None` uses the production default (`bd_adapter_core::SETTLE`, 400 ms).
     pub settle: Option<Duration>,
 }
 

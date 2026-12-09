@@ -38,6 +38,7 @@ windows-sys = "0.61"
 winreg = "0.56"
 
 bd-activity = { path = "crates/bd-activity" }
+bd-adapter-core = { path = "crates/bd-adapter-core" }
 bd-cloudfiles = { path = "crates/bd-cloudfiles" }
 bd-ffi = { path = "crates/bd-ffi" }
 bd-fuse = { path = "crates/bd-fuse" }

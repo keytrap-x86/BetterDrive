@@ -9,7 +9,7 @@
 use std::path::{Path, PathBuf};
 
 use bd_graph::{CancelToken, GraphClient, GraphError, RemoteDrive};
-use bd_model::names::{check_name, conflict_name, is_ignored, NameProblem};
+use bd_model::names::{check_name, conflict_name, is_local_only, NameProblem};
 use bd_model::RemoteItem;
 use bd_store::{RemoteRow, Store};
 
@@ -125,7 +125,7 @@ pub enum Op {
 /// files (.DS_Store, ._x, ~$x…) and the person's exclusions?
 pub fn stays_local(name: &str) -> bool {
     let prefs = crate::prefs::current();
-    is_ignored(name) || name.starts_with("._") || prefs.excludes(name) || prefs.excludes_path(name)
+    is_local_only(name) || prefs.excludes(name) || prefs.excludes_path(name)
 }
 
 /// Is this relative path (from the drive root) excluded from syncing by
@@ -135,7 +135,7 @@ pub fn stays_local_path(rel_path: &str) -> bool {
         .rsplit(['/', '\\'])
         .find(|s| !s.is_empty())
         .unwrap_or(rel_path);
-    is_ignored(basename) || basename.starts_with("._") || crate::prefs::current().excludes_path(rel_path)
+    is_local_only(basename) || crate::prefs::current().excludes_path(rel_path)
 }
 
 /// Cross-drive routing details for a write targeting a remote/mounted drive.

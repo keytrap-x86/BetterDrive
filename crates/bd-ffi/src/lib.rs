@@ -3335,6 +3335,64 @@ pub extern "C" fn bd_last_error() -> *mut c_char {
     .unwrap_or(std::ptr::null_mut())
 }
 
+/// Returns the primary File Provider domain ID (`"onedrive"`). Must be freed with `bd_string_free`.
+#[no_mangle]
+pub extern "C" fn bd_primary_domain_id() -> *mut c_char {
+    std::panic::catch_unwind(|| to_c(profiles::PRIMARY_DOMAIN_ID.to_owned())).unwrap_or(std::ptr::null_mut())
+}
+
+/// # Safety
+/// `data_dir` must be a valid NUL-terminated C string (or null).
+#[no_mangle]
+pub unsafe extern "C" fn bd_domain_id_for_profile(data_dir: *const c_char) -> *mut c_char {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if data_dir.is_null() {
+            return to_c(profiles::PRIMARY_DOMAIN_ID.to_owned());
+        }
+        let dir = CStr::from_ptr(data_dir).to_string_lossy();
+        to_c(profiles::domain_id(Path::new(dir.as_ref())))
+    }))
+    .unwrap_or(std::ptr::null_mut())
+}
+
+/// # Safety
+/// `root_dir` and `domain_id` must be valid NUL-terminated C strings (or null).
+#[no_mangle]
+pub unsafe extern "C" fn bd_profile_dir_for_domain(
+    root_dir: *const c_char,
+    domain_id: *const c_char,
+) -> *mut c_char {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if root_dir.is_null() {
+            return std::ptr::null_mut();
+        }
+        let root = CStr::from_ptr(root_dir).to_string_lossy();
+        let domain = if domain_id.is_null() {
+            std::borrow::Cow::Borrowed(profiles::PRIMARY_DOMAIN_ID)
+        } else {
+            CStr::from_ptr(domain_id).to_string_lossy()
+        };
+        let path = profiles::dir_for_domain(Path::new(root.as_ref()), domain.as_ref());
+        to_c(path.to_string_lossy().into_owned())
+    }))
+    .unwrap_or(std::ptr::null_mut())
+}
+
+/// # Safety
+/// `domain_id` must be a valid NUL-terminated C string (or null).
+#[no_mangle]
+pub unsafe extern "C" fn bd_domain_default_display_name(domain_id: *const c_char) -> *mut c_char {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let domain = if domain_id.is_null() {
+            std::borrow::Cow::Borrowed(profiles::PRIMARY_DOMAIN_ID)
+        } else {
+            CStr::from_ptr(domain_id).to_string_lossy()
+        };
+        to_c(profiles::default_domain_display_name(domain.as_ref()))
+    }))
+    .unwrap_or(std::ptr::null_mut())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4430,6 +4488,46 @@ mod tests {
         }
 
         unsafe { bd_close(handle) };
+    }
+
+    #[test]
+    fn c_ffi_profile_and_domain_helpers_round_trip() {
+        let take = |ptr: *mut c_char| -> String {
+            assert!(!ptr.is_null());
+            let s = unsafe { CStr::from_ptr(ptr) }.to_string_lossy().into_owned();
+            unsafe { bd_string_free(ptr) };
+            s
+        };
+
+        assert_eq!(take(bd_primary_domain_id()), "onedrive");
+
+        let root = CString::new("/tmp/BetterDrive").unwrap();
+        let acc2 = CString::new("/tmp/BetterDrive/accounts/2").unwrap();
+        let d1 = CString::new("onedrive").unwrap();
+        let d2 = CString::new("onedrive-2").unwrap();
+        let d_bad = CString::new("onedrive-1").unwrap();
+
+        assert_eq!(take(unsafe { bd_domain_id_for_profile(root.as_ptr()) }), "onedrive");
+        assert_eq!(take(unsafe { bd_domain_id_for_profile(acc2.as_ptr()) }), "onedrive-2");
+        assert_eq!(take(unsafe { bd_domain_id_for_profile(std::ptr::null()) }), "onedrive");
+
+        assert_eq!(
+            PathBuf::from(take(unsafe { bd_profile_dir_for_domain(root.as_ptr(), d1.as_ptr()) })),
+            PathBuf::from("/tmp/BetterDrive")
+        );
+        assert_eq!(
+            PathBuf::from(take(unsafe { bd_profile_dir_for_domain(root.as_ptr(), d2.as_ptr()) })),
+            PathBuf::from("/tmp/BetterDrive").join("accounts").join("2")
+        );
+        assert_eq!(
+            PathBuf::from(take(unsafe { bd_profile_dir_for_domain(root.as_ptr(), d_bad.as_ptr()) })),
+            PathBuf::from("/tmp/BetterDrive")
+        );
+        assert!(unsafe { bd_profile_dir_for_domain(std::ptr::null(), d1.as_ptr()) }.is_null());
+
+        assert_eq!(take(unsafe { bd_domain_default_display_name(d1.as_ptr()) }), "OneDrive");
+        assert_eq!(take(unsafe { bd_domain_default_display_name(d2.as_ptr()) }), "OneDrive 2");
+        assert_eq!(take(unsafe { bd_domain_default_display_name(std::ptr::null()) }), "OneDrive");
     }
 
     #[test]

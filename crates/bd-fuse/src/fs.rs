@@ -15,8 +15,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use bd_cloudfiles::pool::{DedupPool, EnqueueResult};
-use bd_cloudfiles::{Entry, ReplaceOutcome, Sent, Source, SourceError, Wakeup};
+use bd_adapter_core::pool::{DedupPool, EnqueueResult};
+use bd_adapter_core::{Entry, ReplaceOutcome, Sent, Source, SourceError, Wakeup};
 use fuser::{
     Errno, FileAttr, FileHandle, FileType, Filesystem, FopenFlags, Generation, INodeNo, LockOwner, OpenAccMode,
     OpenFlags, RenameFlags, ReplyAttr, ReplyCreate, ReplyData, ReplyDirectory, ReplyEmpty, ReplyEntry, ReplyOpen,
@@ -535,7 +535,7 @@ impl Shared {
         aside: PathBuf,
         on_local_change: Option<Wakeup>,
     ) -> Arc<Self> {
-        Self::new_with_settle(source, root_id, cache, aside, on_local_change, bd_cloudfiles::SETTLE)
+        Self::new_with_settle(source, root_id, cache, aside, on_local_change, bd_adapter_core::SETTLE)
     }
 
     pub fn new_with_settle(
