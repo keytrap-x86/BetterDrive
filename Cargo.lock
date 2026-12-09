@@ -817,6 +817,7 @@ name = "bd-fuse"
 version = "0.3.32"
 dependencies = [
  "bd-cloudfiles",
+ "bd-model",
  "fuser",
  "libc",
 ]
@@ -881,6 +882,7 @@ dependencies = [
 name = "bd-provider"
 version = "0.3.32"
 dependencies = [
+ "bd-graph",
  "bd-model",
  "bd-store",
  "tempfile",

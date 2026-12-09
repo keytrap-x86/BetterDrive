@@ -245,6 +245,24 @@ impl Content {
     /// Gives the modified content away (to be kept beside the file after a
     /// conflict) and goes back to holding nothing.
     pub fn set_aside(&mut self, to: &Path) -> std::io::Result<()> {
+        if to.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "unsafe aside path",
+            ));
+        }
+        let Some(file_name) = to.file_name().and_then(|n| n.to_str()) else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "unsafe aside filename",
+            ));
+        };
+        if !bd_model::names::is_safe_filename(file_name) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "unsafe aside filename",
+            ));
+        }
         if let Some(dir) = to.parent() {
             std::fs::create_dir_all(dir)?;
         }
@@ -475,5 +493,52 @@ impl Cache {
             }
         }
         freed
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn set_aside_rejects_traversal_and_unsafe_filenames() {
+        let base = std::env::temp_dir().join(format!("bd-fuse-set-aside-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let cache_dir = base.join("cache");
+        let aside_dir = base.join("aside").join("parent");
+        let cache = Cache::open(&cache_dir).unwrap();
+        let entry = Entry {
+            id: "item-1".into(),
+            name: "doc.txt".into(),
+            is_folder: false,
+            size: 5,
+            modified: None,
+            version: "v1".into(),
+            shared: false,
+            read_only: false,
+            locked: false,
+            can_add: true,
+            can_edit: true,
+            can_delete: true,
+        };
+        let content = cache.get(&entry).unwrap();
+        let mut guard = content.lock().unwrap();
+
+        let escape_target = aside_dir.join("../../canary.txt");
+        let err = guard.set_aside(&escape_target).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(!base.join("canary.txt").exists());
+
+        let drive_target = aside_dir.join("C:canary.txt");
+        let err = guard.set_aside(&drive_target).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(!drive_target.exists());
+
+        let safe_target = aside_dir.join("doc (conflict).txt");
+        guard.set_aside(&safe_target).unwrap();
+        assert!(safe_target.exists());
+
+        drop(guard);
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

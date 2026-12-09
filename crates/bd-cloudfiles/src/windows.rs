@@ -24,8 +24,8 @@ use crate::acl_win::{
     WritableFileGuard,
 };
 use crate::{
-    chunks, mark, read_mark, read_mark_locked, read_mark_read_only, read_mark_shared, Entry, Presentation, Refreshed,
-    Sent, Source, SETTLE,
+    chunks, mark, read_mark, read_mark_locked, read_mark_read_only, read_mark_shared, safe_entry_path, Entry,
+    Presentation, Refreshed, Sent, Source, SETTLE,
 };
 
 /// Custom state property ID registered on the Cloud Files sync root for the
@@ -1211,7 +1211,15 @@ fn reconcile(dir: &Path, folder_id: &str, filter: &Filter, done: &mut Refreshed)
             };
             present.insert(id.to_owned());
             if item.file_name().to_string_lossy() != entry.name.as_str() {
-                let target = dir.join(&entry.name);
+                let Some(target) = safe_entry_path(dir, entry) else {
+                    filter.note(format!(
+                        "skipped renaming {} to unsafe remote name {:?}",
+                        path.display(),
+                        entry.name
+                    ));
+                    done.skipped += 1;
+                    continue;
+                };
                 // `std::fs::rename` uses MOVEFILE_REPLACE_EXISTING on Windows: never clobber
                 // another existing file (which may hold unsent local edits). Case-only renames
                 // share the same path on Windows and are safe.
@@ -1381,7 +1389,15 @@ fn reconcile(dir: &Path, folder_id: &str, filter: &Filter, done: &mut Refreshed)
             if filter.is_deleting(&entry.id) {
                 continue;
             }
-            let local = dir.join(&entry.name);
+            let Some(local) = safe_entry_path(dir, entry) else {
+                filter.note(format!(
+                    "skipped creating unsafe remote name {:?} in {}",
+                    entry.name,
+                    dir.display()
+                ));
+                done.skipped += 1;
+                continue;
+            };
             // Adopt an existing unmarked local directory that matches a remote folder
             // instead of failing placeholder creation with ERROR_ALREADY_EXISTS.
             if entry.is_folder && std::fs::symlink_metadata(&local).is_ok_and(|m| m.is_dir()) {
@@ -2910,7 +2926,15 @@ impl SyncFilter for Filter {
             .source
             .children(&id)
             .map_err(|_| CloudErrorKind::NetworkUnavailable)?;
-        let mut placeholders: Vec<_> = entries.iter().map(placeholder).collect();
+        let mut safe_entries = Vec::with_capacity(entries.len());
+        for entry in entries {
+            if bd_model::names::is_safe_filename(&entry.name) {
+                safe_entries.push(entry);
+            } else {
+                self.note(format!("skipped unsafe remote name {:?} while listing folder", entry.name));
+            }
+        }
+        let mut placeholders: Vec<_> = safe_entries.iter().map(placeholder).collect();
         if ticket.pass_with_placeholders(&mut placeholders).is_err() {
             // A refresh may have created some of them just before: that is fine.
             let real_failure = placeholders
@@ -2921,9 +2945,10 @@ impl SyncFilter for Filter {
             }
         }
         let dir_path = request.path();
-        for entry in &entries {
-            let child_path = dir_path.join(&entry.name);
-            apply_item_permissions(&child_path, entry, self);
+        for entry in &safe_entries {
+            if let Some(child_path) = safe_entry_path(&dir_path, entry) {
+                apply_item_permissions(&child_path, entry, self);
+            }
         }
         // Explorer listed the folder before its content had its cloud
         // state: without this it shows no status until the folder is
@@ -2932,7 +2957,11 @@ impl SyncFilter for Filter {
         bd_activity::log_info(
             "folder",
             &self.folder_label(),
-            format!("Explorer listed folder {} ({} item(s))", if rel.is_empty() { "/" } else { &rel }, entries.len()),
+            format!(
+                "Explorer listed folder {} ({} item(s))",
+                if rel.is_empty() { "/" } else { &rel },
+                safe_entries.len()
+            ),
         );
         tell_shell(dir_path);
         Ok(())

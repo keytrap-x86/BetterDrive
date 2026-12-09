@@ -215,7 +215,7 @@ impl Provider {
     }
 
     fn hidden(&self, r: &RemoteRow) -> Result<bool> {
-        if r.package {
+        if r.package || (r.parent_id.is_some() && !bd_model::names::is_safe_filename(&r.name)) {
             return Ok(true);
         }
         let mut chain = Vec::new();
@@ -230,7 +230,7 @@ impl Provider {
                 break;
             };
             chain.push(id);
-            if p.package || p.deleted {
+            if p.package || p.deleted || (p.parent_id.is_some() && !bd_model::names::is_safe_filename(&p.name)) {
                 found = true;
                 break;
             }
@@ -376,5 +376,126 @@ mod tests {
         assert!(!rest.more);
         assert_eq!(rest.anchor, p.anchor().unwrap());
         assert!(p.changes_since(rest.anchor, 2).unwrap().updated.is_empty());
+    }
+
+    #[test]
+    fn hides_unsafe_remote_item_names_and_preserves_root_and_safe_siblings() {
+        let (_dir, p) = provider(&[
+            item("R", None, "root", true, false),
+            item("SAFE1", Some("R"), "safe.txt", false, false),
+            item("TRAV1", Some("R"), "../../canary.txt", false, false),
+            item("TRAV2", Some("R"), "..\\canary.txt", false, false),
+            item("TRAV3", Some("R"), "..", true, false),
+            item("TRAV3_CHILD", Some("TRAV3"), "inside.txt", false, false),
+            item("TRAV4", Some("R"), "C:canary.txt", false, false),
+            item("SAFE2", Some("R"), "sibling.docx", false, false),
+        ]);
+
+        let root = p.root().unwrap();
+        assert_eq!(root.id, "R");
+        assert_eq!(root.parent_id, None);
+
+        let children = p.children("R", None, 100).unwrap();
+        assert_eq!(names(&children.items), vec!["safe.txt", "sibling.docx"]);
+        assert!(children
+            .items
+            .iter()
+            .all(|i| bd_model::names::is_safe_filename(&i.name)));
+
+        for bad_id in ["TRAV1", "TRAV2", "TRAV3", "TRAV3_CHILD", "TRAV4"] {
+            assert!(p.item(bad_id).unwrap().is_none(), "expected {bad_id} to be hidden");
+        }
+        assert!(p.children("TRAV3", None, 10).unwrap().items.is_empty());
+        assert_eq!(p.item("SAFE1").unwrap().unwrap().name, "safe.txt");
+        assert_eq!(p.item("SAFE2").unwrap().unwrap().name, "sibling.docx");
+
+        let changes = p.changes_since(0, 100).unwrap();
+        assert_eq!(names(&changes.updated), vec!["safe.txt", "sibling.docx"]);
+        assert!(changes
+            .updated
+            .iter()
+            .all(|i| bd_model::names::is_safe_filename(&i.name)));
+    }
+
+    #[test]
+    fn delta_feed_traversal_item_is_excluded_from_provider_queries() {
+        let delta_json_with_traversal_item = r#"{
+            "value": [
+                {
+                    "id": "root-id",
+                    "name": "root",
+                    "root": {},
+                    "folder": {}
+                },
+                {
+                    "id": "safe-id",
+                    "name": "report.txt",
+                    "size": 42,
+                    "parentReference": { "id": "root-id" }
+                },
+                {
+                    "id": "trav-id",
+                    "name": "../../canary.txt",
+                    "size": 10,
+                    "parentReference": { "id": "root-id" }
+                },
+                {
+                    "id": "trav-win-id",
+                    "name": "..\\canary.txt",
+                    "size": 10,
+                    "parentReference": { "id": "root-id" }
+                },
+                {
+                    "id": "trav-dotdot-id",
+                    "name": "..",
+                    "folder": {},
+                    "parentReference": { "id": "root-id" }
+                },
+                {
+                    "id": "trav-drive-id",
+                    "name": "C:canary.txt",
+                    "size": 10,
+                    "parentReference": { "id": "root-id" }
+                }
+            ],
+            "@odata.deltaLink": "https://graph.microsoft.com/delta?token=1"
+        }"#;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(&dir.path().join("etat.db")).unwrap();
+        let acc = store
+            .upsert_account(AccountKind::Personal, None, "test@example.invalid")
+            .unwrap();
+        let drive = store.upsert_drive(acc, "d").unwrap();
+        let page = bd_graph::parse_delta_page(delta_json_with_traversal_item.as_bytes()).unwrap();
+        store
+            .apply_delta_page(drive, &page.changes, None, page.delta_link.as_deref())
+            .unwrap();
+
+        let provider = Provider::new(store, drive);
+        assert!(provider
+            .children("root-id", None, 100)
+            .unwrap()
+            .items
+            .iter()
+            .all(|i| bd_model::names::is_safe_filename(&i.name)));
+        assert_eq!(
+            names(&provider.children("root-id", None, 100).unwrap().items),
+            vec!["report.txt"]
+        );
+        assert!(provider.item("trav-id").unwrap().is_none());
+        assert!(provider.item("trav-win-id").unwrap().is_none());
+        assert!(provider.item("trav-dotdot-id").unwrap().is_none());
+        assert!(provider.item("trav-drive-id").unwrap().is_none());
+        assert!(provider
+            .changes_since(0, 100)
+            .unwrap()
+            .updated
+            .iter()
+            .all(|i| bd_model::names::is_safe_filename(&i.name)));
+        assert_eq!(
+            names(&provider.changes_since(0, 100).unwrap().updated),
+            vec!["report.txt"]
+        );
     }
 }

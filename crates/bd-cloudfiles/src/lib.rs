@@ -40,6 +40,11 @@ pub struct Entry {
     pub can_delete: bool,
 }
 
+/// Joins `entry.name` onto `dir` only if `entry.name` is a single safe path component.
+pub fn safe_entry_path(dir: &std::path::Path, entry: &Entry) -> Option<std::path::PathBuf> {
+    bd_model::names::is_safe_filename(&entry.name).then(|| dir.join(&entry.name))
+}
+
 /// What a placeholder remembers of its item: identifier, version, and compact
 /// metadata flags (`s` = shared, `r` = read-only, `l` = locked).
 pub fn mark(entry: &Entry) -> Vec<u8> {
@@ -380,5 +385,32 @@ mod tests {
         assert_eq!(read_everything_cancellable(&dir, &active), (1, 64));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn safe_entry_path_rejects_traversal_and_accepts_safe_names() {
+        let dir = std::path::Path::new("/sync/root");
+        let make_entry = |name: &str| Entry {
+            id: "id-1".into(),
+            name: name.into(),
+            is_folder: false,
+            size: 10,
+            modified: None,
+            version: "v1".into(),
+            shared: false,
+            read_only: false,
+            locked: false,
+            can_add: true,
+            can_edit: true,
+            can_delete: true,
+        };
+
+        for bad in ["", ".", "..", "../../canary.txt", "..\\canary.txt", "C:canary.txt", "a/b", "a\\b", "x\0y"] {
+            assert_eq!(safe_entry_path(dir, &make_entry(bad)), None, "expected None for {bad:?}");
+        }
+        assert_eq!(
+            safe_entry_path(dir, &make_entry("report.docx")),
+            Some(dir.join("report.docx"))
+        );
     }
 }
