@@ -93,14 +93,53 @@ pub fn check_path<S: AsRef<str>>(components: &[S]) -> Option<NameProblem> {
     (units > MAX_PATH_UNITS).then_some(NameProblem::PathTooLong)
 }
 
+fn has_windows_drive_prefix(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+}
+
 /// Returns `true` only if `name` is a single safe local path component
-/// (not empty, not `.` or `..`, and containing no path separators or NUL bytes).
+/// (not empty, not `.` or `..`, no Windows drive prefix like `C:foo`,
+/// and containing no path separators or NUL bytes).
 pub fn is_safe_filename(name: &str) -> bool {
-    if name.is_empty() || name == "." || name == ".." || name.contains(['/', '\\', '\0']) {
+    if name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.contains(['/', '\\', '\0'])
+        || has_windows_drive_prefix(name)
+    {
         return false;
     }
     let mut comps = std::path::Path::new(name).components();
     matches!(comps.next(), Some(std::path::Component::Normal(_))) && comps.next().is_none()
+}
+
+/// Returns `true` only if `rel` contains no NUL bytes and every non-empty
+/// segment (split on `/` or `\`) satisfies [`is_safe_filename`].
+pub fn is_safe_relative_path(rel: &str) -> bool {
+    if rel.contains('\0') {
+        return false;
+    }
+    rel.split(['/', '\\'])
+        .filter(|part| !part.is_empty())
+        .all(is_safe_filename)
+}
+
+/// Joins a validated relative path `rel` onto `base`, returning `None` if `rel`
+/// contains a NUL byte or any non-empty segment (split on `/` or `\`) fails
+/// [`is_safe_filename`].
+pub fn safe_join(base: &std::path::Path, rel: &str) -> Option<std::path::PathBuf> {
+    if rel.contains('\0') {
+        return None;
+    }
+    let mut path = base.to_path_buf();
+    for part in rel.split(['/', '\\']).filter(|part| !part.is_empty()) {
+        if !is_safe_filename(part) {
+            return None;
+        }
+        path.push(part);
+    }
+    Some(path)
 }
 
 /// Files the official client does not sync either: they are left in place
@@ -202,12 +241,62 @@ mod tests {
 
     #[test]
     fn safe_filename_rejects_traversal_and_separators() {
-        for bad in ["", ".", "..", "a/b", "a\\b", "/etc/passwd", "foo\0bar"] {
+        for bad in [
+            "",
+            ".",
+            "..",
+            "a/b",
+            "a\\b",
+            "../../canary.txt",
+            "..\\canary.txt",
+            "/etc/passwd",
+            "C:canary.txt",
+            "c:foo",
+            "C:",
+            "foo\0bar",
+        ] {
             assert!(!is_safe_filename(bad), "expected unsafe: {bad:?}");
         }
         for ok in ["report.docx", ".gitignore", "Été 2026", "hello world.txt"] {
             assert!(is_safe_filename(ok), "expected safe: {ok:?}");
         }
+    }
+
+    #[test]
+    fn safe_relative_path_and_join_validate_every_segment() {
+        let base = std::path::Path::new("/sync/root");
+        for bad in [
+            "..",
+            ".",
+            "../../canary.txt",
+            "..\\canary.txt",
+            "docs/../secret.txt",
+            "docs/./secret.txt",
+            "docs\\..\\secret.txt",
+            "C:canary.txt",
+            "C:\\Windows\\System32",
+            "docs/C:canary.txt",
+            "docs/file\0.txt",
+            "\0",
+        ] {
+            assert!(!is_safe_relative_path(bad), "expected unsafe rel: {bad:?}");
+            assert_eq!(safe_join(base, bad), None, "expected None for rel: {bad:?}");
+        }
+
+        assert!(is_safe_relative_path(""));
+        assert_eq!(safe_join(base, ""), Some(base.to_path_buf()));
+        assert!(is_safe_relative_path("/"));
+        assert_eq!(safe_join(base, "/"), Some(base.to_path_buf()));
+        assert!(is_safe_relative_path("Documents/report.docx"));
+        assert_eq!(
+            safe_join(base, "Documents/report.docx"),
+            Some(base.join("Documents").join("report.docx"))
+        );
+        assert!(is_safe_relative_path("Documents\\Été 2026\\notes.txt"));
+        assert_eq!(
+            safe_join(base, "Documents\\Été 2026\\notes.txt"),
+            Some(base.join("Documents").join("Été 2026").join("notes.txt"))
+        );
     }
 
     #[test]

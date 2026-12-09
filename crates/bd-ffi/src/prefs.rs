@@ -4,7 +4,6 @@
 //! file manager extension, the command-line tool).
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::SystemTime;
 
@@ -43,22 +42,11 @@ impl Prefs {
     }
 
     pub fn save(&self, data_dir: &Path) -> std::io::Result<()> {
-        static SERIAL: AtomicU64 = AtomicU64::new(0);
         let path = file(data_dir);
         if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
+            bd_model::private_fs::create_private_dir_all(parent)?;
         }
-        let serial = SERIAL.fetch_add(1, Ordering::Relaxed);
-        let temp = path.with_extension(format!("json.tmp-{}-{serial}", std::process::id()));
-        if let Err(e) = std::fs::write(&temp, serde_json::to_vec_pretty(self).unwrap_or_default()) {
-            let _ = std::fs::remove_file(&temp);
-            return Err(e);
-        }
-        if let Err(e) = std::fs::rename(&temp, &path) {
-            let _ = std::fs::remove_file(&temp);
-            return Err(e);
-        }
-        Ok(())
+        bd_model::private_fs::write_private_atomic(&path, &serde_json::to_vec_pretty(self).unwrap_or_default())
     }
 
     pub fn excludes(&self, name: &str) -> bool {
@@ -230,5 +218,25 @@ mod tests {
         prefs.save(dir.path()).unwrap();
         assert_eq!(Prefs::load(dir.path()), prefs);
         assert!(prefs.excludes("a.TMP") && !prefs.excludes("a.txt"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn saved_prefs_file_and_dir_are_private() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let parent = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(parent.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        let data_dir = parent.path().join("BetterDrive");
+
+        Prefs::default().save(&data_dir).unwrap();
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(
+            mode(parent.path()),
+            0o755,
+            "parent dir above data_dir must not be modified"
+        );
+        assert_eq!(mode(&data_dir) & 0o077, 0);
+        assert_eq!(mode(&data_dir.join(PREFS_FILE)) & 0o077, 0);
     }
 }

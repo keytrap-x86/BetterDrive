@@ -153,10 +153,10 @@ pub struct LinuxHost {
 
 impl LinuxHost {
     pub fn new() -> Result<Arc<Self>, String> {
-        let data_dir = dirs::data_local_dir()
-            .ok_or_else(|| t!("error.no_data_dir").into_owned())?
-            .join("BetterDrive");
-        std::fs::create_dir_all(&data_dir).map_err(|e| e.to_string())?;
+        let base = dirs::data_local_dir().ok_or_else(|| t!("error.no_data_dir").into_owned())?;
+        std::fs::create_dir_all(&base).map_err(|e| e.to_string())?;
+        let data_dir = base.join("BetterDrive");
+        bd_model::private_fs::create_private_dir_all(&data_dir).map_err(|e| e.to_string())?;
         Self::serving(data_dir, true).map(Arc::new)
     }
 
@@ -346,20 +346,24 @@ impl Host for LinuxHost {
         )
     }
     fn available_disk_space(&self) -> Option<u64> {
-        // On Linux, FUSE stores downloaded file contents in `data_dir/contents`.
+        // On Linux, FUSE stores downloaded file contents in `data_dir/folder/contents`.
         crate::host::available_disk_space_at(&self.data_dir)
     }
     fn local_disk_usage(&self) -> Option<(u64, u64)> {
         let mut files = 0u64;
         let mut bytes = 0u64;
         let folder_state = self.data_dir.join("folder");
-        for subdir in ["contents", "aside"] {
-            let dir = folder_state.join(subdir);
-            if dir.is_dir() {
-                let (f, b) = crate::host::dir_disk_usage(&dir);
-                files += f;
-                bytes = bytes.saturating_add(b);
-            }
+        let contents = folder_state.join("contents");
+        if contents.is_dir() {
+            let (f, b) = contents_disk_usage(&contents);
+            files += f;
+            bytes = bytes.saturating_add(b);
+        }
+        let aside = folder_state.join("aside");
+        if aside.is_dir() {
+            let (f, b) = crate::host::dir_disk_usage(&aside);
+            files += f;
+            bytes = bytes.saturating_add(b);
         }
         Some((files, bytes))
     }
@@ -420,7 +424,7 @@ impl Host for LinuxHost {
         let restore_folder_config = || {
             match &prev_place {
                 Some(b) => {
-                    let _ = std::fs::write(self.data_dir.join("folder-place"), b);
+                    let _ = bd_model::private_fs::write_private_atomic(&self.data_dir.join("folder-place"), b);
                 }
                 None => {
                     let _ = std::fs::remove_file(self.data_dir.join("folder-place"));
@@ -428,7 +432,7 @@ impl Host for LinuxHost {
             }
             match &prev_name {
                 Some(b) => {
-                    let _ = std::fs::write(self.data_dir.join("folder-name"), b);
+                    let _ = bd_model::private_fs::write_private_atomic(&self.data_dir.join("folder-name"), b);
                 }
                 None => {
                     let _ = std::fs::remove_file(self.data_dir.join("folder-name"));
@@ -609,7 +613,7 @@ impl Host for LinuxHost {
             .ok_or_else(|| t!("error.no_data_dir").into_owned())?
             .join("unpacked");
         let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        bd_model::private_fs::create_private_dir_all(&dir).map_err(|e| e.to_string())?;
         let run = |command: &mut std::process::Command| match command.status() {
             Ok(status) if status.success() => Ok(()),
             Ok(status) => Err(format!("{command:?}: {status}")),
@@ -856,4 +860,114 @@ fn copy_unsynced_dir(
         }
     }
     copied
+}
+
+/// Counts files and allocated disk bytes in the FUSE `folder/contents` cache directory.
+/// Matches `bd_fuse::Cache::free`: skips extension sidecars (`.meta`, `.dirty`, etc.)
+/// and counts allocated blocks (`meta.blocks() * 512`) so sparse placeholders with
+/// zero allocated blocks do not inflate local disk usage.
+fn contents_disk_usage(dir: &std::path::Path) -> (u64, u64) {
+    use std::os::unix::fs::MetadataExt as _;
+
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return (0, 0);
+    };
+    let mut files = 0u64;
+    let mut bytes = 0u64;
+    for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if !ft.is_file() {
+            continue;
+        }
+        let path = entry.path();
+        if path.extension().is_some() {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        let blocks = meta.blocks();
+        if blocks > 0 {
+            files += 1;
+            bytes = bytes.saturating_add(blocks.saturating_mul(512));
+        }
+    }
+    (files, bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::MetadataExt as _;
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let n = SEQ.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!("bd-linux-{label}-{}-{n}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(&path).expect("create temp dir");
+            Self(path)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn local_disk_usage_handles_missing_folder_dir() {
+        let tmp = TempDir::new("missing-folder");
+        let host = LinuxHost::serving(tmp.0.clone(), false).expect("create LinuxHost");
+        assert_eq!(host.local_disk_usage(), Some((0, 0)));
+    }
+
+    #[test]
+    fn local_disk_usage_counts_allocated_cache_blocks_and_aside_ignoring_sidecars_and_sparse() {
+        let tmp = TempDir::new("cache-usage");
+        let contents = tmp.0.join("folder").join("contents");
+        let aside = tmp.0.join("folder").join("aside");
+        std::fs::create_dir_all(&contents).expect("create contents dir");
+        std::fs::create_dir_all(&aside).expect("create aside dir");
+
+        // Sparse placeholder with non-zero logical length but zero allocated blocks.
+        let sparse_path = contents.join("0001_sparse");
+        let sparse_file = std::fs::File::create(&sparse_path).expect("create sparse file");
+        sparse_file.set_len(1024 * 1024).expect("set sparse len");
+        drop(sparse_file);
+        assert_eq!(
+            std::fs::metadata(&sparse_path).expect("sparse metadata").blocks(),
+            0,
+            "sparse placeholder should have zero allocated blocks"
+        );
+
+        // Allocated cache file with written content.
+        let allocated_path = contents.join("0002_allocated");
+        let mut allocated_file = std::fs::File::create(&allocated_path).expect("create allocated file");
+        allocated_file
+            .write_all(&vec![0xAB; 8192])
+            .expect("write allocated file");
+        allocated_file.sync_data().expect("sync allocated file");
+        drop(allocated_file);
+        let allocated_blocks = std::fs::metadata(&allocated_path).expect("allocated metadata").blocks();
+        assert!(allocated_blocks > 0, "allocated file should consume disk blocks");
+
+        // Sidecars with non-zero data that must be ignored.
+        std::fs::write(contents.join("0002_allocated.meta"), vec![0x01; 4096]).expect("write .meta sidecar");
+        std::fs::write(contents.join("0002_allocated.dirty"), vec![0x02; 4096]).expect("write .dirty sidecar");
+
+        // Aside file counted via dir_disk_usage (logical byte size).
+        let aside_data = b"unsynced aside payload";
+        std::fs::write(aside.join("local.tmp"), aside_data).expect("write aside file");
+
+        let host = LinuxHost::serving(tmp.0.clone(), false).expect("create LinuxHost");
+        let expected_bytes = allocated_blocks * 512 + aside_data.len() as u64;
+        assert_eq!(host.local_disk_usage(), Some((2, expected_bytes)));
+    }
 }

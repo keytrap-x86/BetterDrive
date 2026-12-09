@@ -11,13 +11,17 @@ use gpui_kit::component::{
     h_flex, v_flex, Disableable as _, Icon, Sizable as _,
 };
 use gpui_kit::{
-    canvas, div, point, prelude::FluentBuilder as _, px, rgb, AnyElement, App, Div, ElementId, FocusHandle, FontWeight,
-    Hsla, InteractiveElement as _, IntoElement, ParentElement as _, PathBuilder, SharedString,
+    canvas, div, point, prelude::FluentBuilder as _, px, AnyElement, App, Div, ElementId, FocusHandle, FontWeight,
+    Hsla, InteractiveElement as _, IntoElement, ParentElement as _, PathBuilder, SharedString, Stateful,
     StatefulInteractiveElement as _, Styled as _, Window,
 };
 
 use crate::motion;
 use crate::theme::Tokens;
+
+/// Minimum interactive pointer target size in logical pixels per WCAG 2.2 SC 2.5.8
+/// (Target Size (Minimum), Level AA).
+pub const MIN_POINTER_TARGET_PX: f32 = 24.0;
 
 /// Extension adding disabled-aware pointer cursor ergonomics to `gpui-component` buttons.
 pub trait ButtonCursorExt: Sized {
@@ -128,14 +132,71 @@ pub fn btn_danger(id: impl Into<ElementId>) -> Button {
         .cursor_pointer()
 }
 
-/// Comfortable square icon-only trigger (30px default; override with `.size(...)` for compact slots).
-pub fn btn_icon(id: impl Into<ElementId>, icon: IconName) -> Button {
+/// Comfortable square icon-only trigger (30px default; use [`btn_icon_compact`] for compact 24px slots).
+/// Requires a localized `label` attached as a tooltip so every icon-only control has a visible label.
+pub fn btn_icon(id: impl Into<ElementId>, icon: IconName, label: impl Into<SharedString>) -> Button {
     Button::new(id)
         .ghost()
         .size(px(30.))
         .rounded(px(8.))
         .icon(Icon::new(icon))
+        .tooltip(label)
         .cursor_pointer()
+}
+
+/// Compact square icon-only trigger guaranteeing a minimum 24×24px WCAG 2.2 SC 2.5.8
+/// interactive hit area around a compact inner icon plate, with a required tooltip label.
+pub fn btn_icon_compact(id: impl Into<ElementId>, icon: IconName, label: impl Into<SharedString>) -> Button {
+    Button::new(id)
+        .ghost()
+        .xsmall()
+        .min_w(px(MIN_POINTER_TARGET_PX))
+        .min_h(px(MIN_POINTER_TARGET_PX))
+        .size(px(MIN_POINTER_TARGET_PX))
+        .rounded(px(6.))
+        .icon(Icon::new(icon))
+        .tooltip(label)
+        .cursor_pointer()
+}
+
+/// Compact interactive chip guaranteeing a minimum 24×24px WCAG 2.2 SC 2.5.8 hit target,
+/// with keyboard focus, Tab stop, Enter/Space activation, and focus-visible ring.
+#[allow(dead_code)]
+pub fn compact_chip<F>(
+    id: impl Into<ElementId>,
+    tokens: Tokens,
+    window: &mut Window,
+    cx: &mut App,
+    on_activate: F,
+) -> Stateful<Div>
+where
+    F: Fn(&mut Window, &mut App) + 'static,
+{
+    let el_id: ElementId = id.into();
+    let fh = focus_handle(el_id.clone(), window, cx);
+    let handler = std::rc::Rc::new(on_activate);
+    let key_handler = std::rc::Rc::clone(&handler);
+    h_flex()
+        .id(el_id)
+        .min_w(px(MIN_POINTER_TARGET_PX))
+        .min_h(px(MIN_POINTER_TARGET_PX))
+        .px_1p5()
+        .gap_1()
+        .items_center()
+        .justify_center()
+        .rounded(px(5.))
+        .border_1()
+        .border_color(gpui_kit::transparent_black())
+        .cursor_pointer()
+        .track_focus(&fh)
+        .tab_stop(true)
+        .focus_visible(|s| s.border_color(tokens.ring))
+        .on_click(move |_, window, cx| handler(window, cx))
+        .on_key_down(move |ev, window, cx| {
+            if matches!(ev.keystroke.key.as_str(), "enter" | "space") {
+                key_handler(window, cx);
+            }
+        })
 }
 
 /// Smooth animated toggle switch (160ms ease-out thumb glide + track color interpolation;
@@ -160,11 +221,7 @@ where
         window,
         cx,
     );
-    let off_track: Hsla = if tokens.dark {
-        rgb(0x36334F).into()
-    } else {
-        rgb(0xCFCBE0).into()
-    };
+    let off_track = tokens.switch_off;
     let on_track = tokens.primary;
     let track_bg = Hsla {
         h: off_track.h + (on_track.h - off_track.h) * progress,
@@ -178,12 +235,13 @@ where
     let key_cb = std::rc::Rc::clone(&cb);
     div()
         .id(el_id)
-        .relative()
+        .flex()
         .flex_none()
-        .w(px(38.))
-        .h(px(22.))
+        .items_center()
+        .justify_center()
+        .min_w(px(38.))
+        .min_h(px(MIN_POINTER_TARGET_PX))
         .rounded_full()
-        .bg(track_bg)
         .border_1()
         .border_color(gpui_kit::transparent_black())
         .track_focus(&fh)
@@ -201,13 +259,22 @@ where
         .when(disabled, |el| el.cursor_default())
         .child(
             div()
-                .absolute()
-                .top(px(1.))
-                .left(px(thumb_x - 1.0))
-                .size(px(18.))
+                .relative()
+                .flex_none()
+                .w(px(38.))
+                .h(px(22.))
                 .rounded_full()
-                .bg(gpui_kit::white())
-                .shadow_xs(),
+                .bg(track_bg)
+                .child(
+                    div()
+                        .absolute()
+                        .top(px(2.))
+                        .left(px(thumb_x))
+                        .size(px(18.))
+                        .rounded_full()
+                        .bg(gpui_kit::white())
+                        .shadow_xs(),
+                ),
         )
 }
 
@@ -276,6 +343,7 @@ where
     )
     .size_full();
 
+    let has_label = label.is_some();
     let fh = focus_handle(el_id.clone(), window, cx);
     let cb = std::rc::Rc::new(on_toggle);
     let key_cb = std::rc::Rc::clone(&cb);
@@ -283,9 +351,16 @@ where
         .id(el_id)
         .gap_2()
         .items_center()
-        .min_w_0()
+        .min_w(px(MIN_POINTER_TARGET_PX))
+        .min_h(px(MIN_POINTER_TARGET_PX))
+        .when(!has_label, |el| el.justify_center())
+        .rounded(px(6.))
+        .p(px(2.))
+        .border_1()
+        .border_color(gpui_kit::transparent_black())
         .track_focus(&fh)
         .tab_stop(!disabled)
+        .focus_visible(|s| s.border_color(tokens.ring))
         .when(disabled, |el| el.opacity(0.55).cursor_default())
         .when(!disabled, |el| {
             el.cursor_pointer()
@@ -490,8 +565,181 @@ where
         .child(label)
 }
 
+/// Interactive accordion / disclosure header with leading icon, truncated title and summary,
+/// chevron indicator, visible focus ring without layout shift, and Enter/Space keyboard toggle.
+#[allow(clippy::too_many_arguments)]
+pub fn disclosure_header<F>(
+    id: impl Into<ElementId>,
+    icon: IconName,
+    title: SharedString,
+    summary: SharedString,
+    open: bool,
+    round_top: bool,
+    tokens: Tokens,
+    window: &mut Window,
+    cx: &mut App,
+    on_toggle: F,
+) -> impl IntoElement
+where
+    F: Fn(&mut Window, &mut App) + 'static,
+{
+    let el_id: ElementId = id.into();
+    let fh = focus_handle(el_id.clone(), window, cx);
+    let handler = std::rc::Rc::new(on_toggle);
+    let key_handler = std::rc::Rc::clone(&handler);
+    h_flex()
+        .id(el_id)
+        .px_4()
+        .py_3()
+        .gap_3()
+        .items_center()
+        .cursor_pointer()
+        .when(round_top, |el| el.rounded_t(px(11.)))
+        .when(!open, |el| el.rounded_b(px(11.)))
+        .border_1()
+        .border_color(gpui_kit::transparent_black())
+        .track_focus(&fh)
+        .tab_stop(true)
+        .hover(|s| s.bg(tokens.row_hover))
+        .focus_visible(|s| s.border_color(tokens.ring))
+        .child(Icon::new(icon).small().flex_none().text_color(tokens.icon))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .text_sm()
+                .font_weight(FontWeight::MEDIUM)
+                .truncate()
+                .child(title),
+        )
+        .child(
+            div()
+                .max_w(px(260.))
+                .text_xs()
+                .text_color(tokens.muted)
+                .truncate()
+                .child(summary),
+        )
+        .child(
+            Icon::new(if open {
+                IconName::ChevronDown
+            } else {
+                IconName::ChevronRight
+            })
+            .xsmall()
+            .flex_none()
+            .text_color(tokens.muted),
+        )
+        .on_click(move |_, window, cx| handler(window, cx))
+        .on_key_down(move |ev, window, cx| {
+            if matches!(ev.keystroke.key.as_str(), "enter" | "space") {
+                key_handler(window, cx);
+            }
+        })
+}
+
+/// Interactive sidebar telemetry legend chip with a 5.5px colored dot, monospace value,
+/// visible focus ring without layout shift, and Enter/Space keyboard toggle.
+#[allow(clippy::too_many_arguments)]
+pub fn telemetry_chip<F>(
+    id: impl Into<ElementId>,
+    color: Hsla,
+    label: impl Into<SharedString>,
+    selected: bool,
+    dimmed: bool,
+    tokens: Tokens,
+    window: &mut Window,
+    cx: &mut App,
+    on_toggle: F,
+) -> impl IntoElement
+where
+    F: Fn(&mut Window, &mut App) + 'static,
+{
+    let el_id: ElementId = id.into();
+    let fh = focus_handle(el_id.clone(), window, cx);
+    let handler = std::rc::Rc::new(on_toggle);
+    let key_handler = std::rc::Rc::clone(&handler);
+    h_flex()
+        .id(el_id)
+        .min_w(px(MIN_POINTER_TARGET_PX))
+        .min_h(px(MIN_POINTER_TARGET_PX))
+        .px_1p5()
+        .py_0p5()
+        .gap_1()
+        .items_center()
+        .justify_center()
+        .rounded(px(5.))
+        .border_1()
+        .border_color(gpui_kit::transparent_black())
+        .cursor_pointer()
+        .track_focus(&fh)
+        .tab_stop(true)
+        .when(selected, |el| el.bg(color.opacity(0.14)))
+        .hover(|s| s.bg(tokens.row_hover))
+        .focus_visible(|s| s.border_color(tokens.ring))
+        .opacity(if dimmed { 0.45 } else { 1.0 })
+        .child(div().size(px(5.5)).flex_none().rounded_full().bg(color))
+        .child(
+            div()
+                .text_size(px(10.5))
+                .font_family(Tokens::mono_font())
+                .text_color(if selected { tokens.fg } else { tokens.muted })
+                .whitespace_nowrap()
+                .child(label.into()),
+        )
+        .on_click(move |_, window, cx| handler(window, cx))
+        .on_key_down(move |ev, window, cx| {
+            if matches!(ev.keystroke.key.as_str(), "enter" | "space") {
+                key_handler(window, cx);
+            }
+        })
+}
+
+/// Semantic tone pairing an accent fill with WCAG AA-compliant ink and badge colors.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SemanticTone {
+    Info,
+    Success,
+    Warning,
+    Danger,
+}
+
+impl SemanticTone {
+    /// Accent color for leading dots, borders, and 14% tint backgrounds.
+    pub fn accent(self, tokens: Tokens) -> Hsla {
+        match self {
+            Self::Info => tokens.primary,
+            Self::Success => tokens.success,
+            Self::Warning => tokens.warning,
+            Self::Danger => tokens.danger,
+        }
+    }
+
+    /// High-contrast foreground ink for text rendered over a 14% accent tint.
+    pub fn ink(self, tokens: Tokens) -> Hsla {
+        match self {
+            Self::Info => tokens.active_text,
+            Self::Success => tokens.success_text,
+            Self::Warning => tokens.warning_text,
+            Self::Danger => tokens.danger_text,
+        }
+    }
+
+    /// Solid badge `(background, foreground)` pair meeting WCAG AA >= 4.5:1.
+    pub fn badge_colors(self, tokens: Tokens) -> (Hsla, Hsla) {
+        let on_accent = if tokens.dark { tokens.canvas } else { gpui_kit::white() };
+        match self {
+            Self::Info => (tokens.primary, on_accent),
+            Self::Success => (tokens.success, on_accent),
+            Self::Warning => (tokens.badge_warning, tokens.on_warning),
+            Self::Danger => (tokens.badge_danger, tokens.on_danger),
+        }
+    }
+}
+
 /// Compact status pill with a leading dot (e.g. Live / Paused badge in Logs).
-pub fn status_pill(dot_color: Hsla, label: SharedString) -> Div {
+pub fn status_pill(tone: SemanticTone, label: SharedString, tokens: Tokens) -> Div {
+    let dot_color = tone.accent(tokens);
     h_flex()
         .h(px(28.))
         .gap_1p5()
@@ -504,9 +752,49 @@ pub fn status_pill(dot_color: Hsla, label: SharedString) -> Div {
             div()
                 .text_xs()
                 .font_weight(FontWeight::MEDIUM)
-                .text_color(dot_color)
+                .text_color(tone.ink(tokens))
                 .child(label),
         )
+}
+
+/// Solid numeric count badge (e.g. sidebar refusal or error counts), clamped at `99+`.
+pub fn count_badge(count: usize, tone: SemanticTone, tokens: Tokens) -> Div {
+    let label = if count > 99 {
+        SharedString::from("99+")
+    } else {
+        SharedString::from(count.to_string())
+    };
+    let (bg, fg) = tone.badge_colors(tokens);
+    div()
+        .min_w(px(18.))
+        .h(px(18.))
+        .px_1p5()
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .rounded_full()
+        .bg(bg)
+        .text_size(px(11.))
+        .line_height(px(11.))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(fg)
+        .child(label)
+}
+
+/// Monospace severity tag rendered on a 14% semantic tint (e.g. `INFO`, `WARN`, `ERR` in Logs).
+pub fn severity_tag(label: impl Into<SharedString>, tone: SemanticTone, tokens: Tokens) -> Div {
+    div()
+        .px_1p5()
+        .py_0p5()
+        .rounded(px(4.))
+        .bg(tone.accent(tokens).opacity(0.14))
+        .text_xs()
+        .font_family(Tokens::mono_font())
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(tone.ink(tokens))
+        .flex_none()
+        .child(label.into())
 }
 
 /// Elevated surface container for grouped rows, lists, or summaries.
@@ -686,4 +974,19 @@ pub fn empty_state(icon: IconName, title: SharedString, subtitle: SharedString, 
                         .child(div().text_xs().text_color(tokens.muted).child(subtitle)),
                 ),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::MIN_POINTER_TARGET_PX;
+
+    #[test]
+    fn min_pointer_target_meets_wcag_aa() {
+        const {
+            assert!(
+                MIN_POINTER_TARGET_PX >= 24.0,
+                "WCAG 2.2 SC 2.5.8 requires interactive pointer targets of at least 24×24px"
+            );
+        }
+    }
 }
