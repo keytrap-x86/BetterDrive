@@ -536,31 +536,39 @@ impl Store {
         )?)
     }
 
-    /// File/folder counts and total remote bytes, excluding any subtrees rooted
-    /// at `hidden_folders`.
-    pub fn visible_counts(&self, drive_id: i64, hidden_folders: &[String]) -> Result<DriveCounts> {
-        if hidden_folders.is_empty() {
-            return self.counts(drive_id);
-        }
-        let placeholders: String = (0..hidden_folders.len())
+    fn visible_counts_sql(hidden_count: usize) -> String {
+        let placeholders: String = (0..hidden_count)
             .map(|i| format!("?{}", i + 2))
             .collect::<Vec<_>>()
             .join(", ");
-        let sql = format!(
+        // `CROSS JOIN` forces SQLite to drive from `hidden_tree` into
+        // `items_parent_live (drive_id, remote_parent_id)` (O(N) instead of
+        // an O(N^2) full-drive scan per level). Keep `UNION` (not `UNION ALL`)
+        // to deduplicate overlapping hidden roots and guard against cycles.
+        format!(
             "WITH RECURSIVE hidden_tree(remote_id) AS (
                 SELECT remote_id FROM items
                 WHERE drive_id = ?1 AND remote_deleted = 0 AND remote_id IN ({placeholders})
                 UNION
-                SELECT i.remote_id FROM items i
-                JOIN hidden_tree h ON i.remote_parent_id = h.remote_id
-                WHERE i.drive_id = ?1 AND i.remote_deleted = 0
+                SELECT i.remote_id
+                FROM hidden_tree h CROSS JOIN items i
+                WHERE i.drive_id = ?1 AND i.remote_parent_id = h.remote_id AND i.remote_deleted = 0
             )
             SELECT COALESCE(SUM(is_folder = 0), 0), COALESCE(SUM(is_folder = 1), 0),
                    COALESCE(SUM(CASE WHEN is_folder = 0 THEN remote_size END), 0), COALESCE(SUM(dirty), 0)
             FROM items
             WHERE drive_id = ?1 AND remote_deleted = 0
               AND remote_id NOT IN (SELECT remote_id FROM hidden_tree)"
-        );
+        )
+    }
+
+    /// File/folder counts and total remote bytes, excluding any subtrees rooted
+    /// at `hidden_folders`.
+    pub fn visible_counts(&self, drive_id: i64, hidden_folders: &[String]) -> Result<DriveCounts> {
+        if hidden_folders.is_empty() {
+            return self.counts(drive_id);
+        }
+        let sql = Self::visible_counts_sql(hidden_folders.len());
         let mut bound: Vec<rusqlite::types::Value> = Vec::with_capacity(1 + hidden_folders.len());
         bound.push(drive_id.into());
         for id in hidden_folders {
@@ -861,6 +869,189 @@ mod tests {
         let visible = s.visible_counts(d, &["vid".to_owned()]).unwrap();
         assert_eq!(visible.files, 1);
         assert_eq!(visible.bytes, 1_000);
+    }
+
+    #[test]
+    fn visible_counts_cte_uses_items_parent_live_index() {
+        let s = Store::open_in_memory().unwrap();
+        let d = drive(&s);
+        let explain_sql = format!("EXPLAIN QUERY PLAN {}", Store::visible_counts_sql(1));
+        let mut stmt = s.conn.prepare(&explain_sql).unwrap();
+        let details: Vec<String> = stmt
+            .query_map(params![d, "vid"], |r| r.get::<_, String>(3))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+
+        let scan_h = details.iter().position(|line| line.contains("SCAN h"));
+        let search_items = details.iter().position(|line| {
+            line.contains("items_parent_live") && line.contains("(drive_id=? AND remote_parent_id=?)")
+        });
+
+        assert!(
+            scan_h.is_some() && search_items.is_some() && scan_h < search_items,
+            "expected recursive step to SCAN h before searching items_parent_live on \
+             (drive_id=? AND remote_parent_id=?), got plan:\n{}",
+            details.join("\n")
+        );
+    }
+
+    #[test]
+    fn visible_counts_edge_cases() {
+        let mut s = Store::open_in_memory().unwrap();
+        let d = drive(&s);
+        let sized = |id: &str, parent: Option<&str>, name: &str, size: u64| {
+            RemoteChange::Upsert(RemoteItem {
+                id: id.into(),
+                parent_id: parent.map(str::to_owned),
+                name: name.into(),
+                is_folder: false,
+                size,
+                etag: None,
+                ctag: None,
+                quick_xor_hash: None,
+                modified: None,
+                package: false,
+                shared: false,
+                checked_out_by: None,
+            })
+        };
+        s.apply_delta_page(
+            d,
+            &[
+                item("root", None, "root", true),
+                item("docs", Some("root"), "Documents", true),
+                sized("f1", Some("docs"), "report.pdf", 1_000),
+                item("vid", Some("root"), "Videos", true),
+                item("vid_sub", Some("vid"), "Raw", true),
+                sized("f2", Some("vid"), "clip.mp4", 50_000),
+                sized("f3", Some("vid_sub"), "raw.mov", 200_000),
+                sized("f_del", Some("vid_sub"), "deleted.mov", 9_999),
+                item("music", Some("root"), "Music", true),
+                sized("f4", Some("music"), "song.mp3", 7_000),
+                item("del_root", Some("root"), "Old", true),
+                sized("f_del2", Some("del_root"), "old.txt", 3_000),
+            ],
+            None,
+            Some("d1"),
+        )
+        .unwrap();
+
+        // Delete a file inside a hidden subtree and delete an entire folder.
+        s.apply_delta_page(
+            d,
+            &[
+                RemoteChange::Deleted { id: "f_del".into() },
+                RemoteChange::Deleted { id: "del_root".into() },
+            ],
+            None,
+            Some("d2"),
+        )
+        .unwrap();
+
+        // Full live counts: root, docs, vid, vid_sub, music (5 folders); f1, f2, f3, f4 (4 files).
+        let all = s.visible_counts(d, &[]).unwrap();
+        assert_eq!(all.files, 4);
+        assert_eq!(all.folders, 5);
+        assert_eq!(all.bytes, 258_000);
+
+        // Multiple hidden roots: hiding both `vid` and `music` leaves only `root`, `docs`, `f1`.
+        let multi = s.visible_counts(d, &["vid".to_owned(), "music".to_owned()]).unwrap();
+        assert_eq!(multi.files, 1);
+        assert_eq!(multi.folders, 2);
+        assert_eq!(multi.bytes, 1_000);
+
+        // Nested hidden folders (and duplicate IDs) are deduplicated by `UNION`.
+        let nested = s
+            .visible_counts(d, &["vid".to_owned(), "vid_sub".to_owned(), "vid".to_owned()])
+            .unwrap();
+        assert_eq!(nested.files, 2);
+        assert_eq!(nested.folders, 3);
+        assert_eq!(nested.bytes, 8_000);
+
+        // Nonexistent or already-deleted hidden folder IDs return full live counts.
+        let missing = s.visible_counts(d, &["nonexistent".to_owned()]).unwrap();
+        assert_eq!(missing.files, all.files);
+        assert_eq!(missing.folders, all.folders);
+        assert_eq!(missing.bytes, all.bytes);
+
+        let deleted_root = s.visible_counts(d, &["del_root".to_owned()]).unwrap();
+        assert_eq!(deleted_root.files, all.files);
+        assert_eq!(deleted_root.folders, all.folders);
+        assert_eq!(deleted_root.bytes, all.bytes);
+
+        // Mixing nonexistent IDs with a real hidden folder still excludes the real folder.
+        let mixed = s
+            .visible_counts(d, &["nonexistent".to_owned(), "music".to_owned()])
+            .unwrap();
+        assert_eq!(mixed.files, 3);
+        assert_eq!(mixed.folders, 4);
+        assert_eq!(mixed.bytes, 251_000);
+    }
+
+    #[test]
+    fn visible_counts_large_drive_scales_linearly() {
+        let mut s = Store::open_in_memory().unwrap();
+        let d = drive(&s);
+        let sized = |id: String, parent: &str, size: u64| {
+            RemoteChange::Upsert(RemoteItem {
+                id: id.clone(),
+                parent_id: Some(parent.to_owned()),
+                name: format!("{id}.bin"),
+                is_folder: false,
+                size,
+                etag: None,
+                ctag: None,
+                quick_xor_hash: None,
+                modified: None,
+                package: false,
+                shared: false,
+                checked_out_by: None,
+            })
+        };
+
+        // Build 10,000 live items: 2,000 inside `hidden_root` (20 folders + 1,980 files)
+        // and 8,000 visible (root + 80 folders + 7,919 files).
+        let mut page = Vec::with_capacity(10_000);
+        page.push(item("root", None, "root", true));
+        page.push(item("hidden_root", Some("root"), "Hidden", true));
+        for i in 0..19 {
+            let parent = if i == 0 {
+                "hidden_root".to_owned()
+            } else {
+                format!("hdir_{}", i - 1)
+            };
+            page.push(item(&format!("hdir_{i}"), Some(&parent), &format!("HDir{i}"), true));
+        }
+        for i in 0..1_980 {
+            let parent = if i % 20 == 0 {
+                "hidden_root".to_owned()
+            } else {
+                format!("hdir_{}", (i % 20) - 1)
+            };
+            page.push(sized(format!("hf_{i}"), &parent, 500));
+        }
+        for i in 0..80 {
+            page.push(item(&format!("vdir_{i}"), Some("root"), &format!("VDir{i}"), true));
+        }
+        for i in 0..7_919 {
+            let parent = format!("vdir_{}", i % 80);
+            page.push(sized(format!("vf_{i}"), &parent, 100));
+        }
+        assert_eq!(page.len(), 10_000);
+        s.apply_delta_page(d, &page, None, Some("d1")).unwrap();
+
+        let start = std::time::Instant::now();
+        let visible = s.visible_counts(d, &["hidden_root".to_owned()]).unwrap();
+        let elapsed = start.elapsed();
+
+        assert_eq!(visible.files, 7_919);
+        assert_eq!(visible.folders, 81);
+        assert_eq!(visible.bytes, 791_900);
+        assert!(
+            elapsed < std::time::Duration::from_millis(500),
+            "expected linear-time visible_counts on 10,000 items (2,000 hidden), took {elapsed:?}"
+        );
     }
 
     #[test]
