@@ -813,7 +813,7 @@ fn copy_unsynced_from_backup(backup_root: &std::path::Path, dst_root: &std::path
         return 0;
     };
     let prefs = bd_ffi::prefs::sync(data_dir);
-    copy_unsynced_dir(backup_root, dst_root, &bridge, &prefs, Some(&root_id), 0)
+    copy_unsynced_dir(backup_root, dst_root, &bridge, &prefs, Some(&root_id), "", 0)
 }
 
 fn copy_unsynced_dir(
@@ -822,6 +822,7 @@ fn copy_unsynced_dir(
     bridge: &bd_ffi::Bridge,
     prefs: &bd_ffi::prefs::Prefs,
     remote_dir_id: Option<&str>,
+    rel_prefix: &str,
     depth: usize,
 ) -> u64 {
     if depth > 64 {
@@ -838,9 +839,15 @@ fn copy_unsynced_dir(
         }
         let name = entry.file_name();
         let name_str = name.to_string_lossy();
+        let rel_path = if rel_prefix.is_empty() {
+            name_str.to_string()
+        } else {
+            format!("{rel_prefix}/{name_str}")
+        };
         if bd_ffi::write::stays_local(&name_str)
             || bd_fuse::is_scratch(&name_str)
             || prefs.excludes(&name_str)
+            || prefs.excludes_path(&rel_path)
         {
             continue;
         }
@@ -858,7 +865,15 @@ fn copy_unsynced_dir(
                 .filter(|v| v.get("folder").and_then(serde_json::Value::as_bool) == Some(true))
                 .and_then(|v| v.get("id").and_then(serde_json::Value::as_str))
                 .map(str::to_owned);
-            copied += copy_unsynced_dir(&src_path, &dst_path, bridge, prefs, child_id.as_deref(), depth + 1);
+            copied += copy_unsynced_dir(
+                &src_path,
+                &dst_path,
+                bridge,
+                prefs,
+                child_id.as_deref(),
+                &rel_path,
+                depth + 1,
+            );
             continue;
         }
         if !ft.is_file() {
@@ -1007,5 +1022,69 @@ mod tests {
         let host = LinuxHost::serving(tmp.0.clone(), false).expect("create LinuxHost");
         let expected_bytes = allocated_blocks * 512 + aside_data.len() as u64;
         assert_eq!(host.local_disk_usage(), Some((2, expected_bytes)));
+    }
+
+    #[test]
+    fn copy_unsynced_from_backup_skips_path_excluded_directories() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path().join("data");
+        let backup = tmp.path().join("backup");
+        let dst = tmp.path().join("dst");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::create_dir_all(&dst).unwrap();
+
+        // Populate a minimal state.db with a drive root so copy_unsynced_from_backup runs.
+        {
+            let mut store = bd_store::Store::open(&data_dir.join("state.db")).unwrap();
+            let account_id = store
+                .upsert_account(bd_model::AccountKind::Personal, None, "linux@example.com")
+                .unwrap();
+            let drive_id = store.upsert_drive(account_id, "drive-1").unwrap();
+            store
+                .apply_delta_page(
+                    drive_id,
+                    &[bd_model::RemoteChange::Upsert(bd_model::RemoteItem {
+                        id: "root".into(),
+                        parent_id: None,
+                        name: "root".into(),
+                        is_folder: true,
+                        size: 0,
+                        etag: None,
+                        ctag: None,
+                        quick_xor_hash: None,
+                        modified: None,
+                        package: false,
+                        shared: false,
+                        checked_out_by: None,
+                    })],
+                    None,
+                    None,
+                )
+                .unwrap();
+        }
+
+        // Save relative-path exclusions into prefs.json.
+        let prefs = bd_ffi::prefs::Prefs {
+            exclude_paths: vec!["node_modules".into(), "Projects/Build".into()],
+            ..Default::default()
+        };
+        bd_ffi::prefs::store(&data_dir, prefs).unwrap();
+
+        // Create local-only files in both excluded and non-excluded folders.
+        std::fs::create_dir_all(backup.join("app/node_modules/pkg")).unwrap();
+        std::fs::write(backup.join("app/node_modules/pkg/index.js"), "ignored").unwrap();
+        std::fs::create_dir_all(backup.join("Projects/Build/obj")).unwrap();
+        std::fs::write(backup.join("Projects/Build/obj/main.o"), "ignored").unwrap();
+        std::fs::create_dir_all(backup.join("Projects/src")).unwrap();
+        std::fs::write(backup.join("Projects/src/main.rs"), "fn main() {}").unwrap();
+
+        let copied = copy_unsynced_from_backup(&backup, &dst, &data_dir);
+        assert_eq!(copied, 1);
+        assert!(dst.join("Projects/src/main.rs").is_file());
+        assert!(!dst.join("app/node_modules/pkg/index.js").exists());
+        assert!(!dst.join("Projects/Build/obj/main.o").exists());
+
+        // Reset global prefs so other tests are unaffected.
+        bd_ffi::prefs::store(&data_dir, bd_ffi::prefs::Prefs::default()).unwrap();
     }
 }

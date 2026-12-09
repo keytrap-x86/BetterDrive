@@ -599,6 +599,13 @@ impl Bridge {
                     .filter_map(|p| prefs::normalize_pattern(p))
                     .filter(|p| seen_patterns.insert(p.to_lowercase()))
                     .collect();
+                let mut seen_paths = std::collections::HashSet::new();
+                wanted.exclude_paths = wanted
+                    .exclude_paths
+                    .iter()
+                    .filter_map(|p| prefs::normalize_path_pattern(p))
+                    .filter(|p| seen_paths.insert(p.to_lowercase()))
+                    .collect();
                 let before = prefs::sync(&self.data_dir);
                 let after = prefs::store(&self.data_dir, wanted).map_err(internal)?;
                 // Folders shown or left out since: the system must list them again.

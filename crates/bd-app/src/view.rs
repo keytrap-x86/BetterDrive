@@ -1640,6 +1640,7 @@ impl MainView {
         let busy = state.busy;
         let signed_in = state.signed_in;
         let found = state.onedrive.clone();
+        let selected_drive = state.selected_migration_drive();
         let takeover_drive = state.matching_takeover_drive();
         let choices = state.setup;
         let place = state.folder_place.clone();
@@ -1720,15 +1721,27 @@ impl MainView {
                     .len()
             })
             .unwrap_or(0);
-        let importable = found
-            .as_ref()
-            .filter(|_| !secondary)
-            .filter(|f| {
-                f.download_limit_kbps > 0
-                    || f.upload_limit_kbps > 0
-                    || !f.exclude.is_empty()
-                    || hidden_import_count > 0
-            });
+        let importable_profile = selected_drive.as_ref().filter(|d| {
+            !secondary
+                && d.confdir.is_some()
+                && (d.rate_limit > 0
+                    || !d.skip_file.is_empty()
+                    || !d.skip_dir.is_empty()
+                    || d.sync_list.is_some())
+        });
+        let importable = if importable_profile.is_some() {
+            found.as_ref().filter(|_| !secondary)
+        } else {
+            found
+                .as_ref()
+                .filter(|_| !secondary)
+                .filter(|f| {
+                    f.download_limit_kbps > 0
+                        || f.upload_limit_kbps > 0
+                        || !f.exclude.is_empty()
+                        || hidden_import_count > 0
+                })
+        };
         let can_migrate_setup = !using_takeover
             && supports_profile_migration
             && !secondary
@@ -3057,14 +3070,29 @@ impl MainView {
 
                 if let Some(found) = importable {
                     let mut parts = Vec::new();
-                    if found.download_limit_kbps > 0 {
-                        parts.push(t!("setup.import_download", limit = found.download_limit_kbps).into_owned());
-                    }
-                    if found.upload_limit_kbps > 0 {
-                        parts.push(t!("setup.import_upload", limit = found.upload_limit_kbps).into_owned());
-                    }
-                    if !found.exclude.is_empty() {
-                        parts.push(t!("setup.import_exclude", count = found.exclude.len()).into_owned());
+                    if let Some(profile) = importable_profile {
+                        let kbps = profile.rate_limit.saturating_add(1023) / 1024;
+                        if kbps > 0 {
+                            parts.push(t!("setup.import_download", limit = kbps).into_owned());
+                            parts.push(t!("setup.import_upload", limit = kbps).into_owned());
+                        }
+                        let excl_count = profile.skip_file.len() + profile.skip_dir.len();
+                        if excl_count > 0 {
+                            parts.push(t!("setup.import_exclude", count = excl_count).into_owned());
+                        }
+                        if profile.sync_list.is_some() {
+                            parts.push(t!("setup.import_sync_list").into_owned());
+                        }
+                    } else {
+                        if found.download_limit_kbps > 0 {
+                            parts.push(t!("setup.import_download", limit = found.download_limit_kbps).into_owned());
+                        }
+                        if found.upload_limit_kbps > 0 {
+                            parts.push(t!("setup.import_upload", limit = found.upload_limit_kbps).into_owned());
+                        }
+                        if !found.exclude.is_empty() {
+                            parts.push(t!("setup.import_exclude", count = found.exclude.len()).into_owned());
+                        }
                     }
                     if hidden_import_count > 0 {
                         parts.push(t!("setup.import_hidden", count = hidden_import_count).into_owned());

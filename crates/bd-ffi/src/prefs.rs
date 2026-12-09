@@ -19,6 +19,10 @@ pub struct Prefs {
     /// Names never sent to OneDrive: `*.tmp`, `.lnk` (an extension), `Thumbs.db`.
     /// What is already on OneDrive is still shown.
     pub exclude: Vec<String>,
+    /// Relative paths or bare directory names never sent to OneDrive:
+    /// `node_modules`, `Projects/Build`, `work/*/cache`.
+    #[serde(default)]
+    pub exclude_paths: Vec<String>,
     /// Kilobytes per second; 0 means no limit.
     pub download_limit_kbps: u64,
     pub upload_limit_kbps: u64,
@@ -53,9 +57,86 @@ impl Prefs {
         self.exclude.iter().any(|pattern| matches(pattern, name))
     }
 
+    /// Returns `true` if `rel_path` (using `/` or `\`) matches either a basename
+    /// rule in `exclude` or a relative-path / directory-name rule in `exclude_paths`.
+    pub fn excludes_path(&self, rel_path: &str) -> bool {
+        let segments: Vec<&str> = rel_path
+            .split(['/', '\\'])
+            .filter(|s| !s.is_empty())
+            .collect();
+        let Some(&basename) = segments.last() else {
+            return false;
+        };
+        if self.excludes(basename) {
+            return true;
+        }
+        self.exclude_paths
+            .iter()
+            .any(|pattern| matches_path_segments(pattern, &segments))
+    }
+
     pub fn hides(&self, id: &str) -> bool {
         self.hidden_folders.iter().any(|hidden| hidden == id)
     }
+}
+
+/// Normalizes a relative-path or bare directory name exclusion pattern (such as
+/// Linux `onedrive` `skip_dir` entries like `node_modules` or `/Projects/Build/`).
+/// Preserves bare directory names without turning them into `*.<name>`.
+pub fn normalize_path_pattern(typed: &str) -> Option<String> {
+    let normalized = typed.trim().replace('\\', "/");
+    let segments: Vec<&str> = normalized.split('/').filter(|s| !s.is_empty()).collect();
+    if segments.is_empty() {
+        return None;
+    }
+    if segments.iter().any(|&s| s == "." || s == "..") {
+        return None;
+    }
+    let joined = segments.join("/");
+    // Reject patterns that match every path (e.g. `*`, `**`, `*.*`, `*/*`).
+    joined
+        .chars()
+        .any(|c| !matches!(c, '*' | '?' | '/' | '.'))
+        .then_some(joined)
+}
+
+/// Matches a normalized `exclude_paths` pattern against relative path segments (case-insensitive).
+/// - A single-segment pattern (e.g. `node_modules`, `.git`, `build*`) matches any segment in the path.
+/// - A multi-segment pattern (e.g. `Projects/Build`, `work/*/cache`) matches the path or any directory
+///   prefix of the path anchored at the drive root (and supports `**` to match zero or more segments).
+fn matches_path_segments(pattern: &str, path_segments: &[&str]) -> bool {
+    let pat_segments: Vec<&str> = pattern
+        .split(['/', '\\'])
+        .filter(|s| !s.is_empty())
+        .collect();
+    if pat_segments.is_empty() || path_segments.is_empty() {
+        return false;
+    }
+    if pat_segments.len() == 1 {
+        let pat = pat_segments[0];
+        if pat == "**" {
+            return false;
+        }
+        return path_segments.iter().any(|seg| matches(pat, seg));
+    }
+    matches_segments_prefix(&pat_segments, path_segments)
+}
+
+fn matches_segments_prefix(pat: &[&str], path: &[&str]) -> bool {
+    if pat.is_empty() {
+        // Pattern matched a directory prefix (or the entire path).
+        return true;
+    }
+    if pat[0] == "**" {
+        if matches_segments_prefix(&pat[1..], path) {
+            return true;
+        }
+        return !path.is_empty() && matches_segments_prefix(pat, &path[1..]);
+    }
+    if path.is_empty() {
+        return false;
+    }
+    matches(pat[0], path[0]) && matches_segments_prefix(&pat[1..], &path[1..])
 }
 
 /// Cleans what the person typed: `lnk` and `.lnk` mean `*.lnk`. `None` when
@@ -234,5 +315,64 @@ mod tests {
         assert_eq!(mode(parent.path()), 0o755, "parent dir above data_dir must not be modified");
         assert_eq!(mode(&data_dir) & 0o077, 0);
         assert_eq!(mode(&data_dir.join(PREFS_FILE)) & 0o077, 0);
+    }
+
+    #[test]
+    fn path_patterns_normalize_and_preserve_bare_directory_names() {
+        assert_eq!(normalize_path_pattern("node_modules"), Some("node_modules".into()));
+        assert_eq!(normalize_path_pattern(" .git/ "), Some(".git".into()));
+        assert_eq!(normalize_path_pattern("/Projects/Build/"), Some("Projects/Build".into()));
+        assert_eq!(normalize_path_pattern(r"\Work\\Temp\Cache\"), Some("Work/Temp/Cache".into()));
+        assert_eq!(normalize_path_pattern("work/*/cache"), Some("work/*/cache".into()));
+        assert_eq!(normalize_path_pattern("*"), None);
+        assert_eq!(normalize_path_pattern("**"), None);
+        assert_eq!(normalize_path_pattern("*.*"), None);
+        assert_eq!(normalize_path_pattern("*/*"), None);
+        assert_eq!(normalize_path_pattern("../secret"), None);
+        assert_eq!(normalize_path_pattern("./dir"), None);
+        assert_eq!(normalize_path_pattern(""), None);
+    }
+
+    #[test]
+    fn relative_path_exclusions_match_case_insensitively() {
+        let prefs = Prefs {
+            exclude: vec!["*.tmp".into()],
+            exclude_paths: vec![
+                "node_modules".into(),
+                "Projects/Build".into(),
+                "work/*/cache".into(),
+                "**/target".into(),
+            ],
+            ..Prefs::default()
+        };
+        // Bare directory name matches at root or any nested depth, case-insensitively.
+        assert!(prefs.excludes_path("node_modules"));
+        assert!(prefs.excludes_path("app/NODE_MODULES/pkg/index.js"));
+        assert!(!prefs.excludes_path("app/my_node_modules/index.js"));
+
+        // Relative path matches exact dir and nested files, case-insensitively, anchored at root.
+        assert!(prefs.excludes_path("Projects/Build"));
+        assert!(prefs.excludes_path("projects/build/out.o"));
+        assert!(prefs.excludes_path("PROJECTS\\BUILD\\sub\\file.txt"));
+        assert!(!prefs.excludes_path("Projects/Builder/out.o"));
+        assert!(!prefs.excludes_path("Archive/Projects/Build/out.o"));
+
+        // Wildcard segment matching.
+        assert!(prefs.excludes_path("Work/Alpha/Cache/data.bin"));
+        assert!(!prefs.excludes_path("Work/Alpha/Other/data.bin"));
+        assert!(prefs.excludes_path("rust/crate/TARGET/debug/app"));
+
+        // Basename exclusions still apply via excludes_path.
+        assert!(prefs.excludes_path("Docs/report.TMP"));
+        assert!(!prefs.excludes_path("Docs/report.txt"));
+    }
+
+    #[test]
+    fn older_prefs_json_without_exclude_paths_deserializes() {
+        let legacy = r#"{"paused":false,"exclude":["*.tmp"],"download_limit_kbps":0,"upload_limit_kbps":0,"hidden_folders":["F1"]}"#;
+        let parsed: Prefs = serde_json::from_str(legacy).unwrap();
+        assert_eq!(parsed.exclude, vec!["*.tmp"]);
+        assert!(parsed.exclude_paths.is_empty());
+        assert_eq!(parsed.hidden_folders, vec!["F1"]);
     }
 }

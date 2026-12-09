@@ -579,8 +579,8 @@ impl Shared {
         Errno::EACCES
     }
 
-    fn stays_aside(&self, name: &str) -> bool {
-        is_scratch(name) || self.source.stays_local(name)
+    fn stays_aside(&self, parent_id: &str, name: &str) -> bool {
+        is_scratch(name) || self.source.stays_local_in(parent_id, name)
     }
 
     fn register(&self, handle: Handle) -> Result<FileHandle, Errno> {
@@ -605,7 +605,7 @@ impl Shared {
         if self.find(&parent_id, name)?.is_some() {
             return Err(Errno::EEXIST);
         }
-        if !self.stays_aside(name) {
+        if !self.stays_aside(&parent_id, name) {
             if let Err(reason) = self.source.check_create(&parent_id, name) {
                 return Err(self.failed("create_file", name, &reason));
             }
@@ -792,7 +792,7 @@ impl Shared {
                         }
                     }
                     Some(Found::Local(_)) | None => {
-                        if target.is_none() && !self.stays_aside(new_name) {
+                        if target.is_none() && !self.stays_aside(&to, new_name) {
                             if let Err(reason) = self.source.check_create(&to, new_name) {
                                 return Err(self.failed("create_file", new_name, &reason));
                             }
@@ -817,7 +817,7 @@ impl Shared {
                 Ok(())
             }
             Found::Remote(moved) => {
-                if self.stays_aside(new_name) {
+                if self.stays_aside(&to, new_name) {
                     // It would leave OneDrive while staying in the folder.
                     return Err(Errno::EPERM);
                 }
@@ -956,7 +956,7 @@ impl Shared {
             let Ok(files) = std::fs::read_dir(folder.path()) else { continue };
             for file in files.flatten() {
                 let Ok(name) = file.file_name().into_string() else { continue };
-                if !self.stays_aside(&name) {
+                if !self.stays_aside(&parent_id, &name) {
                     self.send_created(&parent_id, &name, &file.path(), &mut sent);
                 }
             }
@@ -1319,7 +1319,7 @@ impl Filesystem for Fs {
             if s.find(&parent_id, name)?.is_some() {
                 return Err(Errno::EEXIST);
             }
-            if s.stays_aside(name) {
+            if s.stays_aside(&parent_id, name) {
                 s.refuse("create_folder", name, "folders that are not synced cannot be created in this folder");
                 return Err(Errno::EPERM);
             }

@@ -526,17 +526,17 @@ impl Source for Drive {
             write::WriteScope::ReadOnly => false,
             write::WriteScope::Folder(scope_id) => is_in_scope(provider.store(), self.drive_id, folder_id, scope_id),
         };
-        let is_root = folder_id == self.root_id;
-        let prefs = is_root.then(bd_ffi::prefs::current);
+        let prefs = bd_ffi::prefs::current();
+        if !prefs.hidden_folders.is_empty() && is_hidden_or_descendant(&provider, self.drive_id, folder_id, &prefs) {
+            return Ok(Vec::new());
+        }
         let mut entries = Vec::new();
         let mut cursor = None;
         loop {
             let page = provider.children(folder_id, cursor, PAGE).map_err(|e| e.to_string())?;
             entries.extend(page.items.into_iter().filter_map(|item| {
-                if let Some(p) = &prefs {
-                    if item.is_folder && p.hides(&item.id) {
-                        return None;
-                    }
+                if item.is_folder && prefs.hides(&item.id) {
+                    return None;
                 }
                 let writable = match scope {
                     write::WriteScope::All => {
@@ -760,6 +760,30 @@ impl Source for Drive {
         bd_ffi::write::stays_local(name)
     }
 
+    fn stays_local_in(&self, parent_id: &str, name: &str) -> bool {
+        if bd_ffi::write::stays_local(name) {
+            return true;
+        }
+        if bd_ffi::prefs::current().exclude_paths.is_empty() {
+            return false;
+        }
+        let Ok(provider) = self.locked() else {
+            return false;
+        };
+        let parent_path = provider
+            .store()
+            .path_of(self.drive_id, parent_id)
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        let rel_path = if parent_path.is_empty() {
+            name.to_owned()
+        } else {
+            format!("{parent_path}/{name}")
+        };
+        bd_ffi::write::stays_local_path(&rel_path)
+    }
+
     fn passing(&self) -> bool {
         // No network, expired sign-in, busy database, or local file changed
         // mid-upload: the change waits and is retried on the next tick.
@@ -813,6 +837,23 @@ fn is_in_scope(store: &Store, drive_id: i64, id: &str, scope_id: &str) -> bool {
         match row.parent_id {
             Some(parent) => cur = parent,
             None => return false,
+        }
+    }
+    false
+}
+
+fn is_hidden_or_descendant(provider: &Provider, drive: i64, id: &str, prefs: &bd_ffi::prefs::Prefs) -> bool {
+    let mut cur = id.to_owned();
+    for _ in 0..4096 {
+        if prefs.hides(&cur) {
+            return true;
+        }
+        match provider.store().remote_get(drive, &cur) {
+            Ok(Some(row)) => match row.parent_id {
+                Some(parent) => cur = parent,
+                None => break,
+            },
+            _ => break,
         }
     }
     false
@@ -1285,6 +1326,10 @@ mod tests {
         })
     }
 
+    fn folder_item(id: &str, parent_id: Option<&str>, name: &str) -> RemoteChange {
+        remote_item(id, parent_id, name, true, false)
+    }
+
     fn test_drive(changes: &[RemoteChange]) -> (tempfile::TempDir, tokio::runtime::Runtime, Drive) {
         let dir = tempfile::tempdir().unwrap();
         let mut store = Store::open(&dir.path().join("state.db")).unwrap();
@@ -1312,6 +1357,55 @@ mod tests {
             account: "test".into(),
         };
         (dir, rt, drive)
+    }
+
+    fn make_test_drive(dir: &Path) -> (Drive, i64) {
+        let mut store = Store::open(&dir.join("state.db")).unwrap();
+        let account_id = store
+            .upsert_account(bd_model::AccountKind::Personal, None, "user@example.com")
+            .unwrap();
+        let drive_id = store.upsert_drive(account_id, "drive-1").unwrap();
+        let changes = vec![
+            folder_item("root", None, "root"),
+            folder_item("d_work", Some("root"), "Work"),
+            folder_item("d_proj", Some("d_work"), "Projects"),
+            folder_item("d_arch", Some("d_work"), "Archive"),
+            folder_item("d_deep", Some("d_arch"), "Deep"),
+            RemoteChange::Upsert(RemoteItem {
+                id: "f_deep".into(),
+                parent_id: Some("d_deep".into()),
+                name: "secret.txt".into(),
+                is_folder: false,
+                size: 5,
+                etag: Some("e1".into()),
+                ctag: None,
+                quick_xor_hash: None,
+                modified: None,
+                package: false,
+                shared: false,
+                checked_out_by: None,
+            }),
+            folder_item("d_build", Some("d_proj"), "Build"),
+        ];
+        store.apply_delta_page(drive_id, &changes, None, None).unwrap();
+        let provider = Provider::new(store, drive_id);
+        let auth = Arc::new(Authenticator::new(dir.join("token.json")));
+        let graph = GraphClient::new(auth).unwrap();
+        let drive = Drive {
+            provider: Mutex::new(provider),
+            graph,
+            runtime: tokio::runtime::Handle::try_current()
+                .unwrap_or_else(|_| bd_ffi::shared_runtime().unwrap().handle().clone()),
+            drive_id,
+            root_id: "root".into(),
+            write_folder: WriteFolder::All,
+            fixed: None,
+            data_dir: dir.to_owned(),
+            on_event: Arc::new(|_| {}),
+            downloading: DownloadCache::default(),
+            account: "user@example.com".into(),
+        };
+        (drive, drive_id)
     }
 
     #[test]
@@ -1864,5 +1958,39 @@ mod tests {
             plan_incremental_refresh(&provider, drive, "root", anchor1),
             RefreshPlan::Full
         );
+    }
+
+    #[test]
+    fn nested_hidden_folders_and_relative_path_exclusions_are_enforced() {
+        let dir = tempfile::tempdir().unwrap();
+        let (drive, _) = make_test_drive(dir.path());
+        let prefs = bd_ffi::prefs::Prefs {
+            hidden_folders: vec!["d_arch".into()],
+            exclude_paths: vec!["Work/Projects/Build".into(), "node_modules".into()],
+            ..Default::default()
+        };
+        bd_ffi::prefs::store(dir.path(), prefs).unwrap();
+
+        // Nested hidden folder `d_arch` under `d_work` is filtered out at non-root depth.
+        let work_children: Vec<String> = drive
+            .children("d_work")
+            .unwrap()
+            .into_iter()
+            .map(|e| e.name)
+            .collect();
+        assert_eq!(work_children, vec!["Projects"]);
+
+        // Hidden folder itself and its descendants return empty listings.
+        assert!(drive.children("d_arch").unwrap().is_empty());
+        assert!(drive.children("d_deep").unwrap().is_empty());
+
+        // Relative-path exclusions match via `stays_local_in`.
+        assert!(drive.stays_local_in("d_proj", "Build"));
+        assert!(drive.stays_local_in("d_build", "output.o"));
+        assert!(drive.stays_local_in("d_work", "node_modules"));
+        assert!(!drive.stays_local_in("d_proj", "src.rs"));
+
+        // Reset global prefs so other tests in the same process are unaffected.
+        bd_ffi::prefs::store(dir.path(), bd_ffi::prefs::Prefs::default()).unwrap();
     }
 }

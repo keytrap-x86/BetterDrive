@@ -188,6 +188,11 @@ pub trait Source: Send + Sync + 'static {
     fn stays_local(&self, _name: &str) -> bool {
         false
     }
+    /// Is this item (identified by its parent folder ID and name) excluded from
+    /// syncing by basename or relative-path exclusion rules?
+    fn stays_local_in(&self, _parent_id: &str, name: &str) -> bool {
+        self.stays_local(name)
+    }
     /// Was the last error of this thread's last call a passing trouble (no
     /// network…), worth trying again later, rather than a refusal?
     fn passing(&self) -> bool {
