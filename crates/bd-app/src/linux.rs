@@ -86,7 +86,12 @@ impl ksni::Tray for Tray {
     fn icon_pixmap(&self) -> Vec<ksni::Icon> {
         // Used when the named icon is not installed (running from a build folder).
         let rgba = include_bytes!("../windows/tray-32.rgba");
-        let data = rgba.chunks_exact(4).flat_map(|p| [p[3], p[0], p[1], p[2]]).collect();
+        let data = rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .flat_map(|p| [p[3], p[0], p[1], p[2]])
+            .collect();
         vec![ksni::Icon {
             width: 32,
             height: 32,

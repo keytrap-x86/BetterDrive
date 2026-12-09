@@ -782,8 +782,11 @@ pub extern "C" fn bd_app_daemon_refresh() {
 }
 
 /// Saves a SharePoint "Sync" (`odopen://`) link for the UI process to open.
+///
+/// # Safety
+/// - `link` must be either null or a valid null-terminated C string pointer.
 #[no_mangle]
-pub extern "C" fn bd_app_daemon_leave_link(link: *const c_char) {
+pub unsafe extern "C" fn bd_app_daemon_leave_link(link: *const c_char) {
     if link.is_null() {
         return;
     }

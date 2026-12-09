@@ -1,0 +1,40 @@
+# cargo-deny configuration aligned with BetterDrive's MIT OR Apache-2.0 license policy.
+
+[advisories]
+ignore = [
+    # chrono is pulled in transitively by gpui-pre with no drop-in upgrade.
+    { id = "RUSTSEC-2026-0543", reason = "chrono is a transitive dependency of gpui-pre with no drop-in replacement" },
+    # rusqlite 0.32 bundles SQLite < 3.54.0; BetterDrive only opens its own local state database,
+    # never untrusted external SQLite + WAL file pairs.
+    { id = "RUSTSEC-2026-0459", reason = "BetterDrive only opens its own local state database, not untrusted SQLite+WAL files" },
+]
+
+[licenses]
+# Workspace license is `MIT OR Apache-2.0`; allow benign transitive open-source
+# licenses already present in Cargo.lock while rejecting copyleft-only crates.
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "0BSD",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "BSL-1.0",
+    "CC0-1.0",
+    "CDLA-Permissive-2.0",
+    "ISC",
+    "MIT-0",
+    "MPL-2.0",
+    "Unicode-3.0",
+    "Unlicense",
+    "Zlib",
+]
+confidence-threshold = 0.8
+
+[licenses.private]
+# Allow internal publish = false helper tools under tools/.
+ignore = true
+
+[bans]
+multiple-versions = "warn"
+wildcards = "allow"
