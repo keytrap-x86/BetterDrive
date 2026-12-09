@@ -16,7 +16,7 @@ pub enum StoreError {
 
 pub type Result<T> = std::result::Result<T, StoreError>;
 
-const SCHEMA_VERSION: i64 = 10;
+const SCHEMA_VERSION: i64 = 11;
 
 mod trees;
 pub use trees::{clean_name, LocalRow, RemoteRow, SyncedRow};
@@ -114,7 +114,7 @@ impl Store {
         conn.pragma_update(None, "cache_size", -1024)?;
         let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         // Migrations in order: a database at version N gets steps N.. .
-        let steps: [&str; 10] = [
+        let steps: [&str; 11] = [
             SCHEMA_V1,
             trees::SCHEMA_V2,
             trees::SCHEMA_V3,
@@ -125,6 +125,7 @@ impl Store {
             trees::SCHEMA_V8,
             trees::SCHEMA_V9,
             trees::SCHEMA_V10,
+            trees::SCHEMA_V11,
         ];
         if !(0..=SCHEMA_VERSION).contains(&version) {
             return Err(StoreError::SchemaTooNew(version));
@@ -476,7 +477,7 @@ impl Store {
                         "SELECT local_id FROM items
                          WHERE drive_id = ?1 AND remote_deleted = 0
                            AND remote_epoch < ?2 AND remote_parent_id IS NOT NULL
-                         ORDER BY local_id LIMIT ?3",
+                         ORDER BY remote_epoch, local_id LIMIT ?3",
                     )?;
                     let rows = sel.query_map(params![drive_id, epoch, CHUNK], |r| r.get(0))?;
                     rows.collect::<rusqlite::Result<_>>()?
@@ -1204,5 +1205,383 @@ mod tests {
         assert!(!doc_checked_in.perms.can_delete());
         assert!(doc_checked_in.perms.can_edit());
         assert!(doc_checked_in.checked_out_by.is_none());
+    }
+
+    #[test]
+    fn sweep_stale_epoch_uses_partial_index_without_temp_btree() {
+        let mut s = Store::open_in_memory().unwrap();
+        let d = drive(&s);
+        s.apply_delta_page(
+            d,
+            &[
+                item("root", None, "root", true),
+                item("a", Some("root"), "a.txt", false),
+                item("b", Some("root"), "b.txt", false),
+            ],
+            None,
+            Some("d1"),
+        )
+        .unwrap();
+
+        let mut stmt = s
+            .conn
+            .prepare(
+                "EXPLAIN QUERY PLAN
+                 SELECT local_id FROM items
+                 WHERE drive_id = ?1 AND remote_deleted = 0
+                   AND remote_epoch < ?2 AND remote_parent_id IS NOT NULL
+                 ORDER BY remote_epoch, local_id LIMIT ?3",
+            )
+            .unwrap();
+        let plans: Vec<String> = stmt
+            .query_map(params![d, 2_i64, 2000_i64], |r| r.get::<_, String>(3))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        let joined = plans.join("\n");
+        assert!(
+            plans.iter().any(|p| p.contains("items_stale_epoch")),
+            "expected query plan to use items_stale_epoch, got:\n{joined}"
+        );
+        assert!(
+            !plans.iter().any(|p| p.to_ascii_uppercase().contains("TEMP B-TREE")),
+            "expected no temporary B-tree sort in query plan, got:\n{joined}"
+        );
+    }
+
+    #[test]
+    fn sweep_stale_epoch_multi_chunk_preserves_root_and_monotonic_seq() {
+        let s = Store::open_in_memory().unwrap();
+        let d = drive(&s);
+        let acc2 = s
+            .upsert_account(AccountKind::Personal, None, "other@example.com")
+            .unwrap();
+        let other_drive = s.upsert_drive(acc2, "drive2").unwrap();
+
+        // Seed drive with root (epoch 1), 1,200 stale live items at epoch 1,
+        // 1,300 stale live items at epoch 2, 50 live items at current epoch 3,
+        // 25 already-deleted items at epoch 1, and a stale item on another drive.
+        s.immediate_tx(|conn| {
+            conn.execute(
+                "UPDATE drives SET remote_epoch = 3, active_epoch = 3, change_seq = 100 WHERE drive_id = ?1",
+                [d],
+            )?;
+            let mut ins = conn.prepare(
+                "INSERT INTO items (drive_id, remote_id, remote_parent_id, name, is_folder,
+                                    remote_deleted, dirty, change_seq, remote_epoch)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, ?7, ?8)",
+            )?;
+            ins.execute(params![d, "root", Option::<&str>::None, "root", true, false, 1_i64, 1_i64])?;
+            for i in 0..1200_i64 {
+                ins.execute(params![
+                    d,
+                    format!("e1_{i}"),
+                    Some("root"),
+                    format!("e1_{i}.txt"),
+                    false,
+                    false,
+                    10_i64,
+                    1_i64
+                ])?;
+            }
+            for i in 0..1300_i64 {
+                ins.execute(params![
+                    d,
+                    format!("e2_{i}"),
+                    Some("root"),
+                    format!("e2_{i}.txt"),
+                    false,
+                    false,
+                    20_i64,
+                    2_i64
+                ])?;
+            }
+            for i in 0..50_i64 {
+                ins.execute(params![
+                    d,
+                    format!("live_{i}"),
+                    Some("root"),
+                    format!("live_{i}.txt"),
+                    false,
+                    false,
+                    30_i64,
+                    3_i64
+                ])?;
+            }
+            for i in 0..25_i64 {
+                ins.execute(params![
+                    d,
+                    format!("del_{i}"),
+                    Some("root"),
+                    format!("del_{i}.txt"),
+                    false,
+                    true,
+                    5_i64,
+                    1_i64
+                ])?;
+            }
+            ins.execute(params![
+                other_drive,
+                "other_stale",
+                Some("root"),
+                "other.txt",
+                false,
+                false,
+                1_i64,
+                1_i64
+            ])?;
+            Ok(())
+        })
+        .unwrap();
+
+        let before_seq = s.change_anchor(d).unwrap();
+        assert_eq!(before_seq, 100);
+
+        let deleted = s.sweep_stale_epoch_chunked(d, 3).unwrap();
+        assert_eq!(deleted, 2500);
+
+        // Root and current-epoch live items remain live; other drive is untouched.
+        assert!(!s.remote_get(d, "root").unwrap().unwrap().deleted);
+        assert_eq!(s.counts(d).unwrap().files, 50);
+        assert_eq!(s.counts(d).unwrap().folders, 1);
+        assert!(!s.remote_get(other_drive, "other_stale").unwrap().unwrap().deleted);
+
+        // active_epoch must be cleared once sweep finishes.
+        let active_epoch: Option<i64> = s
+            .conn
+            .query_row("SELECT active_epoch FROM drives WHERE drive_id = ?1", [d], |r| r.get(0))
+            .unwrap();
+        assert_eq!(active_epoch, None);
+
+        // Already-deleted rows must not have their change_seq bumped.
+        let max_old_del_seq: i64 = s
+            .conn
+            .query_row(
+                "SELECT MAX(change_seq) FROM items WHERE drive_id = ?1 AND remote_id LIKE 'del_%'",
+                [d],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(max_old_del_seq, 5);
+
+        // Swept items must have strictly unique monotonic change_seq values starting at before_seq + 1,
+        // and epoch-1 items must be swept before epoch-2 items.
+        assert_eq!(s.change_anchor(d).unwrap(), before_seq + 2500);
+        let mut cursor = before_seq;
+        let mut seen = Vec::new();
+        loop {
+            let page = s.remote_changes_since(d, cursor, 500).unwrap();
+            if page.is_empty() {
+                break;
+            }
+            for (seq, row) in page {
+                assert_eq!(seq, cursor + 1);
+                assert!(row.deleted);
+                cursor = seq;
+                seen.push(row.id);
+            }
+        }
+        assert_eq!(seen.len(), 2500);
+        assert!(seen[..1200].iter().all(|id| id.starts_with("e1_")));
+        assert!(seen[1200..].iter().all(|id| id.starts_with("e2_")));
+    }
+
+    #[test]
+    fn schema_v10_to_v11_upgrade_adds_index_and_preserves_cursors() {
+        let conn = Connection::open_in_memory().unwrap();
+        let v10_steps: [&str; 10] = [
+            SCHEMA_V1,
+            trees::SCHEMA_V2,
+            trees::SCHEMA_V3,
+            trees::SCHEMA_V4,
+            trees::SCHEMA_V5,
+            trees::SCHEMA_V6,
+            trees::SCHEMA_V7,
+            trees::SCHEMA_V8,
+            trees::SCHEMA_V9,
+            trees::SCHEMA_V10,
+        ];
+        conn.execute_batch(&format!("{}\nPRAGMA user_version = 10;", v10_steps.join("\n")))
+            .unwrap();
+        conn.execute(
+            "INSERT INTO accounts (kind, username) VALUES ('personal', 'u@example.com')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO drives (account_id, remote_id, delta_link, resume_link)
+             VALUES (1, 'drive1', 'keep-delta', 'keep-resume')",
+            [],
+        )
+        .unwrap();
+
+        let has_index_before: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'items_stale_epoch')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(!has_index_before);
+
+        let store = Store::init(conn).unwrap();
+        let version: i64 = store
+            .conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
+
+        let has_index_after: bool = store
+            .conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'items_stale_epoch')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(has_index_after);
+
+        let (delta_link, resume_link): (Option<String>, Option<String>) = store
+            .conn
+            .query_row(
+                "SELECT delta_link, resume_link FROM drives WHERE drive_id = 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(delta_link.as_deref(), Some("keep-delta"));
+        assert_eq!(resume_link.as_deref(), Some("keep-resume"));
+
+        // Databases newer than SCHEMA_VERSION must still fail with StoreError::SchemaTooNew.
+        let future_conn = Connection::open_in_memory().unwrap();
+        future_conn
+            .execute_batch(&format!("PRAGMA user_version = {};", SCHEMA_VERSION + 1))
+            .unwrap();
+        match Store::init(future_conn) {
+            Err(StoreError::SchemaTooNew(v)) => assert_eq!(v, SCHEMA_VERSION + 1),
+            other => panic!("expected SchemaTooNew({}), got {:?}", SCHEMA_VERSION + 1, other.err()),
+        }
+    }
+
+    #[test]
+    #[ignore = "performance benchmark; run with -- --ignored --nocapture"]
+    fn bench_sweep_stale_epoch_50k() {
+        use std::time::Instant;
+
+        fn run_case(label: &str, with_index: bool, stale_count: i64) {
+            let path = std::env::temp_dir().join(format!(
+                "bd_bench_sweep_{}_{}_{}.db",
+                std::process::id(),
+                if with_index { "after" } else { "before" },
+                stale_count
+            ));
+            let _ = std::fs::remove_file(&path);
+            let _ = std::fs::remove_file(format!("{}-wal", path.display()));
+            let _ = std::fs::remove_file(format!("{}-shm", path.display()));
+
+            let store = Store::open(&path).unwrap();
+            store.conn.pragma_update(None, "journal_mode", "WAL").unwrap();
+            store.conn.pragma_update(None, "synchronous", "NORMAL").unwrap();
+            store.conn.pragma_update(None, "cache_size", -2048_i64).unwrap();
+            if !with_index {
+                store.conn.execute("DROP INDEX IF EXISTS items_stale_epoch", []).unwrap();
+            }
+
+            let d = drive(&store);
+            store
+                .immediate_tx(|conn| {
+                    conn.execute(
+                        "UPDATE drives SET remote_epoch = 2, active_epoch = 2 WHERE drive_id = ?1",
+                        [d],
+                    )?;
+                    let mut ins = conn.prepare(
+                        "INSERT INTO items (drive_id, remote_id, remote_parent_id, name, is_folder,
+                                            remote_deleted, dirty, change_seq, remote_epoch)
+                         VALUES (?1, ?2, ?3, ?4, ?5, 0, 0, 0, ?6)",
+                    )?;
+                    ins.execute(params![d, "root", Option::<&str>::None, "root", true, 2_i64])?;
+                    for i in 0..50_000_i64 {
+                        let ep = if i < stale_count { 1_i64 } else { 2_i64 };
+                        ins.execute(params![
+                            d,
+                            format!("item_{i}"),
+                            Some("root"),
+                            format!("file_{i}.bin"),
+                            false,
+                            ep
+                        ])?;
+                    }
+                    Ok(())
+                })
+                .unwrap();
+
+            let select_sql = if with_index {
+                "SELECT local_id FROM items
+                 WHERE drive_id = ?1 AND remote_deleted = 0
+                   AND remote_epoch < ?2 AND remote_parent_id IS NOT NULL
+                 ORDER BY remote_epoch, local_id LIMIT ?3"
+            } else {
+                "SELECT local_id FROM items
+                 WHERE drive_id = ?1 AND remote_deleted = 0
+                   AND remote_epoch < ?2 AND remote_parent_id IS NOT NULL
+                 ORDER BY local_id LIMIT ?3"
+            };
+
+            let total_start = Instant::now();
+            let mut select_ns = 0u128;
+            let mut total_deleted = 0u64;
+            let mut chunks = 0u64;
+            loop {
+                let (chunk_deleted, chunk_sel_ns) = store
+                    .immediate_tx(|conn| {
+                        let t0 = Instant::now();
+                        let stale_ids: Vec<i64> = {
+                            let mut sel = conn.prepare_cached(select_sql)?;
+                            let rows = sel.query_map(params![d, 2_i64, 2000_i64], |r| r.get(0))?;
+                            rows.collect::<rusqlite::Result<_>>()?
+                        };
+                        let sel_elapsed = t0.elapsed().as_nanos();
+                        if stale_ids.is_empty() {
+                            conn.execute("UPDATE drives SET active_epoch = NULL WHERE drive_id = ?1", [d])?;
+                            return Ok((0u64, sel_elapsed));
+                        }
+                        let mut seq: i64 =
+                            conn.query_row("SELECT change_seq FROM drives WHERE drive_id = ?1", [d], |r| r.get(0))?;
+                        let mut mark = conn.prepare_cached(
+                            "UPDATE items SET remote_deleted = 1, dirty = 1, change_seq = ?2 WHERE local_id = ?1",
+                        )?;
+                        let count = stale_ids.len() as u64;
+                        for lid in stale_ids {
+                            seq += 1;
+                            mark.execute(params![lid, seq])?;
+                        }
+                        conn.execute("UPDATE drives SET change_seq = ?2 WHERE drive_id = ?1", params![d, seq])?;
+                        Ok((count, sel_elapsed))
+                    })
+                    .unwrap();
+                select_ns += chunk_sel_ns;
+                chunks += 1;
+                total_deleted += chunk_deleted;
+                if chunk_deleted == 0 {
+                    break;
+                }
+            }
+            let total_ms = total_start.elapsed().as_secs_f64() * 1000.0;
+            let select_ms = (select_ns as f64) / 1_000_000.0;
+            assert_eq!(total_deleted, stale_count as u64);
+            println!(
+                "{label:<22} K={stale_count:<5} scans={chunks} select_ms={select_ms:>8.3} total_ms={total_ms:>8.3}"
+            );
+
+            drop(store);
+            let _ = std::fs::remove_file(&path);
+            let _ = std::fs::remove_file(format!("{}-wal", path.display()));
+            let _ = std::fs::remove_file(format!("{}-shm", path.display()));
+        }
+
+        run_case("BEFORE (no index)", false, 0);
+        run_case("AFTER  (indexed)", true, 0);
+        run_case("BEFORE (no index)", false, 10_000);
+        run_case("AFTER  (indexed)", true, 10_000);
     }
 }
