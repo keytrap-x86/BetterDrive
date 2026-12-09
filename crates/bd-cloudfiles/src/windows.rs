@@ -144,29 +144,26 @@ impl Mount {
         }
         reconcile(&self.path, &filter.root_id, filter, &mut done)?;
         filter.prune_missing_swap_bases();
-        if done != Refreshed::default() {
-            let mut parts = Vec::new();
-            if done.created > 0 {
-                parts.push(format!("+{} created", done.created));
+        log_refresh_summary(filter, done);
+        Ok(done)
+    }
+
+    /// Reconciles only the listed directories in `folders` (each `(rel_path, folder_id)`)
+    /// without walking unchanged subtrees. Unlisted or missing directories are skipped.
+    pub fn refresh_folders(&self, folders: &[(PathBuf, String)]) -> Result<Refreshed, Error> {
+        let filter = self.filter();
+        let targets = deduplicate_refresh_folders(&self.path, folders);
+        let mut done = Refreshed::default();
+        if targets.iter().any(|(dir, _)| same_path(dir, &self.path)) {
+            if let Some(root_entry) = filter.source.root_entry() {
+                let _ = set_dir_readonly_acl(&self.path, root_entry.read_only);
             }
-            if done.updated > 0 {
-                parts.push(format!("~{} updated", done.updated));
-            }
-            if done.renamed > 0 {
-                parts.push(format!("{} renamed", done.renamed));
-            }
-            if done.removed > 0 {
-                parts.push(format!("-{} removed", done.removed));
-            }
-            if done.skipped > 0 {
-                parts.push(format!("{} skipped", done.skipped));
-            }
-            bd_activity::log_info(
-                "folder",
-                &filter.folder_label(),
-                format!("Refreshed folder: {}", parts.join(", ")),
-            );
         }
+        for (dir, folder_id) in targets {
+            let _ = reconcile_dir(&dir, &folder_id, filter, &mut done)?;
+        }
+        filter.prune_missing_swap_bases();
+        log_refresh_summary(filter, done);
         Ok(done)
     }
 
@@ -1175,9 +1172,77 @@ fn update_pinned(path: &Path, entry: &Entry, new_mark: &[u8], filter: &Filter) -
     replace_res
 }
 
+fn log_refresh_summary(filter: &Filter, done: Refreshed) {
+    if done == Refreshed::default() {
+        return;
+    }
+    let mut parts = Vec::new();
+    if done.created > 0 {
+        parts.push(format!("+{} created", done.created));
+    }
+    if done.updated > 0 {
+        parts.push(format!("~{} updated", done.updated));
+    }
+    if done.renamed > 0 {
+        parts.push(format!("{} renamed", done.renamed));
+    }
+    if done.removed > 0 {
+        parts.push(format!("-{} removed", done.removed));
+    }
+    if done.skipped > 0 {
+        parts.push(format!("{} skipped", done.skipped));
+    }
+    bd_activity::log_info(
+        "folder",
+        &filter.folder_label(),
+        format!("Refreshed folder: {}", parts.join(", ")),
+    );
+}
+
+/// Normalizes `(rel_path, folder_id)` refresh targets against `root`, deduplicating
+/// case-insensitively and sorting shallowest-first so parent directories are reconciled
+/// before any child directories.
+fn deduplicate_refresh_folders(root: &Path, targets: &[(PathBuf, String)]) -> Vec<(PathBuf, String)> {
+    let mut seen: HashSet<String> = HashSet::with_capacity(targets.len());
+    let mut deduped: Vec<(PathBuf, String)> = Vec::with_capacity(targets.len());
+    for (rel, folder_id) in targets {
+        let mut full = root.to_path_buf();
+        for comp in rel.components() {
+            if let std::path::Component::Normal(part) = comp {
+                full.push(part);
+            }
+        }
+        let key = path_key(&full).replace('/', "\\");
+        if seen.insert(key) {
+            deduped.push((full, folder_id.clone()));
+        }
+    }
+    deduped.sort_by(|(a, _), (b, _)| {
+        a.components()
+            .count()
+            .cmp(&b.components().count())
+            .then_with(|| path_key(a).cmp(&path_key(b)))
+    });
+    deduped
+}
+
 fn reconcile(dir: &Path, folder_id: &str, filter: &Filter, done: &mut Refreshed) -> Result<(), Error> {
+    let subdirs = reconcile_dir(dir, folder_id, filter, done)?;
+    // Drop `wanted`, `by_id` and `present` before recursing so peak RAM stays O(single dir).
+    for (sub_path, sub_id) in subdirs {
+        reconcile(&sub_path, &sub_id, filter, done)?;
+    }
+    Ok(())
+}
+
+fn reconcile_dir(
+    dir: &Path,
+    folder_id: &str,
+    filter: &Filter,
+    done: &mut Refreshed,
+) -> Result<Vec<(PathBuf, String)>, Error> {
     if !listed(dir) {
-        return Ok(());
+        return Ok(Vec::new());
     }
     let mut subdirs: Vec<(PathBuf, String)> = Vec::new();
     {
@@ -1483,11 +1548,7 @@ fn reconcile(dir: &Path, folder_id: &str, filter: &Filter, done: &mut Refreshed)
             }
         }
     }
-    // Drop `wanted`, `by_id` and `present` before recursing so peak RAM stays O(single dir).
-    for (sub_path, sub_id) in subdirs {
-        reconcile(&sub_path, &sub_id, filter, done)?;
-    }
-    Ok(())
+    Ok(subdirs)
 }
 
 /// Windows does not tell paths apart by case.
@@ -1772,6 +1833,22 @@ fn parse_notify_changes(root: &Path, mut bytes: &[u8]) -> Option<Vec<PathBuf>> {
     }
 }
 
+/// Initial retry delay when `RootWatcher` encounters an unexpected Win32 error.
+const WATCHER_BACKOFF_INITIAL_MS: u32 = 500;
+/// Maximum retry delay when `RootWatcher` repeatedly encounters unexpected Win32 errors.
+const WATCHER_BACKOFF_MAX_MS: u32 = 30_000;
+
+fn next_watcher_backoff_ms(current_ms: u32) -> u32 {
+    current_ms.saturating_mul(2).min(WATCHER_BACKOFF_MAX_MS)
+}
+
+fn wait_for_stop(stop_h: windows_sys::Win32::Foundation::HANDLE, timeout_ms: u32) -> bool {
+    use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
+    use windows_sys::Win32::System::Threading::WaitForSingleObject;
+    // SAFETY: `stop_h` is a valid manual-reset event handle owned by `RootWatcher`.
+    unsafe { WaitForSingleObject(stop_h, timeout_ms) == WAIT_OBJECT_0 }
+}
+
 fn spawn_root_watcher(
     root: PathBuf,
     touched: Arc<Mutex<HashSet<PathBuf>>>,
@@ -1789,14 +1866,8 @@ fn spawn_root_watcher(
         FILE_NOTIFY_CHANGE_SIZE,
     };
     use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
-    use windows_sys::Win32::System::Threading::{
-        CreateEventW, ResetEvent, WaitForMultipleObjects, WaitForSingleObject, INFINITE,
-    };
+    use windows_sys::Win32::System::Threading::{CreateEventW, ResetEvent, WaitForMultipleObjects, INFINITE};
 
-    let directory = std::fs::OpenOptions::new()
-        .access_mode(FILE_LIST_DIRECTORY)
-        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED)
-        .open(&root)?;
     // SAFETY: standard Win32 manual-reset events.
     let stop_event: HANDLE = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
     if stop_event.is_null() {
@@ -1814,7 +1885,6 @@ fn spawn_root_watcher(
         .spawn(move || {
             let stop_h = stop_raw as HANDLE;
             let io_h = io_raw as HANDLE;
-            let dir_h = directory.as_raw_handle() as HANDLE;
             // 64 KiB DWORD-aligned heap buffer so address stays pinned across overlapped I/O.
             let mut buffer = vec![0u32; 16 * 1024].into_boxed_slice();
             let mut overlapped = Box::new(OVERLAPPED {
@@ -1826,89 +1896,157 @@ fn spawn_root_watcher(
                 | FILE_NOTIFY_CHANGE_DIR_NAME
                 | FILE_NOTIFY_CHANGE_SIZE
                 | FILE_NOTIFY_CHANGE_LAST_WRITE;
-            loop {
-                *overlapped = OVERLAPPED {
-                    hEvent: io_h,
-                    ..unsafe { std::mem::zeroed() }
-                };
-                unsafe {
-                    ResetEvent(io_h);
+            let mut backoff_ms = WATCHER_BACKOFF_INITIAL_MS;
+            'watch: loop {
+                if wait_for_stop(stop_h, 0) {
+                    break;
                 }
-                let ok = unsafe {
-                    ReadDirectoryChangesW(
-                        dir_h,
-                        buffer.as_mut_ptr().cast(),
-                        std::mem::size_of_val(&*buffer) as u32,
-                        1,
-                        notify_filter,
-                        std::ptr::null_mut(),
-                        &mut *overlapped,
-                        None,
-                    )
+                let directory = match std::fs::OpenOptions::new()
+                    .access_mode(FILE_LIST_DIRECTORY)
+                    .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED)
+                    .open(&root)
+                {
+                    Ok(dir) => dir,
+                    Err(e) => {
+                        scan_dirty.store(true, Ordering::SeqCst);
+                        bd_activity::log_warn(
+                            "folder",
+                            &folder_label,
+                            format!(
+                                "Folder watcher could not open {} ({e}) — retrying in {}ms",
+                                root.display(),
+                                backoff_ms
+                            ),
+                        );
+                        if wait_for_stop(stop_h, backoff_ms) {
+                            break 'watch;
+                        }
+                        backoff_ms = next_watcher_backoff_ms(backoff_ms);
+                        continue 'watch;
+                    }
                 };
-                if ok == 0 {
-                    let err = unsafe { GetLastError() };
-                    if err != ERROR_IO_PENDING {
+                let dir_h = directory.as_raw_handle() as HANDLE;
+                loop {
+                    *overlapped = OVERLAPPED {
+                        hEvent: io_h,
+                        ..unsafe { std::mem::zeroed() }
+                    };
+                    unsafe {
+                        ResetEvent(io_h);
+                    }
+                    let ok = unsafe {
+                        ReadDirectoryChangesW(
+                            dir_h,
+                            buffer.as_mut_ptr().cast(),
+                            std::mem::size_of_val(&*buffer) as u32,
+                            1,
+                            notify_filter,
+                            std::ptr::null_mut(),
+                            &mut *overlapped,
+                            None,
+                        )
+                    };
+                    if ok == 0 {
+                        let err = unsafe { GetLastError() };
+                        if err != ERROR_IO_PENDING {
+                            scan_dirty.store(true, Ordering::SeqCst);
+                            if err == ERROR_NOTIFY_ENUM_DIR {
+                                if wait_for_stop(stop_h, 200) {
+                                    break 'watch;
+                                }
+                                continue;
+                            }
+                            bd_activity::log_warn(
+                                "folder",
+                                &folder_label,
+                                format!(
+                                    "Folder watcher failed to start (win32={err}) — rescanning and retrying in {}ms",
+                                    backoff_ms
+                                ),
+                            );
+                            if wait_for_stop(stop_h, backoff_ms) {
+                                break 'watch;
+                            }
+                            backoff_ms = next_watcher_backoff_ms(backoff_ms);
+                            continue 'watch;
+                        }
+                    }
+                    let handles = [stop_h, io_h];
+                    let wait = unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, INFINITE) };
+                    if wait == WAIT_OBJECT_0 {
+                        let mut drained = 0u32;
+                        unsafe {
+                            CancelIoEx(dir_h, &*overlapped);
+                            GetOverlappedResult(dir_h, &*overlapped, &mut drained, 1);
+                        }
+                        break 'watch;
+                    }
+                    if wait != WAIT_OBJECT_0 + 1 {
+                        let mut drained = 0u32;
+                        unsafe {
+                            CancelIoEx(dir_h, &*overlapped);
+                            GetOverlappedResult(dir_h, &*overlapped, &mut drained, 1);
+                        }
+                        scan_dirty.store(true, Ordering::SeqCst);
+                        bd_activity::log_warn(
+                            "folder",
+                            &folder_label,
+                            format!(
+                                "Folder watcher wait failed (wait={wait:#x}) — rescanning and retrying in {}ms",
+                                backoff_ms
+                            ),
+                        );
+                        if wait_for_stop(stop_h, backoff_ms) {
+                            break 'watch;
+                        }
+                        backoff_ms = next_watcher_backoff_ms(backoff_ms);
+                        continue 'watch;
+                    }
+                    let mut bytes = 0u32;
+                    let completed = unsafe { GetOverlappedResult(dir_h, &*overlapped, &mut bytes, 0) };
+                    if completed == 0 {
+                        let err = unsafe { GetLastError() };
+                        if err == ERROR_OPERATION_ABORTED && wait_for_stop(stop_h, 0) {
+                            break 'watch;
+                        }
                         scan_dirty.store(true, Ordering::SeqCst);
                         if err == ERROR_NOTIFY_ENUM_DIR {
-                            if unsafe { WaitForSingleObject(stop_h, 200) } == WAIT_OBJECT_0 {
-                                break;
-                            }
                             continue;
                         }
                         bd_activity::log_warn(
                             "folder",
                             &folder_label,
-                            format!("Folder watcher failed to start (win32={err}) — falling back to rescan"),
+                            format!(
+                                "Folder watcher stopped (win32={err}) — rescanning and retrying in {}ms",
+                                backoff_ms
+                            ),
                         );
-                        break;
+                        if wait_for_stop(stop_h, backoff_ms) {
+                            break 'watch;
+                        }
+                        backoff_ms = next_watcher_backoff_ms(backoff_ms);
+                        continue 'watch;
                     }
-                }
-                let handles = [stop_h, io_h];
-                let wait = unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, INFINITE) };
-                if wait != WAIT_OBJECT_0 + 1 {
-                    let mut drained = 0u32;
-                    unsafe {
-                        CancelIoEx(dir_h, &*overlapped);
-                        GetOverlappedResult(dir_h, &*overlapped, &mut drained, 1);
-                    }
-                    break;
-                }
-                let mut bytes = 0u32;
-                let completed = unsafe { GetOverlappedResult(dir_h, &*overlapped, &mut bytes, 0) };
-                if completed == 0 {
-                    let err = unsafe { GetLastError() };
-                    if err == ERROR_OPERATION_ABORTED {
-                        break;
-                    }
-                    scan_dirty.store(true, Ordering::SeqCst);
-                    if err == ERROR_NOTIFY_ENUM_DIR {
+                    // Successful completion: reset retry backoff.
+                    backoff_ms = WATCHER_BACKOFF_INITIAL_MS;
+                    if bytes == 0 || bytes as usize > std::mem::size_of_val(&*buffer) {
+                        // Kernel buffer overflow: let `enqueue_dirty_under` walk only `listed` dirs.
+                        scan_dirty.store(true, Ordering::SeqCst);
                         continue;
                     }
-                    bd_activity::log_warn(
-                        "folder",
-                        &folder_label,
-                        format!("Folder watcher stopped (win32={err}) — rescanning folder"),
-                    );
-                    break;
-                }
-                if bytes == 0 || bytes as usize > std::mem::size_of_val(&*buffer) {
-                    // Kernel buffer overflow: let `enqueue_dirty_under` walk only `listed` dirs.
-                    scan_dirty.store(true, Ordering::SeqCst);
-                    continue;
-                }
-                let slice = unsafe { std::slice::from_raw_parts(buffer.as_ptr().cast::<u8>(), bytes as usize) };
-                let Some(paths) = parse_notify_changes(&root, slice) else {
-                    scan_dirty.store(true, Ordering::SeqCst);
-                    continue;
-                };
-                let mut set = touched.lock().unwrap_or_else(|p| p.into_inner());
-                if set.len().saturating_add(paths.len()) > MAX_TOUCHED_PATHS {
-                    set.clear();
-                    set.shrink_to(128);
-                    scan_dirty.store(true, Ordering::SeqCst);
-                } else {
-                    set.extend(paths);
+                    let slice = unsafe { std::slice::from_raw_parts(buffer.as_ptr().cast::<u8>(), bytes as usize) };
+                    let Some(paths) = parse_notify_changes(&root, slice) else {
+                        scan_dirty.store(true, Ordering::SeqCst);
+                        continue;
+                    };
+                    let mut set = touched.lock().unwrap_or_else(|p| p.into_inner());
+                    if set.len().saturating_add(paths.len()) > MAX_TOUCHED_PATHS {
+                        set.clear();
+                        set.shrink_to(128);
+                        scan_dirty.store(true, Ordering::SeqCst);
+                    } else {
+                        set.extend(paths);
+                    }
                 }
             }
             unsafe {
@@ -4123,5 +4261,57 @@ mod tests {
         assert_eq!(permanent.refused_calls.lock().unwrap().len(), 1);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+
+    #[test]
+    fn watcher_backoff_doubles_and_caps_at_30_seconds() {
+        let mut delay = WATCHER_BACKOFF_INITIAL_MS;
+        let mut seq = vec![delay];
+        for _ in 0..8 {
+            delay = next_watcher_backoff_ms(delay);
+            seq.push(delay);
+        }
+        assert_eq!(seq, vec![500, 1_000, 2_000, 4_000, 8_000, 16_000, 30_000, 30_000, 30_000]);
+    }
+
+    #[test]
+    fn watcher_exits_promptly_on_stop_event_during_backoff() {
+        let missing = std::env::temp_dir().join(format!(
+            "bd-watcher-missing-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let touched = Arc::new(Mutex::new(HashSet::new()));
+        let scan_dirty = Arc::new(AtomicBool::new(false));
+        let watcher = spawn_root_watcher(missing, touched, scan_dirty.clone(), "test".into()).unwrap();
+        // Give the worker thread a moment to fail opening the missing dir and enter backoff sleep.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !scan_dirty.load(Ordering::SeqCst) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(scan_dirty.load(Ordering::SeqCst));
+        let start = Instant::now();
+        drop(watcher);
+        assert!(start.elapsed() < Duration::from_millis(400));
+    }
+
+    #[test]
+    fn deduplicate_refresh_folders_dedups_case_insensitively_and_sorts_shallowest_first() {
+        let root = Path::new(r"C:\Sync");
+        let targets = vec![
+            (PathBuf::from("Docs/Sub/Deep"), "deep".into()),
+            (PathBuf::from(r"docs\sub"), "sub1".into()),
+            (PathBuf::from("DOCS/SUB"), "sub2".into()),
+            (PathBuf::new(), "root".into()),
+            (PathBuf::from("Docs"), "docs".into()),
+            (PathBuf::from(""), "root_dup".into()),
+        ];
+        let deduped = deduplicate_refresh_folders(root, &targets);
+        let ids: Vec<&str> = deduped.iter().map(|(_, id)| id.as_str()).collect();
+        assert_eq!(ids, vec!["root", "docs", "sub1", "deep"]);
     }
 }

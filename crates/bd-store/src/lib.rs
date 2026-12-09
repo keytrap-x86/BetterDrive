@@ -94,7 +94,8 @@ const APPLY_DELTA_UPSERT_SQL: &str =
             END) & 24) != 0)
         END,
         remote_deleted   = 0,
-        remote_epoch     = excluded.remote_epoch";
+        remote_epoch     = excluded.remote_epoch
+     RETURNING change_seq";
 
 /// Remote columns only for now; the “local” and “synced” sets of the
 /// three-tree model come with `bd-sync`.
@@ -351,16 +352,28 @@ impl Store {
             // when Graph omits the `publication` facet).
             let mut parent_perms_cache: HashMap<&str, ItemPermissions> = HashMap::new();
             let mut upsert = tx.prepare_cached(APPLY_DELTA_UPSERT_SQL)?;
+            let mut prev_parent = tx.prepare_cached(
+                "SELECT remote_parent_id FROM items
+                 WHERE drive_id = ?1 AND remote_id = ?2 AND remote_deleted = 0",
+            )?;
+            let mut touch_parent = tx.prepare_cached(
+                "UPDATE items SET change_seq = ?3
+                 WHERE drive_id = ?1 AND remote_id = ?2 AND remote_deleted = 0",
+            )?;
             let mut delete = tx.prepare_cached(
                 "UPDATE items SET remote_deleted = 1, dirty = 1, change_seq = ?3
-                 WHERE drive_id = ?1 AND remote_id = ?2",
+                 WHERE drive_id = ?1 AND remote_id = ?2 AND remote_deleted = 0",
             )?;
             // An item can appear several times in the feed: applying in order
             // guarantees that the last occurrence wins.
             for change in changes {
                 match change {
                     RemoteChange::Upsert(it) => {
-                        seq += 1;
+                        let old_parent: Option<String> = prev_parent
+                            .query_row(params![drive_id, it.id], |r| r.get(0))
+                            .optional()?
+                            .flatten();
+                        let candidate_seq = seq + 1;
                         let unique_id = it.etag.as_deref().and_then(extract_etag_guid);
                         let checked_out_other = it.checked_out_by.as_deref().is_some_and(|who| {
                             !who.is_empty()
@@ -384,31 +397,45 @@ impl Store {
                             inherited_perms
                         };
                         let insert_read_only = insert_perms.is_read_only(it.is_folder);
-                        upsert.execute(params![
-                            drive_id,
-                            it.id,
-                            it.parent_id,
-                            it.name,
-                            it.is_folder,
-                            it.size as i64,
-                            it.etag,
-                            it.ctag,
-                            it.quick_xor_hash,
-                            it.modified,
-                            it.package,
-                            it.shared,
-                            it.checked_out_by,
-                            unique_id,
-                            insert_perms.bits() as i64,
-                            insert_read_only,
-                            checked_out_other,
-                            seq,
-                            stamp_epoch,
-                        ])?;
+                        let returned_seq: i64 = upsert.query_row(
+                            params![
+                                drive_id,
+                                it.id,
+                                it.parent_id,
+                                it.name,
+                                it.is_folder,
+                                it.size as i64,
+                                it.etag,
+                                it.ctag,
+                                it.quick_xor_hash,
+                                it.modified,
+                                it.package,
+                                it.shared,
+                                it.checked_out_by,
+                                unique_id,
+                                insert_perms.bits() as i64,
+                                insert_read_only,
+                                checked_out_other,
+                                candidate_seq,
+                                stamp_epoch,
+                            ],
+                            |r| r.get(0),
+                        )?;
                         if it.is_folder {
                             parent_perms_cache.remove(it.id.as_str());
                         }
-                        stats.upserted += 1;
+                        if returned_seq == candidate_seq {
+                            seq = candidate_seq;
+                            stats.upserted += 1;
+                            if let Some(prev_pid) = old_parent {
+                                if it.parent_id.as_deref() != Some(prev_pid.as_str()) {
+                                    let bump_seq = seq + 1;
+                                    if touch_parent.execute(params![drive_id, prev_pid, bump_seq])? > 0 {
+                                        seq = bump_seq;
+                                    }
+                                }
+                            }
+                        }
                     }
                     RemoteChange::Deleted { id } => {
                         let is_folder: Option<bool> = tx
@@ -439,16 +466,25 @@ impl Store {
                                 rows.collect::<rusqlite::Result<_>>()?
                             };
                             let mut mark = tx.prepare_cached(
-                                "UPDATE items SET remote_deleted = 1, dirty = 1, change_seq = ?2 WHERE local_id = ?1",
+                                "UPDATE items SET remote_deleted = 1, dirty = 1, change_seq = ?2
+                                 WHERE local_id = ?1 AND remote_deleted = 0",
                             )?;
                             for lid in desc_ids {
-                                seq += 1;
-                                stats.deleted += mark.execute(params![lid, seq])? as u64;
+                                let candidate_seq = seq + 1;
+                                let changed = mark.execute(params![lid, candidate_seq])? as u64;
+                                if changed > 0 {
+                                    seq = candidate_seq;
+                                    stats.deleted += changed;
+                                }
                             }
                             parent_perms_cache.clear();
                         } else {
-                            seq += 1;
-                            stats.deleted += delete.execute(params![drive_id, id, seq])? as u64;
+                            let candidate_seq = seq + 1;
+                            let changed = delete.execute(params![drive_id, id, candidate_seq])? as u64;
+                            if changed > 0 {
+                                seq = candidate_seq;
+                                stats.deleted += changed;
+                            }
                             parent_perms_cache.remove(id.as_str());
                         }
                     }
@@ -657,6 +693,19 @@ impl Store {
         }
         parts.reverse();
         Ok(Some(parts.join("/")))
+    }
+
+    /// True when the drive root row itself has a `change_seq` greater than `anchor`
+    /// (for example when an item moved out of the root or root permissions changed).
+    pub fn root_changed_since(&self, drive_id: i64, anchor: i64) -> Result<bool> {
+        Ok(self.conn.query_row(
+            "SELECT EXISTS(
+                 SELECT 1 FROM items
+                 WHERE drive_id = ?1 AND remote_parent_id IS NULL AND remote_deleted = 0 AND change_seq > ?2
+             )",
+            params![drive_id, anchor],
+            |r| r.get::<_, bool>(0),
+        )?)
     }
 }
 
@@ -1947,5 +1996,368 @@ mod tests {
             vec![stranded_dir],
             "only the unlinked present non-root node should be marked dirty; root and synced nodes must stay clean"
         );
+    }
+
+
+    #[test]
+    fn deleting_folder_in_delta_cascades_to_descendants() {
+        let mut s = Store::open_in_memory().unwrap();
+        let d = drive(&s);
+        s.apply_delta_page(
+            d,
+            &[
+                item("root", None, "root", true),
+                item("dir", Some("root"), "Dir", true),
+                item("sub", Some("dir"), "Sub", true),
+                item("leaf", Some("sub"), "leaf.txt", false),
+            ],
+            None,
+            Some("d1"),
+        )
+        .unwrap();
+        assert_eq!(s.counts(d).unwrap().files, 1);
+
+        // Business/SharePoint delta often sends only the deleted folder, not its children.
+        s.apply_delta_page(d, &[RemoteChange::Deleted { id: "dir".into() }], None, Some("d2"))
+            .unwrap();
+        assert!(s.remote_get(d, "dir").unwrap().unwrap().deleted);
+        assert!(s.remote_get(d, "sub").unwrap().unwrap().deleted);
+        assert!(s.remote_get(d, "leaf").unwrap().unwrap().deleted);
+        assert_eq!(s.counts(d).unwrap().files, 0);
+    }
+
+    #[test]
+    fn visible_counts_excludes_hidden_subtrees() {
+        let mut s = Store::open_in_memory().unwrap();
+        let d = drive(&s);
+        let sized = |id: &str, parent: Option<&str>, name: &str, size: u64| {
+            RemoteChange::Upsert(RemoteItem {
+                id: id.into(),
+                parent_id: parent.map(str::to_owned),
+                name: name.into(),
+                is_folder: false,
+                size,
+                etag: None,
+                ctag: None,
+                quick_xor_hash: None,
+                modified: None,
+                package: false,
+                shared: false,
+                checked_out_by: None,
+            })
+        };
+        s.apply_delta_page(
+            d,
+            &[
+                item("root", None, "root", true),
+                item("docs", Some("root"), "Documents", true),
+                sized("f1", Some("docs"), "report.pdf", 1_000),
+                item("vid", Some("root"), "Videos", true),
+                item("vid_sub", Some("vid"), "Raw", true),
+                sized("f2", Some("vid"), "clip.mp4", 50_000),
+                sized("f3", Some("vid_sub"), "raw.mov", 200_000),
+            ],
+            None,
+            Some("d1"),
+        )
+        .unwrap();
+
+        let all = s.visible_counts(d, &[]).unwrap();
+        assert_eq!(all.files, 3);
+        assert_eq!(all.bytes, 251_000);
+
+        let visible = s.visible_counts(d, &["vid".to_owned()]).unwrap();
+        assert_eq!(visible.files, 1);
+        assert_eq!(visible.bytes, 1_000);
+    }
+
+    #[test]
+    fn shared_flag_persists_and_bumps_change_seq() {
+        let mut s = Store::open_in_memory().unwrap();
+        let d = drive(&s);
+        let mk = |shared: bool| {
+            RemoteChange::Upsert(RemoteItem {
+                id: "f1".into(),
+                parent_id: Some("root".into()),
+                name: "deck.pptx".into(),
+                is_folder: false,
+                size: 100,
+                etag: Some("e1".into()),
+                ctag: Some("c1".into()),
+                quick_xor_hash: None,
+                modified: None,
+                package: false,
+                shared,
+                checked_out_by: None,
+            })
+        };
+        s.apply_delta_page(d, &[item("root", None, "root", true), mk(false)], None, Some("d1"))
+            .unwrap();
+        let row1 = s.remote_get(d, "f1").unwrap().unwrap();
+        assert!(!row1.shared);
+        let seq1 = s.change_anchor(d).unwrap();
+
+        // Flipping `shared` alone (same eTag/cTag) must bump change_seq so Finder/Explorer refresh the icon.
+        s.apply_delta_page(d, &[mk(true)], None, Some("d2")).unwrap();
+        let row2 = s.remote_get(d, "f1").unwrap().unwrap();
+        assert!(row2.shared);
+        let seq2 = s.change_anchor(d).unwrap();
+        assert!(seq2 > seq1);
+
+        // Unsharing flips it back and bumps again.
+        s.apply_delta_page(d, &[mk(false)], None, Some("d3")).unwrap();
+        let row3 = s.remote_get(d, "f1").unwrap().unwrap();
+        assert!(!row3.shared);
+        assert!(s.change_anchor(d).unwrap() > seq2);
+    }
+
+    #[test]
+    fn sharepoint_permissions_persist_across_delta_inherit_on_insert_and_sync_by_unique_id() {
+        use bd_model::ItemPermissions;
+
+        let mut s = Store::open_in_memory().unwrap();
+        let d = drive(&s);
+        let mk_item = |id: &str, parent: Option<&str>, name: &str, is_folder: bool, etag: Option<&str>, co: Option<&str>| {
+            RemoteChange::Upsert(RemoteItem {
+                id: id.into(),
+                parent_id: parent.map(str::to_owned),
+                name: name.into(),
+                is_folder,
+                size: if is_folder { 0 } else { 42 },
+                etag: etag.map(str::to_owned),
+                ctag: Some("c1".into()),
+                quick_xor_hash: None,
+                modified: None,
+                package: false,
+                shared: false,
+                checked_out_by: co.map(str::to_owned),
+            })
+        };
+
+        // Initial delta sync with SharePoint-style GUID eTags.
+        s.apply_delta_page(
+            d,
+            &[
+                mk_item("root", None, "root", true, None, None),
+                mk_item("ro_dir", Some("root"), "Policies", true, Some("\"{AAAAAAAA-BBBB-CCCC-DDDD-111111111111},1\""), None),
+                mk_item("doc", Some("ro_dir"), "Handbook.docx", false, Some("\"{22222222-3333-4444-5555-666666666666},3\""), None),
+            ],
+            None,
+            Some("d1"),
+        )
+        .unwrap();
+
+        // Apply SharePoint REST permissions page: root writable, Policies + Handbook read-only.
+        let page: std::collections::HashMap<String, ItemPermissions> = [
+            (
+                bd_model::normalize_guid("{AAAAAAAA-BBBB-CCCC-DDDD-111111111111}").unwrap(),
+                ItemPermissions::READ_ONLY,
+            ),
+            (
+                bd_model::normalize_guid("22222222-3333-4444-5555-666666666666").unwrap(),
+                ItemPermissions::from_sp_low_mask(0x0000_0007, false, false), // add+edit, no delete
+            ),
+        ]
+        .into_iter()
+        .collect();
+        let before_seq = s.change_anchor(d).unwrap();
+        let changed = s
+            .remote_apply_sharepoint_perms_page(d, Some(ItemPermissions::FULL), &page)
+            .unwrap();
+        assert_eq!(changed, 2);
+        assert!(s.change_anchor(d).unwrap() > before_seq);
+
+        let dir_row = s.remote_get(d, "ro_dir").unwrap().unwrap();
+        assert_eq!(dir_row.perms, ItemPermissions::READ_ONLY);
+        assert!(dir_row.read_only);
+
+        let doc_row = s.remote_get(d, "doc").unwrap().unwrap();
+        assert!(doc_row.perms.can_edit());
+        assert!(!doc_row.perms.can_delete());
+        assert!(!doc_row.read_only);
+
+        // Repeating the identical SharePoint permissions sweep is a zero-churn no-op.
+        let seq_after_first = s.change_anchor(d).unwrap();
+        let changed_again = s
+            .remote_apply_sharepoint_perms_page(d, Some(ItemPermissions::FULL), &page)
+            .unwrap();
+        assert_eq!(changed_again, 0);
+        assert_eq!(s.change_anchor(d).unwrap(), seq_after_first);
+
+        // Subsequent delta update on existing item must preserve perms, while a brand-new item
+        // created inside `ro_dir` inherits the parent folder's read-only permissions immediately.
+        s.apply_delta_page(
+            d,
+            &[
+                mk_item("doc", Some("ro_dir"), "Handbook.docx", false, Some("\"{22222222-3333-4444-5555-666666666666},4\""), Some("bob@contoso.com")),
+                mk_item("new_child", Some("ro_dir"), "NewPolicy.pdf", false, Some("\"{77777777-8888-9999-AAAA-BBBBBBBBBBBB},1\""), None),
+            ],
+            None,
+            Some("d2"),
+        )
+        .unwrap();
+
+        let doc_after = s.remote_get(d, "doc").unwrap().unwrap();
+        assert!(!doc_after.perms.can_edit());
+        assert!(!doc_after.perms.can_delete());
+        assert!(doc_after.perms.is_checked_out_other());
+        assert!(doc_after.read_only);
+        assert_eq!(doc_after.checked_out_by.as_deref(), Some("bob@contoso.com"));
+
+        let child_row = s.remote_get(d, "new_child").unwrap().unwrap();
+        assert_eq!(child_row.perms, ItemPermissions::READ_ONLY);
+        assert!(child_row.read_only);
+
+        // Checking the file back in clears CHECKED_OUT_OTHER while still preserving non-delete rights.
+        s.apply_delta_page(
+            d,
+            &[mk_item("doc", Some("ro_dir"), "Handbook.docx", false, Some("\"{22222222-3333-4444-5555-666666666666},5\""), None)],
+            None,
+            Some("d3"),
+        )
+        .unwrap();
+        let doc_checked_in = s.remote_get(d, "doc").unwrap().unwrap();
+        assert!(!doc_checked_in.perms.is_checked_out_other());
+        assert!(!doc_checked_in.perms.can_delete());
+        assert!(doc_checked_in.perms.can_edit());
+        assert!(doc_checked_in.checked_out_by.is_none());
+    }
+
+    #[test]
+    fn noop_upserts_and_duplicate_deletes_do_not_advance_change_anchor() {
+        let mut s = Store::open_in_memory().unwrap();
+        let d = drive(&s);
+        let initial = s
+            .apply_delta_page(
+                d,
+                &[
+                    item("root", None, "root", true),
+                    item("f1", Some("root"), "note.txt", false),
+                ],
+                None,
+                Some("d1"),
+            )
+            .unwrap();
+        assert_eq!(initial.upserted, 2);
+        let anchor1 = s.change_anchor(d).unwrap();
+
+        // Re-applying identical items is a no-op: anchor and stats.upserted stay flat.
+        let noop = s
+            .apply_delta_page(
+                d,
+                &[
+                    item("root", None, "root", true),
+                    item("f1", Some("root"), "note.txt", false),
+                ],
+                None,
+                Some("d2"),
+            )
+            .unwrap();
+        assert_eq!(noop.upserted, 0);
+        assert_eq!(noop.deleted, 0);
+        assert_eq!(s.change_anchor(d).unwrap(), anchor1);
+
+        // A real metadata edit advances both stats.upserted and change_anchor.
+        let edited = s
+            .apply_delta_page(d, &[item("f1", Some("root"), "renamed.txt", false)], None, Some("d3"))
+            .unwrap();
+        assert_eq!(edited.upserted, 1);
+        let anchor2 = s.change_anchor(d).unwrap();
+        assert!(anchor2 > anchor1);
+
+        // Deleting an item advances once; repeating the delete is a no-op.
+        let del1 = s
+            .apply_delta_page(d, &[RemoteChange::Deleted { id: "f1".into() }], None, Some("d4"))
+            .unwrap();
+        assert_eq!(del1.deleted, 1);
+        let anchor3 = s.change_anchor(d).unwrap();
+        assert!(anchor3 > anchor2);
+
+        let del2 = s
+            .apply_delta_page(d, &[RemoteChange::Deleted { id: "f1".into() }], None, Some("d5"))
+            .unwrap();
+        assert_eq!(del2.deleted, 0);
+        assert_eq!(s.change_anchor(d).unwrap(), anchor3);
+    }
+
+    #[test]
+    fn noop_upserts_still_refresh_remote_epoch_for_stale_sweep() {
+        let mut s = Store::open_in_memory().unwrap();
+        let d = drive(&s);
+        s.apply_delta_page(
+            d,
+            &[
+                item("root", None, "root", true),
+                item("keep", Some("root"), "keep.txt", false),
+                item("gone", Some("root"), "gone.txt", false),
+            ],
+            None,
+            Some("d1"),
+        )
+        .unwrap();
+        let anchor_before = s.change_anchor(d).unwrap();
+
+        // Simulate 410 Gone re-enumeration with unchanged root & keep.txt.
+        s.reset_delta(d).unwrap();
+        let stats = s
+            .apply_delta_page(
+                d,
+                &[
+                    item("root", None, "root", true),
+                    item("keep", Some("root"), "keep.txt", false),
+                ],
+                None,
+                Some("d2"),
+            )
+            .unwrap();
+        assert_eq!(stats.upserted, 0);
+        assert_eq!(stats.deleted, 1);
+        assert!(s.change_anchor(d).unwrap() > anchor_before);
+        assert!(!s.remote_get(d, "keep").unwrap().unwrap().deleted);
+        assert!(s.remote_get(d, "gone").unwrap().unwrap().deleted);
+    }
+
+    #[test]
+    fn cross_parent_move_bumps_previous_parent_change_seq() {
+        let mut s = Store::open_in_memory().unwrap();
+        let d = drive(&s);
+        s.apply_delta_page(
+            d,
+            &[
+                item("root", None, "root", true),
+                item("dir_a", Some("root"), "DirA", true),
+                item("dir_b", Some("root"), "DirB", true),
+                item("f1", Some("dir_a"), "doc.txt", false),
+                item("f2", Some("root"), "top.txt", false),
+            ],
+            None,
+            Some("d1"),
+        )
+        .unwrap();
+        let anchor1 = s.change_anchor(d).unwrap();
+        assert!(!s.root_changed_since(d, anchor1).unwrap());
+
+        // Move f1 from dir_a -> dir_b.
+        let st1 = s
+            .apply_delta_page(d, &[item("f1", Some("dir_b"), "doc.txt", false)], None, Some("d2"))
+            .unwrap();
+        assert_eq!(st1.upserted, 1);
+        let changed1: Vec<String> = s
+            .remote_changes_since(d, anchor1, 100)
+            .unwrap()
+            .into_iter()
+            .map(|(_, r)| r.id)
+            .collect();
+        assert!(changed1.contains(&"f1".to_string()));
+        assert!(changed1.contains(&"dir_a".to_string()));
+        assert!(!s.root_changed_since(d, anchor1).unwrap());
+
+        // Move f2 from root -> dir_b.
+        let anchor2 = s.change_anchor(d).unwrap();
+        let st2 = s
+            .apply_delta_page(d, &[item("f2", Some("dir_b"), "top.txt", false)], None, Some("d3"))
+            .unwrap();
+        assert_eq!(st2.upserted, 1);
+        assert!(s.root_changed_since(d, anchor2).unwrap());
     }
 }
