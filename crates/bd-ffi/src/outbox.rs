@@ -354,9 +354,11 @@ fn handle_permanent_refusal(
     err: &WriteError,
     ctx: &ReplayContext<'_>,
 ) {
-    // Update reactive permission / lock bits in `items` on 403 / 423.
-    match err {
-        WriteError::AccessDenied(_) => match op.kind {
+    // Update reactive permission bits in `items` on 403.
+    // Transient HTTP 423 / `resourceLocked` locks expire without a delta event;
+    // do not persist them into `CHECKED_OUT_OTHER`.
+    if let WriteError::AccessDenied(_) = err {
+        match op.kind {
             PendingOpKind::CreateFolder => {
                 if let Some(parent) = op.parent_id.as_deref() {
                     let _ = store.remote_clear_perm_bit(drive, parent, ItemPermissions::ADD);
@@ -375,13 +377,7 @@ fn handle_permanent_refusal(
                     let _ = store.remote_clear_perm_bit(drive, &op.target_id, ItemPermissions::EDIT);
                 }
             }
-        },
-        WriteError::Locked(_) => {
-            if matches!(op.kind, PendingOpKind::Move | PendingOpKind::Delete) {
-                let _ = store.remote_set_perm_bit(drive, &op.target_id, ItemPermissions::CHECKED_OUT_OTHER);
-            }
         }
-        _ => {}
     }
 
     let action = op.kind.as_str();

@@ -1,10 +1,12 @@
 //! The engine's three trees: remote (`items`), local (`local_nodes`) and
 //! synced (`synced`, the last state both sides agreed on).
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 use bd_model::{extract_etag_guid, ItemPermissions, RemoteItem};
 use rusqlite::{params, Connection, OptionalExtension, Row};
+use unicode_normalization::UnicodeNormalization;
 
 use crate::{Result, Store};
 
@@ -143,6 +145,32 @@ ALTER TABLE local_nodes ADD COLUMN parked INTEGER NOT NULL DEFAULT 0;
 CREATE INDEX local_nodes_file ON local_nodes (drive_id, file_id) WHERE file_id <> 0;
 "#;
 
+pub(crate) const SCHEMA_V16: &str = r#"
+-- Heal stranded CHECKED_OUT_OTHER (bit 8) flags left behind by earlier reactive
+-- 423 Locked responses on drives without authoritative SharePoint REST sync, and
+-- bump change_seq so mounts refresh stale read-only/lock attributes on disk.
+UPDATE drives
+SET change_seq = change_seq + 1
+WHERE perms_synced_at = 0
+  AND EXISTS (
+      SELECT 1 FROM items
+      WHERE items.drive_id = drives.drive_id
+        AND (items.perms & 8) != 0
+        AND items.checked_out_by IS NULL
+  );
+
+UPDATE items
+SET perms = (perms & ~8),
+    read_only = CASE
+        WHEN is_folder != 0 THEN ((perms & 1) = 0 OR (perms & 16) != 0)
+        ELSE ((perms & 2) = 0 OR ((perms & ~8) & 24) != 0)
+    END,
+    change_seq = (SELECT change_seq FROM drives WHERE drives.drive_id = items.drive_id)
+WHERE (perms & 8) != 0
+  AND checked_out_by IS NULL
+  AND drive_id IN (SELECT drive_id FROM drives WHERE perms_synced_at = 0);
+"#;
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DrivePermsState {
     pub synced_at: i64,
@@ -218,6 +246,16 @@ const TOMBSTONE_MARK: &str = "/remplacé/";
 /// Original name of a node, without the tombstone suffix if any.
 pub fn clean_name(name: &str) -> &str {
     name.split('/').next().unwrap_or(name)
+}
+
+/// Normalizes a filename to Unicode NFC (OneDrive's canonical form), borrowing
+/// without allocation when already NFC (including all ASCII names).
+pub(crate) fn to_nfc(name: &str) -> Cow<'_, str> {
+    if unicode_normalization::is_nfc(name) {
+        Cow::Borrowed(name)
+    } else {
+        Cow::Owned(name.nfc().collect())
+    }
 }
 
 /// Resolves the inherited permissions from a live parent folder (stripping
@@ -593,14 +631,24 @@ impl Store {
         Ok(st.query_row(params![drive, id], remote_row).optional()?)
     }
 
-    /// Live child of a remote folder, by name (ASCII case-insensitive, like OneDrive).
+    /// Live child of a remote folder, by name (NFC-normalized and ASCII case-insensitive, like OneDrive).
     pub fn remote_child(&self, drive: i64, parent_id: &str, name: &str) -> Result<Option<RemoteRow>> {
         let mut st = self.conn.prepare_cached(&format!(
             "SELECT {REMOTE_COLS} FROM items
              WHERE drive_id = ?1 AND remote_parent_id = ?2 AND name = ?3 COLLATE NOCASE
                AND remote_deleted = 0 LIMIT 1"
         ))?;
-        Ok(st.query_row(params![drive, parent_id, name], remote_row).optional()?)
+        let nfc = to_nfc(name);
+        if let Some(row) = st
+            .query_row(params![drive, parent_id, nfc.as_ref()], remote_row)
+            .optional()?
+        {
+            return Ok(Some(row));
+        }
+        if matches!(nfc, Cow::Owned(_)) {
+            return Ok(st.query_row(params![drive, parent_id, name], remote_row).optional()?);
+        }
+        Ok(None)
     }
 
     pub fn remote_has_live_children(&self, drive: i64, parent_id: &str) -> Result<bool> {
@@ -1117,16 +1165,25 @@ impl Store {
 
     /// Clears cached reactive read-only flags on a drive (e.g. on an explicit user refresh
     /// for drives without authoritative SharePoint REST permission sync) so newly granted
-    /// permissions take effect immediately, while preserving checkout lock bits.
+    /// permissions take effect immediately. Preserves `REQUIRE_CHECKOUT` and authoritative
+    /// SharePoint checkout locks (`checked_out_by IS NOT NULL`), while clearing any stranded
+    /// `CHECKED_OUT_OTHER` bit whose `checked_out_by` is NULL.
     pub fn remote_clear_read_only(&self, drive: i64) -> Result<usize> {
         let full = ItemPermissions::FULL.bits() as i64;
-        let targets: Vec<(i64, bool, i64, bool)> = {
+        let targets: Vec<(i64, bool, i64, bool, bool)> = {
             let mut sel = self.conn.prepare_cached(
-                "SELECT local_id, is_folder, perms, read_only FROM items
-                 WHERE drive_id = ?1 AND remote_deleted = 0 AND ((perms & ?2) != ?2 OR (read_only = 1 AND (perms & 24) = 0))
+                "SELECT local_id, is_folder, perms, read_only, checked_out_by IS NOT NULL FROM items
+                 WHERE drive_id = ?1 AND remote_deleted = 0
+                   AND (
+                       (perms & ?2) != ?2
+                       OR (read_only = 1 AND (perms & 24) = 0)
+                       OR ((perms & 8) != 0 AND checked_out_by IS NULL)
+                   )
                  ORDER BY local_id",
             )?;
-            let rows = sel.query_map(params![drive, full], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
+            let rows = sel.query_map(params![drive, full], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+            })?;
             rows.collect::<rusqlite::Result<_>>()?
         };
         if targets.is_empty() {
@@ -1141,9 +1198,14 @@ impl Store {
                 let mut upd = conn.prepare_cached(
                     "UPDATE items SET perms = ?2, read_only = ?3, change_seq = ?4 WHERE local_id = ?1",
                 )?;
-                for &(lid, is_folder, old_bits, old_ro) in chunk {
+                for &(lid, is_folder, old_bits, old_ro, has_checkout_owner) in chunk {
+                    let preserved_mask = if has_checkout_owner {
+                        ItemPermissions::CHECKED_OUT_OTHER | ItemPermissions::REQUIRE_CHECKOUT
+                    } else {
+                        ItemPermissions::REQUIRE_CHECKOUT
+                    };
                     let restored = ItemPermissions::from_bits(
-                        (u8::try_from(old_bits).unwrap_or(0) & (ItemPermissions::CHECKED_OUT_OTHER | ItemPermissions::REQUIRE_CHECKOUT))
+                        (u8::try_from(old_bits).unwrap_or(0) & preserved_mask)
                             | ItemPermissions::FULL.bits(),
                     );
                     let new_bits = restored.bits() as i64;
@@ -1691,25 +1753,43 @@ mod tests {
 
         assert!(store.remote_set_perm_bit(drive, "f1", ItemPermissions::CHECKED_OUT_OTHER).unwrap());
         assert!(store.remote_get(drive, "f1").unwrap().unwrap().read_only);
+        // Mark f1 with an authoritative SharePoint checkout owner so remote_clear_read_only preserves it.
+        store
+            .conn
+            .execute(
+                "UPDATE items SET checked_out_by = 'colleague@example.com' WHERE drive_id = ?1 AND remote_id = 'f1'",
+                [drive],
+            )
+            .unwrap();
+
+        // Add f3 with an orphaned CHECKED_OUT_OTHER bit (no checked_out_by, e.g. legacy reactive 423).
+        store.remote_put(drive, &remote_item("f3", Some("root"), "c.txt", false)).unwrap();
+        assert!(store.remote_set_perm_bit(drive, "f3", ItemPermissions::CHECKED_OUT_OTHER).unwrap());
+        assert!(store.remote_get(drive, "f3").unwrap().unwrap().read_only);
 
         store.remote_set_read_only(drive, "f2", true).unwrap();
         assert!(store.remote_get(drive, "f2").unwrap().unwrap().read_only);
 
-        // remote_clear_read_only restores FULL bits while preserving CHECKED_OUT_OTHER lock.
+        // remote_clear_read_only restores FULL bits, preserves authoritative checkouts (f1),
+        // and clears orphaned reactive locks without a checkout owner (f3).
         let cleared = store.remote_clear_read_only(drive).unwrap();
-        assert_eq!(cleared, 2);
+        assert_eq!(cleared, 3);
         let f1_after = store.remote_get(drive, "f1").unwrap().unwrap();
         assert_ne!(f1_after.perms.bits() & ItemPermissions::DELETE, 0);
         assert!(f1_after.perms.is_checked_out_other());
         assert!(!f1_after.perms.can_delete()); // still locked by another user's checkout
         let f2_after = store.remote_get(drive, "f2").unwrap().unwrap();
         assert!(!f2_after.read_only);
+        let f3_after = store.remote_get(drive, "f3").unwrap().unwrap();
+        assert!(!f3_after.perms.is_checked_out_other());
+        assert!(f3_after.perms.can_delete());
+        assert!(!f3_after.read_only);
 
         // Drive-wide default perms fallback.
         let applied = store
             .remote_apply_drive_default_perms(drive, ItemPermissions::READ_ONLY)
             .unwrap();
-        assert_eq!(applied, 3);
+        assert_eq!(applied, 4);
         assert_eq!(
             store.remote_apply_drive_default_perms(drive, ItemPermissions::READ_ONLY).unwrap(),
             0
@@ -1726,7 +1806,7 @@ mod tests {
             .execute("UPDATE items SET unique_id = NULL WHERE drive_id = ?1", [drive])
             .unwrap();
         let backfilled = store.backfill_unique_ids(drive).unwrap();
-        assert_eq!(backfilled, 3);
+        assert_eq!(backfilled, 4);
         assert_eq!(store.backfill_unique_ids(drive).unwrap(), 0);
     }
 
@@ -1850,5 +1930,124 @@ mod tests {
         store.synced_forget(drive, "rem-1").unwrap();
         assert_eq!(store.synced_count(drive).unwrap(), 0);
         assert!(store.synced_by_node(node).unwrap().is_none());
+    }
+
+    #[test]
+    fn remote_child_and_effective_child_match_nfd_against_nfc() {
+        let (store, drive) = setup();
+        store.remote_put(drive, &remote_item("root", None, "root", true)).unwrap();
+        store
+            .remote_put(drive, &remote_item("vid", Some("root"), "Vid\u{00E9}os", true))
+            .unwrap();
+        store
+            .remote_put(drive, &remote_item("pj", Some("root"), "Pi\u{00E8}ces jointes", true))
+            .unwrap();
+
+        // NFD decomposed names must match NFC rows in both remote_child and effective_child.
+        assert_eq!(
+            store.remote_child(drive, "root", "Vide\u{0301}os").unwrap().unwrap().id,
+            "vid"
+        );
+        assert_eq!(
+            store
+                .remote_child(drive, "root", "Pie\u{0300}ces jointes")
+                .unwrap()
+                .unwrap()
+                .id,
+            "pj"
+        );
+        assert_eq!(
+            store
+                .effective_child(drive, "root", "Vide\u{0301}os")
+                .unwrap()
+                .unwrap()
+                .id,
+            "vid"
+        );
+        assert_eq!(
+            store
+                .effective_child(drive, "root", "Pie\u{0300}ces jointes")
+                .unwrap()
+                .unwrap()
+                .id,
+            "pj"
+        );
+    }
+
+    #[test]
+    fn schema_v16_heals_stranded_reactive_423_locks_while_preserving_real_checkouts() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("state.db");
+        {
+            let store = Store::open(&db_path).unwrap();
+            let acc = store
+                .upsert_account(AccountKind::Personal, None, "user@example.com")
+                .unwrap();
+            let personal_drive = store.upsert_drive(acc, "personal-drive").unwrap();
+            let sp_drive = store.upsert_drive(acc, "sp-drive").unwrap();
+
+            store
+                .remote_put(personal_drive, &remote_item("root", None, "root", true))
+                .unwrap();
+            store
+                .remote_put(personal_drive, &remote_item("stuck", Some("root"), "deck.pptx", false))
+                .unwrap();
+            store
+                .remote_put(personal_drive, &remote_item("checked_out", Some("root"), "co.docx", false))
+                .unwrap();
+            store
+                .remote_put(sp_drive, &remote_item("sp_root", None, "root", true))
+                .unwrap();
+            store
+                .remote_put(sp_drive, &remote_item("sp_file", Some("sp_root"), "sp.docx", false))
+                .unwrap();
+
+            // Simulate pre-v16 stranded reactive 423 lock (bit 8, checked_out_by IS NULL, perms_synced_at = 0).
+            store
+                .remote_set_perm_bit(personal_drive, "stuck", ItemPermissions::CHECKED_OUT_OTHER)
+                .unwrap();
+            // Simulate genuine checkout (checked_out_by IS NOT NULL).
+            store
+                .remote_set_perm_bit(personal_drive, "checked_out", ItemPermissions::CHECKED_OUT_OTHER)
+                .unwrap();
+            store
+                .conn
+                .execute(
+                    "UPDATE items SET checked_out_by = 'alice@example.com' WHERE drive_id = ?1 AND remote_id = 'checked_out'",
+                    [personal_drive],
+                )
+                .unwrap();
+            // Simulate SharePoint drive with REST perms sync (perms_synced_at > 0).
+            store
+                .drive_set_perms_meta(sp_drive, 1_700_000_000, false)
+                .unwrap();
+            store
+                .remote_set_perm_bit(sp_drive, "sp_file", ItemPermissions::CHECKED_OUT_OTHER)
+                .unwrap();
+
+            // Rewind user_version to 15 so reopening runs SCHEMA_V16.
+            store.conn.pragma_update(None, "user_version", 15_i64).unwrap();
+        }
+
+        let reopened = Store::open(&db_path).unwrap();
+        let drives = reopened.list_drives().unwrap();
+        let personal_drive = drives.iter().find(|d| d.kind == "personal").unwrap().drive_id;
+        let sp_drive = drives
+            .iter()
+            .find(|d| d.drive_id != personal_drive)
+            .unwrap()
+            .drive_id;
+
+        let stuck = reopened.remote_get(personal_drive, "stuck").unwrap().unwrap();
+        assert!(!stuck.perms.is_checked_out_other(), "stranded 423 lock must be healed");
+        assert!(stuck.perms.can_delete());
+        assert!(!stuck.read_only);
+
+        let checked_out = reopened.remote_get(personal_drive, "checked_out").unwrap().unwrap();
+        assert!(checked_out.perms.is_checked_out_other(), "real checkout must stay locked");
+        assert!(checked_out.read_only);
+
+        let sp_file = reopened.remote_get(sp_drive, "sp_file").unwrap().unwrap();
+        assert!(sp_file.perms.is_checked_out_other(), "SharePoint REST checkout must stay locked");
     }
 }

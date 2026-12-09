@@ -139,4 +139,10 @@ final class ItemTests: XCTestCase {
         )
         XCTAssertNil(Item.engineVersion(of: rawVersion))
     }
+
+    func testProviderErrorNeverReturnsBareFilenameCollisionForNameTaken() {
+        let err = Enumerator.providerError(EngineError(code: "name_taken", message: "an item with this name already exists")) as NSError
+        XCTAssertEqual(err.domain, NSFileProviderErrorDomain)
+        XCTAssertEqual(err.code, NSFileProviderError.Code.cannotSynchronize.rawValue)
+    }
 }

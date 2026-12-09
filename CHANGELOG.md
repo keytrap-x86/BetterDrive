@@ -3,6 +3,12 @@
 What changed in each version of BetterDrive. The release notes on GitHub are
 taken from this file.
 
+## [0.3.35]
+
+### Fixed
+- **macOS File Provider accented folder collisions & retry loops**: Normalizes incoming macOS NFD filenames to Unicode NFC across `FileProviderExtension`, `bd-ffi`, and `bd-store` (`remote_child` / `effective_child`) so folders like `Vidéos` and `Pièces jointes` match OneDrive's NFC names during `.mayAlreadyExist` adoption and collision lookups; refreshes once on remote `name_taken` collisions and never returns a bare `NSFileProviderError.filenameCollision` without `NSFileProviderErrorItemKey`.
+- **Windows stuck "locked on OneDrive" files & Cloud Files error mapping**: Stops caching transient HTTP 423 / `resourceLocked` responses as permanent `CHECKED_OUT_OTHER` bits in SQLite, adds a `SCHEMA_V16` migration (and `remote_clear_read_only` cleanup) to heal existing stranded locks where `checked_out_by` is `NULL`, and maps Windows Cloud Files refusals to `CloudErrorKind::InUse`, `AccessDenied`, and `NetworkUnavailable` instead of `0x8007017B` (`NotSupported`).
+
 ## [0.3.34]
 
 ### Added

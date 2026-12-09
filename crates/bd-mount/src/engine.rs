@@ -527,10 +527,6 @@ impl Drive {
                 same_parent.then(|| (id.clone(), bd_model::ItemPermissions::EDIT))
             }
         };
-        let lock_target = match &op {
-            Op::Replace { id, .. } | Op::Delete { id, .. } | Op::Move { id, .. } => Some(id.clone()),
-            _ => None,
-        };
         let apply_reactive_error = |e: &WriteError| {
             if matches!(e, WriteError::AccessDenied(_)) {
                 if let (Some((target, bit)), Ok(provider)) = (&reactive_perm_target, self.locked()) {
@@ -545,15 +541,10 @@ impl Drive {
                         }
                     }
                 }
-            } else if matches!(e, WriteError::Locked(_)) {
-                if let (Some(target), Ok(provider)) = (&lock_target, self.locked()) {
-                    let _ = provider.store().remote_set_perm_bit(
-                        self.drive_id,
-                        target,
-                        bd_model::ItemPermissions::CHECKED_OUT_OTHER,
-                    );
-                }
             }
+            // Note: do NOT persist transient HTTP 423 / `resourceLocked` errors into
+            // `CHECKED_OUT_OTHER` — open-file locks release on OneDrive without a delta
+            // unlock event, so caching them locally permanently blocks subsequent retries.
         };
         let recorded = if structural {
             let plan = self.check(op)?;

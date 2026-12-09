@@ -122,7 +122,11 @@ final class Enumerator: NSObject, NSFileProviderEnumerator, @unchecked Sendable 
             return NSFileProviderError(.serverUnreachable)
         case "ignored": return NSFileProviderError(.excludedFromSync)
         case "name_taken":
-            return NSError(domain: NSFileProviderErrorDomain, code: NSFileProviderError.Code.filenameCollision.rawValue,
+            // `NSFileProviderReplicatedExtension` rejects `.filenameCollision` without
+            // `NSFileProviderErrorItemKey`; valid collisions are mapped via
+            // `FileProviderExtension.collisionAwareError`. Fall back to `.cannotSynchronize`
+            // so `fileproviderd` never enters an internal-error retry loop.
+            return NSError(domain: NSFileProviderErrorDomain, code: NSFileProviderError.Code.cannotSynchronize.rawValue,
                            userInfo: [NSLocalizedDescriptionKey: e.message])
         case "not_empty":
             return NSError(domain: NSFileProviderErrorDomain, code: NSFileProviderError.Code.directoryNotEmpty.rawValue,

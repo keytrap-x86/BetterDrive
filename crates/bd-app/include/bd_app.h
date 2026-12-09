@@ -8,65 +8,68 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+// Command sent from the macOS menu bar or parent host to the GPUI window process.
+enum BdAppCommand
+#ifdef __cplusplus
+  : int32_t
+#endif // __cplusplus
+ {
+  BdAppCommand_ShowWindow = 0,
+  BdAppCommand_Refresh = 1,
+  BdAppCommand_OpenFolder = 2,
+  BdAppCommand_Quit = 3,
+};
+#ifndef __cplusplus
+typedef int32_t BdAppCommand;
+#endif // __cplusplus
+
 // Current Finder File Provider domain state reported by the macOS host.
 enum BdFolderState
-#if defined(__cplusplus) || __STDC_VERSION__ >= 202311L
+#ifdef __cplusplus
   : int32_t
-#endif // defined(__cplusplus) || __STDC_VERSION__ >= 202311L
+#endif // __cplusplus
  {
   BdFolderState_Unknown = -1,
   BdFolderState_Disabled = 0,
   BdFolderState_Enabled = 1,
 };
 #ifndef __cplusplus
-#if __STDC_VERSION__ >= 202311L
-typedef enum BdFolderState BdFolderState;
-#else
 typedef int32_t BdFolderState;
-#endif // __STDC_VERSION__ >= 202311L
-#endif // __cplusplus
-
-// Result returned by the macOS launch-at-login callback.
-enum BdLoginItemStatus
-#if defined(__cplusplus) || __STDC_VERSION__ >= 202311L
-  : int32_t
-#endif // defined(__cplusplus) || __STDC_VERSION__ >= 202311L
- {
-  BdLoginItemStatus_Refused = -2,
-  BdLoginItemStatus_Disabled = 0,
-  BdLoginItemStatus_Enabled = 1,
-};
-#ifndef __cplusplus
-#if __STDC_VERSION__ >= 202311L
-typedef enum BdLoginItemStatus BdLoginItemStatus;
-#else
-typedef int32_t BdLoginItemStatus;
-#endif // __STDC_VERSION__ >= 202311L
 #endif // __cplusplus
 
 // Action requested for the macOS launch-at-login (`SMAppService.mainApp`) item.
 enum BdLoginItemAction
-#if defined(__cplusplus) || __STDC_VERSION__ >= 202311L
+#ifdef __cplusplus
   : int32_t
-#endif // defined(__cplusplus) || __STDC_VERSION__ >= 202311L
+#endif // __cplusplus
  {
   BdLoginItemAction_Query = -1,
   BdLoginItemAction_Disable = 0,
   BdLoginItemAction_Enable = 1,
 };
 #ifndef __cplusplus
-#if __STDC_VERSION__ >= 202311L
-typedef enum BdLoginItemAction BdLoginItemAction;
-#else
 typedef int32_t BdLoginItemAction;
-#endif // __STDC_VERSION__ >= 202311L
+#endif // __cplusplus
+
+// Result returned by the macOS launch-at-login callback.
+enum BdLoginItemStatus
+#ifdef __cplusplus
+  : int32_t
+#endif // __cplusplus
+ {
+  BdLoginItemStatus_Refused = -2,
+  BdLoginItemStatus_Disabled = 0,
+  BdLoginItemStatus_Enabled = 1,
+};
+#ifndef __cplusplus
+typedef int32_t BdLoginItemStatus;
 #endif // __cplusplus
 
 // Action requested for the official Microsoft OneDrive app on macOS.
 enum BdOneDriveAction
-#if defined(__cplusplus) || __STDC_VERSION__ >= 202311L
+#ifdef __cplusplus
   : int32_t
-#endif // defined(__cplusplus) || __STDC_VERSION__ >= 202311L
+#endif // __cplusplus
  {
   // Returns a bitmask: bit 0 = installed, bit 1 = running.
   BdOneDriveAction_Status = 0,
@@ -78,30 +81,7 @@ enum BdOneDriveAction
   BdOneDriveAction_OpenLoginItems = 3,
 };
 #ifndef __cplusplus
-#if __STDC_VERSION__ >= 202311L
-typedef enum BdOneDriveAction BdOneDriveAction;
-#else
 typedef int32_t BdOneDriveAction;
-#endif // __STDC_VERSION__ >= 202311L
-#endif // __cplusplus
-
-// Command sent from the macOS menu bar or parent host to the GPUI window process.
-enum BdAppCommand
-#if defined(__cplusplus) || __STDC_VERSION__ >= 202311L
-  : int32_t
-#endif // defined(__cplusplus) || __STDC_VERSION__ >= 202311L
- {
-  BdAppCommand_ShowWindow = 0,
-  BdAppCommand_Refresh = 1,
-  BdAppCommand_OpenFolder = 2,
-  BdAppCommand_Quit = 3,
-};
-#ifndef __cplusplus
-#if __STDC_VERSION__ >= 202311L
-typedef enum BdAppCommand BdAppCommand;
-#else
-typedef int32_t BdAppCommand;
-#endif // __STDC_VERSION__ >= 202311L
 #endif // __cplusplus
 
 // Security-scoped CloudStorage bookmark callback invoked by Swift during `audit_onedrive_unsynced`.
