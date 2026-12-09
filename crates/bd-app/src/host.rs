@@ -132,7 +132,18 @@ pub struct DetectedDrive {
     pub email: Option<String>,
     pub tenant_id: Option<String>,
     pub cid: Option<String>,
+    pub drive_id: Option<String>,
     pub web_url: Option<String>,
+    /// SharePoint SiteId GUID (when discovered from registry or OneDrive `libraryScope` `.ini`).
+    pub site_id: Option<String>,
+    /// SharePoint WebId GUID (when discovered from registry or OneDrive `libraryScope` `.ini`).
+    pub web_id: Option<String>,
+    /// SharePoint ListId GUID (when discovered from registry or OneDrive `libraryScope` `.ini`).
+    pub list_id: Option<String>,
+    /// SharePoint site display title (used for Graph URL/name fallback and UI grouping).
+    pub site_title: Option<String>,
+    /// SharePoint document library display title (used for Graph URL/name fallback).
+    pub library_title: Option<String>,
     pub folder: PathBuf,
     pub sync_root_id: Option<String>,
     /// Files already completely resident on disk (adopted with zero re-download).
@@ -149,6 +160,13 @@ pub struct DetectedDrive {
     /// True when this drive can be taken over in-place at its exact existing path.
     pub can_take_over_in_place: bool,
     pub warnings: Vec<String>,
+    /// Per-profile migration settings (Linux `onedrive` client profiles).
+    pub confdir: Option<PathBuf>,
+    pub sync_list: Option<PathBuf>,
+    pub skip_dir: Vec<String>,
+    pub skip_file: Vec<String>,
+    /// Bytes per second, for downloads and uploads alike. 0: no limit.
+    pub rate_limit: u64,
 }
 
 /// Summary returned after an in-place takeover of an existing OneDrive folder.
@@ -160,6 +178,17 @@ pub struct TakeoverSummary {
     pub pins_restored: usize,
     pub stubs_replaced: u64,
     pub unsynced_copied: u64,
+}
+
+/// Scope of an OneDrive discovery probe.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OneDriveDiscovery {
+    /// Lightweight status probe: checks running processes/services, autostart,
+    /// accounts/folders, and redirected profile folders without walking folder trees.
+    StatusOnly,
+    /// Full pre-flight discovery including per-drive folder audits, Office/GPO
+    /// checks, and hydrated/dehydrated metrics for first-run onboarding.
+    WithDriveAudit,
 }
 
 /// One folder excluded via OneDrive's Selective Sync settings (e.g. from local `.ini` files).
@@ -202,6 +231,10 @@ pub struct OneDriveFound {
     pub exclude: Vec<String>,
     /// Folders left unselected in OneDrive's Selective Sync settings.
     pub selective_sync_exclusions: Vec<SelectiveSyncExclusion>,
+    /// True when the OS sandbox requires a one-click folder grant before OneDrive folders can be inspected.
+    pub needs_folder_access: bool,
+    /// True when private OneDrive settings (limits, exclusions) cannot be read under App Sandbox.
+    pub settings_import_unavailable: bool,
 }
 
 impl OneDriveFound {
@@ -296,6 +329,10 @@ pub trait Host: Send + Sync + 'static {
     fn data_dir(&self) -> Result<PathBuf, String>;
     /// Application ID at Microsoft (public).
     fn client_id(&self) -> String;
+    /// Effective enterprise policy (OS managed policy -> env -> built-in defaults).
+    fn policy(&self) -> bd_auth::policy::EnterprisePolicy {
+        bd_auth::policy::EnterprisePolicy::load_or_default()
+    }
     fn version(&self) -> String;
     /// Name of the system's file manager, as shown to the person.
     fn file_manager(&self) -> &'static str;
@@ -345,6 +382,12 @@ pub trait Host: Send + Sync + 'static {
     /// Opens an item inside the synced folder (by its relative OneDrive path).
     /// False: the window falls back to opening `local_path(what)`.
     fn open_item(&self, _what: &str) -> bool {
+        false
+    }
+    /// Opens an Office document with native AutoSave via an `ms-word:` / `ms-excel:` /
+    /// `ms-powerpoint:` URI, falling back to `web_url` or the local file if needed.
+    /// False: the window falls back to opening `office_uri` directly.
+    fn open_office_item(&self, _what: &str, _office_uri: &str, _web_url: &str) -> bool {
         false
     }
     /// Reveals an item inside the synced folder in the file manager.
@@ -400,9 +443,30 @@ pub trait Host: Send + Sync + 'static {
             .map(|p| dir_disk_usage(&p))
     }
 
-    /// Looks for the official OneDrive app. `None`: not installed, or unknown here.
+    /// Looks for the official OneDrive app (full pre-flight discovery including
+    /// per-drive folder audits). `None`: not installed, or unknown here.
     fn find_onedrive(&self) -> Option<OneDriveFound> {
         None
+    }
+    /// Lightweight probe of live OneDrive status (running, autostart, accounts/folders,
+    /// and redirected profile folders) without walking OneDrive folder trees.
+    fn find_onedrive_status(&self) -> Option<OneDriveFound> {
+        self.find_onedrive()
+    }
+    /// Prompts the user for read-only access to the OneDrive CloudStorage folder (macOS App Sandbox)
+    /// and re-scans the OneDrive inventory.
+    fn request_onedrive_folder_access(&self) -> Result<Option<OneDriveFound>, String> {
+        Ok(self.find_onedrive())
+    }
+    /// Audits 100% locally materialized files inside granted OneDrive folders against `state.db`
+    /// using `QuickXorHash`, returning `(drive_folder, unsynced_relative_paths)` pairs.
+    fn audit_onedrive_unsynced(&self, _account_data_dir: &std::path::Path) -> Result<Vec<(PathBuf, Vec<String>)>, String> {
+        Ok(Vec::new())
+    }
+    /// Copies confirmed unsynced files from `source_root` into this account's BetterDrive folder
+    /// without altering or deleting source files.
+    fn copy_onedrive_unsynced(&self, _source_root: &std::path::Path, _rel_paths: &[String]) -> Result<u64, String> {
+        Ok(0)
     }
     /// Makes BetterDrive the app that the "Sync" button of a SharePoint
     /// library opens, where the system lets an app say so itself.
@@ -465,10 +529,25 @@ pub trait Host: Send + Sync + 'static {
     ) -> Result<TakeoverSummary, String> {
         Err(rust_i18n::t!("error.not_on_this_system").into_owned())
     }
+    /// Takes over `onedrive_folder` in-place as part of a coordinated multi-drive batch
+    /// where the official OneDrive client has already been stopped once in Phase 3.
+    fn take_over_onedrive_folder_without_stopping(
+        &self,
+        onedrive_folder: &std::path::Path,
+        account_data_dir: &std::path::Path,
+    ) -> Result<TakeoverSummary, String> {
+        self.take_over_onedrive_folder(onedrive_folder, account_data_dir)
+    }
     /// Cleanly reverts an in-place takeover so the official OneDrive client can
     /// resume managing the folder without placeholder conflicts.
     fn revert_onedrive_takeover(&self) -> Result<(), String> {
         Err(rust_i18n::t!("error.not_on_this_system").into_owned())
+    }
+    /// Reverts only this account's taken-over BetterDrive root (unregistering its sync root,
+    /// scrubbing placeholders / restoring Linux backup, and clearing its per-account record)
+    /// without relaunching OneDrive yet — used by atomic multi-root rollback.
+    fn revert_takeover_root_only(&self) -> Result<(), String> {
+        self.revert_onedrive_takeover()
     }
     /// Opens the OS Login Items settings screen when the user explicitly asks
     /// (macOS does not let an app disable another app's login item programmatically).
@@ -604,6 +683,7 @@ pub(crate) fn available_disk_space_at(path: &std::path::Path) -> Option<u64> {
     while let Some(p) = current {
         if p.exists() {
             let c_path = CString::new(p.as_os_str().as_bytes()).ok()?;
+            // SAFETY: `libc::statvfs` is a plain C struct where all-zero is a valid initial state.
             let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
             // SAFETY: `c_path` is a valid NUL-terminated path and `stat` is a writable out-param.
             if unsafe { libc::statvfs(c_path.as_ptr(), &mut stat) } == 0 {
@@ -678,4 +758,46 @@ pub(crate) fn dir_disk_usage(root: &std::path::Path) -> (u64, u64) {
         }
     }
     (files, bytes)
+}
+
+/// Snapshot of an account's `folder-place`, `folder-name`, and in-memory folder path
+/// captured before an in-place takeover so mid-way failures restore the prior config.
+#[cfg(any(windows, test))]
+pub(crate) struct FolderConfigSnapshot {
+    place: Option<Vec<u8>>,
+    name: Option<Vec<u8>>,
+    folder: PathBuf,
+}
+
+#[cfg(any(windows, test))]
+impl FolderConfigSnapshot {
+    pub(crate) fn capture(data_dir: &std::path::Path, folder: PathBuf) -> Self {
+        Self {
+            place: std::fs::read(data_dir.join("folder-place")).ok(),
+            name: std::fs::read(data_dir.join("folder-name")).ok(),
+            folder,
+        }
+    }
+
+    pub(crate) fn restore(&self, data_dir: &std::path::Path, slot: &Mutex<PathBuf>) {
+        match &self.place {
+            Some(bytes) => {
+                let _ = std::fs::write(data_dir.join("folder-place"), bytes);
+            }
+            None => {
+                let _ = std::fs::remove_file(data_dir.join("folder-place"));
+            }
+        }
+        match &self.name {
+            Some(bytes) => {
+                let _ = std::fs::write(data_dir.join("folder-name"), bytes);
+            }
+            None => {
+                let _ = std::fs::remove_file(data_dir.join("folder-name"));
+            }
+        }
+        if let Ok(mut current) = slot.lock() {
+            *current = self.folder.clone();
+        }
+    }
 }

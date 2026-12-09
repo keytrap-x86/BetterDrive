@@ -19,9 +19,11 @@ mac-host = []
 
 [dependencies]
 bd-activity.workspace = true
-bd-ffi = { path = "../bd-ffi" }
+bd-auth.workspace = true
+bd-ffi.workspace = true
+bd-hash.workspace = true
 bd-model.workspace = true
-gpui-kit = "0.12"
+gpui-kit = { version = "0.12", default-features = false, features = ["gpui-pre", "component", "assets"] }
 serde_json.workspace = true
 futures = "0.3"
 rust-i18n = "4"
@@ -29,36 +31,39 @@ sys-locale = "0.3"
 serde.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
-chrono = { version = "0.4", default-features = false, features = ["clock"] }
+chrono = { workspace = true, features = ["clock"] }
 
 [target.'cfg(unix)'.dependencies]
-libc = "0.2"
+libc.workspace = true
 
 [target.'cfg(windows)'.dependencies]
-bd-cloudfiles = { path = "../bd-cloudfiles" }
-bd-hash.workspace = true
-bd-mount = { path = "../bd-mount" }
-dirs = "5"
+bd-cloudfiles.workspace = true
+bd-mount.workspace = true
+dirs.workspace = true
 tray-icon = "0.28"
-winreg = "0.56"
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_Com", "Win32_System_Threading", "Win32_System_ProcessStatus", "Win32_System_RemoteDesktop", "Win32_Security", "Win32_System_Diagnostics_ToolHelp", "Win32_System_DataExchange", "Win32_System_Memory", "Win32_UI_WindowsAndMessaging", "Win32_UI_Shell"] }
-notify-rust = "4"
+winreg.workspace = true
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_Com", "Win32_System_Threading", "Win32_System_ProcessStatus", "Win32_System_RemoteDesktop", "Win32_Security", "Win32_System_Diagnostics_ToolHelp", "Win32_System_DataExchange", "Win32_System_Memory", "Win32_UI_WindowsAndMessaging", "Win32_UI_Shell"] }
+notify-rust.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
-bd-fuse = { path = "../bd-fuse" }
-bd-hash.workspace = true
-bd-mount = { path = "../bd-mount" }
-dirs = "5"
-notify-rust = "4"
+bd-fuse.workspace = true
+bd-mount.workspace = true
+dirs.workspace = true
+gpui-kit = { version = "0.12", default-features = false, features = ["x11"] }
+notify-rust.workspace = true
+rusqlite.workspace = true
 ksni = { version = "0.3", default-features = false, features = ["blocking", "async-io"] }
 
 [target.'cfg(windows)'.build-dependencies]
 winresource = "0.1"
 
 [dev-dependencies]
-bd-model.workspace = true
 bd-store.workspace = true
-tempfile = "3"
+rusqlite.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true
 
 # The Debian package: `cargo deb -p bd-app` after a release build of bd-app and betterdrive.
 [package.metadata.deb]
@@ -68,10 +73,21 @@ section = "net"
 priority = "optional"
 depends = "$auto, fuse3, libvulkan1"
 extended-description = "A light OneDrive client: the drive appears as a folder whose files are downloaded when they are opened."
+conf-files = ["/etc/betterdrive/policy.toml"]
 assets = [
     ["target/release/betterdrive-app", "usr/bin/betterdrive-app", "755"],
     ["target/release/betterdrive", "usr/bin/betterdrive", "755"],
     ["../../linux/betterdrive.desktop", "usr/share/applications/betterdrive.desktop", "644"],
     ["../../docs/icon.png", "usr/share/icons/hicolor/256x256/apps/betterdrive.png", "644"],
     ["../../linux/README.md", "usr/share/doc/betterdrive/README.md", "644"],
+    ["../../linux/file-managers/dolphin/betterdrive.desktop", "usr/share/kio/servicemenus/betterdrive.desktop", "644"],
+    ["../../linux/file-managers/nemo/betterdrive-share.nemo_action", "usr/share/nemo/actions/betterdrive-share.nemo_action", "644"],
+    ["../../linux/file-managers/nemo/betterdrive-copy-link.nemo_action", "usr/share/nemo/actions/betterdrive-copy-link.nemo_action", "644"],
+    ["../../linux/file-managers/nemo/betterdrive-manage-access.nemo_action", "usr/share/nemo/actions/betterdrive-manage-access.nemo_action", "644"],
+    ["../../linux/file-managers/nemo/betterdrive-view-online.nemo_action", "usr/share/nemo/actions/betterdrive-view-online.nemo_action", "644"],
+    ["../../linux/file-managers/nemo/betterdrive-version-history.nemo_action", "usr/share/nemo/actions/betterdrive-version-history.nemo_action", "644"],
+    ["../../linux/file-managers/nemo/betterdrive-free-file.nemo_action", "usr/share/nemo/actions/betterdrive-free-file.nemo_action", "644"],
+    ["../../linux/file-managers/nautilus/betterdrive_nautilus.py", "usr/share/nautilus-python/extensions/betterdrive_nautilus.py", "644"],
+    ["../../linux/file-managers/nemo/betterdrive_nemo.py", "usr/share/nemo-python/extensions/betterdrive_nemo.py", "644"],
+    ["../../linux/policy.toml", "etc/betterdrive/policy.toml", "644"],
 ]

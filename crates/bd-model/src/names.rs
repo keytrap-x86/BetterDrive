@@ -193,9 +193,111 @@ fn is_numbered_device(stem: &str) -> bool {
         && b[3].is_ascii_digit()
 }
 
+/// Sanitizes a computer/device label so it is safe to embed in a OneDrive filename.
+fn sanitize_conflict_label(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .filter(|c| !FORBIDDEN.contains(c) && !c.is_control())
+        .collect();
+    let trimmed = cleaned.trim().trim_end_matches('.');
+    if trimmed.is_empty() || contains_vti_ascii(trimmed) {
+        "PC".to_owned()
+    } else {
+        let mut out = String::new();
+        let mut units = 0usize;
+        for ch in trimmed.chars() {
+            let u = ch.len_utf16();
+            if units + u > 48 {
+                break;
+            }
+            out.push(ch);
+            units += u;
+        }
+        let out = out.trim().trim_end_matches('.');
+        if out.is_empty() {
+            "PC".to_owned()
+        } else {
+            out.to_owned()
+        }
+    }
+}
+
+/// Returns a sanitized short computer name for conflict copy filenames.
+pub fn computer_name() -> String {
+    let raw = std::env::var("COMPUTERNAME")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| std::env::var("HOSTNAME").ok().filter(|s| !s.trim().is_empty()))
+        .or_else(|| {
+            std::fs::read_to_string("/etc/hostname")
+                .ok()
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or_else(|| "PC".to_owned());
+    let short = raw.split('.').next().unwrap_or(&raw);
+    sanitize_conflict_label(short)
+}
+
+/// Formats a conflict-copy filename following `{stem} (conflict {label}){ext}`
+/// (or `{stem} (conflict {label} {n}){ext}` for `n >= 2`), trimming `stem` if
+/// needed so the result stays within OneDrive's `MAX_NAME_UNITS` limit.
+pub fn conflict_name(name: &str, label: &str, n: u32) -> String {
+    let label = sanitize_conflict_label(label);
+    let (stem, ext) = match name.rfind('.') {
+        Some(i) if i > 0 => (&name[..i], &name[i..]),
+        _ => (name, ""),
+    };
+    let suffix = if n <= 1 {
+        format!(" (conflict {label}){ext}")
+    } else {
+        format!(" (conflict {label} {n}){ext}")
+    };
+    let suffix_units = suffix.encode_utf16().count();
+    let max_stem_units = MAX_NAME_UNITS.saturating_sub(suffix_units);
+    if stem.encode_utf16().count() <= max_stem_units {
+        return format!("{stem}{suffix}");
+    }
+    let mut trimmed = String::new();
+    let mut units = 0usize;
+    for ch in stem.chars() {
+        let u = ch.len_utf16();
+        if units + u > max_stem_units {
+            break;
+        }
+        trimmed.push(ch);
+        units += u;
+    }
+    let trimmed = trimmed.trim_end();
+    if trimmed.is_empty() {
+        format!("file{suffix}")
+    } else {
+        format!("{trimmed}{suffix}")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn conflict_names_follow_convention_and_respect_limits() {
+        assert_eq!(conflict_name("report.docx", "MacBook", 1), "report (conflict MacBook).docx");
+        assert_eq!(
+            conflict_name("report.docx", "MacBook", 2),
+            "report (conflict MacBook 2).docx"
+        );
+        assert_eq!(conflict_name("Makefile", "PC", 1), "Makefile (conflict PC)");
+        assert_eq!(conflict_name(".profile", "PC", 3), ".profile (conflict PC 3)");
+        assert_eq!(
+            conflict_name("archive.tar.gz", "My:PC/1.", 1),
+            "archive.tar (conflict MyPC1).gz"
+        );
+        let long = format!("{}.txt", "a".repeat(250));
+        let candidate = conflict_name(&long, "Workstation", 1);
+        assert!(candidate.ends_with(" (conflict Workstation).txt"));
+        assert_eq!(check_name(&candidate), None);
+    }
 
     #[test]
     fn ordinary_names_pass() {
