@@ -286,6 +286,21 @@ mod tests {
     }
 
     #[test]
+    fn focus_ring_stays_distinct_from_surfaces_in_both_modes() {
+        for dark in [false, true] {
+            let t = Tokens::for_mode(dark);
+            assert_ne!(
+                t.ring, t.surface,
+                "dark={dark}: focus ring must stay visible on cards"
+            );
+            assert_ne!(
+                t.ring, t.row_hover,
+                "dark={dark}: focus ring must stay visible on hovered rows"
+            );
+        }
+    }
+
+    #[test]
     fn bundled_font_names_are_non_generic() {
         assert_eq!(FONT_SANS, "IBM Plex Sans");
         assert_eq!(FONT_MONO, "IBM Plex Mono");
