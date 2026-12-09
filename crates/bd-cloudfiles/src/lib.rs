@@ -177,6 +177,35 @@ pub trait Source: Send + Sync + 'static {
     }
     /// Told when a change is refused, or fails after Windows applied it.
     fn refused(&self, _action: &str, _what: &str, _reason: &str) {}
+
+    /// Whether sync is currently paused (outbox replay waits without failing or marking stale).
+    fn is_paused(&self) -> bool {
+        false
+    }
+    /// Durably records a locally accepted delete in the outbox.
+    /// Returns `Ok(true)` if persisted by the source, or `Ok(false)` if this source
+    /// has no persistent outbox (in which case an in-memory fallback is used).
+    fn enqueue_delete(&self, _id: &str, _name: &str, _local_path: &str) -> Result<bool, String> {
+        Ok(false)
+    }
+    /// Durably records a locally accepted rename or move in the outbox.
+    /// Returns `Ok(true)` if persisted by the source, or `Ok(false)` if this source
+    /// has no persistent outbox.
+    fn enqueue_move(&self, _id: &str, _parent_id: &str, _name: &str, _local_path: &str) -> Result<bool, String> {
+        Ok(false)
+    }
+    /// Lists pending outbox mutations in causal order (`seq ASC`).
+    fn pending_mutations(&self) -> Result<Vec<OutboxEntry>, String> {
+        Ok(Vec::new())
+    }
+    /// Removes a completed or permanently refused outbox entry by its sequence number.
+    fn complete_mutation(&self, _seq: i64) -> Result<(), String> {
+        Ok(())
+    }
+    /// Records a transient error on an outbox entry, updating its attempt count and next retry time.
+    fn defer_mutation(&self, _seq: i64, _attempts: u32, _next_retry_at: i64) -> Result<(), String> {
+        Ok(())
+    }
 }
 
 /// How the folder is presented by Windows.
@@ -216,7 +245,9 @@ pub fn chunks(start: u64, end: u64) -> impl Iterator<Item = (u64, u64)> {
     })
 }
 
+pub mod outbox;
 pub mod takeover;
+pub use outbox::{OutboxEntry, OutboxKind, OutboxShield};
 
 #[cfg(windows)]
 mod acl_win;

@@ -5,11 +5,11 @@ use std::time::Duration;
 use bd_auth::Authenticator;
 #[cfg(windows)]
 use bd_cloudfiles::Presentation;
-use bd_cloudfiles::{Entry, Source};
+use bd_cloudfiles::{Entry, OutboxEntry, OutboxKind, Source};
 use bd_ffi::write::{self, Guard, Op, Plan, WriteError};
 use bd_graph::{GraphClient, RemoteDrive};
 use bd_provider::Provider;
-use bd_store::Store;
+use bd_store::{PendingMutationKind, Store};
 use bd_sync::observe_remote;
 use tokio::sync::Notify;
 
@@ -572,6 +572,75 @@ impl Source for Drive {
             reason: reason.to_owned(),
         });
     }
+
+    fn is_paused(&self) -> bool {
+        bd_ffi::prefs::sync(&self.data_dir).paused
+    }
+
+    fn enqueue_delete(&self, id: &str, name: &str, local_path: &str) -> Result<bool, String> {
+        let provider = self.locked()?;
+        provider
+            .store()
+            .outbox_enqueue_delete(self.drive_id, id, name, local_path)
+            .map(|_| true)
+            .map_err(|e| e.to_string())
+    }
+
+    fn enqueue_move(&self, id: &str, parent_id: &str, name: &str, local_path: &str) -> Result<bool, String> {
+        let provider = self.locked()?;
+        provider
+            .store()
+            .outbox_enqueue_move(self.drive_id, id, parent_id, name, local_path)
+            .map(|_| true)
+            .map_err(|e| e.to_string())
+    }
+
+    fn pending_mutations(&self) -> Result<Vec<OutboxEntry>, String> {
+        let provider = self.locked()?;
+        let rows = provider
+            .store()
+            .outbox_list(self.drive_id)
+            .map_err(|e| e.to_string())?;
+        Ok(rows
+            .into_iter()
+            .map(|m| {
+                let kind = match m.kind {
+                    PendingMutationKind::Delete => OutboxKind::Delete,
+                    PendingMutationKind::Move { parent_id } => OutboxKind::Move {
+                        parent_id,
+                        name: m.name.clone(),
+                    },
+                };
+                OutboxEntry {
+                    seq: m.seq,
+                    item_id: m.item_id,
+                    kind,
+                    name: m.name,
+                    local_path: m.local_path,
+                    attempts: m.attempts,
+                    next_retry_at: m.next_retry_at,
+                }
+            })
+            .collect())
+    }
+
+    fn complete_mutation(&self, seq: i64) -> Result<(), String> {
+        let provider = self.locked()?;
+        provider
+            .store()
+            .outbox_complete(self.drive_id, seq)
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+
+    fn defer_mutation(&self, seq: i64, attempts: u32, next_retry_at: i64) -> Result<(), String> {
+        let provider = self.locked()?;
+        provider
+            .store()
+            .outbox_defer(self.drive_id, seq, attempts, next_retry_at)
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
 }
 
 fn entry_of(item: bd_provider::Item) -> Entry {
@@ -842,6 +911,8 @@ async fn serve(
             _ = ticks.tick() => {}
         }
         let now = bd_ffi::prefs::sync(&config.data_dir);
+        #[cfg(windows)]
+        let resumed = prefs.paused && !now.paused;
         if now.hidden_folders != prefs.hidden_folders || now.paused != prefs.paused {
             refresh = true;
             #[cfg(windows)]
@@ -852,6 +923,10 @@ async fn serve(
         prefs = now;
         if prefs.paused {
             continue;
+        }
+        #[cfg(windows)]
+        if resumed {
+            mounted.wake_outbox();
         }
         // What was created or modified in the folder goes first.
         tokio::task::block_in_place(|| mounted.send_local_changes());
@@ -991,10 +1066,132 @@ pub fn unregister(data_dir: &Path) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use bd_model::{AccountKind, RemoteChange, RemoteItem};
+
+    fn test_drive(data_dir: &Path, write_folder: WriteFolder) -> (Drive, tokio::runtime::Runtime) {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let mut store = Store::open(&data_dir.join("state.db")).unwrap();
+        let account = store
+            .upsert_account(AccountKind::Personal, None, "alice@example.com")
+            .unwrap();
+        let drive_id = store.upsert_drive(account, "drive-1").unwrap();
+        let mk = |id: &str, parent: Option<&str>, name: &str, is_folder: bool| {
+            RemoteChange::Upsert(RemoteItem {
+                id: id.into(),
+                parent_id: parent.map(str::to_owned),
+                name: name.into(),
+                is_folder,
+                size: 0,
+                etag: Some("e1".into()),
+                ctag: Some("c1".into()),
+                quick_xor_hash: None,
+                modified: None,
+                package: false,
+                shared: false,
+                checked_out_by: None,
+            })
+        };
+        store
+            .apply_delta_page(
+                drive_id,
+                &[
+                    mk("root", None, "root", true),
+                    mk("dir", Some("root"), "Docs", true),
+                    mk("f1", Some("dir"), "a.txt", false),
+                    mk("f2", Some("root"), "b.txt", false),
+                ],
+                None,
+                Some("d1"),
+            )
+            .unwrap();
+        let provider = Provider::new(store, drive_id);
+        let auth = Arc::new(Authenticator::new(data_dir.join("token.json")));
+        let graph = GraphClient::new(auth).unwrap();
+        let fixed = match &write_folder {
+            WriteFolder::Path(p) => Some(folder_at(&provider, drive_id, "root", p).unwrap()),
+            _ => None,
+        };
+        let drive = Drive {
+            provider: Mutex::new(provider),
+            graph,
+            runtime: rt.handle().clone(),
+            drive_id,
+            root_id: "root".into(),
+            write_folder,
+            fixed,
+            data_dir: data_dir.to_owned(),
+            on_event: Arc::new(|_| {}),
+            downloading: Mutex::new(Default::default()),
+            account: "test".into(),
+        };
+        (drive, rt)
+    }
+
     #[test]
     fn graph_dates_become_unix_seconds() {
         assert_eq!(super::unix_seconds("2023-11-14T22:13:20Z"), Some(1_700_000_000));
         assert_eq!(super::unix_seconds("2023-11-14T22:13:20.123Z"), Some(1_700_000_000));
         assert_eq!(super::unix_seconds("yesterday"), None);
+    }
+
+    #[test]
+    fn drive_outbox_persists_coalesces_and_respects_pause_and_write_scope() {
+        let dir = tempfile::tempdir().unwrap();
+        let (drive, _rt) = test_drive(dir.path(), WriteFolder::Path("Docs".into()));
+
+        // Write scope refusal still happens immediately in check_delete / check_move.
+        assert!(drive.check_delete("f2").is_err());
+        assert!(drive.check_delete("f1").is_ok());
+        assert!(drive.check_move("f1", "dir", "renamed.txt").is_ok());
+
+        // Pause state reflects prefs.json.
+        assert!(!drive.is_paused());
+        std::fs::write(dir.path().join("prefs.json"), r#"{"paused":true}"#).unwrap();
+        assert!(drive.is_paused());
+
+        // Enqueue move, then supersede with delete; both persist durably in SQLite.
+        assert!(drive
+            .enqueue_move("f1", "dir", "renamed.txt", r"C:\Drive\Docs\renamed.txt")
+            .unwrap());
+        let queued = drive.pending_mutations().unwrap();
+        assert_eq!(queued.len(), 1);
+        assert_eq!(
+            queued[0].kind,
+            OutboxKind::Move {
+                parent_id: "dir".into(),
+                name: "renamed.txt".into(),
+            }
+        );
+
+        let seq_move = queued[0].seq;
+        drive.defer_mutation(seq_move, 2, 12345).unwrap();
+        let deferred = drive.pending_mutations().unwrap();
+        assert_eq!(deferred[0].attempts, 2);
+        assert_eq!(deferred[0].next_retry_at, 12345);
+
+        assert!(drive
+            .enqueue_delete("f1", "renamed.txt", r"C:\Drive\Docs\renamed.txt")
+            .unwrap());
+        let after_del = drive.pending_mutations().unwrap();
+        assert_eq!(after_del.len(), 1);
+        assert_eq!(after_del[0].kind, OutboxKind::Delete);
+        let seq_del = after_del[0].seq;
+        assert!(seq_del > seq_move);
+
+        // Stale complete_mutation(seq_move) does not remove seq_del.
+        drive.complete_mutation(seq_move).unwrap();
+        assert_eq!(drive.pending_mutations().unwrap().len(), 1);
+
+        // Completing seq_del clears the outbox.
+        drive.complete_mutation(seq_del).unwrap();
+        assert!(drive.pending_mutations().unwrap().is_empty());
+
+        // Unpausing reflects immediately.
+        std::fs::write(dir.path().join("prefs.json"), r#"{"paused":false}"#).unwrap();
+        assert!(!drive.is_paused());
     }
 }

@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::os::windows::fs::{MetadataExt as _, OpenOptionsExt as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use cloud_filter::error::{CResult, CloudErrorKind};
@@ -22,6 +22,7 @@ use cloud_filter::utility::{FileTime, WriteAt as _};
 use crate::acl_win::{
     clear_all_readonly_state, set_dir_readonly_acl, set_file_readonly, WritableDirGuard, WritableFileGuard,
 };
+use crate::outbox::{self, OutboxQueue, OutboxShield};
 use crate::{
     chunks, mark, read_mark, read_mark_locked, read_mark_read_only, read_mark_shared, Entry, Presentation, Refreshed,
     Sent, Source, SETTLE,
@@ -36,12 +37,6 @@ const READONLY_PROP_ID: i32 = 2;
 
 /// Two refusals of the same change closer than this are one attempt.
 const REPEAT: Duration = Duration::from_secs(2);
-/// Quiet window before flushing queued deletes so bottom-up folder deletes collapse into one.
-const DELETE_SETTLE: Duration = Duration::from_millis(250);
-/// Maximum wait before starting to flush a continuous burst of deletes.
-const DELETE_MAX_WAIT: Duration = Duration::from_millis(1500);
-/// Maximum retries for a delete that failed due to transient network/throttling issues.
-const MAX_DELETE_RETRIES: u8 = 5;
 /// Maximum retries for transient pin/dehydrate failures (e.g. Explorer preview handle).
 const MAX_PIN_RETRIES: u8 = 6;
 /// Cooldown after exhausting pin retries before a new event may try again.
@@ -89,19 +84,19 @@ fn system<E: std::fmt::Display>(step: &'static str) -> impl FnOnce(E) -> Error {
 pub struct Mount {
     watcher: Option<RootWatcher>,
     connection: Option<Connection<Filter>>,
-    deletes: Arc<DeleteQueue>,
-    delete_worker: Option<std::thread::JoinHandle<()>>,
+    outbox: Arc<OutboxQueue>,
+    outbox_worker: Option<std::thread::JoinHandle<()>>,
     path: PathBuf,
 }
 
 impl Drop for Mount {
     fn drop(&mut self) {
         // Stop watching first, then disconnect so Windows stops delivering new callbacks,
-        // and finally stop the delete worker.
+        // and finally stop the outbox worker (persisted SQLite entries remain intact).
         self.watcher.take();
         self.connection.take();
-        self.deletes.close();
-        if let Some(worker) = self.delete_worker.take() {
+        self.outbox.close();
+        if let Some(worker) = self.outbox_worker.take() {
             let _ = worker.join();
         }
     }
@@ -135,7 +130,8 @@ impl Mount {
         if let Some(root_entry) = filter.source.root_entry() {
             let _ = set_dir_readonly_acl(&self.path, root_entry.read_only);
         }
-        reconcile(&self.path, &filter.root_id, filter, &mut done)?;
+        let shield = filter.outbox_shield();
+        reconcile(&self.path, &filter.root_id, filter, &shield, &mut done)?;
         if done != Refreshed::default() {
             let mut parts = Vec::new();
             if done.created > 0 {
@@ -214,6 +210,11 @@ impl Mount {
     pub fn is_stale(&self) -> bool {
         self.filter().stale.load(Ordering::SeqCst)
     }
+
+    /// Wakes the background outbox replay worker (e.g. when sync resumes from pause).
+    pub fn wake_outbox(&self) {
+        self.outbox.wake();
+    }
 }
 
 fn identity(presentation: &Presentation) -> Result<SyncRootId, Error> {
@@ -279,7 +280,7 @@ pub fn mount(path: &Path, presentation: &Presentation, root_id: &str, source: Ar
     let stale = Arc::new(AtomicBool::new(false));
     let scan_dirty = Arc::new(AtomicBool::new(true));
     let touched = Arc::new(Mutex::new(HashSet::new()));
-    let deletes = Arc::new(DeleteQueue::new());
+    let outbox = Arc::new(OutboxQueue::new());
     let filter = Filter {
         source: source.clone(),
         root_id: root_id.to_owned(),
@@ -294,7 +295,7 @@ pub fn mount(path: &Path, presentation: &Presentation, root_id: &str, source: Ar
         touched: touched.clone(),
         refused_dirs: Mutex::new(HashSet::new()),
         pin_retries: Mutex::new(HashMap::new()),
-        deletes: deletes.clone(),
+        outbox: outbox.clone(),
         shared_icon: presentation.shared_icon.clone(),
         shared_label: if presentation.shared_label.is_empty() {
             "Shared".to_owned()
@@ -319,12 +320,19 @@ pub fn mount(path: &Path, presentation: &Presentation, root_id: &str, source: Ar
         presentation.display_name.clone(),
     )
     .map_err(system("watching the folder"))?;
-    let delete_worker = spawn_delete_worker(
-        deletes.clone(),
-        source,
-        stale,
-        presentation.display_name.clone(),
-    );
+    let outbox_worker = outbox::spawn_worker(outbox.clone(), source, stale, |local_path| {
+        if local_path.is_empty() {
+            return;
+        }
+        let path = PathBuf::from(local_path);
+        // Windows marks a renamed item as changed; its content is not.
+        if !path.is_dir()
+            && unmodified(&path)
+            && with_mark(&path, |p| p.mark_in_sync(true, None).map(|_| ())).is_ok()
+        {
+            tell_shell_item(path);
+        }
+    });
     bd_activity::log_info(
         "folder",
         &presentation.display_name,
@@ -337,8 +345,8 @@ pub fn mount(path: &Path, presentation: &Presentation, root_id: &str, source: Ar
     Ok(Mount {
         watcher: Some(watcher),
         connection: Some(connection),
-        deletes,
-        delete_worker,
+        outbox,
+        outbox_worker,
         path: path.to_owned(),
     })
 }
@@ -1062,7 +1070,13 @@ fn update_pinned(path: &Path, entry: &Entry, new_mark: &[u8], filter: &Filter) -
     replace_res
 }
 
-fn reconcile(dir: &Path, folder_id: &str, filter: &Filter, done: &mut Refreshed) -> Result<(), Error> {
+fn reconcile(
+    dir: &Path,
+    folder_id: &str,
+    filter: &Filter,
+    shield: &OutboxShield,
+    done: &mut Refreshed,
+) -> Result<(), Error> {
     if !listed(dir) {
         return Ok(());
     }
@@ -1087,11 +1101,19 @@ fn reconcile(dir: &Path, folder_id: &str, filter: &Filter, done: &mut Refreshed)
             // Never touch a placeholder temporarily renamed to a backup name during an
             // atomic safe-save (`ReplaceFileW` / Office): keep `id` in `present` so we
             // neither rename the backup back over the replacement nor create a duplicate.
-            if filter.is_swap_backup(id) || filter.source.stays_local(&item_name) {
+            if filter.is_swap_backup(id) || filter.source.stays_local(&item_name) || shield.is_deleted(id) {
                 present.insert(id.to_owned());
                 continue;
             }
             let Some(entry) = by_id.get(id).copied() else {
+                // Shield items with a pending move into this folder so reconcile never deletes them.
+                if shield.should_keep_missing_local(id) {
+                    present.insert(id.to_owned());
+                    if path.is_dir() {
+                        subdirs.push((path, id.to_owned()));
+                    }
+                    continue;
+                }
                 // Gone from the source. What was changed here and not sent stays.
                 if filter.as_own(id, || remove_synced(&path)) {
                     done.removed += 1;
@@ -1103,7 +1125,7 @@ fn reconcile(dir: &Path, folder_id: &str, filter: &Filter, done: &mut Refreshed)
                 continue;
             };
             present.insert(id.to_owned());
-            if item.file_name().to_string_lossy() != entry.name.as_str() {
+            if item.file_name().to_string_lossy() != entry.name.as_str() && !shield.should_skip_rename_back(id) {
                 let target = dir.join(&entry.name);
                 // `std::fs::rename` uses MOVEFILE_REPLACE_EXISTING on Windows: never clobber
                 // another existing file (which may hold unsent local edits). Case-only renames
@@ -1261,8 +1283,8 @@ fn reconcile(dir: &Path, folder_id: &str, filter: &Filter, done: &mut Refreshed)
             }
         }
         for entry in wanted.iter().filter(|e| !present.contains(&e.id)) {
-            // Never resurrect an item whose local deletion is still being sent to OneDrive.
-            if filter.is_deleting(&entry.id) {
+            // Never resurrect an item whose local deletion or move is still pending in the outbox.
+            if shield.should_skip_create(&entry.id) {
                 continue;
             }
             let local = dir.join(&entry.name);
@@ -1343,7 +1365,7 @@ fn reconcile(dir: &Path, folder_id: &str, filter: &Filter, done: &mut Refreshed)
     }
     // Drop `wanted`, `by_id` and `present` before recursing so peak RAM stays O(single dir).
     for (sub_path, sub_id) in subdirs {
-        reconcile(&sub_path, &sub_id, filter, done)?;
+        reconcile(&sub_path, &sub_id, filter, shield, done)?;
     }
     Ok(())
 }
@@ -1355,201 +1377,6 @@ fn path_key(path: &Path) -> String {
 
 fn same_path(a: &Path, b: &Path) -> bool {
     path_key(a) == path_key(b)
-}
-
-/// True when `ancestor` is a parent directory of `descendant` (case-insensitive on Windows).
-fn is_ancestor_path(ancestor: &Path, descendant: &Path) -> bool {
-    let anc = path_key(ancestor);
-    let desc = path_key(descendant);
-    let anc = anc.trim_end_matches(['\\', '/']);
-    if anc.is_empty() || desc.len() <= anc.len() || !desc.starts_with(anc) {
-        return false;
-    }
-    matches!(desc.as_bytes().get(anc.len()), Some(b'\\' | b'/'))
-}
-
-struct QueuedDelete {
-    id: String,
-    path: PathBuf,
-    name: String,
-    attempts: u8,
-}
-
-#[derive(Default)]
-struct DeleteState {
-    queue: Vec<QueuedDelete>,
-    in_flight: HashSet<String>,
-    settle_until: Option<Instant>,
-    first_queued: Option<Instant>,
-    closed: bool,
-}
-
-struct DeleteQueue {
-    state: Mutex<DeleteState>,
-    wake: Condvar,
-}
-
-impl DeleteQueue {
-    fn new() -> Self {
-        Self {
-            state: Mutex::new(DeleteState::default()),
-            wake: Condvar::new(),
-        }
-    }
-
-    fn push(&self, item: QueuedDelete) {
-        let now = Instant::now();
-        let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        if st.closed {
-            return;
-        }
-        if st.queue.iter().any(|q| q.id == item.id) || st.in_flight.contains(&item.id) {
-            return;
-        }
-        if st.first_queued.is_none() {
-            st.first_queued = Some(now);
-        }
-        st.settle_until = Some(now + DELETE_SETTLE);
-        st.queue.push(item);
-        self.wake.notify_one();
-    }
-
-    fn contains(&self, id: &str) -> bool {
-        let st = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        st.in_flight.contains(id) || st.queue.iter().any(|q| q.id == id)
-    }
-
-    fn close(&self) {
-        let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        st.closed = true;
-        self.wake.notify_all();
-    }
-}
-
-/// Collapses bottom-up child deletes whenever an ancestor folder is also in the batch.
-fn collapse_deletes(mut items: Vec<QueuedDelete>) -> (Vec<QueuedDelete>, usize) {
-    items.sort_by_key(|item| item.path.components().count());
-    let mut kept: Vec<QueuedDelete> = Vec::with_capacity(items.len());
-    let mut dropped = 0usize;
-    for item in items {
-        if kept.iter().any(|parent| is_ancestor_path(&parent.path, &item.path)) {
-            dropped += 1;
-        } else {
-            kept.push(item);
-        }
-    }
-    (kept, dropped)
-}
-
-fn spawn_delete_worker(
-    deletes: Arc<DeleteQueue>,
-    source: Arc<dyn Source>,
-    stale: Arc<AtomicBool>,
-    folder_label: String,
-) -> Option<std::thread::JoinHandle<()>> {
-    std::thread::Builder::new()
-        .name("betterdrive-deletes".into())
-        .spawn(move || loop {
-            let batch = {
-                let mut st = deletes.state.lock().unwrap_or_else(|p| p.into_inner());
-                loop {
-                    if st.closed {
-                        return;
-                    }
-                    if st.queue.is_empty() {
-                        st = deletes.wake.wait(st).unwrap_or_else(|p| p.into_inner());
-                        continue;
-                    }
-                    let now = Instant::now();
-                    let settle = st.settle_until.unwrap_or(now);
-                    let max_deadline = st.first_queued.map_or(settle, |f| f + DELETE_MAX_WAIT);
-                    let deadline = settle.min(max_deadline);
-                    if now < deadline {
-                        let (guard, _) = deletes
-                            .wake
-                            .wait_timeout(st, deadline.saturating_duration_since(now))
-                            .unwrap_or_else(|p| p.into_inner());
-                        st = guard;
-                        continue;
-                    }
-                    st.settle_until = None;
-                    st.first_queued = None;
-                    let drained = std::mem::take(&mut st.queue);
-                    let (kept, dropped) = collapse_deletes(drained);
-                    for item in &kept {
-                        st.in_flight.insert(item.id.clone());
-                    }
-                    break (kept, dropped);
-                }
-            };
-            let (kept, dropped) = batch;
-            if dropped > 0 {
-                bd_activity::log_info(
-                    "folder",
-                    &folder_label,
-                    format!(
-                        "Collapsed {dropped} child delete(s) into {} parent delete(s)",
-                        kept.len()
-                    ),
-                );
-            }
-            for mut item in kept {
-                let skip_or_closed = {
-                    let st = deletes.state.lock().unwrap_or_else(|p| p.into_inner());
-                    if st.closed {
-                        return;
-                    }
-                    st.queue.iter().any(|q| is_ancestor_path(&q.path, &item.path))
-                };
-                if skip_or_closed {
-                    deletes
-                        .state
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .in_flight
-                        .remove(&item.id);
-                    continue;
-                }
-                let result = source.delete(&item.id);
-                let retry_after = match result {
-                    Ok(()) => None,
-                    Err(reason) => {
-                        if source.passing() && item.attempts < MAX_DELETE_RETRIES {
-                            item.attempts += 1;
-                            let wait = Duration::from_secs(u64::from(item.attempts).saturating_mul(2).min(10));
-                            bd_activity::log_warn(
-                                "folder",
-                                &folder_label,
-                                format!(
-                                    "Retry {}/{MAX_DELETE_RETRIES} deleting {} in {}s: {reason}",
-                                    item.attempts,
-                                    item.name,
-                                    wait.as_secs()
-                                ),
-                            );
-                            Some(wait)
-                        } else {
-                            stale.store(true, Ordering::SeqCst);
-                            source.refused("delete", &item.name, &reason);
-                            None
-                        }
-                    }
-                };
-                {
-                    let mut st = deletes.state.lock().unwrap_or_else(|p| p.into_inner());
-                    st.in_flight.remove(&item.id);
-                    if let Some(wait) = retry_after {
-                        if !st.closed {
-                            let wake_at = Instant::now() + wait;
-                            st.queue.push(item);
-                            st.first_queued = Some(wake_at);
-                            st.settle_until = Some(wake_at);
-                        }
-                    }
-                }
-            }
-        })
-        .ok()
 }
 
 /// Retry state for a path whose dehydration/hydration failed transiently.
@@ -1813,8 +1640,8 @@ struct Filter {
     refused_dirs: Mutex<HashSet<PathBuf>>,
     /// Per-path backoff for transient pin/dehydrate/hydrate failures.
     pin_retries: Mutex<HashMap<String, PinRetry>>,
-    /// Coalesced delete queue that collapses bottom-up child deletes into their parent folder.
-    deletes: Arc<DeleteQueue>,
+    /// Persistent outbox coordinator for locally accepted deletes, renames, and moves.
+    outbox: Arc<OutboxQueue>,
     /// Icon resource & tooltip for the Status-column Shared (`👤`) badge.
     shared_icon: String,
     shared_label: String,
@@ -2665,12 +2492,16 @@ impl Filter {
         }
     }
 
-    fn is_deleting(&self, id: &str) -> bool {
-        self.deletes.contains(id)
-            || matches!(
-                self.pending.lock().unwrap_or_else(|p| p.into_inner()).get(id),
-                Some(Pending::Delete)
-            )
+    fn outbox_shield(&self) -> OutboxShield {
+        let mut shield = self.outbox.shield(self.source.as_ref());
+        let pending = self.pending.lock().unwrap_or_else(|p| p.into_inner());
+        for (id, op) in pending.iter() {
+            match op {
+                Pending::Delete => shield.add_delete(id.clone()),
+                Pending::Move { parent_id, name } => shield.add_move(id.clone(), parent_id.clone(), name.clone()),
+            }
+        }
+        shield
     }
 
     fn is_swap_backup(&self, id: &str) -> bool {
@@ -2680,7 +2511,8 @@ impl Filter {
             .contains_key(id)
     }
 
-    /// Windows did what was allowed: repeat it in the source.
+    /// Windows did what was allowed: durably record it in the outbox before returning
+    /// (never performing network I/O on Cloud Files callback threads).
     fn finish(&self, request: &Request) {
         let Ok(id) = self.id_of(request) else { return };
         if self.is_own(request, &id) {
@@ -2689,34 +2521,24 @@ impl Filter {
         let Some(pending) = self.pending.lock().unwrap_or_else(|p| p.into_inner()).remove(&id) else {
             return;
         };
+        let local_path = request.path().to_string_lossy().into_owned();
+        let req_name = Self::name_of(request);
         match pending {
             Pending::Delete => {
-                // Coalesce deletes off Windows' callback threadpool so deleting a folder
-                // with hundreds of files collapses into a single recursive folder DELETE.
-                self.deletes.push(QueuedDelete {
-                    id,
-                    path: request.path(),
-                    name: Self::name_of(request),
-                    attempts: 0,
-                });
+                self.outbox
+                    .enqueue_delete(self.source.as_ref(), &self.stale, id, req_name, local_path);
             }
-            Pending::Move { parent_id, name } => match self.source.move_item(&id, &parent_id, &name) {
-                // Windows marks a renamed item as changed; its content is not.
-                Ok(()) => {
-                    let path = request.path();
-                    if !path.is_dir()
-                        && unmodified(&path)
-                        && with_mark(&path, |p| p.mark_in_sync(true, None).map(|_| ())).is_ok()
-                    {
-                        tell_shell_item(path);
-                    }
-                }
-                Err(reason) => {
-                    // The folder now differs from the source: the next refresh puts it back.
-                    self.stale.store(true, Ordering::SeqCst);
-                    self.source.refused("move", &Self::name_of(request), &reason);
-                }
-            },
+            Pending::Move { parent_id, name } => {
+                let display_name = if name.is_empty() { req_name } else { name };
+                self.outbox.enqueue_move(
+                    self.source.as_ref(),
+                    &self.stale,
+                    id,
+                    parent_id,
+                    display_name,
+                    local_path,
+                );
+            }
         }
     }
 
@@ -2785,10 +2607,14 @@ impl SyncFilter for Filter {
             return Err(CloudErrorKind::NotSupported);
         }
         let id = self.id_of(&request)?;
-        let entries = self
+        let shield = self.outbox_shield();
+        let entries: Vec<Entry> = self
             .source
             .children(&id)
-            .map_err(|_| CloudErrorKind::NetworkUnavailable)?;
+            .map_err(|_| CloudErrorKind::NetworkUnavailable)?
+            .into_iter()
+            .filter(|e| !shield.should_hide_in_folder(&e.id, &id))
+            .collect();
         let mut placeholders: Vec<_> = entries.iter().map(placeholder).collect();
         if ticket.pass_with_placeholders(&mut placeholders).is_err() {
             // A refresh may have created some of them just before: that is fine.
@@ -3024,26 +2850,6 @@ impl SyncFilter for Filter {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn collapse_deletes_drops_descendants_but_keeps_siblings() {
-        let item = |id: &str, path: &str| QueuedDelete {
-            id: id.into(),
-            path: PathBuf::from(path),
-            name: id.into(),
-            attempts: 0,
-        };
-        let (kept, dropped) = collapse_deletes(vec![
-            item("c1", r"D:\Docs\Cache\sub\a.class"),
-            item("c2", r"D:\Docs\Cache\sub\b.class"),
-            item("sub", r"D:\Docs\Cache\sub"),
-            item("root", r"D:\Docs\Cache"),
-            item("sibling", r"D:\Docs\Cache2\keep.txt"),
-        ]);
-        assert_eq!(dropped, 3);
-        let ids: Vec<&str> = kept.iter().map(|i| i.id.as_str()).collect();
-        assert_eq!(ids, vec!["root", "sibling"]);
-    }
 
     #[test]
     fn parse_notify_changes_decodes_records_and_rejects_malformed_buffers() {

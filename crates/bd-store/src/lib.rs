@@ -16,9 +16,11 @@ pub enum StoreError {
 
 pub type Result<T> = std::result::Result<T, StoreError>;
 
-const SCHEMA_VERSION: i64 = 10;
+const SCHEMA_VERSION: i64 = 11;
 
+mod outbox;
 mod trees;
+pub use outbox::{PendingMutation, PendingMutationKind};
 pub use trees::{clean_name, LocalRow, RemoteRow, SyncedRow};
 
 /// Remote columns only for now; the “local” and “synced” sets of the
@@ -114,7 +116,7 @@ impl Store {
         conn.pragma_update(None, "cache_size", -1024)?;
         let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         // Migrations in order: a database at version N gets steps N.. .
-        let steps: [&str; 10] = [
+        let steps: [&str; 11] = [
             SCHEMA_V1,
             trees::SCHEMA_V2,
             trees::SCHEMA_V3,
@@ -125,6 +127,7 @@ impl Store {
             trees::SCHEMA_V8,
             trees::SCHEMA_V9,
             trees::SCHEMA_V10,
+            outbox::SCHEMA_V11,
         ];
         if !(0..=SCHEMA_VERSION).contains(&version) {
             return Err(StoreError::SchemaTooNew(version));
@@ -149,7 +152,7 @@ impl Store {
     pub fn forget_everything(&self) -> Result<()> {
         self.immediate_tx(|conn| {
             // Delete in child-to-parent order so foreign_keys remains ON and rollback is safe.
-            for table in ["synced", "local_nodes", "items", "drives", "accounts"] {
+            for table in ["pending_mutations", "synced", "local_nodes", "items", "drives", "accounts"] {
                 conn.execute(&format!("DELETE FROM \"{table}\""), [])?;
             }
             Ok(())
