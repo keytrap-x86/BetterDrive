@@ -98,6 +98,15 @@ jobs:
       - name: Lint
         if: runner.os == 'Linux'
         run: cargo clippy --workspace --exclude bd-app --all-targets -- -D warnings
+      - name: Check C headers (cbindgen)
+        if: runner.os == 'Linux'
+        run: |
+          if ! command -v cbindgen >/dev/null 2>&1; then
+            cargo install cbindgen --version 0.28.0 --locked
+          fi
+          cbindgen --config crates/bd-ffi/cbindgen.toml --crate bd-ffi --output crates/bd-ffi/include/betterdrive.h
+          cbindgen --config crates/bd-app/cbindgen.toml --crate bd-app --output crates/bd-app/include/bd_app.h
+          git diff --exit-code crates/bd-ffi/include/betterdrive.h crates/bd-app/include/bd_app.h
       - name: Lint (Windows)
         if: runner.os == 'Windows'
         run: cargo clippy -p bd-cloudfiles --all-targets -- -D warnings

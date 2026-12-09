@@ -4283,6 +4283,156 @@ mod tests {
     }
 
     #[test]
+    fn bd_call_json_contract_fixtures_match_typed_swift_models() {
+        let dir = data_dir();
+        let path = CString::new(dir.path().to_str().unwrap()).unwrap();
+        let call_c = |handle: *mut BdHandle, req: &Value| -> Value {
+            let req_c = CString::new(req.to_string()).unwrap();
+            let raw = unsafe { bd_call(handle, req_c.as_ptr()) };
+            assert!(!raw.is_null(), "bd_call must never return NULL");
+            let text = unsafe { CStr::from_ptr(raw) }.to_str().unwrap().to_owned();
+            unsafe { bd_string_free(raw) };
+            serde_json::from_str(&text).unwrap()
+        };
+
+        let assert_engine_item_shape = |item: &Value| {
+            assert!(item["id"].is_string(), "EngineItem.id: {item}");
+            assert!(item["parent"].is_string() || item["parent"].is_null());
+            assert!(item["name"].is_string(), "EngineItem.name: {item}");
+            assert!(item["folder"].is_boolean(), "EngineItem.folder: {item}");
+            assert!(item["size"].is_i64() || item["size"].is_u64() || item["size"].is_null());
+            assert!(item["modified"].is_string() || item["modified"].is_null());
+            assert!(item["version"].is_string() || item["version"].is_null());
+            assert!(item["contentVersion"].is_string() || item["contentVersion"].is_null());
+            assert!(item["canWrite"].is_boolean());
+            assert!(item["canAdd"].is_boolean());
+            assert!(item["canDelete"].is_boolean());
+            assert!(item["readOnly"].is_boolean());
+            assert!(item["locked"].is_boolean());
+            assert!(item["shared"].is_boolean());
+        };
+
+        let handle = unsafe { bd_open(path.as_ptr()) };
+        assert!(!handle.is_null());
+
+        // root -> EngineItem
+        let root = call_c(handle, &json!({ "op": "root" }));
+        assert_engine_item_shape(&root["ok"]);
+        assert_eq!(root["ok"]["id"], "R");
+        assert_eq!(root["ok"]["folder"], true);
+
+        // item -> EngineItem? (present and null)
+        let item_hit = call_c(handle, &json!({ "op": "item", "id": "A" }));
+        assert_engine_item_shape(&item_hit["ok"]);
+        assert_eq!(item_hit["ok"]["name"], "a.txt");
+        let item_miss = call_c(handle, &json!({ "op": "item", "id": "does-not-exist" }));
+        assert!(item_miss.get("error").is_none());
+        assert!(item_miss["ok"].is_null());
+
+        // child -> EngineItem? (present and null)
+        let child_hit = call_c(handle, &json!({ "op": "child", "parent": "D", "name": "a.txt" }));
+        assert_engine_item_shape(&child_hit["ok"]);
+        assert_eq!(child_hit["ok"]["id"], "A");
+        let child_miss = call_c(handle, &json!({ "op": "child", "parent": "D", "name": "nope.txt" }));
+        assert!(child_miss.get("error").is_none());
+        assert!(child_miss["ok"].is_null());
+
+        // match_child -> EngineMatchChildResponse? (present and null)
+        let match_hit = call_c(
+            handle,
+            &json!({ "op": "match_child", "parent": "R", "name": "Docs", "folder": true }),
+        );
+        assert_eq!(match_hit["ok"]["matches"], true);
+        assert_engine_item_shape(&match_hit["ok"]["item"]);
+        let match_miss = call_c(
+            handle,
+            &json!({ "op": "match_child", "parent": "D", "name": "nope.txt", "folder": false }),
+        );
+        assert!(match_miss.get("error").is_none());
+        assert!(match_miss["ok"].is_null());
+
+        // children -> EngineChildrenResponse { items, next }
+        let children = call_c(
+            handle,
+            &json!({ "op": "children", "parent": "D", "cursor": Value::Null, "limit": 500 }),
+        );
+        let items = children["ok"]["items"].as_array().unwrap();
+        assert_eq!(items.len(), 1);
+        assert_engine_item_shape(&items[0]);
+        assert!(children["ok"]["next"].is_i64() || children["ok"]["next"].is_null());
+
+        // anchor -> Int64
+        let anchor = call_c(handle, &json!({ "op": "anchor" }));
+        let anchor_val = anchor["ok"].as_i64().unwrap();
+        assert!(anchor_val >= 1);
+
+        // changes -> EngineChangesResponse { updated, deleted, anchor, more }
+        let changes = call_c(handle, &json!({ "op": "changes", "anchor": 0, "limit": 500 }));
+        assert!(changes["ok"]["updated"].is_array());
+        for updated in changes["ok"]["updated"].as_array().unwrap() {
+            assert_engine_item_shape(updated);
+        }
+        assert!(changes["ok"]["deleted"].is_array());
+        assert!(changes["ok"]["anchor"].is_i64());
+        assert!(changes["ok"]["more"].is_boolean());
+
+        // status -> EngineStatusResponse { signedIn, ready }
+        let status = call_c(handle, &json!({ "op": "status" }));
+        assert!(status["ok"]["signedIn"].is_boolean());
+        assert!(status["ok"]["ready"].is_boolean());
+
+        // refresh -> error when not signed in, then skipped EngineRefreshResponse within min_interval
+        let refresh_err = call_c(handle, &json!({ "op": "refresh", "min_interval": Value::Null }));
+        assert_eq!(refresh_err["code"], "not_signed_in");
+        assert!(refresh_err["error"].is_string());
+        let refresh_skip = call_c(handle, &json!({ "op": "refresh", "min_interval": 60 }));
+        assert_eq!(refresh_skip["ok"]["skipped"], true);
+        assert_eq!(refresh_skip["ok"]["pages"], 0);
+        assert_eq!(refresh_skip["ok"]["upserted"], 0);
+        assert_eq!(refresh_skip["ok"]["deleted"], 0);
+
+        // Write & action request contracts deserialize cleanly and return structured error envelopes
+        // when offline / not signed in.
+        let src_file = dir.path().join("upload.txt");
+        std::fs::write(&src_file, b"hello").unwrap();
+        let dest_file = dir.path().join("download.txt");
+        for (req, expected_code) in [
+            (
+                json!({ "op": "fetch", "id": "A", "dest": dest_file }),
+                "not_signed_in",
+            ),
+            (
+                json!({ "op": "create_folder", "parent": "D", "name": "NewFolder" }),
+                "not_signed_in",
+            ),
+            (
+                json!({ "op": "create_file", "parent": "D", "name": "upload.txt", "src": src_file }),
+                "not_signed_in",
+            ),
+            (
+                json!({ "op": "move", "id": "A", "parent": "D", "name": "renamed.txt", "base": "e-A" }),
+                "not_signed_in",
+            ),
+            (
+                json!({ "op": "replace", "id": "A", "src": src_file, "base": "e-A" }),
+                "not_signed_in",
+            ),
+            (
+                json!({ "op": "delete", "id": "A", "base": "e-A", "recursive": true }),
+                "not_signed_in",
+            ),
+            (json!({ "op": "share_link", "id": "A" }), "not_signed_in"),
+            (json!({ "op": "item_actions", "id": "A" }), "not_signed_in"),
+        ] {
+            let reply = call_c(handle, &req);
+            assert_eq!(reply["code"], expected_code, "request={req}, reply={reply}");
+            assert!(reply["error"].is_string(), "request={req}, reply={reply}");
+        }
+
+        unsafe { bd_close(handle) };
+    }
+
+    #[test]
     fn match_child_verifies_kind_size_and_quick_xor_hash() {
         let dir = tempfile::tempdir().unwrap();
         let mut store = Store::open(&dir.path().join("state.db")).unwrap();
