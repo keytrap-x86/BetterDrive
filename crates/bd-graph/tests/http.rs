@@ -14,7 +14,9 @@ use wiremock::matchers::{body_bytes, body_json, header, method, path, query_para
 use wiremock::{Match, Mock, MockServer, Request, Respond, ResponseTemplate};
 
 fn client(server: &MockServer) -> GraphClient {
-    GraphClient::with_base(Arc::new(StaticToken("jeton".into())), &server.uri()).unwrap()
+    GraphClient::with_base(Arc::new(StaticToken("jeton".into())), &server.uri())
+        .unwrap()
+        .with_retry_backoff(Duration::from_millis(1))
 }
 
 fn item_json(id: &str, name: &str, etag: &str) -> serde_json::Value {
