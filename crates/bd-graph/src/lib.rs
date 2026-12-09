@@ -112,6 +112,48 @@ pub enum GraphError {
 
 pub type Result<T> = std::result::Result<T, GraphError>;
 
+/// Subscription metadata returned by Microsoft Graph's Socket.IO endpoint
+/// (`/me/drive/root/subscriptions/socketIo` or `/drives/{drive_id}/root/subscriptions/socketIo`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SocketIoSubscription {
+    pub id: Option<String>,
+    pub notification_url: String,
+    /// RFC 3339 / ISO-8601 UTC expiration timestamp, if provided by Graph.
+    pub expiration_date_time: Option<String>,
+}
+
+/// Optional push-notification subscription source.
+///
+/// Separate from [`DeltaSource`] so test doubles (`FakeDrive`, `MemoryDrive`)
+/// remain compatible without implementing push notifications, and so a watcher
+/// can request/renew subscriptions concurrently with delta reads.
+#[async_trait]
+pub trait PushSubscriptionSource: Send + Sync {
+    /// Requests a Socket.IO notification URL and expiration timestamp.
+    /// Returns `Ok(None)` when push notifications are unsupported by this source.
+    async fn socket_io_subscription(&self) -> Result<Option<SocketIoSubscription>>;
+
+    /// Remaining `Retry-After` throttle duration, if the Graph client is currently
+    /// paused by a 429/503 response.
+    fn throttle_remaining(&self) -> Option<std::time::Duration> {
+        None
+    }
+}
+
+#[async_trait]
+impl PushSubscriptionSource for FakeDrive {
+    async fn socket_io_subscription(&self) -> Result<Option<SocketIoSubscription>> {
+        Ok(None)
+    }
+}
+
+#[async_trait]
+impl PushSubscriptionSource for MemoryDrive {
+    async fn socket_io_subscription(&self) -> Result<Option<SocketIoSubscription>> {
+        Ok(None)
+    }
+}
+
 /// Expected metadata for a verified full-file download.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DownloadExpectation {

@@ -918,16 +918,23 @@ name = "bd-sync"
 version = "0.3.33"
 dependencies = [
  "async-trait",
+ "base64 0.22.1",
  "bd-graph",
  "bd-hash",
  "bd-model",
  "bd-store",
  "rusqlite",
+ "rustls",
+ "rustls-pki-types",
+ "serde_json",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
+ "tokio-rustls",
  "tracing",
  "unicode-normalization",
+ "url",
+ "webpki-roots",
  "winapi-util",
 ]
 
@@ -6894,6 +6901,7 @@ version = "0.23.48"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "86c8de8f13bac4bb046743409c751e2343621c0293a805c143ede57c5c95c3f8"
 dependencies = [
+ "log",
  "once_cell",
  "ring",
  "rustls-pki-types",

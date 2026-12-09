@@ -35,7 +35,7 @@ BetterDrive keeps the entire remote file tree in an on-disk SQLite database rath
 ## Capabilities and Constraints
 
 - **Confirmed capabilities:**
-  - Full Microsoft Graph delta-feed reading with 10 s background polling and on-demand file downloads.
+  - Full Microsoft Graph delta-feed reading with direct Socket.IO push notifications, automatic polling fallback (60 s safety poll when connected, 10 s fallback when disconnected), and on-demand file downloads.
   - Full-drive two-way writes by default (`WriteScope::All`), enforcing OneDrive/SharePoint permissions (`items.read_only`, granular permissions, checkout locks) and safety guards before any network call, with optional CLI scopes (`WriteScope::Folder`, `WriteScope::ReadOnly`) and translatable refusal reporting.
   - Cross-platform multi-account and SharePoint document library support on Windows, macOS, and Linux (including `odopen://` sync links).
   - Browser OAuth 2.0 with PKCE sign-in (with device-code fallback).

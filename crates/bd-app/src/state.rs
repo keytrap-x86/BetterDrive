@@ -1071,17 +1071,38 @@ impl AppState {
         // Global activity, log, and preferences polling is owned centrally by `Accounts::new`
         // so multi-account setups do O(1) polling and share `Arc` snapshots across accounts.
 
-        // Automatic read of OneDrive every 10 seconds, window open or not.
+        // Automatic remote sync: Microsoft Graph Socket.IO push notifications with
+        // 60 s safety polling while connected, reverting to 10 s polling when disconnected.
         cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| loop {
-            cx.background_executor().timer(Duration::from_secs(10)).await;
+            let Ok(job) = this.update(cx, |this, _| this.auto_refresh_job()) else {
+                break;
+            };
+            let Some((bridge, _)) = job else {
+                cx.background_executor().timer(Duration::from_secs(5)).await;
+                continue;
+            };
+            let wait_bridge = bridge.clone();
+            let outcome = cx
+                .background_spawn(async move {
+                    wait_bridge.wait_push(
+                        bd_ffi::SAFETY_POLL_INTERVAL,
+                        bd_ffi::FALLBACK_POLL_INTERVAL,
+                    )
+                })
+                .await;
+            if outcome == bd_ffi::WaitOutcome::Stopped {
+                cx.background_executor().timer(Duration::from_secs(5)).await;
+                continue;
+            }
             let Ok(job) = this.update(cx, |this, _| this.auto_refresh_job()) else {
                 break;
             };
             let Some((bridge, host)) = job else { continue };
+            let min_interval = if outcome == bd_ffi::WaitOutcome::Push { 1 } else { 8 };
             // `Some(true)`: read. `Some(false)`: the sign-in is no longer valid.
             let done = cx
                 .background_spawn(async move {
-                    match call(&bridge, "refresh", json!({ "min_interval": 8 })) {
+                    match call(&bridge, "refresh", json!({ "min_interval": min_interval })) {
                         Ok(reply) => {
                             if reply["skipped"].as_bool() == Some(true) {
                                 return None;

@@ -34,7 +34,9 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
     }()
     private var engine: Engine?
     private var rootID: String?
-    private var watcher: DispatchSourceTimer?
+    private var lastSignaledAnchor: Int64?
+    private var watching = false
+    private let pushQueue = DispatchQueue(label: "betterdrive.push", qos: .utility)
     private var reimportChecked = false
     private static let reimportVersion = 2
 
@@ -70,10 +72,12 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
 
     func invalidate() {
         stateLock.lock()
-        let activeWatcher = watcher
-        watcher = nil
+        watching = false
+        let currentEngine = engine
         stateLock.unlock()
-        activeWatcher?.cancel()
+        if let currentEngine {
+            _ = try? currentEngine.call("stop_push")
+        }
         transfers.cancelAllOperations()
     }
 
@@ -141,37 +145,77 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
         transfers.addOperation(op)
     }
 
-    /// While the extension runs, it reads OneDrive again every 10 seconds and
-    /// tells the system when something is new. A read with no change is a
-    /// single small request. The app does the same: the engine avoids duplicates.
+    /// Watches OneDrive via Microsoft Graph Socket.IO push notifications (with a
+    /// 60-second safety poll while connected, reverting to 10-second polling when
+    /// disconnected). Tracks `lastSignaledAnchor` so Finder is signaled even when
+    /// the desktop app wins `refresh.lock` and this process receives `skipped: true`.
     private func startWatching() {
-        let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
-        timer.schedule(deadline: .now() + 5, repeating: 10, leeway: .seconds(2))
-        timer.setEventHandler { [weak self] in
-            guard let self else { return }
+        stateLock.lock()
+        watching = true
+        stateLock.unlock()
+        pushQueue.asyncAfter(deadline: .now() + 5) { [weak self] in
+            self?.runWatchLoop()
+        }
+    }
+
+    private func isWatching() -> Bool {
+        stateLock.lock()
+        let active = watching
+        stateLock.unlock()
+        return active
+    }
+
+    private func runWatchLoop() {
+        while isWatching() {
             let engine: Engine
             do {
                 (engine, _) = try self.ready(forceRefreshRoot: true)
             } catch {
                 self.invalidateRootCache(ifNeeded: error)
-                return
+                Thread.sleep(forTimeInterval: 10)
+                continue
             }
+            let waitReply = try? engine.call(
+                "wait_push",
+                ["connected_ms": 60_000, "fallback_ms": 10_000]
+            ) as? [String: Any]
+            guard isWatching() else { break }
+            let reason = (waitReply?["reason"] as? String) ?? "poll"
+            if reason == "stopped" {
+                break
+            }
+            let minInterval = (reason == "push") ? 1 : 8
+            let reply: [String: Any]
             do {
-                guard let reply = try engine.call("refresh", ["min_interval": 8]) as? [String: Any] else { return }
-                let upserted = (reply["upserted"] as? NSNumber)?.intValue ?? 0
-                let deleted = (reply["deleted"] as? NSNumber)?.intValue ?? 0
-                let permsUpdated = (reply["permsUpdated"] as? NSNumber)?.intValue ?? 0
-                if upserted + deleted + permsUpdated > 0 {
-                    NSFileProviderManager(for: self.domain)?.signalEnumerator(for: .workingSet) { _ in }
+                guard let dict = try engine.call("refresh", ["min_interval": minInterval]) as? [String: Any] else {
+                    continue
                 }
+                reply = dict
             } catch {
                 self.invalidateRootCache(ifNeeded: error)
+                continue
+            }
+            let upserted = (reply["upserted"] as? NSNumber)?.intValue ?? 0
+            let deleted = (reply["deleted"] as? NSNumber)?.intValue ?? 0
+            let permsUpdated = (reply["permsUpdated"] as? NSNumber)?.intValue ?? 0
+            let anchor = (reply["anchor"] as? NSNumber)?.int64Value
+            stateLock.lock()
+            var anchorAdvanced = false
+            if let anchor {
+                anchorAdvanced = self.lastSignaledAnchor.map { anchor > $0 } ?? false
+                if let current = self.lastSignaledAnchor {
+                    if anchor > current {
+                        self.lastSignaledAnchor = anchor
+                    }
+                } else {
+                    self.lastSignaledAnchor = anchor
+                }
+            }
+            stateLock.unlock()
+            if upserted + deleted + permsUpdated > 0 || anchorAdvanced {
+                NSFileProviderManager(for: self.domain)?.signalEnumerator(for: .workingSet) { _ in }
             }
         }
-        timer.resume()
-        stateLock.lock()
-        watcher = timer
-        stateLock.unlock()
     }
 
     /// Opens the engine once (avoiding Tokio runtime churn) and caches the active
@@ -237,11 +281,22 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
         stateLock.lock()
         let previous = rootID
         rootID = id
+        if let previous, previous != id {
+            // Switched account: force Finder to re-enumerate under the new root.
+            lastSignaledAnchor = nil
+        }
+        let needAnchor = lastSignaledAnchor == nil
         stateLock.unlock()
 
         if let previous, previous != id {
-            // Switched account: force Finder to re-enumerate under the new root.
             NSFileProviderManager(for: domain)?.signalEnumerator(for: .workingSet) { _ in }
+        }
+        if needAnchor, let anchor = (try? opened.call("anchor") as? NSNumber)?.int64Value {
+            stateLock.lock()
+            if lastSignaledAnchor == nil {
+                lastSignaledAnchor = anchor
+            }
+            stateLock.unlock()
         }
         reimportIfNeeded()
         return (opened, id)
