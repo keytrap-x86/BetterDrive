@@ -33,9 +33,9 @@ use crate::telemetry::{format_net_rate, TelemetrySampler};
 use crate::theme::Tokens;
 use crate::ui::{
     actions, alert_card, animated_checkbox, animated_switch, btn_danger, btn_ghost, btn_icon, btn_primary,
-    btn_primary_lg, btn_secondary, btn_secondary_lg, card, detail, divider, divider_inset, empty_state, filter_toggle,
-    focus_handle, heading, hero_card, icon_tile, row, sample_entrance, section, segmented, state_detail, status_pill,
-    tinted_row, ButtonCursorExt as _,
+    btn_primary_lg, btn_secondary, btn_secondary_lg, card, detail, disclosure_header, divider, divider_inset,
+    empty_state, filter_toggle, focus_handle, heading, hero_card, icon_tile, row, sample_entrance, section, segmented,
+    state_detail, status_pill, telemetry_chip, tinted_row, ButtonCursorExt as _,
 };
 
 /// Concise, localized recovery guidance shown inline beneath a write refusal.
@@ -3159,7 +3159,7 @@ impl TelemetryFooter {
 }
 
 impl Render for TelemetryFooter {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let tokens = Tokens::from_theme(cx.theme());
         let paused = self.accounts.read(cx).shown().read(cx).prefs.paused;
         let ram: Vec<f32> = self.telemetry.ram_mb.iter().copied().collect();
@@ -3224,38 +3224,53 @@ impl Render for TelemetryFooter {
                 linear_color_stop(tokens.sidebar.opacity(0.0), 1.0),
             ));
 
-        let legend_chip = |id: &'static str, idx: u8, color: Hsla, label: String| {
-            let is_focused = focused == Some(idx);
-            let dimmed = focused.is_some() && !is_focused;
-            h_flex()
-                .id(id)
-                .px_1p5()
-                .py_0p5()
-                .gap_1()
-                .items_center()
-                .rounded(px(5.))
-                .cursor_pointer()
-                .when(is_focused, |el| el.bg(color.opacity(0.14)))
-                .hover(|s| s.bg(tokens.row_hover))
-                .opacity(if dimmed { 0.45 } else { 1.0 })
-                .child(div().size(px(5.5)).flex_none().rounded_full().bg(color))
-                .child(
-                    div()
-                        .text_size(px(10.5))
-                        .font_family(Tokens::mono_font())
-                        .text_color(if is_focused { tokens.fg } else { tokens.muted })
-                        .whitespace_nowrap()
-                        .child(label),
-                )
-                .on_click(cx.listener(move |this, _, _, cx| {
+        let footer = cx.entity().clone();
+        let make_toggle = |idx: u8| {
+            let footer = footer.clone();
+            move |_: &mut Window, cx: &mut gpui_kit::App| {
+                footer.update(cx, |this, cx| {
                     this.focused_metric = if this.focused_metric == Some(idx) {
                         None
                     } else {
                         Some(idx)
                     };
                     cx.notify();
-                }))
+                });
+            }
         };
+        let ram_chip = telemetry_chip(
+            "m-ram",
+            ram_color,
+            format!("{:.0}M", last_ram),
+            focused == Some(0),
+            focused.is_some() && focused != Some(0),
+            tokens,
+            window,
+            cx,
+            make_toggle(0),
+        );
+        let cpu_chip = telemetry_chip(
+            "m-cpu",
+            cpu_color,
+            format!("{:.1}%", last_cpu),
+            focused == Some(1),
+            focused.is_some() && focused != Some(1),
+            tokens,
+            window,
+            cx,
+            make_toggle(1),
+        );
+        let net_chip = telemetry_chip(
+            "m-net",
+            net_color,
+            format_net_rate(last_net),
+            focused == Some(2),
+            focused.is_some() && focused != Some(2),
+            tokens,
+            window,
+            cx,
+            make_toggle(2),
+        );
 
         v_flex()
             .mx(px(-12.))
@@ -3279,9 +3294,9 @@ impl Render for TelemetryFooter {
                     .items_center()
                     .justify_between()
                     .gap_0p5()
-                    .child(legend_chip("m-ram", 0, ram_color, format!("{:.0}M", last_ram)))
-                    .child(legend_chip("m-cpu", 1, cpu_color, format!("{:.1}%", last_cpu)))
-                    .child(legend_chip("m-net", 2, net_color, format_net_rate(last_net))),
+                    .child(ram_chip)
+                    .child(cpu_chip)
+                    .child(net_chip),
             )
     }
 }
@@ -4574,50 +4589,24 @@ impl MainView {
         let on_demand_actions = state.on_demand_actions;
         let choosing_folders = self.choosing_folders;
 
-        let mut offline_card = card(palette).child(
-            h_flex()
-                .id("acc-offline")
-                .px_4()
-                .py_3()
-                .gap_3()
-                .items_center()
-                .cursor_pointer()
-                .rounded_t(px(11.))
-                .when(!open_offline, |el| el.rounded_b(px(11.)))
-                .hover(|s| s.bg(palette.row_hover))
-                .child(Icon::new(IconName::Folder).small().flex_none().text_color(palette.icon))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .text_sm()
-                        .font_weight(FontWeight::MEDIUM)
-                        .truncate()
-                        .child(text(t!("section.offline"))),
-                )
-                .child(
-                    div()
-                        .max_w(px(260.))
-                        .text_xs()
-                        .text_color(palette.muted)
-                        .truncate()
-                        .child(offline_summary),
-                )
-                .child(
-                    Icon::new(if open_offline {
-                        IconName::ChevronDown
-                    } else {
-                        IconName::ChevronRight
-                    })
-                    .xsmall()
-                    .flex_none()
-                    .text_color(palette.muted),
-                )
-                .on_click(cx.listener(|this, _, _, cx| {
+        let view_offline = cx.entity().clone();
+        let mut offline_card = card(palette).child(disclosure_header(
+            "acc-offline",
+            IconName::Folder,
+            text(t!("section.offline")),
+            offline_summary,
+            open_offline,
+            true,
+            palette,
+            window,
+            cx,
+            move |_, cx| {
+                view_offline.update(cx, |this, cx| {
                     this.open_offline = !this.open_offline;
                     cx.notify();
-                })),
-        );
+                });
+            },
+        ));
 
         let mut folder = v_flex()
             .rounded_b(px(11.))
@@ -5217,53 +5206,27 @@ impl MainView {
         };
         let rules_summary: SharedString = format!("{exclude_summary} · {limits_summary}").into();
 
-        let mut rules_card = card(palette).child(
-            h_flex()
-                .id("acc-rules")
-                .px_4()
-                .py_3()
-                .gap_3()
-                .items_center()
-                .cursor_pointer()
-                .rounded_t(px(11.))
-                .when(!open_rules, |el| el.rounded_b(px(11.)))
-                .hover(|s| s.bg(palette.row_hover))
-                .child(Icon::new(IconName::SlidersHorizontal).small().flex_none().text_color(palette.icon))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .text_sm()
-                        .font_weight(FontWeight::MEDIUM)
-                        .truncate()
-                        .child(text(t!("section.transfer_rules"))),
-                )
-                .child(
-                    div()
-                        .max_w(px(260.))
-                        .text_xs()
-                        .text_color(palette.muted)
-                        .truncate()
-                        .child(rules_summary),
-                )
-                .child(
-                    Icon::new(if open_rules {
-                        IconName::ChevronDown
-                    } else {
-                        IconName::ChevronRight
-                    })
-                    .xsmall()
-                    .flex_none()
-                    .text_color(palette.muted),
-                )
-                .on_click(cx.listener(|this, _, window, cx| {
+        let view_rules = cx.entity().clone();
+        let mut rules_card = card(palette).child(disclosure_header(
+            "acc-rules",
+            IconName::SlidersHorizontal,
+            text(t!("section.transfer_rules")),
+            rules_summary,
+            open_rules,
+            true,
+            palette,
+            window,
+            cx,
+            move |window, cx| {
+                view_rules.update(cx, |this, cx| {
                     if this.open_rules {
                         this.commit_limits(window, cx);
                     }
                     this.open_rules = !this.open_rules;
                     cx.notify();
-                })),
-        );
+                });
+            },
+        ));
 
         // Build transfer rules controls lazily only while the disclosure is visible;
         // once fully collapsed, drop the 3 InputState entities to keep memory minimal.
@@ -5462,50 +5425,24 @@ impl MainView {
         } else {
             text(t!("header.connected"))
         };
-        let mut account_card = card(palette).child(
-            h_flex()
-                .id("acc-account")
-                .px_4()
-                .py_3()
-                .gap_3()
-                .items_center()
-                .cursor_pointer()
-                .rounded_t(px(11.))
-                .when(!open_account, |el| el.rounded_b(px(11.)))
-                .hover(|s| s.bg(palette.row_hover))
-                .child(Icon::new(IconName::CircleUser).small().flex_none().text_color(palette.icon))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .text_sm()
-                        .font_weight(FontWeight::MEDIUM)
-                        .truncate()
-                        .child(text(t!("section.account_connection"))),
-                )
-                .child(
-                    div()
-                        .max_w(px(260.))
-                        .text_xs()
-                        .text_color(palette.muted)
-                        .truncate()
-                        .child(account_summary),
-                )
-                .child(
-                    Icon::new(if open_account {
-                        IconName::ChevronDown
-                    } else {
-                        IconName::ChevronRight
-                    })
-                    .xsmall()
-                    .flex_none()
-                    .text_color(palette.muted),
-                )
-                .on_click(cx.listener(|this, _, _, cx| {
+        let view_account = cx.entity().clone();
+        let mut account_card = card(palette).child(disclosure_header(
+            "acc-account",
+            IconName::CircleUser,
+            text(t!("section.account_connection")),
+            account_summary,
+            open_account,
+            true,
+            palette,
+            window,
+            cx,
+            move |_, cx| {
+                view_account.update(cx, |this, cx| {
                     this.open_account = !this.open_account;
                     cx.notify();
-                })),
-        );
+                });
+            },
+        ));
         if let Some(panel) = animated_disclosure("panel-account", open_account, window, cx, |cx| {
             v_flex()
                 .rounded_b(px(11.))
@@ -6938,51 +6875,27 @@ impl MainView {
 
         let show_diag_row = has_onedrive || !data_path.is_empty();
         if show_diag_row {
-            about_card = about_card.child(divider(palette)).child(
-                h_flex()
-                    .id("acc-diag")
-                    .px_4()
-                    .py_3()
-                    .gap_3()
-                    .items_center()
-                    .cursor_pointer()
-                    .when(!open_diag, |el| el.rounded_b(px(11.)))
-                    .hover(|s| s.bg(palette.row_hover))
-                    .child(Icon::new(IconName::ScrollText).small().flex_none().text_color(palette.icon))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .text_sm()
-                            .font_weight(FontWeight::MEDIUM)
-                            .truncate()
-                            .child(text(t!("section.diagnostics"))),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(palette.muted)
-                            .truncate()
-                            .child(text(t!("section.diagnostics_summary"))),
-                    )
-                    .child(
-                        Icon::new(if open_diag {
-                            IconName::ChevronDown
-                        } else {
-                            IconName::ChevronRight
-                        })
-                        .xsmall()
-                        .flex_none()
-                        .text_color(palette.muted),
-                    )
-                    .on_click(cx.listener(|this, _, _, cx| {
+            let view_diag = cx.entity().clone();
+            about_card = about_card.child(divider(palette)).child(disclosure_header(
+                "acc-diag",
+                IconName::ScrollText,
+                text(t!("section.diagnostics")),
+                text(t!("section.diagnostics_summary")),
+                open_diag,
+                false,
+                palette,
+                window,
+                cx,
+                move |_, cx| {
+                    view_diag.update(cx, |this, cx| {
                         this.open_diagnostics = !this.open_diagnostics;
                         if this.open_diagnostics {
                             this.app.update(cx, |s, cx| s.refresh_onedrive(cx));
                         }
                         cx.notify();
-                    })),
-            );
+                    });
+                },
+            ));
 
             if let Some(panel) = animated_disclosure("panel-diag", open_diag, window, cx, |cx| {
                 let mut inner = v_flex()

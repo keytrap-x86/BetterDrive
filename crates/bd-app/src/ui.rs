@@ -487,6 +487,133 @@ where
         .child(label)
 }
 
+/// Interactive accordion / disclosure header with leading icon, truncated title and summary,
+/// chevron indicator, visible focus ring without layout shift, and Enter/Space keyboard toggle.
+#[allow(clippy::too_many_arguments)]
+pub fn disclosure_header<F>(
+    id: impl Into<ElementId>,
+    icon: IconName,
+    title: SharedString,
+    summary: SharedString,
+    open: bool,
+    round_top: bool,
+    tokens: Tokens,
+    window: &mut Window,
+    cx: &mut App,
+    on_toggle: F,
+) -> impl IntoElement
+where
+    F: Fn(&mut Window, &mut App) + 'static,
+{
+    let el_id: ElementId = id.into();
+    let fh = focus_handle(el_id.clone(), window, cx);
+    let handler = std::rc::Rc::new(on_toggle);
+    let key_handler = std::rc::Rc::clone(&handler);
+    h_flex()
+        .id(el_id)
+        .px_4()
+        .py_3()
+        .gap_3()
+        .items_center()
+        .cursor_pointer()
+        .when(round_top, |el| el.rounded_t(px(11.)))
+        .when(!open, |el| el.rounded_b(px(11.)))
+        .border_1()
+        .border_color(gpui_kit::transparent_black())
+        .track_focus(&fh)
+        .tab_stop(true)
+        .hover(|s| s.bg(tokens.row_hover))
+        .focus_visible(|s| s.border_color(tokens.ring))
+        .child(Icon::new(icon).small().flex_none().text_color(tokens.icon))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .text_sm()
+                .font_weight(FontWeight::MEDIUM)
+                .truncate()
+                .child(title),
+        )
+        .child(
+            div()
+                .max_w(px(260.))
+                .text_xs()
+                .text_color(tokens.muted)
+                .truncate()
+                .child(summary),
+        )
+        .child(
+            Icon::new(if open {
+                IconName::ChevronDown
+            } else {
+                IconName::ChevronRight
+            })
+            .xsmall()
+            .flex_none()
+            .text_color(tokens.muted),
+        )
+        .on_click(move |_, window, cx| handler(window, cx))
+        .on_key_down(move |ev, window, cx| {
+            if matches!(ev.keystroke.key.as_str(), "enter" | "space") {
+                key_handler(window, cx);
+            }
+        })
+}
+
+/// Interactive sidebar telemetry legend chip with a 5.5px colored dot, monospace value,
+/// visible focus ring without layout shift, and Enter/Space keyboard toggle.
+#[allow(clippy::too_many_arguments)]
+pub fn telemetry_chip<F>(
+    id: impl Into<ElementId>,
+    color: Hsla,
+    label: impl Into<SharedString>,
+    selected: bool,
+    dimmed: bool,
+    tokens: Tokens,
+    window: &mut Window,
+    cx: &mut App,
+    on_toggle: F,
+) -> impl IntoElement
+where
+    F: Fn(&mut Window, &mut App) + 'static,
+{
+    let el_id: ElementId = id.into();
+    let fh = focus_handle(el_id.clone(), window, cx);
+    let handler = std::rc::Rc::new(on_toggle);
+    let key_handler = std::rc::Rc::clone(&handler);
+    h_flex()
+        .id(el_id)
+        .px_1p5()
+        .py_0p5()
+        .gap_1()
+        .items_center()
+        .rounded(px(5.))
+        .border_1()
+        .border_color(gpui_kit::transparent_black())
+        .cursor_pointer()
+        .track_focus(&fh)
+        .tab_stop(true)
+        .when(selected, |el| el.bg(color.opacity(0.14)))
+        .hover(|s| s.bg(tokens.row_hover))
+        .focus_visible(|s| s.border_color(tokens.ring))
+        .opacity(if dimmed { 0.45 } else { 1.0 })
+        .child(div().size(px(5.5)).flex_none().rounded_full().bg(color))
+        .child(
+            div()
+                .text_size(px(10.5))
+                .font_family(Tokens::mono_font())
+                .text_color(if selected { tokens.fg } else { tokens.muted })
+                .whitespace_nowrap()
+                .child(label.into()),
+        )
+        .on_click(move |_, window, cx| handler(window, cx))
+        .on_key_down(move |ev, window, cx| {
+            if matches!(ev.keystroke.key.as_str(), "enter" | "space") {
+                key_handler(window, cx);
+            }
+        })
+}
+
 /// Compact status pill with a leading dot (e.g. Live / Paused badge in Logs).
 pub fn status_pill(dot_color: Hsla, label: SharedString) -> Div {
     h_flex()
