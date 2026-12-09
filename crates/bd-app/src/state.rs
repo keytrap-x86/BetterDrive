@@ -3788,35 +3788,36 @@ mod tests {
 
     #[test]
     fn entra_id_sign_in_errors_map_to_localized_guidance() {
-        use super::format_sign_in_error;
-        rust_i18n::set_locale("en");
-        let admin_en = format_sign_in_error(
+        use super::format_sign_in_error_in_locale;
+        let admin_en = format_sign_in_error_in_locale(
             "auth_admin_consent",
             "sign-in refused by Microsoft: consent_required: AADSTS65001",
+            "en",
         );
         assert!(admin_en.contains("IT administrator"), "got: {admin_en}");
-        let ca_en = format_sign_in_error(
+        let ca_en = format_sign_in_error_in_locale(
             "auth_conditional_access",
             "sign-in refused by Microsoft: invalid_grant: AADSTS53003",
+            "en",
         );
         assert!(ca_en.contains("Conditional Access"), "got: {ca_en}");
-        let unauth_en = format_sign_in_error(
+        let unauth_en = format_sign_in_error_in_locale(
             "auth_unauthorized_client",
             "sign-in refused by Microsoft: unauthorized_client: AADSTS700016",
+            "en",
         );
         assert!(unauth_en.contains("Entra ID"), "got: {unauth_en}");
-        let fallback_ca = format_sign_in_error(
+        let fallback_ca = format_sign_in_error_in_locale(
             "sign_in_failed",
             "sign-in refused by Microsoft: invalid_grant: AADSTS53003 blocked",
+            "en",
         );
         assert_eq!(fallback_ca, ca_en);
 
-        rust_i18n::set_locale("fr");
-        let admin_fr = format_sign_in_error("auth_admin_consent", "AADSTS90094");
+        let admin_fr = format_sign_in_error_in_locale("auth_admin_consent", "AADSTS90094", "fr");
         assert!(admin_fr.contains("administrateur"), "got: {admin_fr}");
-        let ca_fr = format_sign_in_error("auth_conditional_access", "AADSTS53000");
+        let ca_fr = format_sign_in_error_in_locale("auth_conditional_access", "AADSTS53000", "fr");
         assert!(ca_fr.contains("accès conditionnel"), "got: {ca_fr}");
-        rust_i18n::set_locale("en");
     }
 
     #[test]
@@ -4051,19 +4052,34 @@ mod tests {
 /// Maps structured `bd-ffi` / Entra ID rejection codes into actionable, localized
 /// guidance in English or French instead of raw OAuth error payloads.
 pub(crate) fn format_sign_in_error(code: &str, raw_message: &str) -> String {
+    let locale = rust_i18n::locale();
+    format_sign_in_error_in_locale(code, raw_message, &locale)
+}
+
+fn format_sign_in_error_in_locale(code: &str, raw_message: &str, locale: &str) -> String {
     match code {
-        "auth_admin_consent" => t!("error.auth_admin_consent").into_owned(),
-        "auth_conditional_access" => t!("error.auth_conditional_access").into_owned(),
-        "auth_unauthorized_client" => t!("error.auth_unauthorized_client").into_owned(),
-        "auth_access_denied" => t!("error.auth_access_denied").into_owned(),
-        "auth_expired" => t!("error.auth_expired").into_owned(),
-        "auth_rejected" => t!("error.auth_rejected", detail = raw_message).into_owned(),
+        "auth_admin_consent" => t!("error.auth_admin_consent", locale = locale).into_owned(),
+        "auth_conditional_access" => t!("error.auth_conditional_access", locale = locale).into_owned(),
+        "auth_unauthorized_client" => t!("error.auth_unauthorized_client", locale = locale).into_owned(),
+        "auth_access_denied" => t!("error.auth_access_denied", locale = locale).into_owned(),
+        "auth_expired" => t!("error.auth_expired", locale = locale).into_owned(),
+        "auth_rejected" => t!("error.auth_rejected", locale = locale, detail = raw_message).into_owned(),
         _ => match bd_auth::classify_rejection(code, raw_message) {
-            bd_auth::AuthRejectionKind::AdminConsentRequired => t!("error.auth_admin_consent").into_owned(),
-            bd_auth::AuthRejectionKind::ConditionalAccess => t!("error.auth_conditional_access").into_owned(),
-            bd_auth::AuthRejectionKind::UnauthorizedClient => t!("error.auth_unauthorized_client").into_owned(),
-            bd_auth::AuthRejectionKind::AccessDenied => t!("error.auth_access_denied").into_owned(),
-            bd_auth::AuthRejectionKind::Expired => t!("error.auth_expired").into_owned(),
+            bd_auth::AuthRejectionKind::AdminConsentRequired => {
+                t!("error.auth_admin_consent", locale = locale).into_owned()
+            }
+            bd_auth::AuthRejectionKind::ConditionalAccess => {
+                t!("error.auth_conditional_access", locale = locale).into_owned()
+            }
+            bd_auth::AuthRejectionKind::UnauthorizedClient => {
+                t!("error.auth_unauthorized_client", locale = locale).into_owned()
+            }
+            bd_auth::AuthRejectionKind::AccessDenied => {
+                t!("error.auth_access_denied", locale = locale).into_owned()
+            }
+            bd_auth::AuthRejectionKind::Expired => {
+                t!("error.auth_expired", locale = locale).into_owned()
+            }
             bd_auth::AuthRejectionKind::Other => raw_message.to_owned(),
         },
     }
