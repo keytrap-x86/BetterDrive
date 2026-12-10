@@ -403,11 +403,15 @@ fn task_enabled(name: &str) -> bool {
     !xml.contains("<enabled>false</enabled>")
 }
 
-fn has_enabled_startup_task() -> bool {
+fn enabled_startup_tasks() -> Vec<String> {
     onedrive_task_names()
         .into_iter()
-        .filter(|name| name.to_ascii_lowercase().contains("startup"))
-        .any(|name| task_enabled(&name))
+        .filter(|name| name.to_ascii_lowercase().contains("startup") && task_enabled(name))
+        .collect()
+}
+
+fn has_enabled_startup_task() -> bool {
+    !enabled_startup_tasks().is_empty()
 }
 
 fn disable_onedrive_tasks() -> Vec<String> {
@@ -423,6 +427,50 @@ fn disable_onedrive_tasks() -> Vec<String> {
             .is_ok_and(|s| s.success());
         if ok {
             disabled.push(name);
+        }
+    }
+    disabled
+}
+
+/// Prompts Windows UAC (`runas`) to disable administrator-owned OneDrive scheduled tasks
+/// (such as `\OneDrive Per-Machine Startup Task` or elevated-installer startup tasks)
+/// that reject non-elevated `schtasks /Change /DISABLE`.
+fn disable_tasks_elevated(tasks: &[String]) -> Vec<String> {
+    use windows_sys::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW};
+    use windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE;
+
+    let mut disabled = Vec::new();
+    let verb = wide_str("runas");
+    let file = wide_str("schtasks.exe");
+    for name in tasks {
+        // Guard against unexpected quotes or control chars in task names before building args.
+        if name.is_empty() || name.contains('"') || name.chars().any(char::is_control) {
+            continue;
+        }
+        let params = wide_str(&format!("/Change /TN \"{name}\" /DISABLE"));
+        // SAFETY: `SHELLEXECUTEINFOW` is a plain C POD struct where all-zeros is a valid initial state.
+        let mut info: SHELLEXECUTEINFOW = unsafe { std::mem::zeroed() };
+        info.cbSize = std::mem::size_of::<SHELLEXECUTEINFOW>() as u32;
+        info.fMask = SEE_MASK_NOCLOSEPROCESS;
+        info.lpVerb = verb.as_ptr();
+        info.lpFile = file.as_ptr();
+        info.lpParameters = params.as_ptr();
+        info.nShow = SW_HIDE;
+        // SAFETY: All pointers in `info` reference NUL-terminated UTF-16 buffers that outlive
+        // the `ShellExecuteExW` call; returned `hProcess` is waited on and closed below.
+        let launched = unsafe { ShellExecuteExW(&mut info) != 0 };
+        if launched && !info.hProcess.is_null() {
+            // SAFETY: Valid process handle returned by `ShellExecuteExW` with `SEE_MASK_NOCLOSEPROCESS`.
+            unsafe {
+                let _ = WaitForSingleObject(info.hProcess, 15_000);
+                CloseHandle(info.hProcess);
+            }
+        }
+        if !task_enabled(name) {
+            disabled.push(name.clone());
+        } else if !launched {
+            // User cancelled UAC or elevation is unavailable — stop prompting for additional tasks.
+            break;
         }
     }
     disabled
@@ -1827,6 +1875,16 @@ fn restore_on_uninstall_with(
 /// autostart entry, disables `StartupApproved\Run`, unpins duplicate Explorer
 /// Navigation Pane entries, and disables user-level OneDrive scheduled tasks.
 pub fn stop(data_dir: &Path) -> Result<(), String> {
+    stop_inner(data_dir, false)
+}
+
+/// Like [`stop`], additionally requesting Windows UAC elevation if an administrator-owned
+/// OneDrive startup scheduled task remains enabled after the non-elevated attempt.
+pub fn stop_interactive(data_dir: &Path) -> Result<(), String> {
+    stop_inner(data_dir, true)
+}
+
+fn stop_inner(data_dir: &Path, allow_uac_for_tasks: bool) -> Result<(), String> {
     let exe = exe().ok_or_else(|| rust_i18n::t!("error.not_on_this_system").into_owned())?;
     let previous_run = run_command();
 
@@ -1902,18 +1960,42 @@ pub fn stop(data_dir: &Path) -> Result<(), String> {
         std::thread::sleep(Duration::from_millis(250));
     }
 
-    // 3. Re-clear `Run\OneDrive` and `StartupApproved\Run` AFTER exit in case OneDrive.exe
-    //    flushed/re-created its autostart entry while processing `/shutdown`.
+    // 3. Re-clear `Run\OneDrive`, `StartupApproved\Run`, and scheduled tasks AFTER exit
+    //    in case OneDrive.exe re-created its autostart entries while processing `/shutdown`.
     let _ = RegKey::predef(HKEY_CURRENT_USER)
         .open_subkey_with_flags(RUN_KEY, KEY_SET_VALUE)
         .and_then(|key| key.delete_value(RUN_NAME));
     let _ = disable_startup_approved();
+    let mut post_disabled = disable_onedrive_tasks();
+    if allow_uac_for_tasks {
+        let remaining_startup = enabled_startup_tasks();
+        if !remaining_startup.is_empty() {
+            post_disabled.extend(disable_tasks_elevated(&remaining_startup));
+        }
+    }
+    if !post_disabled.is_empty() {
+        let mut changed = false;
+        for task in post_disabled {
+            if !undo.disabled_tasks.contains(&task) {
+                undo.disabled_tasks.push(task);
+                changed = true;
+            }
+        }
+        if changed {
+            if let Ok(text) = serde_json::to_vec_pretty(&undo) {
+                let _ = std::fs::write(&undo_path, text);
+            }
+        }
+    }
     if !undo.unpinned_nav_clsids.is_empty() {
         notify_shell_refresh();
     }
 
     if running() {
         return Err(rust_i18n::t!("error.onedrive_running").into_owned());
+    }
+    if allow_uac_for_tasks && has_enabled_startup_task() {
+        return Err(rust_i18n::t!("error.onedrive_task_admin").into_owned());
     }
     Ok(())
 }

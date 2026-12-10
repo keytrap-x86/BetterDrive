@@ -139,7 +139,11 @@ impl MainView {
                             })
                             .child(
                                 btn_secondary("overview-stop-onedrive")
-                                    .label(text(t!("onedrive.stop")))
+                                    .label(text(if app_onedrive_stopped && !onedrive_running {
+                                        t!("onedrive.disable_autostart")
+                                    } else {
+                                        t!("onedrive.stop")
+                                    }))
                                     .disabled_cursor(app_busy)
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.app.update(cx, |s, cx| s.stop_onedrive(cx));

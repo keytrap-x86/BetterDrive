@@ -488,6 +488,11 @@ pub trait Host: Send + Sync + 'static {
     fn stop_onedrive(&self) -> Result<(), String> {
         Err(rust_i18n::t!("error.not_on_this_system").into_owned())
     }
+    /// Interactive version triggered by a user click (may request OS elevation on Windows
+    /// to disable administrator-owned OneDrive startup scheduled tasks).
+    fn stop_onedrive_interactive(&self) -> Result<(), String> {
+        self.stop_onedrive()
+    }
     /// Undoes [`Host::stop_onedrive`].
     fn restore_onedrive(&self) -> Result<(), String> {
         Err(rust_i18n::t!("error.not_on_this_system").into_owned())

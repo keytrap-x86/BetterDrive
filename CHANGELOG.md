@@ -3,6 +3,12 @@
 What changed in each version of BetterDrive. The release notes on GitHub are
 taken from this file.
 
+## [0.5.2]
+
+### Fixed
+- **Windows OneDrive startup scheduled task disabling (UAC fallback)**: When clicking *Disable at startup* / *Stop OneDrive* in Settings or Overview and an administrator-owned OneDrive scheduled task (`\OneDrive Startup Task-*` / `\OneDrive Per-Machine Startup Task`) rejects non-elevated `schtasks /Change /DISABLE`, BetterDrive now requests a single UAC prompt (`ShellExecuteExW("runas", "schtasks.exe", ...)`) to disable it and records it in the undo snapshot; if declined or unavailable, surfaces a clear admin-permission error instead of silently resetting the button.
+- **Sidebar progress bar spacing**: Increases expanded sidebar row height (`PROGRESS_EXTRA_H` 24 → 34 px) and adds breathing room below the progress bar so it no longer touches the card's bottom edge.
+
 ## [0.5.1]
 
 ### Improved

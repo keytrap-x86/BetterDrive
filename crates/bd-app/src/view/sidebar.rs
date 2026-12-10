@@ -278,7 +278,7 @@ impl MainView {
         }
 
         const BASE_ROW_H: f32 = 44.0;
-        const PROGRESS_EXTRA_H: f32 = 24.0;
+        const PROGRESS_EXTRA_H: f32 = 34.0;
         const ROW_GAP: f32 = 4.0;
 
         let mut target_y = 0.0_f32;
@@ -428,7 +428,9 @@ impl MainView {
                         };
                         item.child(
                             v_flex()
-                                .gap_0p5()
+                                .pt_0p5()
+                                .pb_1()
+                                .gap_1()
                                 .child(
                                     div()
                                         .text_size(px(10.5))
