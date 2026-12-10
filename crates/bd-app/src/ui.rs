@@ -22,6 +22,20 @@ use crate::theme::Tokens;
 /// Minimum interactive pointer target size in logical pixels per WCAG 2.2 SC 2.5.8
 /// (Target Size (Minimum), Level AA).
 pub const MIN_POINTER_TARGET_PX: f32 = 24.0;
+/// Left inset for inner card hairline dividers (`16px` pad + `16px` icon + `12px` gap).
+pub const DIVIDER_INSET_PX: f32 = 44.0;
+/// Height of compact tinted status pills (e.g. Live / Paused).
+pub const STATUS_PILL_HEIGHT_PX: f32 = 28.0;
+/// Inner padding of the recessed segmented control track.
+pub const SEGMENTED_TRACK_PAD_PX: f32 = 3.0;
+/// Outer corner radius of the recessed segmented control track.
+pub const SEGMENTED_TRACK_RADIUS_PX: f32 = 9.0;
+/// Minimum equal width for a segmented control option.
+pub const SEGMENTED_MIN_WIDTH_PX: f32 = 64.0;
+/// Maximum equal width for a segmented control option.
+pub const SEGMENTED_MAX_WIDTH_PX: f32 = 118.0;
+/// Horizontal gap between adjacent options inside a segmented control track.
+pub const SEGMENTED_GAP_PX: f32 = 2.0;
 
 /// Extension adding disabled-aware pointer cursor ergonomics to `gpui-component` buttons.
 pub trait ButtonCursorExt: Sized {
@@ -394,6 +408,22 @@ where
         })
 }
 
+/// Computes the equal per-segment width (clamped to `64.0..=118.0` px) from option labels.
+pub fn segmented_width(labels: &[&str]) -> f32 {
+    let max_chars = labels.iter().map(|l| l.chars().count()).max().unwrap_or(4);
+    ((max_chars as f32) * 7.6 + 24.0).clamp(SEGMENTED_MIN_WIDTH_PX, SEGMENTED_MAX_WIDTH_PX)
+}
+
+/// Computes the total outer width of a segmented control (track padding, 1px borders,
+/// inter-segment gaps, and equal option widths).
+#[cfg(test)]
+pub fn segmented_total_width(labels: &[&str]) -> f32 {
+    let count = labels.len();
+    let seg_w = segmented_width(labels);
+    let gaps = count.saturating_sub(1) as f32 * SEGMENTED_GAP_PX;
+    count as f32 * seg_w + gaps + 2.0 * SEGMENTED_TRACK_PAD_PX + 2.0
+}
+
 /// Recessed-track segmented control with a smooth horizontal sliding pill indicator
 /// (180ms strong ease-out, interruptible mid-flight, instant under OS Reduce Motion,
 /// full keyboard focus + Enter/Space support).
@@ -411,8 +441,8 @@ where
 {
     // Compute equal segment width generously from the longest option label so English
     // and French labels fit comfortably without clipping while enabling crisp sliding geometry.
-    let max_chars = options.iter().map(|(_, l)| l.chars().count()).max().unwrap_or(4);
-    let seg_w = ((max_chars as f32) * 7.6 + 24.0).clamp(64.0, 118.0);
+    let label_refs: Vec<&str> = options.iter().map(|(_, l)| l.as_ref()).collect();
+    let seg_w = segmented_width(&label_refs);
     segmented_sized(id, options, active_index, seg_w, 28.0, tokens, window, cx, on_select)
 }
 
@@ -433,8 +463,8 @@ where
     F: Fn(usize, &mut Window, &mut App) + 'static,
 {
     let on_select = std::rc::Rc::new(on_select);
-    let pad = 3.0_f32;
-    let gap = 2.0_f32;
+    let pad = SEGMENTED_TRACK_PAD_PX;
+    let gap = SEGMENTED_GAP_PX;
     let target_x = active_index as f32 * (seg_w + gap);
     let pill_x = transition(
         (id, "pill-x"),
@@ -502,7 +532,7 @@ where
         .id(id)
         .relative()
         .p(px(pad))
-        .rounded(px(9.))
+        .rounded(px(SEGMENTED_TRACK_RADIUS_PX))
         .bg(tokens.segment_track)
         .border_1()
         .border_color(tokens.border_subtle)
@@ -741,7 +771,7 @@ impl SemanticTone {
 pub fn status_pill(tone: SemanticTone, label: SharedString, tokens: Tokens) -> Div {
     let dot_color = tone.accent(tokens);
     h_flex()
-        .h(px(28.))
+        .h(px(STATUS_PILL_HEIGHT_PX))
         .gap_1p5()
         .items_center()
         .px_2p5()
@@ -941,7 +971,7 @@ pub fn state_detail(value: SharedString, dot: Hsla, tokens: Tokens) -> Option<An
 
 /// Inner 1 px hairline divider aligned with clean row text (`16px` pad + `16px` icon + `12px` gap = `44px`).
 pub fn divider(tokens: Tokens) -> Div {
-    div().h(px(1.)).ml(px(44.)).bg(tokens.border_subtle)
+    div().h(px(1.)).ml(px(DIVIDER_INSET_PX)).bg(tokens.border_subtle)
 }
 
 /// Inner 1 px hairline divider with custom left inset.

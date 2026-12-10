@@ -46,7 +46,7 @@ use components::{login_prompt, logo, text, titlebar_wordmark};
 use sidebar::TelemetryFooter;
 
 /// Responsive layout metrics derived from the current window width.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct Layout {
     /// Narrow desktop / half-screen split (< 860 px).
     pub(super) compact: bool,
@@ -54,17 +54,54 @@ pub(super) struct Layout {
     pub(super) wide_hero: bool,
     /// Sidebar rail width.
     pub(super) sidebar_w: f32,
+    /// Horizontal content column padding.
+    pub(super) content_px: f32,
 }
 
 impl Layout {
-    fn from_window(window: &Window) -> Self {
-        let w: f32 = window.viewport_size().width.into();
-        let compact = w < 860.;
+    /// Viewport width below which the layout switches to compact mode.
+    pub(crate) const COMPACT_THRESHOLD_PX: f32 = 860.0;
+    /// Viewport width at or above which the status hero uses a single-line wide layout.
+    pub(crate) const WIDE_HERO_THRESHOLD_PX: f32 = 980.0;
+    /// Sidebar width in compact mode.
+    pub(crate) const SIDEBAR_COMPACT_W: f32 = 212.0;
+    /// Sidebar width in standard and wide modes.
+    pub(crate) const SIDEBAR_DEFAULT_W: f32 = 248.0;
+    /// Horizontal content padding in compact mode.
+    pub(crate) const CONTENT_PAD_COMPACT_PX: f32 = 16.0;
+    /// Horizontal content padding in standard and wide modes.
+    pub(crate) const CONTENT_PAD_DEFAULT_PX: f32 = 24.0;
+    /// Maximum outer width of the main content column.
+    pub(crate) const CONTENT_MAX_W: f32 = 760.0;
+
+    /// Pure responsive layout calculation from a logical viewport width.
+    pub(crate) fn from_width(width: f32) -> Self {
+        let compact = width < Self::COMPACT_THRESHOLD_PX;
         Self {
             compact,
-            wide_hero: w >= 980.,
-            sidebar_w: if compact { 212. } else { 248. },
+            wide_hero: width >= Self::WIDE_HERO_THRESHOLD_PX,
+            sidebar_w: if compact {
+                Self::SIDEBAR_COMPACT_W
+            } else {
+                Self::SIDEBAR_DEFAULT_W
+            },
+            content_px: if compact {
+                Self::CONTENT_PAD_COMPACT_PX
+            } else {
+                Self::CONTENT_PAD_DEFAULT_PX
+            },
         }
+    }
+
+    fn from_window(window: &Window) -> Self {
+        let w: f32 = window.viewport_size().width.into();
+        Self::from_width(w)
+    }
+
+    /// Available inner width of the main content column (excluding sidebar and horizontal padding).
+    #[cfg(test)]
+    pub(super) fn content_inner_width(self, window_w: f32) -> f32 {
+        (window_w - self.sidebar_w).min(Self::CONTENT_MAX_W) - 2.0 * self.content_px
     }
 }
 
@@ -522,7 +559,7 @@ impl Render for MainView {
             };
             let page_opacity = 0.20 + 0.80 * page_p;
 
-            let content_px = if layout.compact { px(16.) } else { px(24.) };
+            let content_px = px(layout.content_px);
             let page_body = if self.motion.page == Page::Activity {
                 let tab_p = sample_entrance(self.motion.activity_tab_enter_at, 160, window, cx);
                 let tab_shift_x = if cx.reduce_motion() {
@@ -539,7 +576,7 @@ impl Render for MainView {
                     .child(
                         v_flex()
                             .w_full()
-                            .max_w(px(760.))
+                            .max_w(px(Layout::CONTENT_MAX_W))
                             .flex_1()
                             .min_h_0()
                             .px(content_px)
@@ -572,7 +609,7 @@ impl Render for MainView {
                     .child(
                         v_flex()
                             .w_full()
-                            .max_w(px(760.))
+                            .max_w(px(Layout::CONTENT_MAX_W))
                             .px(content_px)
                             .pt(px(16. + page_shift_y))
                             .pb_8()

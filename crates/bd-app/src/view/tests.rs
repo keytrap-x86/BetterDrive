@@ -1,10 +1,17 @@
 use std::sync::Arc;
 
+use rust_i18n::t;
+
 use crate::host::StubHost;
+use crate::i18n::SUPPORTED as SUPPORTED_LOCALES;
 use crate::state::AppState;
+use crate::ui;
+use crate::{
+    clamped_default_window_size, DEFAULT_WINDOW_HEIGHT, DEFAULT_WINDOW_WIDTH, MIN_WINDOW_HEIGHT, MIN_WINDOW_WIDTH,
+};
 
 use super::components::{localize_log_message, login_prompt, refusal_hint, typed_limit};
-use super::LoginPrompt;
+use super::{Layout, LoginPrompt};
 
 #[test]
 fn refusal_hint_maps_known_codes_and_ignores_unknown() {
@@ -80,4 +87,254 @@ fn login_prompt_prefers_device_code_then_browser_then_none() {
 
     state.auth.login_code = Some("ABCD-1234".into());
     assert_eq!(login_prompt(&state), Some(LoginPrompt::DeviceCode("ABCD-1234".into())));
+}
+
+#[test]
+fn layout_from_width_respects_breakpoints_and_metrics() {
+    let cases = [
+        (
+            680.0,
+            true,
+            false,
+            Layout::SIDEBAR_COMPACT_W,
+            Layout::CONTENT_PAD_COMPACT_PX,
+        ),
+        (
+            859.0,
+            true,
+            false,
+            Layout::SIDEBAR_COMPACT_W,
+            Layout::CONTENT_PAD_COMPACT_PX,
+        ),
+        (
+            860.0,
+            false,
+            false,
+            Layout::SIDEBAR_DEFAULT_W,
+            Layout::CONTENT_PAD_DEFAULT_PX,
+        ),
+        (
+            940.0,
+            false,
+            false,
+            Layout::SIDEBAR_DEFAULT_W,
+            Layout::CONTENT_PAD_DEFAULT_PX,
+        ),
+        (
+            979.0,
+            false,
+            false,
+            Layout::SIDEBAR_DEFAULT_W,
+            Layout::CONTENT_PAD_DEFAULT_PX,
+        ),
+        (
+            980.0,
+            false,
+            true,
+            Layout::SIDEBAR_DEFAULT_W,
+            Layout::CONTENT_PAD_DEFAULT_PX,
+        ),
+        (
+            1280.0,
+            false,
+            true,
+            Layout::SIDEBAR_DEFAULT_W,
+            Layout::CONTENT_PAD_DEFAULT_PX,
+        ),
+        (
+            2560.0,
+            false,
+            true,
+            Layout::SIDEBAR_DEFAULT_W,
+            Layout::CONTENT_PAD_DEFAULT_PX,
+        ),
+    ];
+
+    for (width, compact, wide_hero, sidebar_w, content_px) in cases {
+        let layout = Layout::from_width(width);
+        assert_eq!(layout.compact, compact, "compact mismatch at width={width}");
+        assert_eq!(layout.wide_hero, wide_hero, "wide_hero mismatch at width={width}");
+        assert_eq!(layout.sidebar_w, sidebar_w, "sidebar_w mismatch at width={width}");
+        assert_eq!(layout.content_px, content_px, "content_px mismatch at width={width}");
+    }
+}
+
+#[test]
+fn minimum_window_fits_sidebar_padding_and_settings_rows() {
+    assert_eq!(DEFAULT_WINDOW_WIDTH, 940.0);
+    assert_eq!(DEFAULT_WINDOW_HEIGHT, 660.0);
+    assert_eq!(MIN_WINDOW_WIDTH, 680.0);
+    assert_eq!(MIN_WINDOW_HEIGHT, 480.0);
+
+    let min_layout = Layout::from_width(MIN_WINDOW_WIDTH);
+    assert!(min_layout.compact);
+    assert!(!min_layout.wide_hero);
+
+    let settings_row_min_w = 210.0;
+    let total_required = min_layout.sidebar_w + 2.0 * min_layout.content_px + settings_row_min_w;
+    assert!(
+        total_required <= MIN_WINDOW_WIDTH,
+        "sidebar ({}) + 2*padding ({}) + row min_w ({}) = {} exceeds min window width {}",
+        min_layout.sidebar_w,
+        2.0 * min_layout.content_px,
+        settings_row_min_w,
+        total_required,
+        MIN_WINDOW_WIDTH,
+    );
+    assert!(min_layout.content_inner_width(MIN_WINDOW_WIDTH) >= settings_row_min_w);
+}
+
+#[test]
+fn clamped_default_window_size_handles_large_medium_and_small_displays() {
+    assert_eq!(
+        clamped_default_window_size(1920.0, 1080.0),
+        (DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT)
+    );
+    assert_eq!(
+        clamped_default_window_size(DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT),
+        (DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT)
+    );
+    assert_eq!(clamped_default_window_size(800.0, 600.0), (800.0, 600.0));
+    assert_eq!(clamped_default_window_size(1024.0, 600.0), (DEFAULT_WINDOW_WIDTH, 600.0));
+    assert_eq!(
+        clamped_default_window_size(640.0, 400.0),
+        (MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT)
+    );
+}
+
+#[test]
+fn segmented_width_clamps_short_and_long_labels() {
+    assert_eq!(ui::segmented_width(&[]), ui::SEGMENTED_MIN_WIDTH_PX);
+    assert_eq!(ui::segmented_width(&["All", "Ok"]), ui::SEGMENTED_MIN_WIDTH_PX);
+    assert_eq!(
+        ui::segmented_width(&["This label is far too long for a segmented pill"]),
+        ui::SEGMENTED_MAX_WIDTH_PX
+    );
+}
+
+#[test]
+fn segmented_locale_width_budgets_fit_for_english_and_french() {
+    let min_layout = Layout::from_width(MIN_WINDOW_WIDTH);
+    let compact_inner_w = min_layout.content_inner_width(MIN_WINDOW_WIDTH);
+
+    for locale in SUPPORTED_LOCALES {
+        let groups: [(&str, Vec<String>); 5] = [
+            (
+                "activity-tab-switch",
+                vec![
+                    t!("activity.tab_feed", locale = locale).into_owned(),
+                    t!("activity.tab_logs", locale = locale).into_owned(),
+                ],
+            ),
+            (
+                "activity-filter",
+                vec![
+                    t!("activity.filter_all", locale = locale).into_owned(),
+                    t!("activity.filter_errors", locale = locale).into_owned(),
+                ],
+            ),
+            (
+                "logs-filter",
+                vec![
+                    t!("logs.filter_all", locale = locale).into_owned(),
+                    t!("logs.filter_warnings", locale = locale).into_owned(),
+                    t!("logs.filter_errors", locale = locale).into_owned(),
+                ],
+            ),
+            (
+                "appearance",
+                vec![
+                    t!("theme.system", locale = locale).into_owned(),
+                    t!("theme.light", locale = locale).into_owned(),
+                    t!("theme.dark", locale = locale).into_owned(),
+                ],
+            ),
+            (
+                "language",
+                vec![
+                    t!("language.auto", locale = locale).into_owned(),
+                    "English".to_owned(),
+                    "Français".to_owned(),
+                ],
+            ),
+        ];
+
+        for (control_id, labels) in groups {
+            let refs: Vec<&str> = labels.iter().map(String::as_str).collect();
+            let max_chars = refs.iter().map(|s| s.chars().count()).max().unwrap_or(0);
+            let unclamped_w = (max_chars as f32) * 7.6 + 24.0;
+            assert!(
+                unclamped_w <= ui::SEGMENTED_MAX_WIDTH_PX,
+                "locale={locale} control={control_id} labels={refs:?} exceeds {}px segment budget ({unclamped_w}px)",
+                ui::SEGMENTED_MAX_WIDTH_PX,
+            );
+
+            let seg_w = ui::segmented_width(&refs);
+            assert!(
+                (ui::SEGMENTED_MIN_WIDTH_PX..=ui::SEGMENTED_MAX_WIDTH_PX).contains(&seg_w),
+                "locale={locale} control={control_id} seg_w={seg_w} outside {}..={}",
+                ui::SEGMENTED_MIN_WIDTH_PX,
+                ui::SEGMENTED_MAX_WIDTH_PX,
+            );
+
+            let total_w = ui::segmented_total_width(&refs);
+            assert!(
+                total_w <= compact_inner_w,
+                "locale={locale} control={control_id} total_w={total_w}px overflows compact inner width {compact_inner_w}px",
+            );
+        }
+    }
+}
+
+#[test]
+fn design_md_layout_tokens_match_rust_constants() {
+    let design_md = include_str!("../../../../DESIGN.md");
+
+    let expected_snippets = [
+        (
+            "sidebar width",
+            format!(
+                "`{}px` default / `{}px` compact (`< {}px`)",
+                Layout::SIDEBAR_DEFAULT_W as u32,
+                Layout::SIDEBAR_COMPACT_W as u32,
+                Layout::COMPACT_THRESHOLD_PX as u32,
+            ),
+        ),
+        (
+            "content column",
+            format!(
+                "`max_w({}px)`, `{}px` (`px_6`) default / `{}px` (`px_4`) compact",
+                Layout::CONTENT_MAX_W as u32,
+                Layout::CONTENT_PAD_DEFAULT_PX as u32,
+                Layout::CONTENT_PAD_COMPACT_PX as u32,
+            ),
+        ),
+        (
+            "divider inset",
+            format!("hairline inset `{}px`", ui::DIVIDER_INSET_PX as u32),
+        ),
+        (
+            "status pill height",
+            format!("`{}px`-tall", ui::STATUS_PILL_HEIGHT_PX as u32),
+        ),
+        (
+            "segmented track radius & padding",
+            format!(
+                "`{}px` radius, `{}px` padding",
+                ui::SEGMENTED_TRACK_RADIUS_PX as u32,
+                ui::SEGMENTED_TRACK_PAD_PX as u32,
+            ),
+        ),
+        (
+            "segmented border radius summary",
+            format!("`{}px` segmented tracks", ui::SEGMENTED_TRACK_RADIUS_PX as u32),
+        ),
+    ];
+
+    for (token_name, expected) in expected_snippets {
+        assert!(
+            design_md.contains(&expected),
+            "DESIGN.md drifted from Rust constant for {token_name}: expected to find {expected:?}"
+        );
+    }
 }

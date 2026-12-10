@@ -428,6 +428,24 @@ pub(crate) fn apply_appearance(appearance: Appearance, window: Option<&mut Windo
     theme::apply_theme(cx);
 }
 
+/// Default initial window width in logical pixels.
+pub const DEFAULT_WINDOW_WIDTH: f32 = 940.0;
+/// Default initial window height in logical pixels.
+pub const DEFAULT_WINDOW_HEIGHT: f32 = 660.0;
+/// Minimum allowed window width in logical pixels.
+pub const MIN_WINDOW_WIDTH: f32 = 680.0;
+/// Minimum allowed window height in logical pixels.
+pub const MIN_WINDOW_HEIGHT: f32 = 480.0;
+
+/// Clamps the default window dimensions to fit within a target display size
+/// while never shrinking below the minimum window size.
+pub fn clamped_default_window_size(display_w: f32, display_h: f32) -> (f32, f32) {
+    (
+        DEFAULT_WINDOW_WIDTH.min(display_w).max(MIN_WINDOW_WIDTH),
+        DEFAULT_WINDOW_HEIGHT.min(display_h).max(MIN_WINDOW_HEIGHT),
+    )
+}
+
 fn open_main_window(cx: &mut App) {
     ensure_ui_initialized(cx);
     gpui_kit::base::apply_system_reduce_motion(cx);
@@ -457,10 +475,10 @@ fn open_main_window(cx: &mut App) {
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
             None,
-            size(px(940.), px(660.)),
+            size(px(DEFAULT_WINDOW_WIDTH), px(DEFAULT_WINDOW_HEIGHT)),
             cx,
         ))),
-        window_min_size: Some(size(px(680.), px(480.))),
+        window_min_size: Some(size(px(MIN_WINDOW_WIDTH), px(MIN_WINDOW_HEIGHT))),
         titlebar: Some(TitlebarOptions {
             title: Some("BetterDrive".into()),
             ..TitleBar::title_bar_options()
