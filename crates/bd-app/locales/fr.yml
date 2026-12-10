@@ -54,6 +54,7 @@ error:
   folder_place_invalid: "cet emplacement ne peut pas être utilisé"
   folder_name_taken: "un dossier ou un fichier porte déjà ce nom"
   onedrive_running: "OneDrive est toujours en cours d'exécution"
+  onedrive_reset_failed: "Impossible de relancer OneDrive car son ancien cache de synchronisation n’a pas pu être effacé (%{detail}). Fermez OneDrive et réessayez afin d’éviter toute suppression dans le cloud."
   onedrive_task_admin: "Droits administrateur requis pour désactiver la tâche planifiée OneDrive. Acceptez l’invite administrateur ou désactivez OneDrive dans le Planificateur de tâches."
   not_on_this_system: "indisponible sur ce système"
   prefix: "Erreur : %{message}"

@@ -22,6 +22,8 @@ mod mounted_host;
 mod onedrive_linux;
 #[cfg(any(all(target_os = "macos", feature = "mac-host"), test))]
 mod onedrive_mac;
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) mod onedrive_reset;
 #[cfg(windows)]
 mod onedrive_win;
 pub(crate) mod scale;

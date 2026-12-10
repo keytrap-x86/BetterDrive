@@ -54,6 +54,7 @@ error:
   folder_place_invalid: "this location cannot be used"
   folder_name_taken: "a folder or file with this name already exists"
   onedrive_running: "OneDrive is still running"
+  onedrive_reset_failed: "Refused to restart OneDrive because its old local sync cache could not be cleared (%{detail}). Close OneDrive and try again so OneDrive does not treat missing placeholders as deletions."
   onedrive_task_admin: "Administrator permission is required to disable the OneDrive startup scheduled task. Approve the admin prompt or disable it in Task Scheduler."
   not_on_this_system: "not available on this system"
   prefix: "Error: %{message}"

@@ -610,18 +610,23 @@ impl Host for WindowsHost {
 
         // Track whether OneDrive's Cloud Files sync root was registered before takeover begins.
         // Once `SyncRootId::unregister()` succeeds, Windows deletes OneDrive's dehydrated cloud
-        // stubs on disk; automatically relaunching OneDrive afterwards would make OneDrive treat
-        // those missing stubs as mass local deletions!
-        let had_foreign_sync_root =
-            bd_cloudfiles::takeover::sync_root_at(onedrive_folder).is_some_and(|r| r.is_onedrive());
+        // stubs on disk; automatically relaunching OneDrive afterwards against a stale
+        // SyncEngineDatabase.db would make OneDrive treat those missing stubs as mass deletions!
+        let existing_sync_root = bd_cloudfiles::takeover::sync_root_at(onedrive_folder);
+        let had_foreign_sync_root = existing_sync_root.as_ref().is_some_and(|r| r.is_onedrive());
+        let existing_sync_root_id = existing_sync_root.as_ref().map(|r| r.id.clone());
+        let od_account_keys =
+            crate::onedrive_win::resolve_account_keys_for_folder(onedrive_folder, existing_sync_root_id.as_deref());
+        // Persist reset requirement BEFORE unregistering OneDrive's sync root so even a crash
+        // or failed rollback can never relaunch OneDrive without clearing its stale cache.
+        let _ = crate::onedrive_reset::record_scrubbed_root(data_dir, onedrive_folder, &od_account_keys);
 
         // Per-root rollback helper invoked if any subsequent step fails. Intentionally does NOT
         // call `onedrive_win::restore(data_dir)` so a failure on root N never relaunches
         // OneDrive.exe while earlier roots stay mounted — cross-root rollback and OneDrive
         // restoration are coordinated centrally by the caller.
         // Furthermore, if `unregister()` already removed OneDrive's dehydrated stubs, keep the
-        // takeover record and journal entry on disk so neither the caller nor single-root wrapper
-        // relaunches OneDrive (which would treat missing stubs as cloud deletions).
+        // takeover record, reset marker, and journal entry on disk and neutralize stale OneDrive DBs.
         let rollback = |err: String| -> String {
             self.mounted.stop_engine();
             if bd_mount::is_registered(data_dir) {
@@ -634,6 +639,11 @@ impl Host for WindowsHost {
             let foreign_already_unregistered = had_foreign_sync_root
                 && !bd_cloudfiles::takeover::sync_root_at(onedrive_folder).is_some_and(|r| r.is_onedrive());
             let out = if foreign_already_unregistered {
+                crate::onedrive_win::neutralize_after_takeover(
+                    data_dir,
+                    onedrive_folder,
+                    existing_sync_root_id.as_deref(),
+                );
                 // Keep OneDrive stopped and keep `takeover-state.json` + journal entry on disk so
                 // retrying migration resumes safely (`allow_unregistered: true`) without OneDrive
                 // ever prompting to delete removed dehydrated stubs from the cloud.
@@ -641,6 +651,9 @@ impl Host for WindowsHost {
                     "{err} (OneDrive was kept stopped to protect your cloud files — retry migration to complete switching to BetterDrive)"
                 )
             } else {
+                if had_foreign_sync_root {
+                    let _ = crate::onedrive_reset::unrecord_scrubbed_root(data_dir, onedrive_folder, &od_account_keys);
+                }
                 crate::onedrive_win::clear_takeover_record(data_dir);
                 let _ = crate::takeover_journal::remove_root(data_dir, data_dir);
                 err
@@ -712,6 +725,14 @@ impl Host for WindowsHost {
         record.phase = "adopted".into();
         record.unregistered_sync_root_id = report.unregistered_sync_root_id.clone();
         record.pinned_relative_paths = report.pre_audit.pinned_relative_paths.clone();
+        crate::onedrive_win::neutralize_after_takeover(
+            data_dir,
+            onedrive_folder,
+            report
+                .unregistered_sync_root_id
+                .as_deref()
+                .or(existing_sync_root_id.as_deref()),
+        );
         if let Err(e) = crate::onedrive_win::save_takeover_record(data_dir, &record) {
             return Err(rollback(e));
         }
@@ -805,9 +826,10 @@ impl Host for WindowsHost {
         let started = std::time::Instant::now();
         self.revert_takeover_root_only()?;
         let data_dir = self.mounted.data_dir();
-        // 2. Restore OneDrive's Sync links, NavPane CLSIDs, Providers\OneDrive, Run, tasks & launch it.
+        // 2. Restore OneDrive's Sync links, NavPane CLSIDs, Providers\OneDrive, Run, tasks & launch it
+        //    (running a fail-closed cache reset when OneDrive stubs were scrubbed).
         crate::links_win::release_odopen_only();
-        if crate::onedrive_win::stopped(data_dir) {
+        if crate::onedrive_win::stopped(data_dir) || crate::onedrive_reset::is_required(data_dir) {
             crate::onedrive_win::restore(data_dir)?;
         }
         crate::explorer_win::refresh();
