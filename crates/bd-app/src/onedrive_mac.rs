@@ -9,7 +9,9 @@ use std::path::{Component, Path, PathBuf};
 
 use serde::Deserialize;
 
-use crate::host::{DetectedDrive, DetectedDriveKind, UnsyncedCopyFailure, UnsyncedCopyReport};
+#[cfg(test)]
+use crate::host::UnsyncedCopyFailure;
+use crate::host::{DetectedDrive, DetectedDriveKind, UnsyncedCopyReport};
 
 /// One `OneDrive-*` directory scanned metadata-only by `Host.swift`.
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
@@ -65,6 +67,7 @@ pub fn classify_onedrive_folder_with_org(name: &str) -> Option<(DetectedDriveKin
 
 /// Classifies a `~/Library/CloudStorage` folder name into a [`DetectedDriveKind`].
 /// Returns `None` for non-OneDrive folders.
+#[cfg(test)]
 pub fn classify_onedrive_folder(name: &str) -> Option<DetectedDriveKind> {
     classify_onedrive_folder_with_org(name).map(|(kind, _)| kind)
 }
