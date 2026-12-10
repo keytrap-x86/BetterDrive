@@ -428,3 +428,24 @@ fn compute_takeover_eligible_drives_detects_non_primary_and_deduplicates() {
     let unsupported = compute_takeover_eligible_drives(false, Some(&primary), &[primary.clone(), secondary_eligible]);
     assert!(unsupported.is_empty());
 }
+
+#[test]
+fn format_sidebar_item_count_handles_singular_and_plural_in_en_and_fr() {
+    assert_eq!(
+        super::sidebar::format_sidebar_item_count_in_locale(1, "en").as_ref(),
+        "1 item"
+    );
+    assert_eq!(
+        super::sidebar::format_sidebar_item_count_in_locale(677_365, "en").as_ref(),
+        "677,365 items"
+    );
+
+    assert_eq!(
+        super::sidebar::format_sidebar_item_count_in_locale(1, "fr").as_ref(),
+        "1 élément"
+    );
+    assert_eq!(
+        super::sidebar::format_sidebar_item_count_in_locale(677_365, "fr").as_ref(),
+        "677\u{202F}365 éléments"
+    );
+}

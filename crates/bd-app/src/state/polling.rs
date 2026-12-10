@@ -208,6 +208,9 @@ pub(super) fn spawn_initial_loops(state: &mut AppState, cx: &mut Context<AppStat
         let _ = this.update(cx, |this, cx| match done {
             Some(true) => {
                 this.sync.last_sync = Some(now());
+                if !this.closed {
+                    this.refresh_total_items(cx);
+                }
                 if !this.busy {
                     this.status = this.idle_status();
                 }

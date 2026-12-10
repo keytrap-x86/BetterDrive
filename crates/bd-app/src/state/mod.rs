@@ -48,6 +48,7 @@ pub use migration_match::{
 pub(crate) use migration_pipeline::{
     run_migration_pipeline, MigrationRunConfig, MigrationRunOutcome, MigrationTargetSpec,
 };
+pub(crate) use types::group_thousands_in_locale;
 pub(crate) use types::{activity_changed, task_belongs_to_account, SharedGlobalSnapshot};
 pub use types::{
     format_profile_folders, group_thousands, human_size, Account, DiskUsage, DownloadCheck, DownloadEstimate,
@@ -97,9 +98,11 @@ pub struct SyncState {
     pub(crate) log_seq: u64,
     /// Items received during the current file-list read (`watch_read`).
     pub reading_items: u64,
-    /// Expected total items for the current file-list read (from SharePoint `ItemCount`
-    /// or prior count during a full resync); 0 when unknown.
+    /// Expected total items for the current file-list read (`ItemCount` / prior count); 0 when unknown.
     pub reading_total: u64,
+    /// Cached visible total items (files + subfolders, excluding the root row) for this Space.
+    pub total_items: Option<u64>,
+    pub(super) total_items_in_flight: bool,
     pub folder_enabled: Option<bool>,
     /// The folder's name in the file manager; `None` where it cannot be chosen.
     pub folder_name: Option<SharedString>,
@@ -291,6 +294,8 @@ impl AppState {
                 log_seq: shared.log_seq,
                 reading_items: 0,
                 reading_total: 0,
+                total_items: None,
+                total_items_in_flight: false,
                 folder_enabled: host.folder_enabled(),
                 folder_name: host.folder_name().map(Into::into),
                 folder_place: place_of(host.as_ref()),
@@ -381,6 +386,9 @@ impl AppState {
         this.update_menu_labels();
         this.update_menu();
         this.load_account(cx);
+        if this.auth.signed_in {
+            this.refresh_total_items(cx);
+        }
         if crate::is_window_open() && this.auth.signed_in && this.sync.folder_enabled == Some(true) {
             this.refresh_disk_usage(cx);
         }

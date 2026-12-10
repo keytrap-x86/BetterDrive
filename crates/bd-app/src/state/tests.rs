@@ -712,3 +712,13 @@ fn dropping_engine_bridge_releases_profile_db_so_cancel_reuses_same_slot() {
     assert_eq!(second_add, first_add);
     assert_eq!(bd_ffi::profiles::number(&second_add), 2);
 }
+
+#[test]
+fn visible_total_items_excludes_synthetic_root_row_cleanly() {
+    use super::sync::visible_total_items;
+
+    assert_eq!(visible_total_items(0, 0), 0);
+    assert_eq!(visible_total_items(0, 1), 0);
+    assert_eq!(visible_total_items(10, 4), 13);
+    assert_eq!(visible_total_items(677_365, 1), 677_365);
+}

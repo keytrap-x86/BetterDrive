@@ -111,6 +111,8 @@ fn test_app_state(host: Arc<dyn Host>) -> AppState {
             place_changed: false,
             reading_items: 0,
             reading_total: 0,
+            total_items: None,
+            total_items_in_flight: false,
         },
         transfers: TransferState {
             prefs: Arc::new(Prefs::default()),

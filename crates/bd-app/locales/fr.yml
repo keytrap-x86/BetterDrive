@@ -618,6 +618,8 @@ accounts:
   add: "Ajouter un compte"
   new: "Nouveau compte"
   cancel_add: "Annuler l’ajout de ce compte"
+  item_count_one: "1 élément"
+  item_count: "%{count} éléments"
 library:
   add: "Ajouter une bibliothèque"
   cancel_add: "Annuler l’ajout de cette bibliothèque"

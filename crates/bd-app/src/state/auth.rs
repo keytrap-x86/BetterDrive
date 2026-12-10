@@ -65,6 +65,7 @@ impl AppState {
                         this.status = this.idle_status();
                         this.update_menu();
                         this.load_account(cx);
+                        this.refresh_total_items(cx);
                         if !this.transfers.prefs.paused && !this.busy {
                             this.refresh(cx);
                         }
@@ -395,6 +396,9 @@ impl AppState {
                         Err(e) => Status::error(e),
                     };
                     this.load_account(cx);
+                    if this.auth.signed_in {
+                        this.refresh_total_items(cx);
+                    }
                     this.update_menu();
                     cx.notify();
                     true
@@ -452,6 +456,7 @@ impl AppState {
                 this.auth.account = None;
                 this.transfers.top_folders = FolderList::Idle;
                 this.sync.last_sync = None;
+                this.sync.total_items = None;
                 this.sync.refusals.clear();
                 this.sync.last_refusal_sig = None;
                 this.sync.folder_enabled = this.host.folder_enabled().or(Some(false));

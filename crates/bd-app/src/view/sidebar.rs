@@ -8,9 +8,9 @@ use gpui_kit::component::{
     h_flex, progress::Progress, scroll::ScrollableElement as _, v_flex, ActiveTheme, Icon, Sizable as _,
 };
 use gpui_kit::{
-    canvas, div, linear_color_stop, linear_gradient, prelude::FluentBuilder as _, px, Context, Div, Entity, FontWeight,
-    InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString, StatefulInteractiveElement as _,
-    Styled as _, WeakEntity, Window,
+    canvas, div, linear_color_stop, linear_gradient, prelude::FluentBuilder as _, px, rems, Context, Div, Entity,
+    FontWeight, InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString,
+    StatefulInteractiveElement as _, Styled as _, WeakEntity, Window,
 };
 use rust_i18n::t;
 
@@ -308,13 +308,15 @@ impl MainView {
         }
 
         let (base_row_h, progress_extra_h, row_gap) = crate::scale::sidebar_account_heights(window.rem_size().into());
+        let hovered_account = self.motion.hovered_account;
 
         let mut target_y = 0.0_f32;
         let mut target_h = base_row_h;
         let mut cursor_y = 0.0_f32;
         let mut rows_data = Vec::with_capacity(ordered.len());
         for (index, nested_library) in ordered {
-            let account = account_list[index].read(cx);
+            let account_entity = account_list[index].clone();
+            let account = account_entity.read(cx);
             let is_library = account.auth.library;
             let who = account
                 .auth
@@ -351,6 +353,12 @@ impl MainView {
             } else {
                 None
             };
+            let hover_count = ((hovered_account == Some(index))
+                && account.auth.signed_in
+                && (account.settings.onboarded || account.sync.total_items.is_some()))
+            .then_some(account.sync.total_items)
+            .flatten()
+            .map(format_sidebar_item_count);
             let overview = account.sync_overview();
             let row_h = if overview.is_some() {
                 base_row_h + progress_extra_h
@@ -362,7 +370,17 @@ impl MainView {
                 target_h = row_h;
             }
             cursor_y += row_h + row_gap;
-            rows_data.push((index, is_library, primary, subtitle, status_dot, overview, row_h));
+            rows_data.push((
+                index,
+                account_entity,
+                is_library,
+                primary,
+                subtitle,
+                status_dot,
+                hover_count,
+                overview,
+                row_h,
+            ));
         }
 
         let pill_y = transition(
@@ -392,7 +410,9 @@ impl MainView {
             .when(!tokens.dark, |el| el.shadow_xs());
 
         let mut drive_rows = v_flex().relative().gap(px(row_gap));
-        for (index, is_library, primary, subtitle, status_dot, sync_overview, row_h) in rows_data {
+        for (index, account_entity, is_library, primary, subtitle, status_dot, hover_count, sync_overview, row_h) in
+            rows_data
+        {
             let active = index == shown;
             let item_id = SharedString::from(format!("account-{index}"));
             let fh = focus_handle(item_id.clone(), window, cx);
@@ -414,6 +434,26 @@ impl MainView {
                             .active(|style| style.bg(tokens.active_subtle))
                     })
                     .focus_visible(|style| style.border_color(tokens.ring))
+                    .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                        let next = if *hovered {
+                            Some(index)
+                        } else if this.motion.hovered_account == Some(index) {
+                            None
+                        } else {
+                            this.motion.hovered_account
+                        };
+                        if *hovered {
+                            account_entity.update(cx, |s, cx| {
+                                if s.auth.signed_in && s.sync.total_items.is_none() {
+                                    s.refresh_total_items(cx);
+                                }
+                            });
+                        }
+                        if next != this.motion.hovered_account {
+                            this.motion.hovered_account = next;
+                            cx.notify();
+                        }
+                    }))
                     .child(
                         h_flex()
                             .gap_2p5()
@@ -424,25 +464,61 @@ impl MainView {
                                     .flex_1()
                                     .min_w_0()
                                     .child(
-                                        div()
-                                            .text_xs()
-                                            .font_weight(if active {
-                                                FontWeight::SEMIBOLD
-                                            } else {
-                                                FontWeight::MEDIUM
-                                            })
-                                            .text_color(tokens.fg)
-                                            .truncate()
-                                            .child(primary),
+                                        h_flex()
+                                            .items_center()
+                                            .gap_1p5()
+                                            .min_w_0()
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .text_xs()
+                                                    .font_weight(if active {
+                                                        FontWeight::SEMIBOLD
+                                                    } else {
+                                                        FontWeight::MEDIUM
+                                                    })
+                                                    .text_color(tokens.fg)
+                                                    .truncate()
+                                                    .child(primary),
+                                            )
+                                            .when_some(status_dot, |row, color| {
+                                                row.child(div().size(px(6.)).flex_none().rounded_full().bg(color))
+                                            }),
                                     )
-                                    .children(
-                                        subtitle
-                                            .map(|sub| div().text_xs().text_color(tokens.muted).truncate().child(sub)),
-                                    ),
-                            )
-                            .when_some(status_dot, |item, color| {
-                                item.child(div().size(px(6.)).flex_none().rounded_full().bg(color))
-                            }),
+                                    .when(subtitle.is_some() || hover_count.is_some(), |col| {
+                                        let has_sub = subtitle.is_some();
+                                        col.child(
+                                            h_flex()
+                                                .items_baseline()
+                                                .gap_1p5()
+                                                .min_w_0()
+                                                .when(!has_sub, |row| row.justify_end())
+                                                .when_some(subtitle, |row, sub| {
+                                                    row.child(
+                                                        div()
+                                                            .flex_1()
+                                                            .min_w_0()
+                                                            .text_xs()
+                                                            .text_color(tokens.muted)
+                                                            .truncate()
+                                                            .child(sub),
+                                                    )
+                                                })
+                                                .when_some(hover_count, |row, label| {
+                                                    row.child(
+                                                        div()
+                                                            .flex_none()
+                                                            .text_size(rems(0.625))
+                                                            .line_height(rems(0.75))
+                                                            .text_color(tokens.muted.opacity(0.78))
+                                                            .whitespace_nowrap()
+                                                            .child(label),
+                                                    )
+                                                }),
+                                        )
+                                    }),
+                            ),
                     )
                     .when_some(sync_overview, |item, overview| {
                         let bar = match overview.percent {
@@ -572,11 +648,10 @@ impl MainView {
             .right_0()
             .h(px(nav_row_h))
             .rounded(px(8.))
-            .bg(linear_gradient(
-                90.0,
-                linear_color_stop(tokens.primary.opacity(if tokens.dark { 0.19 } else { 0.11 }), 0.0),
-                linear_color_stop(tokens.orchid.opacity(if tokens.dark { 0.11 } else { 0.06 }), 1.0),
-            ));
+            .bg(tokens.surface)
+            .border_1()
+            .border_color(tokens.border)
+            .when(!tokens.dark, |el| el.shadow_xs());
 
         let mut item = |id: &'static str,
                         page: Page,
@@ -600,7 +675,7 @@ impl MainView {
                 .border_1()
                 .border_color(gpui_kit::transparent_black())
                 .when(active, |item| {
-                    item.font_weight(FontWeight::MEDIUM).text_color(tokens.active_text)
+                    item.font_weight(FontWeight::MEDIUM).text_color(tokens.fg)
                 })
                 .when(!active, |item| {
                     item.text_color(tokens.fg)
@@ -670,5 +745,22 @@ impl MainView {
             .child(nav_group)
             .child(div().flex_1().min_h_0())
             .child(self.telemetry_footer.clone())
+    }
+}
+
+pub(super) fn format_sidebar_item_count(count: u64) -> SharedString {
+    let locale = rust_i18n::locale();
+    format_sidebar_item_count_in_locale(count, &locale)
+}
+
+pub(super) fn format_sidebar_item_count_in_locale(count: u64, locale: &str) -> SharedString {
+    if count == 1 {
+        text(t!("accounts.item_count_one", locale = locale))
+    } else {
+        text(t!(
+            "accounts.item_count",
+            locale = locale,
+            count = crate::state::group_thousands_in_locale(count, locale)
+        ))
     }
 }

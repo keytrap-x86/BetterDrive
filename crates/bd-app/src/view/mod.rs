@@ -251,6 +251,7 @@ pub(super) struct MotionState {
     pub(super) wizard_seen_detected: bool,
     pub(super) wizard_bg_started_at: Instant,
     pub(super) wizard_theme_hover: Option<usize>,
+    pub(super) hovered_account: Option<usize>,
     /// Cached values so notice banners and sign-in panels can animate out cleanly.
     pub(super) last_notice: Option<Status>,
     pub(super) last_login_prompt: Option<LoginPrompt>,
@@ -445,6 +446,7 @@ impl MainView {
                 wizard_seen_detected: initial_has_drives,
                 wizard_bg_started_at: now,
                 wizard_theme_hover: None,
+                hovered_account: None,
                 last_notice: initial_notice,
                 last_login_prompt: initial_login_prompt,
             },

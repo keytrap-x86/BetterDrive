@@ -162,6 +162,8 @@ impl AppState {
                 log_seq: 0,
                 reading_items: 0,
                 reading_total: 0,
+                total_items: Some(if second { 12_480 } else { 66_923 }),
+                total_items_in_flight: false,
                 folder_enabled: Some(true),
                 folder_place: None,
                 place_changed: false,

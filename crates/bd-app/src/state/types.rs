@@ -400,7 +400,12 @@ pub fn human_size(bytes: u64) -> String {
 
 /// 12345 → "12,345" in English, "12 345" in French.
 pub fn group_thousands(n: u64) -> String {
-    let separator = t!("number.thousands");
+    let locale = rust_i18n::locale();
+    group_thousands_in_locale(n, &locale)
+}
+
+pub(crate) fn group_thousands_in_locale(n: u64, locale: &str) -> String {
+    let separator = t!("number.thousands", locale = locale);
     let digits = n.to_string();
     let mut out = String::new();
     for (i, c) in digits.chars().enumerate() {

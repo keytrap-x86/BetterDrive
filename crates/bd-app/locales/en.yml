@@ -618,6 +618,8 @@ accounts:
   add: "Add an account"
   new: "New account"
   cancel_add: "Cancel adding this account"
+  item_count_one: "1 item"
+  item_count: "%{count} items"
 library:
   add: "Add a library"
   cancel_add: "Cancel adding this library"

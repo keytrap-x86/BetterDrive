@@ -59,7 +59,9 @@ impl TransferState {
 impl AppState {
     /// Changes the engine's preferences: shown at once, saved off the main thread.
     fn change_prefs(&mut self, cx: &mut Context<Self>, change: impl FnOnce(&mut Prefs)) {
+        let prev_hidden = self.transfers.prefs.hidden_folders.clone();
         let gen = self.transfers.begin_pref_change(change);
+        let hidden_changed = prev_hidden != self.transfers.prefs.hidden_folders;
         self.update_menu();
         cx.notify();
         let Some(bridge) = self.bridge.clone() else { return };
@@ -77,6 +79,8 @@ impl AppState {
             let _ = this.update(cx, |this, cx| {
                 if let Err(e) = this.transfers.finish_pref_save(gen, saved, bd_ffi::prefs::current) {
                     this.status = Status::error(e);
+                } else if hidden_changed {
+                    this.refresh_total_items(cx);
                 }
                 this.update_menu();
                 cx.notify();

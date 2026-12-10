@@ -1990,6 +1990,7 @@ impl Accounts {
                                 }
                                 s.sync.last_sync = Some(sync_time.clone());
                                 s.status = Status::info(t!("wizard.batch_done", count = 1));
+                                s.refresh_total_items(cx);
                                 cx.notify();
                             });
                             this.first().update(cx, |s, cx| {
