@@ -217,6 +217,51 @@ impl AppState {
     /// the main window right away, so large drives (100k–1M+ items) read in the
     /// background instead of blocking the setup screen.
     pub fn finish_setup(&mut self, folder_name: Option<String>, cx: &mut Context<Self>) {
+        self.finish_setup_with_guardrail(folder_name, None, cx);
+    }
+
+    /// Computes the effective `(takeover_drive, stop_onedrive)` decisions for `finish_setup`
+    /// given the user's `choices` and any explicit partial-selection guardrail.
+    pub(crate) fn resolve_single_drive_setup_decisions(
+        &self,
+        choices: SetupChoices,
+        guardrail: Option<&crate::migration_tx::SingleDriveGuardrail>,
+    ) -> (Option<crate::host::DetectedDrive>, bool) {
+        let allow_stop = guardrail.is_none_or(|g| g.allow_stop_onedrive);
+        let allow_in_place = guardrail.is_none_or(|g| g.allow_in_place_takeover);
+        let takeover_drive = if choices.folder && choices.take_over_in_place && allow_in_place {
+            match guardrail.and_then(|g| g.selected_drive.as_ref()) {
+                Some(explicit) if self.migration.supports_in_place_takeover && explicit.can_take_over_in_place => self
+                    .auth
+                    .account
+                    .as_ref()
+                    .is_some_and(|acc| drive_matches_account(explicit, acc))
+                    .then(|| explicit.clone()),
+                Some(_) => None,
+                None => self.matching_takeover_drive(),
+            }
+        } else {
+            None
+        };
+        let stop_onedrive = allow_stop
+            && takeover_drive.is_none()
+            && choices.stop_onedrive
+            && self
+                .migration
+                .onedrive
+                .as_ref()
+                .is_some_and(|f| f.running || f.autostart);
+        (takeover_drive, stop_onedrive)
+    }
+
+    /// Applies first-run setup with optional explicit partial-selection guardrail flags
+    /// computed by the batch migration coordinator (`Accounts::finish_batch_migration`).
+    pub(crate) fn finish_setup_with_guardrail(
+        &mut self,
+        folder_name: Option<String>,
+        guardrail: Option<crate::migration_tx::SingleDriveGuardrail>,
+        cx: &mut Context<Self>,
+    ) {
         if self.busy {
             return;
         }
@@ -228,12 +273,11 @@ impl AppState {
             choices.import_settings = false;
             choices.copy_unsynced_files = false;
         }
-        let selected_drive = self.selected_migration_drive();
-        let takeover_drive = if choices.folder && choices.take_over_in_place {
-            self.matching_takeover_drive()
-        } else {
-            None
-        };
+        let selected_drive = guardrail
+            .as_ref()
+            .and_then(|g| g.selected_drive.clone())
+            .or_else(|| self.selected_migration_drive());
+        let (takeover_drive, stop_onedrive) = self.resolve_single_drive_setup_decisions(choices, guardrail.as_ref());
         let current_name = self.sync.folder_name.clone();
         let place_changed = self.sync.place_changed;
         // Validate and persist the chosen folder name BEFORE leaving Setup (skipped when
@@ -252,10 +296,6 @@ impl AppState {
         }
         self.sync.place_changed = false;
         let found = self.migration.onedrive.clone();
-        // Only stop OneDrive separately when not already stopped by in-place takeover.
-        let stop_onedrive = takeover_drive.is_none()
-            && choices.stop_onedrive
-            && found.as_ref().is_some_and(|f| f.running || f.autostart);
         let migrate_folders = takeover_drive.is_none()
             && choices.migrate_folders
             && choices.folder

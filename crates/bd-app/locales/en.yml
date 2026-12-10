@@ -465,6 +465,13 @@ wizard:
   review_selected_drives: "Drives to migrate"
   review_drives_count: "%{count} selected"
   review_od_keep_running: "Kept running (unselected drives)"
+  batch_identity_unverified: "Could not verify the signed-in account for “%{folder}”. Sign in to the matching account and try again."
+  batch_identity_ambiguous: "Multiple signed-in accounts matched “%{folder}”. Resolve duplicate sign-ins before migrating."
+  batch_data_dir_collision: "Two selected drives map to the same BetterDrive profile (“%{folder}”). Uncheck duplicate drives and try again."
+  batch_revert_partial: "Some folders could not be reverted (%{folders}). Close apps or terminals using them and retry “Revert to OneDrive”."
+  startup_recovery_in_progress: "Recovering an interrupted OneDrive takeover…"
+  startup_recovery_done: "Recovered an interrupted OneDrive takeover (%{count} folder(s) reverted)."
+  startup_recovery_manual: "An interrupted OneDrive takeover could not finish reverting (%{folders}). Close apps using them and click “Revert to OneDrive” in Settings."
 unit:
   b: "B"
   kb: "KB"

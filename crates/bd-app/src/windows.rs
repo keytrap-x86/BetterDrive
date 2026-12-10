@@ -511,8 +511,23 @@ impl Host for WindowsHost {
         onedrive_folder: &std::path::Path,
         account_data_dir: &std::path::Path,
     ) -> Result<crate::host::TakeoverSummary, String> {
-        crate::onedrive_win::stop(self.mounted.data_dir())?;
-        let summary = self.take_over_onedrive_folder_without_stopping(onedrive_folder, account_data_dir)?;
+        let data_dir = self.mounted.data_dir();
+        crate::onedrive_win::stop(data_dir)?;
+        let summary = match self.take_over_onedrive_folder_without_stopping(onedrive_folder, account_data_dir) {
+            Ok(summary) => summary,
+            Err(err) => {
+                // Only relaunch OneDrive when no other BetterDrive root remains mounted at an
+                // original OneDrive path.
+                if !crate::takeover_journal::has_active_takeover(data_dir) {
+                    if let Err(restore_err) = crate::onedrive_win::restore(data_dir) {
+                        crate::explorer_win::refresh();
+                        return Err(format!("{err} (failed to restore OneDrive: {restore_err})"));
+                    }
+                    crate::explorer_win::refresh();
+                }
+                return Err(err);
+            }
+        };
         if self.mounted.is_primary() {
             crate::links_win::take();
         }
@@ -539,8 +554,10 @@ impl Host for WindowsHost {
         //    COM-revive FileCoAuth.exe / OneDrive.exe (OneDrive itself was already stopped in Phase 3).
         crate::onedrive_win::detach_sync_engine_for_root(data_dir, onedrive_folder);
 
-        // Rollback helper invoked if any subsequent step fails so OneDrive is not left
-        // stopped/detached while BetterDrive remains unmounted.
+        // Per-root rollback helper invoked if any subsequent step fails. Intentionally does NOT
+        // call `onedrive_win::restore(data_dir)` so a failure on root N never relaunches
+        // OneDrive.exe while earlier roots stay mounted — cross-root rollback and OneDrive
+        // restoration are coordinated centrally by the caller.
         let rollback = |err: String| -> String {
             self.mounted.stop_engine();
             if bd_mount::is_registered(data_dir) {
@@ -549,21 +566,10 @@ impl Host for WindowsHost {
             self.mounted.set_enabled(false);
             bd_mount::save_pending_pins(data_dir, &[]);
             folder_snapshot.restore(data_dir, self.mounted.folder_lock());
-
-            let out = match crate::onedrive_win::restore(data_dir) {
-                Ok(()) => {
-                    crate::onedrive_win::clear_takeover_record(data_dir);
-                    let _ = crate::takeover_journal::remove_root(data_dir, data_dir);
-                    err
-                }
-                Err(restore_err) => {
-                    // Keep `takeover-state.json` on disk so Settings still exposes manual
-                    // recovery controls when OneDrive could not be restored automatically.
-                    format!("{err} (failed to restore OneDrive: {restore_err})")
-                }
-            };
+            crate::onedrive_win::clear_takeover_record(data_dir);
+            let _ = crate::takeover_journal::remove_root(data_dir, data_dir);
             crate::explorer_win::refresh();
-            out
+            err
         };
 
         // 3. Persist initial takeover journal (per-account + shared multi-root journal) BEFORE

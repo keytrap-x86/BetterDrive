@@ -160,7 +160,7 @@ fn personal_cid_from_web_url(raw: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
-pub(super) fn drive_matches_account(drive: &DetectedDrive, account: &Account) -> bool {
+pub(crate) fn drive_matches_account(drive: &DetectedDrive, account: &Account) -> bool {
     if !drive.can_take_over_in_place || drive.kind == Some(DetectedDriveKind::SharePointLibrary) {
         return false;
     }
