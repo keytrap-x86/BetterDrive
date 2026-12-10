@@ -5,8 +5,8 @@ use std::sync::Arc;
 use bd_ffi::prefs::Prefs;
 
 use super::migration_match::{
-    onedrive_warning_count, show_overview_onedrive_card, show_settings_onedrive_section, HostTakeoverSnapshot,
-    SetupOutcome,
+    onedrive_warning_count, show_macos_login_items_button, show_overview_onedrive_card, show_settings_onedrive_section,
+    HostTakeoverSnapshot, SetupOutcome,
 };
 use super::polling::startup_discovery_scope;
 use super::{
@@ -365,6 +365,15 @@ fn settings_onedrive_section_visibility_covers_install_takeover_and_migrated() {
     let migrated = vec!["Desktop".to_string()];
     assert!(show_settings_onedrive_section(None, false, true, &migrated));
     assert!(!show_settings_onedrive_section(None, false, false, &migrated));
+}
+
+#[test]
+fn macos_login_items_button_visibility_requires_macos_and_onedrive() {
+    let installed = OneDriveFound::default();
+    assert!(show_macos_login_items_button(Some(&installed), true));
+    assert!(!show_macos_login_items_button(None, true));
+    assert!(!show_macos_login_items_button(Some(&installed), false));
+    assert!(!show_macos_login_items_button(None, false));
 }
 
 #[test]

@@ -14,6 +14,8 @@
     <true/>
     <key>BDClientID</key>
     <string>$(BD_CLIENT_ID)</string>
+    <key>NSAppleEventsUsageDescription</key>
+    <string>BetterDrive asks OneDrive to quit cleanly during migration so both apps do not sync the same folder at once.</string>
     <key>CFBundleURLTypes</key>
     <array>
         <dict>
