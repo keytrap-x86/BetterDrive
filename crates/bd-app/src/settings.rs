@@ -17,6 +17,27 @@ pub enum Appearance {
     Dark,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SavedWindowBounds {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+    #[serde(default)]
+    pub maximized: bool,
+}
+
+impl SavedWindowBounds {
+    pub fn is_valid(self) -> bool {
+        self.x.is_finite()
+            && self.y.is_finite()
+            && self.width.is_finite()
+            && self.height.is_finite()
+            && self.width > 0.0
+            && self.height > 0.0
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -30,6 +51,9 @@ pub struct Settings {
     pub notify_sign_in: bool,
     /// Notify once a day while syncing is paused.
     pub notify_paused: bool,
+    /// Last saved main window geometry (position, size, maximized state).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_bounds: Option<SavedWindowBounds>,
     /// Where the settings are saved. `None`: not saved (demo).
     #[serde(skip)]
     path: Option<PathBuf>,
@@ -44,6 +68,7 @@ impl Default for Settings {
             notify_refused: true,
             notify_sign_in: true,
             notify_paused: true,
+            window_bounds: None,
             path: None,
         }
     }
@@ -108,13 +133,53 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let mut settings = Settings::load(&dir);
         assert_eq!(settings.appearance, Appearance::System);
+        assert_eq!(settings.window_bounds, None);
         settings.appearance = Appearance::Dark;
         settings.language = Language::Fr;
+        settings.window_bounds = Some(SavedWindowBounds {
+            x: 120.5,
+            y: 80.0,
+            width: 1080.0,
+            height: 720.0,
+            maximized: true,
+        });
         settings.save();
         let again = Settings::load(&dir);
         assert_eq!((again.appearance, again.language), (Appearance::Dark, Language::Fr));
+        assert_eq!(
+            again.window_bounds,
+            Some(SavedWindowBounds {
+                x: 120.5,
+                y: 80.0,
+                width: 1080.0,
+                height: 720.0,
+                maximized: true,
+            })
+        );
         std::fs::write(dir.join("settings.json"), b"not json").unwrap();
         assert_eq!(Settings::load(&dir).language, Language::Auto);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn loads_legacy_settings_without_window_bounds() {
+        let dir = std::env::temp_dir().join(format!("bd-settings-legacy-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let legacy_json = r#"{
+            "appearance": "light",
+            "language": "en",
+            "onboarded": true,
+            "notify_refused": true,
+            "notify_sign_in": false,
+            "notify_paused": true
+        }"#;
+        std::fs::write(dir.join("settings.json"), legacy_json).unwrap();
+        let loaded = Settings::load(&dir);
+        assert_eq!(loaded.appearance, Appearance::Light);
+        assert_eq!(loaded.language, Language::En);
+        assert!(loaded.onboarded);
+        assert!(!loaded.notify_sign_in);
+        assert_eq!(loaded.window_bounds, None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -342,7 +342,6 @@ impl MainView {
 
                 v_flex()
                     .w_full()
-                    .pb_8()
                     .gap_6()
                     .items_center()
                     .child(emblem)
@@ -489,31 +488,34 @@ impl MainView {
             let theme_chooser = self.render_icon_theme_picker(appearance_idx, palette, window, cx);
 
             return v_flex()
-                .relative()
                 .flex_1()
                 .min_h_0()
                 .size_full()
-                .overflow_hidden()
-                .items_center()
-                .justify_center()
+                .overflow_y_scrollbar()
                 .child(
                     v_flex()
                         .w_full()
-                        .max_w(px(520.))
-                        .px_6()
-                        .opacity(eased)
-                        .ml(px(slide_x))
-                        .child(step_content),
-                )
-                .child(
-                    h_flex()
-                        .absolute()
-                        .bottom_5()
-                        .left_0()
-                        .right_0()
-                        .justify_center()
+                        .min_h_full()
                         .items_center()
-                        .child(theme_chooser),
+                        .justify_center()
+                        .px_6()
+                        .py_6()
+                        .gap_6()
+                        .child(
+                            v_flex()
+                                .w_full()
+                                .max_w(px(520.))
+                                .opacity(eased)
+                                .ml(px(slide_x))
+                                .child(step_content),
+                        )
+                        .child(
+                            h_flex()
+                                .flex_none()
+                                .justify_center()
+                                .items_center()
+                                .child(theme_chooser),
+                        ),
                 )
                 .into_any_element();
         }

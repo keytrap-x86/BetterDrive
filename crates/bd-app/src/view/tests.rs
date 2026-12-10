@@ -4,7 +4,7 @@ use crate::host::StubHost;
 use crate::state::AppState;
 
 use super::components::{localize_log_message, login_prompt, refusal_hint, typed_limit};
-use super::LoginPrompt;
+use super::{Layout, LoginPrompt, SHORT_VIEWPORT_HEIGHT};
 
 #[test]
 fn refusal_hint_maps_known_codes_and_ignores_unknown() {
@@ -80,4 +80,31 @@ fn login_prompt_prefers_device_code_then_browser_then_none() {
 
     state.auth.login_code = Some("ABCD-1234".into());
     assert_eq!(login_prompt(&state), Some(LoginPrompt::DeviceCode("ABCD-1234".into())));
+}
+
+#[test]
+fn layout_detects_short_viewports_alongside_width_breakpoints() {
+    let compact_short = Layout::from_size(680.0, 480.0);
+    assert!(compact_short.compact);
+    assert!(!compact_short.wide_hero);
+    assert!(compact_short.short);
+    assert_eq!(compact_short.sidebar_w, 212.0);
+
+    let wide_short = Layout::from_size(1280.0, SHORT_VIEWPORT_HEIGHT - 1.0);
+    assert!(!wide_short.compact);
+    assert!(wide_short.wide_hero);
+    assert!(wide_short.short);
+    assert_eq!(wide_short.sidebar_w, 248.0);
+
+    let threshold = Layout::from_size(940.0, SHORT_VIEWPORT_HEIGHT);
+    assert!(!threshold.compact);
+    assert!(!threshold.wide_hero);
+    assert!(!threshold.short);
+    assert_eq!(threshold.sidebar_w, 248.0);
+
+    let ultrawide_tall = Layout::from_size(2560.0, 1440.0);
+    assert!(!ultrawide_tall.compact);
+    assert!(ultrawide_tall.wide_hero);
+    assert!(!ultrawide_tall.short);
+    assert_eq!(ultrawide_tall.sidebar_w, 248.0);
 }
