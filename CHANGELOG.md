@@ -3,6 +3,13 @@
 What changed in each version of BetterDrive. The release notes on GitHub are
 taken from this file.
 
+## [0.4.3]
+
+### Fixed
+- **Determinate SharePoint item count & progress during migration**: Fixes `fetch_remote_item_count` and `sync_permissions` / `sync_permissions_or_schedule` failing with HTTP 404 on migrated Windows SharePoint libraries whose `web_url` includes the trailing library path segment (`/Shared Documents`) by automatically falling back to the parent site URL (`split_drive_web_url`) and `GetByTitle`.
+- **Automatic `AllSites.Read` consent during batch migration**: Triggers the non-blocking one-time SharePoint REST consent when `resolve_library` reports `needsSharepointRestConsent` (matching the "Add SharePoint" flow) and calls `refresh_reading_total` on completion so the live progress bar switches to exact `X / Y · Z%` mid-indexing.
+- **Total item count in single-account & manual refresh status**: Updates `watch_read` status text (`status.first_read_progress_total`, `status.reading_progress_total`) to show `items / total (pct%)` whenever the remote item count is known.
+
 ## [0.4.2]
 
 ### Fixed
