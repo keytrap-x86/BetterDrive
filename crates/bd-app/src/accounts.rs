@@ -115,9 +115,14 @@ pub enum MigrationOverallPhase {
 pub enum MigrationDriveStage {
     Pending,
     Resolving,
-    Indexing { items: u64, total: u64 },
+    Indexing {
+        items: u64,
+        total: u64,
+    },
     Indexed,
-    TakingOver,
+    TakingOver {
+        progress: Option<crate::host::TakeoverStageProgress>,
+    },
     Done,
     Failed(String),
 }

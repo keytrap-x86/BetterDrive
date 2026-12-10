@@ -171,6 +171,16 @@ pub struct DetectedDrive {
     pub rate_limit: u64,
 }
 
+/// Live sub-stage progress reported during Phase 4 in-place folder takeover.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TakeoverStageProgress {
+    Scanning { scanned: u64 },
+    Preflight,
+    Unregistering,
+    Scrubbing { done: u64, total: u64 },
+    Mounting,
+}
+
 /// Summary returned after an in-place takeover of an existing OneDrive folder.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TakeoverSummary {
@@ -539,6 +549,16 @@ pub trait Host: Send + Sync + 'static {
         account_data_dir: &std::path::Path,
     ) -> Result<TakeoverSummary, String> {
         self.take_over_onedrive_folder(onedrive_folder, account_data_dir)
+    }
+    /// Like [`take_over_onedrive_folder_without_stopping`], reporting live sub-stage progress
+    /// so the migration screen shows exact counts during scanning, unregistering, scrubbing, and mounting.
+    fn take_over_onedrive_folder_with_progress(
+        &self,
+        onedrive_folder: &std::path::Path,
+        account_data_dir: &std::path::Path,
+        _on_progress: &(dyn Fn(TakeoverStageProgress) + Sync),
+    ) -> Result<TakeoverSummary, String> {
+        self.take_over_onedrive_folder_without_stopping(onedrive_folder, account_data_dir)
     }
     /// Cleanly reverts an in-place takeover so the official OneDrive client can
     /// resume managing the folder without placeholder conflicts.

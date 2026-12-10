@@ -126,15 +126,45 @@ impl MainView {
                         .into_any_element(),
                     Some(Some(100.0)),
                 ),
-                MigrationDriveStage::TakingOver => (
-                    pill(
-                        text(t!("wizard.mig_stage_takeover")),
-                        palette.active_text,
-                        palette.primary_soft,
+                MigrationDriveStage::TakingOver { progress } => {
+                    use crate::host::TakeoverStageProgress;
+                    let (label, pct) = match progress {
+                        Some(TakeoverStageProgress::Scanning { scanned }) if *scanned > 0 => (
+                            t!("wizard.mig_stage_takeover_scanning", items = group_thousands(*scanned)).into_owned(),
+                            None,
+                        ),
+                        Some(TakeoverStageProgress::Scanning { .. }) => {
+                            (t!("wizard.mig_stage_takeover_scanning_start").into_owned(), None)
+                        }
+                        Some(TakeoverStageProgress::Preflight) => {
+                            (t!("wizard.mig_stage_takeover_preflight").into_owned(), None)
+                        }
+                        Some(TakeoverStageProgress::Unregistering) => {
+                            (t!("wizard.mig_stage_takeover_unregistering").into_owned(), None)
+                        }
+                        Some(TakeoverStageProgress::Scrubbing { done, total }) if *total > 0 => {
+                            let pct = ((*done as f32 / *total as f32) * 100.0).clamp(0.0, 99.0);
+                            (
+                                t!(
+                                    "wizard.mig_stage_takeover_scrubbing",
+                                    done = group_thousands(*done),
+                                    total = group_thousands(*total),
+                                    pct = pct.round() as u32
+                                )
+                                .into_owned(),
+                                Some(pct),
+                            )
+                        }
+                        Some(TakeoverStageProgress::Mounting) => {
+                            (t!("wizard.mig_stage_takeover_mounting").into_owned(), Some(99.0))
+                        }
+                        _ => (t!("wizard.mig_stage_takeover").into_owned(), None),
+                    };
+                    (
+                        pill(label.into(), palette.active_text, palette.primary_soft).into_any_element(),
+                        Some(pct),
                     )
-                    .into_any_element(),
-                    Some(None),
-                ),
+                }
                 MigrationDriveStage::Done => (
                     h_flex()
                         .gap_1()

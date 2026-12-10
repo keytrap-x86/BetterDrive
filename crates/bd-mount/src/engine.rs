@@ -2231,8 +2231,8 @@ mod tests {
             data_dir: dir.path().to_path_buf(),
             on_event: Arc::new(|_| {}),
             downloading: DownloadCache::default(),
-            account: "test".into(),
             loading_folders: Arc::new(Mutex::new(HashMap::new())),
+            account: "test".into(),
         };
         (dir, rt, drive)
     }
@@ -2283,8 +2283,8 @@ mod tests {
             data_dir: dir.to_owned(),
             on_event: Arc::new(|_| {}),
             downloading: DownloadCache::default(),
-            account: "user@example.com".into(),
             loading_folders: Arc::new(Mutex::new(HashMap::new())),
+            account: "user@example.com".into(),
         };
         (drive, drive_id)
     }
@@ -2748,8 +2748,8 @@ mod tests {
             data_dir: dir.path().to_path_buf(),
             on_event: Arc::new(|_| {}),
             downloading: DownloadCache::default(),
-            account: "test".into(),
             loading_folders: Arc::new(Mutex::new(HashMap::new())),
+            account: "test".into(),
         };
         (drive, rt, dir)
     }

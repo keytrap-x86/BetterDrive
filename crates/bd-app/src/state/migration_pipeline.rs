@@ -535,7 +535,11 @@ pub(crate) fn run_migration_pipeline(
             }
             set_progress_phase(config.progress.as_ref(), MigrationOverallPhase::TakingOver, false);
             for idx in 0..prepared.len() {
-                set_drive_stage(config.progress.as_ref(), idx, MigrationDriveStage::TakingOver);
+                set_drive_stage(
+                    config.progress.as_ref(),
+                    idx,
+                    MigrationDriveStage::TakingOver { progress: None },
+                );
                 let step_res: Result<(), String> = {
                     let target = &mut prepared[idx];
                     if stopped_onedrive
@@ -551,7 +555,13 @@ pub(crate) fn run_migration_pipeline(
                             target
                                 .spec
                                 .host
-                                .take_over_onedrive_folder_without_stopping(&drive.folder, &data_dir)
+                                .take_over_onedrive_folder_with_progress(&drive.folder, &data_dir, &|p| {
+                                    set_drive_stage(
+                                        config.progress.as_ref(),
+                                        idx,
+                                        MigrationDriveStage::TakingOver { progress: Some(p) },
+                                    );
+                                })
                         }) {
                             Ok(summary) => {
                                 target.takeover_summary = Some(summary);
@@ -608,7 +618,11 @@ pub(crate) fn run_migration_pipeline(
         // 1. Mount targets first.
         set_progress_phase(config.progress.as_ref(), MigrationOverallPhase::TakingOver, false);
         for (idx, target) in prepared.iter().enumerate() {
-            set_drive_stage(config.progress.as_ref(), idx, MigrationDriveStage::TakingOver);
+            set_drive_stage(
+                config.progress.as_ref(),
+                idx,
+                MigrationDriveStage::TakingOver { progress: None },
+            );
             if target.spec.enable_folder {
                 if let Err(e) = target.spec.host.set_folder(true) {
                     set_drive_stage(config.progress.as_ref(), idx, MigrationDriveStage::Failed(e.clone()));
