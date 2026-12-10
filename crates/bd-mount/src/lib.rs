@@ -41,6 +41,13 @@ pub fn is_placeholder_in_sync(path: &std::path::Path) -> bool {
     bd_cloudfiles::is_placeholder_in_sync(path)
 }
 
+/// Hydrates a dehydrated Cloud Files file placeholder on demand so its full bytes
+/// are cached locally and Explorer updates its icon from cloud to local in-sync.
+#[cfg(windows)]
+pub fn hydrate_placeholder(path: &std::path::Path) -> Result<bool, String> {
+    bd_cloudfiles::hydrate_placeholder(path)
+}
+
 /// Reads every file of `folder`, which downloads those kept online only.
 /// On Windows, for a helper process, never the one serving the folder.
 #[cfg(any(windows, target_os = "linux"))]

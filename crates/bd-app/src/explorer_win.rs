@@ -748,6 +748,14 @@ fn seed_and_upload_new_office_file(data_dir: &Path, rel: &Path, item: &Path) -> 
     create_reply.get("ok").is_some() || create_reply["code"].as_str() == Some("name_taken")
 }
 
+fn hydrate_after_office_open(item: &Path) {
+    match bd_mount::hydrate_placeholder(item) {
+        Ok(true) => log_office_open(&format!("HYDRATED \"{}\"", item.display())),
+        Ok(false) => {}
+        Err(e) => log_office_open(&format!("HYDRATE_ERR \"{}\" ({e})", item.display())),
+    }
+}
+
 /// Smart double-click handler (`--open-office-smart <path>`):
 /// - For synced, unmodified (or cloud-only) Office files inside a registered BetterDrive folder:
 ///   opens directly in desktop Word/Excel/PowerPoint via `ms-word:`/`ms-excel:`/`ms-powerpoint:`
@@ -786,6 +794,7 @@ pub fn open_office_smart(item: &Path) {
             bd_ffi::office_integration::windows::OfficeOpenDecision::OpenCloudUri(uri) => match open_url_shell(&uri) {
                 Ok(()) => {
                     log_office_open(&format!("CLOUD \"{}\" => \"{uri}\"", item.display()));
+                    hydrate_after_office_open(item);
                     return;
                 }
                 Err(e) => {
@@ -861,6 +870,7 @@ fn act(flag: &str, item: &Path) -> Result<Option<String>, String> {
         ) {
             bd_ffi::office_integration::windows::OfficeOpenDecision::OpenCloudUri(office_uri) => {
                 open_url_shell(&office_uri)?;
+                hydrate_after_office_open(item);
                 return Ok(None);
             }
             bd_ffi::office_integration::windows::OfficeOpenDecision::OpenLocal(
@@ -887,6 +897,7 @@ fn act(flag: &str, item: &Path) -> Result<Option<String>, String> {
         let target =
             bd_ffi::office_integration::core::build_office_open_uri(url, name).unwrap_or_else(|| url.to_owned());
         open_url_shell(&target)?;
+        hydrate_after_office_open(item);
         return Ok(None);
     }
     if flag == COPY_LINK_FLAG {

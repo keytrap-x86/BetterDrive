@@ -1267,6 +1267,53 @@ pub fn is_placeholder_in_sync(path: &Path) -> bool {
     placeholder_info(path).is_some_and(|i| !i.blob().is_empty() && i.is_in_sync() && i.modified_data_size() == 0)
 }
 
+/// Hydrates a dehydrated Cloud Files file placeholder on demand so its full bytes
+/// are cached locally and Explorer updates its icon from cloud to local in-sync.
+///
+/// Safe to invoke from a short-lived helper process: skips files that are already
+/// hydrated locally (`Ok(false)`), runs `Placeholder::hydrate(..)`, and notifies the
+/// Windows Shell synchronously (`Ok(true)`).
+pub fn hydrate_placeholder(path: &Path) -> Result<bool, String> {
+    use windows_sys::Win32::UI::Shell::{
+        SHChangeNotify, SHCNE_UPDATEDIR, SHCNE_UPDATEITEM, SHCNF_FLUSHNOWAIT, SHCNF_PATHW,
+    };
+
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return Ok(false);
+    };
+    if !meta.is_file() || meta.file_attributes() & FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS == 0 {
+        return Ok(false);
+    }
+    let placeholder = open_attr_placeholder(path, false)
+        .or_else(|_| std::fs::File::open(path).map(Placeholder::from))
+        .map_err(|e| e.to_string())?;
+    let mut placeholder = placeholder;
+    placeholder.hydrate(..).map_err(|e| e.to_string())?;
+    let wide = shell_path_wide(path);
+    // SAFETY: `wide` is a NUL-terminated UTF-16 path living through the synchronous call.
+    unsafe {
+        SHChangeNotify(
+            SHCNE_UPDATEITEM as _,
+            SHCNF_PATHW | SHCNF_FLUSHNOWAIT,
+            wide.as_ptr().cast(),
+            std::ptr::null(),
+        );
+    }
+    if let Some(parent) = path.parent() {
+        let parent_wide = shell_path_wide(parent);
+        // SAFETY: `parent_wide` is a NUL-terminated UTF-16 path living through the synchronous call.
+        unsafe {
+            SHChangeNotify(
+                SHCNE_UPDATEDIR as _,
+                SHCNF_PATHW | SHCNF_FLUSHNOWAIT,
+                parent_wide.as_ptr().cast(),
+                std::ptr::null(),
+            );
+        }
+    }
+    Ok(true)
+}
+
 /// Frees the disk space of every file under `root` that is safely at the
 /// source: its content is removed here and downloaded again when opened.
 /// Files changed here and not sent, and files in use, are left alone.
