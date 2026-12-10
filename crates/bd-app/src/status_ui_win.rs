@@ -50,15 +50,25 @@ const SYNC_ROOT_MANAGER_PATH: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion
 const SYNC_ROOT_PREFIX: &str = "BetterDrive!";
 const RUNNING_MUTEX_NAME: &str = "BetterDrive.Running";
 
-const ICON_INSYNC_NAME: &str = "betterdrive-insync.svg";
-const ICON_SYNCING_NAME: &str = "betterdrive-syncing.svg";
-const ICON_PAUSED_NAME: &str = "betterdrive-paused.svg";
-const ICON_WARNING_NAME: &str = "betterdrive-warning.svg";
-const ICON_OFFLINE_NAME: &str = "betterdrive-offline.svg";
+const ICON_INSYNC_NAME: &str = "betterdrive-insync-v2.svg";
+const ICON_SYNCING_NAME: &str = "betterdrive-syncing-v2.svg";
+const ICON_PAUSED_NAME: &str = "betterdrive-paused-v2.svg";
+const ICON_WARNING_NAME: &str = "betterdrive-warning-v2.svg";
+const ICON_OFFLINE_NAME: &str = "betterdrive-offline-v2.svg";
 
-/// Crisp BetterDrive cloud silhouette path (from `assets/cloud.svg` 28x19 viewBox,
-/// centered inside a 24x24 viewport via transform).
-const CLOUD_PATH: &str = "M7.700 16.800 C5.397 16.800 3.321 15.415 2.437 13.288 C1.553 11.162 2.035 8.713 3.659 7.080 C5.282 5.448 7.729 4.953 9.860 5.825 C10.788 3.363 13.304 1.879 15.907 2.258 C18.510 2.637 20.499 4.777 20.686 7.401 C22.378 7.360 23.962 8.232 24.832 9.684 C25.702 11.136 25.724 12.944 24.889 14.417 C24.055 15.890 22.493 16.800 20.800 16.800 L7.700 16.800 Z";
+const LEGACY_ICON_NAMES: &[&str] = &[
+    "betterdrive-insync.svg",
+    "betterdrive-syncing.svg",
+    "betterdrive-paused.svg",
+    "betterdrive-warning.svg",
+    "betterdrive-offline.svg",
+];
+
+#[derive(Clone, Copy)]
+enum CloudPalette {
+    Color,
+    Offline,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum LiveSyncState {
@@ -145,57 +155,182 @@ fn current_live_state() -> LiveSyncState {
     resolve_live_state(running, snap.alert, snap.paused, active_tasks)
 }
 
+fn cloud_defs_svg(palette: CloudPalette) -> &'static str {
+    match palette {
+        CloudPalette::Color => {
+            "<defs>\
+             <linearGradient id=\"bd-pink\" x1=\"10.0\" y1=\"5.2\" x2=\"17.4\" y2=\"15.2\" gradientUnits=\"userSpaceOnUse\">\
+               <stop offset=\"0%\" stop-color=\"#F79AF2\"/>\
+               <stop offset=\"52%\" stop-color=\"#EF61C9\"/>\
+               <stop offset=\"100%\" stop-color=\"#DC3D9E\"/>\
+             </linearGradient>\
+             <linearGradient id=\"bd-pink-sheen\" x1=\"11.0\" y1=\"5.0\" x2=\"15.5\" y2=\"12.5\" gradientUnits=\"userSpaceOnUse\">\
+               <stop offset=\"0%\" stop-color=\"#FFFFFF\" stop-opacity=\"0.55\"/>\
+               <stop offset=\"55%\" stop-color=\"#FFFFFF\" stop-opacity=\"0.12\"/>\
+               <stop offset=\"100%\" stop-color=\"#FFFFFF\" stop-opacity=\"0\"/>\
+             </linearGradient>\
+             <linearGradient id=\"bd-indigo\" x1=\"2.2\" y1=\"8.5\" x2=\"11.8\" y2=\"19.2\" gradientUnits=\"userSpaceOnUse\">\
+               <stop offset=\"0%\" stop-color=\"#7E82FF\"/>\
+               <stop offset=\"52%\" stop-color=\"#5F5AF0\"/>\
+               <stop offset=\"100%\" stop-color=\"#5644E2\"/>\
+             </linearGradient>\
+             <linearGradient id=\"bd-ribbon\" x1=\"6.2\" y1=\"9.2\" x2=\"14.0\" y2=\"19.2\" gradientUnits=\"userSpaceOnUse\">\
+               <stop offset=\"0%\" stop-color=\"#C799FA\" stop-opacity=\"0.88\"/>\
+               <stop offset=\"52%\" stop-color=\"#9A6CE4\" stop-opacity=\"0.84\"/>\
+               <stop offset=\"100%\" stop-color=\"#BD78D8\" stop-opacity=\"0.88\"/>\
+             </linearGradient>\
+             <linearGradient id=\"bd-apricot\" x1=\"10.2\" y1=\"19.0\" x2=\"22.4\" y2=\"11.4\" gradientUnits=\"userSpaceOnUse\">\
+               <stop offset=\"0%\" stop-color=\"#E7929F\"/>\
+               <stop offset=\"34%\" stop-color=\"#F79D6F\"/>\
+               <stop offset=\"72%\" stop-color=\"#FDB065\"/>\
+               <stop offset=\"100%\" stop-color=\"#FFD08F\"/>\
+             </linearGradient>\
+             <radialGradient id=\"bd-apricot-glow\" cx=\"18.8\" cy=\"15.0\" r=\"4.8\" gradientUnits=\"userSpaceOnUse\">\
+               <stop offset=\"0%\" stop-color=\"#F48136\" stop-opacity=\"0.38\"/>\
+               <stop offset=\"100%\" stop-color=\"#F48136\" stop-opacity=\"0\"/>\
+             </radialGradient>\
+             <linearGradient id=\"bd-rim\" x1=\"2.0\" y1=\"5.0\" x2=\"21.0\" y2=\"19.0\" gradientUnits=\"userSpaceOnUse\">\
+               <stop offset=\"0%\" stop-color=\"#FFFFFF\" stop-opacity=\"0.78\"/>\
+               <stop offset=\"60%\" stop-color=\"#FFFFFF\" stop-opacity=\"0.35\"/>\
+               <stop offset=\"100%\" stop-color=\"#FFFFFF\" stop-opacity=\"0.12\"/>\
+             </linearGradient>\
+             </defs>"
+        }
+        CloudPalette::Offline => {
+            "<defs>\
+             <linearGradient id=\"bd-pink\" x1=\"10.0\" y1=\"5.2\" x2=\"17.4\" y2=\"15.2\" gradientUnits=\"userSpaceOnUse\">\
+               <stop offset=\"0%\" stop-color=\"#A8ADB8\"/>\
+               <stop offset=\"100%\" stop-color=\"#8C92A0\"/>\
+             </linearGradient>\
+             <linearGradient id=\"bd-indigo\" x1=\"2.2\" y1=\"8.5\" x2=\"11.8\" y2=\"19.2\" gradientUnits=\"userSpaceOnUse\">\
+               <stop offset=\"0%\" stop-color=\"#8F95A4\"/>\
+               <stop offset=\"100%\" stop-color=\"#727887\"/>\
+             </linearGradient>\
+             <linearGradient id=\"bd-ribbon\" x1=\"6.2\" y1=\"9.2\" x2=\"14.0\" y2=\"19.2\" gradientUnits=\"userSpaceOnUse\">\
+               <stop offset=\"0%\" stop-color=\"#B2B7C2\" stop-opacity=\"0.78\"/>\
+               <stop offset=\"100%\" stop-color=\"#858B99\" stop-opacity=\"0.78\"/>\
+             </linearGradient>\
+             <linearGradient id=\"bd-apricot\" x1=\"10.2\" y1=\"19.0\" x2=\"22.4\" y2=\"11.4\" gradientUnits=\"userSpaceOnUse\">\
+               <stop offset=\"0%\" stop-color=\"#B6BBC6\"/>\
+               <stop offset=\"100%\" stop-color=\"#959BA8\"/>\
+             </linearGradient>\
+             <linearGradient id=\"bd-rim\" x1=\"2.0\" y1=\"5.0\" x2=\"21.0\" y2=\"19.0\" gradientUnits=\"userSpaceOnUse\">\
+               <stop offset=\"0%\" stop-color=\"#FFFFFF\" stop-opacity=\"0.55\"/>\
+               <stop offset=\"100%\" stop-color=\"#FFFFFF\" stop-opacity=\"0.15\"/>\
+             </linearGradient>\
+             <clipPath id=\"bd-off-cut\">\
+               <path d=\"M 2.6 0 H 24 V 21.4 Z M 0 2.6 V 24 H 21.4 Z\"/>\
+             </clipPath>\
+             </defs>"
+        }
+    }
+}
+
+fn cloud_layers_svg(palette: CloudPalette) -> String {
+    let sheen_and_glow = match palette {
+        CloudPalette::Color => (
+            "<path d=\"M 9.1 7.6 A 5.3 5.3 0 0 1 17.8 6.8 C 16.0 9.6 13.8 11.4 10.6 12.1 Z\" fill=\"url(#bd-pink-sheen)\"/>",
+            "<path d=\"M 9.2 19.2 C 12.2 19.2 14.1 16.5 15.2 13.8 C 16.0 11.8 17.2 10.4 18.9 10.4 A 4.4 4.4 0 0 1 18.9 19.2 Z\" fill=\"url(#bd-apricot-glow)\"/>",
+            "stroke=\"#D93B98\" stroke-opacity=\"0.42\"",
+            "stroke=\"#4B3ED1\" stroke-opacity=\"0.40\"",
+            "stroke=\"#EE7D2C\" stroke-opacity=\"0.45\"",
+        ),
+        CloudPalette::Offline => (
+            "",
+            "",
+            "stroke=\"#6B7180\" stroke-opacity=\"0.35\"",
+            "stroke=\"#5B606E\" stroke-opacity=\"0.35\"",
+            "stroke=\"#6E7482\" stroke-opacity=\"0.35\"",
+        ),
+    };
+    let (pink_sheen, apricot_glow, pink_edge, indigo_edge, apricot_edge) = sheen_and_glow;
+    format!(
+        "<g>\
+           <circle cx=\"13.5\" cy=\"10.4\" r=\"5.6\" fill=\"url(#bd-pink)\" {pink_edge} stroke-width=\"0.35\"/>\
+           {pink_sheen}\
+           <path d=\"M 8.8 8.7 A 5.2 5.2 0 0 1 17.6 6.8\" fill=\"none\" stroke=\"url(#bd-rim)\" stroke-width=\"0.6\" stroke-linecap=\"round\"/>\
+           <path d=\"M 6.3 19.2 A 5.6 5.6 0 1 1 9.0 8.70 C 10.4 9.4 11.7 12.1 13.3 15.0 C 14.2 16.6 15.0 18.0 15.7 19.2 Z\" fill=\"url(#bd-indigo)\" {indigo_edge} stroke-width=\"0.35\"/>\
+           <path d=\"M 5.4 19.2 C 8.3 17.4 8.5 13.9 8.7 9.1 C 8.72 8.72 8.92 8.66 9.18 8.82 C 10.5 9.6 11.8 12.2 13.3 15.0 C 14.2 16.6 15.0 18.0 15.7 19.2 Z\" fill=\"url(#bd-ribbon)\"/>\
+           <path d=\"M 1.4 13.2 A 5.15 5.15 0 0 1 8.5 9.0\" fill=\"none\" stroke=\"url(#bd-rim)\" stroke-width=\"0.65\" stroke-linecap=\"round\"/>\
+           <path d=\"M 5.4 19.2 C 8.3 17.4 8.5 13.9 8.7 9.1 C 8.72 8.72 8.92 8.66 9.18 8.82 C 10.5 9.6 11.8 12.2 13.3 15.0 C 14.2 16.6 15.0 18.0 15.7 19.2\" fill=\"none\" stroke=\"#FFFFFF\" stroke-opacity=\"0.46\" stroke-width=\"0.45\" stroke-linecap=\"round\"/>\
+           <path d=\"M 9.2 19.2 C 12.2 19.2 14.1 16.5 15.2 13.8 C 16.0 11.8 17.2 10.4 18.9 10.4 A 4.4 4.4 0 0 1 18.9 19.2 Z\" fill=\"url(#bd-apricot)\" {apricot_edge} stroke-width=\"0.35\"/>\
+           {apricot_glow}\
+           <path d=\"M 9.6 19.1 C 12.4 19.0 14.2 16.4 15.3 13.8 C 16.1 11.9 17.3 10.6 18.9 10.6 A 4.1 4.1 0 0 1 22.6 13.0\" fill=\"none\" stroke=\"#FFFFFF\" stroke-opacity=\"0.58\" stroke-width=\"0.55\" stroke-linecap=\"round\"/>\
+         </g>"
+    )
+}
+
 fn svg_for_state(state: LiveSyncState) -> (&'static str, String) {
     match state {
-        LiveSyncState::InSync => (
-            ICON_INSYNC_NAME,
-            format!(
-                "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"24\" height=\"24\" viewBox=\"0 0 24 24\">\
-                 <g transform=\"translate(1.5, 4.2) scale(0.75)\"><path fill=\"#635BFF\" d=\"{CLOUD_PATH}\"/></g>\
-                 </svg>"
-            ),
-        ),
-        LiveSyncState::Syncing => (
-            ICON_SYNCING_NAME,
-            format!(
-                "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"24\" height=\"24\" viewBox=\"0 0 24 24\">\
-                 <g transform=\"translate(1.5, 4.2) scale(0.75)\"><path fill=\"#635BFF\" d=\"{CLOUD_PATH}\"/></g>\
-                 <circle cx=\"18.5\" cy=\"16.5\" r=\"4\" fill=\"#817AFF\" stroke=\"#FFFFFF\" stroke-width=\"1.2\"/>\
-                 </svg>"
-            ),
-        ),
-        LiveSyncState::Paused => (
-            ICON_PAUSED_NAME,
-            format!(
-                "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"24\" height=\"24\" viewBox=\"0 0 24 24\">\
-                 <g transform=\"translate(1.5, 4.2) scale(0.75)\"><path fill=\"#7C7894\" d=\"{CLOUD_PATH}\"/></g>\
-                 <circle cx=\"18.5\" cy=\"16.5\" r=\"4.2\" fill=\"#F59E0B\" stroke=\"#FFFFFF\" stroke-width=\"1.1\"/>\
-                 <rect x=\"16.9\" y=\"14.5\" width=\"1.1\" height=\"4\" rx=\"0.4\" fill=\"#FFFFFF\"/>\
-                 <rect x=\"19.0\" y=\"14.5\" width=\"1.1\" height=\"4\" rx=\"0.4\" fill=\"#FFFFFF\"/>\
-                 </svg>"
-            ),
-        ),
-        LiveSyncState::Alert => (
-            ICON_WARNING_NAME,
-            format!(
-                "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"24\" height=\"24\" viewBox=\"0 0 24 24\">\
-                 <g transform=\"translate(1.5, 4.2) scale(0.75)\"><path fill=\"#635BFF\" d=\"{CLOUD_PATH}\"/></g>\
-                 <circle cx=\"18.5\" cy=\"16.5\" r=\"4.2\" fill=\"#EF4444\" stroke=\"#FFFFFF\" stroke-width=\"1.1\"/>\
-                 <rect x=\"18.0\" y=\"14.1\" width=\"1.1\" height=\"2.9\" rx=\"0.4\" fill=\"#FFFFFF\"/>\
-                 <circle cx=\"18.55\" cy=\"18.2\" r=\"0.65\" fill=\"#FFFFFF\"/>\
-                 </svg>"
-            ),
-        ),
-        LiveSyncState::Offline => (
-            ICON_OFFLINE_NAME,
-            format!(
-                "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"24\" height=\"24\" viewBox=\"0 0 24 24\">\
-                 <g transform=\"translate(1.5, 4.2) scale(0.75)\"><path fill=\"#8E8B9E\" opacity=\"0.78\" d=\"{CLOUD_PATH}\"/></g>\
-                 <line x1=\"4.2\" y1=\"19.8\" x2=\"19.8\" y2=\"4.2\" stroke=\"#FFFFFF\" stroke-width=\"3.2\" stroke-linecap=\"round\"/>\
-                 <line x1=\"4.2\" y1=\"19.8\" x2=\"19.8\" y2=\"4.2\" stroke=\"#6E6B7D\" stroke-width=\"1.8\" stroke-linecap=\"round\"/>\
-                 </svg>"
-            ),
-        ),
+        LiveSyncState::InSync => {
+            let defs = cloud_defs_svg(CloudPalette::Color);
+            let cloud = cloud_layers_svg(CloudPalette::Color);
+            (
+                ICON_INSYNC_NAME,
+                format!("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"24\" height=\"24\" viewBox=\"0 0 24 24\">{defs}{cloud}</svg>"),
+            )
+        }
+        LiveSyncState::Syncing => {
+            let defs = cloud_defs_svg(CloudPalette::Color);
+            let cloud = cloud_layers_svg(CloudPalette::Color);
+            (
+                ICON_SYNCING_NAME,
+                format!(
+                    "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"24\" height=\"24\" viewBox=\"0 0 24 24\">\
+                     {defs}{cloud}\
+                     <circle cx=\"18.6\" cy=\"17.2\" r=\"4.6\" fill=\"#5D54EE\" stroke=\"#FFFFFF\" stroke-width=\"1.0\"/>\
+                     <path d=\"M 16.4 16.8 A 2.3 2.3 0 0 1 20.5 15.8\" fill=\"none\" stroke=\"#FFFFFF\" stroke-width=\"1.1\" stroke-linecap=\"round\"/>\
+                     <path d=\"M 20.7 14.7 L 20.7 16.3 L 19.1 16.2\" fill=\"none\" stroke=\"#FFFFFF\" stroke-width=\"1.1\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/>\
+                     <path d=\"M 20.8 17.6 A 2.3 2.3 0 0 1 16.7 18.6\" fill=\"none\" stroke=\"#FFFFFF\" stroke-width=\"1.1\" stroke-linecap=\"round\"/>\
+                     <path d=\"M 16.5 19.7 L 16.5 18.1 L 18.1 18.2\" fill=\"none\" stroke=\"#FFFFFF\" stroke-width=\"1.1\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/>\
+                     </svg>"
+                ),
+            )
+        }
+        LiveSyncState::Paused => {
+            let defs = cloud_defs_svg(CloudPalette::Color);
+            let cloud = cloud_layers_svg(CloudPalette::Color);
+            (
+                ICON_PAUSED_NAME,
+                format!(
+                    "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"24\" height=\"24\" viewBox=\"0 0 24 24\">\
+                     {defs}<g opacity=\"0.82\">{cloud}</g>\
+                     <circle cx=\"18.6\" cy=\"17.2\" r=\"4.6\" fill=\"#F59E0B\" stroke=\"#FFFFFF\" stroke-width=\"1.0\"/>\
+                     <rect x=\"16.9\" y=\"15.0\" width=\"1.2\" height=\"4.4\" rx=\"0.5\" fill=\"#FFFFFF\"/>\
+                     <rect x=\"19.1\" y=\"15.0\" width=\"1.2\" height=\"4.4\" rx=\"0.5\" fill=\"#FFFFFF\"/>\
+                     </svg>"
+                ),
+            )
+        }
+        LiveSyncState::Alert => {
+            let defs = cloud_defs_svg(CloudPalette::Color);
+            let cloud = cloud_layers_svg(CloudPalette::Color);
+            (
+                ICON_WARNING_NAME,
+                format!(
+                    "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"24\" height=\"24\" viewBox=\"0 0 24 24\">\
+                     {defs}{cloud}\
+                     <circle cx=\"18.6\" cy=\"17.2\" r=\"4.6\" fill=\"#EF4444\" stroke=\"#FFFFFF\" stroke-width=\"1.0\"/>\
+                     <rect x=\"18.0\" y=\"14.6\" width=\"1.2\" height=\"3.1\" rx=\"0.5\" fill=\"#FFFFFF\"/>\
+                     <circle cx=\"18.6\" cy=\"19.1\" r=\"0.7\" fill=\"#FFFFFF\"/>\
+                     </svg>"
+                ),
+            )
+        }
+        LiveSyncState::Offline => {
+            let defs = cloud_defs_svg(CloudPalette::Offline);
+            let cloud = cloud_layers_svg(CloudPalette::Offline);
+            (
+                ICON_OFFLINE_NAME,
+                format!(
+                    "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"24\" height=\"24\" viewBox=\"0 0 24 24\">\
+                     {defs}\
+                     <g clip-path=\"url(#bd-off-cut)\" opacity=\"0.88\">{cloud}</g>\
+                     <line x1=\"3.4\" y1=\"3.4\" x2=\"20.6\" y2=\"20.6\" stroke=\"#9EA4B2\" stroke-width=\"1.9\" stroke-linecap=\"round\"/>\
+                     </svg>"
+                ),
+            )
+        }
     }
 }
 
@@ -204,9 +339,16 @@ fn icons_dir() -> Option<PathBuf> {
 }
 
 /// Writes BetterDrive's SVG status icons into `%LOCALAPPDATA%\BetterDrive\icons\`
-/// when missing or outdated, returning the folder path.
+/// when missing or outdated, and removes superseded v1 SVG files.
 pub(crate) fn ensure_icons_in_dir(dir: &Path) -> std::io::Result<()> {
     std::fs::create_dir_all(dir)?;
+    for legacy_name in LEGACY_ICON_NAMES {
+        match std::fs::remove_file(dir.join(legacy_name)) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err),
+        }
+    }
     for state in [
         LiveSyncState::InSync,
         LiveSyncState::Syncing,
@@ -760,7 +902,14 @@ mod tests {
     #[test]
     fn writes_all_five_status_svgs_including_offline_strikethrough() {
         let dir = tempfile::tempdir().unwrap();
+        for legacy in LEGACY_ICON_NAMES {
+            std::fs::write(dir.path().join(legacy), "<svg />").unwrap();
+        }
         ensure_icons_in_dir(dir.path()).expect("write icons");
+
+        for legacy in LEGACY_ICON_NAMES {
+            assert!(!dir.path().join(legacy).exists(), "legacy {legacy} must be cleaned up");
+        }
 
         for name in [
             ICON_INSYNC_NAME,
@@ -773,15 +922,28 @@ mod tests {
             let content = std::fs::read_to_string(&path).expect("read svg");
             assert!(content.starts_with("<svg "), "{name} must be valid SVG");
             assert!(
+                content.contains("<linearGradient"),
+                "{name} must use Direct2D-safe multi-tone linear gradients"
+            );
+            assert!(
+                !content.contains("<filter") && !content.contains("<image"),
+                "{name} must not contain unsupported <filter> or <image> tags"
+            );
+            assert!(
                 icon_file_uri(&path).is_some_and(|u| u.starts_with("file:///")),
                 "{name} must map to a valid file:/// URI"
             );
         }
 
+        let insync = std::fs::read_to_string(dir.path().join(ICON_INSYNC_NAME)).unwrap();
+        for stop in ["#5F5AF0", "#EF61C9", "#FDB065"] {
+            assert!(insync.contains(stop), "InSync icon must contain stop {stop}");
+        }
+
         let offline = std::fs::read_to_string(dir.path().join(ICON_OFFLINE_NAME)).unwrap();
         assert!(
-            offline.contains("<line "),
-            "offline icon must contain strikethrough line"
+            offline.contains("<clipPath") && offline.contains("<line "),
+            "offline icon must contain transparent clip cutout and strikethrough line"
         );
     }
 
