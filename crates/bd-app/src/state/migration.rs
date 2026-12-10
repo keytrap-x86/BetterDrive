@@ -2,19 +2,17 @@
 
 use std::sync::Arc;
 
-use bd_ffi::prefs::Prefs;
 use gpui_kit::Context;
 use rust_i18n::t;
-use serde_json::json;
 
 use crate::host::{DetectedDrive, Host, MigrationReport, OneDriveFound, UnsyncedCopyReport};
 
-use super::engine::{call, engine};
+use super::engine::engine;
 use super::migration_match::{
-    apply_selective_sync_exclusions, apply_setup_folder, drive_matches_account, match_takeover_drive,
-    resolve_unsynced_source_drive, HostTakeoverSnapshot, SetupOutcome, UnsyncedMigrationResult,
-    UnsyncedSourceResolution,
+    drive_matches_account, match_takeover_drive, resolve_unsynced_source_drive, HostTakeoverSnapshot, SetupOutcome,
+    UnsyncedMigrationResult, UnsyncedSourceResolution,
 };
+use super::migration_pipeline::{run_migration_pipeline, MigrationRunConfig, MigrationRunOutcome, MigrationTargetSpec};
 use super::types::{format_profile_folders, group_thousands, human_size, profile_folder_label};
 use super::{now, place_of, Account, AppState, SetupChoices, Status};
 
@@ -166,9 +164,9 @@ pub(super) fn migration_report_error(report: &MigrationReport) -> Option<String>
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub(super) struct MigrationOutcome {
-    pub(super) status: Option<String>,
-    pub(super) error: Option<String>,
+pub(crate) struct MigrationOutcome {
+    pub(crate) status: Option<String>,
+    pub(crate) error: Option<String>,
 }
 
 /// Formats per-file copy failures and any fatal error from an [`UnsyncedCopyReport`].
@@ -205,7 +203,7 @@ fn unsynced_copy_errors(report: &UnsyncedCopyReport) -> Vec<String> {
 /// Converts a profile-folder migration result, any macOS unsynced-file migration
 /// result, and any OneDrive stop error into a localized status line (when folders
 /// moved) and an optional combined error notice.
-pub(super) fn format_migration_outcome(
+pub(crate) fn format_migration_outcome(
     migration: Option<&Result<MigrationReport, String>>,
     unsynced: Option<&UnsyncedMigrationResult>,
     onedrive_err: Option<&str>,
@@ -482,15 +480,6 @@ impl AppState {
             .as_ref()
             .and_then(|g| g.selected_drive.clone())
             .or_else(|| self.selected_migration_drive());
-        let explicit_selected_drive = guardrail
-            .as_ref()
-            .and_then(|g| g.selected_drive.clone())
-            .or_else(|| {
-                self.migration
-                    .setup
-                    .selected_drive
-                    .and_then(|idx| self.migration.onedrive.as_ref()?.drives.get(idx).cloned())
-            });
         let (takeover_drive, stop_onedrive) = self.resolve_single_drive_setup_decisions(choices, guardrail.as_ref());
         let current_name = self.sync.folder_name.clone();
         let place_changed = self.sync.place_changed;
@@ -530,7 +519,7 @@ impl AppState {
             && found
                 .as_ref()
                 .is_some_and(|f| !f.drives.is_empty() && !f.needs_folder_access);
-        let mut prefs = (*self.transfers.prefs).clone();
+        let prefs = (*self.transfers.prefs).clone();
         if self.bridge.is_none() {
             // Demo mode: complete the wizard cleanly without touching the host OS.
             self.settings.onboarded = true;
@@ -563,245 +552,74 @@ impl AppState {
             cx,
             move |bridge, host| {
                 let bridge = engine(bridge)?;
-                if let (true, Some(found)) = (choices.import_settings, &found) {
-                    if let Some(profile) = selected_drive.as_ref().filter(|d| d.confdir.is_some()) {
-                        let kbps = profile.rate_limit.saturating_add(1023) / 1024;
-                        if kbps > 0 {
-                            prefs.download_limit_kbps = kbps;
-                            prefs.upload_limit_kbps = kbps;
-                        }
-                        for raw in &profile.skip_file {
-                            if let Some(pattern) = bd_ffi::prefs::normalize_pattern(raw) {
-                                if !prefs.exclude.iter().any(|p| p.eq_ignore_ascii_case(&pattern)) {
-                                    prefs.exclude.push(pattern);
-                                }
-                            } else if raw.contains(['/', '\\']) {
-                                if let Some(path_pat) = bd_ffi::prefs::normalize_path_pattern(raw) {
-                                    if !prefs.exclude_paths.iter().any(|p| p.eq_ignore_ascii_case(&path_pat)) {
-                                        prefs.exclude_paths.push(path_pat);
-                                    }
-                                }
-                            }
-                        }
-                        for raw in &profile.skip_dir {
-                            if let Some(path_pat) = bd_ffi::prefs::normalize_path_pattern(raw) {
-                                if !prefs.exclude_paths.iter().any(|p| p.eq_ignore_ascii_case(&path_pat)) {
-                                    prefs.exclude_paths.push(path_pat);
-                                }
-                            }
-                        }
-                    } else {
-                        if found.download_limit_kbps > 0 {
-                            prefs.download_limit_kbps = found.download_limit_kbps;
-                        }
-                        if found.upload_limit_kbps > 0 {
-                            prefs.upload_limit_kbps = found.upload_limit_kbps;
-                        }
-                        for pattern in found.exclude.iter().filter_map(|p| bd_ffi::prefs::normalize_pattern(p)) {
-                            if !prefs.exclude.contains(&pattern) {
-                                prefs.exclude.push(pattern);
-                            }
-                        }
-                    }
-                    call(bridge.as_ref(), "set_prefs", json!({ "prefs": prefs }))?;
-                }
-                let launch = if choices.launch_at_login {
-                    host.set_launch_at_login(true).unwrap_or(false)
-                } else {
-                    host.launch_at_login()
-                };
-                // Phase 2: enumerate the remote tree into SQLite while OneDrive is still untouched.
-                // SharePoint libraries and large drives (>= 10k items) use instant lazy bootstrap
-                // (capturing `delta?token=latest` + root + hydrated parent chains) while bd-mount
-                // finishes indexing remaining folders in parallel right after mount.
-                let preload_dirs = takeover_drive
-                    .as_ref()
-                    .filter(|d| d.folder.is_dir())
-                    .map(|d| collect_hydrated_parent_dirs(&d.folder))
-                    .unwrap_or_default();
-                let prefer_lazy = is_library
-                    || takeover_drive
-                        .as_ref()
-                        .is_some_and(|d| d.kind == Some(crate::host::DetectedDriveKind::Business));
-                let od_source = takeover_drive.as_ref().or(selected_drive.as_ref());
-                let first_read = call(
-                    bridge.as_ref(),
-                    "refresh",
-                    json!({
-                        "lazy": prefer_lazy,
-                        "preload_dirs": preload_dirs,
-                        "onedrive_db": od_source.and_then(|d| d.onedrive_db.as_ref()),
-                        "onedrive_folder": od_source.map(|d| &d.folder),
-                        "onedrive_list_id": od_source.and_then(|d| d.list_id.as_deref()),
-                        "onedrive_web_url": od_source.and_then(|d| d.web_url.as_deref()),
-                    }),
-                )?;
-                // Import Linux `sync_list` selective sync exclusions into `Prefs.hidden_folders`
-                // now that `state.db` holds the remote folder tree.
-                #[cfg(target_os = "linux")]
-                if choices.import_settings {
-                    if let (Some(sync_list_path), Some(raw_bridge)) = (
-                        selected_drive.as_ref().and_then(|d| d.sync_list.as_ref()),
-                        bridge.as_bridge(),
-                    ) {
-                        let account_label = account_email.as_deref().unwrap_or("linux");
-                        let hidden_ids = crate::onedrive_linux::resolve_sync_list_from_file(
-                            raw_bridge,
-                            sync_list_path,
-                            account_label,
-                        );
-                        let mut changed = false;
-                        for id in hidden_ids {
-                            if !prefs.hidden_folders.contains(&id) {
-                                prefs.hidden_folders.push(id);
-                                changed = true;
-                            }
-                        }
-                        if changed {
-                            call(bridge.as_ref(), "set_prefs", json!({ "prefs": prefs }))?;
-                        }
-                    }
-                }
-                let mut synced_items = first_read["upserted"].as_u64().unwrap_or(0);
-                if synced_items == 0 {
-                    if let Ok(stats) = call(bridge.as_ref(), "drive_stats", json!({})) {
-                        synced_items = stats["files"].as_u64().unwrap_or(0) + stats["folders"].as_u64().unwrap_or(0);
-                    }
-                }
-                // Re-fetch account metadata from Graph and re-verify identity before any in-place takeover.
-                let loaded_account = call(bridge.as_ref(), "account", json!({}))
-                    .ok()
-                    .and_then(|v| Account::from_json(&v));
-                let effective_email = loaded_account
-                    .as_ref()
-                    .map(|a| a.email.to_string())
-                    .filter(|e| !e.is_empty())
-                    .or(account_email);
-                let effective_personal = loaded_account.as_ref().map(|a| a.personal).or(account_personal);
-                // Apply account-scoped selective sync folder exclusions after the remote tree is
-                // populated and before registering the sync folder in the file manager.
-                if let (true, Some(found)) = (choices.import_settings, &found) {
-                    apply_selective_sync_exclusions(
-                        bridge.as_ref(),
-                        &mut prefs,
-                        found,
-                        effective_email.as_deref(),
-                        effective_personal,
-                    );
-                }
-                let library_meta = is_library
-                    .then(|| host.data_dir().ok().and_then(|d| bd_ffi::library::load(&d)))
-                    .flatten();
-                let takeover_verified = takeover_drive.as_ref().is_some_and(|drive| {
-                    match_takeover_drive(
-                        std::slice::from_ref(drive),
-                        loaded_account.as_ref(),
-                        is_library,
-                        library_meta.as_ref(),
-                    )
-                    .is_some()
-                });
-                let mut takeover_notice = match apply_setup_folder(
-                    host.as_ref(),
-                    choices.folder,
-                    takeover_drive.as_ref(),
-                    loaded_account.as_ref(),
+                let do_in_place = takeover_drive.is_some();
+                let spec = MigrationTargetSpec {
+                    bridge,
+                    host: host.clone(),
+                    initial_prefs: prefs,
+                    selected_drive,
+                    takeover_drive,
                     is_library,
-                    library_meta.as_ref(),
-                ) {
-                    Ok(notice) => notice,
-                    Err(error) if takeover_verified => {
-                        return Ok(SetupOutcome::TakeoverFailed {
-                            error,
-                            host_state: HostTakeoverSnapshot::capture(host.as_ref()),
-                        });
-                    }
-                    Err(error) => return Err(error),
+                    account_email,
+                    account_personal,
+                    import_settings: choices.import_settings,
+                    enable_folder: choices.folder,
+                    audit_unsynced: audit_and_copy_unsynced,
+                    copy_unsynced_files: choices.copy_unsynced_files,
                 };
-                // On parallel-domain hosts (macOS), audit 100% materialized OneDrive files
-                // by QuickXorHash against state.db for at most one resolved source folder
-                // and copy confirmed unsynced files into BetterDrive without altering sources.
-                let effective_account = loaded_account.as_ref().or(initial_account.as_ref());
-                let (audited_counts, unsynced_result) = if audit_and_copy_unsynced {
-                    run_unsynced_migration(
-                        host.as_ref(),
-                        found.as_ref(),
-                        explicit_selected_drive.as_ref(),
-                        effective_account,
-                        choices.copy_unsynced_files,
-                        is_library,
-                    )
-                } else {
-                    (Vec::new(), None)
+                let config = MigrationRunConfig {
+                    root: None,
+                    primary_host: host,
+                    found,
+                    set_launch_at_login: choices.launch_at_login,
+                    do_in_place,
+                    allow_stop_onedrive: stop_onedrive,
+                    migrate_folders,
+                    coordinated_batch_takeover: false,
+                    take_sync_links: false,
+                    skip_perms_on_refresh: false,
+                    parallel_phase2: false,
+                    progress: None,
+                    cancel_flag: None,
                 };
-                if let Some(UnsyncedMigrationResult::Completed {
-                    copied,
-                    conflict_copies,
-                }) = &unsynced_result
-                {
-                    if *copied > 0 && takeover_notice.is_none() {
-                        takeover_notice = Some(if *conflict_copies > 0 {
-                            t!(
-                                "status.unsynced_copied_conflicts",
-                                count = *copied,
-                                conflicts = *conflict_copies
-                            )
-                            .into_owned()
-                        } else {
-                            t!("status.unsynced_copied", count = *copied).into_owned()
-                        });
+                match run_migration_pipeline(config, vec![spec])? {
+                    MigrationRunOutcome::Completed {
+                        launch,
+                        mut targets,
+                        migrate_result,
+                        unsynced_result,
+                        onedrive_err,
+                        onedrive_kept_running,
+                        ..
+                    } => {
+                        let target = targets
+                            .pop()
+                            .ok_or_else(|| t!("error.engine_unavailable").into_owned())?;
+                        Ok(SetupOutcome::Completed {
+                            launch,
+                            loaded_account: target.loaded_account,
+                            prefs: target.prefs,
+                            host_state: target.host_state,
+                            migrated_folders: target.migrated_folders,
+                            takeover_notice: target.takeover_notice,
+                            migrate_result,
+                            unsynced_result,
+                            onedrive_err,
+                            onedrive_kept_running,
+                            synced_items: target.synced_items,
+                        })
                     }
+                    MigrationRunOutcome::TakeoverFailed { error, host_state } => {
+                        Ok(SetupOutcome::TakeoverFailed { error, host_state })
+                    }
+                    MigrationRunOutcome::Cancelled => Err(t!("wizard.batch_cancelled").into_owned()),
                 }
-                // Migrate Windows profile folders AFTER the BetterDrive folder is ready
-                // and BEFORE stopping OneDrive so Explorer stops touching OneDrive's root.
-                let migrate_result: Option<Result<MigrationReport, String>> = if migrate_folders {
-                    match (host.data_dir(), host.folder_path()) {
-                        (Ok(account_data_dir), Some(folder)) => {
-                            Some(host.migrate_profile_folders(&account_data_dir, &folder, effective_email.as_deref()))
-                        }
-                        _ => Some(Err(t!("error.folder_unavailable").into_owned())),
-                    }
-                } else {
-                    None
-                };
-                // Stopping the official OneDrive app is best-effort: never abort initial
-                // sync or folder registration if the OS prevents terminating it, and never
-                // stop OneDrive if a requested profile-folder or unsynced-file migration did not complete.
-                let stop_allowed =
-                    should_stop_onedrive(stop_onedrive, migrate_result.as_ref(), unsynced_result.as_ref());
-                let onedrive_kept_running = stop_onedrive && !stop_allowed;
-                let onedrive_err = if stop_allowed { host.stop_onedrive().err() } else { None };
-                let saved = call(bridge.as_ref(), "prefs", json!({}))?;
-                let mut host_state = HostTakeoverSnapshot::capture(host.as_ref());
-                if !audited_counts.is_empty() {
-                    if let Some(ref mut od) = host_state.onedrive {
-                        for (folder, count) in audited_counts {
-                            if let Some(drive) = od.drives.iter_mut().find(|d| d.folder == folder) {
-                                drive.modified_local_count = count;
-                            }
-                        }
-                    }
-                }
-                let migrated_folders = host.migrated_folders();
-                Ok(SetupOutcome::Completed {
-                    launch,
-                    loaded_account,
-                    prefs: serde_json::from_value::<Prefs>(saved).unwrap_or_default(),
-                    host_state,
-                    migrated_folders,
-                    takeover_notice,
-                    migrate_result,
-                    unsynced_result,
-                    onedrive_err,
-                    onedrive_kept_running,
-                    synced_items,
-                })
             },
             |this, outcome| this.apply_setup_outcome(outcome),
         );
     }
 
-    fn sync_host_takeover_state(&mut self, snapshot: HostTakeoverSnapshot) {
+    pub(crate) fn sync_host_takeover_state(&mut self, snapshot: HostTakeoverSnapshot) {
         self.sync.folder_enabled = self.host.folder_enabled().or(self.sync.folder_enabled);
         self.sync.folder_name = self.host.folder_name().map(Into::into);
         self.sync.folder_place = place_of(self.host.as_ref());

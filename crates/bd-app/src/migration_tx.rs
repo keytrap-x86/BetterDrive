@@ -127,6 +127,7 @@ pub(crate) fn validate_unique_data_dirs<'a>(
 }
 
 /// One validated target executed by [`execute_batch_phases`].
+#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Clone)]
 pub(crate) struct BatchTarget {
     pub data_dir: PathBuf,
@@ -136,6 +137,7 @@ pub(crate) struct BatchTarget {
 }
 
 /// Execution parameters for a multi-drive migration transaction.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) struct BatchExecutionConfig {
     pub root: PathBuf,
     pub primary_host: Arc<dyn Host>,
@@ -146,6 +148,7 @@ pub(crate) struct BatchExecutionConfig {
 }
 
 /// Result of a committed multi-drive migration batch.
+#[allow(dead_code)]
 #[derive(Debug)]
 pub(crate) struct BatchExecutionOutcome {
     pub onedrive: Option<OneDriveFound>,
@@ -169,7 +172,7 @@ impl RevertOutcome {
 }
 
 /// Formats a user-facing error combining a Phase 4 failure with any rollback errors.
-fn format_rollback_error(cause: &str, revert: &RevertOutcome) -> String {
+pub(crate) fn format_rollback_error(cause: &str, revert: &RevertOutcome) -> String {
     let mut details = Vec::new();
     for (dir, err) in &revert.failed {
         details.push(format!("{}: {err}", dir.display()));
@@ -186,6 +189,7 @@ fn format_rollback_error(cause: &str, revert: &RevertOutcome) -> String {
 
 /// Result of running a cancellable multi-drive migration batch with live progress reporting.
 #[derive(Debug)]
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) enum BatchRunResult {
     Committed(Box<BatchExecutionOutcome>),
     Cancelled,
@@ -212,6 +216,7 @@ pub(crate) fn execute_batch_phases(
 
 /// Same transactional Phase 2–4 execution as [`execute_batch_phases`], with optional live
 /// UI progress updates and cooperative Phase 2 cancellation support.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn execute_batch_phases_with_progress(
     config: &BatchExecutionConfig,
     targets: &[BatchTarget],
