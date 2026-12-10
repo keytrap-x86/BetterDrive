@@ -3,6 +3,13 @@
 What changed in each version of BetterDrive. The release notes on GitHub are
 taken from this file.
 
+## [0.4.1]
+
+### Fixed
+- **Windows OneDrive & SharePoint Office lock false positives**: Stops flagging dehydrated cloud-only `~$*` stubs or orphaned/stale `~$*` lock files from SharePoint as active Office locks during migration preflight; verifies actual open OS handles with a non-hydrating Win32 share-mode probe on the lock file and matching Office companion documents (including Word's 1–2 character filename truncation).
+- **Instant two-phase Windows onboarding discovery**: Publishes OneDrive and SharePoint libraries immediately from the Windows Registry and Cloud Files sync roots (with an `Accounts\Business*\Tenants\*` fallback) instead of blocking the onboarding wizard for up to a minute while auditing large folder trees; runs the full per-drive disk audit in the background and enriches local/cloud badges as it completes.
+- **Onboarding wizard multi-drive flow**: Automatically brings users to Step 2 (`OneDrive`) once if detection completes right after sign-in instead of silently skipping it, and displays all selected OneDrive and SharePoint folders with their combined local size on Step 3 (`Folder`).
+
 ## [0.4.0]
 
 Milestone release consolidating the real-time sync engine, enterprise & multi-platform parity, architecture overhaul, and stability fixes introduced across `0.3.34`–`0.3.36`:

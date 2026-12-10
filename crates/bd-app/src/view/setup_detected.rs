@@ -172,6 +172,13 @@ impl MainView {
                             palette.surface_subtle,
                         ));
                     }
+                    if drive.audit_pending {
+                        badges = badges.child(pill(
+                            text(t!("wizard.badge_scanning")),
+                            palette.muted,
+                            palette.surface_subtle,
+                        ));
+                    }
                     if drive.hydrated_bytes > 0 {
                         badges = badges.child(pill(
                             text(t!("wizard.badge_local", size = human_size(drive.hydrated_bytes))),

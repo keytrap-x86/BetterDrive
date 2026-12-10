@@ -198,6 +198,7 @@ pub(super) struct MotionState {
     pub(super) wizard_enter_at: Instant,
     pub(super) wizard_dir: f32,
     pub(super) wizard_last_signed_in: bool,
+    pub(super) wizard_seen_detected: bool,
     pub(super) wizard_bg_started_at: Instant,
     pub(super) wizard_theme_hover: Option<usize>,
     /// Cached values so notice banners and sign-in panels can animate out cleanly.
@@ -380,6 +381,7 @@ impl MainView {
                 wizard_enter_at: now.checked_sub(Duration::from_secs(1)).unwrap_or(now),
                 wizard_dir: 1.0,
                 wizard_last_signed_in: initial_signed_in,
+                wizard_seen_detected: initial_has_drives,
                 wizard_bg_started_at: now,
                 wizard_theme_hover: None,
                 last_notice: initial_notice,

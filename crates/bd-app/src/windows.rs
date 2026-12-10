@@ -456,6 +456,9 @@ impl Host for WindowsHost {
     fn find_onedrive(&self) -> Option<OneDriveFound> {
         crate::onedrive_win::find()
     }
+    fn find_onedrive_quick(&self) -> Option<OneDriveFound> {
+        crate::onedrive_win::find_quick()
+    }
     fn find_onedrive_status(&self) -> Option<OneDriveFound> {
         crate::onedrive_win::find_status()
     }
