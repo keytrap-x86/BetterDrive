@@ -19,7 +19,7 @@ pub enum StoreError {
 
 pub type Result<T> = std::result::Result<T, StoreError>;
 
-const SCHEMA_VERSION: i64 = 16;
+const SCHEMA_VERSION: i64 = 17;
 
 mod mounts;
 pub mod outbox;
@@ -239,7 +239,7 @@ impl Store {
         conn.pragma_update(None, "cache_size", -1024)?;
         let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         // Migrations in order: a database at version N gets steps N.. .
-        let steps: [&str; 16] = [
+        let steps: [&str; 17] = [
             SCHEMA_V1,
             trees::SCHEMA_V2,
             trees::SCHEMA_V3,
@@ -256,6 +256,7 @@ impl Store {
             mounts::SCHEMA_V14,
             outbox::SCHEMA_V15,
             trees::SCHEMA_V16,
+            trees::SCHEMA_V17,
         ];
         if !(0..=SCHEMA_VERSION).contains(&version) {
             return Err(StoreError::SchemaTooNew(version));
@@ -622,6 +623,319 @@ impl Store {
             self.shrink_memory();
         }
         Ok(stats)
+    }
+
+    /// Persists a `deltaLink` captured via `delta?token=latest` during lazy bootstrap,
+    /// marking initial sync complete so incremental delta & push notifications run immediately.
+    pub fn set_delta_link(&self, drive_id: i64, delta_link: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE drives SET delta_link = ?2, resume_link = NULL, active_epoch = NULL WHERE drive_id = ?1",
+            params![drive_id, delta_link],
+        )?;
+        Ok(())
+    }
+
+    /// Inserts or updates the drive's root folder during lazy bootstrap, leaving
+    /// `children_loaded = 0` on first insert (preserved on conflict if already loaded).
+    pub fn upsert_lazy_root(&mut self, drive_id: i64, root: &bd_model::RemoteItem) -> Result<()> {
+        let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let (mut seq, remote_epoch, force_checkout): (i64, i64, bool) = tx.query_row(
+            "SELECT change_seq, remote_epoch, force_checkout FROM drives WHERE drive_id = ?1",
+            [drive_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?;
+        let perms = if force_checkout {
+            ItemPermissions::FULL.with(ItemPermissions::REQUIRE_CHECKOUT)
+        } else {
+            ItemPermissions::FULL
+        };
+        let unique_id = root.etag.as_deref().and_then(extract_etag_guid);
+        let candidate_seq = seq + 1;
+        let returned_seq: i64 = tx.query_row(
+            "INSERT INTO items (drive_id, remote_id, remote_parent_id, name, is_folder,
+                                remote_size, remote_etag, remote_ctag, remote_hash,
+                                remote_modified, package, shared, checked_out_by, unique_id,
+                                perms, read_only, remote_drive_id, remote_item_id,
+                                remote_deleted, dirty, change_seq, remote_epoch, children_loaded)
+             VALUES (?1, ?2, NULL, ?3, 1, 0, ?4, ?5, NULL, ?6, 0, ?7, NULL, ?8,
+                     ?9, ?10, NULL, NULL, 0, 1, ?11, ?12, 0)
+             ON CONFLICT (drive_id, remote_id) DO UPDATE SET
+                name = excluded.name,
+                remote_etag = COALESCE(excluded.remote_etag, remote_etag),
+                remote_ctag = COALESCE(excluded.remote_ctag, remote_ctag),
+                remote_modified = COALESCE(excluded.remote_modified, remote_modified),
+                unique_id = COALESCE(excluded.unique_id, unique_id),
+                remote_deleted = 0
+             RETURNING change_seq",
+            params![
+                drive_id,
+                root.id,
+                root.name,
+                root.etag,
+                root.ctag,
+                root.modified,
+                root.shared,
+                unique_id,
+                perms.bits() as i64,
+                perms.is_read_only(true),
+                candidate_seq,
+                remote_epoch,
+            ],
+            |r| r.get(0),
+        )?;
+        if returned_seq == candidate_seq {
+            seq = candidate_seq;
+            tx.execute(
+                "UPDATE drives SET change_seq = ?2 WHERE drive_id = ?1",
+                params![drive_id, seq],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Commits one folder's complete direct children fetched via `/items/{id}/children`
+    /// in a single transaction.
+    ///
+    /// Newly inserted non-empty subfolders are recorded with `children_loaded = 0` so they
+    /// load on demand when opened and are picked up by parallel background fill; empty
+    /// folders (`is_empty_folder == true`) and files are marked `children_loaded = 1`
+    /// immediately so zero extra HTTP calls are wasted on empty folders. Existing loaded
+    /// folders are never reset back to `0`.
+    pub fn apply_folder_children(
+        &mut self,
+        drive_id: i64,
+        parent_id: &str,
+        children: &[(bd_model::RemoteItem, bool)],
+        mark_loaded: bool,
+    ) -> Result<u64> {
+        let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let (mut seq, remote_epoch, force_checkout, account_username): (i64, i64, bool, String) = tx.query_row(
+            "SELECT d.change_seq, d.remote_epoch, d.force_checkout, a.username
+             FROM drives d JOIN accounts a USING (account_id)
+             WHERE d.drive_id = ?1",
+            [drive_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )?;
+        let default_perms = if force_checkout {
+            ItemPermissions::FULL.with(ItemPermissions::REQUIRE_CHECKOUT)
+        } else {
+            ItemPermissions::FULL
+        };
+        let parent_perms = trees::resolve_parent_perms(&tx, drive_id, Some(parent_id), default_perms)?;
+        let pending_targets: std::collections::HashSet<String> = {
+            let mut sel = tx.prepare_cached("SELECT DISTINCT target_id FROM pending_ops WHERE drive_id = ?1")?;
+            let rows = sel.query_map([drive_id], |r| r.get::<_, String>(0))?;
+            rows.collect::<rusqlite::Result<_>>()?
+        };
+        let mut upserted = 0u64;
+        {
+            let mut upsert = tx.prepare_cached(
+                "INSERT INTO items (drive_id, remote_id, remote_parent_id, name, is_folder,
+                                    remote_size, remote_etag, remote_ctag, remote_hash,
+                                    remote_modified, package, shared, checked_out_by, unique_id,
+                                    perms, read_only, remote_drive_id, remote_item_id,
+                                    remote_deleted, dirty, change_seq, remote_epoch, children_loaded)
+                 VALUES (
+                    ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14,
+                    ?15, ?16, ?20, ?21, 0, 1, ?18, ?19, ?22
+                 )
+                 ON CONFLICT (drive_id, remote_id) DO UPDATE SET
+                    dirty = CASE WHEN remote_deleted = 0
+                                      AND remote_parent_id IS excluded.remote_parent_id
+                                      AND name IS excluded.name
+                                      AND is_folder = excluded.is_folder
+                                      AND remote_size = excluded.remote_size
+                                      AND remote_etag IS excluded.remote_etag
+                                      AND remote_ctag IS excluded.remote_ctag
+                                      AND remote_hash IS excluded.remote_hash
+                                      AND remote_modified IS excluded.remote_modified
+                                      AND package = excluded.package
+                                      AND shared = excluded.shared
+                                      AND checked_out_by IS excluded.checked_out_by
+                                      AND remote_drive_id IS excluded.remote_drive_id
+                                      AND remote_item_id IS excluded.remote_item_id
+                                 THEN dirty ELSE 1 END,
+                    change_seq = CASE WHEN remote_deleted = 0
+                                           AND remote_parent_id IS excluded.remote_parent_id
+                                           AND name IS excluded.name
+                                           AND is_folder = excluded.is_folder
+                                           AND remote_size = excluded.remote_size
+                                           AND remote_etag IS excluded.remote_etag
+                                           AND remote_ctag IS excluded.remote_ctag
+                                           AND remote_hash IS excluded.remote_hash
+                                           AND remote_modified IS excluded.remote_modified
+                                           AND package = excluded.package
+                                           AND shared = excluded.shared
+                                           AND checked_out_by IS excluded.checked_out_by
+                                           AND remote_drive_id IS excluded.remote_drive_id
+                                           AND remote_item_id IS excluded.remote_item_id
+                                      THEN change_seq ELSE excluded.change_seq END,
+                    remote_parent_id = excluded.remote_parent_id,
+                    name             = excluded.name,
+                    is_folder        = excluded.is_folder,
+                    remote_size      = excluded.remote_size,
+                    remote_etag      = excluded.remote_etag,
+                    remote_ctag      = excluded.remote_ctag,
+                    remote_hash      = excluded.remote_hash,
+                    remote_modified  = excluded.remote_modified,
+                    package          = excluded.package,
+                    shared           = excluded.shared,
+                    checked_out_by   = excluded.checked_out_by,
+                    unique_id        = COALESCE(excluded.unique_id, unique_id),
+                    remote_drive_id  = excluded.remote_drive_id,
+                    remote_item_id   = excluded.remote_item_id,
+                    perms            = CASE
+                        WHEN ?17 != 0 THEN (perms | 8)
+                        WHEN checked_out_by IS NOT NULL THEN (perms & ~8)
+                        ELSE perms
+                    END,
+                    read_only        = CASE
+                        WHEN excluded.is_folder != 0 THEN ((perms & 1) = 0 OR (perms & 16) != 0)
+                        ELSE ((perms & 2) = 0 OR ((CASE
+                            WHEN ?17 != 0 THEN (perms | 8)
+                            WHEN checked_out_by IS NOT NULL THEN (perms & ~8)
+                            ELSE perms
+                        END) & 24) != 0)
+                    END,
+                    children_loaded  = MAX(children_loaded, excluded.children_loaded),
+                    remote_deleted   = 0,
+                    remote_epoch     = excluded.remote_epoch
+                 RETURNING change_seq",
+            )?;
+            let mut upsert_mount = tx.prepare_cached(
+                "INSERT INTO shared_mounts (drive_id, anchor_item_id, target_drive_id, target_item_id, name, source_kind)
+                 VALUES (?1, ?2, ?3, ?4, ?5, 'shortcut')
+                 ON CONFLICT (drive_id, anchor_item_id) DO UPDATE SET
+                    target_drive_id = excluded.target_drive_id,
+                    target_item_id = excluded.target_item_id,
+                    name = excluded.name",
+            )?;
+            for (it, is_empty_folder) in children {
+                if pending_targets.contains(&it.id) {
+                    continue;
+                }
+                let candidate_seq = seq + 1;
+                let unique_id = it.etag.as_deref().and_then(extract_etag_guid);
+                let checked_out_other = it.checked_out_by.as_deref().is_some_and(|who| {
+                    !who.is_empty() && (account_username.is_empty() || !who.eq_ignore_ascii_case(&account_username))
+                });
+                let insert_perms = if checked_out_other {
+                    parent_perms.with(ItemPermissions::CHECKED_OUT_OTHER)
+                } else {
+                    parent_perms
+                };
+                let insert_read_only = insert_perms.is_read_only(it.is_folder);
+                let initial_loaded: i64 =
+                    if it.is_folder && !*is_empty_folder && !it.package && !it.is_remote_shortcut() {
+                        0
+                    } else {
+                        1
+                    };
+                let effective_parent = it.parent_id.as_deref().unwrap_or(parent_id);
+                let returned_seq: i64 = upsert.query_row(
+                    params![
+                        drive_id,
+                        it.id,
+                        effective_parent,
+                        it.name,
+                        it.is_folder,
+                        it.size as i64,
+                        it.etag,
+                        it.ctag,
+                        it.quick_xor_hash,
+                        it.modified,
+                        it.package,
+                        it.shared,
+                        it.checked_out_by,
+                        unique_id,
+                        insert_perms.bits() as i64,
+                        insert_read_only,
+                        checked_out_other,
+                        candidate_seq,
+                        remote_epoch,
+                        it.remote_drive_id,
+                        it.remote_item_id,
+                        initial_loaded,
+                    ],
+                    |r| r.get(0),
+                )?;
+                if it.is_folder && !it.package {
+                    if let (Some(rd), Some(ri)) = (it.remote_drive_id.as_deref(), it.remote_item_id.as_deref()) {
+                        if !rd.is_empty()
+                            && !ri.is_empty()
+                            && !mounts::has_shortcut_cycle_conn(&tx, drive_id, &it.id, rd, ri)?
+                        {
+                            upsert_mount.execute(params![drive_id, it.id, rd, ri, it.name])?;
+                        }
+                    }
+                }
+                if returned_seq == candidate_seq {
+                    seq = candidate_seq;
+                    upserted += 1;
+                }
+            }
+        }
+        if mark_loaded {
+            tx.execute(
+                "UPDATE items SET children_loaded = 1 WHERE drive_id = ?1 AND remote_id = ?2",
+                params![drive_id, parent_id],
+            )?;
+        }
+        tx.execute(
+            "UPDATE drives SET change_seq = ?2 WHERE drive_id = ?1",
+            params![drive_id, seq],
+        )?;
+        tx.commit()?;
+        Ok(upserted)
+    }
+
+    /// Marks `remote_id` as `children_loaded = 1` (e.g. when a background fill hits 404
+    /// for a folder deleted remotely since lazy bootstrap).
+    pub fn mark_folder_loaded(&self, drive_id: i64, remote_id: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE items SET children_loaded = 1 WHERE drive_id = ?1 AND remote_id = ?2",
+            params![drive_id, remote_id],
+        )?;
+        Ok(())
+    }
+
+    /// Returns `false` only when `remote_id` is a live folder whose direct children have
+    /// not been fetched yet (`children_loaded = 0`).
+    pub fn is_folder_loaded(&self, drive_id: i64, remote_id: &str) -> Result<bool> {
+        let unloaded: bool = self.conn.query_row(
+            "SELECT EXISTS(
+                    SELECT 1 FROM items
+                    WHERE drive_id = ?1 AND remote_id = ?2
+                      AND is_folder = 1 AND remote_deleted = 0 AND children_loaded = 0
+                )",
+            params![drive_id, remote_id],
+            |r| r.get(0),
+        )?;
+        Ok(!unloaded)
+    }
+
+    /// Returns up to `limit` live folder IDs whose children have not been loaded yet,
+    /// using the `items_unloaded_folders` partial index in O(limit) time.
+    pub fn next_unloaded_folders(&self, drive_id: i64, limit: usize) -> Result<Vec<String>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT remote_id FROM items
+             WHERE drive_id = ?1 AND is_folder = 1 AND remote_deleted = 0 AND children_loaded = 0
+             LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![drive_id, limit as i64], |r| r.get::<_, String>(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Total number of live folders still awaiting background child enumeration.
+    pub fn unloaded_folder_count(&self, drive_id: i64) -> Result<u64> {
+        let count: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM items
+             WHERE drive_id = ?1 AND is_folder = 1 AND remote_deleted = 0 AND children_loaded = 0",
+            [drive_id],
+            |r| r.get(0),
+        )?;
+        Ok(count.max(0) as u64)
     }
 
     fn sweep_stale_epoch_chunked(&self, drive_id: i64, epoch: i64) -> Result<u64> {
@@ -1528,8 +1842,8 @@ mod tests {
     }
 
     #[test]
-    fn incremental_migrations_from_v1_through_v15_preserve_data_and_apply_side_effects() {
-        let steps: [&str; 15] = [
+    fn incremental_migrations_from_v1_through_v16_preserve_data_and_apply_side_effects() {
+        let steps: [&str; 16] = [
             SCHEMA_V1,
             trees::SCHEMA_V2,
             trees::SCHEMA_V3,
@@ -1545,6 +1859,7 @@ mod tests {
             trees::SCHEMA_V13,
             mounts::SCHEMA_V14,
             outbox::SCHEMA_V15,
+            trees::SCHEMA_V16,
         ];
 
         for start_ver in 1..SCHEMA_VERSION {
@@ -2830,5 +3145,98 @@ mod tests {
         assert!(s
             .has_shortcut_cycle(d, &mount_item_id(mid, "NESTED"), "other-drive", "X")
             .unwrap());
+    }
+
+    #[test]
+    fn lazy_folder_loading_tracks_empty_vs_unloaded_and_preserves_loaded() {
+        let mut s = Store::open_in_memory().unwrap();
+        let d = drive(&s);
+
+        let root = RemoteItem {
+            id: "root".into(),
+            parent_id: None,
+            name: "root".into(),
+            is_folder: true,
+            size: 0,
+            etag: None,
+            ctag: None,
+            quick_xor_hash: None,
+            modified: None,
+            package: false,
+            shared: false,
+            checked_out_by: None,
+            remote_drive_id: None,
+            remote_item_id: None,
+        };
+        s.upsert_lazy_root(d, &root).unwrap();
+        assert!(!s.is_folder_loaded(d, "root").unwrap());
+        assert_eq!(s.unloaded_folder_count(d).unwrap(), 1);
+        assert_eq!(s.next_unloaded_folders(d, 10).unwrap(), vec!["root"]);
+
+        let mk = |id: &str, parent: &str, name: &str, is_folder: bool| RemoteItem {
+            id: id.into(),
+            parent_id: Some(parent.into()),
+            name: name.into(),
+            is_folder,
+            size: if is_folder { 0 } else { 42 },
+            etag: Some(format!("\"e-{id}\"")),
+            ctag: None,
+            quick_xor_hash: None,
+            modified: None,
+            package: false,
+            shared: false,
+            checked_out_by: None,
+            remote_drive_id: None,
+            remote_item_id: None,
+        };
+
+        // Load root with: 1 file, 1 non-empty folder (empty=false), 1 empty folder (empty=true).
+        let upserted = s
+            .apply_folder_children(
+                d,
+                "root",
+                &[
+                    (mk("f1", "root", "doc.txt", false), false),
+                    (mk("dir_full", "root", "Projects", true), false),
+                    (mk("dir_empty", "root", "Empty", true), true),
+                ],
+                true,
+            )
+            .unwrap();
+        assert_eq!(upserted, 3);
+        assert!(s.is_folder_loaded(d, "root").unwrap());
+        assert!(
+            s.is_folder_loaded(d, "dir_empty").unwrap(),
+            "empty folders skip extra fetches"
+        );
+        assert!(
+            !s.is_folder_loaded(d, "dir_full").unwrap(),
+            "non-empty folders start unloaded"
+        );
+        assert_eq!(s.unloaded_folder_count(d).unwrap(), 1);
+        assert_eq!(s.next_unloaded_folders(d, 10).unwrap(), vec!["dir_full"]);
+
+        // Load dir_full, then re-apply root children: dir_full MUST stay loaded (MAX preserves 1).
+        s.apply_folder_children(d, "dir_full", &[(mk("f2", "dir_full", "plan.pdf", false), false)], true)
+            .unwrap();
+        assert!(s.is_folder_loaded(d, "dir_full").unwrap());
+        assert_eq!(s.unloaded_folder_count(d).unwrap(), 0);
+
+        s.apply_folder_children(d, "root", &[(mk("dir_full", "root", "Projects", true), false)], true)
+            .unwrap();
+        assert!(
+            s.is_folder_loaded(d, "dir_full").unwrap(),
+            "re-listing parent must never reset an already-loaded child folder back to 0"
+        );
+
+        // set_delta_link marks initial sync complete.
+        assert!(!s.has_completed_initial_sync(d).unwrap());
+        s.set_delta_link(d, "https://graph.microsoft.com/v1.0/delta?token=latest123")
+            .unwrap();
+        assert!(s.has_completed_initial_sync(d).unwrap());
+        assert_eq!(
+            s.next_delta_request(d).unwrap().as_deref(),
+            Some("https://graph.microsoft.com/v1.0/delta?token=latest123")
+        );
     }
 }

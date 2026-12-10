@@ -427,7 +427,9 @@ impl MainView {
                         };
                         item.child(
                             v_flex()
-                                .gap_0p5()
+                                .pt_0p5()
+                                .pb_1()
+                                .gap_1()
                                 .child(
                                     div()
                                         .text_xs()

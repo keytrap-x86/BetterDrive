@@ -222,7 +222,7 @@ pub fn folder_picker_heights(rem_px: f32) -> (f32, f32) {
 pub fn sidebar_account_heights(rem_px: f32) -> (f32, f32, f32) {
     let s = scale_from_rem(rem_px);
     let base_row_h = (46.0 * s).ceil().max(MIN_POINTER_TARGET_PX);
-    let progress_extra_h = (26.0 * s).ceil();
+    let progress_extra_h = (36.0 * s).ceil();
     let row_gap = (4.0 * s).round();
     (base_row_h, progress_extra_h, row_gap)
 }

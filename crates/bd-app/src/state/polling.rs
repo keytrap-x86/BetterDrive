@@ -52,6 +52,36 @@ pub(super) fn spawn_initial_loops(state: &mut AppState, cx: &mut Context<AppStat
         if let Some(token) = state.migration.onedrive_refresh.try_begin() {
             let host = host.clone();
             cx.spawn(async move |this: WeakEntity<AppState>, cx: &mut AsyncApp| {
+                // Phase 1 (fast): for onboarding audits, publish registry/sync-root inventory
+                // immediately so the wizard shows detected OneDrive & SharePoint folders in
+                // milliseconds instead of waiting for a full recursive folder audit.
+                if scope == OneDriveDiscovery::WithDriveAudit {
+                    let quick_host = host.clone();
+                    let (quick_found, stopped, migrated) = cx
+                        .background_spawn(async move {
+                            let found = quick_host.find_onedrive_quick();
+                            if found.is_some() {
+                                (found, quick_host.onedrive_stopped(), quick_host.migrated_folders())
+                            } else {
+                                (None, false, Vec::new())
+                            }
+                        })
+                        .await;
+                    if let Some(quick_found) = quick_found {
+                        let _ = this.update(cx, |this, cx| {
+                            if this.migration.onedrive_refresh.is_current(token) {
+                                if this.auth.login_hint.is_none() && quick_found.accounts.len() == 1 {
+                                    this.auth.login_hint = Some(quick_found.accounts[0].clone());
+                                }
+                                this.migration.onedrive = Some(quick_found);
+                                this.migration.onedrive_stopped = stopped;
+                                this.migration.migrated_folders = migrated;
+                                cx.notify();
+                            }
+                        });
+                    }
+                }
+                // Phase 2: run the full probe (or StatusOnly) and replace/enrich the inventory.
                 let (found, stopped, migrated) = cx
                     .background_spawn(async move {
                         let found = match scope {

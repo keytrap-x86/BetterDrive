@@ -159,6 +159,8 @@ pub struct DetectedDrive {
     pub office_locks: usize,
     /// True when this drive can be taken over in-place at its exact existing path.
     pub can_take_over_in_place: bool,
+    /// True during Phase 1 quick discovery while the per-drive disk audit is still running.
+    pub audit_pending: bool,
     pub warnings: Vec<String>,
     /// Per-profile migration settings (Linux `onedrive` client profiles).
     pub confdir: Option<PathBuf>,
@@ -167,6 +169,16 @@ pub struct DetectedDrive {
     pub skip_file: Vec<String>,
     /// Bytes per second, for downloads and uploads alike. 0: no limit.
     pub rate_limit: u64,
+}
+
+/// Live sub-stage progress reported during Phase 4 in-place folder takeover.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TakeoverStageProgress {
+    Scanning { scanned: u64 },
+    Preflight,
+    Unregistering,
+    Scrubbing { done: u64, total: u64 },
+    Mounting,
 }
 
 /// Summary returned after an in-place takeover of an existing OneDrive folder.
@@ -439,6 +451,12 @@ pub trait Host: Send + Sync + 'static {
     fn find_onedrive(&self) -> Option<OneDriveFound> {
         None
     }
+    /// Fast onboarding inventory (registry / sync roots only, zero recursive disk walk)
+    /// used to populate the wizard immediately before [`Host::find_onedrive`] completes.
+    /// Hosts without a separate fast path return `None`.
+    fn find_onedrive_quick(&self) -> Option<OneDriveFound> {
+        None
+    }
     /// Lightweight probe of live OneDrive status (running, autostart, accounts/folders,
     /// and redirected profile folders) without walking OneDrive folder trees.
     fn find_onedrive_status(&self) -> Option<OneDriveFound> {
@@ -469,6 +487,11 @@ pub trait Host: Send + Sync + 'static {
     /// installed, and what is needed to undo this is kept.
     fn stop_onedrive(&self) -> Result<(), String> {
         Err(rust_i18n::t!("error.not_on_this_system").into_owned())
+    }
+    /// Interactive version triggered by a user click (may request OS elevation on Windows
+    /// to disable administrator-owned OneDrive startup scheduled tasks).
+    fn stop_onedrive_interactive(&self) -> Result<(), String> {
+        self.stop_onedrive()
     }
     /// Undoes [`Host::stop_onedrive`].
     fn restore_onedrive(&self) -> Result<(), String> {
@@ -531,6 +554,16 @@ pub trait Host: Send + Sync + 'static {
         account_data_dir: &std::path::Path,
     ) -> Result<TakeoverSummary, String> {
         self.take_over_onedrive_folder(onedrive_folder, account_data_dir)
+    }
+    /// Like [`take_over_onedrive_folder_without_stopping`], reporting live sub-stage progress
+    /// so the migration screen shows exact counts during scanning, unregistering, scrubbing, and mounting.
+    fn take_over_onedrive_folder_with_progress(
+        &self,
+        onedrive_folder: &std::path::Path,
+        account_data_dir: &std::path::Path,
+        _on_progress: &(dyn Fn(TakeoverStageProgress) + Sync),
+    ) -> Result<TakeoverSummary, String> {
+        self.take_over_onedrive_folder_without_stopping(onedrive_folder, account_data_dir)
     }
     /// Cleanly reverts an in-place takeover so the official OneDrive client can
     /// resume managing the folder without placeholder conflicts.

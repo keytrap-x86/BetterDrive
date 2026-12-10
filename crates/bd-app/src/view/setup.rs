@@ -91,6 +91,7 @@ impl MainView {
 
         // Keep wizard step synced with sign-in transitions (e.g. completing OAuth in browser).
         if !signed_in {
+            self.motion.wizard_seen_detected = false;
             if !matches!(self.motion.wizard_step, WizardStep::Welcome | WizardStep::SignIn) {
                 self.motion.wizard_dir = -1.0;
                 self.motion.wizard_step = WizardStep::SignIn;
@@ -110,6 +111,15 @@ impl MainView {
             self.motion.wizard_enter_at = Instant::now();
         } else if self.motion.wizard_step == WizardStep::Detected && !show_detected {
             self.motion.wizard_step = WizardStep::Mode;
+        } else if self.motion.wizard_step == WizardStep::Mode && show_detected && !self.motion.wizard_seen_detected {
+            // If OneDrive/SharePoint discovery finished right after sign-in landed on Mode,
+            // bring the user to the Detected step once so they can review all discovered drives.
+            self.motion.wizard_dir = 1.0;
+            self.motion.wizard_step = WizardStep::Detected;
+            self.motion.wizard_enter_at = Instant::now();
+        }
+        if self.motion.wizard_step == WizardStep::Detected {
+            self.motion.wizard_seen_detected = true;
         }
         self.motion.wizard_last_signed_in = signed_in;
 
