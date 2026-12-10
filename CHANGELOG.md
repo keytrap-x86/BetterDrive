@@ -3,6 +3,18 @@
 What changed in each version of BetterDrive. The release notes on GitHub are
 taken from this file.
 
+## [0.6.1]
+
+### Added
+- **Unified transactional migration coordinator & shared single/batch pipeline** (#90, #92, #93): Unifies single-drive and multi-drive/SharePoint onboarding into one shared migration pipeline backed by a durable `MultiRootTakeoverJournal` (`InProgress` → `Committed`) with reverse-order rollback + OneDrive restoration on Phase 4 failure, crash-safe startup recovery, live sign-in progress, batch resume, and per-profile Linux `sync_list` & selective-sync import.
+- **OS text scaling, app zoom controls & adaptive layout** (#80, #81, #83, #85, #86): Adds OS text scale detection (Windows Accessibility `TextScaleFactor`, Linux `gsettings`/`GDK_DPI_SCALE`), persistent `UiZoom` (`85%`–`200%`) with keyboard shortcuts & Settings stepper, rem-scaled virtualized geometry, viewport-clamped window bounds persistence, adaptive segment widths & compact toolbar/telemetry layout, bounded Welcome corona settle animation, and pure-Rust layout & `DESIGN.md` token-drift tests.
+- **Unified native tray alerts, updates & pause controls** (#88): Brings alert tray icons, consistent pause/resume controls, and in-tray update indicators across macOS, Windows, and Linux.
+
+### Fixed
+- **macOS migration hardening, entitlements & Login Items** (#82, #87, #89): Adds AppleEvents entitlements and ungates the macOS Login Items button, resolves SharePoint drives by ID or title with verified library takeover, and enforces fail-closed macOS unsynced-file scoping with non-overwriting streaming conflict copies and structured failure reporting.
+- **Windows rollback, uninstall cleanup & pin retries** (#91): Preserves rollback files cleanly, clears the takeover journal on uninstall, and retries pending Cloud Files pin states.
+- **Linux uninstall takeover restoration** (#84): Restores Linux OneDrive takeovers on uninstall and stops custom OneDrive systemd units cleanly.
+
 ## [0.6.0]
 
 ### Added
