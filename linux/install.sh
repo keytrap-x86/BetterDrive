@@ -51,8 +51,17 @@ nemo_ext="$data_home/nemo-python/extensions"
 nautilus_ext="$data_home/nautilus-python/extensions"
 
 if [ "$remove" = "1" ]; then
-    if [ "$system" = "0" ] && [ -x "$bin/betterdrive" ]; then
-        "$bin/betterdrive" unmount --all >/dev/null 2>&1 || true
+    if [ "$system" = "0" ]; then
+        if [ -x "$bin/betterdrive-app" ]; then
+            if ! "$bin/betterdrive-app" --restore-on-uninstall; then
+                echo "BetterDrive could not restore your OneDrive folder (a mount directory may still be busy)." >&2
+                echo "Close any terminals or apps using your BetterDrive folder, then rerun: $0 --remove" >&2
+                exit 1
+            fi
+        fi
+        if [ -x "$bin/betterdrive" ]; then
+            "$bin/betterdrive" unmount --all >/dev/null 2>&1 || true
+        fi
     fi
     rm -f "$bin/betterdrive-app" "$bin/betterdrive" "$apps/betterdrive.desktop" "$icons/betterdrive.png"
     if [ "$system" = "0" ]; then
@@ -72,6 +81,8 @@ if [ "$remove" = "1" ]; then
     echo "BetterDrive is removed. Your OneDrive is untouched."
     if [ "$system" = "1" ]; then
         echo "Enterprise policy in /etc/betterdrive/ (if present) was preserved."
+        echo "Note: --system --remove does not unmount per-user folders or restore per-user OneDrive takeovers."
+        echo "Each user should restore OneDrive from BetterDrive Settings before removing the system package."
     else
         echo "The data folder stays in $data_home/BetterDrive (delete it to forget the sign-in)."
     fi
