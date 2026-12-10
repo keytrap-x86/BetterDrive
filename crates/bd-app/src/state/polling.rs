@@ -258,11 +258,12 @@ pub(super) fn spawn_initial_loops(state: &mut AppState, cx: &mut Context<AppStat
                 }
                 changed = true;
             }
-            if this.auth.signed_in
+            if crate::is_window_open()
+                && this.auth.signed_in
                 && this.sync.folder_enabled == Some(true)
                 && matches!(this.storage.disk_usage, DiskUsage::Idle)
             {
-                this.refresh_disk_usage(cx);
+                this.refresh_disk_usage_throttled(cx);
                 changed = true;
             }
             if let Some(trouble) = trouble {

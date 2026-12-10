@@ -656,3 +656,31 @@ fn open_url_guard_allows_only_https_with_host() {
         assert!(!is_safe_https_url(bad), "expected {bad:?} to be rejected");
     }
 }
+
+#[test]
+fn disk_usage_auto_refresh_respects_window_in_flight_and_cooldown() {
+    use super::storage::should_auto_refresh_disk_usage;
+    use std::time::{Duration, Instant};
+
+    let t0 = Instant::now();
+    // Window closed -> never auto-scan.
+    assert!(!should_auto_refresh_disk_usage(false, false, None, t0));
+    // Already running -> single-flight guard blocks.
+    assert!(!should_auto_refresh_disk_usage(true, true, None, t0));
+    // First open scan allowed.
+    assert!(should_auto_refresh_disk_usage(true, false, None, t0));
+    // Within 30s cooldown -> blocked.
+    assert!(!should_auto_refresh_disk_usage(
+        true,
+        false,
+        Some(t0),
+        t0 + Duration::from_secs(29)
+    ));
+    // After 30s cooldown -> allowed.
+    assert!(should_auto_refresh_disk_usage(
+        true,
+        false,
+        Some(t0),
+        t0 + Duration::from_secs(30)
+    ));
+}

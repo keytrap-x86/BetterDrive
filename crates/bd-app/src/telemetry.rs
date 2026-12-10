@@ -11,6 +11,7 @@ pub struct TelemetrySampler {
     pub ram_mb: VecDeque<f32>,
     pub cpu_pct: VecDeque<f32>,
     pub net_kbps: VecDeque<f32>,
+    logical_cpus: f64,
     last_at: Instant,
     last_cpu_secs: f64,
     last_transfer_bytes: u64,
@@ -24,6 +25,10 @@ impl TelemetrySampler {
         let initial_ram = sample_ram_mb().max(1.0);
         let initial_cpu = sample_cpu_secs();
         let initial_bytes = bd_activity::transfer_bytes();
+        let logical_cpus = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .max(1) as f64;
 
         let mut ram_mb = VecDeque::with_capacity(HISTORY);
         let mut cpu_pct = VecDeque::with_capacity(HISTORY);
@@ -38,10 +43,22 @@ impl TelemetrySampler {
             ram_mb,
             cpu_pct,
             net_kbps,
+            logical_cpus,
             last_at: Instant::now(),
             last_cpu_secs: initial_cpu,
             last_transfer_bytes: initial_bytes,
             last_journal_watermark: None,
+        }
+    }
+
+    /// Initializes the activity-journal watermark from existing history on startup
+    /// without distorting the initial `dt` or pushing a zero-interval CPU spike.
+    pub fn seed_watermark(&mut self, recent: &[bd_activity::Past]) {
+        if let Some(newest) = recent
+            .iter()
+            .find(|p| matches!(p.kind, bd_activity::Kind::Download | bd_activity::Kind::Upload))
+        {
+            self.last_journal_watermark = Some((newest.time, newest.what.clone(), newest.amount));
         }
     }
 
@@ -58,7 +75,7 @@ impl TelemetrySampler {
         let cpu_now = sample_cpu_secs();
         let cpu_delta = (cpu_now - self.last_cpu_secs).max(0.0);
         self.last_cpu_secs = cpu_now;
-        let cpu = ((cpu_delta / dt) * 100.0).clamp(0.0, 400.0) as f32;
+        let cpu = ((cpu_delta / (dt * self.logical_cpus)) * 100.0).clamp(0.0, 100.0) as f32;
 
         let bytes_now = bd_activity::transfer_bytes();
         let mut delta_bytes = bytes_now.saturating_sub(self.last_transfer_bytes);

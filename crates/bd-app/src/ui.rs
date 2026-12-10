@@ -711,12 +711,14 @@ where
 }
 
 /// Interactive sidebar telemetry legend chip with a 5.5px colored dot, monospace value,
-/// visible focus ring without layout shift, and Enter/Space keyboard toggle.
+/// subtle metric caption underneath, visible focus ring without layout shift, and
+/// Enter/Space keyboard toggle.
 #[allow(clippy::too_many_arguments)]
 pub fn telemetry_chip<F>(
     id: impl Into<ElementId>,
     color: Hsla,
     label: impl Into<SharedString>,
+    caption: impl Into<SharedString>,
     selected: bool,
     dimmed: bool,
     compact: bool,
@@ -732,13 +734,13 @@ where
     let fh = focus_handle(el_id.clone(), window, cx);
     let handler = std::rc::Rc::new(on_toggle);
     let key_handler = std::rc::Rc::clone(&handler);
-    h_flex()
+    v_flex()
         .id(el_id)
         .min_w(px(MIN_POINTER_TARGET_PX))
         .min_h(px(MIN_POINTER_TARGET_PX))
         .py_0p5()
-        .when(compact, |el| el.px_1().gap_0p5())
-        .when(!compact, |el| el.px_1p5().gap_1())
+        .when(compact, |el| el.px_1())
+        .when(!compact, |el| el.px_1p5())
         .items_center()
         .justify_center()
         .rounded(px(5.))
@@ -751,14 +753,34 @@ where
         .hover(|s| s.bg(tokens.row_hover))
         .focus_visible(|s| s.border_color(tokens.ring))
         .opacity(if dimmed { 0.45 } else { 1.0 })
-        .child(div().size(px(5.5)).flex_none().rounded_full().bg(color))
+        .child(
+            h_flex()
+                .items_center()
+                .justify_center()
+                .when(compact, |el| el.gap_0p5())
+                .when(!compact, |el| el.gap_1())
+                .child(div().size(px(5.5)).flex_none().rounded_full().bg(color))
+                .child(
+                    div()
+                        .text_xs()
+                        .font_family(Tokens::mono_font())
+                        .text_color(if selected { tokens.fg } else { tokens.muted })
+                        .whitespace_nowrap()
+                        .child(label.into()),
+                ),
+        )
         .child(
             div()
-                .text_xs()
-                .font_family(Tokens::mono_font())
-                .text_color(if selected { tokens.fg } else { tokens.muted })
+                .text_size(rems(0.5625))
+                .line_height(rems(0.6875))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(if selected {
+                    tokens.muted
+                } else {
+                    tokens.muted.opacity(0.72)
+                })
                 .whitespace_nowrap()
-                .child(label.into()),
+                .child(caption.into()),
         )
         .on_click(move |_, window, cx| handler(window, cx))
         .on_key_down(move |ev, window, cx| {

@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bd_adapter_core::{Entry, ReplaceOutcome, Source, SourceError};
 use bd_auth::Authenticator;
@@ -49,6 +49,77 @@ const POLL_EVERY_PUSH: u32 = 30;
 /// Maximum incremental changes handled by targeted folder refresh before falling back to full walk.
 #[cfg(any(windows, test))]
 const MAX_INCREMENTAL_CHANGES: u32 = 256;
+
+#[cfg(any(windows, test))]
+const SKIPPED_RETRY_INITIAL: Duration = Duration::from_secs(30);
+#[cfg(any(windows, test))]
+const SKIPPED_RETRY_MAX: Duration = Duration::from_secs(600);
+#[cfg(any(windows, test))]
+const MAX_SKIPPED_RETRY_FOLDERS: usize = 256;
+
+/// Tracks specific relative directories that had skipped items during a reconcile
+/// pass so retries target only those folders with exponential backoff (`30s -> 600s`)
+/// instead of re-walking the entire drive tree every 30 seconds.
+#[cfg(any(windows, test))]
+struct SkippedRetryState {
+    folders: Vec<(PathBuf, String)>,
+    next_retry_at: Option<Instant>,
+    backoff: Duration,
+}
+
+#[cfg(any(windows, test))]
+impl SkippedRetryState {
+    fn new() -> Self {
+        Self {
+            folders: Vec::new(),
+            next_retry_at: None,
+            backoff: SKIPPED_RETRY_INITIAL,
+        }
+    }
+
+    fn record_skipped(&mut self, newly_skipped: Vec<(PathBuf, String)>, now: Instant) {
+        if newly_skipped.is_empty() && self.folders.is_empty() {
+            self.clear();
+            return;
+        }
+        for pair in newly_skipped {
+            if self.folders.len() >= MAX_SKIPPED_RETRY_FOLDERS {
+                break;
+            }
+            if !self.folders.iter().any(|(_, id)| *id == pair.1) {
+                self.folders.push(pair);
+            }
+        }
+        if self.folders.is_empty() {
+            self.next_retry_at = None;
+            return;
+        }
+        self.next_retry_at = Some(now + self.backoff);
+        self.backoff = (self.backoff.saturating_mul(2)).min(SKIPPED_RETRY_MAX);
+    }
+
+    fn clear(&mut self) {
+        self.folders.clear();
+        self.next_retry_at = None;
+        self.backoff = SKIPPED_RETRY_INITIAL;
+    }
+
+    fn reset_backoff(&mut self) {
+        self.backoff = SKIPPED_RETRY_INITIAL;
+    }
+
+    fn is_due(&self, now: Instant) -> bool {
+        !self.folders.is_empty() && self.next_retry_at.is_some_and(|at| now >= at)
+    }
+
+    fn take_due(&mut self, now: Instant) -> Option<Vec<(PathBuf, String)>> {
+        if !self.is_due(now) {
+            return None;
+        }
+        self.next_retry_at = None;
+        Some(std::mem::take(&mut self.folders))
+    }
+}
 
 #[cfg(any(windows, test))]
 #[derive(Debug, PartialEq, Eq)]
@@ -1869,22 +1940,31 @@ async fn serve(
     let remote_poll = config.poll;
     let report = config.on_event.clone();
     let mut remote_stop = stop_rx;
-    // The folder may be behind if OneDrive changed while nothing was serving it.
+    let mut prefs = bd_ffi::prefs::sync(&remote_data_dir);
+    #[cfg(windows)]
+    let (mut refresh, mut force_refresh, mut last_reconciled_anchor) = {
+        let pending_pins_exist = !crate::load_pending_pins(&remote_data_dir).is_empty();
+        let initial_anchor = updates.change_anchor(drive_id).ok();
+        let saved_anchor = if !pending_pins_exist {
+            crate::load_reconciled_anchor(&remote_data_dir, drive_id, &remote_folder, &prefs.hidden_folders)
+                .filter(|&saved| initial_anchor.is_some_and(|cur| cur >= saved))
+        } else {
+            None
+        };
+        let force_refresh = saved_anchor.is_none();
+        let refresh = force_refresh || initial_anchor != saved_anchor;
+        (refresh, force_refresh, saved_anchor)
+    };
+    #[cfg(not(windows))]
     let mut refresh = true;
     #[cfg(windows)]
-    let mut force_refresh = true;
-    #[cfg(windows)]
-    let mut last_reconciled_anchor: Option<i64> = None;
-    #[cfg(windows)]
-    let mut retry_skipped_at: Option<u32> = None;
+    let mut skipped_retry = SkippedRetryState::new();
     #[cfg(windows)]
     let mut remote_synced = false;
     let mut ticks = tokio::time::interval(TICK);
     ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    let mut tick = 0u32;
     let mut ticks_since_poll = POLL_EVERY_FALLBACK;
     let mut push_due = false;
-    let mut prefs = bd_ffi::prefs::sync(&remote_data_dir);
     let push_handle: Option<PushHandle> = if remote_poll {
         let data_dir = remote_data_dir.clone();
         Some(PushWatcher::spawn(
@@ -1920,7 +2000,6 @@ async fn serve(
                 push_due = true;
             }
             _ = ticks.tick() => {
-                tick = tick.wrapping_add(1);
                 ticks_since_poll = ticks_since_poll.saturating_add(1);
             }
         }
@@ -1929,6 +2008,9 @@ async fn serve(
         }
         let now = bd_ffi::prefs::sync(&remote_data_dir);
         let unpaused = prefs.paused && !now.paused;
+        if now.hidden_folders != prefs.hidden_folders {
+            crate::clear_reconciled_anchor(&remote_data_dir);
+        }
         if now.hidden_folders != prefs.hidden_folders || now.paused != prefs.paused {
             refresh = true;
             #[cfg(windows)]
@@ -2015,36 +2097,50 @@ async fn serve(
         }
         #[cfg(windows)]
         {
-            let skipped_due = retry_skipped_at.is_some_and(|at| tick >= at);
+            let now_inst = Instant::now();
+            let skipped_due = skipped_retry.is_due(now_inst);
             let stale = remote_mounted.is_stale();
             if !refresh && !stale && !skipped_due && !force_refresh {
                 continue;
             }
             let current_anchor = updates.change_anchor(drive_id).ok();
+            let anchor_changed = current_anchor.is_some() && current_anchor != last_reconciled_anchor;
             // Skip redundant full folder walks when a nudge fired with no new remote changes.
-            if !force_refresh
-                && !stale
-                && !skipped_due
-                && current_anchor.is_some()
-                && current_anchor == last_reconciled_anchor
-            {
+            if !force_refresh && !stale && !skipped_due && !anchor_changed && current_anchor.is_some() {
                 refresh = false;
                 continue;
             }
-            let plan = if !force_refresh && !stale && !skipped_due {
-                match (last_reconciled_anchor, current_anchor) {
+            let plan = if force_refresh || stale {
+                skipped_retry.clear();
+                RefreshPlan::Full
+            } else if refresh && anchor_changed {
+                let mut plan = match (last_reconciled_anchor, current_anchor) {
                     (Some(from_anchor), Some(cur)) if cur > from_anchor => drive
                         .locked()
                         .map(|provider| plan_incremental_refresh(&provider, drive_id, &drive.root_id, from_anchor))
                         .unwrap_or(RefreshPlan::Full),
                     _ => RefreshPlan::Full,
+                };
+                if let RefreshPlan::Incremental { ref mut targets, .. } = plan {
+                    if let Some(due_targets) = skipped_retry.take_due(now_inst) {
+                        targets.extend(due_targets);
+                    }
+                    skipped_retry.reset_backoff();
+                } else {
+                    skipped_retry.clear();
+                }
+                plan
+            } else if let Some(targets) = skipped_retry.take_due(now_inst) {
+                RefreshPlan::Incremental {
+                    targets,
+                    anchor: last_reconciled_anchor.or(current_anchor).unwrap_or(0),
                 }
             } else {
-                RefreshPlan::Full
+                refresh = false;
+                continue;
             };
             refresh = false;
             force_refresh = false;
-            retry_skipped_at = None;
             // The refresh walks the folder: keep it off the async threads.
             let is_full_refresh = matches!(plan, RefreshPlan::Full);
             let m = remote_mounted.clone();
@@ -2097,11 +2193,25 @@ async fn serve(
                             ),
                         );
                     }
+                    if let Some(anchor) = reconciled_anchor.filter(|&a| a > 0) {
+                        if last_reconciled_anchor != Some(anchor) {
+                            last_reconciled_anchor = Some(anchor);
+                            crate::save_reconciled_anchor(
+                                &remote_data_dir,
+                                drive_id,
+                                anchor,
+                                &remote_folder,
+                                &prefs.hidden_folders,
+                            );
+                        }
+                    }
                     if done.skipped > 0 {
-                        // Retry skipped (e.g. temporarily in-use) items in ~30 s.
-                        retry_skipped_at = Some(tick + 15);
-                    } else if reconciled_anchor.is_some() {
-                        last_reconciled_anchor = reconciled_anchor;
+                        let newly_skipped = remote_mounted.take_skipped_folders();
+                        if !newly_skipped.is_empty() {
+                            skipped_retry.record_skipped(newly_skipped, Instant::now());
+                        }
+                    } else {
+                        skipped_retry.clear();
                     }
                     if done != Default::default() {
                         report(Event::Refreshed(done));
@@ -2149,6 +2259,7 @@ pub fn is_registered(data_dir: &Path) -> bool {
 /// become ordinary files, the others leave the folder. Nothing changes on OneDrive.
 #[cfg(windows)]
 pub fn unregister(data_dir: &Path) -> Result<(), String> {
+    crate::clear_reconciled_anchor(data_dir);
     let _ = bd_ffi::office_integration::windows::unregister_betterdrive_root(data_dir);
     let store = Store::open(&data_dir.join("state.db")).map_err(|e| e.to_string())?;
     let (_, account) = signed_in(&store)?;
@@ -3179,5 +3290,38 @@ mod tests {
             ]
         );
         assert_eq!(pruned, 4);
+    }
+
+    #[test]
+    fn skipped_retry_state_targets_only_skipped_folders_with_exponential_backoff() {
+        let mut retry = SkippedRetryState::new();
+        let t0 = Instant::now();
+        assert!(!retry.is_due(t0));
+        assert!(retry.take_due(t0).is_none());
+
+        retry.record_skipped(
+            vec![
+                (PathBuf::from("Docs"), "dir-1".into()),
+                (PathBuf::from("Docs"), "dir-1".into()),
+                (PathBuf::from("Finance"), "dir-2".into()),
+            ],
+            t0,
+        );
+        // Deduplicated and scheduled 30s out.
+        assert!(!retry.is_due(t0 + Duration::from_secs(29)));
+        assert!(retry.is_due(t0 + Duration::from_secs(30)));
+        let due1 = retry.take_due(t0 + Duration::from_secs(30)).unwrap();
+        assert_eq!(due1.len(), 2);
+        assert!(!retry.is_due(t0 + Duration::from_secs(30)));
+
+        // Second consecutive skip doubles backoff to 60s, capped at 600s.
+        let t1 = t0 + Duration::from_secs(30);
+        retry.record_skipped(vec![(PathBuf::from("Docs"), "dir-1".into())], t1);
+        assert!(!retry.is_due(t1 + Duration::from_secs(59)));
+        assert!(retry.is_due(t1 + Duration::from_secs(60)));
+
+        retry.reset_backoff();
+        retry.clear();
+        assert!(!retry.is_due(t1 + Duration::from_secs(1_000)));
     }
 }

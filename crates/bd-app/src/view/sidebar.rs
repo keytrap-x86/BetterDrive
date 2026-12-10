@@ -10,7 +10,7 @@ use gpui_kit::component::{
 use gpui_kit::{
     canvas, div, linear_color_stop, linear_gradient, prelude::FluentBuilder as _, px, Context, Div, Entity, FontWeight,
     InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString, StatefulInteractiveElement as _,
-    Styled as _, Subscription, WeakEntity, Window,
+    Styled as _, WeakEntity, Window,
 };
 use rust_i18n::t;
 
@@ -26,27 +26,19 @@ pub(super) struct TelemetryFooter {
     accounts: Entity<Accounts>,
     telemetry: TelemetrySampler,
     focused_metric: Option<u8>,
-    window_active: bool,
-    _activation_sub: Subscription,
 }
 
 impl TelemetryFooter {
-    pub(super) fn new(accounts: Entity<Accounts>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub(super) fn new(accounts: Entity<Accounts>, _window: &mut Window, cx: &mut Context<Self>) -> Self {
         let mut telemetry = TelemetrySampler::new();
         {
             let shown = accounts.read(cx).shown();
-            telemetry.sample(&shown.read(cx).sync.activity.recent);
+            telemetry.seed_watermark(&shown.read(cx).sync.activity.recent);
         }
-        let activation_sub = cx.observe_window_activation(window, |this, window, cx| {
-            this.window_active = window.is_window_active();
-            if this.window_active {
-                this.sample_now(cx);
-            }
-        });
         cx.spawn(async move |this: WeakEntity<Self>, cx: &mut gpui_kit::AsyncApp| loop {
             cx.background_executor().timer(Duration::from_secs(1)).await;
             let alive = this.update(cx, |this, cx| {
-                if this.window_active {
+                if crate::is_window_open() {
                     this.sample_now(cx);
                 }
             });
@@ -59,8 +51,6 @@ impl TelemetryFooter {
             accounts,
             telemetry,
             focused_metric: None,
-            window_active: window.is_window_active(),
-            _activation_sub: activation_sub,
         }
     }
 
@@ -106,6 +96,7 @@ impl Render for TelemetryFooter {
             "m-ram",
             ram_color,
             format!("{:.0}M", last_ram),
+            t!("telemetry.ram").into_owned(),
             focused == Some(0),
             focused.is_some() && focused != Some(0),
             compact,
@@ -118,6 +109,7 @@ impl Render for TelemetryFooter {
             "m-cpu",
             cpu_color,
             format!("{:.1}%", last_cpu),
+            t!("telemetry.cpu").into_owned(),
             focused == Some(1),
             focused.is_some() && focused != Some(1),
             compact,
@@ -135,6 +127,7 @@ impl Render for TelemetryFooter {
             "m-net",
             net_color,
             net_label,
+            t!("telemetry.net").into_owned(),
             focused == Some(2),
             focused.is_some() && focused != Some(2),
             compact,

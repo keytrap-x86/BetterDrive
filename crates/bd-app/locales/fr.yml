@@ -640,3 +640,7 @@ logs:
   empty_detail: "Chaque action du dossier, de %{app} et de la synchronisation apparaît ici en direct."
   no_matches: "Aucune ligne ne correspond à ce filtre."
   hint: "Cliquez sur une ligne pour la copier, ou sur Copier pour exporter tout le journal affiché."
+telemetry:
+  ram: "RAM"
+  cpu: "CPU"
+  net: "RÉSEAU"

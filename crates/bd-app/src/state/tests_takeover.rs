@@ -130,6 +130,8 @@ fn test_app_state(host: Arc<dyn Host>) -> AppState {
             op_progress: TaskProgressSnapshot::default(),
             disk_usage: DiskUsage::Idle,
             disk_usage_gen: 0,
+            disk_usage_in_flight: false,
+            last_disk_usage_at: None,
         },
         updates: UpdateState {
             launch_at_login: false,

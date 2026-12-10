@@ -763,7 +763,7 @@ impl Accounts {
                             prefs: &mut state.transfers.prefs,
                         });
                         if needs_disk_refresh {
-                            state.refresh_disk_usage(cx);
+                            state.refresh_disk_usage_throttled(cx);
                         }
                     });
                 }
@@ -840,6 +840,17 @@ impl Accounts {
         if self.list.iter().all(|s| s.read(cx).bridge().is_none()) {
             // Demo mode: preserve synthetic demo activity/logs.
             return;
+        }
+        let account_entities = self.list.clone();
+        for acc in &account_entities {
+            acc.update(cx, |state, cx| {
+                if state.auth.signed_in
+                    && state.sync.folder_enabled == Some(true)
+                    && matches!(state.storage.disk_usage, super::state::DiskUsage::Idle)
+                {
+                    state.refresh_disk_usage_throttled(cx);
+                }
+            });
         }
         cx.spawn(
             async move |this: gpui_kit::WeakEntity<Self>, cx: &mut gpui_kit::AsyncApp| {

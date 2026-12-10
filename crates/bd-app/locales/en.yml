@@ -640,3 +640,7 @@ logs:
   empty_detail: "Folder, %{app}, and sync actions appear here in real time."
   no_matches: "No log lines match this filter."
   hint: "Click any line to copy it, or click Copy to copy the visible log."
+telemetry:
+  ram: "RAM"
+  cpu: "CPU"
+  net: "NET"

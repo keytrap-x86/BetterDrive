@@ -142,6 +142,8 @@ pub struct StorageState {
     /// Actual local disk space used by downloaded files on this computer.
     pub disk_usage: DiskUsage,
     pub(super) disk_usage_gen: u64,
+    pub(super) disk_usage_in_flight: bool,
+    pub(super) last_disk_usage_at: Option<std::time::Instant>,
 }
 
 /// App version, startup launch toggle, and update check/install state.
@@ -286,6 +288,8 @@ impl AppState {
                 op_progress: TaskProgressSnapshot::default(),
                 disk_usage: DiskUsage::Idle,
                 disk_usage_gen: 0,
+                disk_usage_in_flight: false,
+                last_disk_usage_at: None,
             },
             updates: UpdateState {
                 launch_at_login: host.launch_at_login(),
@@ -349,7 +353,7 @@ impl AppState {
         this.update_menu_labels();
         this.update_menu();
         this.load_account(cx);
-        if this.auth.signed_in && this.sync.folder_enabled == Some(true) {
+        if crate::is_window_open() && this.auth.signed_in && this.sync.folder_enabled == Some(true) {
             this.refresh_disk_usage(cx);
         }
         polling::spawn_initial_loops(&mut this, cx);

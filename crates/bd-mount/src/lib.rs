@@ -155,6 +155,7 @@ pub fn set_folder_place(
     }
     bd_model::private_fs::write_private_atomic(&data_dir.join(FOLDER_PLACE_FILE), place.to_string_lossy().as_bytes())
         .map_err(|_| NameError::Invalid)?;
+    clear_reconciled_anchor(data_dir);
     // Remove the former folder only AFTER validating and persisting the new place (and only if empty).
     if wanted != former {
         let _ = std::fs::remove_dir(&former);
@@ -214,6 +215,7 @@ pub fn rename_folder(
     }
     bd_model::private_fs::write_private_atomic(&data_dir.join(FOLDER_NAME_FILE), name.as_bytes())
         .map_err(|_| NameError::Invalid)?;
+    clear_reconciled_anchor(data_dir);
     // Remove the former empty folder only AFTER validation and write succeed.
     if wanted != former {
         let _ = std::fs::remove_dir(&former);
@@ -270,6 +272,7 @@ pub fn adopt_existing_folder(
         .map_err(|_| NameError::Invalid)?;
     bd_model::private_fs::write_private_atomic(&data_dir.join(FOLDER_NAME_FILE), raw_name.as_bytes())
         .map_err(|_| NameError::Invalid)?;
+    clear_reconciled_anchor(data_dir);
     Ok(parent.join(raw_name))
 }
 
@@ -279,7 +282,86 @@ pub fn adopt_existing_folder(
 pub fn reset_folder_location(data_dir: &std::path::Path, home: &std::path::Path) -> std::path::PathBuf {
     let _ = std::fs::remove_file(data_dir.join(FOLDER_PLACE_FILE));
     let _ = std::fs::remove_file(data_dir.join(FOLDER_NAME_FILE));
+    clear_reconciled_anchor(data_dir);
     folder_path(data_dir, home)
+}
+
+const RECONCILED_ANCHOR_FILE: &str = "reconciled-anchor.json";
+
+#[cfg(any(windows, all(test, target_os = "linux")))]
+fn normalized_folder_key(folder: &std::path::Path) -> String {
+    let raw = folder.to_string_lossy();
+    if cfg!(windows) {
+        raw.to_lowercase()
+    } else {
+        raw.into_owned()
+    }
+}
+
+#[cfg(any(windows, all(test, target_os = "linux")))]
+fn canonical_hidden_folders(hidden_folders: &[String]) -> Vec<String> {
+    let mut out = hidden_folders.to_vec();
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+/// Removes any persisted Cloud Files reconcile watermark for this account so
+/// the next engine startup performs a full reconcile.
+pub(crate) fn clear_reconciled_anchor(data_dir: &std::path::Path) {
+    let _ = std::fs::remove_file(data_dir.join(RECONCILED_ANCHOR_FILE));
+}
+
+/// Loads the last cleanly reconciled database `change_seq` when `drive_id`,
+/// `folder`, and `hidden_folders` still match the mounted root.
+#[cfg(any(windows, all(test, target_os = "linux")))]
+pub(crate) fn load_reconciled_anchor(
+    data_dir: &std::path::Path,
+    drive_id: i64,
+    folder: &std::path::Path,
+    hidden_folders: &[String],
+) -> Option<i64> {
+    let bytes = std::fs::read(data_dir.join(RECONCILED_ANCHOR_FILE)).ok()?;
+    let val: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    let saved_drive_id = val.get("drive_id")?.as_i64()?;
+    let saved_anchor = val.get("anchor")?.as_i64()?;
+    let saved_folder = val.get("folder")?.as_str()?;
+    let saved_hidden: Vec<String> = val
+        .get("hidden_folders")
+        .and_then(|v| v.as_array())
+        .map(|arr| arr.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect())
+        .unwrap_or_default();
+    if saved_drive_id != drive_id
+        || saved_anchor <= 0
+        || saved_folder != normalized_folder_key(folder)
+        || saved_hidden != canonical_hidden_folders(hidden_folders)
+    {
+        return None;
+    }
+    Some(saved_anchor)
+}
+
+/// Persists the latest cleanly reconciled database `change_seq` for `drive_id`.
+#[cfg(any(windows, all(test, target_os = "linux")))]
+pub(crate) fn save_reconciled_anchor(
+    data_dir: &std::path::Path,
+    drive_id: i64,
+    anchor: i64,
+    folder: &std::path::Path,
+    hidden_folders: &[String],
+) {
+    if anchor <= 0 {
+        return;
+    }
+    let payload = serde_json::json!({
+        "drive_id": drive_id,
+        "anchor": anchor,
+        "folder": normalized_folder_key(folder),
+        "hidden_folders": canonical_hidden_folders(hidden_folders),
+    });
+    if let Ok(bytes) = serde_json::to_vec(&payload) {
+        let _ = bd_model::private_fs::write_private_atomic(&data_dir.join(RECONCILED_ANCHOR_FILE), &bytes);
+    }
 }
 
 /// Persists relative paths whose Windows `PinState::Pinned` should be restored
@@ -291,6 +373,7 @@ pub fn save_pending_pins(data_dir: &std::path::Path, pins: &[std::path::PathBuf]
         let _ = std::fs::remove_file(&path);
         return;
     }
+    clear_reconciled_anchor(data_dir);
     if let Ok(bytes) = serde_json::to_vec(pins) {
         let _ = std::fs::write(&path, bytes);
     }
@@ -417,5 +500,32 @@ mod tests {
         save_pending_pins(dir.path(), &[]);
         assert!(!dir.path().join("pending-pins.json").exists());
         assert!(load_pending_pins(dir.path()).is_empty());
+    }
+
+    #[cfg(any(windows, target_os = "linux"))]
+    #[test]
+    fn reconciled_anchor_round_trips_and_invalidates_on_folder_or_hidden_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("SharePoint");
+        let hidden = vec!["b".to_owned(), "a".to_owned()];
+
+        assert_eq!(load_reconciled_anchor(dir.path(), 7, &folder, &hidden), None);
+        save_reconciled_anchor(dir.path(), 7, 42, &folder, &hidden);
+
+        // Matches regardless of hidden-folder ordering.
+        assert_eq!(
+            load_reconciled_anchor(dir.path(), 7, &folder, &["a".to_owned(), "b".to_owned()]),
+            Some(42)
+        );
+        // Rejects mismatched drive ID, folder, or hidden folders.
+        assert_eq!(load_reconciled_anchor(dir.path(), 8, &folder, &hidden), None);
+        assert_eq!(
+            load_reconciled_anchor(dir.path(), 7, &dir.path().join("Other"), &hidden),
+            None
+        );
+        assert_eq!(load_reconciled_anchor(dir.path(), 7, &folder, &["a".to_owned()]), None);
+
+        clear_reconciled_anchor(dir.path());
+        assert_eq!(load_reconciled_anchor(dir.path(), 7, &folder, &hidden), None);
     }
 }

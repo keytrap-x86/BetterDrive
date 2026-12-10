@@ -206,6 +206,8 @@ impl AppState {
                     bytes: 18_400_000_000,
                 },
                 disk_usage_gen: 0,
+                disk_usage_in_flight: false,
+                last_disk_usage_at: None,
             },
             updates: UpdateState {
                 launch_at_login: false,
