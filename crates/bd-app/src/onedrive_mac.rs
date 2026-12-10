@@ -30,6 +30,8 @@ pub struct ScannedOneDriveFolder {
     pub office_locks: usize,
     #[serde(default)]
     pub materialized_files: Vec<String>,
+    #[serde(default)]
+    pub shared_library: bool,
 }
 
 /// JSON payload returned by `bd_host_onedrive_inventory()`.
@@ -62,6 +64,16 @@ pub fn parse_inventory_json(raw: &str) -> CloudStorageInventory {
     serde_json::from_str(raw).unwrap_or_default()
 }
 
+/// Strips the leading `OneDrive-SharedLibraries-` prefix (case-insensitive) when present.
+fn strip_shared_libraries_prefix(name: &str) -> &str {
+    const PREFIX: &str = "OneDrive-SharedLibraries-";
+    if name.len() >= PREFIX.len() && name[..PREFIX.len()].eq_ignore_ascii_case(PREFIX) {
+        &name[PREFIX.len()..]
+    } else {
+        name
+    }
+}
+
 /// Converts a scanned Swift [`CloudStorageInventory`] into `DetectedDrive` entries
 /// and sorted folder paths for [`crate::host::OneDriveFound`].
 pub fn build_detected_drives(inventory: &CloudStorageInventory) -> (Vec<DetectedDrive>, Vec<PathBuf>) {
@@ -69,8 +81,20 @@ pub fn build_detected_drives(inventory: &CloudStorageInventory) -> (Vec<Detected
     let mut folders = Vec::new();
 
     for scanned in &inventory.drives {
-        let Some(kind) = classify_onedrive_folder(&scanned.name) else {
-            continue;
+        let kind = if scanned.shared_library {
+            DetectedDriveKind::SharePointLibrary
+        } else {
+            let Some(k) = classify_onedrive_folder(&scanned.name) else {
+                continue;
+            };
+            k
+        };
+        let (site_title, library_title) = if kind == DetectedDriveKind::SharePointLibrary {
+            let raw_title = strip_shared_libraries_prefix(&scanned.name);
+            let (site, lib) = crate::sharepoint_discovery::parse_site_and_library_title(raw_title);
+            ((!site.is_empty()).then_some(site), lib)
+        } else {
+            (None, None)
         };
         let path = PathBuf::from(&scanned.path);
         let mut warnings = vec![rust_i18n::t!("wizard.warn_macos_isolated").into_owned()];
@@ -84,6 +108,8 @@ pub fn build_detected_drives(inventory: &CloudStorageInventory) -> (Vec<Detected
         drives.push(DetectedDrive {
             kind: Some(kind),
             label: scanned.name.clone(),
+            site_title,
+            library_title,
             folder: path,
             hydrated_files: scanned.hydrated_files,
             hydrated_bytes: scanned.hydrated_bytes,
@@ -334,6 +360,60 @@ mod tests {
         assert!(!drives[0].can_take_over_in_place);
         assert_eq!(drives[1].label, "OneDrive-SharedLibraries-Contoso");
         assert_eq!(drives[1].kind, Some(DetectedDriveKind::SharePointLibrary));
+        assert_eq!(drives[1].site_title.as_deref(), Some("Contoso"));
+        assert_eq!(drives[1].library_title, None);
+    }
+
+    #[test]
+    fn parses_expanded_macos_shared_library_titles() {
+        let raw = r#"{
+            "granted": true,
+            "drives": [
+                {
+                    "name": "Engineering - Documents",
+                    "path": "/Users/alice/Library/CloudStorage/OneDrive-SharedLibraries-Contoso/Engineering - Documents",
+                    "hydrated_files": 3,
+                    "hydrated_bytes": 1024,
+                    "dehydrated_files": 4,
+                    "shared_library": true
+                },
+                {
+                    "name": "Marketing",
+                    "path": "/Users/alice/Library/CloudStorage/OneDrive-SharedLibraries-Contoso/Marketing",
+                    "hydrated_files": 1,
+                    "hydrated_bytes": 512,
+                    "dehydrated_files": 0,
+                    "shared_library": true
+                },
+                {
+                    "name": "OneDrive-SharedLibraries-EmptyOrg",
+                    "path": "/Users/alice/Library/CloudStorage/OneDrive-SharedLibraries-EmptyOrg",
+                    "hydrated_files": 0,
+                    "hydrated_bytes": 0,
+                    "dehydrated_files": 0,
+                    "shared_library": true
+                }
+            ]
+        }"#;
+        let inv = parse_inventory_json(raw);
+        let (drives, folders) = build_detected_drives(&inv);
+        assert_eq!(drives.len(), 3);
+        assert_eq!(folders.len(), 3);
+
+        assert_eq!(drives[0].label, "Engineering - Documents");
+        assert_eq!(drives[0].kind, Some(DetectedDriveKind::SharePointLibrary));
+        assert_eq!(drives[0].site_title.as_deref(), Some("Engineering"));
+        assert_eq!(drives[0].library_title.as_deref(), Some("Documents"));
+
+        assert_eq!(drives[1].label, "Marketing");
+        assert_eq!(drives[1].kind, Some(DetectedDriveKind::SharePointLibrary));
+        assert_eq!(drives[1].site_title.as_deref(), Some("Marketing"));
+        assert_eq!(drives[1].library_title, None);
+
+        assert_eq!(drives[2].label, "OneDrive-SharedLibraries-EmptyOrg");
+        assert_eq!(drives[2].kind, Some(DetectedDriveKind::SharePointLibrary));
+        assert_eq!(drives[2].site_title.as_deref(), Some("EmptyOrg"));
+        assert_eq!(drives[2].library_title, None);
     }
 
     #[test]

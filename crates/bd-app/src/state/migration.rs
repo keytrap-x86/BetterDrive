@@ -11,8 +11,7 @@ use crate::host::MigrationReport;
 
 use super::engine::{call, engine};
 use super::migration_match::{
-    apply_selective_sync_exclusions, apply_setup_folder, drive_matches_account, match_takeover_drive,
-    HostTakeoverSnapshot, SetupOutcome,
+    apply_selective_sync_exclusions, apply_setup_folder, match_takeover_drive, HostTakeoverSnapshot, SetupOutcome,
 };
 use super::types::{format_profile_folders, group_thousands, human_size, profile_folder_label};
 use super::{now, place_of, Account, AppState, SetupChoices, Status};
@@ -235,23 +234,25 @@ impl AppState {
             return None;
         }
         let found = self.migration.onedrive.as_ref()?;
-        if let Some(idx) = self.migration.setup.selected_drive {
-            if let Some(drive) = found.drives.get(idx).filter(|d| d.can_take_over_in_place) {
-                if self
-                    .auth
-                    .account
-                    .as_ref()
-                    .is_some_and(|acc| drive_matches_account(drive, acc))
-                {
-                    return Some(drive.clone());
-                }
-            }
-        }
         let library_meta = self
             .auth
             .library
             .then(|| self.host.data_dir().ok().and_then(|d| bd_ffi::library::load(&d)))
             .flatten();
+        if let Some(idx) = self.migration.setup.selected_drive {
+            if let Some(drive) = found.drives.get(idx).filter(|d| d.can_take_over_in_place) {
+                if match_takeover_drive(
+                    std::slice::from_ref(drive),
+                    self.auth.account.as_ref(),
+                    self.auth.library,
+                    library_meta.as_ref(),
+                )
+                .is_some()
+                {
+                    return Some(drive.clone());
+                }
+            }
+        }
         match_takeover_drive(
             &found.drives,
             self.auth.account.as_ref(),
@@ -502,16 +503,25 @@ impl AppState {
                         effective_personal,
                     );
                 }
+                let library_meta = is_library
+                    .then(|| host.data_dir().ok().and_then(|d| bd_ffi::library::load(&d)))
+                    .flatten();
                 let takeover_verified = takeover_drive.as_ref().is_some_and(|drive| {
-                    loaded_account
-                        .as_ref()
-                        .is_some_and(|acc| drive_matches_account(drive, acc))
+                    match_takeover_drive(
+                        std::slice::from_ref(drive),
+                        loaded_account.as_ref(),
+                        is_library,
+                        library_meta.as_ref(),
+                    )
+                    .is_some()
                 });
                 let mut takeover_notice = match apply_setup_folder(
                     host.as_ref(),
                     choices.folder,
                     takeover_drive.as_ref(),
                     loaded_account.as_ref(),
+                    is_library,
+                    library_meta.as_ref(),
                 ) {
                     Ok(notice) => notice,
                     Err(error) if takeover_verified => {

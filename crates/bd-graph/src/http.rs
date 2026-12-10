@@ -1042,6 +1042,24 @@ impl GraphClient {
         }
     }
 
+    /// Direct lookup of a SharePoint library drive by its Microsoft Graph drive ID
+    /// (e.g. from Linux `onedrive` config `drive_id` or `items.sqlite3`).
+    pub async fn library_drive_by_id(&self, drive_id: &str) -> Result<ResolvedLibraryDrive> {
+        let id = drive_id.trim();
+        if id.is_empty() {
+            return Err(GraphError::NotFound);
+        }
+        let body = self
+            .get(&format!(
+                "{}/drives/{}?$select=id,name,webUrl,driveType,sharePointIds",
+                self.base,
+                encode(id)
+            ))
+            .await?;
+        let v: serde_json::Value = serde_json::from_slice(&body)?;
+        resolved_library_drive_from_json(&v, "").ok_or(GraphError::NotFound)
+    }
+
     /// Fallback lookup when local registry / `.ini` files lack SharePoint GUIDs:
     /// resolves the site from its SharePoint URL via `/sites/{host}:/{path}` and
     /// selects the matching document library drive.
@@ -2278,6 +2296,26 @@ fn format_library_title(site_title: &str, drive_name: &str) -> String {
     }
 }
 
+fn resolved_library_drive_from_json(d: &serde_json::Value, site_title: &str) -> Option<ResolvedLibraryDrive> {
+    let drive_id = d["id"].as_str().filter(|id| !id.is_empty())?.to_owned();
+    let name = d["name"].as_str().unwrap_or_default();
+    let web_url = d["webUrl"]
+        .as_str()
+        .unwrap_or_default()
+        .trim_end_matches('/')
+        .to_owned();
+    let list_id = d["sharePointIds"]["listId"]
+        .as_str()
+        .map(|s| s.trim_matches(|c| c == '{' || c == '}').to_lowercase())
+        .filter(|s| !s.is_empty());
+    Some(ResolvedLibraryDrive {
+        drive_id,
+        list_id,
+        title: format_library_title(site_title, name),
+        web_url,
+    })
+}
+
 fn select_library_drive(
     drives_json: &serde_json::Value,
     target_url: Option<&str>,
@@ -2297,25 +2335,7 @@ fn select_library_drive(
             .decode_utf8_lossy()
             .to_lowercase()
     };
-    let to_resolved = |d: &serde_json::Value| -> Option<ResolvedLibraryDrive> {
-        let drive_id = d["id"].as_str()?.to_owned();
-        let name = d["name"].as_str().unwrap_or_default();
-        let web_url = d["webUrl"]
-            .as_str()
-            .unwrap_or_default()
-            .trim_end_matches('/')
-            .to_owned();
-        let list_id = d["sharePointIds"]["listId"]
-            .as_str()
-            .map(|s| s.trim_matches(|c| c == '{' || c == '}').to_lowercase())
-            .filter(|s| !s.is_empty());
-        Some(ResolvedLibraryDrive {
-            drive_id,
-            list_id,
-            title: format_library_title(site_title, name),
-            web_url,
-        })
-    };
+    let to_resolved = |d: &serde_json::Value| resolved_library_drive_from_json(d, site_title);
 
     // 1. Exact or prefix URL match.
     if let Some(target) = target_url.map(normalize_url).filter(|u| !u.is_empty()) {
@@ -2649,6 +2669,54 @@ mod tests {
         let by_hint = select_library_drive(&drives, None, "Engineering", Some("Shared Documents")).unwrap();
         assert_eq!(by_hint.drive_id, "b!drive-docs");
         assert_eq!(by_hint.list_id.as_deref(), Some("11111111-2222-3333-4444-555555555555"));
+    }
+
+    #[tokio::test]
+    async fn library_drive_by_id_resolves_drive_and_handles_not_found() {
+        use wiremock::matchers::{method, path, query_param};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path(format!("/drives/{}", encode("b!drive-123"))))
+            .and(query_param("$select", "id,name,webUrl,driveType,sharePointIds"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": "b!drive-123",
+                "name": "Engineering Documents",
+                "driveType": "documentLibrary",
+                "webUrl": "https://contoso.sharepoint.com/sites/Eng/Shared%20Documents/",
+                "sharePointIds": {
+                    "listId": "{11111111-2222-3333-4444-555555555555}"
+                }
+            })))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path(format!("/drives/{}", encode("b!missing"))))
+            .respond_with(ResponseTemplate::new(404))
+            .mount(&server)
+            .await;
+
+        let client = GraphClient::with_base(Arc::new(bd_auth::StaticToken("tok".into())), &server.uri()).unwrap();
+
+        let resolved = client.library_drive_by_id(" b!drive-123 ").await.unwrap();
+        assert_eq!(resolved.drive_id, "b!drive-123");
+        assert_eq!(
+            resolved.list_id.as_deref(),
+            Some("11111111-2222-3333-4444-555555555555")
+        );
+        assert_eq!(resolved.title, "Engineering Documents");
+        assert_eq!(
+            resolved.web_url,
+            "https://contoso.sharepoint.com/sites/Eng/Shared%20Documents"
+        );
+
+        let err = client.library_drive_by_id("b!missing").await.unwrap_err();
+        assert!(matches!(err, GraphError::NotFound), "got {err:?}");
+
+        let empty_err = client.library_drive_by_id("   ").await.unwrap_err();
+        assert!(matches!(empty_err, GraphError::NotFound), "got {empty_err:?}");
     }
 
     #[test]

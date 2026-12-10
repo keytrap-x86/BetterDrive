@@ -273,14 +273,37 @@ pub(crate) fn match_takeover_drive(
 ) -> Option<DetectedDrive> {
     if is_library {
         let lib = library_meta?;
+        let target_drive_id = lib.drive_id.trim();
         let candidates: Vec<&DetectedDrive> = drives
             .iter()
             .filter(|d| d.can_take_over_in_place && d.kind == Some(DetectedDriveKind::SharePointLibrary))
+            .filter(|d| {
+                // Reject candidates whose non-empty drive_id conflicts with the library's drive_id.
+                match (
+                    (!target_drive_id.is_empty()).then_some(target_drive_id),
+                    d.drive_id.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+                ) {
+                    (Some(a), Some(b)) => a == b,
+                    _ => true,
+                }
+            })
             .collect();
         if candidates.is_empty() {
             return None;
         }
-        // 1. Match by SharePoint ListId GUID.
+        // 1. Match by Graph drive_id (e.g. Linux onedrive config / items.sqlite3).
+        if !target_drive_id.is_empty() {
+            if let Some(exact) = candidates.iter().find(|d| {
+                d.drive_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .is_some_and(|id| id == target_drive_id)
+            }) {
+                return Some((*exact).clone());
+            }
+        }
+        // 2. Match by SharePoint ListId GUID.
         if !lib.list_id.is_empty() {
             if let Some(exact) = candidates.iter().find(|d| {
                 d.list_id
@@ -290,7 +313,7 @@ pub(crate) fn match_takeover_drive(
                 return Some((*exact).clone());
             }
         }
-        // 2. Match by normalized webUrl.
+        // 3. Match by normalized webUrl.
         if !lib.web_url.is_empty() {
             let target = lib.web_url.trim_end_matches('/').to_lowercase();
             if let Some(exact) = candidates.iter().find(|d| {
@@ -304,7 +327,7 @@ pub(crate) fn match_takeover_drive(
                 return Some((*exact).clone());
             }
         }
-        // 3. Match by title + owning email.
+        // 4. Match by title + owning email.
         if !lib.title.is_empty() {
             if let Some(exact) = candidates.iter().find(|d| {
                 d.label.eq_ignore_ascii_case(&lib.title)
@@ -340,15 +363,19 @@ pub(crate) fn select_matching_takeover_drive(
 }
 
 /// Executes the folder setup step of `finish_setup`, re-verifying the takeover candidate
-/// against freshly loaded Graph `account` metadata before calling `host.take_over_onedrive_folder`.
+/// against freshly loaded Graph `account` or SharePoint `library_meta` before calling
+/// `host.take_over_onedrive_folder`.
 pub(super) fn apply_setup_folder(
     host: &dyn Host,
     enable_folder: bool,
     takeover_candidate: Option<&DetectedDrive>,
     loaded_account: Option<&Account>,
+    is_library: bool,
+    library_meta: Option<&bd_ffi::library::Library>,
 ) -> Result<Option<String>, String> {
-    let verified_drive =
-        takeover_candidate.filter(|drive| loaded_account.is_some_and(|acc| drive_matches_account(drive, acc)));
+    let verified_drive = takeover_candidate.filter(|drive| {
+        match_takeover_drive(std::slice::from_ref(drive), loaded_account, is_library, library_meta).is_some()
+    });
     if let Some(drive) = verified_drive {
         // In-place takeover is explicit: if it fails, surface the error directly
         // instead of silently creating a duplicate side-by-side folder.

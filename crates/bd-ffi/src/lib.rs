@@ -567,6 +567,8 @@ enum Request {
     #[serde(rename = "resolve_library")]
     ResolveLibrary {
         #[serde(default)]
+        drive_id: Option<String>,
+        #[serde(default)]
         host: Option<String>,
         #[serde(default)]
         site_id: Option<String>,
@@ -1149,6 +1151,7 @@ impl Bridge {
                 }));
             }
             Request::ResolveLibrary {
+                drive_id,
                 host,
                 site_id,
                 web_id,
@@ -1165,6 +1168,7 @@ impl Bridge {
                     return Err(Failure::new("network", e));
                 }
                 let clean = |opt: Option<String>| opt.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
+                let drive_id_input = clean(drive_id);
                 let host = clean(host).or_else(|| {
                     web_url
                         .as_deref()
@@ -1178,7 +1182,6 @@ impl Bridge {
                 let site_title = clean(site_title);
                 let library_title = clean(library_title);
 
-                // 1. Direct GUID lookup when SiteId, WebId, ListId, and Host are available.
                 let mut resolved_drive: Option<String> = None;
                 let mut resolved_list_id: Option<String> = list_id.clone();
                 let mut resolved_url: Option<String> = web_url.clone();
@@ -1188,14 +1191,36 @@ impl Bridge {
                     (None, Some(l)) => Some(l.clone()),
                     (None, None) => None,
                 };
-                if let (Some(h), Some(s), Some(w), Some(l)) = (&host, &site_id, &web_id, &list_id) {
-                    match self.runtime.block_on(graph.library_drive(h, s, w, l)) {
-                        Ok(id) => resolved_drive = Some(id),
+                // 1. Direct drive_id lookup (e.g. Linux onedrive config / items.sqlite3).
+                if let Some(id) = drive_id_input.as_deref() {
+                    match self.runtime.block_on(graph.library_drive_by_id(id)) {
+                        Ok(res) => {
+                            resolved_drive = Some(res.drive_id);
+                            if resolved_list_id.is_none() {
+                                resolved_list_id = res.list_id;
+                            }
+                            if !res.web_url.is_empty() {
+                                resolved_url = Some(res.web_url);
+                            }
+                            if resolved_title.is_none() && !res.title.is_empty() {
+                                resolved_title = Some(res.title);
+                            }
+                        }
                         Err(bd_graph::GraphError::NotFound) => {}
                         Err(e) => return Err(self.graph_failure(e)),
                     }
                 }
-                // 2. Fallback: Graph site-by-URL lookup.
+                // 2. Direct GUID lookup when SiteId, WebId, ListId, and Host are available.
+                if resolved_drive.is_none() {
+                    if let (Some(h), Some(s), Some(w), Some(l)) = (&host, &site_id, &web_id, &list_id) {
+                        match self.runtime.block_on(graph.library_drive(h, s, w, l)) {
+                            Ok(id) => resolved_drive = Some(id),
+                            Err(bd_graph::GraphError::NotFound) => {}
+                            Err(e) => return Err(self.graph_failure(e)),
+                        }
+                    }
+                }
+                // 3. Fallback: Graph site-by-URL lookup.
                 if resolved_drive.is_none() {
                     if let Some(url_str) = web_url.as_deref() {
                         match self

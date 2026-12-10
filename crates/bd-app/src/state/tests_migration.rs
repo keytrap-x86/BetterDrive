@@ -353,7 +353,7 @@ fn finish_setup_never_calls_take_over_without_verified_identity_match() {
 
     // 1. Account metadata failed to load (None) -> never calls take_over_onedrive_folder.
     let host_none = RecordingHost::new();
-    let notice = apply_setup_folder(&host_none, true, Some(&candidate), None).unwrap();
+    let notice = apply_setup_folder(&host_none, true, Some(&candidate), None, false, None).unwrap();
     assert!(notice.is_none());
     assert!(!host_none.takeover_called.load(Ordering::SeqCst));
     assert!(host_none.set_folder_called.load(Ordering::SeqCst));
@@ -366,7 +366,7 @@ fn finish_setup_never_calls_take_over_without_verified_identity_match() {
         ..Account::default()
     };
     let host_wrong = RecordingHost::new();
-    let notice = apply_setup_folder(&host_wrong, true, Some(&candidate), Some(&wrong_account)).unwrap();
+    let notice = apply_setup_folder(&host_wrong, true, Some(&candidate), Some(&wrong_account), false, None).unwrap();
     assert!(notice.is_none());
     assert!(!host_wrong.takeover_called.load(Ordering::SeqCst));
     assert!(host_wrong.set_folder_called.load(Ordering::SeqCst));
@@ -379,7 +379,85 @@ fn finish_setup_never_calls_take_over_without_verified_identity_match() {
         ..Account::default()
     };
     let host_ok = RecordingHost::new();
-    let notice = apply_setup_folder(&host_ok, true, Some(&candidate), Some(&matching_account)).unwrap();
+    let notice = apply_setup_folder(&host_ok, true, Some(&candidate), Some(&matching_account), false, None).unwrap();
+    assert!(notice.is_some());
+    assert!(host_ok.takeover_called.load(Ordering::SeqCst));
+    assert!(!host_ok.set_folder_called.load(Ordering::SeqCst));
+}
+
+#[test]
+fn apply_setup_folder_verifies_sharepoint_library_takeover_and_fails_closed() {
+    let candidate = DetectedDrive {
+        kind: Some(DetectedDriveKind::SharePointLibrary),
+        label: "Engineering - Documents".into(),
+        drive_id: Some("b!sp-drive-42".into()),
+        folder: PathBuf::from("/tmp/Engineering - Documents"),
+        can_take_over_in_place: true,
+        ..DetectedDrive::default()
+    };
+    let business_account = Account {
+        email: "alice@contoso.com".into(),
+        personal: false,
+        ..Account::default()
+    };
+
+    // 1. is_library = true, library_meta = None -> fails closed, falls back to set_folder.
+    let host_no_meta = RecordingHost::new();
+    let notice = apply_setup_folder(
+        &host_no_meta,
+        true,
+        Some(&candidate),
+        Some(&business_account),
+        true,
+        None,
+    )
+    .unwrap();
+    assert!(notice.is_none());
+    assert!(!host_no_meta.takeover_called.load(Ordering::SeqCst));
+    assert!(host_no_meta.set_folder_called.load(Ordering::SeqCst));
+
+    // 2. is_library = true, conflicting drive_id -> fails closed, falls back to set_folder.
+    let wrong_lib = bd_ffi::library::Library {
+        drive_id: "b!sp-drive-other".into(),
+        list_id: "22222222-3333-4444-5555-666666666666".into(),
+        title: "Engineering - Documents".into(),
+        web_url: String::new(),
+        email: "alice@contoso.com".into(),
+        account_profile: Some(2),
+    };
+    let host_wrong = RecordingHost::new();
+    let notice = apply_setup_folder(
+        &host_wrong,
+        true,
+        Some(&candidate),
+        Some(&business_account),
+        true,
+        Some(&wrong_lib),
+    )
+    .unwrap();
+    assert!(notice.is_none());
+    assert!(!host_wrong.takeover_called.load(Ordering::SeqCst));
+    assert!(host_wrong.set_folder_called.load(Ordering::SeqCst));
+
+    // 3. is_library = true, matching drive_id -> runs in-place takeover and skips set_folder.
+    let matching_lib = bd_ffi::library::Library {
+        drive_id: "b!sp-drive-42".into(),
+        list_id: "11111111-2222-3333-4444-555555555555".into(),
+        title: "Different Local Label".into(),
+        web_url: String::new(),
+        email: "alice@contoso.com".into(),
+        account_profile: Some(2),
+    };
+    let host_ok = RecordingHost::new();
+    let notice = apply_setup_folder(
+        &host_ok,
+        true,
+        Some(&candidate),
+        Some(&business_account),
+        true,
+        Some(&matching_lib),
+    )
+    .unwrap();
     assert!(notice.is_some());
     assert!(host_ok.takeover_called.load(Ordering::SeqCst));
     assert!(!host_ok.set_folder_called.load(Ordering::SeqCst));
@@ -455,6 +533,37 @@ fn match_takeover_drive_supports_personal_business_and_sharepoint() {
     };
     let matched_sp = match_takeover_drive(&drives, Some(&business), true, Some(&sp_lib)).unwrap();
     assert_eq!(matched_sp.label, "Engineering - Documents");
+
+    // SharePoint library with only drive_id (Linux onedrive config) matches by drive_id.
+    let linux_sp_drives = vec![DetectedDrive {
+        kind: Some(DetectedDriveKind::SharePointLibrary),
+        label: "OneDrive_Team".into(),
+        drive_id: Some("b!linux-sp-drive".into()),
+        folder: PathBuf::from("/home/alice/OneDrive_Team"),
+        can_take_over_in_place: true,
+        ..DetectedDrive::default()
+    }];
+    let linux_sp_lib = bd_ffi::library::Library {
+        drive_id: "b!linux-sp-drive".into(),
+        list_id: "33333333-4444-5555-6666-777777777777".into(),
+        title: "Team - Documents".into(),
+        web_url: "https://contoso.sharepoint.com/sites/Team/Shared Documents".into(),
+        email: "alice@contoso.com".into(),
+        account_profile: Some(2),
+    };
+    let matched_linux_sp = match_takeover_drive(&linux_sp_drives, Some(&business), true, Some(&linux_sp_lib)).unwrap();
+    assert_eq!(matched_linux_sp.label, "OneDrive_Team");
+
+    // Conflicting drive_id rejects candidate even if title would otherwise match.
+    let conflicting_lib = bd_ffi::library::Library {
+        drive_id: "b!different-drive".into(),
+        list_id: String::new(),
+        title: "OneDrive_Team".into(),
+        web_url: String::new(),
+        email: "alice@contoso.com".into(),
+        account_profile: Some(2),
+    };
+    assert!(match_takeover_drive(&linux_sp_drives, Some(&business), true, Some(&conflicting_lib)).is_none());
 }
 
 #[test]

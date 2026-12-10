@@ -1238,6 +1238,9 @@ impl Accounts {
                                 );
                             };
                             let mut params = serde_json::json!({});
+                            if let Some(ref d) = drive.drive_id {
+                                params["drive_id"] = serde_json::json!(d);
+                            }
                             if let Some(ref u) = drive.web_url {
                                 params["web_url"] = serde_json::json!(u);
                             }
