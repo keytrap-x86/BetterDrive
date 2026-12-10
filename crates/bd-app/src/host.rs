@@ -175,7 +175,7 @@ pub struct TakeoverSummary {
     pub folder: PathBuf,
     pub hydrated_kept_files: u64,
     pub hydrated_kept_bytes: u64,
-    pub pins_restored: usize,
+    pub pins_queued: usize,
     pub stubs_replaced: u64,
     pub unsynced_copied: u64,
 }

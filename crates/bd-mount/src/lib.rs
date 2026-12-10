@@ -284,7 +284,7 @@ pub fn reset_folder_location(data_dir: &std::path::Path, home: &std::path::Path)
 
 /// Persists relative paths whose Windows `PinState::Pinned` should be restored
 /// immediately after the first Cloud Files `reconcile()` creates placeholders.
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 pub fn save_pending_pins(data_dir: &std::path::Path, pins: &[std::path::PathBuf]) {
     let path = data_dir.join("pending-pins.json");
     if pins.is_empty() {
@@ -296,14 +296,14 @@ pub fn save_pending_pins(data_dir: &std::path::Path, pins: &[std::path::PathBuf]
     }
 }
 
-/// Loads and clears any pending post-takeover pin paths for this account.
-#[cfg(windows)]
-pub(crate) fn take_pending_pins(data_dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+/// Loads any pending post-takeover pin paths for this account without deleting
+/// `pending-pins.json`, so unapplied paths can be retried on later refreshes.
+#[cfg(any(windows, test))]
+pub(crate) fn load_pending_pins(data_dir: &std::path::Path) -> Vec<std::path::PathBuf> {
     let path = data_dir.join("pending-pins.json");
     let Ok(bytes) = std::fs::read(&path) else {
         return Vec::new();
     };
-    let _ = std::fs::remove_file(&path);
     serde_json::from_slice(&bytes).unwrap_or_default()
 }
 
@@ -389,5 +389,32 @@ mod tests {
         // Another BetterDrive account must not overlap the adopted root.
         let second = bd_ffi::profiles::add(&data).unwrap();
         assert_eq!(adopt_existing_folder(&second, &home, &od), Err(NameError::Taken));
+    }
+
+    #[test]
+    fn pending_pins_persist_across_loads_and_clear_when_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(load_pending_pins(dir.path()).is_empty());
+
+        let initial = vec![
+            std::path::PathBuf::from("Docs/report.docx"),
+            std::path::PathBuf::from("Archive/nested/spec.pdf"),
+        ];
+        save_pending_pins(dir.path(), &initial);
+
+        // Non-destructive load keeps pending-pins.json on disk for retries.
+        assert_eq!(load_pending_pins(dir.path()), initial);
+        assert_eq!(load_pending_pins(dir.path()), initial);
+        assert!(dir.path().join("pending-pins.json").is_file());
+
+        // Saving only remaining paths shrinks the queue.
+        let remaining = vec![std::path::PathBuf::from("Archive/nested/spec.pdf")];
+        save_pending_pins(dir.path(), &remaining);
+        assert_eq!(load_pending_pins(dir.path()), remaining);
+
+        // Saving an empty slice removes pending-pins.json cleanly.
+        save_pending_pins(dir.path(), &[]);
+        assert!(!dir.path().join("pending-pins.json").exists());
+        assert!(load_pending_pins(dir.path()).is_empty());
     }
 }

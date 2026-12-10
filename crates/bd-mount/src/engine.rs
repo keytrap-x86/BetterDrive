@@ -1630,6 +1630,8 @@ async fn serve(
     let mut last_reconciled_anchor: Option<i64> = None;
     #[cfg(windows)]
     let mut retry_skipped_at: Option<u32> = None;
+    #[cfg(windows)]
+    let mut remote_synced = false;
     let mut ticks = tokio::time::interval(TICK);
     ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut tick = 0u32;
@@ -1728,6 +1730,10 @@ async fn serve(
             ticks_since_poll = 0;
             match observe_remote(&mut delta, &mut updates, drive_id, |_| {}).await {
                 Ok(scan) => {
+                    #[cfg(windows)]
+                    {
+                        remote_synced = true;
+                    }
                     if scan.upserted + scan.deleted > 0 {
                         drive.clear_downloading();
                         refresh = true;
@@ -1793,6 +1799,7 @@ async fn serve(
             force_refresh = false;
             retry_skipped_at = None;
             // The refresh walks the folder: keep it off the async threads.
+            let is_full_refresh = matches!(plan, RefreshPlan::Full);
             let m = remote_mounted.clone();
             let (refresh_result, reconciled_anchor) = match plan {
                 RefreshPlan::Incremental { targets, anchor } => (
@@ -1815,19 +1822,31 @@ async fn serve(
             }
             match refresh_result {
                 Ok(done) => {
-                    let pending_pins = crate::take_pending_pins(&remote_data_dir);
+                    let pending_pins = crate::load_pending_pins(&remote_data_dir);
                     if !pending_pins.is_empty() {
                         let pin_folder = remote_folder.clone();
-                        let (restored, skipped) = tokio::task::spawn_blocking(move || {
-                            bd_cloudfiles::takeover::restore_pin_states(&pin_folder, &pending_pins)
+                        let pending_for_restore = pending_pins.clone();
+                        let (restored, mut remaining) = tokio::task::spawn_blocking(move || {
+                            bd_cloudfiles::takeover::restore_pin_states(&pin_folder, &pending_for_restore)
                         })
                         .await
-                        .unwrap_or((0, 0));
+                        .unwrap_or_else(|_| (0, pending_pins));
+                        let mut pruned = 0usize;
+                        if !remaining.is_empty()
+                            && is_full_refresh
+                            && (remote_synced || current_anchor.is_some_and(|a| a > 0))
+                        {
+                            let (kept, dropped) = prune_missing_remote_pins(&drive, remaining);
+                            remaining = kept;
+                            pruned = dropped;
+                        }
+                        crate::save_pending_pins(&remote_data_dir, &remaining);
                         bd_activity::log_info(
                             "folder",
                             &remote_label,
                             format!(
-                                "Restored offline pin state on {restored} item(s) after takeover ({skipped} skipped)"
+                                "Restored offline pin state on {restored} item(s) after takeover ({} remaining, {pruned} pruned)",
+                                remaining.len()
                             ),
                         );
                     }
@@ -1908,6 +1927,58 @@ pub fn unregister(data_dir: &Path) -> Result<(), String> {
     let folder = std::fs::read_to_string(&note).map_err(|_| "no folder is served from here".to_string())?;
     bd_fuse::release(Path::new(folder.trim()));
     std::fs::remove_file(note).map_err(|e| e.to_string())
+}
+
+#[cfg(any(windows, test))]
+fn remote_pin_path_exists(drive: &Drive, rel: &Path) -> Result<bool, String> {
+    let mut segments = Vec::new();
+    for component in rel.components() {
+        match component {
+            std::path::Component::Normal(seg) => {
+                let Some(name) = seg.to_str() else {
+                    return Ok(false);
+                };
+                if name.is_empty() {
+                    return Ok(false);
+                }
+                segments.push(name);
+            }
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir | std::path::Component::RootDir | std::path::Component::Prefix(_) => {
+                return Ok(false)
+            }
+        }
+    }
+    if segments.is_empty() {
+        return Ok(false);
+    }
+    let mut current_id = drive.root_id.clone();
+    let last_idx = segments.len() - 1;
+    for (idx, name) in segments.iter().enumerate() {
+        let Some(entry) = drive.child(&current_id, name)? else {
+            return Ok(false);
+        };
+        if idx < last_idx {
+            if !entry.is_folder {
+                return Ok(false);
+            }
+            current_id = entry.id;
+        }
+    }
+    Ok(true)
+}
+
+#[cfg(any(windows, test))]
+fn prune_missing_remote_pins(drive: &Drive, pending: Vec<PathBuf>) -> (Vec<PathBuf>, usize) {
+    let mut kept = Vec::with_capacity(pending.len());
+    let mut pruned = 0usize;
+    for rel in pending {
+        match remote_pin_path_exists(drive, &rel) {
+            Ok(true) | Err(_) => kept.push(rel),
+            Ok(false) => pruned += 1,
+        }
+    }
+    (kept, pruned)
 }
 
 #[cfg(test)]
@@ -2827,5 +2898,35 @@ mod tests {
 
         // Reset global prefs so other tests in the same process are unaffected.
         bd_ffi::prefs::store(dir.path(), bd_ffi::prefs::Prefs::default()).unwrap();
+    }
+
+    #[test]
+    fn prune_missing_remote_pins_keeps_present_and_drops_deleted_paths() {
+        let (_dir, _rt, drive) = test_drive(&[
+            remote_item_pkg("R", None, "root", true, false),
+            remote_item_pkg("D", Some("R"), "Documents", true, false),
+            remote_item_pkg("S", Some("D"), "Sub", true, false),
+            remote_item_pkg("F1", Some("D"), "Report.docx", false, false),
+            remote_item_pkg("F2", Some("S"), "Nested.pdf", false, false),
+        ]);
+
+        let candidates = vec![
+            PathBuf::from("Documents/Report.docx"),
+            PathBuf::from("documents/sub/nested.pdf"),
+            PathBuf::from("Documents/Deleted.docx"),
+            PathBuf::from("MissingFolder/item.txt"),
+            PathBuf::from("Documents/Report.docx/not_a_folder.txt"),
+            PathBuf::from("../escape.txt"),
+        ];
+
+        let (kept, pruned) = prune_missing_remote_pins(&drive, candidates);
+        assert_eq!(
+            kept,
+            vec![
+                PathBuf::from("Documents/Report.docx"),
+                PathBuf::from("documents/sub/nested.pdf"),
+            ]
+        );
+        assert_eq!(pruned, 4);
     }
 }

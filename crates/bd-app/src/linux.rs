@@ -660,7 +660,7 @@ impl Host for LinuxHost {
             hydrated_kept_files: files,
             // Linux FUSE mounts an on-demand cache while keeping the previous copy intact in `.onedrive-backup`.
             hydrated_kept_bytes: 0,
-            pins_restored: 0,
+            pins_queued: 0,
             stubs_replaced: 0,
             unsynced_copied,
         })
