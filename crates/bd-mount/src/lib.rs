@@ -284,7 +284,7 @@ pub fn reset_folder_location(data_dir: &std::path::Path, home: &std::path::Path)
 
 /// Persists relative paths whose Windows `PinState::Pinned` should be restored
 /// immediately after the first Cloud Files `reconcile()` creates placeholders.
-#[cfg(any(windows, test))]
+#[cfg(any(windows, all(test, target_os = "linux")))]
 pub fn save_pending_pins(data_dir: &std::path::Path, pins: &[std::path::PathBuf]) {
     let path = data_dir.join("pending-pins.json");
     if pins.is_empty() {
@@ -298,7 +298,7 @@ pub fn save_pending_pins(data_dir: &std::path::Path, pins: &[std::path::PathBuf]
 
 /// Loads any pending post-takeover pin paths for this account without deleting
 /// `pending-pins.json`, so unapplied paths can be retried on later refreshes.
-#[cfg(any(windows, test))]
+#[cfg(any(windows, all(test, target_os = "linux")))]
 pub(crate) fn load_pending_pins(data_dir: &std::path::Path) -> Vec<std::path::PathBuf> {
     let path = data_dir.join("pending-pins.json");
     let Ok(bytes) = std::fs::read(&path) else {
@@ -391,6 +391,7 @@ mod tests {
         assert_eq!(adopt_existing_folder(&second, &home, &od), Err(NameError::Taken));
     }
 
+    #[cfg(any(windows, target_os = "linux"))]
     #[test]
     fn pending_pins_persist_across_loads_and_clear_when_empty() {
         let dir = tempfile::tempdir().unwrap();
