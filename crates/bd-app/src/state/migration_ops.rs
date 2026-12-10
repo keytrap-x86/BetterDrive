@@ -77,7 +77,9 @@ impl AppState {
     /// Concurrent calls are deduplicated so rapid Settings / Diagnostics clicks never
     /// launch overlapping probes.
     pub fn refresh_onedrive(&mut self, cx: &mut Context<Self>) {
-        if self.auth.secondary {
+        // Never overwrite pre-flight onboarding discovery (which populates `drives`) with a
+        // lightweight `StatusOnly` probe while first-run setup is still active.
+        if self.auth.secondary || !self.settings.onboarded {
             return;
         }
         let Some(token) = self.migration.onedrive_refresh.try_begin() else {
@@ -96,7 +98,7 @@ impl AppState {
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                if !this.migration.onedrive_refresh.finish(token) {
+                if !this.migration.onedrive_refresh.finish(token) || !this.settings.onboarded {
                     return;
                 }
                 if this.migration.onedrive != found

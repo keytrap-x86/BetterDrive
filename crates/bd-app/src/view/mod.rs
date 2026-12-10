@@ -11,6 +11,7 @@ mod logs;
 mod settings;
 mod setup;
 mod setup_detected;
+mod setup_migration;
 mod setup_review;
 mod setup_steps;
 mod setup_visuals;
@@ -431,7 +432,20 @@ impl Render for MainView {
             cx,
         );
 
-        let content = if needs_setup {
+        let active_migration = {
+            let accounts_ref = self.accounts.read(cx);
+            accounts_ref
+                .migration
+                .running
+                .then(|| accounts_ref.migration.progress.clone())
+                .flatten()
+        };
+
+        let content = if let Some(progress) = active_migration {
+            // Dedicated live migration progress screen: hides the sidebar switcher so newly
+            // resolved libraries never expose half-configured "Add library" screens mid-batch.
+            self.render_migration_progress(&progress, palette, window, cx)
+        } else if needs_setup {
             // The other accounts stay within reach while one is being set up.
             let show_switcher = self.accounts.read(cx).list.len() > 1;
             match show_switcher
