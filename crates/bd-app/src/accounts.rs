@@ -1768,6 +1768,10 @@ impl Accounts {
                                                 "skip_perms": true,
                                                 "lazy": prefer_lazy,
                                                 "preload_dirs": preload_dirs,
+                                                "onedrive_db": drive.onedrive_db,
+                                                "onedrive_folder": drive.folder,
+                                                "onedrive_list_id": drive.list_id,
+                                                "onedrive_web_url": drive.web_url,
                                             }),
                                         );
                                         let mut guard = progress.lock().unwrap_or_else(|p| p.into_inner());

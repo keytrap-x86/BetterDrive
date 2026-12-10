@@ -436,10 +436,18 @@ impl AppState {
                     || takeover_drive
                         .as_ref()
                         .is_some_and(|d| d.kind == Some(crate::host::DetectedDriveKind::Business));
+                let od_source = takeover_drive.as_ref().or(selected_drive.as_ref());
                 let first_read = call(
                     bridge.as_ref(),
                     "refresh",
-                    json!({ "lazy": prefer_lazy, "preload_dirs": preload_dirs }),
+                    json!({
+                        "lazy": prefer_lazy,
+                        "preload_dirs": preload_dirs,
+                        "onedrive_db": od_source.and_then(|d| d.onedrive_db.as_ref()),
+                        "onedrive_folder": od_source.map(|d| &d.folder),
+                        "onedrive_list_id": od_source.and_then(|d| d.list_id.as_deref()),
+                        "onedrive_web_url": od_source.and_then(|d| d.web_url.as_deref()),
+                    }),
                 )?;
                 // Import Linux `sync_list` selective sync exclusions into `Prefs.hidden_folders`
                 // now that `state.db` holds the remote folder tree.

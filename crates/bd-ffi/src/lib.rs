@@ -453,6 +453,19 @@ enum Request {
         /// hydrated files whose parent folders must be pre-loaded during lazy bootstrap.
         #[serde(default)]
         preload_dirs: Vec<Vec<String>>,
+        /// Optional local Microsoft OneDrive `SyncEngineDatabase.db` path to bulk-import
+        /// metadata offline on initial sync (2 HTTP calls total instead of full enumeration).
+        #[serde(default)]
+        onedrive_db: Option<PathBuf>,
+        /// Local OneDrive/SharePoint mount folder path used to match the scope in `SyncEngineDatabase.db`.
+        #[serde(default)]
+        onedrive_folder: Option<PathBuf>,
+        /// SharePoint ListId GUID used to match the scope in `SyncEngineDatabase.db`.
+        #[serde(default)]
+        onedrive_list_id: Option<String>,
+        /// SharePoint/OneDrive webUrl used as fallback scope matcher in `SyncEngineDatabase.db`.
+        #[serde(default)]
+        onedrive_web_url: Option<String>,
     },
     /// Cooperatively cancels any in-flight `refresh()` between delta pages, preserving
     /// already-committed SQLite pages and `resume_link` for instant resume.
@@ -596,6 +609,11 @@ enum Request {
 struct Failure {
     code: &'static str,
     message: String,
+}
+
+struct RefreshOneDriveDb<'a> {
+    db_path: &'a Path,
+    criteria: bd_store::OneDriveDbMatch<'a>,
 }
 
 impl Failure {
@@ -825,7 +843,21 @@ impl Bridge {
                 skip_perms,
                 lazy,
                 preload_dirs,
-            } => return self.refresh(min_interval, skip_perms, lazy, &preload_dirs),
+                onedrive_db,
+                onedrive_folder,
+                onedrive_list_id,
+                onedrive_web_url,
+            } => {
+                let od_hint = onedrive_db.as_deref().map(|db_path| RefreshOneDriveDb {
+                    db_path,
+                    criteria: bd_store::OneDriveDbMatch {
+                        folder: onedrive_folder.as_deref(),
+                        list_id: onedrive_list_id.as_deref(),
+                        web_url: onedrive_web_url.as_deref(),
+                    },
+                });
+                return self.refresh(min_interval, skip_perms, lazy, &preload_dirs, od_hint);
+            }
             Request::CancelRefresh => {
                 self.refresh_cancel.store(true, Ordering::Relaxed);
                 return Ok(Value::Null);
@@ -1639,7 +1671,14 @@ impl Bridge {
     /// Runs a delta refresh on a dedicated SQLite WAL connection so `self.inner`
     /// is never held across network I/O (concurrent Finder/Explorer queries stay responsive).
     /// Serialized across processes with `refresh.lock` to prevent concurrent delta stampedes.
-    fn refresh(&self, min_interval: Option<u64>, skip_perms: bool, lazy: bool, preload_dirs: &[Vec<String>]) -> Reply {
+    fn refresh(
+        &self,
+        min_interval: Option<u64>,
+        skip_perms: bool,
+        lazy: bool,
+        preload_dirs: &[Vec<String>],
+        onedrive_db_hint: Option<RefreshOneDriveDb<'_>>,
+    ) -> Reply {
         const LAZY_BOOTSTRAP_THRESHOLD: u64 = 10_000;
         self.refresh_cancel.store(false, Ordering::Relaxed);
         prefs::invalidate();
@@ -1726,90 +1765,157 @@ impl Bridge {
             .counts(drive)
             .map(|c| c.files + c.folders)
             .unwrap_or(0);
-        let mut expected_total = if is_initial_sync {
-            self.runtime
-                .block_on(library::fetch_remote_item_count(&self.data_dir, &self.auth))
-                .unwrap_or(0)
-        } else {
-            0
-        };
-        let use_lazy = is_initial_sync
-            && (expected_total >= LAZY_BOOTSTRAP_THRESHOLD || ((lazy || is_sharepoint) && expected_total == 0));
-        self.reading_total.store(expected_total, Ordering::Relaxed);
-        if is_initial_sync && base_items > 0 {
-            self.reading.store(base_items, Ordering::Relaxed);
-        }
-        let mut doing: Option<bd_activity::Doing> = (min_interval.is_none() || is_initial_sync).then(|| {
-            let task = bd_activity::begin(&account, bd_activity::Kind::Read, "", expected_total);
-            if is_initial_sync && base_items > 0 {
-                task.at(base_items);
-            }
-            task
-        });
+        let mut imported_from_onedrive_db = false;
         let mut remaining_unloaded = 0u64;
-        let mut scan = if use_lazy {
-            self.runtime
-                .block_on(bd_sync::bootstrap_lazy_drive(
+        let mut doing: Option<bd_activity::Doing> = None;
+        let mut pre_scan: Option<Result<bd_sync::RemoteScan, bd_sync::SyncError>> = None;
+
+        // Fast path: when migrating from an existing OneDrive Business / SharePoint install
+        // with a local `SyncEngineDatabase.db`, import the full tree offline in seconds using
+        // only 2 Graph HTTP calls (`GET /root` + `GET /root/delta?token=latest`).
+        if is_initial_sync && base_items == 0 {
+            if let Some(od_hint) = onedrive_db_hint {
+                doing = Some(bd_activity::begin(&account, bd_activity::Kind::Read, "", 0));
+                match self.runtime.block_on(bd_sync::bootstrap_from_onedrive_db(
                     &graph,
                     scan_provider.store_mut(),
                     drive,
-                    preload_dirs,
+                    od_hint.db_path,
+                    &od_hint.criteria,
                     Some(&self.refresh_cancel),
-                    |upserted| {
-                        self.reading.store(upserted, Ordering::Relaxed);
+                    |done, total| {
+                        self.reading.store(done, Ordering::Relaxed);
+                        if total > 0 {
+                            self.reading_total.store(total, Ordering::Relaxed);
+                        }
                         let _ = bd_model::private_fs::write_private_atomic(&stamp, b"");
                         if let Some(task) = doing.as_ref() {
-                            task.at(upserted);
+                            if total > 0 {
+                                task.set_total(total);
+                            }
+                            task.at(done);
                         }
                     },
-                ))
-                .map(|report| {
-                    remaining_unloaded = report.remaining_unloaded_folders;
-                    bd_sync::RemoteScan {
-                        pages: report.preloaded_folders,
-                        upserted: report.upserted,
-                        deleted: 0,
-                        resynced: false,
+                )) {
+                    Ok(Some(report)) => {
+                        imported_from_onedrive_db = true;
+                        bd_activity::log_info(
+                            "sync",
+                            &account,
+                            format!(
+                                "Imported {} items ({} folders, {} files) directly from OneDrive local database",
+                                report.total, report.folders, report.files
+                            ),
+                        );
+                        pre_scan = Some(Ok(bd_sync::RemoteScan {
+                            pages: 1,
+                            upserted: report.total + 1,
+                            deleted: 0,
+                            resynced: false,
+                        }));
                     }
-                })
-        } else {
-            self.runtime.block_on(bd_sync::observe_remote_cancellable(
-                &mut graph,
-                scan_provider.store_mut(),
-                drive,
-                Some(&self.refresh_cancel),
-                |scan| {
-                    if expected_total == 0 {
-                        let live_total = self.reading_total.load(Ordering::Relaxed);
-                        if live_total > 0 {
-                            expected_total = live_total;
-                            if let Some(task) = doing.as_ref() {
-                                task.set_total(expected_total);
+                    Ok(None) => {
+                        // Unsupported format, missing/locked DB, or unmatched scope — fall back cleanly.
+                        drop(doing.take());
+                        self.reading.store(0, Ordering::Relaxed);
+                        self.reading_total.store(0, Ordering::Relaxed);
+                    }
+                    Err(e) => {
+                        pre_scan = Some(Err(e));
+                    }
+                }
+            }
+        }
+
+        let mut use_lazy = false;
+        let mut scan = match pre_scan {
+            Some(already) => already,
+            None => {
+                let mut expected_total = if is_initial_sync {
+                    self.runtime
+                        .block_on(library::fetch_remote_item_count(&self.data_dir, &self.auth))
+                        .unwrap_or(0)
+                } else {
+                    0
+                };
+                use_lazy = is_initial_sync
+                    && (expected_total >= LAZY_BOOTSTRAP_THRESHOLD || ((lazy || is_sharepoint) && expected_total == 0));
+                self.reading_total.store(expected_total, Ordering::Relaxed);
+                if is_initial_sync && base_items > 0 {
+                    self.reading.store(base_items, Ordering::Relaxed);
+                }
+                doing = (min_interval.is_none() || is_initial_sync).then(|| {
+                    let task = bd_activity::begin(&account, bd_activity::Kind::Read, "", expected_total);
+                    if is_initial_sync && base_items > 0 {
+                        task.at(base_items);
+                    }
+                    task
+                });
+                if use_lazy {
+                    self.runtime
+                        .block_on(bd_sync::bootstrap_lazy_drive(
+                            &graph,
+                            scan_provider.store_mut(),
+                            drive,
+                            preload_dirs,
+                            Some(&self.refresh_cancel),
+                            |upserted| {
+                                self.reading.store(upserted, Ordering::Relaxed);
+                                let _ = bd_model::private_fs::write_private_atomic(&stamp, b"");
+                                if let Some(task) = doing.as_ref() {
+                                    task.at(upserted);
+                                }
+                            },
+                        ))
+                        .map(|report| {
+                            remaining_unloaded = report.remaining_unloaded_folders;
+                            bd_sync::RemoteScan {
+                                pages: report.preloaded_folders,
+                                upserted: report.upserted,
+                                deleted: 0,
+                                resynced: false,
                             }
-                        } else if scan.resynced && base_items > 0 {
-                            expected_total = base_items;
-                            self.reading_total.store(expected_total, Ordering::Relaxed);
-                            if let Some(task) = doing.as_ref() {
-                                task.set_total(expected_total);
+                        })
+                } else {
+                    self.runtime.block_on(bd_sync::observe_remote_cancellable(
+                        &mut graph,
+                        scan_provider.store_mut(),
+                        drive,
+                        Some(&self.refresh_cancel),
+                        |scan| {
+                            if expected_total == 0 {
+                                let live_total = self.reading_total.load(Ordering::Relaxed);
+                                if live_total > 0 {
+                                    expected_total = live_total;
+                                    if let Some(task) = doing.as_ref() {
+                                        task.set_total(expected_total);
+                                    }
+                                } else if scan.resynced && base_items > 0 {
+                                    expected_total = base_items;
+                                    self.reading_total.store(expected_total, Ordering::Relaxed);
+                                    if let Some(task) = doing.as_ref() {
+                                        task.set_total(expected_total);
+                                    }
+                                }
                             }
-                        }
-                    }
-                    let page_items = scan.upserted + scan.deleted;
-                    let display_items = if is_initial_sync && !scan.resynced {
-                        base_items.saturating_add(page_items)
-                    } else {
-                        page_items
-                    };
-                    self.reading.store(display_items, Ordering::Relaxed);
-                    let _ = bd_model::private_fs::write_private_atomic(&stamp, b"");
-                    if display_items > 0 {
-                        let task = doing.get_or_insert_with(|| {
-                            bd_activity::begin(&account, bd_activity::Kind::Read, "", expected_total)
-                        });
-                        task.at(display_items);
-                    }
-                },
-            ))
+                            let page_items = scan.upserted + scan.deleted;
+                            let display_items = if is_initial_sync && !scan.resynced {
+                                base_items.saturating_add(page_items)
+                            } else {
+                                page_items
+                            };
+                            self.reading.store(display_items, Ordering::Relaxed);
+                            let _ = bd_model::private_fs::write_private_atomic(&stamp, b"");
+                            if display_items > 0 {
+                                let task = doing.get_or_insert_with(|| {
+                                    bd_activity::begin(&account, bd_activity::Kind::Read, "", expected_total)
+                                });
+                                task.at(display_items);
+                            }
+                        },
+                    ))
+                }
+            }
         };
         if let Ok(primary_scan) = &mut scan {
             if !self.refresh_cancel.load(Ordering::Relaxed) {
@@ -1906,6 +2012,7 @@ impl Bridge {
         let anchor = scan_provider.anchor().map_err(provider_failure)?;
         Ok(json!({
             "lazy": use_lazy,
+            "importedFromOneDriveDb": imported_from_onedrive_db,
             "unloadedFolders": remaining_unloaded,
             "pages": scan.pages,
             "upserted": scan.upserted,

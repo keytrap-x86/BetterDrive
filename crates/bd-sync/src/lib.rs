@@ -59,6 +59,51 @@ pub struct FillBatchReport {
     pub remaining_unloaded_folders: u64,
 }
 
+/// Bootstraps a Business or SharePoint drive offline by importing metadata directly from
+/// Microsoft OneDrive's local `SyncEngineDatabase.db` using only 2 Graph HTTP calls:
+/// 1. `GET /root` (retrieves `root.id` to derive the 4-byte SharePoint drive prefix).
+/// 2. `GET /root/delta?token=latest` (anchors real-time incremental delta updates).
+///
+/// Returns `Ok(None)` when the drive format is unsupported (e.g. Personal OneDrive),
+/// `od_db_path` is absent/locked/unreadable, or no synced scope matches `criteria`,
+/// allowing callers to fall back seamlessly to [`bootstrap_lazy_drive`].
+pub async fn bootstrap_from_onedrive_db(
+    graph: &bd_graph::GraphClient,
+    store: &mut Store,
+    drive_id: i64,
+    od_db_path: &std::path::Path,
+    criteria: &bd_store::OneDriveDbMatch<'_>,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+    on_progress: impl FnMut(u64, u64),
+) -> Result<Option<bd_store::OneDriveDbImportReport>, SyncError> {
+    let is_cancelled = || cancel.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed));
+    if is_cancelled() {
+        return Err(SyncError::Cancelled);
+    }
+    if !od_db_path.is_file() {
+        return Ok(None);
+    }
+
+    let root = graph.root_item().await?;
+    if is_cancelled() {
+        return Err(SyncError::Cancelled);
+    }
+    if bd_store::extract_spo_drive_prefix4(&root.id).is_none() {
+        return Ok(None);
+    }
+
+    let delta_link = graph.delta_latest_link().await?;
+    if is_cancelled() {
+        return Err(SyncError::Cancelled);
+    }
+
+    match store.import_from_onedrive_db(drive_id, &root, &delta_link, od_db_path, criteria, cancel, on_progress) {
+        Ok(report) => Ok(report),
+        Err(bd_store::StoreError::Cancelled) => Err(SyncError::Cancelled),
+        Err(e) => Err(e.into()),
+    }
+}
+
 /// Bootstraps a large drive in seconds without downloading all 100k–1M+ metadata items:
 /// 1. Captures the current `deltaLink` via `delta?token=latest` (1 HTTP call).
 /// 2. Fetches root metadata + root direct children (2 HTTP calls).
@@ -873,6 +918,131 @@ mod tests {
         assert!(store.is_folder_loaded(d, "LAZY").unwrap());
         assert!(store.is_folder_loaded(d, "GONE").unwrap());
         assert!(store.remote_get(d, "FLAZY").unwrap().is_some());
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn bootstrap_from_onedrive_db_uses_only_two_http_calls() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let dir = tempfile::tempdir().unwrap();
+        let od_db = dir.path().join("SyncEngineDatabase.db");
+        let scope_id = "51b0289903a444af88c8274d0c519e6b+1";
+        let folder_id = "11111111222233334444555555555555+1";
+        let file_id = "44444444555566667777888888888888+1";
+        {
+            let conn = rusqlite::Connection::open(&od_db).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE od_ScopeInfo_Records (scopeID TEXT, listID TEXT, webURL TEXT, lastKnownFolderPath TEXT, syncTokenData TEXT);
+                 CREATE TABLE od_ClientFolder_Records (resourceID TEXT, parentResourceID TEXT, parentScopeID TEXT, eTag TEXT, folderName TEXT, locallyDeleted INTEGER, serverDeleted INTEGER, sharedItem INTEGER);
+                 CREATE TABLE od_ClientFile_Records (resourceID TEXT, parentResourceID TEXT, eTag TEXT, fileName TEXT, size INTEGER, lastChange INTEGER, locallyDeleted INTEGER, serverDeleted INTEGER, isOneNoteShortcut INTEGER, sharedItem INTEGER, localHashDigest BLOB, localHashAlgorithm INTEGER, serverHashDigest BLOB, serverHashAlgorithm INTEGER);",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO od_ScopeInfo_Records VALUES (?1, 'ce0610eba18c4b68a283c393fe477748', 'https://contoso.sharepoint.com/sites/Team', 'C:\\Users\\Alice\\Team', 'tok')",
+                [scope_id],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO od_ClientFolder_Records VALUES (?1, ?2, ?2, NULL, 'Docs', 0, 0, 0)",
+                rusqlite::params![folder_id, scope_id],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO od_ClientFile_Records VALUES (?1, ?2, NULL, 'Plan.pdf', 1234, 1700000000, 0, 0, NULL, NULL, ?3, 5, NULL, NULL)",
+                rusqlite::params![file_id, folder_id, vec![7u8; 20]],
+            )
+            .unwrap();
+        }
+
+        let hits = std::sync::Arc::new(AtomicUsize::new(0));
+        let hits_srv = hits.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base_url = format!("http://{addr}");
+        let base_for_srv = base_url.clone();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let base = base_for_srv.clone();
+                let hits = hits_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("/");
+                    hits.fetch_add(1, Ordering::SeqCst);
+
+                    let (status, body) = if path.contains("/root/delta") && path.contains("token=latest") {
+                        (
+                            "200 OK",
+                            format!(r#"{{"value":[],"@odata.deltaLink":"{base}/me/drive/root/delta?token=anchor99"}}"#),
+                        )
+                    } else if path.starts_with("/me/drive/root") && !path.contains("children") {
+                        (
+                            "200 OK",
+                            r#"{"id":"01KEQ7SAN6Y2GOVW7725BZO354PWSELRRZ","name":"root","folder":{"childCount":1}}"#
+                                .to_owned(),
+                        )
+                    } else {
+                        (
+                            "500 Internal Server Error",
+                            r#"{"error":{"code":"unexpected"}}"#.to_owned(),
+                        )
+                    };
+
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        struct StaticToken;
+        #[async_trait::async_trait]
+        impl bd_auth::TokenSource for StaticToken {
+            async fn access_token(&self) -> Result<String, bd_auth::AuthError> {
+                Ok("test-token".into())
+            }
+            async fn invalidate(&self) {}
+        }
+
+        let graph = bd_graph::GraphClient::with_base(std::sync::Arc::new(StaticToken), &base_url).unwrap();
+        let (mut store, d) = setup();
+        let criteria = bd_store::OneDriveDbMatch {
+            list_id: Some("ce0610eba18c4b68a283c393fe477748"),
+            ..Default::default()
+        };
+        let report = bootstrap_from_onedrive_db(&graph, &mut store, d, &od_db, &criteria, None, |_, _| {})
+            .await
+            .unwrap()
+            .expect("should import locally");
+
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            2,
+            "must make exactly 2 HTTP calls (root + delta?token=latest)"
+        );
+        assert_eq!(report.folders, 1);
+        assert_eq!(report.files, 1);
+        assert!(store.has_completed_initial_sync(d).unwrap());
+        assert_eq!(store.unloaded_folder_count(d).unwrap(), 0);
+
+        let prefix = bd_store::extract_spo_drive_prefix4("01KEQ7SAN6Y2GOVW7725BZO354PWSELRRZ").unwrap();
+        let expected_file_id = bd_store::compute_spo_drive_item_id(prefix, file_id).unwrap();
+        let file = store.remote_get(d, &expected_file_id).unwrap().unwrap();
+        assert_eq!(file.name, "Plan.pdf");
+        assert_eq!(file.size, 1234);
 
         server.abort();
     }

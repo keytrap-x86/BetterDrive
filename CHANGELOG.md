@@ -3,6 +3,14 @@
 What changed in each version of BetterDrive. The release notes on GitHub are
 taken from this file.
 
+## [0.6.0]
+
+### Added
+- **Direct Offline OneDrive Database Migration (`SyncEngineDatabase.db` → `state.db`)**:
+  - When migrating an existing OneDrive for Business or SharePoint Document Library on Windows, BetterDrive now opens Microsoft OneDrive's local `%LOCALAPPDATA%\Microsoft\OneDrive\settings\<Account>\SyncEngineDatabase.db` **strictly read-only** and bulk-imports the entire folder & file tree (Graph `driveItem.id`, `QuickXorHash`, `eTag`, `size`, `lastModifiedDateTime`, `shared`, and OneNote packages) directly into BetterDrive's SQLite `state.db` in seconds.
+  - Reduces initial indexing on 800,000-item SharePoint libraries from hundreds of paginated Graph HTTP requests down to **2 HTTP calls total** (`GET /root` + `GET /root/delta?token=latest`), leaving the full tree immediately available offline with zero background crawl needed.
+  - Verifies drive identity via scope matching (`listID` / `lastKnownFolderPath` / `webURL`) and an O(1) cross-check against `od_GraphMetadata_Records.spoCompositeID`, seamlessly falling back to lazy bootstrap for Personal OneDrive or whenever OneDrive's database is absent or unreadable.
+
 ## [0.5.3]
 
 ### Improved

@@ -700,12 +700,26 @@ struct SyncEngineMount {
 struct DiscoveredSharePointLib {
     folder: PathBuf,
     email: Option<String>,
+    account_key_name: Option<String>,
     web_url: Option<String>,
     site_id: Option<String>,
     web_id: Option<String>,
     list_id: Option<String>,
     site_title: Option<String>,
     library_title: Option<String>,
+}
+
+/// Returns `%LOCALAPPDATA%\Microsoft\OneDrive\settings\<key_name>\SyncEngineDatabase.db`
+/// when present on disk (opened strictly read-only during migration).
+fn sync_engine_db_path(account_key_name: &str) -> Option<PathBuf> {
+    let local_app_data = dirs::data_local_dir()?;
+    let db = local_app_data
+        .join("Microsoft")
+        .join("OneDrive")
+        .join("settings")
+        .join(account_key_name)
+        .join("SyncEngineDatabase.db");
+    db.is_file().then_some(db)
 }
 
 /// Reads `HKCU\SOFTWARE\SyncEngines\Providers\OneDrive\*` to map mount paths to
@@ -810,6 +824,7 @@ fn discover_sharepoint_libraries(
                     libs.push(DiscoveredSharePointLib {
                         folder: p,
                         email: acc.email.clone(),
+                        account_key_name: Some(acc.key_name.clone()),
                         web_url: matched_ini.and_then(|e| e.url_namespace.clone()),
                         site_id: matched_ini.and_then(|e| e.site_id.clone()),
                         web_id: matched_ini.and_then(|e| e.web_id.clone()),
@@ -838,6 +853,7 @@ fn discover_sharepoint_libraries(
                         libs.push(DiscoveredSharePointLib {
                             folder: p,
                             email: acc.email.clone(),
+                            account_key_name: Some(acc.key_name.clone()),
                             web_url: None,
                             site_id: None,
                             web_id: None,
@@ -874,10 +890,13 @@ fn discover_sharepoint_libraries(
             .is_some_and(|t| t.eq_ignore_ascii_case("teamsite"))
             && !already_known(&se.mount_point, &libs)
         {
-            let email = accounts.iter().find(|a| a.is_business).and_then(|a| a.email.clone());
+            let biz = accounts.iter().find(|a| a.is_business);
+            let email = biz.and_then(|a| a.email.clone());
+            let account_key_name = biz.map(|a| a.key_name.clone());
             libs.push(DiscoveredSharePointLib {
                 folder: se.mount_point.clone(),
                 email,
+                account_key_name,
                 web_url: se.url_namespace.clone(),
                 site_id: se.site_id.clone(),
                 web_id: se.web_id.clone(),
@@ -1057,7 +1076,7 @@ fn find_with_scope(scope: WinDiscoveryScope) -> Option<OneDriveFound> {
                 .map(|n| n.to_string_lossy().into_owned())
                 .or_else(|| acc.display_name.clone())
                 .unwrap_or_else(|| acc.key_name.clone());
-            found.drives.push(build_detected_drive(
+            let mut drive = build_detected_drive(
                 if acc.is_business {
                     DetectedDriveKind::Business
                 } else {
@@ -1073,7 +1092,9 @@ fn find_with_scope(scope: WinDiscoveryScope) -> Option<OneDriveFound> {
                 &gpo_policies,
                 &sync_roots,
                 with_audit,
-            ));
+            );
+            drive.onedrive_db = sync_engine_db_path(&acc.key_name);
+            found.drives.push(drive);
         }
     }
     for lib in discover_sharepoint_libraries(&accounts_raw, &sync_mounts) {
@@ -1105,6 +1126,7 @@ fn find_with_scope(scope: WinDiscoveryScope) -> Option<OneDriveFound> {
             drive.list_id = lib.list_id;
             drive.site_title = lib.site_title.or(Some(parsed_site));
             drive.library_title = lib.library_title.or(parsed_lib);
+            drive.onedrive_db = lib.account_key_name.as_deref().and_then(sync_engine_db_path);
             found.drives.push(drive);
         }
     }

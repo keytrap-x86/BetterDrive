@@ -146,6 +146,8 @@ pub struct DetectedDrive {
     pub library_title: Option<String>,
     pub folder: PathBuf,
     pub sync_root_id: Option<String>,
+    /// Local Microsoft OneDrive `SyncEngineDatabase.db` for fast read-only offline import during migration.
+    pub onedrive_db: Option<PathBuf>,
     /// Files already completely resident on disk (adopted with zero re-download).
     pub hydrated_files: u64,
     pub hydrated_bytes: u64,

@@ -15,6 +15,8 @@ pub enum StoreError {
     Io(#[from] std::io::Error),
     #[error("unknown database schema (version {0}), newer than this binary")]
     SchemaTooNew(i64),
+    #[error("operation cancelled")]
+    Cancelled,
 }
 
 pub type Result<T> = std::result::Result<T, StoreError>;
@@ -22,9 +24,13 @@ pub type Result<T> = std::result::Result<T, StoreError>;
 const SCHEMA_VERSION: i64 = 17;
 
 mod mounts;
+pub mod onedrive_import;
 pub mod outbox;
 mod trees;
 pub use mounts::{mount_item_id, MountSourceKind, MountSyncMode, SharedMountRow, SHARED_WITH_ME_ROOT_ID};
+pub use onedrive_import::{
+    compute_spo_drive_item_id, extract_spo_drive_prefix4, unix_secs_to_rfc3339, OneDriveDbImportReport, OneDriveDbMatch,
+};
 pub use outbox::{
     is_provisional_id, provisional_seq, IdRemap, PendingOp, PendingOpKind, PendingOverlay, PROVISIONAL_PREFIX,
 };
