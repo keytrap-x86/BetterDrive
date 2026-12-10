@@ -3,6 +3,15 @@
 What changed in each version of BetterDrive. The release notes on GitHub are
 taken from this file.
 
+## [0.4.2]
+
+### Fixed
+- **Windows in-place takeover placeholder scrub & safe rollback**: Fixes `WinApplier` falsely reporting thousands of `"still hold foreign cloud placeholders"` errors after `SyncRootId::unregister()` already removed dehydrated stubs (`NotFound`) or reverted hydrated files (`!is_placeholder`), passes the Microsoft-documented `FILE_WRITE_DATA` / `WRITE_DAC` access masks to `CfRevertPlaceholder` (fixing `0x8007017A` access-denied failures), and hardens rollback so OneDrive is **never** automatically relaunched after `unregister()` has removed dehydrated stubs (preventing OneDrive from interpreting removed stubs as mass cloud deletions).
+- **End-to-end OneDrive + SharePoint batch migration UX & speed**:
+  - Runs Phase 2 Graph delta indexing **in parallel** across all selected OneDrive & SharePoint drives (skipping inline SharePoint REST permission checks during migration; `bd-mount` syncs permissions asynchronously after mount) and replaces post-takeover/post-revert `find_onedrive()` disk walks with instant `find_onedrive_status()`.
+  - Replaces the frozen setup form with a dedicated **live Migration Progress screen** showing per-drive phase, live item counts / progress bars, and a safe **Cancel** button during Phases 1–2 (preserving committed SQLite delta cursors for instant resume).
+  - Defers adding newly created SharePoint libraries to the workspace sidebar until Phase 4 mounts them (no more half-configured `"Add a library"` sidebar entries mid-migration), prevents `refresh_onedrive()` from wiping detected drives during onboarding, and displays live item counts in the sidebar while indexing.
+
 ## [0.4.1]
 
 ### Fixed
