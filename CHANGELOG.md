@@ -3,6 +3,15 @@
 What changed in each version of BetterDrive. The release notes on GitHub are
 taken from this file.
 
+## [0.5.1]
+
+### Improved
+- **10×–30× faster Windows Phase 4 takeover on huge SharePoint / OneDrive folders**:
+  - Reuses Windows `WIN32_FIND_DATAW` metadata directly from `read_dir` (eliminating redundant per-entry `symlink_metadata` syscalls) and short-circuits non-reparse files/folders, `RECALL_ON_OPEN` unpopulated directories, and pure `RECALL_ON_DATA_ACCESS | OFFLINE` dehydrated stubs with zero kernel handle opens / `CfGetPlaceholderInfo` ioctls.
+  - Limits preflight lock probing (`probe_locked_in_plan`) strictly to hydrated files (`RevertPlaceholder`) and populated directories instead of probing hundreds of thousands of dehydrated stubs.
+  - Parallelizes dehydrated stub cleanup across up to 8 worker threads, skips `WritableFileGuard` unless `PermissionDenied`, and skips `placeholder_info` checks on already-plain NTFS entries.
+- **Live Phase 4 takeover progress in the Migration UI**: Replaces the silent indeterminate `"Taking over..."` bar with live sub-stages and counters (`Scanning (N)…`, `Checking locks…`, `Unregistering OneDrive…`, `Cleaning X / Y · Z%` with a determinate progress bar, `Mounting BetterDrive…`).
+
 ## [0.5.0]
 
 ### Added

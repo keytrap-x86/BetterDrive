@@ -83,6 +83,19 @@ impl SyncRootRecord {
     }
 }
 
+/// Live sub-stage progress emitted during [`prepare_in_place_takeover_with_progress`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TakeoverProgress {
+    /// Walking the local folder before unregistering the foreign sync root.
+    Scanning { scanned: u64 },
+    /// Verifying hydrated files are not locked before unregistering.
+    Preflight,
+    /// Calling Windows `StorageProviderSyncRootManager::Unregister`.
+    Unregistering,
+    /// Scrubbing surviving foreign placeholders / stubs after unregistering.
+    Scrubbing { done: u64, total: u64 },
+}
+
 /// Read-only, strictly non-hydrating inventory of an existing sync root folder.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FolderAudit {
@@ -237,7 +250,10 @@ mod planner {
 
     pub(crate) trait TreeInspector {
         fn entry_attrs(&mut self, path: &Path) -> Option<EntryAttrs>;
-        fn read_dir(&mut self, dir: &Path) -> std::io::Result<Vec<(String, PathBuf)>>;
+        /// Returns `(name, path, inline_attrs)`. Implementations that already obtain
+        /// metadata from `read_dir` (e.g. Windows `WIN32_FIND_DATAW`) return `Some(attrs)`
+        /// to avoid a redundant per-entry `symlink_metadata` syscall.
+        fn read_dir(&mut self, dir: &Path) -> std::io::Result<Vec<(String, PathBuf, Option<EntryAttrs>)>>;
         /// Returns `(is_placeholder, is_unpopulated)` using a single handle open.
         fn inspect_dir(&mut self, path: &Path, raw_attrs: u32) -> (bool, bool);
         fn inspect_file(&mut self, path: &Path, raw_attrs: u32) -> Option<FilePlaceholderMeta>;
@@ -311,6 +327,16 @@ mod planner {
         collect_scrub: bool,
         inspector: &mut impl TreeInspector,
     ) -> (FolderAudit, ScrubPlan) {
+        walk_and_plan_with_progress(root, sync_root, collect_scrub, inspector, |_| {})
+    }
+
+    pub(crate) fn walk_and_plan_with_progress(
+        root: &Path,
+        sync_root: Option<SyncRootRecord>,
+        collect_scrub: bool,
+        inspector: &mut impl TreeInspector,
+        mut on_scanned: impl FnMut(u64),
+    ) -> (FolderAudit, ScrubPlan) {
         let mut audit = FolderAudit {
             root: root.to_owned(),
             sync_root,
@@ -332,6 +358,7 @@ mod planner {
             return (audit, plan);
         }
 
+        let mut scanned = 0u64;
         let mut stack = vec![(root.to_owned(), 0usize)];
         while let Some((dir, depth)) = stack.pop() {
             if depth > 64 {
@@ -342,11 +369,15 @@ mod planner {
                 continue;
             };
             audit.listed_folders += 1;
-            let dir_has_office_lock = entries.iter().any(|(n, _)| n.starts_with("~$"));
+            let dir_has_office_lock = entries.iter().any(|(n, _, _)| n.starts_with("~$"));
             let mut dir_office_locks: Vec<(String, PathBuf, PathBuf)> = Vec::new();
             let mut dir_hydrated_companions: Vec<(String, PathBuf)> = Vec::new();
-            for (name, path) in entries {
-                let Some(attrs) = inspector.entry_attrs(&path) else {
+            for (name, path, inline_attrs) in entries {
+                scanned += 1;
+                if scanned.is_multiple_of(256) {
+                    on_scanned(scanned);
+                }
+                let Some(attrs) = inline_attrs.or_else(|| inspector.entry_attrs(&path)) else {
                     continue;
                 };
 
@@ -466,6 +497,9 @@ mod planner {
                 }
             }
         }
+        if scanned > 0 {
+            on_scanned(scanned);
+        }
         (audit, plan)
     }
 
@@ -475,6 +509,21 @@ mod planner {
         report: &mut TakeoverReport,
         applier: &mut impl ScrubApplier,
     ) {
+        apply_scrub_plan_with_progress(root, plan, report, applier, |_, _| {});
+    }
+
+    pub(crate) fn apply_scrub_plan_with_progress(
+        root: &Path,
+        plan: ScrubPlan,
+        report: &mut TakeoverReport,
+        applier: &mut impl ScrubApplier,
+        mut on_progress: impl FnMut(u64, u64),
+    ) {
+        let total = (plan.file_actions.len() + plan.dirs_postorder.len()) as u64;
+        let mut done = 0u64;
+        if total > 0 {
+            on_progress(0, total);
+        }
         for action in plan.file_actions {
             match action {
                 FileScrubAction::RemoveDehydratedStub(path) => match applier.remove_stub(&path) {
@@ -486,12 +535,20 @@ mod planner {
                     Err(()) => report.locked_foreign_placeholders.push(path),
                 },
             }
+            done += 1;
+            if done.is_multiple_of(256) {
+                on_progress(done, total);
+            }
         }
 
         // Process placeholder directories bottom-up so children are always clean before their parent.
         for (dir, was_unpopulated) in plan.dirs_postorder.into_iter().rev() {
             if was_unpopulated && applier.remove_empty_dir(&dir).is_ok() {
                 report.removed_empty_cloud_dirs += 1;
+                done += 1;
+                if done.is_multiple_of(256) {
+                    on_progress(done, total);
+                }
                 continue;
             }
             if applier.is_dir_placeholder(&dir) {
@@ -500,11 +557,18 @@ mod planner {
                     Err(()) => report.locked_foreign_placeholders.push(dir),
                 }
             }
+            done += 1;
+            if done.is_multiple_of(256) {
+                on_progress(done, total);
+            }
         }
 
         // Finally, revert the root directory itself if it still carries placeholder metadata.
         if plan.root_is_placeholder && applier.is_dir_placeholder(root) && applier.revert_dir(root).is_ok() {
             report.reverted_placeholders += 1;
+        }
+        if total > 0 {
+            on_progress(total, total);
         }
     }
 }
@@ -512,12 +576,15 @@ mod planner {
 #[cfg(windows)]
 mod win {
     use super::planner::{
-        apply_scrub_plan, walk_and_plan, EntryAttrs, FilePlaceholderMeta, ScrubApplier, TreeInspector,
+        apply_scrub_plan, walk_and_plan, walk_and_plan_with_progress, EntryAttrs, FilePlaceholderMeta, FileScrubAction,
+        ScrubApplier, ScrubPlan, TreeInspector,
     };
     use super::*;
 
     use std::os::windows::fs::{MetadataExt as _, OpenOptionsExt as _};
     use std::os::windows::io::AsRawHandle as _;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::Mutex;
 
     use cloud_filter::placeholder::{PinState, Placeholder};
     use cloud_filter::root::{active_roots, SyncRootId};
@@ -534,6 +601,7 @@ mod win {
     const FILE_READ_ATTRIBUTES: u32 = 0x0000_0080;
     const FILE_WRITE_ATTRIBUTES: u32 = 0x0000_0100;
     const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+    const FILE_ATTRIBUTE_OFFLINE: u32 = 0x0000_1000;
     const DELETE_ACCESS: u32 = 0x0001_0000;
     const WRITE_DAC: u32 = 0x0004_0000;
     const GENERIC_READ_WRITE: u32 = 0xC000_0000;
@@ -545,37 +613,67 @@ mod win {
 
     struct WinInspector;
 
+    fn entry_attrs_from_meta(meta: &std::fs::Metadata) -> EntryAttrs {
+        let raw_attrs = meta.file_attributes();
+        EntryAttrs {
+            is_dir: meta.is_dir(),
+            is_file: meta.is_file(),
+            is_symlink: meta.file_type().is_symlink(),
+            is_pinned: raw_attrs & FILE_ATTRIBUTE_PINNED != 0,
+            is_reparse_point: raw_attrs & FILE_ATTRIBUTE_REPARSE_POINT != 0,
+            file_len: meta.len(),
+            raw_attrs,
+        }
+    }
+
     impl TreeInspector for WinInspector {
         fn entry_attrs(&mut self, path: &Path) -> Option<EntryAttrs> {
             let meta = std::fs::symlink_metadata(path).ok()?;
-            let raw_attrs = meta.file_attributes();
-            Some(EntryAttrs {
-                is_dir: meta.is_dir(),
-                is_file: meta.is_file(),
-                is_symlink: meta.file_type().is_symlink(),
-                is_pinned: raw_attrs & FILE_ATTRIBUTE_PINNED != 0,
-                is_reparse_point: raw_attrs & FILE_ATTRIBUTE_REPARSE_POINT != 0,
-                file_len: meta.len(),
-                raw_attrs,
-            })
+            Some(entry_attrs_from_meta(&meta))
         }
 
-        fn read_dir(&mut self, dir: &Path) -> std::io::Result<Vec<(String, PathBuf)>> {
+        fn read_dir(&mut self, dir: &Path) -> std::io::Result<Vec<(String, PathBuf, Option<EntryAttrs>)>> {
             let entries = std::fs::read_dir(dir)?;
             Ok(entries
                 .flatten()
                 .map(|entry| {
                     let name = entry.file_name().to_string_lossy().into_owned();
-                    (name, entry.path())
+                    // On Windows, `DirEntry::metadata()` reads the already-fetched `WIN32_FIND_DATAW`
+                    // without issuing an extra `GetFileAttributesExW` syscall per entry.
+                    let attrs = entry.metadata().ok().map(|m| entry_attrs_from_meta(&m));
+                    (name, entry.path(), attrs)
                 })
                 .collect())
         }
 
         fn inspect_dir(&mut self, path: &Path, raw_attrs: u32) -> (bool, bool) {
+            if raw_attrs & FILE_ATTRIBUTE_REPARSE_POINT == 0 {
+                return (false, false);
+            }
+            if raw_attrs & FILE_ATTRIBUTE_RECALL_ON_OPEN != 0 {
+                return (true, true);
+            }
             inspect_dir_placeholder(path, raw_attrs)
         }
 
         fn inspect_file(&mut self, path: &Path, raw_attrs: u32) -> Option<FilePlaceholderMeta> {
+            // Non-reparse files cannot carry Cloud Files placeholder metadata.
+            if raw_attrs & FILE_ATTRIBUTE_REPARSE_POINT == 0 {
+                return None;
+            }
+            // Pure dehydrated cloud-only stubs (`RECALL_ON_DATA_ACCESS | OFFLINE`) hold 0 bytes
+            // on disk and cannot carry local modifications — avoid a kernel handle open + ioctl
+            // on hundreds of thousands of stubs.
+            if raw_attrs & (FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS | FILE_ATTRIBUTE_OFFLINE)
+                == (FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS | FILE_ATTRIBUTE_OFFLINE)
+            {
+                return Some(FilePlaceholderMeta {
+                    on_disk: 0,
+                    modified: 0,
+                    is_in_sync: true,
+                    dehydrated_flag: true,
+                });
+            }
             let info = placeholder_info(path)?;
             Some(FilePlaceholderMeta {
                 on_disk: info.on_disk_data_size().max(0) as u64,
@@ -620,22 +718,42 @@ mod win {
         }
     }
 
+    fn has_reparse_point(path: &Path) -> bool {
+        std::fs::symlink_metadata(path)
+            .ok()
+            .is_some_and(|m| m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0)
+    }
+
+    fn remove_stub_fast(path: &Path) -> Result<(), String> {
+        match std::fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            // `SyncRootId::unregister()` automatically deletes most dehydrated stubs;
+            // a missing file here means Windows already scrubbed it cleanly.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                let mut ro = WritableFileGuard::acquire(path);
+                match std::fs::remove_file(path) {
+                    Ok(()) => {
+                        ro.disarm();
+                        Ok(())
+                    }
+                    Err(e2) if e2.kind() == std::io::ErrorKind::NotFound => {
+                        ro.disarm();
+                        Ok(())
+                    }
+                    Err(e2) => Err(e2.to_string()),
+                }
+            }
+            Err(e) => Err(e.to_string()),
+        }
+    }
+
     impl ScrubApplier for WinApplier {
         fn remove_stub(&mut self, path: &Path) -> Result<(), ()> {
-            let mut ro = WritableFileGuard::acquire(path);
-            match std::fs::remove_file(path) {
-                Ok(()) => {
-                    ro.disarm();
-                    Ok(())
-                }
-                // `SyncRootId::unregister()` automatically deletes most dehydrated stubs;
-                // a missing file here means Windows already scrubbed it cleanly.
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    ro.disarm();
-                    Ok(())
-                }
+            match remove_stub_fast(path) {
+                Ok(()) => Ok(()),
                 Err(e) => {
-                    self.log_failure("remove_stub", path, &e.to_string());
+                    self.log_failure("remove_stub", path, &e);
                     Err(())
                 }
             }
@@ -643,8 +761,9 @@ mod win {
 
         fn revert_file(&mut self, path: &Path) -> Result<(), ()> {
             // `SyncRootId::unregister()` automatically reverts most hydrated placeholders
-            // back to plain NTFS files; skip anything already plain or removed.
-            if !path.exists() || placeholder_info(path).is_none() {
+            // back to plain NTFS files; skip anything already plain or removed without
+            // opening a Cloud Files handle.
+            if !has_reparse_point(path) || placeholder_info(path).is_none() {
                 return Ok(());
             }
             match revert_placeholder_path(path, false) {
@@ -665,11 +784,11 @@ mod win {
         }
 
         fn is_dir_placeholder(&mut self, path: &Path) -> bool {
-            path.exists() && placeholder_info(path).is_some()
+            has_reparse_point(path) && placeholder_info(path).is_some()
         }
 
         fn revert_dir(&mut self, path: &Path) -> Result<(), ()> {
-            if !path.exists() || placeholder_info(path).is_none() {
+            if !has_reparse_point(path) || placeholder_info(path).is_none() {
                 return Ok(());
             }
             match revert_placeholder_path(path, true) {
@@ -795,11 +914,26 @@ mod win {
         expected_provider: &str,
         opts: &TakeoverOptions,
     ) -> Result<TakeoverReport, Error> {
+        prepare_in_place_takeover_with_progress(root, expected_provider, opts, |_| {})
+    }
+
+    /// Like [`prepare_in_place_takeover`], reporting live sub-stage progress (`Scanning`,
+    /// `Preflight`, `Unregistering`, `Scrubbing`) and parallelizing dehydrated stub removal
+    /// across worker threads on large folders.
+    pub fn prepare_in_place_takeover_with_progress(
+        root: &Path,
+        expected_provider: &str,
+        opts: &TakeoverOptions,
+        on_progress: impl Fn(TakeoverProgress) + Sync,
+    ) -> Result<TakeoverReport, Error> {
         if !root.is_dir() {
             return Err(Error::System(format!("folder does not exist: {}", root.display())));
         }
+        on_progress(TakeoverProgress::Scanning { scanned: 0 });
         let sync_root = sync_root_at(root);
-        let (pre_audit, plan) = walk_and_plan(root, sync_root, true, &mut WinInspector);
+        let (pre_audit, plan) = walk_and_plan_with_progress(root, sync_root, true, &mut WinInspector, |scanned| {
+            on_progress(TakeoverProgress::Scanning { scanned });
+        });
         if pre_audit.has_hard_blockers() {
             return Err(Error::System(format!(
                 "refusing in-place takeover: {} partially hydrated file(s) have unsynced local edits",
@@ -840,10 +974,12 @@ mod win {
         };
 
         // 2. Read-only lock preflight check BEFORE unregistering OneDrive's sync root so
-        //    open Office documents or locked placeholders abort cleanly without stranding OneDrive.
+        //    open Office documents or locked hydrated placeholders abort cleanly without stranding OneDrive.
+        on_progress(TakeoverProgress::Preflight);
         check_preflight_locks(&report.pre_audit, opts, || probe_locked_in_plan(root, &plan)).map_err(Error::System)?;
 
         // 3. Unregister the existing foreign sync root (if still registered).
+        on_progress(TakeoverProgress::Unregistering);
         if let Some((existing_id, raw)) = existing_foreign {
             existing_id
                 .unregister()
@@ -852,8 +988,8 @@ mod win {
         }
 
         // 4. Scrub any surviving foreign placeholder reparse points bottom-up using the
-        //    actions collected during the single walk above, without re-traversing disk.
-        apply_scrub_plan(root, plan, &mut report, &mut WinApplier::new());
+        //    actions collected during the single walk above, parallelizing stub removal.
+        apply_win_scrub_plan_parallel(root, plan, &mut report, &on_progress);
 
         if !report.locked_foreign_placeholders.is_empty() && !opts.ignore_locked {
             return Err(Error::System(format!(
@@ -862,6 +998,129 @@ mod win {
             )));
         }
         Ok(report)
+    }
+
+    fn apply_win_scrub_plan_parallel(
+        root: &Path,
+        plan: ScrubPlan,
+        report: &mut TakeoverReport,
+        on_progress: &(impl Fn(TakeoverProgress) + Sync),
+    ) {
+        let total = (plan.file_actions.len() + plan.dirs_postorder.len()) as u64;
+        if total > 0 {
+            on_progress(TakeoverProgress::Scrubbing { done: 0, total });
+        }
+
+        let mut stubs: Vec<PathBuf> = Vec::new();
+        let mut reverts: Vec<PathBuf> = Vec::new();
+        for action in plan.file_actions {
+            match action {
+                FileScrubAction::RemoveDehydratedStub(p) => stubs.push(p),
+                FileScrubAction::RevertPlaceholder(p) => reverts.push(p),
+            }
+        }
+
+        let done_counter = AtomicU64::new(0);
+        if stubs.len() > 256 {
+            let workers = std::thread::available_parallelism()
+                .map(|n| n.get().clamp(2, 8))
+                .unwrap_or(4);
+            let chunk_size = stubs.len().div_ceil(workers);
+            let removed = AtomicU64::new(0);
+            let locked_stubs: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+            let logged = AtomicU64::new(0);
+            std::thread::scope(|scope| {
+                for chunk in stubs.chunks(chunk_size) {
+                    let removed = &removed;
+                    let locked_stubs = &locked_stubs;
+                    let logged = &logged;
+                    let done_counter = &done_counter;
+                    scope.spawn(move || {
+                        for path in chunk {
+                            match remove_stub_fast(path) {
+                                Ok(()) => {
+                                    removed.fetch_add(1, Ordering::Relaxed);
+                                }
+                                Err(e) => {
+                                    if logged.fetch_add(1, Ordering::Relaxed) < 5 {
+                                        bd_activity::log_warn(
+                                            "folder",
+                                            "takeover",
+                                            format!("remove_stub failed for {}: {e}", path.display()),
+                                        );
+                                    }
+                                    if let Ok(mut guard) = locked_stubs.lock() {
+                                        guard.push(path.clone());
+                                    }
+                                }
+                            }
+                            let done = done_counter.fetch_add(1, Ordering::Relaxed) + 1;
+                            if done.is_multiple_of(256) {
+                                on_progress(TakeoverProgress::Scrubbing { done, total });
+                            }
+                        }
+                    });
+                }
+            });
+            report.removed_dehydrated_stubs += removed.load(Ordering::Relaxed);
+            if let Ok(mut locked) = locked_stubs.into_inner() {
+                report.locked_foreign_placeholders.append(&mut locked);
+            }
+        } else {
+            let mut applier = WinApplier::new();
+            for path in stubs {
+                match applier.remove_stub(&path) {
+                    Ok(()) => report.removed_dehydrated_stubs += 1,
+                    Err(()) => report.locked_foreign_placeholders.push(path),
+                }
+                let done = done_counter.fetch_add(1, Ordering::Relaxed) + 1;
+                if done.is_multiple_of(256) {
+                    on_progress(TakeoverProgress::Scrubbing { done, total });
+                }
+            }
+        }
+
+        let mut applier = WinApplier::new();
+        for path in reverts {
+            match applier.revert_file(&path) {
+                Ok(()) => report.reverted_placeholders += 1,
+                Err(()) => report.locked_foreign_placeholders.push(path),
+            }
+            let done = done_counter.fetch_add(1, Ordering::Relaxed) + 1;
+            if done.is_multiple_of(256) {
+                on_progress(TakeoverProgress::Scrubbing { done, total });
+            }
+        }
+
+        // Process placeholder directories bottom-up so children are always clean before their parent.
+        for (dir, was_unpopulated) in plan.dirs_postorder.into_iter().rev() {
+            if was_unpopulated && applier.remove_empty_dir(&dir).is_ok() {
+                report.removed_empty_cloud_dirs += 1;
+                let done = done_counter.fetch_add(1, Ordering::Relaxed) + 1;
+                if done.is_multiple_of(256) {
+                    on_progress(TakeoverProgress::Scrubbing { done, total });
+                }
+                continue;
+            }
+            if applier.is_dir_placeholder(&dir) {
+                match applier.revert_dir(&dir) {
+                    Ok(()) => report.reverted_placeholders += 1,
+                    Err(()) => report.locked_foreign_placeholders.push(dir),
+                }
+            }
+            let done = done_counter.fetch_add(1, Ordering::Relaxed) + 1;
+            if done.is_multiple_of(256) {
+                on_progress(TakeoverProgress::Scrubbing { done, total });
+            }
+        }
+
+        // Finally, revert the root directory itself if it still carries placeholder metadata.
+        if plan.root_is_placeholder && applier.is_dir_placeholder(root) && applier.revert_dir(root).is_ok() {
+            report.reverted_placeholders += 1;
+        }
+        if total > 0 {
+            on_progress(TakeoverProgress::Scrubbing { done: total, total });
+        }
     }
 
     /// Non-hydrating, read-only probe checking whether `path` can be opened for
@@ -876,21 +1135,23 @@ mod win {
         opts.open(path).is_ok()
     }
 
-    /// Probes the foreign placeholder paths already collected in `plan` for write-attribute
-    /// access without re-traversing the directory tree.
+    /// Probes only hydrated files (`RevertPlaceholder`) and populated placeholder directories
+    /// for write-attribute access before `unregister()`.
+    ///
+    /// Dehydrated stubs and unpopulated cloud directories cannot hold open application handles
+    /// and are scrubbed by `SyncRootId::unregister()`, so skipping them cuts preflight from
+    /// hundreds of thousands of syscalls down to milliseconds.
     fn probe_locked_in_plan(root: &Path, plan: &super::planner::ScrubPlan) -> Vec<PathBuf> {
         let mut locked = Vec::new();
         for action in &plan.file_actions {
-            let path = match action {
-                super::planner::FileScrubAction::RemoveDehydratedStub(p)
-                | super::planner::FileScrubAction::RevertPlaceholder(p) => p,
-            };
-            if !probe_write_attributes(path, false) {
-                locked.push(path.clone());
+            if let super::planner::FileScrubAction::RevertPlaceholder(path) = action {
+                if !probe_write_attributes(path, false) {
+                    locked.push(path.clone());
+                }
             }
         }
-        for (dir, _) in &plan.dirs_postorder {
-            if !probe_write_attributes(dir, true) {
+        for (dir, was_unpopulated) in &plan.dirs_postorder {
+            if !was_unpopulated && !probe_write_attributes(dir, true) {
                 locked.push(dir.clone());
             }
         }
@@ -1001,8 +1262,8 @@ mod win {
 #[cfg(windows)]
 pub use win::{
     audit_folder, audit_folder_with_sync_roots, convert_for_test, is_dir_unpopulated_path, is_fully_hydrated_on_disk,
-    is_placeholder, list_sync_roots, pin_state_of, prepare_in_place_takeover, restore_pin_states,
-    scrub_remaining_placeholders, sync_root_at,
+    is_placeholder, list_sync_roots, pin_state_of, prepare_in_place_takeover, prepare_in_place_takeover_with_progress,
+    restore_pin_states, scrub_remaining_placeholders, sync_root_at,
 };
 
 #[cfg(test)]
@@ -1078,10 +1339,15 @@ mod tests {
             self.nodes.get(path).map(|n| n.attrs)
         }
 
-        fn read_dir(&mut self, dir: &Path) -> std::io::Result<Vec<(String, PathBuf)>> {
+        fn read_dir(&mut self, dir: &Path) -> std::io::Result<Vec<(String, PathBuf, Option<EntryAttrs>)>> {
             self.nodes
                 .get(dir)
-                .map(|n| n.children.clone())
+                .map(|n| {
+                    n.children
+                        .iter()
+                        .map(|(name, p)| (name.clone(), p.clone(), None))
+                        .collect()
+                })
                 .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "missing dir"))
         }
 

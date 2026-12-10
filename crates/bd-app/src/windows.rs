@@ -524,7 +524,15 @@ impl Host for WindowsHost {
     fn take_over_onedrive_folder_without_stopping(
         &self,
         onedrive_folder: &std::path::Path,
+        account_data_dir: &std::path::Path,
+    ) -> Result<crate::host::TakeoverSummary, String> {
+        self.take_over_onedrive_folder_with_progress(onedrive_folder, account_data_dir, &|_| {})
+    }
+    fn take_over_onedrive_folder_with_progress(
+        &self,
+        onedrive_folder: &std::path::Path,
         _account_data_dir: &std::path::Path,
+        on_progress: &(dyn Fn(crate::host::TakeoverStageProgress) + Sync),
     ) -> Result<crate::host::TakeoverSummary, String> {
         let data_dir = self.mounted.data_dir();
         // Snapshot previous folder config so any failure restores everything cleanly.
@@ -623,7 +631,28 @@ impl Host for WindowsHost {
             allow_unregistered: true,
             ignore_locked: false,
         };
-        let report = match bd_cloudfiles::takeover::prepare_in_place_takeover(onedrive_folder, "OneDrive", &opts) {
+        let report = match bd_cloudfiles::takeover::prepare_in_place_takeover_with_progress(
+            onedrive_folder,
+            "OneDrive",
+            &opts,
+            |p| {
+                let mapped = match p {
+                    bd_cloudfiles::takeover::TakeoverProgress::Scanning { scanned } => {
+                        crate::host::TakeoverStageProgress::Scanning { scanned }
+                    }
+                    bd_cloudfiles::takeover::TakeoverProgress::Preflight => {
+                        crate::host::TakeoverStageProgress::Preflight
+                    }
+                    bd_cloudfiles::takeover::TakeoverProgress::Unregistering => {
+                        crate::host::TakeoverStageProgress::Unregistering
+                    }
+                    bd_cloudfiles::takeover::TakeoverProgress::Scrubbing { done, total } => {
+                        crate::host::TakeoverStageProgress::Scrubbing { done, total }
+                    }
+                };
+                on_progress(mapped);
+            },
+        ) {
             Ok(report) => report,
             Err(e) => return Err(rollback(e.to_string())),
         };
@@ -667,6 +696,7 @@ impl Host for WindowsHost {
 
         // 6. Register & mount BetterDrive at that exact path; `reconcile()` adopts every
         //    matching directory and hash-verified hydrated file with zero re-download.
+        on_progress(crate::host::TakeoverStageProgress::Mounting);
         if let Err(e) = self.start_engine() {
             return Err(rollback(e));
         }

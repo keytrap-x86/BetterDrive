@@ -112,9 +112,14 @@ pub enum MigrationOverallPhase {
 pub enum MigrationDriveStage {
     Pending,
     Resolving,
-    Indexing { items: u64, total: u64 },
+    Indexing {
+        items: u64,
+        total: u64,
+    },
     Indexed,
-    TakingOver,
+    TakingOver {
+        progress: Option<crate::host::TakeoverStageProgress>,
+    },
     Done,
     Failed(String),
 }
@@ -1827,7 +1832,7 @@ impl Accounts {
                             {
                                 let mut guard = progress_for_bg.lock().unwrap_or_else(|p| p.into_inner());
                                 if let Some(d) = guard.drives.get_mut(idx) {
-                                    d.stage = MigrationDriveStage::TakingOver;
+                                    d.stage = MigrationDriveStage::TakingOver { progress: None };
                                 }
                             }
                             let step_res: Result<(), String> = if do_in_place
@@ -1835,7 +1840,13 @@ impl Accounts {
                                 && drive.can_take_over_in_place
                                 && host.supports_in_place_takeover()
                             {
-                                match host.take_over_onedrive_folder_without_stopping(&drive.folder, data_dir) {
+                                let progress_cb = &progress_for_bg;
+                                match host.take_over_onedrive_folder_with_progress(&drive.folder, data_dir, &|p| {
+                                    let mut guard = progress_cb.lock().unwrap_or_else(|e| e.into_inner());
+                                    if let Some(d) = guard.drives.get_mut(idx) {
+                                        d.stage = MigrationDriveStage::TakingOver { progress: Some(p) };
+                                    }
+                                }) {
                                     Ok(summary) => {
                                         summaries.push(summary);
                                         Ok(())
