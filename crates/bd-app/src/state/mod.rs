@@ -38,7 +38,9 @@ use crate::settings::{Appearance, Settings};
 pub(crate) use engine::{call, call_detailed, EngineClient};
 #[cfg(all(test, target_os = "linux"))]
 pub(crate) use migration_match::select_matching_takeover_drive;
-pub use migration_match::{onedrive_warning_count, show_overview_onedrive_card, show_settings_onedrive_section};
+pub use migration_match::{
+    onedrive_warning_count, show_macos_login_items_button, show_overview_onedrive_card, show_settings_onedrive_section,
+};
 pub(crate) use types::{activity_changed, task_belongs_to_account, SharedGlobalSnapshot};
 pub use types::{
     format_profile_folders, group_thousands, human_size, Account, DiskUsage, DownloadCheck, DownloadEstimate,

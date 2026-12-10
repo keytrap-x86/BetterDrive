@@ -408,6 +408,13 @@ pub fn show_settings_onedrive_section(
     onedrive.is_some() || takeover_active || (supports_profile_migration && !migrated_folders.is_empty())
 }
 
+/// Whether the macOS "Login Items" shortcut button should be shown in Settings.
+/// Shown whenever OneDrive is detected on macOS so the user can disable OneDrive
+/// autostart even if BetterDrive could not stop OneDrive automatically.
+pub fn show_macos_login_items_button(onedrive: Option<&OneDriveFound>, is_macos: bool) -> bool {
+    is_macos && onedrive.is_some()
+}
+
 /// Resolves account-scoped selective sync folder exclusions to OneDrive item IDs
 /// via the engine bridge and persists them into `prefs.hidden_folders`.
 ///
