@@ -2,6 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::os::windows::fs::{MetadataExt as _, OpenOptionsExt as _};
+use std::os::windows::io::AsRawHandle as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -504,6 +505,9 @@ pub fn mount(
             return Err(system("watching the folder")(e));
         }
     };
+    if root_has_unmarked_entries(path, source.as_ref()) {
+        stale.store(true, Ordering::SeqCst);
+    }
     let delete_worker = spawn_delete_worker(
         deletes.clone(),
         source.clone(),
@@ -1124,6 +1128,78 @@ fn mark_file_state(path: &Path, blob: Vec<u8>, in_sync: bool) -> Result<(), Stri
         }
     }
     Err(said.join("; "))
+}
+
+/// Converts an existing plain NTFS directory into a BetterDrive Cloud Files placeholder.
+///
+/// Empty directories are marked with `CF_CONVERT_FLAG_ENABLE_ON_DEMAND_POPULATION` so
+/// Windows asks [`Filter::fetch_placeholders`] when opened; non-empty directories fall back
+/// to a populated placeholder so existing resident children remain accessible.
+/// Returns `Ok(true)` when on-demand population was enabled.
+fn adopt_existing_dir_placeholder(path: &Path, entry: &Entry) -> Result<bool, String> {
+    use windows_sys::Win32::Foundation::HANDLE;
+    use windows_sys::Win32::Storage::CloudFilters::{
+        CfConvertToPlaceholder, CF_CONVERT_FLAG_ENABLE_ON_DEMAND_POPULATION, CF_CONVERT_FLAG_MARK_IN_SYNC,
+    };
+
+    let is_empty = std::fs::read_dir(path)
+        .map(|mut rd| rd.next().is_none())
+        .unwrap_or(false);
+    let handle = std::fs::OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES | WRITE_DAC)
+        .share_mode(0x7)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path)
+        .map_err(|e| e.to_string())?;
+    let blob = mark(entry);
+    if is_empty {
+        // SAFETY: `handle` is an open directory handle with attribute/DAC write access
+        // and `blob` points to `blob.len()` valid bytes for the duration of the call.
+        let hr = unsafe {
+            CfConvertToPlaceholder(
+                handle.as_raw_handle() as HANDLE,
+                blob.as_ptr().cast(),
+                blob.len() as u32,
+                CF_CONVERT_FLAG_MARK_IN_SYNC | CF_CONVERT_FLAG_ENABLE_ON_DEMAND_POPULATION,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        if hr >= 0 {
+            return Ok(true);
+        }
+    }
+    // SAFETY: `handle` is an open directory handle with attribute/DAC write access
+    // and `blob` points to `blob.len()` valid bytes for the duration of the call.
+    let hr = unsafe {
+        CfConvertToPlaceholder(
+            handle.as_raw_handle() as HANDLE,
+            blob.as_ptr().cast(),
+            blob.len() as u32,
+            CF_CONVERT_FLAG_MARK_IN_SYNC,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    };
+    if hr >= 0 {
+        Ok(false)
+    } else {
+        Err(std::io::Error::from_raw_os_error(hr).to_string())
+    }
+}
+
+fn root_has_unmarked_entries(root: &Path, source: &dyn Source) -> bool {
+    if !listed(root) {
+        return false;
+    }
+    let Ok(entries) = find_dir_entries_with_size(root) else {
+        return false;
+    };
+    entries.into_iter().any(|(name, attrs, reparse_tag, _)| {
+        let is_symlink = attrs & FILE_ATTRIBUTE_REPARSE_POINT != 0
+            && (reparse_tag == IO_REPARSE_TAG_SYMLINK || reparse_tag == IO_REPARSE_TAG_MOUNT_POINT);
+        !is_symlink && attrs & FILE_ATTRIBUTE_REPARSE_POINT == 0 && !source.stays_local(&name)
+    })
 }
 
 fn mark_file(path: &Path, blob: Vec<u8>) -> Result<(), String> {
@@ -1908,15 +1984,14 @@ fn reconcile_dir(
             // Adopt an existing unmarked local directory that matches a remote folder
             // instead of failing placeholder creation with ERROR_ALREADY_EXISTS.
             if entry.is_folder && std::fs::symlink_metadata(&local).is_ok_and(|m| m.is_dir()) {
-                let converted = Placeholder::options().write_access().open(&local).and_then(|mut p| {
-                    p.convert_to_placeholder(ConvertOptions::default().blob(mark(entry)).mark_in_sync(), None)
-                        .map(|_| ())
-                });
-                match converted {
-                    Ok(()) => {
+                match adopt_existing_dir_placeholder(&local, entry) {
+                    Ok(on_demand) => {
                         apply_item_permissions(&local, entry, filter);
                         updated_items.push(local.clone());
-                        subdirs.push((local, entry.id.clone(), false));
+                        done.updated += 1;
+                        if !on_demand {
+                            subdirs.push((local, entry.id.clone(), false));
+                        }
                         continue;
                     }
                     Err(e) => {
@@ -3719,22 +3794,20 @@ impl Filter {
                 .flatten()
                 .filter(|e| e.is_folder);
             if let Some(entry) = existing {
-                let converted = Placeholder::options()
-                    .write_access()
-                    .open(path)
-                    .and_then(|mut placeholder| {
-                        placeholder
-                            .convert_to_placeholder(ConvertOptions::default().blob(mark(&entry)).mark_in_sync(), None)
-                            .map(|_| ())
-                    });
-                match converted {
-                    Ok(()) => tell_shell_item(path.to_owned()),
-                    Err(e) => self.note(format!("marking folder {}: {e}", path.display())),
-                }
-                // Reconcile this folder so any cloud-only siblings appear alongside local files.
-                self.ctx.stale.store(true, Ordering::SeqCst);
-                if let Ok(children) = std::fs::read_dir(path) {
-                    queue.extend(children.flatten().map(|child| child.path()));
+                match adopt_existing_dir_placeholder(path, &entry) {
+                    Ok(on_demand) => {
+                        tell_shell_item(path.to_owned());
+                        if !on_demand {
+                            self.ctx.stale.store(true, Ordering::SeqCst);
+                            if let Ok(children) = std::fs::read_dir(path) {
+                                queue.extend(children.flatten().map(|child| child.path()));
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        self.note(format!("marking folder {}: {e}", path.display()));
+                        self.ctx.stale.store(true, Ordering::SeqCst);
+                    }
                 }
                 return Outcome::Nothing;
             }
@@ -4503,7 +4576,29 @@ impl SyncFilter for Filter {
             }
         }
         let dir_path = request.path();
-        for entry in &safe_entries {
+        for (entry, p) in safe_entries.iter().zip(placeholders.iter()) {
+            if p.result().is_err_and(|e| ALREADY_THERE.contains(&(e.code().0 as u32))) {
+                if let Some(child_path) = safe_entry_path(&dir_path, entry) {
+                    if placeholder_info(&child_path).is_none() {
+                        if entry.is_folder && std::fs::symlink_metadata(&child_path).is_ok_and(|m| m.is_dir()) {
+                            match adopt_existing_dir_placeholder(&child_path, entry) {
+                                Ok(on_demand) => {
+                                    apply_item_permissions(&child_path, entry, self);
+                                    if !on_demand {
+                                        self.ctx.stale.store(true, Ordering::SeqCst);
+                                    }
+                                    tell_shell_item(child_path);
+                                }
+                                Err(e) => self.note(format!("marking folder {}: {e}", child_path.display())),
+                            }
+                        } else if !entry.is_folder && std::fs::symlink_metadata(&child_path).is_ok_and(|m| m.is_file())
+                        {
+                            self.ctx.stale.store(true, Ordering::SeqCst);
+                        }
+                    }
+                }
+                continue;
+            }
             if let Some(child_path) = safe_entry_path(&dir_path, entry) {
                 apply_item_permissions(&child_path, entry, self);
             }

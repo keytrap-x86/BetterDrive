@@ -670,7 +670,7 @@ impl SharePointClient {
                 "RoleDefinitionDelete": true,
                 "RoleDefinitionUpdate": true,
                 "SecurityPolicy": true,
-                "FetchLimit": GET_CHANGES_FETCH_LIMIT,
+                "FetchLimit": GET_CHANGES_FETCH_LIMIT.to_string(),
                 "ChangeTokenStart": {
                     "StringValue": change_token
                 }
@@ -1186,6 +1186,11 @@ mod tests {
                         r#"{"odata.error":{"message":{"value":"Specified argument was out of the range of valid values. Parameter name: ChangeToken"}}}"#.to_owned(),
                     )
                 } else if first_line.contains("GetChanges") {
+                    let expected_limit = format!("\"FetchLimit\":\"{GET_CHANGES_FETCH_LIMIT}\"");
+                    assert!(
+                        req.contains(&expected_limit),
+                        "FetchLimit must be a string for SharePoint Edm.Int64: {req}"
+                    );
                     (
                         "200 OK",
                         serde_json::json!({
