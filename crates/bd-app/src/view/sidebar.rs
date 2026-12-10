@@ -277,12 +277,10 @@ impl MainView {
             }
         }
 
-        const BASE_ROW_H: f32 = 44.0;
-        const PROGRESS_EXTRA_H: f32 = 24.0;
-        const ROW_GAP: f32 = 4.0;
+        let (base_row_h, progress_extra_h, row_gap) = crate::scale::sidebar_account_heights(window.rem_size().into());
 
         let mut target_y = 0.0_f32;
-        let mut target_h = BASE_ROW_H;
+        let mut target_h = base_row_h;
         let mut cursor_y = 0.0_f32;
         let mut rows_data = Vec::with_capacity(ordered.len());
         for (index, nested_library) in ordered {
@@ -325,15 +323,15 @@ impl MainView {
             };
             let overview = account.sync_overview();
             let row_h = if overview.is_some() {
-                BASE_ROW_H + PROGRESS_EXTRA_H
+                base_row_h + progress_extra_h
             } else {
-                BASE_ROW_H
+                base_row_h
             };
             if index == shown {
                 target_y = cursor_y;
                 target_h = row_h;
             }
-            cursor_y += row_h + ROW_GAP;
+            cursor_y += row_h + row_gap;
             rows_data.push((index, is_library, primary, subtitle, status_dot, overview, row_h));
         }
 
@@ -363,7 +361,7 @@ impl MainView {
             .border_color(tokens.border)
             .when(!tokens.dark, |el| el.shadow_xs());
 
-        let mut drive_rows = v_flex().relative().gap(px(ROW_GAP));
+        let mut drive_rows = v_flex().relative().gap(px(row_gap));
         for (index, is_library, primary, subtitle, status_dot, sync_overview, row_h) in rows_data {
             let active = index == shown;
             let item_id = SharedString::from(format!("account-{index}"));
@@ -407,9 +405,10 @@ impl MainView {
                                             .truncate()
                                             .child(primary),
                                     )
-                                    .children(subtitle.map(|sub| {
-                                        div().text_size(px(11.)).text_color(tokens.muted).truncate().child(sub)
-                                    })),
+                                    .children(
+                                        subtitle
+                                            .map(|sub| div().text_xs().text_color(tokens.muted).truncate().child(sub)),
+                                    ),
                             )
                             .when_some(status_dot, |item, color| {
                                 item.child(div().size(px(6.)).flex_none().rounded_full().bg(color))
@@ -431,7 +430,7 @@ impl MainView {
                                 .gap_0p5()
                                 .child(
                                     div()
-                                        .text_size(px(10.5))
+                                        .text_xs()
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(tokens.active_text)
                                         .truncate()
@@ -467,7 +466,7 @@ impl MainView {
             .justify_between()
             .child(
                 div()
-                    .text_size(px(11.))
+                    .text_xs()
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(tokens.muted)
                     .child(text(t!("nav.drive"))),
@@ -517,12 +516,11 @@ impl MainView {
             .count();
         let settings_warning_count = self.app.read(cx).onedrive_warning_count();
 
-        const NAV_ROW_H: f32 = 36.0;
-        const NAV_GAP: f32 = 2.0;
+        let (nav_row_h, nav_gap) = crate::scale::sidebar_nav_heights(window.rem_size().into());
         let nav_idx = Self::page_index(current);
         let nav_pill_y = transition(
             "sidebar-nav-pill-y",
-            nav_idx as f32 * (NAV_ROW_H + NAV_GAP),
+            nav_idx as f32 * (nav_row_h + nav_gap),
             crate::motion::spatial(crate::motion::DURATION_NORMAL),
             window,
             cx,
@@ -532,7 +530,7 @@ impl MainView {
             .top(px(nav_pill_y))
             .left_0()
             .right_0()
-            .h(px(NAV_ROW_H))
+            .h(px(nav_row_h))
             .rounded(px(8.))
             .bg(linear_gradient(
                 90.0,
@@ -550,7 +548,7 @@ impl MainView {
             let fh = focus_handle(id, window, cx);
             h_flex()
                 .id(id)
-                .h(px(NAV_ROW_H))
+                .h(px(nav_row_h))
                 .px(px(9.))
                 .gap_2p5()
                 .items_center()
@@ -612,7 +610,7 @@ impl MainView {
         let nav_group = div().relative().child(nav_sliding_bg).child(
             v_flex()
                 .relative()
-                .gap(px(NAV_GAP))
+                .gap(px(nav_gap))
                 .child(nav_sync)
                 .child(nav_activity)
                 .child(nav_settings),

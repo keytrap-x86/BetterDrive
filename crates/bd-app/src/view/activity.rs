@@ -8,7 +8,7 @@ use gpui_kit::component::{
     v_virtual_list, ActiveTheme, Icon, Sizable as _,
 };
 use gpui_kit::{
-    div, point, prelude::FluentBuilder as _, px, size, AnyElement, Context, Div, Entity, FontWeight,
+    div, point, prelude::FluentBuilder as _, px, rems, size, AnyElement, Context, Div, Entity, FontWeight,
     InteractiveElement as _, IntoElement, ParentElement as _, Pixels, SharedString, Size, Styled as _, Window,
 };
 use rust_i18n::t;
@@ -326,21 +326,21 @@ impl MainView {
                 .map(|t| t.with_timezone(&chrono::Local).date_naive() != today)
                 .unwrap_or(false)
         });
-        let time_col_w = if has_older_dates { 84. } else { 42. };
+        let rem_px: f32 = window.rem_size().into();
+        let time_col_w = crate::scale::activity_time_col_width(has_older_dates, rem_px);
         let mono_font = cx.theme().mono_font_family.clone();
         let has_filtered = !filtered_indices.is_empty();
         let mut recent = card(palette);
         if has_filtered {
-            const ROW_TWO_LINE: f32 = 56.;
-            const ROW_ONE_LINE: f32 = 38.;
+            let (row_one_line, row_two_line) = crate::scale::activity_row_heights(rem_px);
             let item_sizes: Rc<Vec<Size<Pixels>>> = Rc::new(
                 filtered_indices
                     .iter()
                     .map(|&src_idx| {
                         let h = if activity.recent[src_idx].what.is_empty() {
-                            ROW_ONE_LINE
+                            row_one_line
                         } else {
-                            ROW_TWO_LINE
+                            row_two_line
                         };
                         size(px(0.), px(h))
                     })
@@ -364,9 +364,9 @@ impl MainView {
                             continue;
                         };
                         let row_h = if past.what.is_empty() {
-                            ROW_ONE_LINE
+                            row_one_line
                         } else {
-                            ROW_TWO_LINE
+                            row_two_line
                         };
                         let when = chrono::DateTime::from_timestamp(past.time as i64, 0)
                             .map(|t| t.with_timezone(&chrono::Local))
@@ -415,7 +415,7 @@ impl MainView {
                         };
                         let icon_el: AnyElement = if past.what.is_empty() {
                             div()
-                                .w(px(28.))
+                                .w(rems(1.75))
                                 .flex_none()
                                 .flex()
                                 .items_center()
@@ -434,7 +434,7 @@ impl MainView {
                                 item_color
                             };
                             div()
-                                .size(px(28.))
+                                .size(rems(1.75))
                                 .flex_none()
                                 .rounded(px(7.))
                                 .bg(bg)
@@ -635,7 +635,7 @@ impl MainView {
                         .child(
                             Input::new(&activity_search_input)
                                 .cleanable(true)
-                                .h(px(34.))
+                                .h(rems(2.125))
                                 .rounded(px(8.)),
                         ),
                 )

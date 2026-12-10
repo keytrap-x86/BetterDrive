@@ -11,8 +11,8 @@ use gpui_kit::component::{
     h_flex, v_flex, Disableable as _, Icon, Sizable as _,
 };
 use gpui_kit::{
-    canvas, div, point, prelude::FluentBuilder as _, px, AnyElement, App, Div, ElementId, FocusHandle, FontWeight,
-    Hsla, InteractiveElement as _, IntoElement, ParentElement as _, PathBuilder, SharedString, Stateful,
+    canvas, div, point, prelude::FluentBuilder as _, px, rems, AnyElement, App, Div, ElementId, FocusHandle,
+    FontWeight, Hsla, InteractiveElement as _, IntoElement, ParentElement as _, PathBuilder, SharedString, Stateful,
     StatefulInteractiveElement as _, Styled as _, Window,
 };
 
@@ -51,12 +51,13 @@ pub fn sample_entrance(started_at: Instant, duration_ms: u64, window: &mut Windo
     1.0 - (1.0 - raw).powi(4)
 }
 
-/// Primary call-to-action button (comfortable 32px height).
+/// Primary call-to-action button (comfortable 2rem / 32px height at 100%).
 /// Use sparingly: one primary action per section or confirmation flow.
 pub fn btn_primary(id: impl Into<ElementId>) -> Button {
     Button::new(id)
         .primary()
-        .h(px(32.))
+        .h(rems(2.0))
+        .min_h(px(MIN_POINTER_TARGET_PX))
         .px_3p5()
         .rounded(px(8.))
         .font_weight(FontWeight::MEDIUM)
@@ -67,17 +68,19 @@ pub fn btn_primary(id: impl Into<ElementId>) -> Button {
 pub fn btn_primary_lg(id: impl Into<ElementId>) -> Button {
     Button::new(id)
         .primary()
-        .h(px(36.))
+        .h(rems(2.25))
+        .min_h(px(MIN_POINTER_TARGET_PX))
         .px_4()
         .rounded(px(8.))
         .font_weight(FontWeight::MEDIUM)
         .cursor_pointer()
 }
 
-/// Standard bordered secondary action button (comfortable 32px height).
+/// Standard bordered secondary action button (comfortable 2rem / 32px height at 100%).
 pub fn btn_secondary(id: impl Into<ElementId>) -> Button {
     Button::new(id)
-        .h(px(32.))
+        .h(rems(2.0))
+        .min_h(px(MIN_POINTER_TARGET_PX))
         .px_3p5()
         .rounded(px(8.))
         .font_weight(FontWeight::MEDIUM)
@@ -88,7 +91,8 @@ pub fn btn_secondary(id: impl Into<ElementId>) -> Button {
 #[allow(dead_code)]
 pub fn btn_secondary_lg(id: impl Into<ElementId>) -> Button {
     Button::new(id)
-        .h(px(36.))
+        .h(rems(2.25))
+        .min_h(px(MIN_POINTER_TARGET_PX))
         .px_3p5()
         .rounded(px(8.))
         .font_weight(FontWeight::MEDIUM)
@@ -114,30 +118,34 @@ pub fn btn_ghost(id: impl Into<ElementId>, tokens: Tokens, cx: &App) -> Button {
         .active(tokens.active_subtle);
     Button::new(id)
         .custom(variant)
-        .h(px(30.))
+        .h(rems(1.875))
+        .min_h(px(MIN_POINTER_TARGET_PX))
         .px_3()
         .rounded(px(8.))
         .font_weight(FontWeight::MEDIUM)
         .cursor_pointer()
 }
 
-/// Destructive confirmation button (comfortable 32px height).
+/// Destructive confirmation button (comfortable 2rem / 32px height at 100%).
 pub fn btn_danger(id: impl Into<ElementId>) -> Button {
     Button::new(id)
         .danger()
-        .h(px(32.))
+        .h(rems(2.0))
+        .min_h(px(MIN_POINTER_TARGET_PX))
         .px_3p5()
         .rounded(px(8.))
         .font_weight(FontWeight::MEDIUM)
         .cursor_pointer()
 }
 
-/// Comfortable square icon-only trigger (30px default; use [`btn_icon_compact`] for compact 24px slots).
+/// Comfortable square icon-only trigger (1.875rem / 30px at 100%; use [`btn_icon_compact`] for compact 24px slots).
 /// Requires a localized `label` attached as a tooltip so every icon-only control has a visible label.
 pub fn btn_icon(id: impl Into<ElementId>, icon: IconName, label: impl Into<SharedString>) -> Button {
     Button::new(id)
         .ghost()
-        .size(px(30.))
+        .size(rems(1.875))
+        .min_w(px(MIN_POINTER_TARGET_PX))
+        .min_h(px(MIN_POINTER_TARGET_PX))
         .rounded(px(8.))
         .icon(Icon::new(icon))
         .tooltip(label)
@@ -152,7 +160,7 @@ pub fn btn_icon_compact(id: impl Into<ElementId>, icon: IconName, label: impl In
         .xsmall()
         .min_w(px(MIN_POINTER_TARGET_PX))
         .min_h(px(MIN_POINTER_TARGET_PX))
-        .size(px(MIN_POINTER_TARGET_PX))
+        .size(rems(1.5))
         .rounded(px(6.))
         .icon(Icon::new(icon))
         .tooltip(label)
@@ -409,11 +417,11 @@ pub fn segmented<F>(
 where
     F: Fn(usize, &mut Window, &mut App) + 'static,
 {
-    // Compute equal segment width generously from the longest option label so English
-    // and French labels fit comfortably without clipping while enabling crisp sliding geometry.
+    // Compute equal segment width generously from the longest option label and current
+    // rem_size so English and French labels fit comfortably from 85% to 200% zoom.
     let max_chars = options.iter().map(|(_, l)| l.chars().count()).max().unwrap_or(4);
-    let seg_w = ((max_chars as f32) * 7.6 + 24.0).clamp(64.0, 118.0);
-    segmented_sized(id, options, active_index, seg_w, 28.0, tokens, window, cx, on_select)
+    let (seg_w, seg_h) = crate::scale::segmented_geometry(max_chars, window.rem_size().into());
+    segmented_sized(id, options, active_index, seg_w, seg_h, tokens, window, cx, on_select)
 }
 
 /// Recessed-track segmented control with explicit segment width and height.
@@ -529,7 +537,8 @@ where
     let fh = focus_handle(id, window, cx);
     h_flex()
         .id(id)
-        .h(px(32.))
+        .h(rems(2.0))
+        .min_h(px(MIN_POINTER_TARGET_PX))
         .px_3()
         .gap_1p5()
         .items_center()
@@ -681,7 +690,7 @@ where
         .child(div().size(px(5.5)).flex_none().rounded_full().bg(color))
         .child(
             div()
-                .text_size(px(10.5))
+                .text_xs()
                 .font_family(Tokens::mono_font())
                 .text_color(if selected { tokens.fg } else { tokens.muted })
                 .whitespace_nowrap()
@@ -741,7 +750,8 @@ impl SemanticTone {
 pub fn status_pill(tone: SemanticTone, label: SharedString, tokens: Tokens) -> Div {
     let dot_color = tone.accent(tokens);
     h_flex()
-        .h(px(28.))
+        .h(rems(1.75))
+        .min_h(px(MIN_POINTER_TARGET_PX))
         .gap_1p5()
         .items_center()
         .px_2p5()
@@ -766,8 +776,8 @@ pub fn count_badge(count: usize, tone: SemanticTone, tokens: Tokens) -> Div {
     };
     let (bg, fg) = tone.badge_colors(tokens);
     div()
-        .min_w(px(18.))
-        .h(px(18.))
+        .min_w(rems(1.125))
+        .h(rems(1.125))
         .px_1p5()
         .flex()
         .flex_none()
@@ -775,8 +785,8 @@ pub fn count_badge(count: usize, tone: SemanticTone, tokens: Tokens) -> Div {
         .justify_center()
         .rounded_full()
         .bg(bg)
-        .text_size(px(11.))
-        .line_height(px(11.))
+        .text_xs()
+        .line_height(rems(0.75))
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(fg)
         .child(label)

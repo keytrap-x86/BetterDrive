@@ -6,14 +6,14 @@ use gpui_kit::component::{
     menu::{DropdownMenu, PopupMenu, PopupMenuItem},
 };
 use gpui_kit::{
-    div, img, linear_color_stop, linear_gradient, point, px, rgb, AnyElement, Bounds, Context, Entity, FontWeight,
-    Hsla, IntoElement, ParentElement as _, PathBuilder, Pixels, SharedString, Styled as _, Window,
+    div, img, linear_color_stop, linear_gradient, point, px, rems, rgb, AnyElement, Bounds, Context, Entity,
+    FontWeight, Hsla, IntoElement, ParentElement as _, PathBuilder, Pixels, SharedString, Styled as _, Window,
 };
 use rust_i18n::t;
 
 use crate::state::AppState;
 use crate::theme::Tokens;
-use crate::ui::btn_icon;
+use crate::ui::{btn_icon, MIN_POINTER_TARGET_PX};
 
 use super::{LoginPrompt, MainView};
 
@@ -123,8 +123,8 @@ pub(super) fn wordmark(height: f32, palette: Tokens) -> impl IntoElement {
 pub(super) fn titlebar_wordmark(palette: Tokens) -> impl IntoElement {
     h_flex()
         .items_baseline()
-        .text_size(px(14.))
-        .line_height(px(16.))
+        .text_sm()
+        .line_height(rems(1.0))
         .child(
             div()
                 .font_weight(FontWeight::SEMIBOLD)
@@ -291,7 +291,8 @@ impl ItemMenu {
                 let accessible = title.clone();
                 PopupMenuItem::element(move |_, _| {
                     h_flex()
-                        .h(px(26.))
+                        .h(rems(1.625))
+                        .min_h(px(MIN_POINTER_TARGET_PX))
                         .flex_1()
                         .items_center()
                         .whitespace_nowrap()

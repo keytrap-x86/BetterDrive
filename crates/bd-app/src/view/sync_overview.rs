@@ -215,7 +215,7 @@ impl MainView {
                                             div()
                                                 .flex_1()
                                                 .min_w_0()
-                                                .text_size(px(11.))
+                                                .text_xs()
                                                 .text_color(palette.muted.opacity(0.8))
                                                 .truncate()
                                                 .child(hint),
@@ -365,6 +365,7 @@ impl MainView {
                     })),
             ),
         );
+        let rem_px: f32 = window.rem_size().into();
         if let Some(panel) = animated_disclosure("disclosure-folders", choosing_folders, window, cx, |cx| {
             let body = match &self.state.read(cx).transfers.top_folders {
                 FolderList::Idle | FolderList::Loading => v_flex()
@@ -413,10 +414,10 @@ impl MainView {
                     .child(text(t!("folders.none")))
                     .into_any_element(),
                 FolderList::Loaded(list) => {
-                    const FOLDER_ROW_H: f32 = 34.;
+                    let (folder_row_h, max_viewport_h) = crate::scale::folder_picker_heights(rem_px);
                     let count = list.len();
-                    let item_sizes: Rc<Vec<Size<Pixels>>> = Rc::new(vec![size(px(0.), px(FOLDER_ROW_H)); count]);
-                    let viewport_h = ((count as f32) * FOLDER_ROW_H).min(252.);
+                    let item_sizes: Rc<Vec<Size<Pixels>>> = Rc::new(vec![size(px(0.), px(folder_row_h)); count]);
+                    let viewport_h = ((count as f32) * folder_row_h).min(max_viewport_h);
                     let view_entity = cx.entity().clone();
                     let vlist = v_virtual_list(
                         view_entity,
@@ -438,7 +439,7 @@ impl MainView {
                                     let view = cx.entity().clone();
                                     h_flex()
                                         .w_full()
-                                        .h(px(FOLDER_ROW_H))
+                                        .h(px(folder_row_h))
                                         .px_4()
                                         .min_w_0()
                                         .items_center()
