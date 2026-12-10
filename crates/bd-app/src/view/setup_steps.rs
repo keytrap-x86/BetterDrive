@@ -40,7 +40,8 @@ impl MainView {
         );
         let place = w.place.clone();
         let found = w.found.clone();
-        let takeover_drive = w.takeover_drive.clone();
+        let inplace_drives = &w.takeover_eligible_drives;
+        let has_inplace = !inplace_drives.is_empty();
         let radio_dot = |selected: bool| {
             div()
                 .size(px(18.))
@@ -143,15 +144,6 @@ impl MainView {
             }
             box_col.into_any_element()
         };
-
-        let mut inplace_drives: Vec<&crate::host::DetectedDrive> =
-            w.selected_drives.iter().filter(|d| d.can_take_over_in_place).collect();
-        if inplace_drives.is_empty() {
-            if let Some(ref drive) = takeover_drive {
-                inplace_drives.push(drive);
-            }
-        }
-        let has_inplace = !inplace_drives.is_empty();
 
         let mode_cards: AnyElement = if has_inplace {
             let inplace_selected = choices.take_over_in_place;

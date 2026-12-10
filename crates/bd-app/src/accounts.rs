@@ -98,6 +98,49 @@ pub(crate) fn should_stop_onedrive(
     want_stop_or_takeover && (all_selected || confirm_stop_with_unselected)
 }
 
+/// Tracks an in-flight (or recently failed) OAuth sign-in or SharePoint consent flow
+/// initiated during multi-drive migration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActiveMigrationAuth<E = Entity<AppState>> {
+    pub entity: E,
+    pub expected_email: Option<String>,
+    /// Snapshot of `auth.sign_in_seq` when this OAuth flow started so we can distinguish
+    /// a newly completed sign-in/consent from cancellation or failure.
+    pub start_sign_in_seq: u64,
+}
+
+/// Snapshot of an observed account's OAuth state used to drive [`MigrationOrchestrator`]
+/// transitions in `Accounts::watch_account`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AuthProgressSnapshot {
+    pub busy: bool,
+    pub signed_in: bool,
+    pub sign_in_seq: u64,
+    pub account_email: Option<String>,
+    pub has_login_prompt: bool,
+    pub failed: bool,
+}
+
+/// Outcome of evaluating an observed [`ActiveMigrationAuth`] update.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum MigrationAuthTransition {
+    /// Sign-in is still running or waiting for `load_account` to populate `auth.account`.
+    Pending,
+    /// Sign-in completed for the expected account; resume batch migration if `resume_folder` is `Some`.
+    Completed { resume_folder: Option<Option<String>> },
+    /// Sign-in failed (`pending_resume` cleared; `active_auth` kept so the error remains visible).
+    Failed,
+    /// Sign-in was cancelled (`pending_resume` and `active_auth` cleared).
+    Cancelled,
+    /// Sign-in completed for a different email than requested (`pending_resume` and `active_auth`
+    /// cleared immediately to prevent retry loops).
+    MismatchedEmail {
+        expected: String,
+        actual: String,
+        had_pending_resume: bool,
+    },
+}
+
 /// Overall phase of an active multi-drive migration batch.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MigrationOverallPhase {
@@ -144,8 +187,7 @@ pub struct MigrationProgress {
 }
 
 /// Cross-account migration orchestrator state owned by [`Accounts`].
-#[derive(Default)]
-pub struct MigrationOrchestrator {
+pub struct MigrationOrchestrator<E = Entity<AppState>> {
     /// Normalized folder keys explicitly unchecked by the user in `WizardStep::Detected`.
     /// All detected drives are selected by default.
     deselected_folders: HashSet<String>,
@@ -155,6 +197,10 @@ pub struct MigrationOrchestrator {
     pub running: bool,
     /// Current human-readable phase status during batch execution.
     pub phase_status: Option<String>,
+    /// Active (or recently failed) migration OAuth target account and expected email.
+    pub active_auth: Option<ActiveMigrationAuth<E>>,
+    /// Saved `folder_name` continuation for a paused `finish_batch_migration` call waiting on `active_auth`.
+    pub pending_resume: Option<Option<String>>,
     /// Structured per-drive live progress for the active batch migration screen.
     pub progress: Option<MigrationProgress>,
     /// Cooperative cancel signal for in-flight Phase 1/2 batch migration work.
@@ -163,19 +209,37 @@ pub struct MigrationOrchestrator {
     cancel_bridges: Vec<Arc<dyn EngineClient>>,
 }
 
-impl std::fmt::Debug for MigrationOrchestrator {
+impl<E: std::fmt::Debug> std::fmt::Debug for MigrationOrchestrator<E> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("MigrationOrchestrator")
             .field("deselected_folders", &self.deselected_folders)
             .field("confirm_stop_with_unselected", &self.confirm_stop_with_unselected)
             .field("running", &self.running)
             .field("phase_status", &self.phase_status)
+            .field("active_auth", &self.active_auth)
+            .field("pending_resume", &self.pending_resume)
             .field("progress", &self.progress)
             .finish()
     }
 }
 
-impl MigrationOrchestrator {
+impl<E> Default for MigrationOrchestrator<E> {
+    fn default() -> Self {
+        Self {
+            deselected_folders: HashSet::new(),
+            confirm_stop_with_unselected: false,
+            running: false,
+            phase_status: None,
+            active_auth: None,
+            pending_resume: None,
+            progress: None,
+            cancel_flag: None,
+            cancel_bridges: Vec::new(),
+        }
+    }
+}
+
+impl<E> MigrationOrchestrator<E> {
     pub fn is_selected(&self, folder: &Path) -> bool {
         !self.deselected_folders.contains(&folder_key(folder))
     }
@@ -193,6 +257,47 @@ impl MigrationOrchestrator {
 
     pub fn all_selected(&self, drives: &[DetectedDrive]) -> bool {
         drives.iter().all(|d| self.is_selected(&d.folder))
+    }
+
+    /// Evaluates the latest observed state of `active_auth` and updates `active_auth` / `pending_resume`.
+    pub(crate) fn evaluate_active_auth(&mut self, snap: &AuthProgressSnapshot) -> MigrationAuthTransition {
+        let Some(active) = self.active_auth.as_ref() else {
+            return MigrationAuthTransition::Pending;
+        };
+        if snap.busy || snap.has_login_prompt {
+            return MigrationAuthTransition::Pending;
+        }
+        if snap.failed {
+            self.pending_resume = None;
+            return MigrationAuthTransition::Failed;
+        }
+        if snap.sign_in_seq != active.start_sign_in_seq && snap.signed_in {
+            let Some(actual_email) = snap.account_email.as_deref() else {
+                // Wait for `load_account` to populate `auth.account` before resuming,
+                // otherwise `is_email_signed_in` will still see the account as unsigned.
+                return MigrationAuthTransition::Pending;
+            };
+            if let Some(expected) = active.expected_email.as_deref() {
+                if !actual_email.eq_ignore_ascii_case(expected) {
+                    let expected = expected.to_owned();
+                    let actual = actual_email.to_owned();
+                    let had_pending_resume = self.pending_resume.take().is_some();
+                    self.active_auth = None;
+                    return MigrationAuthTransition::MismatchedEmail {
+                        expected,
+                        actual,
+                        had_pending_resume,
+                    };
+                }
+            }
+            self.active_auth = None;
+            let resume_folder = self.pending_resume.take();
+            return MigrationAuthTransition::Completed { resume_folder };
+        }
+        // Neither busy, prompting, failed, nor newly signed in -> cancelled.
+        self.pending_resume = None;
+        self.active_auth = None;
+        MigrationAuthTransition::Cancelled
     }
 
     fn reset_active_run(&mut self) {
@@ -705,9 +810,20 @@ impl Accounts {
     fn watch_account(entity: &Entity<AppState>, cx: &mut Context<Self>) -> Subscription {
         let mut seen_sign_in_seq = entity.read(cx).auth.sign_in_seq;
         cx.observe(entity, move |this, state, cx| {
-            let (gone, new_seq) = {
+            let (gone, new_seq, snap) = {
                 let s = state.read(cx);
-                (s.auth.secondary && s.auth.unlinked && !s.busy, s.auth.sign_in_seq)
+                (
+                    s.auth.secondary && s.auth.unlinked && !s.busy,
+                    s.auth.sign_in_seq,
+                    AuthProgressSnapshot {
+                        busy: s.busy,
+                        signed_in: s.auth.signed_in,
+                        sign_in_seq: s.auth.sign_in_seq,
+                        account_email: s.auth.account.as_ref().map(|a| a.email.to_string()),
+                        has_login_prompt: s.auth.login_code.is_some() || s.auth.login_uri.is_some(),
+                        failed: s.status.failed,
+                    },
+                )
             };
             if new_seq != seen_sign_in_seq {
                 seen_sign_in_seq = new_seq;
@@ -716,6 +832,39 @@ impl Accounts {
                 for other in others {
                     other.update(cx, |s, cx| s.check_recovered_auth(cx));
                 }
+            }
+            let is_active_auth = this
+                .migration
+                .active_auth
+                .as_ref()
+                .is_some_and(|active| active.entity == state);
+            if is_active_auth {
+                match this.migration.evaluate_active_auth(&snap) {
+                    MigrationAuthTransition::Pending
+                    | MigrationAuthTransition::Failed
+                    | MigrationAuthTransition::Cancelled => {}
+                    MigrationAuthTransition::Completed { resume_folder } => {
+                        if let Some(folder_name) = resume_folder {
+                            this.finish_batch_migration(folder_name, cx);
+                        }
+                    }
+                    MigrationAuthTransition::MismatchedEmail {
+                        expected,
+                        actual,
+                        had_pending_resume,
+                    } => {
+                        tracing::warn!(
+                            expected = %expected,
+                            actual = %actual,
+                            "migration sign-in completed with a different account email; skipping batch resume"
+                        );
+                        if had_pending_resume {
+                            let msg = rust_i18n::t!("wizard.batch_sign_in_required", email = expected).into_owned();
+                            this.shown().update(cx, |s, cx| s.report(Err(msg), cx));
+                        }
+                    }
+                }
+                cx.notify();
             }
             if gone {
                 if let Some(index) = this.list.iter().position(|e| e == &state) {
@@ -971,6 +1120,13 @@ impl Accounts {
             self.list.len() - 1
         };
         let target = self.list[idx].clone();
+        let start_sign_in_seq = target.read(cx).auth.sign_in_seq;
+        self.migration.active_auth = Some(ActiveMigrationAuth {
+            entity: target.clone(),
+            expected_email: email.clone(),
+            start_sign_in_seq,
+        });
+        self.migration.pending_resume = None;
         target.update(cx, |s, cx| {
             if email.is_some() {
                 s.auth.login_hint = email.clone();
@@ -1088,6 +1244,14 @@ impl Accounts {
             let msg = t!("wizard.batch_sign_in_required", email = next_email.clone()).into_owned();
             shown.update(cx, |s, cx| s.report(Ok(msg), cx));
             self.sign_in_for_migration(Some(next_email), needs_sp, cx);
+            if self
+                .migration
+                .active_auth
+                .as_ref()
+                .is_some_and(|active| active.entity.read(cx).busy)
+            {
+                self.migration.pending_resume = Some(folder_name);
+            }
             return;
         }
 
@@ -1151,6 +1315,10 @@ impl Accounts {
         let import_found = (!is_secondary && choices.import_settings).then_some(found.clone());
         let set_launch = !is_secondary && choices.launch_at_login;
 
+        let resume_folder_name = folder_name;
+        self.migration.active_auth = None;
+        self.migration.pending_resume = None;
+
         let cancel_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let initial_drives: Vec<MigrationDriveProgress> = selected
             .iter()
@@ -1165,7 +1333,6 @@ impl Accounts {
                 },
             })
             .collect();
-
         self.migration.running = true;
         self.migration.phase_status = Some(t!("wizard.batch_resolving").into_owned());
         self.migration.progress = Some(MigrationProgress {
@@ -1356,17 +1523,31 @@ impl Accounts {
                                     let msg = t!("library.needs_consent", account = owner_email.clone()).into_owned();
                                     s.report(Ok(msg), cx);
                                 });
-                                if let Some(owner_entity) = this.list.iter().find(|e| {
-                                    let s = e.read(cx);
-                                    !s.auth.library
-                                        && s.auth
-                                            .account
-                                            .as_ref()
-                                            .is_some_and(|a| a.email.eq_ignore_ascii_case(&owner_email))
-                                }) {
+                                if let Some(owner_entity) = this
+                                    .list
+                                    .iter()
+                                    .find(|e| {
+                                        let s = e.read(cx);
+                                        !s.auth.library
+                                            && s.auth
+                                                .account
+                                                .as_ref()
+                                                .is_some_and(|a| a.email.eq_ignore_ascii_case(&owner_email))
+                                    })
+                                    .cloned()
+                                {
+                                    let start_sign_in_seq = owner_entity.read(cx).auth.sign_in_seq;
+                                    this.migration.active_auth = Some(ActiveMigrationAuth {
+                                        entity: owner_entity.clone(),
+                                        expected_email: Some(owner_email.clone()),
+                                        start_sign_in_seq,
+                                    });
                                     owner_entity.update(cx, |s, cx| {
                                         s.sign_in_with_hint(Some(bd_ffi::SHAREPOINT_SCOPES), Some(&owner_email), cx);
                                     });
+                                    if owner_entity.read(cx).busy {
+                                        this.migration.pending_resume = Some(resume_folder_name.clone());
+                                    }
                                 }
                                 cx.notify();
                                 return Err(None);
@@ -2451,6 +2632,15 @@ impl Accounts {
             return;
         }
         let state = self.list.remove(index);
+        if self
+            .migration
+            .active_auth
+            .as_ref()
+            .is_some_and(|active| active.entity == state)
+        {
+            self.migration.active_auth = None;
+            self.migration.pending_resume = None;
+        }
         self.global.unregister_account(state.entity_id());
         if index < self._watchers.len() {
             drop(self._watchers.remove(index));
@@ -2582,7 +2772,7 @@ mod tests {
         assert_eq!(remaining.len(), 3);
         assert!(remaining.iter().all(|d| d.folder != Path::new("/tmp/OneDrive")));
 
-        let mut orch = MigrationOrchestrator::default();
+        let mut orch: MigrationOrchestrator = MigrationOrchestrator::default();
         assert!(orch.all_selected(&drives));
         assert_eq!(orch.selected_drives(&drives).len(), 4);
 
@@ -2596,6 +2786,157 @@ mod tests {
         assert!(should_stop_onedrive(false, true, true));
         assert!(should_stop_onedrive(true, false, true));
         assert!(!should_stop_onedrive(true, true, false));
+    }
+
+    #[test]
+    fn migration_auth_waits_for_account_load_then_resumes_and_clears() {
+        let mut orch = MigrationOrchestrator::<usize> {
+            active_auth: Some(ActiveMigrationAuth {
+                entity: 1,
+                expected_email: Some("alice@contoso.com".into()),
+                start_sign_in_seq: 0,
+            }),
+            pending_resume: Some(Some("BetterDrive".into())),
+            ..Default::default()
+        };
+
+        // While OAuth is running or waiting on browser/device-code prompt, stay pending.
+        assert_eq!(
+            orch.evaluate_active_auth(&AuthProgressSnapshot {
+                busy: true,
+                signed_in: false,
+                sign_in_seq: 0,
+                account_email: None,
+                has_login_prompt: true,
+                failed: false,
+            }),
+            MigrationAuthTransition::Pending
+        );
+        assert!(orch.pending_resume.is_some());
+
+        // `sign_in_seq` increments before `busy` clears and before `load_account` populates `auth.account`.
+        assert_eq!(
+            orch.evaluate_active_auth(&AuthProgressSnapshot {
+                busy: true,
+                signed_in: true,
+                sign_in_seq: 1,
+                account_email: None,
+                has_login_prompt: false,
+                failed: false,
+            }),
+            MigrationAuthTransition::Pending
+        );
+        assert_eq!(
+            orch.evaluate_active_auth(&AuthProgressSnapshot {
+                busy: false,
+                signed_in: true,
+                sign_in_seq: 1,
+                account_email: None,
+                has_login_prompt: false,
+                failed: false,
+            }),
+            MigrationAuthTransition::Pending
+        );
+        assert!(orch.active_auth.is_some());
+        assert!(orch.pending_resume.is_some());
+
+        // Once `load_account` finishes with matching email (case-insensitive), resume and clear state.
+        assert_eq!(
+            orch.evaluate_active_auth(&AuthProgressSnapshot {
+                busy: false,
+                signed_in: true,
+                sign_in_seq: 1,
+                account_email: Some("ALICE@contoso.com".into()),
+                has_login_prompt: false,
+                failed: false,
+            }),
+            MigrationAuthTransition::Completed {
+                resume_folder: Some(Some("BetterDrive".into())),
+            }
+        );
+        assert!(orch.active_auth.is_none());
+        assert!(orch.pending_resume.is_none());
+    }
+
+    #[test]
+    fn migration_auth_clears_resume_on_cancel_and_error() {
+        // Cancellation clears both pending_resume and active_auth.
+        let mut orch = MigrationOrchestrator::<usize> {
+            active_auth: Some(ActiveMigrationAuth {
+                entity: 2,
+                expected_email: Some("alice@contoso.com".into()),
+                start_sign_in_seq: 3,
+            }),
+            pending_resume: Some(None),
+            ..Default::default()
+        };
+
+        assert_eq!(
+            orch.evaluate_active_auth(&AuthProgressSnapshot {
+                busy: false,
+                signed_in: false,
+                sign_in_seq: 3,
+                account_email: None,
+                has_login_prompt: false,
+                failed: false,
+            }),
+            MigrationAuthTransition::Cancelled
+        );
+        assert!(orch.active_auth.is_none());
+        assert!(orch.pending_resume.is_none());
+
+        // Sign-in failure clears pending_resume immediately but keeps active_auth so the error stays visible.
+        orch.active_auth = Some(ActiveMigrationAuth {
+            entity: 2,
+            expected_email: Some("alice@contoso.com".into()),
+            start_sign_in_seq: 3,
+        });
+        orch.pending_resume = Some(Some("WorkDrive".into()));
+
+        assert_eq!(
+            orch.evaluate_active_auth(&AuthProgressSnapshot {
+                busy: false,
+                signed_in: false,
+                sign_in_seq: 3,
+                account_email: None,
+                has_login_prompt: false,
+                failed: true,
+            }),
+            MigrationAuthTransition::Failed
+        );
+        assert!(orch.pending_resume.is_none());
+        assert!(orch.active_auth.is_some());
+    }
+
+    #[test]
+    fn migration_auth_clears_resume_on_mismatched_email_to_prevent_retry_loop() {
+        let mut orch = MigrationOrchestrator::<usize> {
+            active_auth: Some(ActiveMigrationAuth {
+                entity: 4,
+                expected_email: Some("alice@contoso.com".into()),
+                start_sign_in_seq: 0,
+            }),
+            pending_resume: Some(None),
+            ..Default::default()
+        };
+
+        assert_eq!(
+            orch.evaluate_active_auth(&AuthProgressSnapshot {
+                busy: false,
+                signed_in: true,
+                sign_in_seq: 1,
+                account_email: Some("bob@contoso.com".into()),
+                has_login_prompt: false,
+                failed: false,
+            }),
+            MigrationAuthTransition::MismatchedEmail {
+                expected: "alice@contoso.com".into(),
+                actual: "bob@contoso.com".into(),
+                had_pending_resume: true,
+            }
+        );
+        assert!(orch.active_auth.is_none());
+        assert!(orch.pending_resume.is_none());
     }
 
     struct FakeAccount {

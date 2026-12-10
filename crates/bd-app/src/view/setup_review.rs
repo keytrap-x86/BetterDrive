@@ -98,7 +98,8 @@ impl MainView {
                     .unwrap_or_else(|| "BetterDrive".into())
                     .to_string()
             });
-        let folder_summary: SharedString = if let Some(drive) = takeover_drive.as_ref().filter(|_| using_takeover) {
+        let primary_takeover_drive = takeover_drive.as_ref().or_else(|| w.takeover_eligible_drives.first());
+        let folder_summary: SharedString = if let Some(drive) = primary_takeover_drive.filter(|_| using_takeover) {
             drive.folder.display().to_string().into()
         } else if !choices.folder {
             text(t!("folder.disabled"))

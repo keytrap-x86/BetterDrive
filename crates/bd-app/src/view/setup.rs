@@ -19,6 +19,33 @@ use super::components::{login_prompt, logo, service_hero_badge, service_icon, te
 use super::setup_visuals::{render_shiny_logo, wizard_primary};
 use super::{MainView, WizardStep};
 
+/// Returns all drives eligible for in-place takeover on this host by combining the
+/// primary `takeover_drive` (if any) with `selected_drives` that have
+/// `can_take_over_in_place`, deduplicated by normalized folder path.
+/// Returns an empty list on hosts where `supports_in_place_takeover` is false (e.g. macOS).
+pub(crate) fn compute_takeover_eligible_drives(
+    supports_in_place_takeover: bool,
+    takeover_drive: Option<&crate::host::DetectedDrive>,
+    selected_drives: &[crate::host::DetectedDrive],
+) -> Vec<crate::host::DetectedDrive> {
+    if !supports_in_place_takeover {
+        return Vec::new();
+    }
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    if let Some(drive) = takeover_drive.filter(|d| d.can_take_over_in_place) {
+        if seen.insert(crate::accounts::folder_key(&drive.folder)) {
+            out.push(drive.clone());
+        }
+    }
+    for drive in selected_drives {
+        if drive.can_take_over_in_place && seen.insert(crate::accounts::folder_key(&drive.folder)) {
+            out.push(drive.clone());
+        }
+    }
+    out
+}
+
 pub(super) struct WizardCtx {
     pub(super) busy: bool,
     pub(super) secondary: bool,
@@ -32,6 +59,7 @@ pub(super) struct WizardCtx {
     pub(super) found: Option<crate::host::OneDriveFound>,
     pub(super) selected_drive: Option<crate::host::DetectedDrive>,
     pub(super) takeover_drive: Option<crate::host::DetectedDrive>,
+    pub(super) takeover_eligible_drives: Vec<crate::host::DetectedDrive>,
     pub(super) detected_drives: Vec<crate::host::DetectedDrive>,
     pub(super) selected_drives: Vec<crate::host::DetectedDrive>,
     pub(super) all_drives_selected: bool,
@@ -61,12 +89,33 @@ impl MainView {
     }
 
     pub(super) fn render_setup(&mut self, palette: Tokens, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let (active_auth_entity, active_auth_email, migration_running) = {
+            let accounts_ref = self.accounts.read(cx);
+            let active = accounts_ref.migration.active_auth.as_ref();
+            (
+                active.map(|a| a.entity.clone()),
+                active.and_then(|a| a.expected_email.clone()),
+                accounts_ref.migration.running,
+            )
+        };
+        let (active_auth_busy, active_auth_prompt, active_auth_failed) = active_auth_entity
+            .as_ref()
+            .map(|entity| {
+                let auth_state = entity.read(cx);
+                (auth_state.busy, login_prompt(auth_state), auth_state.status.failed)
+            })
+            .unwrap_or((false, None, false));
+        if let Some(ref prompt) = active_auth_prompt {
+            self.motion.last_login_prompt = Some(prompt.clone());
+        }
+
         let state = self.state.read(cx);
-        let busy = state.busy;
+        let busy = state.busy || active_auth_busy || migration_running;
         let signed_in = state.auth.signed_in;
         let found = state.migration.onedrive.clone();
         let selected_drive = state.selected_migration_drive();
         let takeover_drive = state.matching_takeover_drive();
+        let supports_in_place_takeover = state.migration.supports_in_place_takeover;
         let choices = state.migration.setup;
         let place = state.sync.folder_place.clone();
         let library = state.auth.library;
@@ -76,8 +125,8 @@ impl MainView {
         let account = state.auth.account.clone();
         let file_manager = state.file_manager();
         let login_hint = state.preferred_login_hint();
-        let login_prompt_now = login_prompt(state);
-        let show_status = busy || state.status.failed;
+        let login_prompt_now = login_prompt(state).or_else(|| active_auth_prompt.clone());
+        let show_status = busy || state.status.failed || active_auth_failed;
 
         let detected_drives = found
             .as_ref()
@@ -139,9 +188,9 @@ impl MainView {
         };
         let active_idx = steps.iter().position(|&s| s == self.motion.wizard_step).unwrap_or(0);
 
-        let using_takeover = choices.folder
-            && choices.take_over_in_place
-            && (takeover_drive.is_some() || selected_drives.iter().any(|d| d.can_take_over_in_place));
+        let takeover_eligible_drives =
+            compute_takeover_eligible_drives(supports_in_place_takeover, takeover_drive.as_ref(), &selected_drives);
+        let using_takeover = choices.folder && choices.take_over_in_place && !takeover_eligible_drives.is_empty();
         let can_migrate_setup = !using_takeover
             && supports_profile_migration
             && !secondary
@@ -278,6 +327,7 @@ impl MainView {
             found: found.clone(),
             selected_drive: selected_drive.clone(),
             takeover_drive: takeover_drive.clone(),
+            takeover_eligible_drives,
             detected_drives: detected_drives.clone(),
             selected_drives: selected_drives.clone(),
             all_drives_selected,
@@ -534,6 +584,64 @@ impl MainView {
                 .into_any_element();
         }
 
+        let show_migration_auth_step = matches!(self.motion.wizard_step, WizardStep::Detected | WizardStep::Review);
+        let migration_auth_panel: Option<AnyElement> = if show_migration_auth_step {
+            let login_box_target = active_auth_entity.as_ref().unwrap_or(&self.state);
+            let login_box = self.render_login_box_for(
+                login_box_target,
+                "wizard-migration-login-box",
+                active_auth_prompt.clone(),
+                palette,
+                false,
+                window,
+                cx,
+            );
+            let auth_requesting = active_auth_entity.is_some() && active_auth_busy && active_auth_prompt.is_none();
+            if login_box.is_some() || auth_requesting {
+                let cancel_target = active_auth_entity.clone();
+                Some(
+                    v_flex()
+                        .gap_2()
+                        .when(auth_requesting, |col| {
+                            col.child(
+                                h_flex()
+                                    .w_full()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .px_1()
+                                    .child(
+                                        div().flex_1().min_w_0().text_xs().text_color(palette.muted).children(
+                                            active_auth_email
+                                                .as_deref()
+                                                .map(|email| text(t!("wizard.batch_sign_in_required", email = email))),
+                                        ),
+                                    )
+                                    .when_some(cancel_target.clone(), |bar, target| {
+                                        bar.child(
+                                            btn_ghost("wizard-migration-cancel-request", palette, cx)
+                                                .label(text(t!("action.cancel")))
+                                                .on_click(cx.listener(move |_, _, _, cx| {
+                                                    target.update(cx, |s, cx| s.cancel_sign_in(cx));
+                                                })),
+                                        )
+                                    }),
+                            )
+                        })
+                        .children(login_box)
+                        .into_any_element(),
+                )
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let status_source = match (&active_auth_entity, show_migration_auth_step) {
+            (Some(auth_entity), true) if active_auth_busy || active_auth_failed => auth_entity.clone(),
+            _ => self.state.clone(),
+        };
+
         v_flex()
             .flex_1()
             .min_h_0()
@@ -550,7 +658,10 @@ impl MainView {
                     .child(header)
                     .child(stepper)
                     .child(div().opacity(eased).ml(px(slide_x)).child(step_content))
-                    .when(show_status, |column| column.child(self.status_line(palette, cx).px_1()))
+                    .children(migration_auth_panel)
+                    .when(show_status, |column| {
+                        column.child(self.status_line_for(&status_source, palette, cx).px_1())
+                    })
                     .when(!secondary && !library && signed_in, |column| {
                         column.child(
                             h_flex().w_full().justify_center().pt_1().child(
