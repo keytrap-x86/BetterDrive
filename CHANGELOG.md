@@ -3,6 +3,21 @@
 What changed in each version of BetterDrive. The release notes on GitHub are
 taken from this file.
 
+## [0.5.0]
+
+### Added
+- **Instant Mount + On-Demand Folder Loading + Parallel Background Indexing for large SharePoint & OneDrive drives**:
+  - Replaces blocking sequential `/delta` enumeration (which could take 20–30 minutes on 800,000+ item SharePoint libraries) with an instant ~2–5 second lazy bootstrap (`delta?token=latest` + root children + targeted parallel pre-loading of ONLY folder chains containing locally hydrated files on disk, preserving 100% `QuickXorHash` takeover accuracy).
+  - Opens any unloaded subfolder on demand in ~200 ms in Windows Explorer, macOS Finder, and Linux FUSE (deduplicated per folder, never holding SQLite locks across network I/O) and uses Graph `folder.childCount == 0` to skip empty folders with zero extra HTTP calls.
+  - Fills remaining unloaded folders in parallel in the background (`bd-mount` on Windows/Linux across 6 concurrent HTTP/2 streams, plus parallel periodic batches on macOS) with live `ItemCount` progress while real-time delta & Socket.IO push stay active.
+  - Adds idempotent `SCHEMA_V17` (`items.children_loaded` + partial index `items_unloaded_folders`) with zero impact on existing drives.
+
+### Fixed
+- **Prevent OneDrive from relaunching or showing a false "restarted" warning after Windows takeover**:
+  - Extends `unpin_onedrive_nav_clsids` to also unpin SharePoint organization Navigation Pane CLSIDs (via `DefaultIcon` / `InProcServer32` and `SyncEngines` mount parents) and defers shell refresh until after `OneDrive.exe` has exited.
+  - Stops `OneDriveStandaloneUpdater.exe` before `/shutdown`, re-clears `HKCU\...\Run\OneDrive` and `StartupApproved\Run` after shutdown in case OneDrive rewrites its Run key on exit, and runs a post-Phase-4 sweep if Windows COM-activated OneDrive during sync-root handoff.
+  - Distinguishes `running` vs `autostart`-only in Overview & Settings (`onedrive.autostart_only`) and respects `StartupApproved\Run` disabled state.
+
 ## [0.4.3]
 
 ### Fixed

@@ -324,6 +324,7 @@ onedrive:
   login_items: "Login Items…"
   active: "Running or starting by itself, next to BetterDrive"
   restarted: "Restarted — running next to BetterDrive"
+  autostart_only: "Stopped, but still set to start at login"
   idle: "Installed, not running"
   restore: "Bring OneDrive back"
   revert_takeover: "Revert to OneDrive"

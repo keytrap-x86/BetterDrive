@@ -283,11 +283,26 @@ fn terminate_pids(pids: &[u32]) {
     }
 }
 
+/// Returns `true` when Windows Task Manager's `StartupApproved\Run\OneDrive` entry
+/// explicitly marks OneDrive disabled (first byte odd, e.g. `0x03`).
+fn is_startup_approved_disabled() -> bool {
+    RegKey::predef(HKEY_CURRENT_USER)
+        .open_subkey_with_flags(STARTUP_APPROVED_RUN_KEY, KEY_READ)
+        .and_then(|key| key.get_raw_value(RUN_NAME))
+        .ok()
+        .and_then(|v| v.bytes.first().copied())
+        .is_some_and(|first| first & 1 == 1)
+}
+
 fn run_command() -> Option<String> {
     RegKey::predef(HKEY_CURRENT_USER)
         .open_subkey_with_flags(RUN_KEY, KEY_READ)
         .and_then(|key| key.get_value::<String, _>(RUN_NAME))
         .ok()
+}
+
+fn has_active_run_autostart() -> bool {
+    run_command().is_some() && !is_startup_approved_disabled()
 }
 
 /// Decodes `schtasks /XML` output which Windows often emits as UTF-16LE.
@@ -967,7 +982,7 @@ fn find_with_scope(scope: WinDiscoveryScope) -> Option<OneDriveFound> {
     };
     let mut found = OneDriveFound {
         running: is_running,
-        autostart: run_command().is_some() || has_enabled_startup_task(),
+        autostart: has_active_run_autostart() || has_enabled_startup_task(),
         open_office_apps: open_office_apps.clone(),
         gpo_policies: gpo_policies.clone(),
         ..OneDriveFound::default()
@@ -1506,8 +1521,12 @@ fn restore_startup_approved(previous: Option<&[u8]>) {
     }
 }
 
-/// Unpins OneDrive's Explorer Navigation Pane CLSIDs (`System.IsPinnedToNameSpaceTree = 0`)
-/// so Explorer stops showing dead duplicate OneDrive sidebar icons that relaunch `OneDrive.exe`.
+/// Unpins OneDrive's and SharePoint's Explorer Navigation Pane CLSIDs
+/// (`System.IsPinnedToNameSpaceTree = 0`) so Explorer stops showing dead duplicate
+/// sidebar icons that COM-relaunch `OneDrive.exe`.
+///
+/// Caller notifies the shell AFTER OneDrive has exited so Explorer does not
+/// immediately re-activate OneDrive's shell extension mid-shutdown.
 fn unpin_onedrive_nav_clsids() -> Vec<String> {
     let hkcu = RegKey::predef(HKEY_CURRENT_USER);
     let Ok(ns) = hkcu.open_subkey_with_flags(DESKTOP_NAMESPACE_KEY, KEY_READ) else {
@@ -1518,6 +1537,15 @@ fn unpin_onedrive_nav_clsids() -> Vec<String> {
         .into_iter()
         .filter(|r| r.is_betterdrive())
         .map(|r| r.path)
+        .collect();
+    // Collect OneDrive/SharePoint mountpoints & their tenant parent dirs (e.g. `C:\Users\Me\ACME`
+    // for `C:\Users\Me\ACME\Site - Documents`) so organization SharePoint CLSIDs are also caught.
+    let od_mount_paths: Vec<PathBuf> = sync_engine_mount_info()
+        .into_iter()
+        .flat_map(|m| {
+            let parent = m.mount_point.parent().map(Path::to_path_buf);
+            std::iter::once(m.mount_point).chain(parent)
+        })
         .collect();
     let mut unpinned = Vec::new();
     for guid in ns.enum_keys().flatten() {
@@ -1535,9 +1563,24 @@ fn unpin_onedrive_nav_clsids() -> Vec<String> {
         {
             continue;
         }
+        let icon_path = clsid
+            .open_subkey_with_flags("DefaultIcon", KEY_READ)
+            .and_then(|k| k.get_value::<String, _>(""))
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let inproc_path = clsid
+            .open_subkey_with_flags("InProcServer32", KEY_READ)
+            .and_then(|k| k.get_value::<String, _>(""))
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let bag_matches_od = !bag_path.is_empty() && od_mount_paths.iter().any(|p| same_path(p, Path::new(&bag_path)));
         let is_onedrive_clsid = guid.eq_ignore_ascii_case("{018D5C66-4533-4307-9B53-224DE2ED1FE6}")
             || default_name.to_ascii_lowercase().contains("onedrive")
-            || bag_path.to_ascii_lowercase().contains("onedrive");
+            || bag_path.to_ascii_lowercase().contains("onedrive")
+            || icon_path.contains("onedrive")
+            || inproc_path.contains("onedrive")
+            || inproc_path.contains("filesyncshell")
+            || bag_matches_od;
         if !is_onedrive_clsid {
             continue;
         }
@@ -1545,9 +1588,6 @@ fn unpin_onedrive_nav_clsids() -> Vec<String> {
         if pinned != 0 && clsid.set_value("System.IsPinnedToNameSpaceTree", &0u32).is_ok() {
             unpinned.push(guid);
         }
-    }
-    if !unpinned.is_empty() {
-        notify_shell_refresh();
     }
     unpinned
 }
@@ -1834,6 +1874,13 @@ pub fn stop(data_dir: &Path) -> Result<(), String> {
     let text = serde_json::to_vec_pretty(&undo).map_err(|e| e.to_string())?;
     std::fs::write(&undo_path, text).map_err(|e| e.to_string())?;
 
+    // 0. Terminate updater/helper processes BEFORE `/shutdown` so OneDriveStandaloneUpdater
+    //    cannot respawn OneDrive.exe while we shut it down cleanly.
+    let pre_helpers = session_pids(&["OneDriveStandaloneUpdater.exe", "OneDriveFileSyncHelper.exe"]);
+    if !pre_helpers.is_empty() {
+        terminate_pids(&pre_helpers);
+    }
+
     // 1. Ask OneDrive.exe to shut down cleanly first.
     if !session_pids(&["OneDrive.exe"]).is_empty() {
         let _ = std::process::Command::new(&exe)
@@ -1853,6 +1900,16 @@ pub fn stop(data_dir: &Path) -> Result<(), String> {
     if !leftover.is_empty() {
         terminate_pids(&leftover);
         std::thread::sleep(Duration::from_millis(250));
+    }
+
+    // 3. Re-clear `Run\OneDrive` and `StartupApproved\Run` AFTER exit in case OneDrive.exe
+    //    flushed/re-created its autostart entry while processing `/shutdown`.
+    let _ = RegKey::predef(HKEY_CURRENT_USER)
+        .open_subkey_with_flags(RUN_KEY, KEY_SET_VALUE)
+        .and_then(|key| key.delete_value(RUN_NAME));
+    let _ = disable_startup_approved();
+    if !undo.unpinned_nav_clsids.is_empty() {
+        notify_shell_refresh();
     }
 
     if running() {

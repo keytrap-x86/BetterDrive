@@ -1729,25 +1729,41 @@ impl Accounts {
                             primary_host.launch_at_login()
                         };
 
-                        // Phase 2: Parallel delta enumeration across all selected drives while OneDrive stays active.
-                        // `skip_perms: true` avoids blocking migration on inline SharePoint REST permission checks
-                        // (bd-mount syncs permissions asynchronously in the background right after mount).
+                        // Phase 2: Parallel initial bootstrap across all selected drives while OneDrive stays active.
+                        // - `skip_perms: true` avoids blocking migration on inline SharePoint REST permission checks.
+                        // - `lazy` + `preload_dirs` lets huge SharePoint / Business drives bootstrap in seconds
+                        //   (pre-loading ONLY folder chains containing locally hydrated files for exact takeover
+                        //   hash matching) while `bd-mount` fills remaining folders in parallel after mount.
                         let phase2_results: Vec<Result<(), (String, String)>> = std::thread::scope(|scope| {
                             let handles: Vec<_> = bg_targets
                                 .iter()
                                 .enumerate()
-                                .map(|(idx, (_, bridge, _, _))| {
+                                .map(|(idx, (_, bridge, _, drive))| {
                                     let bridge = bridge.clone();
+                                    let drive = drive.clone();
                                     let progress = progress_for_bg.clone();
                                     let cancel = cancel_for_bg.clone();
                                     scope.spawn(move || {
                                         if cancel.load(std::sync::atomic::Ordering::Relaxed) {
                                             return Err(("cancelled".to_owned(), "cancelled".to_owned()));
                                         }
+                                        let prefer_lazy = matches!(
+                                            drive.kind,
+                                            Some(DetectedDriveKind::SharePointLibrary | DetectedDriveKind::Business)
+                                        );
+                                        let preload_dirs = if drive.folder.is_dir() {
+                                            crate::state::collect_hydrated_parent_dirs(&drive.folder)
+                                        } else {
+                                            Vec::new()
+                                        };
                                         let res = crate::state::call_detailed(
                                             bridge.as_ref(),
                                             "refresh",
-                                            serde_json::json!({ "skip_perms": true }),
+                                            serde_json::json!({
+                                                "skip_perms": true,
+                                                "lazy": prefer_lazy,
+                                                "preload_dirs": preload_dirs,
+                                            }),
                                         );
                                         let mut guard = progress.lock().unwrap_or_else(|p| p.into_inner());
                                         if let Some(d) = guard.drives.get_mut(idx) {
@@ -1852,6 +1868,17 @@ impl Accounts {
                         }
                         if !is_secondary {
                             primary_host.take_sync_links();
+                        }
+
+                        // If Windows COM-activated OneDrive during Phase 4 while unregistering sync
+                        // roots or refreshing Explorer, sweep it once now that all OneDrive sync roots
+                        // and SyncEngines keys have been detached.
+                        if stopped_onedrive
+                            && primary_host
+                                .find_onedrive_status()
+                                .is_some_and(|f| f.running || f.autostart)
+                        {
+                            let _ = primary_host.stop_onedrive();
                         }
 
                         // Use lightweight status probe (never re-walk the whole disk after takeover).

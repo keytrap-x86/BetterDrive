@@ -324,6 +324,7 @@ onedrive:
   login_items: "Ouverture et extensions…"
   active: "En cours ou lancé automatiquement, à côté de BetterDrive"
   restarted: "S’est relancé — en cours à côté de BetterDrive"
+  autostart_only: "Arrêté, mais toujours configuré pour démarrer automatiquement"
   idle: "Installé, à l'arrêt"
   restore: "Rétablir OneDrive"
   revert_takeover: "Revenir à OneDrive"
