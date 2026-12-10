@@ -13,7 +13,7 @@ use gpui_kit::{
 use rust_i18n::t;
 
 use crate::accounts::Accounts;
-use crate::telemetry::{format_net_rate, TelemetrySampler};
+use crate::telemetry::{format_net_rate, format_net_rate_compact, TelemetrySampler};
 use crate::theme::Tokens;
 use crate::ui::{btn_icon_compact, count_badge, focus_handle, telemetry_chip, SemanticTone};
 
@@ -155,12 +155,14 @@ impl Render for TelemetryFooter {
                 });
             }
         };
+        let compact = Layout::from_window(window).compact;
         let ram_chip = telemetry_chip(
             "m-ram",
             ram_color,
             format!("{:.0}M", last_ram),
             focused == Some(0),
             focused.is_some() && focused != Some(0),
+            compact,
             tokens,
             window,
             cx,
@@ -172,17 +174,24 @@ impl Render for TelemetryFooter {
             format!("{:.1}%", last_cpu),
             focused == Some(1),
             focused.is_some() && focused != Some(1),
+            compact,
             tokens,
             window,
             cx,
             make_toggle(1),
         );
+        let net_label = if compact {
+            format_net_rate_compact(last_net)
+        } else {
+            format_net_rate(last_net)
+        };
         let net_chip = telemetry_chip(
             "m-net",
             net_color,
-            format_net_rate(last_net),
+            net_label,
             focused == Some(2),
             focused.is_some() && focused != Some(2),
+            compact,
             tokens,
             window,
             cx,
@@ -205,11 +214,12 @@ impl Render for TelemetryFooter {
             )
             .child(
                 h_flex()
-                    .px(px(15.))
+                    .px(px(if compact { 8. } else { 15. }))
                     .pb_2p5()
                     .pt_0p5()
                     .items_center()
                     .justify_between()
+                    .flex_wrap()
                     .gap_0p5()
                     .child(ram_chip)
                     .child(cpu_chip)
