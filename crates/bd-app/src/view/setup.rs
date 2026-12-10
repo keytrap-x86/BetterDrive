@@ -668,14 +668,16 @@ impl MainView {
                                                     this.accounts.update(cx, |a, cx| a.confirm_folder_import(cx));
                                                 })),
                                         )
-                                        .child(
-                                            btn_secondary("import-pick-db")
-                                                .label(text(t!("import_folder.pick_db")))
-                                                .disabled_cursor(busy)
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.accounts.update(cx, |a, cx| a.pick_onedrive_db_file(cx));
-                                                })),
-                                        )
+                                        .when(candidate.db_path.is_none(), |bar| {
+                                            bar.child(
+                                                btn_secondary("import-pick-db")
+                                                    .label(text(t!("import_folder.pick_db")))
+                                                    .disabled_cursor(busy)
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.accounts.update(cx, |a, cx| a.pick_onedrive_db_file(cx));
+                                                    })),
+                                            )
+                                        })
                                         .child(
                                             btn_ghost("import-cancel", palette, cx)
                                                 .label(text(t!("action.cancel")))
