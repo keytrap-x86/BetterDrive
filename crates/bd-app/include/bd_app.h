@@ -131,9 +131,9 @@ typedef struct {
   bool (*request_cloud_storage_access)(const char *prompt, const char *message);
   char *(*onedrive_inventory)(void);
   int32_t (*with_cloud_storage_access)(BdBookmarkCallback callback, void *ctx);
-  int64_t (*copy_unsynced_files)(const char *source_root,
-                                 const char *domain_id,
-                                 const char *rel_paths_json);
+  char *(*copy_unsynced_files)(const char *source_root,
+                               const char *domain_id,
+                               const char *rel_paths_json);
   void (*notify)(const char *title, const char *body);
   void (*open_folder)(const char *domain_id);
   bool (*open_item)(const char *domain_id, const char *rel_path);

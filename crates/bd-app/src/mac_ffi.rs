@@ -114,7 +114,7 @@ pub struct BdHostVTable {
         source_root: *const c_char,
         domain_id: *const c_char,
         rel_paths_json: *const c_char,
-    ) -> i64,
+    ) -> *mut c_char,
     pub notify: unsafe extern "C" fn(title: *const c_char, body: *const c_char),
     pub open_folder: unsafe extern "C" fn(domain_id: *const c_char),
     pub open_item: unsafe extern "C" fn(domain_id: *const c_char, rel_path: *const c_char) -> bool,

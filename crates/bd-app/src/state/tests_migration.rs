@@ -740,6 +740,284 @@ fn selective_sync_exclusions_resolve_and_persist_into_hidden_folders() {
     assert_eq!(saved.hidden_folders, vec!["F_PHOTOS", "F_OLD", "F_VIDEOS"]);
 }
 
+type AuditResponse = Result<Vec<(PathBuf, Vec<String>)>, String>;
+
+struct UnsyncedMockHost {
+    audited_targets: Mutex<Vec<Vec<PathBuf>>>,
+    copied_calls: Mutex<Vec<(PathBuf, Vec<String>)>>,
+    audit_response: Mutex<AuditResponse>,
+    copy_response: Mutex<Result<crate::host::UnsyncedCopyReport, String>>,
+}
+
+impl UnsyncedMockHost {
+    fn new(audit_response: AuditResponse, copy_response: Result<crate::host::UnsyncedCopyReport, String>) -> Self {
+        Self {
+            audited_targets: Mutex::new(Vec::new()),
+            copied_calls: Mutex::new(Vec::new()),
+            audit_response: Mutex::new(audit_response),
+            copy_response: Mutex::new(copy_response),
+        }
+    }
+}
+
+impl Host for UnsyncedMockHost {
+    fn data_dir(&self) -> Result<PathBuf, String> {
+        Ok(PathBuf::from("/tmp/bd-test-unsynced"))
+    }
+    fn client_id(&self) -> String {
+        "test-client".into()
+    }
+    fn version(&self) -> String {
+        "0.0.0-test".into()
+    }
+    fn file_manager(&self) -> &'static str {
+        "Finder"
+    }
+    fn folder_enabled(&self) -> Option<bool> {
+        Some(true)
+    }
+    fn set_folder(&self, _enabled: bool) -> Result<(), String> {
+        Ok(())
+    }
+    fn signal(&self) {}
+    fn updates_available(&self) -> bool {
+        false
+    }
+    fn check_updates(&self) {}
+    fn launch_at_login(&self) -> bool {
+        false
+    }
+    fn set_launch_at_login(&self, wanted: bool) -> Result<bool, String> {
+        Ok(wanted)
+    }
+    fn set_menu(&self, _summary: &str, _alert: bool) {}
+    fn audit_onedrive_unsynced(
+        &self,
+        _account_data_dir: &Path,
+        target_folders: &[PathBuf],
+    ) -> Result<Vec<(PathBuf, Vec<String>)>, String> {
+        self.audited_targets.lock().unwrap().push(target_folders.to_vec());
+        self.audit_response.lock().unwrap().clone()
+    }
+    fn copy_onedrive_unsynced(
+        &self,
+        source_root: &Path,
+        rel_paths: &[String],
+    ) -> Result<crate::host::UnsyncedCopyReport, String> {
+        self.copied_calls
+            .lock()
+            .unwrap()
+            .push((source_root.to_path_buf(), rel_paths.to_vec()));
+        self.copy_response.lock().unwrap().clone()
+    }
+}
+
+fn mac_business_drive(org: &str) -> DetectedDrive {
+    DetectedDrive {
+        kind: Some(DetectedDriveKind::Business),
+        label: format!("OneDrive-{org}"),
+        organization: Some(org.into()),
+        folder: PathBuf::from(format!("/Users/alice/Library/CloudStorage/OneDrive-{org}")),
+        ..DetectedDrive::default()
+    }
+}
+
+#[test]
+fn unsynced_migration_fails_closed_for_ambiguous_business_tenants_and_unknown_account() {
+    use super::migration::{format_migration_outcome, run_unsynced_migration, should_stop_onedrive};
+    use super::migration_match::UnsyncedMigrationResult;
+    use crate::host::UnsyncedCopyReport;
+
+    let contoso = mac_business_drive("Contoso");
+    let fabrikam = mac_business_drive("Fabrikam");
+    let found = found_with(vec![contoso.clone(), fabrikam.clone()]);
+
+    // 1. Two business folders, account email/webUrl matches neither, no explicit selection -> fail closed.
+    let unmatched_business = Account {
+        email: "alice@otherdomain.org".into(),
+        personal: false,
+        ..Account::default()
+    };
+    let host = UnsyncedMockHost::new(
+        Ok(vec![(contoso.folder.clone(), vec!["secret.docx".into()])]),
+        Ok(UnsyncedCopyReport {
+            copied: 1,
+            ..UnsyncedCopyReport::default()
+        }),
+    );
+    let (counts, result) = run_unsynced_migration(&host, Some(&found), None, Some(&unmatched_business), true, false);
+    assert!(counts.is_empty());
+    assert!(host.audited_targets.lock().unwrap().is_empty());
+    assert!(host.copied_calls.lock().unwrap().is_empty());
+    assert!(matches!(result, Some(UnsyncedMigrationResult::SkippedAmbiguous(_))));
+    assert!(!should_stop_onedrive(true, None, result.as_ref()));
+    let outcome = format_migration_outcome(None, result.as_ref(), None, true);
+    let err = outcome.error.unwrap();
+    assert!(err.contains("multiple OneDrive business folders"), "got: {err}");
+    assert!(err.contains("OneDrive was left running"), "got: {err}");
+
+    // 2. Unknown account (None) -> fail closed even with a single folder.
+    let single_found = found_with(vec![contoso.clone()]);
+    let host_unknown = UnsyncedMockHost::new(Ok(Vec::new()), Ok(UnsyncedCopyReport::default()));
+    let (_, unknown_result) = run_unsynced_migration(&host_unknown, Some(&single_found), None, None, true, false);
+    assert!(host_unknown.audited_targets.lock().unwrap().is_empty());
+    assert!(host_unknown.copied_calls.lock().unwrap().is_empty());
+    assert!(matches!(
+        unknown_result,
+        Some(UnsyncedMigrationResult::SkippedAmbiguous(_))
+    ));
+    assert!(!should_stop_onedrive(true, None, unknown_result.as_ref()));
+}
+
+#[test]
+fn unsynced_migration_scopes_audit_and_copy_to_matched_or_selected_business_tenant() {
+    use super::migration::{run_unsynced_migration, should_stop_onedrive};
+    use super::migration_match::UnsyncedMigrationResult;
+    use crate::host::UnsyncedCopyReport;
+
+    let contoso = mac_business_drive("Contoso");
+    let fabrikam = mac_business_drive("Fabrikam");
+    let found = found_with(vec![contoso.clone(), fabrikam.clone()]);
+
+    // 1. Unambiguous organization match via SharePoint web_url -> audits and copies ONLY Contoso.
+    let contoso_account = Account {
+        email: "alice@custom-alias.org".into(),
+        personal: false,
+        web_url: Some("https://contoso-my.sharepoint.com/personal/alice_contoso_com/Documents".into()),
+        ..Account::default()
+    };
+    let host_matched = UnsyncedMockHost::new(
+        Ok(vec![(contoso.folder.clone(), vec!["Docs/plan.docx".into()])]),
+        Ok(UnsyncedCopyReport {
+            copied: 1,
+            conflict_copies: 1,
+            ..UnsyncedCopyReport::default()
+        }),
+    );
+    let (counts, result) =
+        run_unsynced_migration(&host_matched, Some(&found), None, Some(&contoso_account), true, false);
+    assert_eq!(counts, vec![(contoso.folder.clone(), 1)]);
+    assert_eq!(
+        *host_matched.audited_targets.lock().unwrap(),
+        vec![vec![contoso.folder.clone()]]
+    );
+    assert_eq!(
+        *host_matched.copied_calls.lock().unwrap(),
+        vec![(contoso.folder.clone(), vec!["Docs/plan.docx".into()])]
+    );
+    assert_eq!(
+        result,
+        Some(UnsyncedMigrationResult::Completed {
+            copied: 1,
+            conflict_copies: 1,
+        })
+    );
+    assert!(should_stop_onedrive(true, None, result.as_ref()));
+
+    // 2. Explicit user selection overrides ambiguity and scopes strictly to Fabrikam.
+    let generic_account = Account {
+        email: "alice@otherdomain.org".into(),
+        personal: false,
+        ..Account::default()
+    };
+    let host_selected = UnsyncedMockHost::new(
+        Ok(vec![(fabrikam.folder.clone(), vec!["budget.xlsx".into()])]),
+        Ok(UnsyncedCopyReport {
+            copied: 1,
+            ..UnsyncedCopyReport::default()
+        }),
+    );
+    let (_, selected_result) = run_unsynced_migration(
+        &host_selected,
+        Some(&found),
+        Some(&fabrikam),
+        Some(&generic_account),
+        true,
+        false,
+    );
+    assert_eq!(
+        *host_selected.audited_targets.lock().unwrap(),
+        vec![vec![fabrikam.folder.clone()]]
+    );
+    assert_eq!(
+        *host_selected.copied_calls.lock().unwrap(),
+        vec![(fabrikam.folder.clone(), vec!["budget.xlsx".into()])]
+    );
+    assert!(matches!(
+        selected_result,
+        Some(UnsyncedMigrationResult::Completed { copied: 1, .. })
+    ));
+}
+
+#[test]
+fn unsynced_migration_surfaces_audit_and_partial_copy_failures_and_blocks_onedrive_stop() {
+    use super::migration::{format_migration_outcome, run_unsynced_migration, should_stop_onedrive};
+    use super::migration_match::UnsyncedMigrationResult;
+    use crate::host::{UnsyncedCopyFailure, UnsyncedCopyReport};
+
+    let contoso = mac_business_drive("Contoso");
+    let found = found_with(vec![contoso.clone()]);
+    let account = Account {
+        email: "alice@contoso.com".into(),
+        personal: false,
+        ..Account::default()
+    };
+
+    // 1. Audit failure blocks OneDrive stop and surfaces detail in outcome error.
+    let host_audit_err = UnsyncedMockHost::new(
+        Err("CloudStorage security-scoped access unavailable".into()),
+        Ok(UnsyncedCopyReport::default()),
+    );
+    let (_, audit_res) = run_unsynced_migration(&host_audit_err, Some(&found), None, Some(&account), true, false);
+    assert!(matches!(audit_res, Some(UnsyncedMigrationResult::AuditFailed(_))));
+    assert!(!should_stop_onedrive(true, None, audit_res.as_ref()));
+    let audit_outcome = format_migration_outcome(None, audit_res.as_ref(), None, true);
+    let audit_err = audit_outcome.error.unwrap();
+    assert!(
+        audit_err.contains("CloudStorage security-scoped access unavailable"),
+        "got: {audit_err}"
+    );
+    assert!(audit_err.contains("OneDrive was left running"), "got: {audit_err}");
+
+    // 2. Partial copy failure (1 copied, 2 failed) blocks OneDrive stop and lists every failed file.
+    let partial_report = UnsyncedCopyReport {
+        copied: 1,
+        conflict_copies: 0,
+        failed_files: vec![
+            UnsyncedCopyFailure {
+                path: "Docs/locked.docx".into(),
+                reason: "Operation not permitted".into(),
+            },
+            UnsyncedCopyFailure {
+                path: "Media/video.mov".into(),
+                reason: "No space left on device".into(),
+            },
+        ],
+        fatal_error: None,
+    };
+    let host_partial = UnsyncedMockHost::new(
+        Ok(vec![(
+            contoso.folder.clone(),
+            vec!["ok.txt".into(), "Docs/locked.docx".into(), "Media/video.mov".into()],
+        )]),
+        Ok(partial_report),
+    );
+    let (_, partial_res) = run_unsynced_migration(&host_partial, Some(&found), None, Some(&account), true, false);
+    assert!(matches!(partial_res, Some(UnsyncedMigrationResult::CopyFailed(_))));
+    assert!(!should_stop_onedrive(true, None, partial_res.as_ref()));
+    let partial_outcome = format_migration_outcome(None, partial_res.as_ref(), None, true);
+    let partial_err = partial_outcome.error.unwrap();
+    assert!(
+        partial_err.contains("Docs/locked.docx (Operation not permitted)"),
+        "got: {partial_err}"
+    );
+    assert!(
+        partial_err.contains("Media/video.mov (No space left on device)"),
+        "got: {partial_err}"
+    );
+    assert!(partial_err.contains("OneDrive was left running"), "got: {partial_err}");
+}
+
 #[test]
 fn collect_hydrated_parent_dirs_deduplicates_nested_chains_and_skips_root_and_empty_dirs() {
     let dir = tempfile::tempdir().unwrap();
