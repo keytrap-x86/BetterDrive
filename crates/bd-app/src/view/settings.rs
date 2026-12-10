@@ -3,17 +3,18 @@
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{h_flex, v_flex, Icon};
 use gpui_kit::{
-    div, prelude::FluentBuilder as _, px, AnyElement, Context, IntoElement, ParentElement as _, SharedString,
-    Styled as _, Window,
+    div, prelude::FluentBuilder as _, px, rems, AnyElement, Context, FontWeight, IntoElement, ParentElement as _,
+    SharedString, Styled as _, Window,
 };
 use rust_i18n::t;
 
 use crate::i18n::Language;
-use crate::settings::Appearance;
+use crate::scale::{MAX_ZOOM_PERCENT, MIN_ZOOM_PERCENT};
+use crate::settings::{Appearance, UiZoom};
 use crate::theme::Tokens;
 use crate::ui::{
-    actions, animated_switch, btn_ghost, btn_primary, btn_secondary, card, detail, disclosure_header, divider, heading,
-    row, section, segmented, state_detail, ButtonCursorExt as _,
+    actions, animated_switch, btn_ghost, btn_icon_compact, btn_primary, btn_secondary, card, detail, disclosure_header,
+    divider, filter_toggle, heading, row, section, segmented, state_detail, ButtonCursorExt as _,
 };
 
 use super::components::{animated_disclosure, issues_url, logo, source_url, text, wordmark};
@@ -113,12 +114,98 @@ impl MainView {
             },
         );
 
+        let ui_zoom = settings.ui_zoom;
+        let system_scale = crate::scale::cached_system_scale(cx);
+        let effective_pct = ui_zoom.effective_percent(system_scale);
+        let shortcut_hint = if cfg!(target_os = "macos") {
+            "⌘ +/-"
+        } else {
+            "Ctrl +/-"
+        };
+        let zoom_detail = if ui_zoom.is_system() {
+            text(t!("zoom.follows_system", pct = effective_pct, shortcut = shortcut_hint))
+        } else {
+            text(t!("zoom.custom", shortcut = shortcut_hint))
+        };
+        let view_zoom_system = cx.entity().clone();
+        let zoom_system_pill = filter_toggle(
+            "text-size-system",
+            text(t!("zoom.system")),
+            ui_zoom.is_system(),
+            palette,
+            window,
+            cx,
+            move |window, cx| {
+                view_zoom_system.update(cx, |this, cx| {
+                    this.app.update(cx, |s, cx| s.set_ui_zoom(UiZoom::System, cx));
+                });
+                crate::scale::apply_text_scale(UiZoom::System, Some(window), cx);
+            },
+        );
+        let can_zoom_out = effective_pct > MIN_ZOOM_PERCENT;
+        let can_zoom_in = effective_pct < MAX_ZOOM_PERCENT;
+        let zoom_stepper = h_flex()
+            .items_center()
+            .p(px(2.))
+            .gap_0p5()
+            .rounded(px(8.))
+            .bg(palette.segment_track)
+            .border_1()
+            .border_color(palette.border_subtle)
+            .child(
+                btn_icon_compact("text-size-dec", IconName::Minus, text(t!("zoom.out")))
+                    .disabled_cursor(!can_zoom_out)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        let sys = crate::scale::cached_system_scale(cx);
+                        let next = this.app.read(cx).settings.ui_zoom.step_down(sys);
+                        this.app.update(cx, |s, cx| s.set_ui_zoom(next, cx));
+                        crate::scale::apply_text_scale(next, Some(window), cx);
+                    })),
+            )
+            .child(
+                div()
+                    .min_w(rems(3.5))
+                    .px_1p5()
+                    .text_xs()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(palette.fg)
+                    .text_center()
+                    .whitespace_nowrap()
+                    .child(format!("{effective_pct}%")),
+            )
+            .child(
+                btn_icon_compact("text-size-inc", IconName::Plus, text(t!("zoom.in")))
+                    .disabled_cursor(!can_zoom_in)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        let sys = crate::scale::cached_system_scale(cx);
+                        let next = this.app.read(cx).settings.ui_zoom.step_up(sys);
+                        this.app.update(cx, |s, cx| s.set_ui_zoom(next, cx));
+                        crate::scale::apply_text_scale(next, Some(window), cx);
+                    })),
+            );
+        let text_size_controls = h_flex()
+            .flex_none()
+            .items_center()
+            .gap_2()
+            .child(zoom_system_pill)
+            .child(zoom_stepper);
+
         let general_card = card(palette)
             .child(row(IconName::Power, text(t!("settings.launch_at_login")), None, palette).child(sw_login))
             .child(divider(palette))
             .child(row(IconName::SunMoon, text(t!("settings.theme")), None, palette).child(appearance_choice))
             .child(divider(palette))
-            .child(row(IconName::Languages, text(t!("settings.language")), None, palette).child(language_choice));
+            .child(row(IconName::Languages, text(t!("settings.language")), None, palette).child(language_choice))
+            .child(divider(palette))
+            .child(
+                row(
+                    IconName::ALargeSmall,
+                    text(t!("settings.text_size")),
+                    detail(zoom_detail, palette.muted),
+                    palette,
+                )
+                .child(text_size_controls),
+            );
         sections.push(section(heading(text(t!("section.preferences")), palette), general_card).into_any_element());
 
         let mut notif_toggle = |id: &'static str,

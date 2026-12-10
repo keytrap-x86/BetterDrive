@@ -22,6 +22,7 @@ mod onedrive_linux;
 mod onedrive_mac;
 #[cfg(windows)]
 mod onedrive_win;
+pub(crate) mod scale;
 mod settings;
 pub(crate) mod sharepoint_discovery;
 mod state;
@@ -41,7 +42,6 @@ use std::time::Duration;
 use futures::channel::mpsc::{unbounded, UnboundedSender};
 use futures::StreamExt as _;
 use gpui_kit::component::{Theme, ThemeMode, TitleBar};
-#[cfg(target_os = "macos")]
 use gpui_kit::KeyBinding;
 use gpui_kit::{
     actions, point, px, size, AnyWindowHandle, App, AppContext as _, AssetSource, AsyncApp, Bounds, DisplayId, Entity,
@@ -52,12 +52,12 @@ use rust_i18n::t;
 
 use accounts::Accounts;
 pub use host::{Host, MenuLabels, StubHost};
-use settings::{Appearance, SavedWindowBounds};
+use settings::{Appearance, SavedWindowBounds, UiZoom};
 use view::MainView;
 
 rust_i18n::i18n!("locales", fallback = "en");
 
-actions!(betterdrive, [Quit, ShowMain, RefreshAll]);
+actions!(betterdrive, [Quit, ShowMain, RefreshAll, ZoomIn, ZoomOut, ResetZoom]);
 
 /// Commands sent to the app from outside the window (menu bar).
 #[derive(Clone, Copy, Debug)]
@@ -262,6 +262,7 @@ struct Assets;
 gpui_kit::assets::icon_assets!(
     AppIcons,
     [
+        ALargeSmall,
         Activity,
         ArrowDown,
         ArrowUp,
@@ -298,6 +299,7 @@ gpui_kit::assets::icon_assets!(
         Loader,
         Lock,
         LockOpen,
+        Minus,
         Moon,
         Package,
         Pause,
@@ -516,8 +518,39 @@ pub(crate) fn refresh_app_menus(cx: &mut App) {
         MenuItem::action(t!("menu.show").into_owned(), ShowMain),
         MenuItem::action(t!("menu.refresh").into_owned(), RefreshAll),
         MenuItem::separator(),
+        MenuItem::action(t!("menu.zoom_in").into_owned(), ZoomIn),
+        MenuItem::action(t!("menu.zoom_out").into_owned(), ZoomOut),
+        MenuItem::action(t!("menu.zoom_reset").into_owned(), ResetZoom),
+        MenuItem::separator(),
         MenuItem::action(t!("menu.quit").into_owned(), Quit),
     ])]);
+}
+
+#[derive(Clone, Copy)]
+enum ZoomChange {
+    In,
+    Out,
+    Reset,
+}
+
+fn adjust_ui_zoom(change: ZoomChange, cx: &mut App) {
+    let (app_state, window_handle) = {
+        let shell = cx.global::<Shell>();
+        (shell.accounts.read(cx).first(), shell.window)
+    };
+    let sys = scale::cached_system_scale(cx);
+    let current = app_state.read(cx).settings.ui_zoom;
+    let next = match change {
+        ZoomChange::In => current.step_up(sys),
+        ZoomChange::Out => current.step_down(sys),
+        ZoomChange::Reset => UiZoom::System,
+    };
+    app_state.update(cx, |s, cx| s.set_ui_zoom(next, cx));
+    if let Some(handle) = window_handle {
+        let _ = handle.update(cx, |_, window, cx| {
+            scale::apply_text_scale(next, Some(window), cx);
+        });
+    }
 }
 
 /// Applies the appearance choice: light, dark, or whatever the system uses now.
@@ -735,8 +768,26 @@ pub fn run(host: Arc<dyn Host>, demo: bool) {
                 state.update(cx, |state, cx| state.refresh(cx));
             }
         });
+        cx.on_action(|_: &ZoomIn, cx| adjust_ui_zoom(ZoomChange::In, cx));
+        cx.on_action(|_: &ZoomOut, cx| adjust_ui_zoom(ZoomChange::Out, cx));
+        cx.on_action(|_: &ResetZoom, cx| adjust_ui_zoom(ZoomChange::Reset, cx));
         #[cfg(target_os = "macos")]
-        cx.bind_keys([KeyBinding::new("cmd-q", Quit, None)]);
+        cx.bind_keys([
+            KeyBinding::new("cmd-q", Quit, None),
+            KeyBinding::new("cmd-=", ZoomIn, None),
+            KeyBinding::new("cmd-+", ZoomIn, None),
+            KeyBinding::new("cmd-shift-=", ZoomIn, None),
+            KeyBinding::new("cmd--", ZoomOut, None),
+            KeyBinding::new("cmd-0", ResetZoom, None),
+        ]);
+        #[cfg(not(target_os = "macos"))]
+        cx.bind_keys([
+            KeyBinding::new("ctrl-=", ZoomIn, None),
+            KeyBinding::new("ctrl-+", ZoomIn, None),
+            KeyBinding::new("ctrl-shift-=", ZoomIn, None),
+            KeyBinding::new("ctrl--", ZoomOut, None),
+            KeyBinding::new("ctrl-0", ResetZoom, None),
+        ]);
         refresh_app_menus(cx);
 
         let closing = host.clone();

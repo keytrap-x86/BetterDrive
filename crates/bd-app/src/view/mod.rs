@@ -64,18 +64,22 @@ pub(super) struct Layout {
 
 impl Layout {
     pub(super) fn from_size(w: f32, h: f32) -> Self {
-        let compact = w < 860.;
+        Self::from_size_with_rem(w, h, crate::scale::BASE_REM_PX)
+    }
+
+    pub(super) fn from_size_with_rem(w: f32, h: f32, rem_px: f32) -> Self {
+        let (compact, wide_hero, sidebar_w) = crate::scale::layout_metrics(w, rem_px);
         Self {
             compact,
-            wide_hero: w >= 980.,
+            wide_hero,
             short: h < SHORT_VIEWPORT_HEIGHT,
-            sidebar_w: if compact { 212. } else { 248. },
+            sidebar_w,
         }
     }
 
     pub(super) fn from_window(window: &Window) -> Self {
         let viewport = window.viewport_size();
-        Self::from_size(viewport.width.into(), viewport.height.into())
+        Self::from_size_with_rem(viewport.width.into(), viewport.height.into(), window.rem_size().into())
     }
 }
 
@@ -280,15 +284,21 @@ impl MainView {
                 cx.notify();
             }),
         ];
-        // Follow the system when it switches between light and dark.
+        // Follow the system when it switches between light and dark or updates accessibility scaling.
         subscriptions.push(cx.observe_window_appearance(window, |this, window, cx| {
-            let appearance = this.app.read(cx).settings.appearance;
+            let (appearance, ui_zoom) = {
+                let s = &this.app.read(cx).settings;
+                (s.appearance, s.ui_zoom)
+            };
             crate::apply_appearance(appearance, Some(window), cx);
             gpui_kit::base::apply_system_reduce_motion(cx);
+            crate::scale::refresh_system_text_scale(ui_zoom, Some(window), cx);
         }));
-        subscriptions.push(cx.observe_window_activation(window, |_, window, cx| {
+        subscriptions.push(cx.observe_window_activation(window, |this, window, cx| {
             if window.is_window_active() {
                 gpui_kit::base::apply_system_reduce_motion(cx);
+                let ui_zoom = this.app.read(cx).settings.ui_zoom;
+                crate::scale::refresh_system_text_scale(ui_zoom, Some(window), cx);
                 cx.notify();
             }
         }));
@@ -305,6 +315,7 @@ impl MainView {
             .or_else(|| app.read(cx).sync.notice.clone());
         let initial_login_prompt = login_prompt(state.read(cx));
         crate::apply_appearance(settings.appearance, Some(window), cx);
+        crate::scale::refresh_system_text_scale(settings.ui_zoom, Some(window), cx);
         let env_page = std::env::var("BD_PAGE").ok();
         let page = match env_page.as_deref() {
             Some("activity" | "logs") => Page::Activity,

@@ -7,7 +7,7 @@ use gpui_kit::component::{
     h_flex, input::Input, scroll::ScrollableElement as _, v_flex, v_virtual_list, ActiveTheme, Icon, Sizable as _,
 };
 use gpui_kit::{
-    div, point, prelude::FluentBuilder as _, px, size, AnyElement, Context, FontWeight, InteractiveElement as _,
+    div, point, prelude::FluentBuilder as _, px, rems, size, AnyElement, Context, FontWeight, InteractiveElement as _,
     IntoElement, ParentElement as _, Pixels, SharedString, Size, StatefulInteractiveElement as _, Styled as _, Window,
 };
 use rust_i18n::t;
@@ -152,13 +152,13 @@ impl MainView {
                     .child(
                         div()
                             .flex_1()
-                            .min_w(px(176.))
+                            .min_w(rems(11.0))
                             .font_weight(FontWeight::NORMAL)
                             .text_xs()
                             .child(
                                 Input::new(&logs_search_input)
                                     .cleanable(true)
-                                    .h(px(34.))
+                                    .h(rems(2.125))
                                     .rounded(px(8.)),
                             ),
                     ),
@@ -257,7 +257,7 @@ impl MainView {
 
         let mut list_card = card(palette);
         if has_filtered {
-            let row_h = 56.0_f32;
+            let row_h = crate::scale::log_row_height(window.rem_size().into());
             let row_sizes: Rc<Vec<Size<Pixels>>> =
                 Rc::new(filtered_indices.iter().map(|_| size(px(0.), px(row_h))).collect());
             let filtered_indices = Rc::new(filtered_indices);

@@ -563,6 +563,12 @@ impl AppState {
         cx.notify();
     }
 
+    pub fn set_ui_zoom(&mut self, ui_zoom: crate::settings::UiZoom, cx: &mut Context<Self>) {
+        self.settings.ui_zoom = ui_zoom;
+        self.settings.save();
+        cx.notify();
+    }
+
     pub fn set_language(&mut self, language: Language, cx: &mut Context<Self>) {
         self.settings.language = language;
         self.settings.save();
