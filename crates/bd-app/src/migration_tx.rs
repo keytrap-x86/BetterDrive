@@ -223,23 +223,42 @@ pub(crate) fn execute_batch_phases_with_progress(
         return BatchRunResult::Err(err);
     }
 
-    // Phase 2: Parallel delta enumeration across all selected drives while OneDrive stays active.
-    // `skip_perms: true` avoids blocking migration on inline SharePoint REST permission checks
-    // (bd-mount syncs permissions asynchronously in the background right after mount).
+    // Phase 2: Parallel initial bootstrap across all selected drives while OneDrive stays active.
+    // - `skip_perms: true` avoids blocking migration on inline SharePoint REST permission checks.
+    // - `lazy` + `preload_dirs` lets huge SharePoint / Business drives bootstrap in seconds
+    //   (pre-loading ONLY folder chains containing locally hydrated files for exact takeover
+    //   hash matching) while `bd-mount` fills remaining folders in parallel after mount.
     let phase2_results: Vec<Result<(), (String, String)>> = std::thread::scope(|scope| {
         let handles: Vec<_> = targets
             .iter()
             .enumerate()
             .map(|(idx, target)| {
                 let bridge = target.bridge.clone();
+                let drive = target.drive.clone();
                 scope.spawn(move || {
                     if cancel_flag.is_some_and(|c| c.load(Ordering::Relaxed)) {
                         return Err(("cancelled".to_owned(), "cancelled".to_owned()));
                     }
+                    let prefer_lazy = matches!(
+                        drive.kind,
+                        Some(
+                            crate::host::DetectedDriveKind::SharePointLibrary
+                                | crate::host::DetectedDriveKind::Business
+                        )
+                    );
+                    let preload_dirs = if drive.folder.is_dir() {
+                        crate::state::collect_hydrated_parent_dirs(&drive.folder)
+                    } else {
+                        Vec::new()
+                    };
                     let res = crate::state::call_detailed(
                         bridge.as_ref(),
                         "refresh",
-                        serde_json::json!({ "skip_perms": true }),
+                        serde_json::json!({
+                            "skip_perms": true,
+                            "lazy": prefer_lazy,
+                            "preload_dirs": preload_dirs,
+                        }),
                     );
                     if let Some(progress) = progress {
                         let mut guard = progress.lock().unwrap_or_else(|p| p.into_inner());
@@ -389,6 +408,18 @@ pub(crate) fn execute_batch_phases_with_progress(
 
     if !config.is_secondary {
         config.primary_host.take_sync_links();
+    }
+
+    // If Windows COM-activated OneDrive during Phase 4 while unregistering sync
+    // roots or refreshing Explorer, sweep it once now that all OneDrive sync roots
+    // and SyncEngines keys have been detached.
+    if stopped_onedrive
+        && config
+            .primary_host
+            .find_onedrive_status()
+            .is_some_and(|f| f.running || f.autostart)
+    {
+        let _ = config.primary_host.stop_onedrive();
     }
 
     if any_in_place {

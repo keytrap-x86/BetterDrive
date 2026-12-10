@@ -3,6 +3,28 @@
 What changed in each version of BetterDrive. The release notes on GitHub are
 taken from this file.
 
+## [0.5.0]
+
+### Added
+- **Instant Mount + On-Demand Folder Loading + Parallel Background Indexing for large SharePoint & OneDrive drives**:
+  - Replaces blocking sequential `/delta` enumeration (which could take 20–30 minutes on 800,000+ item SharePoint libraries) with an instant ~2–5 second lazy bootstrap (`delta?token=latest` + root children + targeted parallel pre-loading of ONLY folder chains containing locally hydrated files on disk, preserving 100% `QuickXorHash` takeover accuracy).
+  - Opens any unloaded subfolder on demand in ~200 ms in Windows Explorer, macOS Finder, and Linux FUSE (deduplicated per folder, never holding SQLite locks across network I/O) and uses Graph `folder.childCount == 0` to skip empty folders with zero extra HTTP calls.
+  - Fills remaining unloaded folders in parallel in the background (`bd-mount` on Windows/Linux across 6 concurrent HTTP/2 streams, plus parallel periodic batches on macOS) with live `ItemCount` progress while real-time delta & Socket.IO push stay active.
+  - Adds idempotent `SCHEMA_V17` (`items.children_loaded` + partial index `items_unloaded_folders`) with zero impact on existing drives.
+
+### Fixed
+- **Prevent OneDrive from relaunching or showing a false "restarted" warning after Windows takeover**:
+  - Extends `unpin_onedrive_nav_clsids` to also unpin SharePoint organization Navigation Pane CLSIDs (via `DefaultIcon` / `InProcServer32` and `SyncEngines` mount parents) and defers shell refresh until after `OneDrive.exe` has exited.
+  - Stops `OneDriveStandaloneUpdater.exe` before `/shutdown`, re-clears `HKCU\...\Run\OneDrive` and `StartupApproved\Run` after shutdown in case OneDrive rewrites its Run key on exit, and runs a post-Phase-4 sweep if Windows COM-activated OneDrive during sync-root handoff.
+  - Distinguishes `running` vs `autostart`-only in Overview & Settings (`onedrive.autostart_only`) and respects `StartupApproved\Run` disabled state.
+
+## [0.4.3]
+
+### Fixed
+- **Determinate SharePoint item count & progress during migration**: Fixes `fetch_remote_item_count` and `sync_permissions` / `sync_permissions_or_schedule` failing with HTTP 404 on migrated Windows SharePoint libraries whose `web_url` includes the trailing library path segment (`/Shared Documents`) by automatically falling back to the parent site URL (`split_drive_web_url`) and `GetByTitle`.
+- **Automatic `AllSites.Read` consent during batch migration**: Triggers the non-blocking one-time SharePoint REST consent when `resolve_library` reports `needsSharepointRestConsent` (matching the "Add SharePoint" flow) and calls `refresh_reading_total` on completion so the live progress bar switches to exact `X / Y · Z%` mid-indexing.
+- **Total item count in single-account & manual refresh status**: Updates `watch_read` status text (`status.first_read_progress_total`, `status.reading_progress_total`) to show `items / total (pct%)` whenever the remote item count is known.
+
 ## [0.4.2]
 
 ### Fixed

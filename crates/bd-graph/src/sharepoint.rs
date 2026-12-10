@@ -698,7 +698,9 @@ fn parse_i64(v: &Value) -> Option<i64> {
     None
 }
 
-fn split_drive_web_url(web_url: &str) -> Option<(String, String)> {
+/// Splits a SharePoint drive or library URL (`https://<host>/sites/<site>/<library>`)
+/// into `(parent_site_url, decoded_library_segment)`.
+pub fn split_drive_web_url(web_url: &str) -> Option<(String, String)> {
     let mut parsed = reqwest::Url::parse(web_url.trim()).ok()?;
     let scheme = parsed.scheme();
     if (scheme != "https" && !(cfg!(test) && scheme == "http"))

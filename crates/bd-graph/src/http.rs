@@ -14,7 +14,7 @@ use bd_model::RemoteItem;
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt, BufWriter};
 
 use crate::limits::{self, Direction};
-use crate::wire::{parse_delta_page, parse_item, parse_items_page};
+use crate::wire::{parse_children_page, parse_delta_page, parse_item, parse_items_page, ChildrenPage};
 use crate::{
     CancelToken, DeltaSource, DownloadExpectation, DownloadReceipt, GraphError, PushSubscriptionSource, RemoteDrive,
     Result, SocketIoSubscription,
@@ -554,6 +554,64 @@ impl GraphClient {
         };
         let body = self.get(url).await?;
         Ok(parse_items_page(&body)?)
+    }
+
+    /// Fetches the current `deltaLink` in a single O(1) request (`{drive_path}/root/delta?token=latest`)
+    /// without enumerating any items, used to anchor lazy on-demand bootstrap + parallel fill.
+    pub async fn delta_latest_link(&self) -> Result<String> {
+        let url = format!("{}/root/delta?token=latest&$select=id", self.drive_path());
+        let body = self.get(&url).await?;
+        let page = parse_delta_page(&body)?;
+        page.delta_link.ok_or_else(|| GraphError::Status {
+            status: 502,
+            body: "delta?token=latest response missing @odata.deltaLink".into(),
+        })
+    }
+
+    /// Fetches the drive root item metadata (`{drive_path}/root`).
+    pub async fn root_item(&self) -> Result<RemoteItem> {
+        let url = format!("{}/root?$select={DELTA_SELECT}", self.drive_path());
+        let body = self.get(&url).await?;
+        parse_item(&body).map_err(Into::into)
+    }
+
+    /// Fetches one page of a folder's children together with `childCount == 0` empty-folder flags.
+    pub async fn list_children_page_meta(&self, item_id: &str, next_link: Option<&str>) -> Result<ChildrenPage> {
+        let mut first;
+        let url = match next_link {
+            Some(l) => {
+                if !same_origin(&self.base, l) {
+                    return Err(GraphError::Status {
+                        status: 400,
+                        body: "refusing to send credentials to children link with unexpected origin".into(),
+                    });
+                }
+                l
+            }
+            None => {
+                first = format!("{}/children?$select={}", self.item_url(item_id), DELTA_SELECT);
+                if let Some(top) = self.delta_top {
+                    first.push_str(&format!("&$top={top}"));
+                }
+                &first
+            }
+        };
+        let body = self.get(url).await?;
+        Ok(parse_children_page(&body)?)
+    }
+
+    /// Fetches all pages of direct children of `item_id`, returning `(RemoteItem, is_empty_folder)` pairs.
+    pub async fn list_all_children(&self, item_id: &str) -> Result<Vec<(RemoteItem, bool)>> {
+        let mut out = Vec::new();
+        let mut next: Option<String> = None;
+        loop {
+            let (page, next_link) = self.list_children_page_meta(item_id, next.as_deref()).await?;
+            out.extend(page);
+            match next_link {
+                Some(n) => next = Some(n),
+                None => return Ok(out),
+            }
+        }
     }
 
     /// Fetches all items shared directly with the signed-in user (`/me/drive/sharedWithMe`).

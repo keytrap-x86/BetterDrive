@@ -17,6 +17,72 @@ use super::migration_match::{
 use super::types::{format_profile_folders, group_thousands, human_size, profile_folder_label};
 use super::{now, place_of, Account, AppState, SetupChoices, Status};
 
+/// Walks `root` without triggering Cloud Files hydration and collects the deduplicated
+/// relative parent directory chains of every file that is already 100% resident on disk.
+///
+/// Passed to `refresh` (`preload_dirs`) so lazy bootstrap pre-loads ONLY the folder chains
+/// needed to hash-match existing local files before in-place takeover or unsynced-file audit,
+/// skipping unpopulated cloud-only directories in milliseconds.
+pub(crate) fn collect_hydrated_parent_dirs(root: &std::path::Path) -> Vec<Vec<String>> {
+    const MAX_PRELOAD_DIRS: usize = 2_000;
+    let mut dirs: Vec<Vec<String>> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut stack: Vec<(std::path::PathBuf, Vec<String>)> = vec![(root.to_path_buf(), Vec::new())];
+
+    while let Some((dir, rel)) = stack.pop() {
+        if dirs.len() >= MAX_PRELOAD_DIRS {
+            break;
+        }
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        let mut has_hydrated_file = false;
+        let mut subdirs: Vec<(std::path::PathBuf, Vec<String>)> = Vec::new();
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            if meta.is_dir() {
+                #[cfg(windows)]
+                if bd_cloudfiles::takeover::is_dir_unpopulated_path(&path) {
+                    continue;
+                }
+                if name.starts_with('.') && name.eq_ignore_ascii_case(".849C9593-D756-4E56-8D6E-42412F2A707B") {
+                    continue;
+                }
+                let mut child_rel = rel.clone();
+                child_rel.push(name);
+                subdirs.push((path, child_rel));
+            } else if meta.is_file() && !rel.is_empty() && !has_hydrated_file {
+                #[cfg(windows)]
+                let hydrated = bd_cloudfiles::takeover::is_fully_hydrated_on_disk(&path);
+                #[cfg(not(windows))]
+                let hydrated = true;
+                if hydrated {
+                    has_hydrated_file = true;
+                }
+            }
+        }
+        if has_hydrated_file && !rel.is_empty() {
+            let key = rel.iter().map(|s| s.to_lowercase()).collect::<Vec<_>>().join("/");
+            if seen.insert(key) {
+                dirs.push(rel);
+            }
+        }
+        for sub in subdirs {
+            stack.push(sub);
+        }
+    }
+    dirs
+}
+
 /// Whether `finish_setup` should stop OneDrive given the user's choice and any
 /// requested profile-folder migration result.
 ///
@@ -397,8 +463,24 @@ impl AppState {
                 } else {
                     host.launch_at_login()
                 };
-                // Phase 2: enumerate the full remote tree into SQLite while OneDrive is still untouched.
-                let first_read = call(bridge.as_ref(), "refresh", json!({}))?;
+                // Phase 2: enumerate the remote tree into SQLite while OneDrive is still untouched.
+                // SharePoint libraries and large drives (>= 10k items) use instant lazy bootstrap
+                // (capturing `delta?token=latest` + root + hydrated parent chains) while bd-mount
+                // finishes indexing remaining folders in parallel right after mount.
+                let preload_dirs = takeover_drive
+                    .as_ref()
+                    .filter(|d| d.folder.is_dir())
+                    .map(|d| collect_hydrated_parent_dirs(&d.folder))
+                    .unwrap_or_default();
+                let prefer_lazy = is_library
+                    || takeover_drive
+                        .as_ref()
+                        .is_some_and(|d| d.kind == Some(crate::host::DetectedDriveKind::Business));
+                let first_read = call(
+                    bridge.as_ref(),
+                    "refresh",
+                    json!({ "lazy": prefer_lazy, "preload_dirs": preload_dirs }),
+                )?;
                 // Import Linux `sync_list` selective sync exclusions into `Prefs.hidden_folders`
                 // now that `state.db` holds the remote folder tree.
                 #[cfg(target_os = "linux")]
