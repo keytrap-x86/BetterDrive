@@ -5,9 +5,11 @@ edition.workspace = true
 license.workspace = true
 description = "Linux adapter: the OneDrive tree as an on-demand folder (FUSE)"
 
-[target.'cfg(target_os = "linux")'.dependencies]
-bd-cloudfiles.workspace = true
-bd-hash.workspace = true
+[dependencies]
 bd-model.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+bd-adapter-core.workspace = true
+bd-hash.workspace = true
 fuser = { version = "0.19", default-features = false }
 libc.workspace = true

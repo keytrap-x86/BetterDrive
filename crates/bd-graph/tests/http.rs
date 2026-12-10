@@ -7,9 +7,9 @@ use std::time::{Duration, Instant};
 
 use bd_auth::StaticToken;
 use bd_graph::{DeltaSource, DownloadExpectation, GraphClient, GraphError, RemoteDrive};
+use bd_model::RemoteChange;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpListener;
-use bd_model::RemoteChange;
 use wiremock::matchers::{body_bytes, body_json, header, method, path, query_param};
 use wiremock::{Match, Mock, MockServer, Request, Respond, ResponseTemplate};
 
@@ -979,7 +979,10 @@ async fn chunked_upload_replace_sends_if_match_on_session_and_every_chunk_withou
         .unwrap()
         .iter()
         .any(|r| r.url.path() == "/session/replace" && r.headers.contains_key("authorization"));
-    assert!(!leaked, "the token must not be sent to the pre-authenticated session URL");
+    assert!(
+        !leaked,
+        "the token must not be sent to the pre-authenticated session URL"
+    );
 }
 
 #[tokio::test]
@@ -1464,7 +1467,10 @@ async fn download_rejects_persistent_hash_mismatch_and_removes_file() {
         .download("CORRUPT", &dest, &expected)
         .await
         .unwrap_err();
-    assert!(matches!(err, GraphError::IntegrityMismatch(_)), "unexpected error: {err}");
+    assert!(
+        matches!(err, GraphError::IntegrityMismatch(_)),
+        "unexpected error: {err}"
+    );
     assert!(!dest.exists(), "incomplete or corrupted file must be deleted");
 }
 
@@ -1523,7 +1529,10 @@ async fn download_without_expected_hash_still_checks_size_and_computes_receipt()
         .download("NOHASH", &bad_dest, &wrong_size)
         .await
         .unwrap_err();
-    assert!(matches!(err, GraphError::IntegrityMismatch(_)), "unexpected error: {err}");
+    assert!(
+        matches!(err, GraphError::IntegrityMismatch(_)),
+        "unexpected error: {err}"
+    );
     assert!(!bad_dest.exists());
 }
 
@@ -1546,7 +1555,11 @@ async fn download_rejects_truncated_200_body_and_removes_file() {
         matches!(err, GraphError::IntegrityMismatch(_) | GraphError::Http(_)),
         "unexpected error: {err}"
     );
-    assert_eq!(hits.load(Ordering::SeqCst), 8, "truncated stream must retry up to MAX_ATTEMPTS");
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        8,
+        "truncated stream must retry up to MAX_ATTEMPTS"
+    );
     assert!(!dest.exists(), "truncated temp file must be removed");
 }
 
@@ -1570,9 +1583,15 @@ async fn range_download_rejects_missing_or_misaligned_content_range() {
 
     let c = client(&server).with_retry_backoff(Duration::from_millis(1));
     let err1 = c.download_range("MISSING", 10, 5).await.unwrap_err();
-    assert!(matches!(err1, GraphError::IntegrityMismatch(_)), "unexpected error: {err1}");
+    assert!(
+        matches!(err1, GraphError::IntegrityMismatch(_)),
+        "unexpected error: {err1}"
+    );
     let err2 = c.download_range("MISALIGNED", 10, 5).await.unwrap_err();
-    assert!(matches!(err2, GraphError::IntegrityMismatch(_)), "unexpected error: {err2}");
+    assert!(
+        matches!(err2, GraphError::IntegrityMismatch(_)),
+        "unexpected error: {err2}"
+    );
 }
 
 #[tokio::test]
@@ -1584,7 +1603,10 @@ async fn range_download_rejects_short_206_body_and_truncated_200_fallback() {
         .unwrap()
         .with_retry_backoff(Duration::from_millis(1));
     let err_206 = c_206.download_range("S206", 0, 10).await.unwrap_err();
-    assert!(matches!(err_206, GraphError::IntegrityMismatch(_)), "unexpected error: {err_206}");
+    assert!(
+        matches!(err_206, GraphError::IntegrityMismatch(_)),
+        "unexpected error: {err_206}"
+    );
     assert_eq!(hits_206.load(Ordering::SeqCst), 8);
 
     // 200 fallback with Content-Length: 20 that closes after 5 bytes.
@@ -1642,7 +1664,10 @@ async fn web_url_and_item_web_actions_reject_non_https_and_encode_sharepoint_ids
     assert!(c.view_link("1", "organization").await.is_err());
 
     let actions = c.item_web_actions("2").await.unwrap();
-    assert_eq!(actions.view_online, "https://contoso.sharepoint.com/sites/Team/Doc.docx");
+    assert_eq!(
+        actions.view_online,
+        "https://contoso.sharepoint.com/sites/Team/Doc.docx"
+    );
     assert!(actions.share.contains("listId=1111%26injected%3D1"));
     assert!(actions.share.contains("listItemId=42%23frag"));
     assert!(actions.manage_access.contains("listId=1111%26injected%3D1"));
@@ -1680,20 +1705,17 @@ async fn download_reports_progress_and_aborts_immediately_on_cancel_cleaning_tem
         seen_cb.lock().unwrap().push((done, total));
     };
     client(&server)
-        .download_cancellable(
-            "DL1",
-            &dest,
-            &DownloadExpectation::default(),
-            Some(&token),
-            Some(&cb),
-        )
+        .download_cancellable("DL1", &dest, &DownloadExpectation::default(), Some(&token), Some(&cb))
         .await
         .unwrap();
     assert_eq!(std::fs::read(&dest).unwrap(), payload);
     {
         let events = seen.lock().unwrap();
         assert!(!events.is_empty(), "expected at least one progress callback");
-        assert_eq!(events.last().copied(), Some((payload.len() as u64, payload.len() as u64)));
+        assert_eq!(
+            events.last().copied(),
+            Some((payload.len() as u64, payload.len() as u64))
+        );
         for w in events.windows(2) {
             assert!(w[1].0 >= w[0].0, "progress must be monotonic: {w:?}");
         }
@@ -1717,11 +1739,7 @@ async fn download_reports_progress_and_aborts_immediately_on_cancel_cleaning_tem
         tokio::time::sleep(std::time::Duration::from_secs(60)).await;
     });
 
-    let slow_client = GraphClient::with_base(
-        Arc::new(StaticToken("jeton".into())),
-        &format!("http://{addr}"),
-    )
-    .unwrap();
+    let slow_client = GraphClient::with_base(Arc::new(StaticToken("jeton".into())), &format!("http://{addr}")).unwrap();
     let partial = dir.path().join("partial.bin");
     let cancel = CancelToken::new();
     let cancel_trigger = cancel.clone();
@@ -1960,10 +1978,7 @@ async fn socket_io_subscription_fetches_personal_and_sharepoint_endpoints() {
         personal.notification_url,
         "https://f3hb0mpua.svc.ms/zbaehwg/callback?snthgk=abc"
     );
-    assert_eq!(
-        personal.expiration_date_time.as_deref(),
-        Some("2026-12-09T12:34:56Z")
-    );
+    assert_eq!(personal.expiration_date_time.as_deref(), Some("2026-12-09T12:34:56Z"));
 
     let sp = client(&server)
         .for_drive("b!sp-drive")
@@ -1972,10 +1987,7 @@ async fn socket_io_subscription_fetches_personal_and_sharepoint_endpoints() {
         .unwrap();
     assert_eq!(sp.id.as_deref(), Some("sub-sp"));
     assert_eq!(sp.notification_url, "https://sp.svc.ms/callback?token=xyz");
-    assert_eq!(
-        sp.expiration_date_time.as_deref(),
-        Some("2026-12-09T14:00:00.000Z")
-    );
+    assert_eq!(sp.expiration_date_time.as_deref(), Some("2026-12-09T14:00:00.000Z"));
 }
 
 #[tokio::test]

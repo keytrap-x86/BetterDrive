@@ -131,9 +131,7 @@ pub fn build_socket_io_ws_url(notification_url: &str) -> Result<SocketIoTarget, 
     };
 
     let has_eio = url.query_pairs().any(|(k, _)| k.eq_ignore_ascii_case("EIO"));
-    let has_transport = url
-        .query_pairs()
-        .any(|(k, _)| k.eq_ignore_ascii_case("transport"));
+    let has_transport = url.query_pairs().any(|(k, _)| k.eq_ignore_ascii_case("transport"));
     {
         let mut pairs = url.query_pairs_mut();
         if !has_eio {
@@ -245,16 +243,17 @@ pub fn parse_rfc3339_utc(raw: &str) -> Option<u64> {
         return None;
     }
 
-    let (time_with_frac, tz_offset_secs): (&str, i64) = if let Some(t) = rest.strip_suffix('Z').or_else(|| rest.strip_suffix('z')) {
-        (t, 0)
-    } else {
-        let pos = rest.rfind(['+', '-'])?;
-        let (t, tz) = rest.split_at(pos);
-        let sign = if tz.starts_with('-') { -1i64 } else { 1i64 };
-        let (hh, mm) = tz[1..].split_once(':')?;
-        let offset = sign * (hh.parse::<i64>().ok()? * 3600 + mm.parse::<i64>().ok()? * 60);
-        (t, offset)
-    };
+    let (time_with_frac, tz_offset_secs): (&str, i64) =
+        if let Some(t) = rest.strip_suffix('Z').or_else(|| rest.strip_suffix('z')) {
+            (t, 0)
+        } else {
+            let pos = rest.rfind(['+', '-'])?;
+            let (t, tz) = rest.split_at(pos);
+            let sign = if tz.starts_with('-') { -1i64 } else { 1i64 };
+            let (hh, mm) = tz[1..].split_once(':')?;
+            let offset = sign * (hh.parse::<i64>().ok()? * 3600 + mm.parse::<i64>().ok()? * 60);
+            (t, offset)
+        };
 
     let time_part = time_with_frac.split('.').next()?;
     let mut t = time_part.split(':');
@@ -289,7 +288,9 @@ pub fn renewal_delay(expiration_date_time: Option<&str>, lead_time: Duration) ->
         Some(remaining_dur - lead_time)
     } else {
         // Short-lived subscription (e.g. in tests): renew at 80% of remaining lifetime.
-        Some(Duration::from_millis((remaining_dur.as_millis() as u64 * 4 / 5).max(50)))
+        Some(Duration::from_millis(
+            (remaining_dur.as_millis() as u64 * 4 / 5).max(50),
+        ))
     }
 }
 
@@ -299,8 +300,7 @@ fn jittered(base: Duration) -> Duration {
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.subsec_nanos());
     let pct = 80 + (nanos % 41) as u64;
-    Duration::from_millis((base.as_millis() as u64).saturating_mul(pct) / 100)
-        .max(Duration::from_millis(50))
+    Duration::from_millis((base.as_millis() as u64).saturating_mul(pct) / 100).max(Duration::from_millis(50))
 }
 
 /// Handle to a running [`PushWatcher`].
@@ -339,11 +339,7 @@ impl PushHandle {
     /// - the adaptive poll interval elapses (`WaitOutcome::Poll`, 60s connected / 10s disconnected),
     ///   switching immediately to `poll_when_disconnected` if the stream drops mid-wait, or
     /// - the watcher is stopped (`WaitOutcome::Stopped`).
-    pub async fn wait_for_sync(
-        &self,
-        poll_when_connected: Duration,
-        poll_when_disconnected: Duration,
-    ) -> WaitOutcome {
+    pub async fn wait_for_sync(&self, poll_when_connected: Duration, poll_when_disconnected: Duration) -> WaitOutcome {
         if self.stopped.load(Ordering::Relaxed) {
             return WaitOutcome::Stopped;
         }
@@ -464,7 +460,10 @@ async fn run_watcher(
 
         if let Some(wait) = source.throttle_remaining() {
             set_connected(false);
-            tracing::debug!(wait_ms = wait.as_millis() as u64, "push watcher waiting for Graph Retry-After");
+            tracing::debug!(
+                wait_ms = wait.as_millis() as u64,
+                "push watcher waiting for Graph Retry-After"
+            );
             tokio::select! {
                 _ = stop.notified() => break,
                 _ = tokio::time::sleep(wait) => continue,
@@ -528,11 +527,8 @@ async fn run_watcher(
             }
         };
 
-        let renew_at = renewal_delay(
-            sub.expiration_date_time.as_deref(),
-            config.renew_before_expiry,
-        )
-        .map(|d| Instant::now() + d);
+        let renew_at =
+            renewal_delay(sub.expiration_date_time.as_deref(), config.renew_before_expiry).map(|d| Instant::now() + d);
 
         let session = run_session(
             &mut ws,
@@ -732,10 +728,7 @@ mod tests {
             "wss://f3hb0mpua.svc.ms/socket.io/?snthgk=abc123&EIO=4&transport=websocket"
         );
         assert_eq!(t.namespace.as_deref(), Some("/zbaehwg/callback"));
-        assert_eq!(
-            socket_io_connect_packet(t.namespace.as_deref()),
-            "40/zbaehwg/callback,"
-        );
+        assert_eq!(socket_io_connect_packet(t.namespace.as_deref()), "40/zbaehwg/callback,");
 
         let direct = build_socket_io_ws_url("ws://127.0.0.1:9000/socket.io/?EIO=4&transport=websocket").unwrap();
         assert_eq!(
@@ -807,14 +800,8 @@ mod tests {
     fn parses_rfc3339_utc_timestamps() {
         assert_eq!(parse_rfc3339_utc("1970-01-01T00:00:00Z"), Some(0));
         assert_eq!(parse_rfc3339_utc("2026-12-09T12:34:56Z"), Some(1_796_819_696));
-        assert_eq!(
-            parse_rfc3339_utc("2026-12-09T12:34:56.1234567Z"),
-            Some(1_796_819_696)
-        );
-        assert_eq!(
-            parse_rfc3339_utc("2026-12-09T14:34:56+02:00"),
-            Some(1_796_819_696)
-        );
+        assert_eq!(parse_rfc3339_utc("2026-12-09T12:34:56.1234567Z"), Some(1_796_819_696));
+        assert_eq!(parse_rfc3339_utc("2026-12-09T14:34:56+02:00"), Some(1_796_819_696));
         assert_eq!(parse_rfc3339_utc("not-a-timestamp"), None);
     }
 

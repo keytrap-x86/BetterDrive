@@ -190,7 +190,10 @@ impl fmt::Display for VerifyError {
                 write!(f, "installer publisher '{actual}' does not match expected '{expected}'")
             }
             Self::RunningExecutableMismatch { actual, running } => {
-                write!(f, "installer publisher '{actual}' does not match running executable '{running}'")
+                write!(
+                    f,
+                    "installer publisher '{actual}' does not match running executable '{running}'"
+                )
             }
             Self::InvalidExpectedPublisher(expected) => {
                 write!(f, "invalid expected publisher DN configuration: '{expected}'")
@@ -231,8 +234,8 @@ pub fn verify_installer_with_backend(
 }
 
 fn evaluate_installer(path: &Path, expected_dn: &str, backend: &dyn TrustBackend) -> Result<String, VerifyError> {
-    let expected = SubjectDn::parse(expected_dn)
-        .ok_or_else(|| VerifyError::InvalidExpectedPublisher(expected_dn.to_owned()))?;
+    let expected =
+        SubjectDn::parse(expected_dn).ok_or_else(|| VerifyError::InvalidExpectedPublisher(expected_dn.to_owned()))?;
 
     let subject_dn = match backend.inspect_file(path) {
         TrustOutcome::Valid { subject_dn } => subject_dn,
@@ -286,10 +289,10 @@ mod win_impl {
         CertNameToStrW, CERT_NAME_STR_REVERSE_FLAG, CERT_X500_NAME_STR, X509_ASN_ENCODING,
     };
     use windows_sys::Win32::Security::WinTrust::{
-        WTHelperGetProvCertFromChain, WTHelperGetProvSignerFromChain, WTHelperProvDataFromStateData,
-        WinVerifyTrust, WINTRUST_ACTION_GENERIC_VERIFY_V2, WINTRUST_DATA, WINTRUST_DATA_0,
-        WINTRUST_FILE_INFO, WTD_CHOICE_FILE, WTD_REVOCATION_CHECK_CHAIN_EXCLUDE_ROOT,
-        WTD_REVOKE_WHOLECHAIN, WTD_STATEACTION_CLOSE, WTD_STATEACTION_VERIFY, WTD_UI_NONE,
+        WTHelperGetProvCertFromChain, WTHelperGetProvSignerFromChain, WTHelperProvDataFromStateData, WinVerifyTrust,
+        WINTRUST_ACTION_GENERIC_VERIFY_V2, WINTRUST_DATA, WINTRUST_DATA_0, WINTRUST_FILE_INFO, WTD_CHOICE_FILE,
+        WTD_REVOCATION_CHECK_CHAIN_EXCLUDE_ROOT, WTD_REVOKE_WHOLECHAIN, WTD_STATEACTION_CLOSE, WTD_STATEACTION_VERIFY,
+        WTD_UI_NONE,
     };
 
     use super::{TrustBackend, TrustOutcome};
@@ -373,10 +376,7 @@ mod win_impl {
 
         if status != 0 {
             return match status {
-                s if s == TRUST_E_NOSIGNATURE
-                    || s == TRUST_E_SUBJECT_FORM_UNKNOWN
-                    || s == TRUST_E_PROVIDER_UNKNOWN =>
-                {
+                s if s == TRUST_E_NOSIGNATURE || s == TRUST_E_SUBJECT_FORM_UNKNOWN || s == TRUST_E_PROVIDER_UNKNOWN => {
                     TrustOutcome::Unsigned
                 }
                 s if s == TRUST_E_BAD_DIGEST => TrustOutcome::Tampered,
@@ -418,30 +418,22 @@ mod win_impl {
             return None;
         }
         let flags = CERT_X500_NAME_STR | CERT_NAME_STR_REVERSE_FLAG;
-        let len = CertNameToStrW(
-            X509_ASN_ENCODING,
-            &(*cert_info).Subject,
-            flags,
-            std::ptr::null_mut(),
-            0,
-        );
+        let len = CertNameToStrW(X509_ASN_ENCODING, &(*cert_info).Subject, flags, std::ptr::null_mut(), 0);
         if len <= 1 {
             return None;
         }
         let mut buf = vec![0u16; len as usize];
-        let written = CertNameToStrW(
-            X509_ASN_ENCODING,
-            &(*cert_info).Subject,
-            flags,
-            buf.as_mut_ptr(),
-            len,
-        );
+        let written = CertNameToStrW(X509_ASN_ENCODING, &(*cert_info).Subject, flags, buf.as_mut_ptr(), len);
         if written <= 1 {
             return None;
         }
         let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
         let dn = String::from_utf16_lossy(&buf[..end]).trim().to_owned();
-        if dn.is_empty() { None } else { Some(dn) }
+        if dn.is_empty() {
+            None
+        } else {
+            Some(dn)
+        }
     }
 }
 
@@ -466,11 +458,7 @@ mod tests {
     }
 
     fn temp_installer_file(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "bd-update-verify-test-{}-{}",
-            std::process::id(),
-            name
-        ));
+        let dir = std::env::temp_dir().join(format!("bd-update-verify-test-{}-{}", std::process::id(), name));
         let _ = std::fs::create_dir_all(&dir);
         let file = dir.join("BetterDrive-setup.exe");
         std::fs::write(&file, b"fake-installer-bytes").expect("write temp installer");
@@ -624,9 +612,11 @@ mod tests {
     #[test]
     fn win_verify_trust_rejects_unsigned_temp_file() {
         let file = temp_installer_file("win-real-unsigned");
-        let err = verify_installer_with_backend(&file, "CN=BetterDrive", &win_impl::WinTrustBackend)
-            .unwrap_err();
+        let err = verify_installer_with_backend(&file, "CN=BetterDrive", &win_impl::WinTrustBackend).unwrap_err();
         assert_eq!(err, VerifyError::Unsigned);
-        assert!(!file.exists(), "unsigned file must be removed after WinVerifyTrust rejection");
+        assert!(
+            !file.exists(),
+            "unsigned file must be removed after WinVerifyTrust rejection"
+        );
     }
 }

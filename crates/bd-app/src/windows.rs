@@ -4,9 +4,8 @@
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
-use bd_mount::{Config, Engine, Event, WriteFolder};
 use rust_i18n::t;
 use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, MouseButton, TrayIcon, TrayIconBuilder, TrayIconEvent};
@@ -25,6 +24,7 @@ use winreg::enums::{HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE};
 use winreg::RegKey;
 
 use crate::host::{Host, MenuLabels, OneDriveFound};
+use crate::mounted_host::MountedHost;
 use crate::Command;
 
 /// Programs Windows starts when the person signs in.
@@ -95,17 +95,23 @@ pub(crate) fn focus_existing_window() -> bool {
     /// # Safety
     /// `lparam` must be a valid, aligned pointer to a live `Search` struct for the duration of `EnumWindows`.
     unsafe extern "system" fn check(hwnd: HWND, lparam: LPARAM) -> BOOL {
-        let search = &mut *(lparam as *mut Search);
-        let mut window_pid = 0u32;
-        GetWindowThreadProcessId(hwnd, &mut window_pid);
-        if window_pid == search.pid
-            && GetWindow(hwnd, GW_OWNER).is_null()
-            && (IsWindowVisible(hwnd) != 0 || IsIconic(hwnd) != 0)
-        {
-            search.found = hwnd;
-            return 0;
-        }
-        1
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if lparam == 0 {
+                return 0;
+            }
+            let search = &mut *(lparam as *mut Search);
+            let mut window_pid = 0u32;
+            GetWindowThreadProcessId(hwnd, &mut window_pid);
+            if window_pid == search.pid
+                && GetWindow(hwnd, GW_OWNER).is_null()
+                && (IsWindowVisible(hwnd) != 0 || IsIconic(hwnd) != 0)
+            {
+                search.found = hwnd;
+                return 0;
+            }
+            1
+        }))
+        .unwrap_or(0)
     }
     let mut search = Search {
         pid: std::process::id(),
@@ -118,11 +124,7 @@ pub(crate) fn focus_existing_window() -> bool {
             return false;
         }
         let hwnd = search.found;
-        let cmd = if IsIconic(hwnd) != 0 {
-            SW_RESTORE
-        } else {
-            SW_SHOW
-        };
+        let cmd = if IsIconic(hwnd) != 0 { SW_RESTORE } else { SW_SHOW };
         let fg = GetForegroundWindow();
         let fg_tid = if !fg.is_null() {
             GetWindowThreadProcessId(fg, std::ptr::null_mut())
@@ -237,78 +239,35 @@ pub fn toast(title: &str, body: &str) {
 }
 
 pub struct WindowsHost {
-    data_dir: PathBuf,
-    /// Where the folder is: the person's folder, then the name they chose.
-    folder: Mutex<PathBuf>,
-    engine: Mutex<Option<Engine>>,
-    enabled: AtomicBool,
-    labels: Mutex<Option<MenuLabels>>,
-    summary: Mutex<Option<String>>,
-    /// The engine reports from its own thread; the app shows it later.
-    trouble: Arc<Mutex<Option<String>>>,
-    /// False for a further account: the notification area icon, the launch
-    /// at sign-in and the single instance belong to the first host.
-    primary: bool,
+    mounted: MountedHost,
 }
 
 impl WindowsHost {
     fn serving(data_dir: PathBuf, primary: bool) -> Result<Self, String> {
-        let home = dirs::home_dir().ok_or_else(|| t!("error.no_data_dir").into_owned())?;
-        let folder = bd_mount::folder_path(&data_dir, &home);
         Ok(Self {
-            enabled: AtomicBool::new(bd_mount::is_registered(&data_dir)),
-            data_dir,
-            folder: Mutex::new(folder),
-            engine: Mutex::new(None),
-            labels: Mutex::new(None),
-            summary: Mutex::new(None),
-            trouble: Arc::new(Mutex::new(None)),
-            primary,
+            mounted: MountedHost::new(data_dir, primary)?,
         })
     }
 
     pub fn new() -> Result<Arc<Self>, String> {
-        let data_dir = dirs::data_local_dir()
-            .ok_or_else(|| t!("error.no_data_dir").into_owned())?
-            .join("BetterDrive");
-        std::fs::create_dir_all(&data_dir).map_err(|e| e.to_string())?;
-        Self::serving(data_dir, true).map(Arc::new)
+        Ok(Arc::new(Self {
+            mounted: MountedHost::primary_default()?,
+        }))
     }
 
     fn folder(&self) -> PathBuf {
-        self.folder.lock().map(|folder| folder.clone()).unwrap_or_default()
+        self.mounted.folder()
+    }
+
+    fn icon_resource() -> String {
+        std::env::current_exe()
+            .map(|exe| format!("{},-8", exe.display()))
+            .unwrap_or_else(|_| r"%SystemRoot%\system32\imageres.dll,-1043".into())
     }
 
     /// Starts serving the folder. Waits for Windows: not for the main thread.
     fn start_engine(&self) -> Result<(), String> {
-        let mut engine = self
-            .engine
-            .lock()
-            .map_err(|_| t!("error.engine_unavailable").into_owned())?;
-        if engine.is_some() {
-            return Ok(());
-        }
-        let trouble = self.trouble.clone();
-        let icon = std::env::current_exe()
-            .map(|exe| format!("{},-8", exe.display()))
-            .unwrap_or_else(|_| r"%SystemRoot%\system32\imageres.dll,-1043".into());
-        let started = Engine::start(Config {
-            data_dir: self.data_dir.clone(),
-            folder: self.folder(),
-            write_folder: WriteFolder::All,
-            // The app reads OneDrive itself and signals after each read.
-            poll: false,
-            icon,
-            on_event: Arc::new(move |event| {
-                if let Event::Trouble(text) = event {
-                    if let Ok(mut slot) = trouble.lock() {
-                        *slot = Some(text);
-                    }
-                }
-            }),
-        })?;
-        *engine = Some(started);
-        self.enabled.store(true, Ordering::Relaxed);
+        self.mounted.start_engine(Self::icon_resource())?;
         crate::explorer_win::refresh();
         Ok(())
     }
@@ -328,10 +287,10 @@ impl Host for WindowsHost {
         Some(Arc::new(host))
     }
     fn is_primary(&self) -> bool {
-        self.primary
+        self.mounted.is_primary()
     }
     fn data_dir(&self) -> Result<PathBuf, String> {
-        Ok(self.data_dir.clone())
+        Ok(self.mounted.data_dir().to_path_buf())
     }
     fn client_id(&self) -> String {
         self.policy().client_id
@@ -357,65 +316,27 @@ impl Host for WindowsHost {
     }
 
     fn folder_enabled(&self) -> Option<bool> {
-        Some(self.enabled.load(Ordering::Relaxed))
+        Some(self.mounted.folder_enabled())
     }
     fn set_folder(&self, enabled: bool) -> Result<(), String> {
-        if enabled {
-            return self.start_engine();
-        }
-        let running = self
-            .engine
-            .lock()
-            .map_err(|_| t!("error.engine_unavailable").into_owned())?
-            .take();
-        if let Some(engine) = running {
-            engine.stop();
-        }
-        if bd_mount::is_registered(&self.data_dir) {
-            bd_mount::unregister(&self.data_dir)?;
-        }
-        self.enabled.store(false, Ordering::Relaxed);
+        self.mounted.set_folder(enabled, Self::icon_resource())?;
         crate::explorer_win::refresh();
         Ok(())
     }
     fn signal(&self) {
-        if let Ok(engine) = self.engine.lock() {
-            if let Some(engine) = engine.as_ref() {
-                engine.signal();
-            }
-        }
+        self.mounted.signal();
     }
     fn folder_name(&self) -> Option<String> {
-        Some(bd_mount::folder_name(&self.data_dir))
+        Some(self.mounted.folder_name())
     }
     fn set_folder_name(&self, name: &str) -> Result<(), String> {
-        if self.enabled.load(Ordering::Relaxed) {
-            return Err(t!("error.folder_name_in_use").into_owned());
-        }
-        let home = dirs::home_dir().ok_or_else(|| t!("error.no_data_dir").into_owned())?;
-        let folder = bd_mount::rename_folder(&self.data_dir, &home, name).map_err(|e| match e {
-            bd_mount::NameError::Invalid => t!("error.folder_name_invalid").into_owned(),
-            bd_mount::NameError::Taken => t!("error.folder_name_taken").into_owned(),
-        })?;
-        if let Ok(mut current) = self.folder.lock() {
-            *current = folder;
-        }
-        Ok(())
+        self.mounted.set_folder_name(name)
     }
     fn set_folder_place(&self, place: &std::path::Path) -> Result<(), String> {
-        if self.enabled.load(Ordering::Relaxed) {
-            return Err(t!("error.folder_name_in_use").into_owned());
-        }
-        let home = dirs::home_dir().ok_or_else(|| t!("error.no_data_dir").into_owned())?;
-        let folder = bd_mount::set_folder_place(&self.data_dir, &home, place)
-            .map_err(|_| t!("error.folder_place_invalid").into_owned())?;
-        if let Ok(mut current) = self.folder.lock() {
-            *current = folder;
-        }
-        Ok(())
+        self.mounted.set_folder_place(place)
     }
     fn folder_path(&self) -> Option<PathBuf> {
-        Some(self.folder())
+        Some(self.mounted.folder_path())
     }
     fn open_item(&self, what: &str) -> bool {
         let Some(path) = bd_model::names::safe_join(&self.folder(), what) else {
@@ -444,7 +365,7 @@ impl Host for WindowsHost {
             .is_ok()
     }
     fn take_trouble(&self) -> Option<String> {
-        self.trouble.lock().ok()?.take()
+        self.mounted.take_trouble()
     }
 
     fn on_demand_actions(&self) -> bool {
@@ -548,24 +469,24 @@ impl Host for WindowsHost {
         crate::links_win::take();
     }
     fn stop_onedrive(&self) -> Result<(), String> {
-        crate::onedrive_win::stop(&self.data_dir)
+        crate::onedrive_win::stop(self.mounted.data_dir())
     }
     fn restore_onedrive(&self) -> Result<(), String> {
         // OneDrive is back: its "Sync" links are its own again, while keeping BetterDrive's
         // Explorer submenu & Office hooks intact for any still-mounted BetterDrive folders.
         crate::links_win::release_odopen_only();
-        crate::onedrive_win::restore(&self.data_dir)?;
+        crate::onedrive_win::restore(self.mounted.data_dir())?;
         crate::explorer_win::refresh();
         Ok(())
     }
     fn onedrive_stopped(&self) -> bool {
-        crate::onedrive_win::stopped(&self.data_dir)
+        crate::onedrive_win::stopped(self.mounted.data_dir())
     }
     fn supports_profile_migration(&self) -> bool {
         true
     }
     fn migrated_folders(&self) -> Vec<String> {
-        crate::onedrive_win::migrated_folders(&self.data_dir)
+        crate::onedrive_win::migrated_folders(self.mounted.data_dir())
     }
     fn migrate_profile_folders(
         &self,
@@ -573,26 +494,32 @@ impl Host for WindowsHost {
         target_folder: &std::path::Path,
         account_email: Option<&str>,
     ) -> Result<crate::host::MigrationReport, String> {
-        crate::onedrive_win::migrate_profile_folders(&self.data_dir, account_data_dir, target_folder, account_email)
+        crate::onedrive_win::migrate_profile_folders(
+            self.mounted.data_dir(),
+            account_data_dir,
+            target_folder,
+            account_email,
+        )
     }
     fn restore_profile_folders(&self) -> Result<Vec<String>, String> {
-        crate::onedrive_win::restore_profile_folders(&self.data_dir)
+        crate::onedrive_win::restore_profile_folders(self.mounted.data_dir())
     }
     fn supports_in_place_takeover(&self) -> bool {
         true
     }
     fn takeover_active(&self) -> bool {
-        crate::onedrive_win::takeover_active(&self.data_dir)
-            || (self.primary && crate::takeover_journal::has_active_takeover(&self.data_dir))
+        let data_dir = self.mounted.data_dir();
+        crate::onedrive_win::takeover_active(data_dir)
+            || (self.mounted.is_primary() && crate::takeover_journal::has_active_takeover(data_dir))
     }
     fn take_over_onedrive_folder(
         &self,
         onedrive_folder: &std::path::Path,
         account_data_dir: &std::path::Path,
     ) -> Result<crate::host::TakeoverSummary, String> {
-        crate::onedrive_win::stop(&self.data_dir)?;
+        crate::onedrive_win::stop(self.mounted.data_dir())?;
         let summary = self.take_over_onedrive_folder_without_stopping(onedrive_folder, account_data_dir)?;
-        if self.primary {
+        if self.mounted.is_primary() {
             crate::links_win::take();
         }
         Ok(summary)
@@ -602,44 +529,37 @@ impl Host for WindowsHost {
         onedrive_folder: &std::path::Path,
         _account_data_dir: &std::path::Path,
     ) -> Result<crate::host::TakeoverSummary, String> {
+        let data_dir = self.mounted.data_dir();
         // Snapshot previous folder config so any failure restores everything cleanly.
-        let folder_snapshot = crate::host::FolderConfigSnapshot::capture(&self.data_dir, self.folder());
+        let folder_snapshot = crate::host::FolderConfigSnapshot::capture(data_dir, self.folder());
 
         // 1. Stop BetterDrive's own engine on this account and unregister any prior
         //    BetterDrive sync root at a different path before adopting the new root.
-        if let Ok(mut guard) = self.engine.lock() {
-            if let Some(engine) = guard.take() {
-                engine.stop();
-            }
+        self.mounted.stop_engine();
+        if bd_mount::is_registered(data_dir) {
+            let _ = bd_mount::unregister(data_dir);
         }
-        if bd_mount::is_registered(&self.data_dir) {
-            let _ = bd_mount::unregister(&self.data_dir);
-        }
-        self.enabled.store(false, Ordering::Relaxed);
+        self.mounted.set_enabled(false);
 
         // 2. Detach OneDrive's SyncEngines entry for this root so Office does not
         //    COM-revive FileCoAuth.exe / OneDrive.exe (OneDrive itself was already stopped in Phase 3).
-        crate::onedrive_win::detach_sync_engine_for_root(&self.data_dir, onedrive_folder);
+        crate::onedrive_win::detach_sync_engine_for_root(data_dir, onedrive_folder);
 
         // Rollback helper invoked if any subsequent step fails so OneDrive is not left
         // stopped/detached while BetterDrive remains unmounted.
         let rollback = |err: String| -> String {
-            if let Ok(mut guard) = self.engine.lock() {
-                if let Some(engine) = guard.take() {
-                    engine.stop();
-                }
+            self.mounted.stop_engine();
+            if bd_mount::is_registered(data_dir) {
+                let _ = bd_mount::unregister(data_dir);
             }
-            if bd_mount::is_registered(&self.data_dir) {
-                let _ = bd_mount::unregister(&self.data_dir);
-            }
-            self.enabled.store(false, Ordering::Relaxed);
-            bd_mount::save_pending_pins(&self.data_dir, &[]);
-            folder_snapshot.restore(&self.data_dir, &self.folder);
+            self.mounted.set_enabled(false);
+            bd_mount::save_pending_pins(data_dir, &[]);
+            folder_snapshot.restore(data_dir, self.mounted.folder_lock());
 
-            let out = match crate::onedrive_win::restore(&self.data_dir) {
+            let out = match crate::onedrive_win::restore(data_dir) {
                 Ok(()) => {
-                    crate::onedrive_win::clear_takeover_record(&self.data_dir);
-                    let _ = crate::takeover_journal::remove_root(&self.data_dir, &self.data_dir);
+                    crate::onedrive_win::clear_takeover_record(data_dir);
+                    let _ = crate::takeover_journal::remove_root(data_dir, data_dir);
                     err
                 }
                 Err(restore_err) => {
@@ -661,18 +581,18 @@ impl Host for WindowsHost {
             unregistered_sync_root_id: None,
             pinned_relative_paths: Vec::new(),
         };
-        if let Err(e) = crate::onedrive_win::save_takeover_record(&self.data_dir, &record) {
+        if let Err(e) = crate::onedrive_win::save_takeover_record(data_dir, &record) {
             return Err(rollback(e));
         }
-        let kind_label = if bd_ffi::library::load(&self.data_dir).is_some() {
+        let kind_label = if bd_ffi::library::load(data_dir).is_some() {
             Some("sharepoint".to_owned())
         } else {
             None
         };
         let _ = crate::takeover_journal::upsert_root(
-            &self.data_dir,
+            data_dir,
             crate::takeover_journal::TakenOverRoot {
-                account_data_dir: self.data_dir.clone(),
+                account_data_dir: data_dir.to_path_buf(),
                 folder: onedrive_folder.to_path_buf(),
                 backup: None,
                 kind: kind_label.clone(),
@@ -694,13 +614,13 @@ impl Host for WindowsHost {
         record.phase = "adopted".into();
         record.unregistered_sync_root_id = report.unregistered_sync_root_id.clone();
         record.pinned_relative_paths = report.pre_audit.pinned_relative_paths.clone();
-        if let Err(e) = crate::onedrive_win::save_takeover_record(&self.data_dir, &record) {
+        if let Err(e) = crate::onedrive_win::save_takeover_record(data_dir, &record) {
             return Err(rollback(e));
         }
         let _ = crate::takeover_journal::upsert_root(
-            &self.data_dir,
+            data_dir,
             crate::takeover_journal::TakenOverRoot {
-                account_data_dir: self.data_dir.clone(),
+                account_data_dir: data_dir.to_path_buf(),
                 folder: onedrive_folder.to_path_buf(),
                 backup: None,
                 kind: kind_label.clone(),
@@ -715,7 +635,7 @@ impl Host for WindowsHost {
             Some(home) => home,
             None => return Err(rollback(t!("error.no_data_dir").into_owned())),
         };
-        let adopted = match bd_mount::adopt_existing_folder(&self.data_dir, &home, onedrive_folder) {
+        let adopted = match bd_mount::adopt_existing_folder(data_dir, &home, onedrive_folder) {
             Ok(adopted) => adopted,
             Err(e) => {
                 let msg = match e {
@@ -725,10 +645,8 @@ impl Host for WindowsHost {
                 return Err(rollback(msg));
             }
         };
-        if let Ok(mut current) = self.folder.lock() {
-            *current = adopted.clone();
-        }
-        bd_mount::save_pending_pins(&self.data_dir, &record.pinned_relative_paths);
+        self.mounted.set_folder_cached(adopted.clone());
+        bd_mount::save_pending_pins(data_dir, &record.pinned_relative_paths);
 
         // 6. Register & mount BetterDrive at that exact path; `reconcile()` adopts every
         //    matching directory and hash-verified hydrated file with zero re-download.
@@ -737,11 +655,11 @@ impl Host for WindowsHost {
         }
         let pins_queued = record.pinned_relative_paths.len();
         record.phase = "mounted".into();
-        let _ = crate::onedrive_win::save_takeover_record(&self.data_dir, &record);
+        let _ = crate::onedrive_win::save_takeover_record(data_dir, &record);
         let _ = crate::takeover_journal::upsert_root(
-            &self.data_dir,
+            data_dir,
             crate::takeover_journal::TakenOverRoot {
-                account_data_dir: self.data_dir.clone(),
+                account_data_dir: data_dir.to_path_buf(),
                 folder: adopted.clone(),
                 backup: None,
                 kind: kind_label,
@@ -759,7 +677,8 @@ impl Host for WindowsHost {
         })
     }
     fn revert_takeover_root_only(&self) -> Result<(), String> {
-        let taken_folder = crate::onedrive_win::load_takeover_record(&self.data_dir)
+        let data_dir = self.mounted.data_dir();
+        let taken_folder = crate::onedrive_win::load_takeover_record(data_dir)
             .map(|r| r.folder)
             .unwrap_or_else(|| self.folder());
         // 1. Stop BetterDrive and unregister its Cloud Files sync root so hydrated files
@@ -767,23 +686,20 @@ impl Host for WindowsHost {
         self.set_folder(false)?;
         // Scrub any surviving BetterDrive placeholders, clear pins, reset folder location,
         // and remove takeover-state.json via the shared rollback cleanup helper.
-        if let Some(default_folder) =
-            crate::onedrive_win::cleanup_takeover_account(&self.data_dir, &taken_folder)
-        {
-            if let Ok(mut current) = self.folder.lock() {
-                *current = default_folder;
-            }
+        if let Some(default_folder) = crate::onedrive_win::cleanup_takeover_account(data_dir, &taken_folder) {
+            self.mounted.set_folder_cached(default_folder);
         }
-        crate::onedrive_win::clear_takeover_record(&self.data_dir);
-        let _ = crate::takeover_journal::remove_root(&self.data_dir, &self.data_dir);
+        crate::onedrive_win::clear_takeover_record(data_dir);
+        let _ = crate::takeover_journal::remove_root(data_dir, data_dir);
         Ok(())
     }
     fn revert_onedrive_takeover(&self) -> Result<(), String> {
         self.revert_takeover_root_only()?;
+        let data_dir = self.mounted.data_dir();
         // 2. Restore OneDrive's Sync links, NavPane CLSIDs, Providers\OneDrive, Run, tasks & launch it.
         crate::links_win::release_odopen_only();
-        if crate::onedrive_win::stopped(&self.data_dir) {
-            crate::onedrive_win::restore(&self.data_dir)?;
+        if crate::onedrive_win::stopped(data_dir) {
+            crate::onedrive_win::restore(data_dir)?;
         }
         crate::explorer_win::refresh();
         Ok(())
@@ -814,6 +730,7 @@ impl Host for WindowsHost {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         const DETACHED: u32 = 0x0000_0200; // CREATE_NEW_PROCESS_GROUP
+
         // Verify Authenticode signature and publisher Subject DN before spawning
         // the helper or quitting so untrusted updates are deleted and surfaced in UI.
         self.verify_update(file)?;
@@ -850,14 +767,11 @@ impl Host for WindowsHost {
     }
 
     fn set_menu(&self, summary: &str, _alert: bool) {
-        if !self.primary {
+        if !self.mounted.is_primary() {
             return;
         }
-        if let Ok(mut slot) = self.summary.lock() {
-            if slot.as_deref() == Some(summary) {
-                return;
-            }
-            *slot = Some(summary.to_owned());
+        if !self.mounted.update_summary_if_changed(summary) {
+            return;
         }
         // Win32 NOTIFYICONDATAW.szTip holds at most 127 UTF-16 code units.
         let mut tooltip = format!("BetterDrive\n{summary}");
@@ -883,7 +797,7 @@ impl Host for WindowsHost {
         });
     }
     fn set_menu_labels(&self, labels: &MenuLabels) {
-        if !self.primary {
+        if !self.mounted.is_primary() {
             return;
         }
         TRAY.with_borrow(|tray| {
@@ -894,56 +808,44 @@ impl Host for WindowsHost {
                 tray.quit.set_text(&labels.quit);
             }
         });
-        if let Ok(mut slot) = self.labels.lock() {
-            *slot = Some(labels.clone());
-        }
+        self.mounted.set_labels(labels.clone());
     }
     fn on_language_changed(&self) {
-        if self.primary {
+        if self.mounted.is_primary() {
             crate::explorer_win::refresh();
         }
     }
     fn stop(&self) {
-        let running = self.engine.lock().ok().and_then(|mut engine| engine.take());
-        if let Some(engine) = running {
-            engine.stop();
-        }
-        if self.primary {
+        self.mounted.stop_engine();
+        if self.mounted.is_primary() {
             TRAY.set(None);
         }
     }
 
     fn ready(self: Arc<Self>) {
         // The folder enabled earlier is served again, off the main thread.
-        if self.enabled.load(Ordering::Relaxed) {
+        if self.mounted.folder_enabled() {
             let host = self.clone();
             std::thread::spawn(move || {
                 if let Err(e) = host.start_engine() {
-                    host.enabled.store(false, Ordering::Relaxed);
-                    if let Ok(mut slot) = host.trouble.lock() {
-                        *slot = Some(e);
-                    }
+                    host.mounted.set_enabled(false);
+                    host.mounted.record_trouble(e);
                     crate::explorer_win::refresh();
                 }
             });
-        } else if self.primary {
+        } else if self.mounted.is_primary() {
             // Retroactively clean/migrate legacy Explorer context menu keys on upgrade.
             std::thread::spawn(crate::explorer_win::refresh);
         }
 
-        if !self.primary {
+        if !self.mounted.is_primary() {
             return;
         }
-        let labels = self.labels.lock().ok().and_then(|slot| slot.clone());
+        let labels = self.mounted.snapshot_labels();
         let label = |pick: fn(&MenuLabels) -> &String, fallback: &str| {
             labels.as_ref().map_or_else(|| fallback.to_owned(), |l| pick(l).clone())
         };
-        let initial_summary = self
-            .summary
-            .lock()
-            .ok()
-            .and_then(|slot| slot.clone())
-            .unwrap_or_else(|| "BetterDrive".to_owned());
+        let initial_summary = self.mounted.snapshot_summary();
         let summary = MenuItem::new(&initial_summary, false, None);
         let show = MenuItem::new(label(|l| &l.show, "Open BetterDrive"), true, None);
         let folder = MenuItem::new(label(|l| &l.folder, "Open folder"), true, None);

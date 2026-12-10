@@ -18,29 +18,26 @@ final class Item: NSObject, NSFileProviderItem {
 
     /// `rootID` is the identifier of the drive root: Finder always refers to it
     /// as `.rootContainer`, never by its OneDrive identifier.
-    init?(json: Any, rootID: String) {
-        guard let d = json as? [String: Any],
-              let id = d["id"] as? String,
-              let name = d["name"] as? String
-        else { return nil }
-        let folder = d["folder"] as? Bool ?? false
-        let parent = d["parent"] as? String
+    init(engineItem d: EngineItem, rootID: String) {
+        let id = d.id
+        let folder = d.folder
+        let parent = d.parent
         itemIdentifier = id == rootID ? .rootContainer : NSFileProviderItemIdentifier(id)
         parentItemIdentifier = (parent == nil || parent == rootID) ? .rootContainer : NSFileProviderItemIdentifier(parent!)
-        filename = id == rootID ? "BetterDrive" : name
+        filename = id == rootID ? "BetterDrive" : d.name
         isFolder = folder
-        documentSize = folder ? nil : (d["size"] as? NSNumber)
-        if let iso = d["modified"] as? String {
+        documentSize = folder ? nil : d.size.map { NSNumber(value: $0) }
+        if let iso = d.modified {
             contentModificationDate = Item.parseDate(iso)
         } else {
             contentModificationDate = nil
         }
-        let version = (d["version"] as? String ?? "")
-        let content = (d["contentVersion"] as? String ?? version)
-        canWrite = d["canWrite"] as? Bool ?? false
-        canAdd = d["canAdd"] as? Bool ?? false
-        canDelete = (d["canDelete"] as? Bool) ?? canWrite
-        isShared = d["shared"] as? Bool ?? false
+        let version = d.version ?? ""
+        let content = d.contentVersion ?? version
+        canWrite = d.canWrite ?? false
+        canAdd = d.canAdd ?? false
+        canDelete = d.canDelete ?? canWrite
+        isShared = d.shared ?? false
         // Rights and shared state are part of the version: if they change, Finder reads the item again.
         let rights = (canWrite ? "w" : "") + (canAdd ? "a" : "") + (canDelete ? "d" : "") + (isShared ? "s" : "")
         itemVersion = NSFileProviderItemVersion(

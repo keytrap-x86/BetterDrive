@@ -12,7 +12,10 @@ mod links_win;
 mod linux;
 #[cfg(all(target_os = "macos", feature = "mac-host"))]
 mod mac;
+pub mod mac_ffi;
 pub(crate) mod motion;
+#[cfg(any(windows, target_os = "linux"))]
+mod mounted_host;
 #[cfg(target_os = "linux")]
 mod onedrive_linux;
 #[cfg(any(all(target_os = "macos", feature = "mac-host"), test))]
@@ -643,7 +646,7 @@ pub fn run(host: Arc<dyn Host>, demo: bool) {
                     if !should_trim {
                         return;
                     }
-                    let bridges: Vec<Arc<bd_ffi::Bridge>> = cx.update(|cx| {
+                    let bridges: Vec<Arc<dyn crate::state::EngineClient>> = cx.update(|cx| {
                         let accounts = cx.global::<Shell>().accounts.clone();
                         accounts.update(cx, |accounts, cx| accounts.trim_for_background(cx))
                     });
@@ -707,7 +710,7 @@ pub fn run(host: Arc<dyn Host>, demo: bool) {
                 cx.background_executor().timer(Duration::from_secs(2)).await;
                 let still_hidden = cx.update(|cx| cx.windows().is_empty() && !cx.global::<Shell>().opening_window);
                 if still_hidden {
-                    let bridges: Vec<Arc<bd_ffi::Bridge>> = cx.update(|cx| {
+                    let bridges: Vec<Arc<dyn crate::state::EngineClient>> = cx.update(|cx| {
                         cx.global::<Shell>()
                             .accounts
                             .read(cx)

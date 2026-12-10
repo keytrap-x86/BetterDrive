@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use bd_cloudfiles::{Sent, Source, Wakeup, SETTLE};
+use bd_adapter_core::{Sent, Source, Wakeup, SETTLE};
 use fuser::{BackgroundSession, Config, INodeNo, MountOption};
 
 use crate::cache::Cache;
@@ -16,7 +16,7 @@ pub struct Options {
     /// Identifier of the folder of the source shown at the top.
     pub root_id: String,
     /// How long a written file must stay quiet before being uploaded.
-    /// `None` uses the production default (`bd_cloudfiles::SETTLE`, 2 seconds).
+    /// `None` uses the production default (`bd_adapter_core::SETTLE`, 400 ms).
     pub settle: Option<Duration>,
 }
 
@@ -58,14 +58,16 @@ pub fn mount(options: &Options, source: Arc<dyn Source>, on_local_change: Option
         .next()
         .is_some();
     if occupied {
-        return Err(format!("{} is not empty: the drive needs an empty folder", folder.display()));
+        return Err(format!(
+            "{} is not empty: the drive needs an empty folder",
+            folder.display()
+        ));
     }
     bd_model::private_fs::create_private_dir_all(&options.data)
         .map_err(|e| format!("creating {}: {e}", options.data.display()))?;
     let cache = Cache::open(&options.data.join("contents")).map_err(|e| format!("opening the cache: {e}"))?;
     let aside = options.data.join("aside");
-    bd_model::private_fs::create_private_dir_all(&aside)
-        .map_err(|e| format!("creating {}: {e}", aside.display()))?;
+    bd_model::private_fs::create_private_dir_all(&aside).map_err(|e| format!("creating {}: {e}", aside.display()))?;
     let shared = Shared::new_with_settle(
         source,
         &options.root_id,

@@ -7,6 +7,11 @@ license.workspace = true
 [lib]
 crate-type = ["staticlib", "rlib"]
 
+[features]
+default = ["macos-office-xpc"]
+# macOS Office AutoSave / co-authoring FFI symbol (`bd_office_props_for_path`).
+macos-office-xpc = []
+
 [dependencies]
 bd-activity.workspace = true
 bd-model.workspace = true
@@ -22,11 +27,15 @@ serde_json.workspace = true
 tokio.workspace = true
 reqwest.workspace = true
 thiserror.workspace = true
+unicode-normalization.workspace = true
 url.workspace = true
 sha2.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 winreg.workspace = true
+
+[build-dependencies]
+cbindgen.workspace = true
 
 [dev-dependencies]
 async-trait.workspace = true
