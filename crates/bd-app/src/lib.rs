@@ -398,11 +398,6 @@ struct Shell {
 
 impl Global for Shell {}
 
-pub(crate) const DEFAULT_WINDOW_WIDTH: f32 = 940.0;
-pub(crate) const DEFAULT_WINDOW_HEIGHT: f32 = 660.0;
-pub(crate) const MIN_WINDOW_WIDTH: f32 = 680.0;
-pub(crate) const MIN_WINDOW_HEIGHT: f32 = 480.0;
-
 pub(crate) fn mark_window_bounds_dirty(dirty: bool, cx: &mut App) {
     cx.global_mut::<Shell>().window_bounds_dirty = dirty;
 }
@@ -564,6 +559,24 @@ pub(crate) fn apply_appearance(appearance: Appearance, window: Option<&mut Windo
         Appearance::Dark => Theme::change(ThemeMode::Dark, window, cx),
     }
     theme::apply_theme(cx);
+}
+
+/// Default initial window width in logical pixels.
+pub const DEFAULT_WINDOW_WIDTH: f32 = 940.0;
+/// Default initial window height in logical pixels.
+pub const DEFAULT_WINDOW_HEIGHT: f32 = 660.0;
+/// Minimum allowed window width in logical pixels.
+pub const MIN_WINDOW_WIDTH: f32 = 680.0;
+/// Minimum allowed window height in logical pixels.
+pub const MIN_WINDOW_HEIGHT: f32 = 480.0;
+
+/// Clamps the default window dimensions to fit within a target display size
+/// while never shrinking below the minimum window size.
+pub fn clamped_default_window_size(display_w: f32, display_h: f32) -> (f32, f32) {
+    (
+        DEFAULT_WINDOW_WIDTH.min(display_w).max(MIN_WINDOW_WIDTH),
+        DEFAULT_WINDOW_HEIGHT.min(display_h).max(MIN_WINDOW_HEIGHT),
+    )
 }
 
 fn open_main_window(cx: &mut App) {

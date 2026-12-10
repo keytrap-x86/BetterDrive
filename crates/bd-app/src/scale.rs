@@ -248,9 +248,13 @@ pub fn segmented_geometry(max_chars: usize, rem_px: f32) -> (f32, f32) {
 /// collapses at the 680px minimum window width even at 200% zoom.
 pub fn layout_metrics(viewport_w: f32, rem_px: f32) -> (bool, bool, f32) {
     let s = scale_from_rem(rem_px);
-    let compact = viewport_w < (860.0 * s.min(1.25));
-    let wide_hero = viewport_w >= (980.0 * s.min(1.5));
-    let base_sidebar = if compact { 212.0 } else { 248.0 };
+    let compact = viewport_w < (crate::view::Layout::COMPACT_THRESHOLD_PX * s.min(1.25));
+    let wide_hero = viewport_w >= (crate::view::Layout::WIDE_HERO_THRESHOLD_PX * s.min(1.5));
+    let base_sidebar = if compact {
+        crate::view::Layout::SIDEBAR_COMPACT_W
+    } else {
+        crate::view::Layout::SIDEBAR_DEFAULT_W
+    };
     let desired_sidebar = (base_sidebar * s.min(1.25)).round();
     let max_sidebar = (viewport_w - 420.0).clamp(180.0, 280.0);
     let sidebar_w = desired_sidebar.min(max_sidebar);
