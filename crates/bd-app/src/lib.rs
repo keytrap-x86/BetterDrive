@@ -193,7 +193,8 @@ pub fn run_helper() -> bool {
 
 /// Helper modes of the Linux app: item context-menu actions (`--share`,
 /// `--copy-link`, `--manage-access`, `--view-online`, `--version-history`,
-/// `--free-file`) and non-hydrating sync status queries (`--status`).
+/// `--free-file`), non-hydrating sync status queries (`--status`), and
+/// headless uninstall rollback (`--restore-on-uninstall`).
 /// Returns `true` when handled and the process should exit.
 #[cfg(target_os = "linux")]
 pub fn run_helper() -> bool {
@@ -201,6 +202,15 @@ pub fn run_helper() -> bool {
     let flag = args.next().unwrap_or_default();
     let target = args.next().map(std::path::PathBuf::from);
     match flag.as_str() {
+        onedrive_linux::RESTORE_ON_UNINSTALL_FLAG => {
+            if let Some(root) = dirs::data_local_dir() {
+                if let Err(err) = onedrive_linux::restore_on_uninstall(&root.join("BetterDrive")) {
+                    eprintln!("BetterDrive: could not restore OneDrive during uninstall: {err}");
+                    std::process::exit(1);
+                }
+            }
+            true
+        }
         linux::SHARE_FLAG
         | linux::COPY_LINK_FLAG
         | linux::MANAGE_ACCESS_FLAG
