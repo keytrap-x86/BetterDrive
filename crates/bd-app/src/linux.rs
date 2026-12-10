@@ -236,7 +236,24 @@ pub fn claim_single_instance() -> bool {
 /// The icon in the tray (StatusNotifierItem), with its menu.
 struct Tray {
     summary: String,
+    alert: bool,
+    paused: bool,
+    updates_enabled: bool,
     labels: MenuLabels,
+}
+
+fn rgba_to_argb_icon(rgba: &[u8]) -> ksni::Icon {
+    let data = rgba
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .flat_map(|p| [p[3], p[0], p[1], p[2]])
+        .collect();
+    ksni::Icon {
+        width: 32,
+        height: 32,
+        data,
+    }
 }
 
 impl ksni::Tray for Tray {
@@ -246,23 +263,36 @@ impl ksni::Tray for Tray {
     fn title(&self) -> String {
         "BetterDrive".into()
     }
+    fn status(&self) -> ksni::Status {
+        if self.alert {
+            ksni::Status::NeedsAttention
+        } else {
+            ksni::Status::Active
+        }
+    }
     fn icon_name(&self) -> String {
-        DESKTOP_ID.into()
+        if self.alert {
+            // Clear the theme icon name while alerting so StatusNotifierItem hosts
+            // render `icon_pixmap` / `attention_icon_pixmap` instead of the static icon.
+            String::new()
+        } else {
+            DESKTOP_ID.into()
+        }
     }
     fn icon_pixmap(&self) -> Vec<ksni::Icon> {
-        // Used when the named icon is not installed (running from a build folder).
-        let rgba = include_bytes!("../windows/tray-32.rgba");
-        let data = rgba
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .flat_map(|p| [p[3], p[0], p[1], p[2]])
-            .collect();
-        vec![ksni::Icon {
-            width: 32,
-            height: 32,
-            data,
-        }]
+        let rgba: &[u8] = if self.alert {
+            include_bytes!("../windows/tray-alert-32.rgba")
+        } else {
+            include_bytes!("../windows/tray-32.rgba")
+        };
+        vec![rgba_to_argb_icon(rgba)]
+    }
+    fn attention_icon_pixmap(&self) -> Vec<ksni::Icon> {
+        if self.alert {
+            vec![rgba_to_argb_icon(include_bytes!("../windows/tray-alert-32.rgba"))]
+        } else {
+            Vec::new()
+        }
     }
     fn tool_tip(&self) -> ksni::ToolTip {
         ksni::ToolTip {
@@ -276,13 +306,19 @@ impl ksni::Tray for Tray {
     }
     fn menu(&self) -> Vec<ksni::MenuItem<Self>> {
         use ksni::menu::StandardItem;
-        let item = |label: &str, command: fn() -> Command| -> ksni::MenuItem<Self> {
+        let item = |label: &str, enabled: bool, command: fn() -> Command| -> ksni::MenuItem<Self> {
             StandardItem {
                 label: label.to_owned(),
+                enabled,
                 activate: Box::new(move |_| crate::send(command())),
                 ..Default::default()
             }
             .into()
+        };
+        let pause_label = if self.paused {
+            &self.labels.resume
+        } else {
+            &self.labels.pause
         };
         vec![
             StandardItem {
@@ -292,11 +328,13 @@ impl ksni::Tray for Tray {
             }
             .into(),
             ksni::MenuItem::Separator,
-            item(&self.labels.show, || Command::ShowWindow),
-            item(&self.labels.folder, || Command::OpenFolder),
-            item(&self.labels.refresh, || Command::Refresh),
+            item(&self.labels.show, true, || Command::ShowWindow),
+            item(&self.labels.folder, true, || Command::OpenFolder),
+            item(pause_label, true, || Command::TogglePause),
+            item(&self.labels.refresh, true, || Command::Refresh),
+            item(&self.labels.updates, self.updates_enabled, || Command::CheckUpdates),
             ksni::MenuItem::Separator,
-            item(&self.labels.quit, || Command::Quit),
+            item(&self.labels.quit, true, || Command::Quit),
         ]
     }
 }
@@ -815,17 +853,24 @@ impl Host for LinuxHost {
         Ok(self.launch_at_login())
     }
 
-    fn set_menu(&self, summary: &str, _alert: bool) {
+    fn set_menu(&self, summary: &str, alert: bool, paused: bool) {
         if !self.mounted.is_primary() {
             return;
         }
-        if !self.mounted.update_summary_if_changed(summary) {
+        if !self.mounted.update_menu_if_changed(summary, alert, paused) {
             return;
         }
         let summary = summary.to_owned();
-        self.update_tray(|tray| tray.summary = summary);
+        self.update_tray(move |tray| {
+            tray.summary = summary;
+            tray.alert = alert;
+            tray.paused = paused;
+        });
     }
     fn set_menu_labels(&self, labels: &MenuLabels) {
+        if !self.mounted.is_primary() {
+            return;
+        }
         let wanted = labels.clone();
         self.update_tray(|tray| tray.labels = wanted);
         self.mounted.set_labels(labels.clone());
@@ -845,18 +890,24 @@ impl Host for LinuxHost {
         if !self.mounted.is_primary() {
             return;
         }
+        let updates_enabled = self.updates_available() || self.manual_updates();
         // Spawn the tray independently of `start_engine` so a slow/failed FUSE mount
         // never blocks the tray icon from appearing.
         std::thread::spawn(move || {
             let labels = self.mounted.snapshot_labels();
-            let initial_summary = self.mounted.snapshot_summary();
+            let initial = self.mounted.snapshot_menu();
             let tray = Tray {
-                summary: initial_summary,
+                summary: initial.summary,
+                alert: initial.alert,
+                paused: initial.paused,
+                updates_enabled,
                 labels: labels.unwrap_or(MenuLabels {
                     show: "Open BetterDrive".into(),
                     folder: "Open folder".into(),
+                    pause: "Pause syncing".into(),
+                    resume: "Resume syncing".into(),
                     refresh: "Refresh now".into(),
-                    updates: String::new(),
+                    updates: "Check for updates…".into(),
                     quit: "Quit BetterDrive".into(),
                 }),
             };
@@ -1498,5 +1549,105 @@ mod tests {
 
         // Reset global prefs so other tests are unaffected.
         bd_ffi::prefs::store(&data_dir, bd_ffi::prefs::Prefs::default()).unwrap();
+    }
+
+    #[test]
+    fn linux_tray_switches_icon_status_and_menu_actions_on_alert_and_pause() {
+        use ksni::Tray as _;
+
+        let labels = |locale: &str| MenuLabels {
+            show: t!("menu.show", locale = locale).into_owned(),
+            folder: t!("menu.folder", locale = locale).into_owned(),
+            pause: t!("menu.pause", locale = locale).into_owned(),
+            resume: t!("menu.resume", locale = locale).into_owned(),
+            refresh: t!("menu.refresh", locale = locale).into_owned(),
+            updates: t!("menu.updates", locale = locale).into_owned(),
+            quit: t!("menu.quit", locale = locale).into_owned(),
+        };
+
+        let en = labels("en");
+        assert_eq!(en.pause, "Pause syncing");
+        assert_eq!(en.resume, "Resume syncing");
+
+        let fr = labels("fr");
+        assert_eq!(fr.pause, "Suspendre la synchronisation");
+        assert_eq!(fr.resume, "Reprendre la synchronisation");
+
+        let mut tray = Tray {
+            summary: "Up to date".into(),
+            alert: false,
+            paused: false,
+            updates_enabled: true,
+            labels: en.clone(),
+        };
+
+        assert_eq!(tray.status(), ksni::Status::Active);
+        assert_eq!(tray.icon_name(), DESKTOP_ID);
+        let normal_pixmap = tray.icon_pixmap();
+        assert_eq!(normal_pixmap.len(), 1);
+        assert_eq!(normal_pixmap[0].data.len(), 32 * 32 * 4);
+        assert!(tray.attention_icon_pixmap().is_empty());
+
+        let extract_labels = |t: &Tray| -> Vec<(String, bool)> {
+            t.menu()
+                .into_iter()
+                .filter_map(|item| match item {
+                    ksni::MenuItem::Standard(std_item) => Some((std_item.label, std_item.enabled)),
+                    _ => None,
+                })
+                .collect()
+        };
+
+        assert_eq!(
+            extract_labels(&tray),
+            vec![
+                ("Up to date".into(), false),
+                ("Open BetterDrive".into(), true),
+                ("Open folder".into(), true),
+                ("Pause syncing".into(), true),
+                ("Refresh now".into(), true),
+                ("Check for updates…".into(), true),
+                ("Quit BetterDrive".into(), true),
+            ]
+        );
+
+        // Alert switches icon pixmap, clears static icon_name, and sets NeedsAttention.
+        tray.alert = true;
+        assert_eq!(tray.status(), ksni::Status::NeedsAttention);
+        assert!(tray.icon_name().is_empty());
+        let alert_pixmap = tray.icon_pixmap();
+        assert_ne!(alert_pixmap[0].data, normal_pixmap[0].data);
+        assert_eq!(tray.attention_icon_pixmap()[0].data, alert_pixmap[0].data);
+
+        // Pause flips the label to Resume syncing; disabling updates disables that item.
+        tray.paused = true;
+        tray.updates_enabled = false;
+        assert_eq!(
+            extract_labels(&tray),
+            vec![
+                ("Up to date".into(), false),
+                ("Open BetterDrive".into(), true),
+                ("Open folder".into(), true),
+                ("Resume syncing".into(), true),
+                ("Refresh now".into(), true),
+                ("Check for updates…".into(), false),
+                ("Quit BetterDrive".into(), true),
+            ]
+        );
+
+        // Switching language updates all six action labels immediately.
+        tray.labels = fr;
+        assert_eq!(
+            extract_labels(&tray),
+            vec![
+                ("Up to date".into(), false),
+                ("Ouvrir BetterDrive".into(), true),
+                ("Ouvrir le dossier".into(), true),
+                ("Reprendre la synchronisation".into(), true),
+                ("Actualiser maintenant".into(), true),
+                ("Rechercher des mises à jour…".into(), false),
+                ("Quitter BetterDrive".into(), true),
+            ]
+        );
     }
 }

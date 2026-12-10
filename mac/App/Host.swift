@@ -58,6 +58,7 @@ final class HostServices: NSObject, UNUserNotificationCenterDelegate {
 
     private var statusItem: NSStatusItem?
     private var summaryItem: NSMenuItem?
+    private var pauseItem: NSMenuItem?
     private var actionItems: [NSMenuItem] = []
     private var updater: SPUStandardUpdaterController?
 
@@ -82,9 +83,10 @@ final class HostServices: NSObject, UNUserNotificationCenterDelegate {
     private var reimportRequested: Set<String> = []
     private static let domainReimportVersion = 2
     private var urlHandlerInstalled = false
-    /// Preserves any menu summary/alert set before `ready()` builds the status item.
+    /// Preserves any menu summary/alert/paused state set before `ready()` builds the status item.
     private var currentSummary = "BetterDrive"
     private var currentAlert = false
+    private var currentPaused = false
 
     override init() {
         super.init()
@@ -375,6 +377,8 @@ final class HostServices: NSObject, UNUserNotificationCenterDelegate {
                     bd_app_command(cEnum(BdAppCommand_Refresh))
                 case "open_folder":
                     bd_app_command(cEnum(BdAppCommand_OpenFolder))
+                case "toggle_pause":
+                    bd_app_command(cEnum(BdAppCommand_TogglePause))
                 case "quit":
                     bd_app_command(cEnum(BdAppCommand_Quit))
                     return
@@ -511,10 +515,11 @@ final class HostServices: NSObject, UNUserNotificationCenterDelegate {
             case "menu":
                 if let summary = obj["summary"] as? String {
                     let alert = obj["alert"] as? Bool ?? false
-                    onMain { self.setMenu(summary: summary, alert: alert) }
+                    let paused = obj["paused"] as? Bool ?? false
+                    onMain { self.setMenu(summary: summary, alert: alert, paused: paused) }
                 }
             case "labels":
-                if let titles = obj["titles"] as? [String], titles.count >= 5 {
+                if let titles = obj["titles"] as? [String], titles.count >= 7 {
                     onMain { self.setMenuLabels(titles) }
                 }
             case "check_updates":
@@ -573,22 +578,25 @@ final class HostServices: NSObject, UNUserNotificationCenterDelegate {
         // Titles come from the window or daemon, in the active language: see setMenuLabels.
         let open = entry(labels[0], #selector(openWindow))
         let folder = entry(labels[1], #selector(openFolderFromMenu))
-        let refresh = entry(labels[2], #selector(refreshNow))
-        let updates = entry(labels[3], #selector(checkUpdates))
+        let pause = entry(currentPaused ? labels[3] : labels[2], #selector(togglePause))
+        let refresh = entry(labels[4], #selector(refreshNow))
+        let updates = entry(labels[5], #selector(checkUpdates))
         updates.isEnabled = updatesAvailable
-        let quit = entry(labels[4], #selector(quit))
+        let quit = entry(labels[6], #selector(quit))
         menu.addItem(open)
         menu.addItem(folder)
+        menu.addItem(pause)
         menu.addItem(refresh)
         menu.addItem(updates)
         menu.addItem(.separator())
         menu.addItem(quit)
-        actionItems = [open, folder, refresh, updates, quit]
+        pauseItem = pause
+        actionItems = [open, folder, pause, refresh, updates, quit]
         menu.autoenablesItems = false
         item.menu = menu
         statusItem = item
         summaryItem = summary
-        setMenu(summary: currentSummary, alert: currentAlert)
+        setMenu(summary: currentSummary, alert: currentAlert, paused: currentPaused)
         refreshDomainState()
     }
 
@@ -598,36 +606,55 @@ final class HostServices: NSObject, UNUserNotificationCenterDelegate {
         return item
     }
 
-    /// Titles of the menu entries: open, open folder, refresh, check for updates, quit.
-    private var labels = ["Open BetterDrive", "Open folder", "Refresh now", "Check for updates…", "Quit BetterDrive"]
+    /// Titles of the menu entries: open, open folder, pause, resume, refresh, check for updates, quit.
+    private var labels = [
+        "Open BetterDrive",
+        "Open folder",
+        "Pause syncing",
+        "Resume syncing",
+        "Refresh now",
+        "Check for updates…",
+        "Quit BetterDrive",
+    ]
 
     func setMenuLabels(_ titles: [String]) {
+        guard titles.count >= 7 else { return }
         if isUIChild {
             emitIPC(["op": "labels", "titles": titles])
             return
         }
         labels = titles
-        for (item, title) in zip(actionItems, titles) { item.title = title }
+        if actionItems.count == 6 {
+            actionItems[0].title = titles[0]
+            actionItems[1].title = titles[1]
+            actionItems[2].title = currentPaused ? titles[3] : titles[2]
+            actionItems[3].title = titles[4]
+            actionItems[4].title = titles[5]
+            actionItems[5].title = titles[6]
+        }
     }
 
     /// BetterDrive's own icon (filled cloud with a double chevron), as a template
     /// image: macOS tints it for a light or dark menu bar.
-    func setMenu(summary: String, alert: Bool) {
+    func setMenu(summary: String, alert: Bool, paused: Bool) {
         if isUIChild {
-            if summary == currentSummary && alert == currentAlert {
+            if summary == currentSummary && alert == currentAlert && paused == currentPaused {
                 return
             }
             currentSummary = summary
             currentAlert = alert
-            emitIPC(["op": "menu", "summary": summary, "alert": alert])
+            currentPaused = paused
+            emitIPC(["op": "menu", "summary": summary, "alert": alert, "paused": paused])
             return
         }
-        if summary == currentSummary && alert == currentAlert && statusItem?.button?.toolTip != nil {
+        if summary == currentSummary && alert == currentAlert && paused == currentPaused && statusItem?.button?.toolTip != nil {
             return
         }
         currentSummary = summary
         currentAlert = alert
+        currentPaused = paused
         summaryItem?.title = summary
+        pauseItem?.title = paused ? labels[3] : labels[2]
         let image = NSImage(named: alert ? "MenuIconAlert" : "MenuIcon")
         image?.isTemplate = true
         statusItem?.button?.image = image
@@ -653,6 +680,22 @@ final class HostServices: NSObject, UNUserNotificationCenterDelegate {
             sendCommandLine("open_folder", via: pipe)
         } else {
             openFolder(domainID: Engine.primaryDomainID)
+        }
+    }
+
+    @objc private func togglePause() {
+        if isUIChild {
+            bd_app_command(cEnum(BdAppCommand_TogglePause))
+            return
+        }
+        uiProcessLock.lock()
+        let running = uiProcess?.isRunning == true
+        let pipe = uiStdinPipe
+        uiProcessLock.unlock()
+        if running {
+            sendCommandLine("toggle_pause", via: pipe)
+        } else {
+            bd_app_daemon_toggle_pause()
         }
     }
 
@@ -1706,14 +1749,14 @@ final class HostServices: NSObject, UNUserNotificationCenterDelegate {
             window_visible: { visible in
                 HostServices.shared.setWindowVisible(visible)
             },
-            menu: { summary, alert in
+            menu: { summary, alert, paused in
                 guard let summary else { return }
                 let text = String(cString: summary)
-                onMain { HostServices.shared.setMenu(summary: text, alert: alert) }
+                onMain { HostServices.shared.setMenu(summary: text, alert: alert, paused: paused) }
             },
-            menu_labels: { show, folder, refresh, updates, quit in
-                guard let show, let folder, let refresh, let updates, let quit else { return }
-                let titles = [show, folder, refresh, updates, quit].map { String(cString: $0) }
+            menu_labels: { show, folder, pause, resume, refresh, updates, quit in
+                guard let show, let folder, let pause, let resume, let refresh, let updates, let quit else { return }
+                let titles = [show, folder, pause, resume, refresh, updates, quit].map { String(cString: $0) }
                 onMain { HostServices.shared.setMenuLabels(titles) }
             },
             ready: {

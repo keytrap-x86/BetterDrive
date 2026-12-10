@@ -60,11 +60,13 @@ rust_i18n::i18n!("locales", fallback = "en");
 actions!(betterdrive, [Quit, ShowMain, RefreshAll, ZoomIn, ZoomOut, ResetZoom]);
 
 /// Commands sent to the app from outside the window (menu bar).
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Command {
     ShowWindow,
     Refresh,
     OpenFolder,
+    TogglePause,
+    CheckUpdates,
     Quit,
 }
 
@@ -771,6 +773,21 @@ pub fn run(host: Arc<dyn Host>, demo: bool) {
                     Command::OpenFolder => {
                         let state = cx.global::<Shell>().accounts.read(cx).shown();
                         state.update(cx, |state, cx| state.open_folder(cx));
+                    }
+                    Command::TogglePause => {
+                        let states = cx.global::<Shell>().accounts.read(cx).list.clone();
+                        if states.is_empty() {
+                            return;
+                        }
+                        let all_paused = states.iter().all(|state| state.read(cx).is_paused());
+                        let next_paused = !all_paused;
+                        for state in states {
+                            state.update(cx, |state, cx| state.set_paused(next_paused, cx));
+                        }
+                    }
+                    Command::CheckUpdates => {
+                        let state = cx.global::<Shell>().accounts.read(cx).shown();
+                        state.update(cx, |state, cx| state.check_updates(cx));
                     }
                     Command::Quit => cx.quit(),
                 });

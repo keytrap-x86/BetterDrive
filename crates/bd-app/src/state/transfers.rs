@@ -85,6 +85,10 @@ impl AppState {
         .detach();
     }
 
+    pub fn is_paused(&self) -> bool {
+        self.transfers.prefs.paused
+    }
+
     pub fn set_paused(&mut self, paused: bool, cx: &mut Context<Self>) {
         self.transfers.paused_notice = paused.then(std::time::Instant::now);
         self.change_prefs(cx, |prefs| prefs.paused = paused);

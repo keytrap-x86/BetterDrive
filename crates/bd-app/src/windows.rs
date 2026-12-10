@@ -157,20 +157,58 @@ struct Tray {
     summary: MenuItem,
     show: MenuItem,
     folder: MenuItem,
+    pause: MenuItem,
     refresh: MenuItem,
+    updates: MenuItem,
     quit: MenuItem,
+    alert: bool,
 }
 
 thread_local! {
     static TRAY: std::cell::RefCell<Option<Tray>> = const { std::cell::RefCell::new(None) };
 }
 
-fn tray_icon_image() -> Option<Icon> {
-    // Cloud-only transparent icon (resource ID 8) optimized for Windows notification area;
-    // falls back to embedded 32x32 RGBA when built without Win32 resources.
-    Icon::from_resource(8, Some((32, 32)))
-        .or_else(|_| Icon::from_rgba(include_bytes!("../windows/tray-32.rgba").to_vec(), 32, 32))
-        .ok()
+fn tray_icon_image(alert: bool) -> Option<Icon> {
+    // Cloud-only transparent icon (resource ID 8 normal, 10 alert) optimized for Windows
+    // notification area; falls back to embedded 32x32 RGBA when built without Win32 resources.
+    if alert {
+        Icon::from_resource(10, Some((32, 32)))
+            .or_else(|_| Icon::from_rgba(include_bytes!("../windows/tray-alert-32.rgba").to_vec(), 32, 32))
+            .ok()
+    } else {
+        Icon::from_resource(8, Some((32, 32)))
+            .or_else(|_| Icon::from_rgba(include_bytes!("../windows/tray-32.rgba").to_vec(), 32, 32))
+            .ok()
+    }
+}
+
+fn pause_label(labels: Option<&MenuLabels>, paused: bool) -> String {
+    match (labels, paused) {
+        (Some(l), true) => l.resume.clone(),
+        (Some(l), false) => l.pause.clone(),
+        (None, true) => "Resume syncing".to_owned(),
+        (None, false) => "Pause syncing".to_owned(),
+    }
+}
+
+/// Formats the tray tooltip within Win32 `NOTIFYICONDATAW.szTip`'s 127 UTF-16 code unit limit.
+fn format_tooltip(summary: &str) -> String {
+    let mut tooltip = format!("BetterDrive\n{summary}");
+    if tooltip.encode_utf16().count() > 127 {
+        let mut truncated = String::new();
+        let mut units = 0usize;
+        for ch in tooltip.chars() {
+            let len = ch.len_utf16();
+            if units + len > 126 {
+                break;
+            }
+            truncated.push(ch);
+            units += len;
+        }
+        truncated.push('…');
+        tooltip = truncated;
+    }
+    tooltip
 }
 
 /// Helper entrypoint: waits for `parent_pid` to exit (releasing the single-instance
@@ -809,33 +847,27 @@ impl Host for WindowsHost {
         Ok(self.launch_at_login())
     }
 
-    fn set_menu(&self, summary: &str, _alert: bool) {
+    fn set_menu(&self, summary: &str, alert: bool, paused: bool) {
         if !self.mounted.is_primary() {
             return;
         }
-        if !self.mounted.update_summary_if_changed(summary) {
+        if !self.mounted.update_menu_if_changed(summary, alert, paused) {
             return;
         }
-        // Win32 NOTIFYICONDATAW.szTip holds at most 127 UTF-16 code units.
-        let mut tooltip = format!("BetterDrive\n{summary}");
-        if tooltip.encode_utf16().count() > 127 {
-            let mut truncated = String::new();
-            let mut units = 0usize;
-            for ch in tooltip.chars() {
-                let len = ch.len_utf16();
-                if units + len > 126 {
-                    break;
-                }
-                truncated.push(ch);
-                units += len;
-            }
-            truncated.push('…');
-            tooltip = truncated;
-        }
-        TRAY.with_borrow(|tray| {
+        let labels = self.mounted.snapshot_labels();
+        let pause_text = pause_label(labels.as_ref(), paused);
+        let tooltip = format_tooltip(summary);
+        TRAY.with_borrow_mut(|tray| {
             if let Some(tray) = tray {
                 tray.summary.set_text(summary);
+                tray.pause.set_text(&pause_text);
                 let _ = tray.icon.set_tooltip(Some(tooltip));
+                if tray.alert != alert {
+                    tray.alert = alert;
+                    if let Some(image) = tray_icon_image(alert) {
+                        let _ = tray.icon.set_icon(Some(image));
+                    }
+                }
             }
         });
     }
@@ -843,15 +875,19 @@ impl Host for WindowsHost {
         if !self.mounted.is_primary() {
             return;
         }
+        self.mounted.set_labels(labels.clone());
+        let paused = self.mounted.snapshot_menu().paused;
+        let pause_text = pause_label(Some(labels), paused);
         TRAY.with_borrow(|tray| {
             if let Some(tray) = tray {
                 tray.show.set_text(&labels.show);
                 tray.folder.set_text(&labels.folder);
+                tray.pause.set_text(&pause_text);
                 tray.refresh.set_text(&labels.refresh);
+                tray.updates.set_text(&labels.updates);
                 tray.quit.set_text(&labels.quit);
             }
         });
-        self.mounted.set_labels(labels.clone());
     }
     fn on_language_changed(&self) {
         if self.mounted.is_primary() {
@@ -888,11 +924,14 @@ impl Host for WindowsHost {
         let label = |pick: fn(&MenuLabels) -> &String, fallback: &str| {
             labels.as_ref().map_or_else(|| fallback.to_owned(), |l| pick(l).clone())
         };
-        let initial_summary = self.mounted.snapshot_summary();
-        let summary = MenuItem::new(&initial_summary, false, None);
+        let initial = self.mounted.snapshot_menu();
+        let updates_enabled = self.updates_available() || self.manual_updates();
+        let summary = MenuItem::new(&initial.summary, false, None);
         let show = MenuItem::new(label(|l| &l.show, "Open BetterDrive"), true, None);
         let folder = MenuItem::new(label(|l| &l.folder, "Open folder"), true, None);
+        let pause = MenuItem::new(pause_label(labels.as_ref(), initial.paused), true, None);
         let refresh = MenuItem::new(label(|l| &l.refresh, "Refresh now"), true, None);
+        let updates = MenuItem::new(label(|l| &l.updates, "Check for updates…"), updates_enabled, None);
         let quit = MenuItem::new(label(|l| &l.quit, "Quit BetterDrive"), true, None);
         let menu = Menu::new();
         let _ = menu.append_items(&[
@@ -900,25 +939,29 @@ impl Host for WindowsHost {
             &PredefinedMenuItem::separator(),
             &show,
             &folder,
+            &pause,
             &refresh,
+            &updates,
             &PredefinedMenuItem::separator(),
             &quit,
         ]);
         let mut builder = TrayIconBuilder::new()
             .with_menu(Box::new(menu))
             .with_menu_on_left_click(false)
-            .with_tooltip("BetterDrive");
-        if let Some(image) = tray_icon_image() {
+            .with_tooltip(format_tooltip(&initial.summary));
+        if let Some(image) = tray_icon_image(initial.alert) {
             builder = builder.with_icon(image);
         }
         let Ok(icon) = builder.build() else {
             return;
         };
 
-        let (show_id, folder_id, refresh_id, quit_id) = (
+        let (show_id, folder_id, pause_id, refresh_id, updates_id, quit_id) = (
             show.id().clone(),
             folder.id().clone(),
+            pause.id().clone(),
             refresh.id().clone(),
+            updates.id().clone(),
             quit.id().clone(),
         );
         std::thread::spawn(move || {
@@ -927,8 +970,12 @@ impl Host for WindowsHost {
                     crate::send(Command::ShowWindow);
                 } else if event.id == folder_id {
                     crate::send(Command::OpenFolder);
+                } else if event.id == pause_id {
+                    crate::send(Command::TogglePause);
                 } else if event.id == refresh_id {
                     crate::send(Command::Refresh);
+                } else if event.id == updates_id {
+                    crate::send(Command::CheckUpdates);
                 } else if event.id == quit_id {
                     crate::send(Command::Quit);
                 }
@@ -957,8 +1004,11 @@ impl Host for WindowsHost {
             summary,
             show,
             folder,
+            pause,
             refresh,
+            updates,
             quit,
+            alert: initial.alert,
         }));
     }
 }

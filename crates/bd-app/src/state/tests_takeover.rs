@@ -72,7 +72,7 @@ impl Host for MockTakeoverHost {
     fn set_launch_at_login(&self, _wanted: bool) -> Result<bool, String> {
         Ok(false)
     }
-    fn set_menu(&self, _summary: &str, _alert: bool) {}
+    fn set_menu(&self, _summary: &str, _alert: bool, _paused: bool) {}
 }
 
 fn test_app_state(host: Arc<dyn Host>) -> AppState {
@@ -272,7 +272,7 @@ fn host_status_probe_defaults_to_find_onedrive_and_supports_lightweight_override
         fn set_launch_at_login(&self, v: bool) -> Result<bool, String> {
             Ok(v)
         }
-        fn set_menu(&self, _: &str, _: bool) {}
+        fn set_menu(&self, _: &str, _: bool, _: bool) {}
         fn find_onedrive(&self) -> Option<OneDriveFound> {
             self.full_calls.fetch_add(1, Ordering::SeqCst);
             Some(OneDriveFound {

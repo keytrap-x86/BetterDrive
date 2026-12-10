@@ -444,13 +444,15 @@ impl AppState {
 
     fn update_menu(&self) {
         let (summary, alert) = self.tray_status();
-        self.host.set_menu(&summary, alert);
+        self.host.set_menu(&summary, alert, self.transfers.prefs.paused);
     }
 
     fn update_menu_labels(&self) {
         self.host.set_menu_labels(&MenuLabels {
             show: t!("menu.show").into_owned(),
             folder: t!("menu.folder").into_owned(),
+            pause: t!("menu.pause").into_owned(),
+            resume: t!("menu.resume").into_owned(),
             refresh: t!("menu.refresh").into_owned(),
             updates: t!("menu.updates").into_owned(),
             quit: t!("menu.quit").into_owned(),

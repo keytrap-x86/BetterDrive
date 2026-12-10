@@ -175,6 +175,8 @@ about:
 menu:
   show: "Ouvrir BetterDrive"
   folder: "Ouvrir le dossier"
+  pause: "Suspendre la synchronisation"
+  resume: "Reprendre la synchronisation"
   refresh: "Actualiser maintenant"
   zoom_in: "Agrandir"
   zoom_out: "Réduire"
