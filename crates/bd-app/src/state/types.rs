@@ -319,6 +319,12 @@ impl OneDriveRefreshGate {
         Some(self.generation)
     }
 
+    /// Returns `true` while `token` is still the active in-flight refresh (used by
+    /// intermediate Phase 1 progressive updates before Phase 2 finishes).
+    pub(super) fn is_current(&self, token: u64) -> bool {
+        self.in_flight && self.generation == token
+    }
+
     /// Completes a refresh, returning `true` only if no newer mutation invalidated it.
     pub(super) fn finish(&mut self, token: u64) -> bool {
         if self.generation == token {
