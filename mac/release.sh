@@ -58,6 +58,7 @@ if [ "${PUBLISH:-0}" = "1" ]; then
     fi
     gh release edit "v$VERSION" --repo "$REPO" --draft=false --latest
     echo "Published: https://github.com/$REPO/releases/tag/v$VERSION"
+    echo "GitHub Actions (publish-packages.yml) will now update the APT repository, Winget, Scoop, and Homebrew Cask."
 else
     echo "Not published. Once the draft release v$VERSION exists (CI, on the tag):"
     if [ -n "$PKG" ]; then
@@ -66,4 +67,5 @@ else
         echo "  gh release upload v$VERSION $FEED/$DMG $FEED/appcast.xml --repo $REPO --clobber"
     fi
     echo "  gh release edit v$VERSION --repo $REPO --draft=false --latest"
+    echo "Publishing the release triggers publish-packages.yml for APT, Winget, Scoop, and Homebrew Cask."
 fi

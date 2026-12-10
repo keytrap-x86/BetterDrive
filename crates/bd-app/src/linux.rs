@@ -739,16 +739,11 @@ impl Host for LinuxHost {
     }
     fn check_updates(&self) {}
     fn update_file(&self) -> Option<&'static str> {
-        // Only x86_64 user-local archive installs (~/.local/bin/betterdrive-app)
-        // can self-update; system packages and other architectures update manually.
-        if !cfg!(target_arch = "x86_64") {
-            return None;
-        }
+        // Only x86_64 and aarch64 user-local archive installs (~/.local/bin/betterdrive-app)
+        // can self-update; system .deb packages (/usr/bin/betterdrive-app) update via APT.
         let exe = std::env::current_exe().ok()?;
         let home = dirs::home_dir()?;
-        let expected = home.join(".local/bin/betterdrive-app");
-        let matches = exe == expected || std::fs::canonicalize(&exe).ok() == std::fs::canonicalize(&expected).ok();
-        matches.then_some("-linux-x86_64.tar.gz")
+        update_file_for(std::env::consts::ARCH, &exe, &home)
     }
     fn install_update(&self, file: &std::path::Path) -> Result<(), String> {
         let installed_bin = dirs::home_dir()
@@ -1015,6 +1010,24 @@ fn copy_unsynced_dir(
     copied
 }
 
+/// Returns the release asset suffix for self-updates when running from a per-user
+/// archive install (`~/.local/bin/betterdrive-app`) on a supported Linux architecture.
+/// System `.deb` installs (`/usr/bin/betterdrive-app`) return `None` so APT manages upgrades.
+fn update_file_for(arch: &str, exe: &std::path::Path, home: &std::path::Path) -> Option<&'static str> {
+    let suffix = match arch {
+        "x86_64" => "-linux-x86_64.tar.gz",
+        "aarch64" => "-linux-aarch64.tar.gz",
+        _ => return None,
+    };
+    let expected = home.join(".local/bin/betterdrive-app");
+    let matches = exe == expected
+        || matches!(
+            (std::fs::canonicalize(exe), std::fs::canonicalize(&expected)),
+            (Ok(a), Ok(b)) if a == b
+        );
+    matches.then_some(suffix)
+}
+
 /// Data folder and BetterDrive mount folder for every configured account
 /// (primary + secondary accounts/libraries).
 fn configured_accounts(root: &Path, home: &Path) -> Vec<(PathBuf, PathBuf)> {
@@ -1253,6 +1266,58 @@ mod tests {
     use super::*;
     use std::os::unix::fs::MetadataExt as _;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn update_file_x86_64_user_local_install() {
+        let home = Path::new("/home/alice");
+        let exe = home.join(".local/bin/betterdrive-app");
+        assert_eq!(update_file_for("x86_64", &exe, home), Some("-linux-x86_64.tar.gz"));
+    }
+
+    #[test]
+    fn update_file_aarch64_user_local_install() {
+        let home = Path::new("/home/alice");
+        let exe = home.join(".local/bin/betterdrive-app");
+        assert_eq!(update_file_for("aarch64", &exe, home), Some("-linux-aarch64.tar.gz"));
+    }
+
+    #[test]
+    fn update_file_disabled_for_deb_system_install() {
+        let home = Path::new("/home/alice");
+        let deb_exe = Path::new("/usr/bin/betterdrive-app");
+        assert_eq!(update_file_for("x86_64", deb_exe, home), None);
+        assert_eq!(update_file_for("aarch64", deb_exe, home), None);
+    }
+
+    #[test]
+    fn update_file_disabled_for_unsupported_arch() {
+        let home = Path::new("/home/alice");
+        let exe = home.join(".local/bin/betterdrive-app");
+        assert_eq!(update_file_for("riscv64", &exe, home), None);
+    }
+
+    #[test]
+    fn update_file_resolves_symlink_and_rejects_missing_other_path() {
+        let dir = std::env::temp_dir().join(format!("bd-linux-update-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let bin_dir = dir.join(".local/bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let real_bin = bin_dir.join("betterdrive-app");
+        std::fs::write(&real_bin, b"").unwrap();
+        let link_bin = dir.join("betterdrive-link");
+        std::os::unix::fs::symlink(&real_bin, &link_bin).unwrap();
+
+        assert_eq!(
+            update_file_for("aarch64", &link_bin, &dir),
+            Some("-linux-aarch64.tar.gz")
+        );
+        assert_eq!(
+            update_file_for("aarch64", Path::new("/nonexistent/betterdrive-app"), &dir),
+            None
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     fn temp_dir(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
