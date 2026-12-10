@@ -241,6 +241,49 @@ mod planner {
         /// Returns `(is_placeholder, is_unpopulated)` using a single handle open.
         fn inspect_dir(&mut self, path: &Path, raw_attrs: u32) -> (bool, bool);
         fn inspect_file(&mut self, path: &Path, raw_attrs: u32) -> Option<FilePlaceholderMeta>;
+        /// Returns `true` when `path` currently has an active open data handle held by another process.
+        /// Only called on already-hydrated or plain local files (never dehydrated placeholders).
+        fn is_file_in_use(&mut self, _path: &Path) -> bool {
+            false
+        }
+    }
+
+    const OFFICE_EXTENSIONS: &[&str] = &[
+        "doc", "docx", "docm", "dotx", "dotm", "rtf", "xls", "xlsx", "xlsm", "xlsb", "ppt", "pptx", "pptm",
+    ];
+
+    fn split_office_name(name: &str) -> Option<(String, String)> {
+        let (stem, ext) = name.rsplit_once('.')?;
+        let ext_lower = ext.to_ascii_lowercase();
+        OFFICE_EXTENSIONS
+            .contains(&ext_lower.as_str())
+            .then(|| (stem.to_lowercase(), ext_lower))
+    }
+
+    /// Returns `true` when `sibling_name` is a plausible Office companion document for the
+    /// `~$*` lock file `lock_name` (covering exact `~$<name>` locks used by Excel/PowerPoint
+    /// and 1- or 2-character prefix replacement used by Word for longer filenames).
+    pub(super) fn office_lock_matches_companion(lock_name: &str, sibling_name: &str) -> bool {
+        let Some(rest) = lock_name.strip_prefix("~$") else {
+            return false;
+        };
+        if rest.is_empty() || sibling_name.is_empty() || sibling_name.starts_with("~$") {
+            return false;
+        }
+        if sibling_name.to_lowercase() == rest.to_lowercase() {
+            return true;
+        }
+        let (Some((lock_stem, lock_ext)), Some((sib_stem, sib_ext))) =
+            (split_office_name(rest), split_office_name(sibling_name))
+        else {
+            return false;
+        };
+        if lock_ext != sib_ext || lock_stem.is_empty() {
+            return false;
+        }
+        let lock_chars = lock_stem.chars().count();
+        let sib_chars = sib_stem.chars().count();
+        sib_chars >= lock_chars && sib_chars <= lock_chars + 2 && sib_stem.ends_with(&lock_stem)
     }
 
     pub(crate) trait ScrubApplier {
@@ -299,6 +342,9 @@ mod planner {
                 continue;
             };
             audit.listed_folders += 1;
+            let dir_has_office_lock = entries.iter().any(|(n, _)| n.starts_with("~$"));
+            let mut dir_office_locks: Vec<(String, PathBuf, PathBuf)> = Vec::new();
+            let mut dir_hydrated_companions: Vec<(String, PathBuf)> = Vec::new();
             for (name, path) in entries {
                 let Some(attrs) = inspector.entry_attrs(&path) else {
                     continue;
@@ -345,12 +391,23 @@ mod planner {
                 }
 
                 let is_office_lock = !internal && name.starts_with("~$");
-                if is_office_lock {
-                    audit.office_lock_files.push(rel.clone());
-                }
                 if internal || is_office_lock {
+                    let ph_info = if is_office_lock || collect_scrub {
+                        inspector.inspect_file(&path, attrs.raw_attrs)
+                    } else {
+                        None
+                    };
+                    if is_office_lock {
+                        // A dehydrated cloud-only `~$*` stub synced from SharePoint cannot be
+                        // open in local Office; only inspect hydrated/plain lock files below.
+                        let is_dehydrated = ph_info
+                            .is_some_and(|info| info.dehydrated_flag || (attrs.file_len > 0 && info.on_disk == 0));
+                        if !is_dehydrated {
+                            dir_office_locks.push((name, path.clone(), rel));
+                        }
+                    }
                     if collect_scrub {
-                        if let Some(info) = inspector.inspect_file(&path, attrs.raw_attrs) {
+                        if let Some(info) = ph_info {
                             plan.file_actions.push(classify_file_scrub(path, attrs.file_len, info));
                         }
                     }
@@ -371,6 +428,9 @@ mod planner {
                             if !info.is_in_sync || info.modified > 0 {
                                 audit.modified_placeholders += 1;
                             }
+                            if dir_has_office_lock {
+                                dir_hydrated_companions.push((name, path.clone()));
+                            }
                         } else if info.on_disk == 0 {
                             audit.dehydrated_files += 1;
                         } else {
@@ -387,7 +447,22 @@ mod planner {
                         audit.plain_local_files += 1;
                         audit.hydrated_files += 1;
                         audit.hydrated_bytes = audit.hydrated_bytes.saturating_add(file_len);
+                        if dir_has_office_lock {
+                            dir_hydrated_companions.push((name, path));
+                        }
                     }
+                }
+            }
+            // Only flag `~$*` lock files as active when the lock file itself OR a matching
+            // hydrated companion document currently has an open OS handle. Stale/orphaned `~$`
+            // files left behind by past crashes or colleagues in SharePoint are ignored.
+            for (lock_name, lock_path, lock_rel) in dir_office_locks {
+                let active = inspector.is_file_in_use(&lock_path)
+                    || dir_hydrated_companions.iter().any(|(sib_name, sib_path)| {
+                        office_lock_matches_companion(&lock_name, sib_name) && inspector.is_file_in_use(sib_path)
+                    });
+                if active {
+                    audit.office_lock_files.push(lock_rel);
                 }
             }
         }
@@ -458,6 +533,9 @@ mod win {
     const FILE_READ_ATTRIBUTES: u32 = 0x0000_0080;
     const FILE_WRITE_ATTRIBUTES: u32 = 0x0000_0100;
     const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+    const DELETE_ACCESS: u32 = 0x0001_0000;
+    const ERROR_SHARING_VIOLATION: i32 = 32;
+    const ERROR_LOCK_VIOLATION: i32 = 33;
 
     struct WinInspector;
 
@@ -499,6 +577,19 @@ mod win {
                 is_in_sync: info.is_in_sync(),
                 dehydrated_flag: raw_attrs & FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS != 0,
             })
+        }
+
+        fn is_file_in_use(&mut self, path: &Path) -> bool {
+            // Requesting `DELETE` access with `share_mode(0)` participates in NT share-access
+            // checks without reading/writing data (never hydrating) and without deleting the file.
+            // Fails with `ERROR_SHARING_VIOLATION` iff another process currently holds an open
+            // data or delete handle to `path`.
+            let mut opts = std::fs::OpenOptions::new();
+            opts.access_mode(DELETE_ACCESS).share_mode(0);
+            match opts.open(path) {
+                Ok(_) => false,
+                Err(err) => matches!(err.raw_os_error(), Some(ERROR_SHARING_VIOLATION | ERROR_LOCK_VIOLATION)),
+            }
         }
     }
 
@@ -856,6 +947,7 @@ mod tests {
         attr_visits: HashMap<PathBuf, usize>,
         dir_inspect_visits: HashMap<PathBuf, usize>,
         file_inspect_visits: HashMap<PathBuf, usize>,
+        in_use: HashSet<PathBuf>,
     }
 
     impl MockTree {
@@ -865,6 +957,7 @@ mod tests {
                 attr_visits: HashMap::new(),
                 dir_inspect_visits: HashMap::new(),
                 file_inspect_visits: HashMap::new(),
+                in_use: HashSet::new(),
             }
         }
 
@@ -925,6 +1018,10 @@ mod tests {
         fn inspect_file(&mut self, path: &Path, _raw_attrs: u32) -> Option<FilePlaceholderMeta> {
             *self.file_inspect_visits.entry(path.to_path_buf()).or_default() += 1;
             self.nodes.get(path).and_then(|n| n.file_placeholder)
+        }
+
+        fn is_file_in_use(&mut self, path: &Path) -> bool {
+            self.in_use.contains(path)
         }
     }
 
@@ -1211,5 +1308,98 @@ mod tests {
         assert_eq!(audit.partial_files, 1);
         assert_eq!(audit.partial_modified_files, vec![PathBuf::from("draft.docx")]);
         // Because `walk_and_plan` is strictly read-only, no applier runs when `has_hard_blockers()` is true.
+    }
+
+    #[test]
+    fn office_lock_ignores_dehydrated_and_orphaned_stubs_but_flags_active_locks() {
+        let root = PathBuf::from("/sp");
+        let cloud_stub = root.join("~$CloudOrphan.docx");
+        let stale_local = root.join("~$StaleBudget.xlsx");
+        let stale_doc = root.join("StaleBudget.xlsx");
+        let active_lock_open = root.join("~$ActiveExcel.xlsx");
+        let active_word_lock = root.join("~$dget2026.docx");
+        let active_word_doc = root.join("Budget2026.docx");
+
+        let mut tree = MockTree::new();
+        tree.add_dir(
+            &root,
+            true,
+            false,
+            vec![
+                ("~$CloudOrphan.docx", cloud_stub.clone()),
+                ("~$StaleBudget.xlsx", stale_local.clone()),
+                ("StaleBudget.xlsx", stale_doc.clone()),
+                ("~$ActiveExcel.xlsx", active_lock_open.clone()),
+                ("~$dget2026.docx", active_word_lock.clone()),
+                ("Budget2026.docx", active_word_doc.clone()),
+            ],
+        );
+        // 1. Dehydrated cloud-only `~$` placeholder synced from SharePoint -> ignored.
+        tree.add_file(
+            &cloud_stub,
+            162,
+            false,
+            Some(FilePlaceholderMeta {
+                on_disk: 0,
+                modified: 0,
+                is_in_sync: true,
+                dehydrated_flag: true,
+            }),
+        );
+        // 2. Hydrated/plain stale `~$` file whose companion is not open -> ignored.
+        tree.add_file(&stale_local, 165, false, None);
+        tree.add_file(&stale_doc, 12_000, false, None);
+        // 3. Active Excel lock where the `~$` file itself has an open handle -> flagged.
+        tree.add_file(&active_lock_open, 165, false, None);
+        tree.in_use.insert(active_lock_open.clone());
+        // 4. Active Word lock where Word truncated 2 chars and holds the companion open -> flagged.
+        tree.add_file(&active_word_lock, 162, false, None);
+        tree.add_file(
+            &active_word_doc,
+            24_000,
+            false,
+            Some(FilePlaceholderMeta {
+                on_disk: 24_000,
+                modified: 0,
+                is_in_sync: true,
+                dehydrated_flag: false,
+            }),
+        );
+        tree.in_use.insert(active_word_doc.clone());
+
+        let (audit, plan) = walk_and_plan(&root, None, true, &mut tree);
+        assert_eq!(
+            audit.office_lock_files,
+            vec![PathBuf::from("~$ActiveExcel.xlsx"), PathBuf::from("~$dget2026.docx")]
+        );
+        // Dehydrated cloud `~$` stub is still scheduled for clean scrub removal.
+        assert!(plan
+            .file_actions
+            .contains(&planner::FileScrubAction::RemoveDehydratedStub(cloud_stub)));
+        // Single-pass invariant still holds.
+        for (path, visits) in &tree.attr_visits {
+            assert_eq!(*visits, 1, "entry_attrs visited {} more than once", path.display());
+        }
+        for (path, visits) in &tree.file_inspect_visits {
+            assert_eq!(*visits, 1, "inspect_file opened {} more than once", path.display());
+        }
+    }
+
+    #[test]
+    fn office_lock_companion_matching_handles_excel_and_word_truncation() {
+        assert!(planner::office_lock_matches_companion("~$Budget.xlsx", "Budget.xlsx"));
+        assert!(planner::office_lock_matches_companion(
+            "~$dget2026.docx",
+            "Budget2026.docx"
+        ));
+        assert!(planner::office_lock_matches_companion("~$eport.docx", "Report.docx"));
+        assert!(!planner::office_lock_matches_companion(
+            "~$eport.docx",
+            "AnnualReport.docx"
+        ));
+        assert!(!planner::office_lock_matches_companion(
+            "~$Budget.xlsx",
+            "~$Budget.xlsx"
+        ));
     }
 }
