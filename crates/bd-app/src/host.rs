@@ -80,10 +80,12 @@ impl TaskProgress {
 }
 
 /// Titles of the menu bar (tray) menu, already translated.
-#[derive(Clone)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MenuLabels {
     pub show: String,
     pub folder: String,
+    pub pause: String,
+    pub resume: String,
     pub refresh: String,
     pub updates: String,
     pub quit: String,
@@ -576,8 +578,8 @@ pub trait Host: Send + Sync + 'static {
     /// Returns the state actually in force after the request.
     fn set_launch_at_login(&self, wanted: bool) -> Result<bool, String>;
 
-    /// Updates the menu bar icon: summary line, and alert state when writes were refused.
-    fn set_menu(&self, summary: &str, alert: bool);
+    /// Updates the menu bar icon: summary line, alert state, and whether syncing is paused.
+    fn set_menu(&self, summary: &str, alert: bool, paused: bool);
     /// Sets the titles of the menu bar menu (at launch and when the language changes).
     fn set_menu_labels(&self, _labels: &MenuLabels) {}
     /// Called after the interface language changes, so platform integrations
@@ -661,7 +663,7 @@ impl Host for StubHost {
     fn set_launch_at_login(&self, _: bool) -> Result<bool, String> {
         Err(rust_i18n::t!("error.login_item").into_owned())
     }
-    fn set_menu(&self, _: &str, _: bool) {}
+    fn set_menu(&self, _: &str, _: bool, _: bool) {}
     fn quit_on_close(&self) -> bool {
         true
     }

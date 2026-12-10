@@ -164,6 +164,8 @@ about:
 menu:
   show: "Open BetterDrive"
   folder: "Open folder"
+  pause: "Pause syncing"
+  resume: "Resume syncing"
   refresh: "Refresh now"
   updates: "Check for updates…"
   quit: "Quit BetterDrive"

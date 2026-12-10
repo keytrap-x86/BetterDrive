@@ -325,7 +325,7 @@ impl Host for RecordingHost {
     fn set_launch_at_login(&self, wanted: bool) -> Result<bool, String> {
         Ok(wanted)
     }
-    fn set_menu(&self, _summary: &str, _alert: bool) {}
+    fn set_menu(&self, _summary: &str, _alert: bool, _paused: bool) {}
     fn take_over_onedrive_folder(
         &self,
         onedrive_folder: &Path,

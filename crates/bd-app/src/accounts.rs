@@ -663,6 +663,7 @@ impl Accounts {
         }
         let multiple = self.list.len() > 1;
         let any_alert = self.list.iter().any(|acc| acc.read(cx).tray_status().1);
+        let all_paused = self.list.iter().all(|acc| acc.read(cx).is_paused());
 
         // 1. Prefer any account actively syncing / downloading / freeing / refreshing.
         for acc in &self.list {
@@ -676,7 +677,7 @@ impl Accounts {
                     Some(label) => format!("{label} — {base}"),
                     None => base,
                 };
-                self.host.set_menu(&summary, any_alert);
+                self.host.set_menu(&summary, any_alert, all_paused);
                 return;
             }
         }
@@ -690,14 +691,14 @@ impl Accounts {
                     Some(label) => format!("{label} — {status}"),
                     None => status,
                 };
-                self.host.set_menu(&summary, any_alert);
+                self.host.set_menu(&summary, any_alert, all_paused);
                 return;
             }
         }
 
         // 3. All quiet: fall back to the primary account's calm status.
         let (summary, alert) = self.list[0].read(cx).tray_status();
-        self.host.set_menu(&summary, alert || any_alert);
+        self.host.set_menu(&summary, alert || any_alert, all_paused);
     }
 
     /// Sample accounts for the demo window.

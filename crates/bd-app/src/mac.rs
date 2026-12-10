@@ -633,32 +633,36 @@ impl Host for MacHost {
             BdLoginItemStatus::Refused => Err(t!("error.login_item").into_owned()),
         }
     }
-    fn set_menu(&self, summary: &str, alert: bool) {
+    fn set_menu(&self, summary: &str, alert: bool, paused: bool) {
         if !self.primary {
             return;
         }
         let Some(host) = host_vtable() else { return };
         let summary = c_string(summary);
         // SAFETY: `summary` is a valid NUL-terminated C string living through the call.
-        unsafe { (host.menu)(summary.as_ptr(), alert) }
+        unsafe { (host.menu)(summary.as_ptr(), alert, paused) }
     }
     fn set_menu_labels(&self, labels: &MenuLabels) {
         if !self.primary {
             return;
         }
         let Some(host) = host_vtable() else { return };
-        let (show, folder, refresh, updates, quit) = (
+        let (show, folder, pause, resume, refresh, updates, quit) = (
             c_string(&labels.show),
             c_string(&labels.folder),
+            c_string(&labels.pause),
+            c_string(&labels.resume),
             c_string(&labels.refresh),
             c_string(&labels.updates),
             c_string(&labels.quit),
         );
-        // SAFETY: All five label `CString`s are valid NUL-terminated C strings living through the call.
+        // SAFETY: All seven label `CString`s are valid NUL-terminated C strings living through the call.
         unsafe {
             (host.menu_labels)(
                 show.as_ptr(),
                 folder.as_ptr(),
+                pause.as_ptr(),
+                resume.as_ptr(),
                 refresh.as_ptr(),
                 updates.as_ptr(),
                 quit.as_ptr(),
@@ -705,6 +709,8 @@ pub extern "C" fn bd_app_command(command: BdAppCommand) {
         BdAppCommand::ShowWindow => crate::send(crate::Command::ShowWindow),
         BdAppCommand::Refresh => crate::send(crate::Command::Refresh),
         BdAppCommand::OpenFolder => crate::send(crate::Command::OpenFolder),
+        BdAppCommand::TogglePause => crate::send(crate::Command::TogglePause),
+        BdAppCommand::CheckUpdates => crate::send(crate::Command::CheckUpdates),
         BdAppCommand::Quit => crate::send(crate::Command::Quit),
     }))
     .is_err()
@@ -718,6 +724,7 @@ pub extern "C" fn bd_app_command(command: BdAppCommand) {
 struct DaemonState {
     ui_open: bool,
     force_refresh: bool,
+    toggle_pause: bool,
     stop: bool,
 }
 
@@ -732,14 +739,18 @@ fn push_daemon_menu_labels() {
     let Some(host) = host_vtable() else { return };
     let show = c_string(&t!("menu.show"));
     let folder = c_string(&t!("menu.folder"));
+    let pause = c_string(&t!("menu.pause"));
+    let resume = c_string(&t!("menu.resume"));
     let refresh = c_string(&t!("menu.refresh"));
     let updates = c_string(&t!("menu.updates"));
     let quit = c_string(&t!("menu.quit"));
-    // SAFETY: All five label `CString`s are valid NUL-terminated C strings living through the call.
+    // SAFETY: All seven label `CString`s are valid NUL-terminated C strings living through the call.
     unsafe {
         (host.menu_labels)(
             show.as_ptr(),
             folder.as_ptr(),
+            pause.as_ptr(),
+            resume.as_ptr(),
             refresh.as_ptr(),
             updates.as_ptr(),
             quit.as_ptr(),
@@ -747,11 +758,11 @@ fn push_daemon_menu_labels() {
     }
 }
 
-fn push_daemon_menu(summary: &str, alert: bool) {
+fn push_daemon_menu(summary: &str, alert: bool, paused: bool) {
     let Some(host) = host_vtable() else { return };
     let summary = c_string(summary);
     // SAFETY: `summary` is a valid NUL-terminated C string living through the call.
-    unsafe { (host.menu)(summary.as_ptr(), alert) };
+    unsafe { (host.menu)(summary.as_ptr(), alert, paused) };
 }
 
 fn daemon_loop(control: Arc<(Mutex<DaemonState>, Condvar)>) {
@@ -780,7 +791,7 @@ fn daemon_loop(control: Arc<(Mutex<DaemonState>, Condvar)>) {
     loop {
         // Wait while the on-demand GPUI window process is active so only one process
         // holds SQLite bridges and runs periodic delta refreshes.
-        let force_refresh = {
+        let (mut force_refresh, toggle_pause) = {
             let (lock, cv) = &*control;
             let mut st = lock.lock().unwrap_or_else(|p| p.into_inner());
             if st.stop {
@@ -801,8 +812,10 @@ fn daemon_loop(control: Arc<(Mutex<DaemonState>, Condvar)>) {
                 settings = reload_locale_and_labels(&root);
             }
             let force = st.force_refresh;
+            let toggle = st.toggle_pause;
             st.force_refresh = false;
-            force
+            st.toggle_pause = false;
+            (force, toggle)
         };
 
         // Reconcile signed-in account profiles with open bridges.
@@ -824,6 +837,27 @@ fn daemon_loop(control: Arc<(Mutex<DaemonState>, Condvar)>) {
             }
         }
 
+        if toggle_pause && !bridges.is_empty() {
+            let currently_all_paused = bridges
+                .iter()
+                .all(|(dir, _, _, _)| bd_ffi::prefs::Prefs::load(dir).paused);
+            let next_paused = !currently_all_paused;
+            for (dir, domain, bridge, _) in &bridges {
+                let mut prefs = bd_ffi::prefs::Prefs::load(dir);
+                prefs.paused = next_paused;
+                let req = serde_json::json!({ "op": "set_prefs", "prefs": prefs }).to_string();
+                let _ = bridge.call(&req);
+                if let Some(host) = host_vtable() {
+                    let dom_c = c_string(domain);
+                    // SAFETY: `dom_c` is a valid NUL-terminated C string living through the call.
+                    unsafe { (host.signal)(dom_c.as_ptr()) };
+                }
+            }
+            if !next_paused {
+                force_refresh = true;
+            }
+        }
+
         let mut any_paused = false;
         let mut all_paused = !bridges.is_empty();
         let mut any_alert = false;
@@ -831,12 +865,15 @@ fn daemon_loop(control: Arc<(Mutex<DaemonState>, Condvar)>) {
         let mut did_work = false;
 
         if bridges.is_empty() {
-            push_daemon_menu(&t!("menu.not_connected"), false);
+            push_daemon_menu(&t!("menu.not_connected"), false, false);
         } else {
             for (dir, domain, bridge, known_refusals) in &mut bridges {
                 let prefs = bd_ffi::prefs::Prefs::load(dir);
                 if prefs.paused {
                     any_paused = true;
+                    if *known_refusals > 0 {
+                        any_alert = true;
+                    }
                     continue;
                 }
                 all_paused = false;
@@ -910,7 +947,7 @@ fn daemon_loop(control: Arc<(Mutex<DaemonState>, Condvar)>) {
             } else {
                 t!("menu.connected").into_owned()
             };
-            push_daemon_menu(&summary, any_alert);
+            push_daemon_menu(&summary, any_alert, all_paused);
         }
 
         idle_ticks = idle_ticks.wrapping_add(1);
@@ -918,13 +955,13 @@ fn daemon_loop(control: Arc<(Mutex<DaemonState>, Condvar)>) {
             crate::reclaim_os_memory();
         }
 
-        // Sleep up to 10s (woken immediately by UI open/close, Refresh Now, or Quit).
+        // Sleep up to 10s (woken immediately by UI open/close, Refresh Now, Pause/Resume, or Quit).
         let (lock, cv) = &*control;
         let st = lock.lock().unwrap_or_else(|p| p.into_inner());
         if st.stop {
             break;
         }
-        if !st.ui_open && !st.force_refresh {
+        if !st.ui_open && !st.force_refresh && !st.toggle_pause {
             let _ = cv.wait_timeout(st, Duration::from_secs(10));
         }
     }
@@ -939,6 +976,7 @@ pub extern "C" fn bd_app_daemon_start() {
                 Mutex::new(DaemonState {
                     ui_open: false,
                     force_refresh: false,
+                    toggle_pause: false,
                     stop: false,
                 }),
                 Condvar::new(),
@@ -993,6 +1031,22 @@ pub extern "C" fn bd_app_daemon_refresh() {
     .is_err()
     {
         eprintln!("BetterDrive: panic in bd_app_daemon_refresh");
+    }
+}
+
+/// Toggles pause/resume across all configured accounts when the headless macOS daemon runs alone.
+#[no_mangle]
+pub extern "C" fn bd_app_daemon_toggle_pause() {
+    if catch_unwind(AssertUnwindSafe(|| {
+        let Some(handle) = DAEMON.get() else { return };
+        let (lock, cv) = &*handle.control;
+        let mut st = lock.lock().unwrap_or_else(|p| p.into_inner());
+        st.toggle_pause = true;
+        cv.notify_all();
+    }))
+    .is_err()
+    {
+        eprintln!("BetterDrive: panic in bd_app_daemon_toggle_pause");
     }
 }
 
