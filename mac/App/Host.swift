@@ -962,6 +962,7 @@ final class HostServices: NSObject, UNUserNotificationCenterDelegate {
         let personal_vault: Bool
         let office_locks: Int
         let materialized_files: [String]
+        let shared_library: Bool
     }
 
     private struct CloudStorageInventoryPayload: Encodable {
@@ -1016,6 +1017,29 @@ final class HostServices: NSObject, UNUserNotificationCenterDelegate {
                 }
             }
 
+            var scanTargets: [(url: URL, sharedLibrary: Bool)] = []
+            for candidate in candidateFolders {
+                if candidate.lastPathComponent.lowercased().hasPrefix("onedrive-sharedlibraries-") {
+                    let subdirs = ((try? fm.contentsOfDirectory(
+                        at: candidate,
+                        includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey],
+                        options: [.skipsHiddenFiles]
+                    )) ?? []).filter { child in
+                        let rv = try? child.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
+                        return rv?.isDirectory == true && rv?.isSymbolicLink != true
+                    }
+                    if subdirs.isEmpty {
+                        scanTargets.append((candidate, true))
+                    } else {
+                        for subdir in subdirs {
+                            scanTargets.append((subdir, true))
+                        }
+                    }
+                } else {
+                    scanTargets.append((candidate, false))
+                }
+            }
+
             let keys: Set<URLResourceKey> = [
                 .isRegularFileKey,
                 .isDirectoryKey,
@@ -1028,7 +1052,8 @@ final class HostServices: NSObject, UNUserNotificationCenterDelegate {
             ]
 
             var drives: [ScannedOneDriveFolder] = []
-            for folder in candidateFolders {
+            for target in scanTargets {
+                let folder = target.url
                 var hydratedFiles: UInt64 = 0
                 var hydratedBytes: UInt64 = 0
                 var dehydratedFiles: UInt64 = 0
@@ -1102,7 +1127,8 @@ final class HostServices: NSObject, UNUserNotificationCenterDelegate {
                     modified_local_count: modifiedLocalCount,
                     personal_vault: personalVault,
                     office_locks: officeLocks,
-                    materialized_files: materializedRelPaths
+                    materialized_files: materializedRelPaths,
+                    shared_library: target.sharedLibrary
                 ))
             }
 
