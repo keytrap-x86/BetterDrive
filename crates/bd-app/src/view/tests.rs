@@ -195,7 +195,10 @@ fn clamped_default_window_size_handles_large_medium_and_small_displays() {
         (DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT)
     );
     assert_eq!(clamped_default_window_size(800.0, 600.0), (800.0, 600.0));
-    assert_eq!(clamped_default_window_size(1024.0, 600.0), (DEFAULT_WINDOW_WIDTH, 600.0));
+    assert_eq!(
+        clamped_default_window_size(1024.0, 600.0),
+        (DEFAULT_WINDOW_WIDTH, 600.0)
+    );
     assert_eq!(
         clamped_default_window_size(640.0, 400.0),
         (MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT)
