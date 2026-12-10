@@ -200,6 +200,7 @@ impl MainView {
 
             let show_onedrive_row = found_cloned.is_some() || takeover_active;
             if show_onedrive_row {
+                let running = found_cloned.as_ref().is_some_and(|f| f.running);
                 let active = found_cloned.as_ref().is_some_and(|f| f.running || f.autostart);
                 migration_card = migration_card.child(
                     row(
@@ -214,7 +215,12 @@ impl MainView {
                                 state_detail(text(t!("onedrive.stopped")), palette.muted.opacity(0.6), palette)
                             }
                         } else if onedrive_stopped && active {
-                            state_detail(text(t!("onedrive.restarted")), palette.warning, palette)
+                            let msg = if running {
+                                t!("onedrive.restarted")
+                            } else {
+                                t!("onedrive.autostart_only")
+                            };
+                            state_detail(text(msg), palette.warning, palette)
                         } else if active {
                             state_detail(text(t!("onedrive.active")), palette.warning, palette)
                         } else {

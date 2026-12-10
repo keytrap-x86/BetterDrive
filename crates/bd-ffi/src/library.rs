@@ -260,8 +260,31 @@ pub async fn fetch_remote_item_count(data_dir: &Path, auth: &Arc<Authenticator>)
     if let Some(lib) = load(data_dir) {
         let scope = sharepoint_scope_for_url(&lib.web_url)?;
         let tokens = Arc::new(ScopedToken::new(auth.clone(), scope));
-        let client = SharePointClient::new(tokens, &lib.web_url, &lib.list_id).ok()?;
-        return client.item_count().await.ok().filter(|&n| n > 0);
+        // 1. Direct query when `lib.web_url` is already the SharePoint site URL (e.g. `odopen://`).
+        if let Ok(client) = SharePointClient::new(tokens.clone(), &lib.web_url, &lib.list_id) {
+            if let Ok(n) = client.item_count().await {
+                if n > 0 {
+                    return Some(n);
+                }
+            }
+        }
+        // 2. Fallback when `lib.web_url` is a drive/library URL (e.g. Windows OneDrive registry
+        //    `UrlNamespace` = `https://<tenant>.sharepoint.com/sites/<site>/Shared Documents`):
+        //    strip the trailing library segment and query by exact `list_id` GUID first.
+        if let Some((site_url, _)) = bd_graph::sharepoint::split_drive_web_url(&lib.web_url) {
+            if let Ok(client) = SharePointClient::new(tokens.clone(), &site_url, &lib.list_id) {
+                if let Ok(n) = client.item_count().await {
+                    if n > 0 {
+                        return Some(n);
+                    }
+                }
+            }
+        }
+        // 3. Final fallback: query SharePoint list by title extracted from the drive URL.
+        return SharePointClient::item_count_for_drive_url(tokens, &lib.web_url)
+            .await
+            .ok()
+            .filter(|&n| n > 0);
     }
     let web_url = std::fs::read(data_dir.join(crate::ACCOUNT_FILE))
         .ok()
@@ -542,6 +565,7 @@ async fn try_incremental_sync(
 
     let meta = match client.list_meta_with_cached_user(state.current_user_id).await {
         Ok(m) => m,
+        Err(bd_graph::GraphError::NotFound) => return Err("not_found".into()),
         Err(bd_graph::GraphError::Auth(e)) => {
             bd_activity::log_info(
                 "sync",
@@ -1110,8 +1134,25 @@ pub async fn sync_permissions(
         return Ok(0);
     };
     let tokens = Arc::new(ScopedToken::new(auth.clone(), scope));
-    let client = SharePointClient::new(tokens, &lib.web_url, &lib.list_id).map_err(|e| e.to_string())?;
-    sync_permissions_with_client_inner(&lib.title, Some(&lib.list_id), &client, store, drive_id, force).await
+    let client = SharePointClient::new(tokens.clone(), &lib.web_url, &lib.list_id).map_err(|e| e.to_string())?;
+    match sync_permissions_with_client_inner(&lib.title, Some(&lib.list_id), &client, store, drive_id, force).await {
+        Err(e) if e == "not_found" => {
+            if let Some((site_url, _)) = bd_graph::sharepoint::split_drive_web_url(&lib.web_url) {
+                let fallback = SharePointClient::new(tokens, &site_url, &lib.list_id).map_err(|err| err.to_string())?;
+                return sync_permissions_with_client_inner(
+                    &lib.title,
+                    Some(&lib.list_id),
+                    &fallback,
+                    store,
+                    drive_id,
+                    force,
+                )
+                .await;
+            }
+            Err(e)
+        }
+        other => other,
+    }
 }
 
 /// Non-blocking SharePoint permission sync used by `bd-mount` and `Bridge::refresh`.
@@ -1133,19 +1174,40 @@ pub async fn sync_permissions_or_schedule(
         return Ok(PermsSyncOutcome::Completed { changed: 0 });
     };
     let tokens = Arc::new(ScopedToken::new(auth.clone(), scope));
-    let client = SharePointClient::new(tokens, &lib.web_url, &lib.list_id).map_err(|e| e.to_string())?;
-    global_perms_coordinator()
+    let client = SharePointClient::new(tokens.clone(), &lib.web_url, &lib.list_id).map_err(|e| e.to_string())?;
+    match global_perms_coordinator()
         .sync_or_schedule_with_client_inner(
             data_dir,
             &lib.title,
-            Some(lib.list_id),
+            Some(lib.list_id.clone()),
             client,
             store,
             drive_id,
             force,
-            nudge,
+            nudge.clone(),
         )
         .await
+    {
+        Err(e) if e == "not_found" => {
+            if let Some((site_url, _)) = bd_graph::sharepoint::split_drive_web_url(&lib.web_url) {
+                let fallback = SharePointClient::new(tokens, &site_url, &lib.list_id).map_err(|err| err.to_string())?;
+                return global_perms_coordinator()
+                    .sync_or_schedule_with_client_inner(
+                        data_dir,
+                        &lib.title,
+                        Some(lib.list_id),
+                        fallback,
+                        store,
+                        drive_id,
+                        force,
+                        nudge,
+                    )
+                    .await;
+            }
+            Err(e)
+        }
+        other => other,
+    }
 }
 
 /// Leaves a link for the copy of the app that runs (or is about to).

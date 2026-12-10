@@ -170,7 +170,26 @@ impl AppState {
                         this.sync.reading_total = total;
                         if items > 0 {
                             let formatted = group_thousands(items);
-                            this.status = Status::info(if first {
+                            this.status = Status::info(if total > 0 {
+                                let shown_total = total.max(items);
+                                let pct = ((items as f64 / shown_total as f64) * 100.0).clamp(1.0, 99.0).round() as u64;
+                                let formatted_total = group_thousands(shown_total);
+                                if first {
+                                    t!(
+                                        "status.first_read_progress_total",
+                                        items = formatted,
+                                        total = formatted_total,
+                                        pct = pct
+                                    )
+                                } else {
+                                    t!(
+                                        "status.reading_progress_total",
+                                        items = formatted,
+                                        total = formatted_total,
+                                        pct = pct
+                                    )
+                                }
+                            } else if first {
                                 t!("status.first_read_progress", items = formatted)
                             } else {
                                 t!("status.reading_progress", items = formatted)
@@ -423,11 +442,14 @@ impl AppState {
                     p
                 ))
             });
-            let sidebar_label: SharedString = match pct {
-                Some(p) => t!("sync.sidebar_reading_pct", pct = format!("{p:.0}%"))
+            let sidebar_label: SharedString = match (pct, read_items > 0) {
+                (Some(p), _) => t!("sync.sidebar_reading_pct", pct = format!("{p:.0}%"))
                     .into_owned()
                     .into(),
-                None => t!("sync.sidebar_reading").into_owned().into(),
+                (None, true) => t!("sync.sidebar_reading_items", items = group_thousands(read_items))
+                    .into_owned()
+                    .into(),
+                (None, false) => t!("sync.sidebar_reading").into_owned().into(),
             };
             return Some(SyncOverview {
                 title,

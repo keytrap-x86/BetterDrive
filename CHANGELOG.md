@@ -3,6 +3,44 @@
 What changed in each version of BetterDrive. The release notes on GitHub are
 taken from this file.
 
+## [0.5.0]
+
+### Added
+- **Instant Mount + On-Demand Folder Loading + Parallel Background Indexing for large SharePoint & OneDrive drives**:
+  - Replaces blocking sequential `/delta` enumeration (which could take 20–30 minutes on 800,000+ item SharePoint libraries) with an instant ~2–5 second lazy bootstrap (`delta?token=latest` + root children + targeted parallel pre-loading of ONLY folder chains containing locally hydrated files on disk, preserving 100% `QuickXorHash` takeover accuracy).
+  - Opens any unloaded subfolder on demand in ~200 ms in Windows Explorer, macOS Finder, and Linux FUSE (deduplicated per folder, never holding SQLite locks across network I/O) and uses Graph `folder.childCount == 0` to skip empty folders with zero extra HTTP calls.
+  - Fills remaining unloaded folders in parallel in the background (`bd-mount` on Windows/Linux across 6 concurrent HTTP/2 streams, plus parallel periodic batches on macOS) with live `ItemCount` progress while real-time delta & Socket.IO push stay active.
+  - Adds idempotent `SCHEMA_V17` (`items.children_loaded` + partial index `items_unloaded_folders`) with zero impact on existing drives.
+
+### Fixed
+- **Prevent OneDrive from relaunching or showing a false "restarted" warning after Windows takeover**:
+  - Extends `unpin_onedrive_nav_clsids` to also unpin SharePoint organization Navigation Pane CLSIDs (via `DefaultIcon` / `InProcServer32` and `SyncEngines` mount parents) and defers shell refresh until after `OneDrive.exe` has exited.
+  - Stops `OneDriveStandaloneUpdater.exe` before `/shutdown`, re-clears `HKCU\...\Run\OneDrive` and `StartupApproved\Run` after shutdown in case OneDrive rewrites its Run key on exit, and runs a post-Phase-4 sweep if Windows COM-activated OneDrive during sync-root handoff.
+  - Distinguishes `running` vs `autostart`-only in Overview & Settings (`onedrive.autostart_only`) and respects `StartupApproved\Run` disabled state.
+
+## [0.4.3]
+
+### Fixed
+- **Determinate SharePoint item count & progress during migration**: Fixes `fetch_remote_item_count` and `sync_permissions` / `sync_permissions_or_schedule` failing with HTTP 404 on migrated Windows SharePoint libraries whose `web_url` includes the trailing library path segment (`/Shared Documents`) by automatically falling back to the parent site URL (`split_drive_web_url`) and `GetByTitle`.
+- **Automatic `AllSites.Read` consent during batch migration**: Triggers the non-blocking one-time SharePoint REST consent when `resolve_library` reports `needsSharepointRestConsent` (matching the "Add SharePoint" flow) and calls `refresh_reading_total` on completion so the live progress bar switches to exact `X / Y · Z%` mid-indexing.
+- **Total item count in single-account & manual refresh status**: Updates `watch_read` status text (`status.first_read_progress_total`, `status.reading_progress_total`) to show `items / total (pct%)` whenever the remote item count is known.
+
+## [0.4.2]
+
+### Fixed
+- **Windows in-place takeover placeholder scrub & safe rollback**: Fixes `WinApplier` falsely reporting thousands of `"still hold foreign cloud placeholders"` errors after `SyncRootId::unregister()` already removed dehydrated stubs (`NotFound`) or reverted hydrated files (`!is_placeholder`), passes the Microsoft-documented `FILE_WRITE_DATA` / `WRITE_DAC` access masks to `CfRevertPlaceholder` (fixing `0x8007017A` access-denied failures), and hardens rollback so OneDrive is **never** automatically relaunched after `unregister()` has removed dehydrated stubs (preventing OneDrive from interpreting removed stubs as mass cloud deletions).
+- **End-to-end OneDrive + SharePoint batch migration UX & speed**:
+  - Runs Phase 2 Graph delta indexing **in parallel** across all selected OneDrive & SharePoint drives (skipping inline SharePoint REST permission checks during migration; `bd-mount` syncs permissions asynchronously after mount) and replaces post-takeover/post-revert `find_onedrive()` disk walks with instant `find_onedrive_status()`.
+  - Replaces the frozen setup form with a dedicated **live Migration Progress screen** showing per-drive phase, live item counts / progress bars, and a safe **Cancel** button during Phases 1–2 (preserving committed SQLite delta cursors for instant resume).
+  - Defers adding newly created SharePoint libraries to the workspace sidebar until Phase 4 mounts them (no more half-configured `"Add a library"` sidebar entries mid-migration), prevents `refresh_onedrive()` from wiping detected drives during onboarding, and displays live item counts in the sidebar while indexing.
+
+## [0.4.1]
+
+### Fixed
+- **Windows OneDrive & SharePoint Office lock false positives**: Stops flagging dehydrated cloud-only `~$*` stubs or orphaned/stale `~$*` lock files from SharePoint as active Office locks during migration preflight; verifies actual open OS handles with a non-hydrating Win32 share-mode probe on the lock file and matching Office companion documents (including Word's 1–2 character filename truncation).
+- **Instant two-phase Windows onboarding discovery**: Publishes OneDrive and SharePoint libraries immediately from the Windows Registry and Cloud Files sync roots (with an `Accounts\Business*\Tenants\*` fallback) instead of blocking the onboarding wizard for up to a minute while auditing large folder trees; runs the full per-drive disk audit in the background and enriches local/cloud badges as it completes.
+- **Onboarding wizard multi-drive flow**: Automatically brings users to Step 2 (`OneDrive`) once if detection completes right after sign-in instead of silently skipping it, and displays all selected OneDrive and SharePoint folders with their combined local size on Step 3 (`Folder`).
+
 ## [0.4.0]
 
 Milestone release consolidating the real-time sync engine, enterprise & multi-platform parity, architecture overhaul, and stability fixes introduced across `0.3.34`–`0.3.36`:

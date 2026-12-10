@@ -188,6 +188,8 @@ pub struct DetectedDrive {
     pub office_locks: usize,
     /// True when this drive can be taken over in-place at its exact existing path.
     pub can_take_over_in_place: bool,
+    /// True during Phase 1 quick discovery while the per-drive disk audit is still running.
+    pub audit_pending: bool,
     pub warnings: Vec<String>,
     /// Per-profile migration settings (Linux `onedrive` client profiles).
     pub confdir: Option<PathBuf>,
@@ -466,6 +468,12 @@ pub trait Host: Send + Sync + 'static {
     /// Looks for the official OneDrive app (full pre-flight discovery including
     /// per-drive folder audits). `None`: not installed, or unknown here.
     fn find_onedrive(&self) -> Option<OneDriveFound> {
+        None
+    }
+    /// Fast onboarding inventory (registry / sync roots only, zero recursive disk walk)
+    /// used to populate the wizard immediately before [`Host::find_onedrive`] completes.
+    /// Hosts without a separate fast path return `None`.
+    fn find_onedrive_quick(&self) -> Option<OneDriveFound> {
         None
     }
     /// Lightweight probe of live OneDrive status (running, autostart, accounts/folders,

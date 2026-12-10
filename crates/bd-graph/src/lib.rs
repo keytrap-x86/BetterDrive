@@ -19,7 +19,7 @@ pub use readonly::ReadOnly;
 pub use sharepoint::{
     sharepoint_scope_for_url, SharePointChanges, SharePointClient, SharePointListMeta, SharePointPermsPage,
 };
-pub use wire::{parse_delta_page, parse_items_page};
+pub use wire::{parse_children_page, parse_delta_page, parse_items_page, ChildrenPage};
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
