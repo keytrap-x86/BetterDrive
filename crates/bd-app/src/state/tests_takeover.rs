@@ -79,6 +79,7 @@ fn test_app_state(host: Arc<dyn Host>) -> AppState {
     AppState {
         host,
         bridge: None,
+        closed: false,
         settings: Settings::default(),
         status: Status::info("idle"),
         busy: false,

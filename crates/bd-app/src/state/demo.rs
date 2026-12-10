@@ -105,6 +105,7 @@ impl AppState {
         };
         Self {
             bridge: None,
+            closed: false,
             settings,
             status: Status::info(read_summary((66_923, 0))),
             busy: false,

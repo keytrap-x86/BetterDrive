@@ -139,7 +139,7 @@ pub(super) fn spawn_initial_loops(state: &mut AppState, cx: &mut Context<AppStat
     // Automatic remote sync: Microsoft Graph Socket.IO push notifications with
     // 60 s safety polling while connected, reverting to 10 s polling when disconnected.
     cx.spawn(async move |this: WeakEntity<AppState>, cx: &mut AsyncApp| loop {
-        let Ok(job) = this.update(cx, |this, _| this.auto_refresh_job()) else {
+        let Ok(Some(job)) = this.update(cx, |this, _| (!this.closed).then(|| this.auto_refresh_job())) else {
             break;
         };
         let Some((bridge, _)) = job else {
@@ -162,7 +162,7 @@ pub(super) fn spawn_initial_loops(state: &mut AppState, cx: &mut Context<AppStat
             cx.background_executor().timer(Duration::from_secs(5)).await;
             continue;
         }
-        let Ok(job) = this.update(cx, |this, _| this.auto_refresh_job()) else {
+        let Ok(Some(job)) = this.update(cx, |this, _| (!this.closed).then(|| this.auto_refresh_job())) else {
             break;
         };
         let Some((bridge, host)) = job else { continue };
@@ -232,7 +232,9 @@ pub(super) fn spawn_initial_loops(state: &mut AppState, cx: &mut Context<AppStat
     // The extension logs its refusals in a shared file: read it regularly off the UI thread.
     cx.spawn(async move |this: WeakEntity<AppState>, cx: &mut AsyncApp| loop {
         cx.background_executor().timer(Duration::from_secs(4)).await;
-        let Ok((bridge, host)) = this.update(cx, |this, _| (this.bridge.clone(), this.host.clone())) else {
+        let Ok(Some((bridge, host))) = this.update(cx, |this, _| {
+            (!this.closed).then(|| (this.bridge.clone(), this.host.clone()))
+        }) else {
             break;
         };
         let (fetched_refusals, enabled, trouble) = cx

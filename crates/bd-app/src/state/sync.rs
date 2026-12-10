@@ -126,7 +126,7 @@ impl AppState {
 
     pub(super) fn auto_refresh_job(&self) -> Option<(Arc<dyn EngineClient>, Arc<dyn Host>)> {
         // Nothing is read before the person starts the first sync.
-        if !self.auth.signed_in || self.busy || self.transfers.prefs.paused || !self.settings.onboarded {
+        if self.closed || !self.auth.signed_in || self.busy || self.transfers.prefs.paused || !self.settings.onboarded {
             return None;
         }
         Some((self.bridge.clone()?, self.host.clone()))

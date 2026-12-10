@@ -17,6 +17,16 @@ use crate::state::{
     EngineClient, MigrationRunConfig, MigrationRunOutcome, MigrationTargetSpec, SharedGlobalSnapshot, Status,
 };
 
+/// Attempts once to remove a forgotten profile directory, treating already-missing
+/// directories as clean success.
+fn try_remove_profile_dir(dir: &Path) -> std::io::Result<()> {
+    match bd_ffi::profiles::remove(dir) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err),
+    }
+}
+
 /// Normalizes a folder path into a comparable key for selection tracking.
 pub(crate) fn folder_key(path: &Path) -> String {
     let s = path.to_string_lossy();
@@ -1942,6 +1952,13 @@ impl Accounts {
 
                 let _ = this.update(cx, |this, cx| {
                     this.migration.reset_active_run();
+                    let PreparedImport {
+                        dir,
+                        created_new_dir,
+                        lib_host,
+                        bridge,
+                        lib: _,
+                    } = prepared;
                     match outcome {
                         Ok(MigrationRunOutcome::Completed {
                             targets: mut target_outcomes,
@@ -1949,9 +1966,10 @@ impl Accounts {
                             primary_migrated_folders,
                             ..
                         }) => {
+                            drop(bridge);
                             let target_outcome = target_outcomes.pop();
                             let shared = this.global.shared_snapshot();
-                            let created = cx.new(|cx| AppState::new(prepared.lib_host.clone(), shared, cx));
+                            let created = cx.new(|cx| AppState::new(lib_host.clone(), shared, cx));
                             this.global
                                 .register_account(created.entity_id(), created.read(cx).auth.data_path.as_ref());
                             this._watchers.push(Self::watch_account(&created, cx));
@@ -1993,8 +2011,10 @@ impl Accounts {
                             this.refresh_importable_db_folders(cx);
                         }
                         Ok(MigrationRunOutcome::TakeoverFailed { error, host_state }) => {
-                            if prepared.created_new_dir && prepared.lib_host.folder_enabled() != Some(true) {
-                                let _ = bd_ffi::profiles::remove(&prepared.dir);
+                            drop(bridge);
+                            lib_host.stop();
+                            if created_new_dir && lib_host.folder_enabled() != Some(true) {
+                                Self::remove_profile_dir_with_retry(dir, "failed folder import takeover", cx);
                             }
                             this.folder_import_error = Some(error.clone());
                             this.shown().update(cx, |s, cx| {
@@ -2004,8 +2024,10 @@ impl Accounts {
                             });
                         }
                         Ok(MigrationRunOutcome::Cancelled) => {
-                            if prepared.created_new_dir && prepared.lib_host.folder_enabled() != Some(true) {
-                                let _ = bd_ffi::profiles::remove(&prepared.dir);
+                            drop(bridge);
+                            lib_host.stop();
+                            if created_new_dir && lib_host.folder_enabled() != Some(true) {
+                                Self::remove_profile_dir_with_retry(dir, "cancelled folder import", cx);
                             }
                             this.shown().update(cx, |s, cx| {
                                 s.busy = false;
@@ -2013,8 +2035,10 @@ impl Accounts {
                             });
                         }
                         Err(e) => {
-                            if prepared.created_new_dir && prepared.lib_host.folder_enabled() != Some(true) {
-                                let _ = bd_ffi::profiles::remove(&prepared.dir);
+                            drop(bridge);
+                            lib_host.stop();
+                            if created_new_dir && lib_host.folder_enabled() != Some(true) {
+                                Self::remove_profile_dir_with_retry(dir, "failed folder import", cx);
                             }
                             this.folder_import_error = Some(e.clone());
                             this.shown().update(cx, |s, cx| {
@@ -3531,6 +3555,54 @@ impl Accounts {
         .detach();
     }
 
+    /// Removes a forgotten profile directory, retrying asynchronously in the background
+    /// if a recently-cancelled worker task briefly still holds SQLite handles open on Windows.
+    fn remove_profile_dir_with_retry(dir: PathBuf, context: &'static str, cx: &mut Context<Self>) {
+        match try_remove_profile_dir(&dir) {
+            Ok(()) => {}
+            Err(err) => {
+                tracing::debug!(
+                    dir = %dir.display(),
+                    context,
+                    error = %err,
+                    "retrying profile directory removal in background"
+                );
+                cx.spawn(async move |_, cx| {
+                    const MAX_ATTEMPTS: usize = 20;
+                    for attempt in 1..=MAX_ATTEMPTS {
+                        cx.background_executor().timer(Duration::from_millis(150)).await;
+                        let target = dir.clone();
+                        let res = cx
+                            .background_spawn(async move { try_remove_profile_dir(&target) })
+                            .await;
+                        match res {
+                            Ok(()) => {
+                                tracing::debug!(
+                                    dir = %dir.display(),
+                                    context,
+                                    attempt,
+                                    "removed profile directory after retry"
+                                );
+                                return;
+                            }
+                            Err(retry_err) if attempt == MAX_ATTEMPTS => {
+                                tracing::warn!(
+                                    dir = %dir.display(),
+                                    context,
+                                    attempts = MAX_ATTEMPTS,
+                                    error = %retry_err,
+                                    "failed to remove profile directory"
+                                );
+                            }
+                            Err(_) => {}
+                        }
+                    }
+                })
+                .detach();
+            }
+        }
+    }
+
     /// Takes a further account out of the window and forgets its data. The
     /// caller has already removed its folder and signed it out.
     pub fn forget(&mut self, index: usize, cx: &mut Context<Self>) {
@@ -3551,13 +3623,22 @@ impl Accounts {
         if index < self._watchers.len() {
             drop(self._watchers.remove(index));
         }
-        let dir = state.read(cx).host.data_dir().ok();
-        let was_enabled = state.read(cx).sync.folder_enabled == Some(true);
-        let host = state.read(cx).host.clone();
-        state.update(cx, |s, cx| s.cancel_sign_in(cx));
+        let (dir, folder_path, was_enabled, host) = {
+            let s = state.read(cx);
+            (
+                s.host.data_dir().ok(),
+                s.host.folder_path(),
+                s.sync.folder_enabled == Some(true),
+                s.host.clone(),
+            )
+        };
+        state.update(cx, |s, cx| s.close_for_forget(cx));
         if was_enabled {
             if let Err(err) = host.set_folder(false) {
                 tracing::warn!(error = %err, "failed to disable folder while forgetting account");
+            }
+            if let Some(folder) = folder_path {
+                let _ = std::fs::remove_dir(&folder);
             }
         }
         host.stop();
@@ -3586,13 +3667,7 @@ impl Accounts {
                     );
                 }
             }
-            if let Err(err) = bd_ffi::profiles::remove(&dir) {
-                tracing::warn!(
-                    dir = %dir.display(),
-                    error = %err,
-                    "failed to remove profile directory while forgetting account"
-                );
-            }
+            Self::remove_profile_dir_with_retry(dir, "forgetting account", cx);
         }
         if self.current >= self.list.len() || self.current == index {
             self.current = 0;
@@ -4439,5 +4514,26 @@ mod tests {
             !new_body.contains("finished_transfers"),
             "AppState::new must not run unfiltered finished_transfers checks per account"
         );
+    }
+
+    #[test]
+    fn try_remove_profile_dir_allows_missing_and_clears_secondary_slot_for_reuse() {
+        let root = tempfile::tempdir().unwrap();
+        let root_dir = root.path();
+
+        // Missing profile directory is a clean no-op.
+        let missing = bd_ffi::profiles::dir_for_number(root_dir, 9);
+        assert!(try_remove_profile_dir(&missing).is_ok());
+
+        // Creating and removing a secondary slot allows immediate slot reuse.
+        let second = bd_ffi::profiles::add(root_dir).expect("create slot 2");
+        assert_eq!(bd_ffi::profiles::number(&second), 2);
+        std::fs::write(second.join("state.db"), b"sqlite-placeholder").unwrap();
+
+        try_remove_profile_dir(&second).expect("remove secondary slot");
+        assert!(!second.exists());
+
+        let next = bd_ffi::profiles::add(root_dir).expect("reuse slot 2");
+        assert_eq!(next, second);
     }
 }

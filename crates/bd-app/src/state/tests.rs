@@ -684,3 +684,31 @@ fn disk_usage_auto_refresh_respects_window_in_flight_and_cooldown() {
         t0 + Duration::from_secs(30)
     ));
 }
+
+#[test]
+fn dropping_engine_bridge_releases_profile_db_so_cancel_reuses_same_slot() {
+    let root = tempfile::tempdir().unwrap();
+    let root_dir = root.path();
+
+    let first_add = bd_ffi::profiles::add(root_dir).expect("add account slot 2");
+    assert_eq!(bd_ffi::profiles::number(&first_add), 2);
+
+    let bridge = bd_ffi::Bridge::open_with_policy(&first_add, bd_auth::policy::EnterprisePolicy::default())
+        .expect("open bridge for secondary profile");
+    let mut slot: Option<Arc<dyn EngineClient>> = Some(Arc::new(Arc::new(bridge)));
+
+    // Simulate `AppState::close_for_forget` cancelling any login wait and dropping the bridge synchronously.
+    if let Some(released) = slot.take() {
+        let _ = call(released.as_ref(), "login_cancel", json!({}));
+        drop(released);
+    }
+    assert!(slot.is_none());
+
+    bd_ffi::profiles::remove(&first_add).expect("profile dir removes cleanly once bridge drops");
+    assert!(!first_add.exists());
+
+    // Repeating `+` -> Cancel -> `+` must reuse the same slot instead of incrementing 2 -> 3 -> 4.
+    let second_add = bd_ffi::profiles::add(root_dir).expect("re-add secondary account");
+    assert_eq!(second_add, first_add);
+    assert_eq!(bd_ffi::profiles::number(&second_add), 2);
+}

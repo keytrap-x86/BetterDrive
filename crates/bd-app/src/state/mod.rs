@@ -188,6 +188,7 @@ pub struct MigrationState {
 pub struct AppState {
     pub(crate) host: Arc<dyn Host>,
     pub(super) bridge: Option<Arc<dyn EngineClient>>,
+    pub(super) closed: bool,
     pub settings: Settings,
     pub status: Status,
     pub busy: bool,
@@ -259,6 +260,7 @@ impl AppState {
         };
         let mut this = Self {
             bridge,
+            closed: false,
             settings,
             status: Status::info(t!("status.ready")),
             busy: false,
