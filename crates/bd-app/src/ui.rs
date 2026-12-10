@@ -394,6 +394,24 @@ where
         })
 }
 
+const SEGMENT_MIN_W: f32 = 52.0;
+const SEGMENT_MAX_W: f32 = 156.0;
+const SEGMENT_GAP: f32 = 2.0;
+
+fn segment_width_for_label(label: &str) -> f32 {
+    let chars = label.chars().count();
+    ((chars as f32) * 7.6 + 24.0).clamp(SEGMENT_MIN_W, SEGMENT_MAX_W)
+}
+
+fn segment_pill_geometry(widths: &[f32], active_index: usize, gap: f32) -> (f32, f32) {
+    if widths.is_empty() {
+        return (0.0, 0.0);
+    }
+    let clamped = active_index.min(widths.len() - 1);
+    let x = widths[..clamped].iter().sum::<f32>() + (clamped as f32) * gap;
+    (x, widths[clamped])
+}
+
 /// Recessed-track segmented control with a smooth horizontal sliding pill indicator
 /// (180ms strong ease-out, interruptible mid-flight, instant under OS Reduce Motion,
 /// full keyboard focus + Enter/Space support).
@@ -409,20 +427,17 @@ pub fn segmented<F>(
 where
     F: Fn(usize, &mut Window, &mut App) + 'static,
 {
-    // Compute equal segment width generously from the longest option label so English
-    // and French labels fit comfortably without clipping while enabling crisp sliding geometry.
-    let max_chars = options.iter().map(|(_, l)| l.chars().count()).max().unwrap_or(4);
-    let seg_w = ((max_chars as f32) * 7.6 + 24.0).clamp(64.0, 118.0);
-    segmented_sized(id, options, active_index, seg_w, 28.0, tokens, window, cx, on_select)
+    let widths: Vec<f32> = options.iter().map(|(_, l)| segment_width_for_label(l)).collect();
+    segmented_sized(id, options, active_index, &widths, 28.0, tokens, window, cx, on_select)
 }
 
-/// Recessed-track segmented control with explicit segment width and height.
+/// Recessed-track segmented control with explicit per-segment widths and height.
 #[allow(clippy::too_many_arguments)]
 pub fn segmented_sized<F>(
     id: &'static str,
     options: Vec<(&'static str, SharedString)>,
     active_index: usize,
-    seg_w: f32,
+    widths: &[f32],
     seg_h: f32,
     tokens: Tokens,
     window: &mut Window,
@@ -434,11 +449,18 @@ where
 {
     let on_select = std::rc::Rc::new(on_select);
     let pad = 3.0_f32;
-    let gap = 2.0_f32;
-    let target_x = active_index as f32 * (seg_w + gap);
+    let gap = SEGMENT_GAP;
+    let (target_x, target_w) = segment_pill_geometry(widths, active_index, gap);
     let pill_x = transition(
         (id, "pill-x"),
         target_x,
+        motion::spatial(motion::DURATION_NORMAL),
+        window,
+        cx,
+    );
+    let pill_w = transition(
+        (id, "pill-w"),
+        target_w,
         motion::spatial(motion::DURATION_NORMAL),
         window,
         cx,
@@ -449,7 +471,7 @@ where
         .absolute()
         .top(px(pad))
         .left(px(pad + pill_x))
-        .w(px(seg_w))
+        .w(px(pill_w))
         .h(px(seg_h))
         .rounded(px(radius))
         .bg(tokens.surface)
@@ -458,7 +480,7 @@ where
         .when(!tokens.dark, |el| el.shadow_xs());
 
     let mut row = h_flex().relative().gap(px(gap)).items_center();
-    for (index, (opt_id, label)) in options.into_iter().enumerate() {
+    for (index, ((opt_id, label), &seg_w)) in options.into_iter().zip(widths.iter()).enumerate() {
         let active = index == active_index;
         let click_handler = std::rc::Rc::clone(&on_select);
         let key_handler = std::rc::Rc::clone(&on_select);
@@ -469,6 +491,7 @@ where
                 .w(px(seg_w))
                 .h(px(seg_h))
                 .px_2()
+                .overflow_hidden()
                 .items_center()
                 .justify_center()
                 .rounded(px(radius))
@@ -494,7 +517,7 @@ where
                         key_handler(index, window, cx);
                     }
                 })
-                .child(label),
+                .child(div().min_w_0().truncate().child(label)),
         );
     }
 
@@ -647,6 +670,7 @@ pub fn telemetry_chip<F>(
     label: impl Into<SharedString>,
     selected: bool,
     dimmed: bool,
+    compact: bool,
     tokens: Tokens,
     window: &mut Window,
     cx: &mut App,
@@ -663,9 +687,9 @@ where
         .id(el_id)
         .min_w(px(MIN_POINTER_TARGET_PX))
         .min_h(px(MIN_POINTER_TARGET_PX))
-        .px_1p5()
         .py_0p5()
-        .gap_1()
+        .when(compact, |el| el.px_1().gap_0p5())
+        .when(!compact, |el| el.px_1p5().gap_1())
         .items_center()
         .justify_center()
         .rounded(px(5.))
@@ -978,7 +1002,10 @@ pub fn empty_state(icon: IconName, title: SharedString, subtitle: SharedString, 
 
 #[cfg(test)]
 mod tests {
-    use super::MIN_POINTER_TARGET_PX;
+    use super::{
+        segment_pill_geometry, segment_width_for_label, MIN_POINTER_TARGET_PX, SEGMENT_GAP, SEGMENT_MAX_W,
+        SEGMENT_MIN_W,
+    };
 
     #[test]
     fn min_pointer_target_meets_wcag_aa() {
@@ -988,5 +1015,77 @@ mod tests {
                 "WCAG 2.2 SC 2.5.8 requires interactive pointer targets of at least 24×24px"
             );
         }
+    }
+
+    #[test]
+    fn segment_widths_adapt_to_en_and_fr_labels_with_counts() {
+        let en_zero: Vec<f32> = ["All", "Alerts", "Errors"]
+            .into_iter()
+            .map(segment_width_for_label)
+            .collect();
+        assert_eq!(en_zero[0], SEGMENT_MIN_W);
+        assert!(en_zero[1] > en_zero[0]);
+        assert!((en_zero[1] - en_zero[2]).abs() < f32::EPSILON);
+
+        let fr_zero: Vec<f32> = ["Tout", "Alertes", "Erreurs"]
+            .into_iter()
+            .map(segment_width_for_label)
+            .collect();
+        assert!(fr_zero[0] < fr_zero[1]);
+        assert!((fr_zero[1] - fr_zero[2]).abs() < f32::EPSILON);
+
+        // 3-digit French counts (13 chars) exceed the old 118px clamp so they no longer clip,
+        // while keeping the total 3-segment track narrower than the old 366px equal-width track.
+        let fr_three: Vec<f32> = ["Tout", "Alertes (123)", "Erreurs (123)"]
+            .into_iter()
+            .map(segment_width_for_label)
+            .collect();
+        assert!(fr_three[0] < 60.0);
+        assert!(fr_three[1] > 118.0 && fr_three[1] <= SEGMENT_MAX_W);
+        assert!(fr_three[2] > 118.0 && fr_three[2] <= SEGMENT_MAX_W);
+        let track_w = fr_three.iter().sum::<f32>() + 2.0 * SEGMENT_GAP + 6.0 + 2.0;
+        assert!(
+            track_w < 366.0,
+            "adaptive French 3-segment track ({track_w}px) should be narrower than legacy 366px"
+        );
+
+        // 5-digit English and French counts fit under the per-segment max cap; extreme labels clamp cleanly.
+        let en_five: Vec<f32> = ["All", "Alerts (12345)", "Errors (12345)"]
+            .into_iter()
+            .map(segment_width_for_label)
+            .collect();
+        assert!(en_five[1] > 118.0 && en_five[1] <= SEGMENT_MAX_W);
+
+        let fr_five: Vec<f32> = ["Tout", "Alertes (12345)", "Erreurs (12345)"]
+            .into_iter()
+            .map(segment_width_for_label)
+            .collect();
+        assert!(fr_five[1] > en_five[1] && fr_five[1] <= SEGMENT_MAX_W);
+
+        assert_eq!(segment_width_for_label("Alertes (123456789)"), SEGMENT_MAX_W);
+    }
+
+    #[test]
+    fn segment_pill_geometry_accumulates_preceding_widths_and_gaps() {
+        let widths: Vec<f32> = ["Tout", "Alertes (123)", "Erreurs (12345)"]
+            .into_iter()
+            .map(segment_width_for_label)
+            .collect();
+
+        let (x0, w0) = segment_pill_geometry(&widths, 0, SEGMENT_GAP);
+        assert_eq!(x0, 0.0);
+        assert_eq!(w0, widths[0]);
+
+        let (x1, w1) = segment_pill_geometry(&widths, 1, SEGMENT_GAP);
+        assert!((x1 - (widths[0] + SEGMENT_GAP)).abs() < 1e-4);
+        assert_eq!(w1, widths[1]);
+
+        let (x2, w2) = segment_pill_geometry(&widths, 2, SEGMENT_GAP);
+        assert!((x2 - (widths[0] + widths[1] + 2.0 * SEGMENT_GAP)).abs() < 1e-4);
+        assert_eq!(w2, widths[2]);
+
+        // Out-of-bounds clamps to the last segment; empty slice returns (0, 0).
+        assert_eq!(segment_pill_geometry(&widths, 99, SEGMENT_GAP), (x2, w2));
+        assert_eq!(segment_pill_geometry(&[], 0, SEGMENT_GAP), (0.0, 0.0));
     }
 }

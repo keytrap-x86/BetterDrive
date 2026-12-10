@@ -57,7 +57,7 @@ pub(super) struct Layout {
 }
 
 impl Layout {
-    fn from_window(window: &Window) -> Self {
+    pub(super) fn from_window(window: &Window) -> Self {
         let w: f32 = window.viewport_size().width.into();
         let compact = w < 860.;
         Self {

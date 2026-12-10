@@ -120,6 +120,8 @@ impl MainView {
             .flex_wrap()
             .child(
                 h_flex()
+                    .flex_1()
+                    .min_w_0()
                     .gap_2()
                     .items_center()
                     .flex_wrap()
@@ -148,12 +150,17 @@ impl MainView {
                         },
                     ))
                     .child(
-                        div().w(px(188.)).font_weight(FontWeight::NORMAL).text_xs().child(
-                            Input::new(&logs_search_input)
-                                .cleanable(true)
-                                .h(px(34.))
-                                .rounded(px(8.)),
-                        ),
+                        div()
+                            .flex_1()
+                            .min_w(px(176.))
+                            .font_weight(FontWeight::NORMAL)
+                            .text_xs()
+                            .child(
+                                Input::new(&logs_search_input)
+                                    .cleanable(true)
+                                    .h(px(34.))
+                                    .rounded(px(8.)),
+                            ),
                     ),
             )
             .child(
