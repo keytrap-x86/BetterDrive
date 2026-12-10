@@ -8,6 +8,7 @@ use gpui_kit::{
 };
 use rust_i18n::t;
 
+use crate::host::{DetectedDrive, DetectedDriveKind, OneDriveFound, SelectiveSyncExclusion};
 use crate::theme::Tokens;
 use crate::ui::{animated_switch, card, detail, divider, row, ButtonCursorExt as _};
 
@@ -15,6 +16,114 @@ use super::components::text;
 use super::setup::WizardCtx;
 use super::setup_visuals::{pill, step_intro, wizard_primary, wizard_secondary};
 use super::{MainView, WizardStep};
+
+/// Aggregated importable OneDrive / Linux profile settings shown on the Review step.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct ReviewImportSummary {
+    pub(super) download_limit_kbps: u64,
+    pub(super) upload_limit_kbps: u64,
+    pub(super) exclude_count: usize,
+    pub(super) has_sync_list: bool,
+    pub(super) hidden_import_count: usize,
+}
+
+/// Aggregates selective sync exclusions and Linux profile settings across all
+/// `selected_drives`, falling back to `selected_drive` / top-level `OneDriveFound`
+/// settings when no per-profile metadata is present.
+pub(super) fn summarize_review_imports(
+    found: Option<&OneDriveFound>,
+    selected_drives: &[DetectedDrive],
+    selected_drive: Option<&DetectedDrive>,
+    signed_in_email: Option<&str>,
+    signed_in_personal: Option<bool>,
+    secondary: bool,
+) -> Option<ReviewImportSummary> {
+    if secondary {
+        return None;
+    }
+    let found = found?;
+
+    let non_sp_drives: Vec<&DetectedDrive> = selected_drives
+        .iter()
+        .filter(|d| d.kind != Some(DetectedDriveKind::SharePointLibrary))
+        .collect();
+
+    let hidden_import_count = if !non_sp_drives.is_empty() {
+        let mut seen: Vec<&SelectiveSyncExclusion> = Vec::new();
+        for drive in &non_sp_drives {
+            let email = drive
+                .email
+                .as_deref()
+                .map(str::trim)
+                .filter(|e| !e.is_empty())
+                .or_else(|| (non_sp_drives.len() == 1).then_some(signed_in_email).flatten());
+            let personal = match drive.kind {
+                Some(DetectedDriveKind::Personal) => Some(true),
+                Some(DetectedDriveKind::Business) => Some(false),
+                _ => (non_sp_drives.len() == 1).then_some(signed_in_personal).flatten(),
+            };
+            for ex in found.selective_sync_exclusions_for(email, personal) {
+                if !seen.contains(&ex) {
+                    seen.push(ex);
+                }
+            }
+        }
+        seen.len()
+    } else if selected_drives.is_empty() {
+        found
+            .selective_sync_exclusions_for(signed_in_email, signed_in_personal)
+            .len()
+    } else {
+        // Only SharePoint libraries selected: skip OneDrive-specific selective sync exclusions.
+        0
+    };
+
+    let linux_profiles: Vec<&DetectedDrive> = {
+        let from_batch: Vec<&DetectedDrive> = non_sp_drives.iter().copied().filter(|d| d.confdir.is_some()).collect();
+        if !from_batch.is_empty() {
+            from_batch
+        } else {
+            selected_drive
+                .filter(|d| d.confdir.is_some() && d.kind != Some(DetectedDriveKind::SharePointLibrary))
+                .into_iter()
+                .collect()
+        }
+    };
+
+    let (download_limit_kbps, upload_limit_kbps, exclude_count, has_sync_list) = if !linux_profiles.is_empty() {
+        let kbps = linux_profiles
+            .iter()
+            .map(|d| d.rate_limit.saturating_add(1023) / 1024)
+            .max()
+            .unwrap_or(0);
+        let excl_count: usize = linux_profiles
+            .iter()
+            .map(|d| d.skip_file.len() + d.skip_dir.len())
+            .sum();
+        let has_sync_list = linux_profiles.iter().any(|d| d.sync_list.is_some());
+        (kbps, kbps, excl_count, has_sync_list)
+    } else {
+        (
+            found.download_limit_kbps,
+            found.upload_limit_kbps,
+            found.exclude.len(),
+            false,
+        )
+    };
+
+    if download_limit_kbps > 0 || upload_limit_kbps > 0 || exclude_count > 0 || has_sync_list || hidden_import_count > 0
+    {
+        Some(ReviewImportSummary {
+            download_limit_kbps,
+            upload_limit_kbps,
+            exclude_count,
+            has_sync_list,
+            hidden_import_count,
+        })
+    } else {
+        None
+    }
+}
 
 impl MainView {
     pub(super) fn render_setup_review(
@@ -65,26 +174,14 @@ impl MainView {
         let replaceable = found.as_ref().filter(|f| !secondary && (f.running || f.autostart));
         let signed_in_email = account.map(|a| a.email.as_ref()).filter(|e| !e.is_empty());
         let signed_in_personal = account.map(|a| a.personal);
-        let hidden_import_count = found
-            .as_ref()
-            .filter(|_| !secondary)
-            .map(|f| {
-                f.selective_sync_exclusions_for(signed_in_email, signed_in_personal)
-                    .len()
-            })
-            .unwrap_or(0);
-        let importable_profile = selected_drive.as_ref().filter(|d| {
-            !secondary
-                && d.confdir.is_some()
-                && (d.rate_limit > 0 || !d.skip_file.is_empty() || !d.skip_dir.is_empty() || d.sync_list.is_some())
-        });
-        let importable = if importable_profile.is_some() {
-            found.as_ref().filter(|_| !secondary)
-        } else {
-            found.as_ref().filter(|_| !secondary).filter(|f| {
-                f.download_limit_kbps > 0 || f.upload_limit_kbps > 0 || !f.exclude.is_empty() || hidden_import_count > 0
-            })
-        };
+        let import_summary = summarize_review_imports(
+            found.as_ref(),
+            selected_drives,
+            selected_drive.as_ref(),
+            signed_in_email,
+            signed_in_personal,
+            secondary,
+        );
 
         let typed_name = self
             .inputs
@@ -316,34 +413,22 @@ impl MainView {
             );
         }
 
-        if let Some(found) = importable {
+        if let Some(import_summary) = import_summary {
             let mut parts = Vec::new();
-            if let Some(profile) = importable_profile {
-                let kbps = profile.rate_limit.saturating_add(1023) / 1024;
-                if kbps > 0 {
-                    parts.push(t!("setup.import_download", limit = kbps).into_owned());
-                    parts.push(t!("setup.import_upload", limit = kbps).into_owned());
-                }
-                let excl_count = profile.skip_file.len() + profile.skip_dir.len();
-                if excl_count > 0 {
-                    parts.push(t!("setup.import_exclude", count = excl_count).into_owned());
-                }
-                if profile.sync_list.is_some() {
-                    parts.push(t!("setup.import_sync_list").into_owned());
-                }
-            } else {
-                if found.download_limit_kbps > 0 {
-                    parts.push(t!("setup.import_download", limit = found.download_limit_kbps).into_owned());
-                }
-                if found.upload_limit_kbps > 0 {
-                    parts.push(t!("setup.import_upload", limit = found.upload_limit_kbps).into_owned());
-                }
-                if !found.exclude.is_empty() {
-                    parts.push(t!("setup.import_exclude", count = found.exclude.len()).into_owned());
-                }
+            if import_summary.download_limit_kbps > 0 {
+                parts.push(t!("setup.import_download", limit = import_summary.download_limit_kbps).into_owned());
             }
-            if hidden_import_count > 0 {
-                parts.push(t!("setup.import_hidden", count = hidden_import_count).into_owned());
+            if import_summary.upload_limit_kbps > 0 {
+                parts.push(t!("setup.import_upload", limit = import_summary.upload_limit_kbps).into_owned());
+            }
+            if import_summary.exclude_count > 0 {
+                parts.push(t!("setup.import_exclude", count = import_summary.exclude_count).into_owned());
+            }
+            if import_summary.has_sync_list {
+                parts.push(t!("setup.import_sync_list").into_owned());
+            }
+            if import_summary.hidden_import_count > 0 {
+                parts.push(t!("setup.import_hidden", count = import_summary.hidden_import_count).into_owned());
             }
             let view = cx.entity().clone();
             summary = summary.child(divider(palette)).child(
@@ -466,5 +551,130 @@ impl MainView {
                     ),
             )
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use super::{summarize_review_imports, ReviewImportSummary};
+    use crate::host::{DetectedDrive, DetectedDriveKind, OneDriveFound, SelectiveSyncExclusion};
+
+    #[test]
+    fn summarize_review_imports_aggregates_exclusions_across_all_selected_drives() {
+        let personal = DetectedDrive {
+            kind: Some(DetectedDriveKind::Personal),
+            label: "OneDrive".into(),
+            email: Some("alice@outlook.com".into()),
+            folder: PathBuf::from("/tmp/OneDrive"),
+            ..DetectedDrive::default()
+        };
+        let business = DetectedDrive {
+            kind: Some(DetectedDriveKind::Business),
+            label: "OneDrive - Contoso".into(),
+            email: Some("alice@contoso.com".into()),
+            folder: PathBuf::from("/tmp/OneDrive - Contoso"),
+            ..DetectedDrive::default()
+        };
+        let sp = DetectedDrive {
+            kind: Some(DetectedDriveKind::SharePointLibrary),
+            label: "Engineering - Documents".into(),
+            email: Some("alice@contoso.com".into()),
+            folder: PathBuf::from("/tmp/Contoso/Engineering"),
+            ..DetectedDrive::default()
+        };
+        let found = OneDriveFound {
+            drives: vec![personal.clone(), business.clone(), sp.clone()],
+            selective_sync_exclusions: vec![
+                SelectiveSyncExclusion {
+                    account_email: Some("alice@outlook.com".into()),
+                    account_kind: Some(DetectedDriveKind::Personal),
+                    item_id: None,
+                    relative_path: Some("Photos".into()),
+                },
+                SelectiveSyncExclusion {
+                    account_email: Some("alice@contoso.com".into()),
+                    account_kind: Some(DetectedDriveKind::Business),
+                    item_id: None,
+                    relative_path: Some("Archive".into()),
+                },
+                SelectiveSyncExclusion {
+                    account_email: Some("alice@contoso.com".into()),
+                    account_kind: Some(DetectedDriveKind::Business),
+                    item_id: None,
+                    relative_path: Some("Old".into()),
+                },
+            ],
+            ..OneDriveFound::default()
+        };
+
+        let summary = summarize_review_imports(
+            Some(&found),
+            &[personal, business, sp.clone()],
+            None,
+            Some("alice@outlook.com"),
+            Some(true),
+            false,
+        )
+        .unwrap();
+        assert_eq!(summary.hidden_import_count, 3);
+
+        // SharePoint-only selection skips OneDrive-specific selective sync exclusions.
+        assert!(
+            summarize_review_imports(Some(&found), &[sp], None, Some("alice@contoso.com"), Some(false), false,)
+                .is_none()
+        );
+
+        // Secondary account never shows app-wide import toggle.
+        assert!(
+            summarize_review_imports(Some(&found), &[], None, Some("alice@outlook.com"), Some(true), true,).is_none()
+        );
+    }
+
+    #[test]
+    fn summarize_review_imports_aggregates_multi_profile_linux_settings() {
+        let p1 = DetectedDrive {
+            kind: Some(DetectedDriveKind::Personal),
+            label: "OneDrive Personal".into(),
+            folder: PathBuf::from("/home/alice/OneDrive"),
+            confdir: Some(PathBuf::from("/home/alice/.config/onedrive")),
+            rate_limit: 512 * 1024,
+            skip_file: vec!["*.tmp".into()],
+            skip_dir: vec!["Cache".into()],
+            sync_list: Some(PathBuf::from("/home/alice/.config/onedrive/sync_list")),
+            ..DetectedDrive::default()
+        };
+        let p2 = DetectedDrive {
+            kind: Some(DetectedDriveKind::Business),
+            label: "OneDrive Work".into(),
+            folder: PathBuf::from("/home/alice/OneDrive-Work"),
+            confdir: Some(PathBuf::from("/home/alice/.config/onedrive-work")),
+            rate_limit: 1024 * 1024,
+            skip_file: vec!["*.bak".into(), "*.log".into()],
+            skip_dir: Vec::new(),
+            sync_list: None,
+            ..DetectedDrive::default()
+        };
+        // Mirrors onedrive_linux::find_in when matched_profiles > 1 (top-level settings zeroed).
+        let found = OneDriveFound {
+            drives: vec![p1.clone(), p2.clone()],
+            download_limit_kbps: 0,
+            upload_limit_kbps: 0,
+            exclude: Vec::new(),
+            ..OneDriveFound::default()
+        };
+
+        let summary = summarize_review_imports(Some(&found), &[p1, p2], None, None, None, false).unwrap();
+        assert_eq!(
+            summary,
+            ReviewImportSummary {
+                download_limit_kbps: 1024,
+                upload_limit_kbps: 1024,
+                exclude_count: 4,
+                has_sync_list: true,
+                hidden_import_count: 0,
+            }
+        );
     }
 }

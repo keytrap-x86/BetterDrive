@@ -7,6 +7,7 @@ pub(crate) mod engine;
 mod migration;
 mod migration_match;
 mod migration_ops;
+mod migration_pipeline;
 mod polling;
 mod storage;
 mod sync;
@@ -36,9 +37,13 @@ use crate::i18n::{self, Language};
 use crate::settings::{Appearance, Settings};
 
 pub(crate) use engine::{call, call_detailed, EngineClient};
+pub(crate) use migration::format_migration_outcome;
 #[cfg(all(test, target_os = "linux"))]
 pub(crate) use migration_match::select_matching_takeover_drive;
 pub use migration_match::{onedrive_warning_count, show_overview_onedrive_card, show_settings_onedrive_section};
+pub(crate) use migration_pipeline::{
+    run_migration_pipeline, MigrationRunConfig, MigrationRunOutcome, MigrationTargetSpec,
+};
 pub(crate) use types::{activity_changed, task_belongs_to_account, SharedGlobalSnapshot};
 pub use types::{
     format_profile_folders, group_thousands, human_size, Account, DiskUsage, DownloadCheck, DownloadEstimate,
@@ -193,7 +198,7 @@ pub(super) fn place_of(host: &dyn Host) -> Option<SharedString> {
     Some(folder.parent()?.display().to_string().into())
 }
 
-pub(super) fn now() -> SharedString {
+pub(crate) fn now() -> SharedString {
     chrono::Local::now().format("%H:%M:%S").to_string().into()
 }
 

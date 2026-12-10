@@ -11,10 +11,10 @@ use super::engine::{call, EngineClient};
 use super::types::human_size;
 use super::Account;
 
-pub(super) struct HostTakeoverSnapshot {
-    pub(super) onedrive: Option<OneDriveFound>,
-    pub(super) onedrive_stopped: bool,
-    pub(super) takeover_active: bool,
+pub(crate) struct HostTakeoverSnapshot {
+    pub(crate) onedrive: Option<OneDriveFound>,
+    pub(crate) onedrive_stopped: bool,
+    pub(crate) takeover_active: bool,
 }
 
 impl HostTakeoverSnapshot {
