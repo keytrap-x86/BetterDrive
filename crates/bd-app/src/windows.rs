@@ -456,6 +456,9 @@ impl Host for WindowsHost {
     fn find_onedrive(&self) -> Option<OneDriveFound> {
         crate::onedrive_win::find()
     }
+    fn find_onedrive_quick(&self) -> Option<OneDriveFound> {
+        crate::onedrive_win::find_quick()
+    }
     fn find_onedrive_status(&self) -> Option<OneDriveFound> {
         crate::onedrive_win::find_status()
     }
@@ -517,8 +520,10 @@ impl Host for WindowsHost {
             Ok(summary) => summary,
             Err(err) => {
                 // Only relaunch OneDrive when no other BetterDrive root remains mounted at an
-                // original OneDrive path.
-                if !crate::takeover_journal::has_active_takeover(data_dir) {
+                // original OneDrive path and this root did not leave a post-unregister record.
+                if !crate::takeover_journal::has_active_takeover(data_dir)
+                    && !crate::onedrive_win::takeover_active(data_dir)
+                {
                     if let Err(restore_err) = crate::onedrive_win::restore(data_dir) {
                         crate::explorer_win::refresh();
                         return Err(format!("{err} (failed to restore OneDrive: {restore_err})"));
@@ -554,10 +559,20 @@ impl Host for WindowsHost {
         //    COM-revive FileCoAuth.exe / OneDrive.exe (OneDrive itself was already stopped in Phase 3).
         crate::onedrive_win::detach_sync_engine_for_root(data_dir, onedrive_folder);
 
+        // Track whether OneDrive's Cloud Files sync root was registered before takeover begins.
+        // Once `SyncRootId::unregister()` succeeds, Windows deletes OneDrive's dehydrated cloud
+        // stubs on disk; automatically relaunching OneDrive afterwards would make OneDrive treat
+        // those missing stubs as mass local deletions!
+        let had_foreign_sync_root =
+            bd_cloudfiles::takeover::sync_root_at(onedrive_folder).is_some_and(|r| r.is_onedrive());
+
         // Per-root rollback helper invoked if any subsequent step fails. Intentionally does NOT
         // call `onedrive_win::restore(data_dir)` so a failure on root N never relaunches
         // OneDrive.exe while earlier roots stay mounted — cross-root rollback and OneDrive
         // restoration are coordinated centrally by the caller.
+        // Furthermore, if `unregister()` already removed OneDrive's dehydrated stubs, keep the
+        // takeover record and journal entry on disk so neither the caller nor single-root wrapper
+        // relaunches OneDrive (which would treat missing stubs as cloud deletions).
         let rollback = |err: String| -> String {
             self.mounted.stop_engine();
             if bd_mount::is_registered(data_dir) {
@@ -566,10 +581,23 @@ impl Host for WindowsHost {
             self.mounted.set_enabled(false);
             bd_mount::save_pending_pins(data_dir, &[]);
             folder_snapshot.restore(data_dir, self.mounted.folder_lock());
-            crate::onedrive_win::clear_takeover_record(data_dir);
-            let _ = crate::takeover_journal::remove_root(data_dir, data_dir);
+
+            let foreign_already_unregistered = had_foreign_sync_root
+                && !bd_cloudfiles::takeover::sync_root_at(onedrive_folder).is_some_and(|r| r.is_onedrive());
+            let out = if foreign_already_unregistered {
+                // Keep OneDrive stopped and keep `takeover-state.json` + journal entry on disk so
+                // retrying migration resumes safely (`allow_unregistered: true`) without OneDrive
+                // ever prompting to delete removed dehydrated stubs from the cloud.
+                format!(
+                    "{err} (OneDrive was kept stopped to protect your cloud files — retry migration to complete switching to BetterDrive)"
+                )
+            } else {
+                crate::onedrive_win::clear_takeover_record(data_dir);
+                let _ = crate::takeover_journal::remove_root(data_dir, data_dir);
+                err
+            };
             crate::explorer_win::refresh();
-            err
+            out
         };
 
         // 3. Persist initial takeover journal (per-account + shared multi-root journal) BEFORE

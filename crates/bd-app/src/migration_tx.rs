@@ -4,11 +4,12 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use rust_i18n::t;
 
-use crate::accounts::should_stop_onedrive;
+use crate::accounts::{should_stop_onedrive, MigrationDriveStage, MigrationOverallPhase, MigrationProgress};
 use crate::host::{DetectedDrive, DetectedDriveKind, Host, OneDriveFound, TakeoverSummary};
 use crate::state::{drive_matches_account, Account, EngineClient};
 use crate::takeover_journal::{self, BatchTransactionState, MultiRootTakeoverJournal};
@@ -183,21 +184,96 @@ fn format_rollback_error(cause: &str, revert: &RevertOutcome) -> String {
     }
 }
 
+/// Result of running a cancellable multi-drive migration batch with live progress reporting.
+#[derive(Debug)]
+pub(crate) enum BatchRunResult {
+    Committed(Box<BatchExecutionOutcome>),
+    Cancelled,
+    Err(String),
+}
+
 /// Executes Phases 2, 3, and 4 of a validated migration batch transactionally:
-/// - Phase 2: Sequential Graph delta `refresh` into SQLite while OneDrive stays untouched.
+/// - Phase 2: Parallel Graph delta `refresh` into SQLite while OneDrive stays untouched.
 /// - Phase 3: Stop OneDrive ONCE (after marking the journal `in_progress` for in-place batches).
 /// - Phase 4: Take over each eligible root in-place (or mount side-by-side). On any failure
 ///   on root N, reverts root N and all previously mounted roots in reverse order, restoring
 ///   OneDrive at most once and ONLY when every root reverted cleanly.
+#[cfg(test)]
 pub(crate) fn execute_batch_phases(
     config: &BatchExecutionConfig,
     targets: &[BatchTarget],
 ) -> Result<BatchExecutionOutcome, String> {
-    validate_unique_data_dirs(targets.iter().map(|t| (t.data_dir.as_path(), t.drive.label.as_str())))?;
+    match execute_batch_phases_with_progress(config, targets, None, None) {
+        BatchRunResult::Committed(outcome) => Ok(*outcome),
+        BatchRunResult::Cancelled => Err("cancelled".to_owned()),
+        BatchRunResult::Err(err) => Err(err),
+    }
+}
 
-    // Phase 2: Sequential delta enumeration across all selected drives while OneDrive stays active.
-    for target in targets {
-        crate::state::call(target.bridge.as_ref(), "refresh", serde_json::json!({}))?;
+/// Same transactional Phase 2–4 execution as [`execute_batch_phases`], with optional live
+/// UI progress updates and cooperative Phase 2 cancellation support.
+pub(crate) fn execute_batch_phases_with_progress(
+    config: &BatchExecutionConfig,
+    targets: &[BatchTarget],
+    progress: Option<&Arc<Mutex<MigrationProgress>>>,
+    cancel_flag: Option<&Arc<AtomicBool>>,
+) -> BatchRunResult {
+    if let Err(err) = validate_unique_data_dirs(targets.iter().map(|t| (t.data_dir.as_path(), t.drive.label.as_str())))
+    {
+        return BatchRunResult::Err(err);
+    }
+
+    // Phase 2: Parallel delta enumeration across all selected drives while OneDrive stays active.
+    // `skip_perms: true` avoids blocking migration on inline SharePoint REST permission checks
+    // (bd-mount syncs permissions asynchronously in the background right after mount).
+    let phase2_results: Vec<Result<(), (String, String)>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = targets
+            .iter()
+            .enumerate()
+            .map(|(idx, target)| {
+                let bridge = target.bridge.clone();
+                scope.spawn(move || {
+                    if cancel_flag.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                        return Err(("cancelled".to_owned(), "cancelled".to_owned()));
+                    }
+                    let res = crate::state::call_detailed(
+                        bridge.as_ref(),
+                        "refresh",
+                        serde_json::json!({ "skip_perms": true }),
+                    );
+                    if let Some(progress) = progress {
+                        let mut guard = progress.lock().unwrap_or_else(|p| p.into_inner());
+                        if let Some(d) = guard.drives.get_mut(idx) {
+                            match &res {
+                                Ok(_) => d.stage = MigrationDriveStage::Indexed,
+                                Err((code, _)) if code == "cancelled" => {}
+                                Err((_, msg)) => d.stage = MigrationDriveStage::Failed(msg.clone()),
+                            }
+                        }
+                    }
+                    res.map(|_| ())
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| {
+                h.join()
+                    .unwrap_or_else(|_| Err(("internal".to_owned(), "indexing thread panicked".to_owned())))
+            })
+            .collect()
+    });
+    if cancel_flag.is_some_and(|c| c.load(Ordering::Relaxed))
+        || phase2_results
+            .iter()
+            .any(|r| matches!(r, Err((code, _)) if code == "cancelled"))
+    {
+        return BatchRunResult::Cancelled;
+    }
+    for res in phase2_results {
+        if let Err((_, msg)) = res {
+            return BatchRunResult::Err(msg);
+        }
     }
 
     let any_in_place = config.do_in_place
@@ -207,10 +283,17 @@ pub(crate) fn execute_batch_phases(
             .any(|t| t.drive.can_take_over_in_place && t.host.supports_in_place_takeover());
 
     if any_in_place {
-        takeover_journal::set_batch_state(&config.root, Some(BatchTransactionState::InProgress))?;
+        if let Err(err) = takeover_journal::set_batch_state(&config.root, Some(BatchTransactionState::InProgress)) {
+            return BatchRunResult::Err(err);
+        }
     }
 
-    // Phase 3: Stop OneDrive ONCE if permitted.
+    // Phase 3: Stop OneDrive ONCE if permitted (no longer cancellable once takeover starts).
+    if let Some(progress) = progress {
+        let mut guard = progress.lock().unwrap_or_else(|p| p.into_inner());
+        guard.phase = MigrationOverallPhase::StoppingOneDrive;
+        guard.cancellable = false;
+    }
     let mut stopped_onedrive = false;
     if config.allow_stop_onedrive {
         if config.do_in_place {
@@ -218,7 +301,7 @@ pub(crate) fn execute_batch_phases(
                 if !takeover_journal::has_active_takeover(&config.root) {
                     takeover_journal::clear_journal(&config.root);
                 }
-                return Err(err);
+                return BatchRunResult::Err(err);
             }
             stopped_onedrive = true;
         } else if config.primary_host.stop_onedrive().is_ok() {
@@ -227,10 +310,20 @@ pub(crate) fn execute_batch_phases(
     }
 
     // Phase 4: Take over every eligible selected root in-place, or mount side-by-side / macOS parallel.
+    if let Some(progress) = progress {
+        let mut guard = progress.lock().unwrap_or_else(|p| p.into_inner());
+        guard.phase = MigrationOverallPhase::TakingOver;
+    }
     let mut summaries: Vec<TakeoverSummary> = Vec::new();
     let mut mounted_in_place: Vec<(PathBuf, Arc<dyn Host>)> = Vec::new();
 
-    for target in targets {
+    for (idx, target) in targets.iter().enumerate() {
+        if let Some(progress) = progress {
+            let mut guard = progress.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(d) = guard.drives.get_mut(idx) {
+                d.stage = MigrationDriveStage::TakingOver;
+            }
+        }
         if config.do_in_place
             && stopped_onedrive
             && target.drive.can_take_over_in_place
@@ -245,6 +338,12 @@ pub(crate) fn execute_batch_phases(
                     summaries.push(summary);
                 }
                 Err(err) => {
+                    if let Some(progress) = progress {
+                        let mut guard = progress.lock().unwrap_or_else(|p| p.into_inner());
+                        if let Some(d) = guard.drives.get_mut(idx) {
+                            d.stage = MigrationDriveStage::Failed(err.clone());
+                        }
+                    }
                     // Revert the failing root first, then all previously mounted roots in reverse order.
                     let mut rollback_order: Vec<(PathBuf, Arc<dyn Host>)> =
                         Vec::with_capacity(mounted_in_place.len() + 1);
@@ -256,11 +355,17 @@ pub(crate) fn execute_batch_phases(
                         config.primary_host.as_ref(),
                         stopped_onedrive,
                     );
-                    return Err(format_rollback_error(&err, &revert));
+                    return BatchRunResult::Err(format_rollback_error(&err, &revert));
                 }
             }
         } else if config.enable_folder {
             if let Err(err) = target.host.set_folder(true) {
+                if let Some(progress) = progress {
+                    let mut guard = progress.lock().unwrap_or_else(|p| p.into_inner());
+                    if let Some(d) = guard.drives.get_mut(idx) {
+                        d.stage = MigrationDriveStage::Failed(err.clone());
+                    }
+                }
                 if !mounted_in_place.is_empty() || (stopped_onedrive && any_in_place) {
                     let rollback_order: Vec<(PathBuf, Arc<dyn Host>)> = mounted_in_place.into_iter().rev().collect();
                     let revert = revert_roots_best_effort(
@@ -269,9 +374,15 @@ pub(crate) fn execute_batch_phases(
                         config.primary_host.as_ref(),
                         stopped_onedrive,
                     );
-                    return Err(format_rollback_error(&err, &revert));
+                    return BatchRunResult::Err(format_rollback_error(&err, &revert));
                 }
-                return Err(err);
+                return BatchRunResult::Err(err);
+            }
+        }
+        if let Some(progress) = progress {
+            let mut guard = progress.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(d) = guard.drives.get_mut(idx) {
+                d.stage = MigrationDriveStage::Done;
             }
         }
     }
@@ -288,13 +399,14 @@ pub(crate) fn execute_batch_phases(
         }
     }
 
-    let onedrive = config.primary_host.find_onedrive();
+    // Use lightweight status probe (never re-walk the whole disk after takeover).
+    let onedrive = config.primary_host.find_onedrive_status();
     let onedrive_stopped = config.primary_host.onedrive_stopped();
-    Ok(BatchExecutionOutcome {
+    BatchRunResult::Committed(Box::new(BatchExecutionOutcome {
         onedrive,
         onedrive_stopped,
         summaries,
-    })
+    }))
 }
 
 /// Attempts `revert_takeover_root_only()` on every target in `targets` without stopping on

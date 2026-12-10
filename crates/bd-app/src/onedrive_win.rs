@@ -36,8 +36,7 @@ use winreg::enums::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_SET_VAL
 use winreg::RegKey;
 
 use crate::host::{
-    DetectedDrive, DetectedDriveKind, MigrationReport, OneDriveDiscovery, OneDriveFound, ProfileFolder,
-    SelectiveSyncExclusion,
+    DetectedDrive, DetectedDriveKind, MigrationReport, OneDriveFound, ProfileFolder, SelectiveSyncExclusion,
 };
 
 /// Passed by the uninstaller: revert active takeovers, restore migrated Known
@@ -758,6 +757,35 @@ fn discover_sharepoint_libraries(
                 }
             }
         }
+        // Fallback: `Accounts\Business*\Tenants\<TenantName>` lists synced SharePoint library
+        // folders as value names even when `ScopeIdToMountPointPathCache` omits an entry.
+        let tenants_path = format!(r"{ONEDRIVE_KEY}\Accounts\{}\Tenants", acc.key_name);
+        if let Ok(tenants) = hkcu.open_subkey_with_flags(&tenants_path, KEY_READ) {
+            for tenant_name in tenants.enum_keys().flatten() {
+                let Ok(tenant_key) = tenants.open_subkey_with_flags(&tenant_name, KEY_READ) else {
+                    continue;
+                };
+                for (val_name, _) in tenant_key.enum_values().flatten() {
+                    let trimmed = val_name.trim().trim_matches('"');
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    let p = PathBuf::from(trimmed);
+                    if p.is_dir() && !already_known(&p, &libs) {
+                        libs.push(DiscoveredSharePointLib {
+                            folder: p,
+                            email: acc.email.clone(),
+                            web_url: None,
+                            site_id: None,
+                            web_id: None,
+                            list_id: None,
+                            site_title: None,
+                            library_title: None,
+                        });
+                    }
+                }
+            }
+        }
     }
 
     for se in sync_mounts {
@@ -830,8 +858,20 @@ fn build_detected_drive(
     open_office_apps: &[String],
     gpo_policies: &[String],
     sync_roots: &[bd_cloudfiles::takeover::SyncRootRecord],
+    run_audit: bool,
 ) -> DetectedDrive {
-    let audit = bd_cloudfiles::takeover::audit_folder_with_sync_roots(&folder, sync_roots);
+    let audit = if run_audit {
+        bd_cloudfiles::takeover::audit_folder_with_sync_roots(&folder, sync_roots)
+    } else {
+        bd_cloudfiles::takeover::FolderAudit {
+            root: folder.clone(),
+            sync_root: sync_roots
+                .iter()
+                .find(|r| bd_cloudfiles::takeover::same_path_ci(&r.path, &folder))
+                .cloned(),
+            ..bd_cloudfiles::takeover::FolderAudit::default()
+        }
+    };
     let mut warnings = Vec::new();
     if audit.personal_vault_present {
         warnings.push(rust_i18n::t!("wizard.warn_personal_vault").into_owned());
@@ -879,28 +919,48 @@ fn build_detected_drive(
         personal_vault: audit.personal_vault_present,
         office_locks: audit.office_lock_files.len(),
         can_take_over_in_place,
+        audit_pending: !run_audit,
         warnings,
         ..DetectedDrive::default()
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WinDiscoveryScope {
+    StatusOnly,
+    QuickInventory,
+    WithDriveAudit,
+}
+
 pub fn find() -> Option<OneDriveFound> {
-    find_with_scope(OneDriveDiscovery::WithDriveAudit)
+    find_with_scope(WinDiscoveryScope::WithDriveAudit)
+}
+
+pub fn find_quick() -> Option<OneDriveFound> {
+    find_with_scope(WinDiscoveryScope::QuickInventory)
 }
 
 pub fn find_status() -> Option<OneDriveFound> {
-    find_with_scope(OneDriveDiscovery::StatusOnly)
+    find_with_scope(WinDiscoveryScope::StatusOnly)
 }
 
-fn find_with_scope(scope: OneDriveDiscovery) -> Option<OneDriveFound> {
+fn find_with_scope(scope: WinDiscoveryScope) -> Option<OneDriveFound> {
     exe()?;
-    let with_audit = scope == OneDriveDiscovery::WithDriveAudit;
+    let include_drives = matches!(
+        scope,
+        WinDiscoveryScope::QuickInventory | WinDiscoveryScope::WithDriveAudit
+    );
+    let with_audit = scope == WinDiscoveryScope::WithDriveAudit;
     let hkcu = RegKey::predef(HKEY_CURRENT_USER);
     let accounts_raw = onedrive_accounts_raw();
     let sync_mounts = sync_engine_mount_info();
-    let (is_running, open_office_apps) = detect_running_processes(with_audit);
-    let gpo_policies = if with_audit { detect_gpo_policies() } else { Vec::new() };
-    let sync_roots = if with_audit {
+    let (is_running, open_office_apps) = detect_running_processes(include_drives);
+    let gpo_policies = if include_drives {
+        detect_gpo_policies()
+    } else {
+        Vec::new()
+    };
+    let sync_roots = if include_drives {
         bd_cloudfiles::takeover::list_sync_roots().unwrap_or_default()
     } else {
         Vec::new()
@@ -923,7 +983,7 @@ fn find_with_scope(scope: OneDriveDiscovery) -> Option<OneDriveFound> {
             found.folders.push(acc.folder.clone());
         }
         roots.push((acc.email.clone(), acc.folder.clone()));
-        if with_audit {
+        if include_drives {
             let se_url = sync_mounts
                 .iter()
                 .find(|se| same_path(&se.mount_point, &acc.folder))
@@ -949,6 +1009,7 @@ fn find_with_scope(scope: OneDriveDiscovery) -> Option<OneDriveFound> {
                 &open_office_apps,
                 &gpo_policies,
                 &sync_roots,
+                with_audit,
             ));
         }
     }
@@ -956,7 +1017,7 @@ fn find_with_scope(scope: OneDriveDiscovery) -> Option<OneDriveFound> {
         if !found.folders.iter().any(|f| same_path(f, &lib.folder)) {
             found.folders.push(lib.folder.clone());
         }
-        if with_audit {
+        if include_drives {
             let label = lib
                 .folder
                 .file_name()
@@ -974,6 +1035,7 @@ fn find_with_scope(scope: OneDriveDiscovery) -> Option<OneDriveFound> {
                 &open_office_apps,
                 &gpo_policies,
                 &sync_roots,
+                with_audit,
             );
             drive.site_id = lib.site_id;
             drive.web_id = lib.web_id;
