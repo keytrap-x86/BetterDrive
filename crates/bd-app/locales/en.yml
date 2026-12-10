@@ -44,6 +44,7 @@ status:
   folders_restored: "Restored to their previous location: %{folders}."
   takeover_done: "Took over “%{folder}” in place (%{size} kept locally, %{pins} pinned)."
   unsynced_copied: "Copied %{count} unsynced local file(s) from OneDrive into BetterDrive."
+  unsynced_copied_conflicts: "Copied %{count} unsynced local file(s) from OneDrive into BetterDrive (%{conflicts} saved as conflict copy)."
 error:
   account_twice: "%{account} is already added on this computer"
   folder_name_in_use: "remove the folder before changing its name"
@@ -71,6 +72,11 @@ error:
   migration_files_failed_one: "1 file could not be copied during migration (%{files}). Close open apps and try again."
   migration_files_failed_many: "%{count} files could not be copied during migration (%{files}). Close open apps and try again."
   migration_files_more: "%{files}, +%{more} more"
+  unsynced_account_unknown: "Skipped copying unsynced local files because the signed-in account type could not be verified"
+  unsynced_ambiguous_business: "Skipped copying unsynced local files because multiple OneDrive business folders were found and none matched this account unambiguously"
+  unsynced_audit_failed: "Could not check OneDrive for unsynced local files (%{detail})"
+  unsynced_copy_failed_one: "1 unsynced file could not be copied from OneDrive (%{files})"
+  unsynced_copy_failed_many: "%{count} unsynced files could not be copied from OneDrive (%{files})"
 header:
   connected: "Connected"
 account:

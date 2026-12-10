@@ -456,19 +456,30 @@ impl Host for MacHost {
         let _granted = unsafe { (host.request_cloud_storage_access)(prompt.as_ptr(), message.as_ptr()) };
         Ok(self.find_onedrive())
     }
-    fn audit_onedrive_unsynced(&self, account_data_dir: &Path) -> Result<Vec<(PathBuf, Vec<String>)>, String> {
-        let Some(host) = host_vtable() else {
+    fn audit_onedrive_unsynced(
+        &self,
+        account_data_dir: &Path,
+        target_folders: &[PathBuf],
+    ) -> Result<Vec<(PathBuf, Vec<String>)>, String> {
+        if target_folders.is_empty() {
             return Ok(Vec::new());
+        }
+        let Some(host) = host_vtable() else {
+            return Err(t!("error.folder_unavailable").into_owned());
         };
         // SAFETY: `host.onedrive_inventory` returns an owned C string freed by `take`.
         let raw_inv = take(unsafe { (host.onedrive_inventory)() }).unwrap_or_default();
         let inventory = crate::onedrive_mac::parse_inventory_json(&raw_inv);
-        if !inventory.granted || inventory.drives.is_empty() {
-            return Ok(Vec::new());
+        if !inventory.granted {
+            return Err("CloudStorage security-scoped access unavailable".to_owned());
+        }
+        let selected_drives = crate::onedrive_mac::filter_inventory_drives(&inventory, target_folders);
+        if selected_drives.is_empty() {
+            return Err("selected OneDrive folder is not available in CloudStorage".to_owned());
         }
 
         struct AuditCtx<'a> {
-            inventory: &'a crate::onedrive_mac::CloudStorageInventory,
+            drives: &'a [&'a crate::onedrive_mac::ScannedOneDriveFolder],
             data_dir: &'a Path,
             result: Result<Vec<(PathBuf, Vec<String>)>, String>,
         }
@@ -481,7 +492,7 @@ impl Host for MacHost {
                 // SAFETY: `ctx` is a valid, exclusively borrowed `&mut AuditCtx` passed from `audit_onedrive_unsynced`.
                 let audit = unsafe { &mut *(ctx as *mut AuditCtx<'_>) };
                 let mut out = Vec::new();
-                for scanned in &audit.inventory.drives {
+                for scanned in audit.drives {
                     let folder = PathBuf::from(&scanned.path);
                     match crate::onedrive_mac::audit_materialized_files_against_state_db(
                         &folder,
@@ -505,7 +516,7 @@ impl Host for MacHost {
         }
 
         let mut ctx = AuditCtx {
-            inventory: &inventory,
+            drives: &selected_drives,
             data_dir: account_data_dir,
             result: Ok(Vec::new()),
         };
@@ -516,9 +527,13 @@ impl Host for MacHost {
         }
         ctx.result
     }
-    fn copy_onedrive_unsynced(&self, source_root: &Path, rel_paths: &[String]) -> Result<u64, String> {
+    fn copy_onedrive_unsynced(
+        &self,
+        source_root: &Path,
+        rel_paths: &[String],
+    ) -> Result<crate::host::UnsyncedCopyReport, String> {
         if rel_paths.is_empty() {
-            return Ok(0);
+            return Ok(crate::host::UnsyncedCopyReport::default());
         }
         let Some(host) = host_vtable() else {
             return Err(t!("error.folder_unavailable").into_owned());
@@ -528,12 +543,10 @@ impl Host for MacHost {
         let json = serde_json::to_string(rel_paths).map_err(|e| e.to_string())?;
         let json_c = c_string(&json);
         // SAFETY: All three pointers reference live null-terminated `CString` buffers.
-        let copied = unsafe { (host.copy_unsynced_files)(src.as_ptr(), domain.as_ptr(), json_c.as_ptr()) };
-        if copied < 0 {
-            Err(t!("error.folder_unavailable").into_owned())
-        } else {
-            Ok(copied as u64)
-        }
+        // `host.copy_unsynced_files` returns an owned malloc-allocated JSON C string freed by `take`.
+        let raw = take(unsafe { (host.copy_unsynced_files)(src.as_ptr(), domain.as_ptr(), json_c.as_ptr()) })
+            .ok_or_else(|| t!("error.folder_unavailable").into_owned())?;
+        crate::onedrive_mac::parse_copy_report_json(&raw)
     }
     fn take_sync_links(&self) {
         if self.primary {

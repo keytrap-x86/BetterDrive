@@ -1132,15 +1132,221 @@ final class HostServices: NSObject, UNUserNotificationCenterDelegate {
         } ?? -1
     }
 
-    /// Copies confirmed unsynced materialized files from `sourceRoot` (inside the granted
-    /// CloudStorage bookmark) into the BetterDrive File Provider domain `domainID`, without
-    /// modifying or deleting source files. Releases both security-scoped resources on return.
-    func copyUnsyncedFiles(sourceRoot: String, domainID: String, relativePaths: [String]) -> Int64 {
-        precondition(!Thread.isMainThread, "copyUnsyncedFiles must not block the main thread")
-        guard !relativePaths.isEmpty else { return 0 }
-        guard let (_, dstRoot) = rootURLSync(domainID: domainID) else { return -1 }
+    private struct UnsyncedCopyFailurePayload: Encodable {
+        let path: String
+        let reason: String
+    }
 
-        let copied: Int64? = withCloudStorageAccess { _ in
+    private struct UnsyncedCopyReportPayload: Encodable {
+        let copied: UInt64
+        let conflict_copies: UInt64
+        let failed_files: [UnsyncedCopyFailurePayload]
+        let fatal_error: String?
+    }
+
+    private static func encodeCopyReport(_ report: UnsyncedCopyReportPayload) -> String {
+        if let data = try? JSONEncoder().encode(report),
+           let str = String(data: data, encoding: .utf8)
+        {
+            return str
+        }
+        return "{\"copied\":0,\"conflict_copies\":0,\"failed_files\":[],\"fatal_error\":\"Failed to encode copy report\"}"
+    }
+
+    private static func conflictCopyCandidateName(fileName: String, attempt: Int) -> String {
+        let suffix = attempt <= 1 ? " (unsynced copy)" : " (unsynced copy \(attempt))"
+        if let dotIdx = fileName.lastIndex(of: "."), dotIdx > fileName.startIndex {
+            let stem = fileName[..<dotIdx]
+            let ext = fileName[dotIdx...]
+            return "\(stem)\(suffix)\(ext)"
+        }
+        return "\(fileName)\(suffix)"
+    }
+
+    private static func posixErrorMessage(_ code: Int32) -> String {
+        if let cStr = Darwin.strerror(code) {
+            return String(cString: cStr)
+        }
+        return "POSIX error \(code)"
+    }
+
+    /// Streams a single verified materialized file from `srcURL` into `dstURL` using a bounded
+    /// 64 KiB buffer. Never overwrites an existing destination: on `EEXIST`, atomically allocates
+    /// a unique conflict-copy filename (`name (unsynced copy).ext`, `name (unsynced copy 2).ext`, …).
+    /// Returns `true` when written as a conflict copy, or throws on any read/write/open/close error.
+    private static func streamCopySingleFile(from srcURL: URL, to dstURL: URL) throws -> Bool {
+        let srcFD = srcURL.withUnsafeFileSystemRepresentation { ptr -> Int32 in
+            guard let ptr else {
+                Darwin.errno = EINVAL
+                return -1
+            }
+            return Darwin.open(ptr, O_RDONLY | O_NOFOLLOW)
+        }
+        if srcFD < 0 {
+            throw NSError(
+                domain: NSPOSIXErrorDomain,
+                code: Int(Darwin.errno),
+                userInfo: [NSLocalizedDescriptionKey: posixErrorMessage(Darwin.errno)]
+            )
+        }
+        defer { _ = Darwin.close(srcFD) }
+
+        var st = stat()
+        if Darwin.fstat(srcFD, &st) != 0 {
+            let err = Darwin.errno
+            throw NSError(
+                domain: NSPOSIXErrorDomain,
+                code: Int(err),
+                userInfo: [NSLocalizedDescriptionKey: posixErrorMessage(err)]
+            )
+        }
+        if (st.st_flags & sfDataless) != 0 {
+            throw NSError(
+                domain: NSCocoaErrorDomain,
+                code: NSFileReadUnknownError,
+                userInfo: [NSLocalizedDescriptionKey: "File is cloud-only and not locally materialized"]
+            )
+        }
+
+        let parent = dstURL.deletingLastPathComponent()
+        let fileName = dstURL.lastPathComponent
+        var targetURL = dstURL
+        var isConflictCopy = false
+
+        func openExclusive(_ url: URL) -> (fd: Int32, err: Int32) {
+            let fd = url.withUnsafeFileSystemRepresentation { ptr -> Int32 in
+                guard let ptr else {
+                    Darwin.errno = EINVAL
+                    return -1
+                }
+                return Darwin.open(ptr, O_WRONLY | O_CREAT | O_EXCL, mode_t(0o644))
+            }
+            return (fd, fd < 0 ? Darwin.errno : 0)
+        }
+
+        var (dstFD, openErr) = openExclusive(targetURL)
+        if dstFD < 0 && openErr == EEXIST {
+            for attempt in 1...10_000 {
+                let candidate = parent.appendingPathComponent(
+                    conflictCopyCandidateName(fileName: fileName, attempt: attempt),
+                    isDirectory: false
+                )
+                let res = openExclusive(candidate)
+                if res.fd >= 0 {
+                    dstFD = res.fd
+                    targetURL = candidate
+                    isConflictCopy = true
+                    break
+                } else if res.err == EEXIST {
+                    continue
+                } else {
+                    openErr = res.err
+                    break
+                }
+            }
+        }
+
+        if dstFD < 0 {
+            let msg = openErr == EEXIST
+                ? "Could not allocate unique conflict copy filename"
+                : posixErrorMessage(openErr)
+            throw NSError(
+                domain: NSPOSIXErrorDomain,
+                code: Int(openErr),
+                userInfo: [NSLocalizedDescriptionKey: msg]
+            )
+        }
+
+        var dstClosed = false
+        var succeeded = false
+        defer {
+            if !dstClosed {
+                _ = Darwin.close(dstFD)
+            }
+            if !succeeded {
+                _ = targetURL.withUnsafeFileSystemRepresentation { ptr in
+                    ptr.map { Darwin.unlink($0) }
+                }
+            }
+        }
+
+        let bufferSize = 64 * 1024
+        var buffer = [UInt8](repeating: 0, count: bufferSize)
+        while true {
+            let bytesRead = buffer.withUnsafeMutableBytes { rawBuf -> Int in
+                guard let base = rawBuf.baseAddress else { return -1 }
+                return Darwin.read(srcFD, base, bufferSize)
+            }
+            if bytesRead == 0 {
+                break
+            }
+            if bytesRead < 0 {
+                let err = Darwin.errno
+                if err == EINTR { continue }
+                throw NSError(
+                    domain: NSPOSIXErrorDomain,
+                    code: Int(err),
+                    userInfo: [NSLocalizedDescriptionKey: posixErrorMessage(err)]
+                )
+            }
+
+            var offset = 0
+            while offset < bytesRead {
+                let written = buffer.withUnsafeBytes { rawBuf -> Int in
+                    guard let base = rawBuf.baseAddress else { return -1 }
+                    return Darwin.write(dstFD, base.advanced(by: offset), bytesRead - offset)
+                }
+                if written < 0 {
+                    let err = Darwin.errno
+                    if err == EINTR { continue }
+                    throw NSError(
+                        domain: NSPOSIXErrorDomain,
+                        code: Int(err),
+                        userInfo: [NSLocalizedDescriptionKey: posixErrorMessage(err)]
+                    )
+                }
+                offset += written
+            }
+        }
+
+        let closeResult = Darwin.close(dstFD)
+        dstClosed = true
+        if closeResult != 0 {
+            let err = Darwin.errno
+            throw NSError(
+                domain: NSPOSIXErrorDomain,
+                code: Int(err),
+                userInfo: [NSLocalizedDescriptionKey: posixErrorMessage(err)]
+            )
+        }
+        succeeded = true
+        return isConflictCopy
+    }
+
+    /// Copies confirmed unsynced materialized files from `sourceRoot` (inside the granted
+    /// CloudStorage bookmark) into the BetterDrive File Provider domain `domainID`, streaming
+    /// bytes without overwriting existing destination files and without modifying or deleting
+    /// source files. Returns a JSON-encoded `UnsyncedCopyReportPayload`.
+    func copyUnsyncedFiles(sourceRoot: String, domainID: String, relativePaths: [String]) -> String {
+        precondition(!Thread.isMainThread, "copyUnsyncedFiles must not block the main thread")
+        guard !relativePaths.isEmpty else {
+            return Self.encodeCopyReport(UnsyncedCopyReportPayload(
+                copied: 0,
+                conflict_copies: 0,
+                failed_files: [],
+                fatal_error: nil
+            ))
+        }
+        guard let (_, dstRoot) = rootURLSync(domainID: domainID) else {
+            return Self.encodeCopyReport(UnsyncedCopyReportPayload(
+                copied: 0,
+                conflict_copies: 0,
+                failed_files: [],
+                fatal_error: "BetterDrive folder is unavailable"
+            ))
+        }
+
+        let report: UnsyncedCopyReportPayload? = withCloudStorageAccess { _ in
             let dstAccessing = dstRoot.startAccessingSecurityScopedResource()
             defer { if dstAccessing { dstRoot.stopAccessingSecurityScopedResource() } }
 
@@ -1155,43 +1361,77 @@ final class HostServices: NSObject, UNUserNotificationCenterDelegate {
                 .fileSizeKey,
                 .fileAllocatedSizeKey,
             ]
-            var count: Int64 = 0
+            var copied: UInt64 = 0
+            var conflictCopies: UInt64 = 0
+            var failures: [UnsyncedCopyFailurePayload] = []
+
             for rel in relativePaths {
-                let parts = rel.split(separator: "/").map(String.init).filter { !$0.isEmpty && $0 != "." && $0 != ".." }
-                guard !parts.isEmpty else { continue }
+                if rel.hasPrefix("/") {
+                    failures.append(UnsyncedCopyFailurePayload(path: rel, reason: "Invalid relative path"))
+                    continue
+                }
+                let rawParts = rel.split(separator: "/", omittingEmptySubsequences: false).map(String.init)
+                if rawParts.isEmpty || rawParts.contains(where: { $0.isEmpty || $0 == "." || $0 == ".." }) {
+                    failures.append(UnsyncedCopyFailurePayload(path: rel, reason: "Invalid relative path"))
+                    continue
+                }
+
                 var srcURL = srcBase
                 var dstURL = dstRoot
-                for part in parts {
+                for part in rawParts {
                     srcURL.appendPathComponent(part)
                     dstURL.appendPathComponent(part)
                 }
-                guard let values = try? srcURL.resourceValues(forKeys: keys),
-                      values.isRegularFile == true,
-                      values.isSymbolicLink != true
-                else { continue }
+
+                let values: URLResourceValues
+                do {
+                    values = try srcURL.resourceValues(forKeys: keys)
+                } catch {
+                    failures.append(UnsyncedCopyFailurePayload(path: rel, reason: error.localizedDescription))
+                    continue
+                }
+                guard values.isRegularFile == true, values.isSymbolicLink != true else {
+                    failures.append(UnsyncedCopyFailurePayload(path: rel, reason: "Source is not a regular file"))
+                    continue
+                }
                 // Re-verify 100% locally materialized before opening so a placeholder can never hydrate.
                 let info = Self.inspectFileMaterialization(at: srcURL, values: values)
-                guard info.materialized else { continue }
+                guard info.materialized else {
+                    failures.append(UnsyncedCopyFailurePayload(
+                        path: rel,
+                        reason: "File is cloud-only and not locally materialized"
+                    ))
+                    continue
+                }
 
                 let parent = dstURL.deletingLastPathComponent()
                 do {
                     try fm.createDirectory(at: parent, withIntermediateDirectories: true)
-                    if fm.fileExists(atPath: dstURL.path) {
-                        // Never overwrite an existing different file silently; use atomic data write
-                        // to update destination in-place while leaving source untouched.
-                        let data = try Data(contentsOf: srcURL)
-                        try data.write(to: dstURL, options: .atomic)
-                    } else {
-                        try fm.copyItem(at: srcURL, to: dstURL)
+                    let wasConflict = try Self.streamCopySingleFile(from: srcURL, to: dstURL)
+                    copied += 1
+                    if wasConflict {
+                        conflictCopies += 1
                     }
-                    count += 1
                 } catch {
-                    continue
+                    failures.append(UnsyncedCopyFailurePayload(path: rel, reason: error.localizedDescription))
                 }
             }
-            return count
+
+            return UnsyncedCopyReportPayload(
+                copied: copied,
+                conflict_copies: conflictCopies,
+                failed_files: failures,
+                fatal_error: nil
+            )
         }
-        return copied ?? -1
+
+        let finalReport = report ?? UnsyncedCopyReportPayload(
+            copied: 0,
+            conflict_copies: 0,
+            failed_files: [],
+            fatal_error: "CloudStorage security-scoped access unavailable"
+        )
+        return Self.encodeCopyReport(finalReport)
     }
 
     // MARK: Notifications, folders, and on-demand file actions
@@ -1751,19 +1991,22 @@ final class HostServices: NSObject, UNUserNotificationCenterDelegate {
                 return HostServices.shared.withCloudStorageAccessForRust(callback: callback, ctx: ctx)
             },
             copy_unsynced_files: { sourceRoot, domainID, relPathsJson in
-                guard let sourceRoot, let relPathsJson else { return -1 }
+                guard let sourceRoot, let relPathsJson else {
+                    return strdup("{\"copied\":0,\"conflict_copies\":0,\"failed_files\":[],\"fatal_error\":\"Invalid copy arguments\"}")
+                }
                 let root = String(cString: sourceRoot)
                 let json = String(cString: relPathsJson)
                 guard let data = json.data(using: .utf8),
                       let relPaths = try? JSONDecoder().decode([String].self, from: data)
                 else {
-                    return -1
+                    return strdup("{\"copied\":0,\"conflict_copies\":0,\"failed_files\":[],\"fatal_error\":\"Invalid relative path list\"}")
                 }
-                return HostServices.shared.copyUnsyncedFiles(
+                let reportJson = HostServices.shared.copyUnsyncedFiles(
                     sourceRoot: root,
                     domainID: domainIDString(domainID),
                     relativePaths: relPaths
                 )
+                return strdup(reportJson)
             },
             notify: { title, body in
                 guard let title, let body else { return }

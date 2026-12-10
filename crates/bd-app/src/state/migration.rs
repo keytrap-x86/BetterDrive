@@ -7,31 +7,47 @@ use gpui_kit::Context;
 use rust_i18n::t;
 use serde_json::json;
 
-use crate::host::MigrationReport;
+use crate::host::{DetectedDrive, Host, MigrationReport, OneDriveFound, UnsyncedCopyReport};
 
 use super::engine::{call, engine};
 use super::migration_match::{
     apply_selective_sync_exclusions, apply_setup_folder, drive_matches_account, match_takeover_drive,
-    HostTakeoverSnapshot, SetupOutcome,
+    resolve_unsynced_source_drive, HostTakeoverSnapshot, SetupOutcome, UnsyncedMigrationResult,
+    UnsyncedSourceResolution,
 };
 use super::types::{format_profile_folders, group_thousands, human_size, profile_folder_label};
 use super::{now, place_of, Account, AppState, SetupChoices, Status};
 
-/// Whether `finish_setup` should stop OneDrive given the user's choice and any
-/// requested profile-folder migration result.
+/// Whether `finish_setup` should stop OneDrive given the user's choice, any
+/// requested profile-folder migration result, and any macOS unsynced-file
+/// migration result.
 ///
 /// Stopping OneDrive is skipped when migration was requested and either failed,
-/// skipped any folder, failed to copy any file, or migrated zero folders so the
-/// user's unmigrated profile folders do not silently stop syncing.
-pub(super) fn should_stop_onedrive(stop_onedrive: bool, migration: Option<&Result<MigrationReport, String>>) -> bool {
+/// skipped any folder, failed to copy any file, migrated zero folders, or
+/// encountered an ambiguous-tenant skip / audit error / copy failure so the
+/// user's unmigrated local edits do not silently stop syncing.
+pub(super) fn should_stop_onedrive(
+    stop_onedrive: bool,
+    migration: Option<&Result<MigrationReport, String>>,
+    unsynced: Option<&UnsyncedMigrationResult>,
+) -> bool {
     if !stop_onedrive {
         return false;
     }
-    match migration {
+    let profile_ok = match migration {
         None => true,
         Some(Ok(report)) => !report.migrated.is_empty() && report.skipped.is_empty() && report.failed_files.is_empty(),
         Some(Err(_)) => false,
-    }
+    };
+    let unsynced_ok = match unsynced {
+        None | Some(UnsyncedMigrationResult::Completed { .. }) => true,
+        Some(
+            UnsyncedMigrationResult::SkippedAmbiguous(_)
+            | UnsyncedMigrationResult::AuditFailed(_)
+            | UnsyncedMigrationResult::CopyFailed(_),
+        ) => false,
+    };
+    profile_ok && unsynced_ok
 }
 
 /// Formats a concise user-facing error notice when a Windows profile folder
@@ -89,10 +105,43 @@ pub(super) struct MigrationOutcome {
     pub(super) error: Option<String>,
 }
 
-/// Converts a profile-folder migration result and any OneDrive stop error into
-/// a localized status line (when folders moved) and an optional combined error notice.
+/// Formats per-file copy failures and any fatal error from an [`UnsyncedCopyReport`].
+fn unsynced_copy_errors(report: &UnsyncedCopyReport) -> Vec<String> {
+    let mut errors = Vec::new();
+    if let Some(fatal) = report.fatal_error.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        errors.push(fatal.to_owned());
+    }
+    if !report.failed_files.is_empty() {
+        let total = report.failed_files.len();
+        let files = report
+            .failed_files
+            .iter()
+            .map(|f| {
+                let reason = f.reason.trim();
+                if reason.is_empty() {
+                    f.path.clone()
+                } else {
+                    format!("{} ({reason})", f.path)
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        let msg = if total == 1 {
+            t!("error.unsynced_copy_failed_one", files = files).into_owned()
+        } else {
+            t!("error.unsynced_copy_failed_many", count = total, files = files).into_owned()
+        };
+        errors.push(msg);
+    }
+    errors
+}
+
+/// Converts a profile-folder migration result, any macOS unsynced-file migration
+/// result, and any OneDrive stop error into a localized status line (when folders
+/// moved) and an optional combined error notice.
 pub(super) fn format_migration_outcome(
     migration: Option<&Result<MigrationReport, String>>,
+    unsynced: Option<&UnsyncedMigrationResult>,
     onedrive_err: Option<&str>,
     onedrive_kept_running: bool,
 ) -> MigrationOutcome {
@@ -130,6 +179,17 @@ pub(super) fn format_migration_outcome(
         }
     }
 
+    match unsynced {
+        None | Some(UnsyncedMigrationResult::Completed { .. }) => {}
+        Some(UnsyncedMigrationResult::SkippedAmbiguous(reason)) => errors.push(reason.clone()),
+        Some(UnsyncedMigrationResult::AuditFailed(err)) => {
+            errors.push(t!("error.unsynced_audit_failed", detail = err).into_owned());
+        }
+        Some(UnsyncedMigrationResult::CopyFailed(report)) => {
+            errors.extend(unsynced_copy_errors(report));
+        }
+    }
+
     if onedrive_kept_running {
         errors.push(t!("error.onedrive_kept_running").into_owned());
     }
@@ -139,6 +199,83 @@ pub(super) fn format_migration_outcome(
 
     let error = (!errors.is_empty()).then(|| errors.join(" · "));
     MigrationOutcome { status, error }
+}
+
+/// Runs the fail-closed macOS unsynced-file audit and optional copy against at most
+/// one resolved source folder for the active account.
+pub(super) fn run_unsynced_migration(
+    host: &dyn Host,
+    found: Option<&OneDriveFound>,
+    explicit_selected: Option<&DetectedDrive>,
+    account: Option<&Account>,
+    copy_unsynced_files: bool,
+    is_library: bool,
+) -> (Vec<(std::path::PathBuf, u64)>, Option<UnsyncedMigrationResult>) {
+    let Some(found) = found else {
+        return (Vec::new(), None);
+    };
+    let target_drive = match resolve_unsynced_source_drive(&found.drives, explicit_selected, account, is_library) {
+        UnsyncedSourceResolution::None => return (Vec::new(), None),
+        UnsyncedSourceResolution::Ambiguous(reason) => {
+            let result = copy_unsynced_files.then_some(UnsyncedMigrationResult::SkippedAmbiguous(reason));
+            return (Vec::new(), result);
+        }
+        UnsyncedSourceResolution::Matched(drive) => drive,
+    };
+
+    let account_data_dir = match host.data_dir() {
+        Ok(dir) => dir,
+        Err(err) => {
+            let result = copy_unsynced_files.then_some(UnsyncedMigrationResult::AuditFailed(err));
+            return (Vec::new(), result);
+        }
+    };
+
+    let target_folders = [target_drive.folder.clone()];
+    let audit_results = match host.audit_onedrive_unsynced(&account_data_dir, &target_folders) {
+        Ok(results) => results,
+        Err(err) => {
+            return (Vec::new(), Some(UnsyncedMigrationResult::AuditFailed(err)));
+        }
+    };
+
+    let mut audited_counts = Vec::new();
+    let mut unsynced_paths = Vec::new();
+    for (folder, paths) in audit_results {
+        if folder != target_drive.folder {
+            continue;
+        }
+        audited_counts.push((folder, paths.len() as u64));
+        unsynced_paths = paths;
+    }
+
+    if !copy_unsynced_files || unsynced_paths.is_empty() {
+        return (
+            audited_counts,
+            Some(UnsyncedMigrationResult::Completed {
+                copied: 0,
+                conflict_copies: 0,
+            }),
+        );
+    }
+
+    match host.copy_onedrive_unsynced(&target_drive.folder, &unsynced_paths) {
+        Ok(report) if !report.has_errors() => (
+            audited_counts,
+            Some(UnsyncedMigrationResult::Completed {
+                copied: report.copied,
+                conflict_copies: report.conflict_copies,
+            }),
+        ),
+        Ok(report) => (audited_counts, Some(UnsyncedMigrationResult::CopyFailed(report))),
+        Err(err) => (
+            audited_counts,
+            Some(UnsyncedMigrationResult::CopyFailed(UnsyncedCopyReport {
+                fatal_error: Some(err),
+                ..UnsyncedCopyReport::default()
+            })),
+        ),
+    }
 }
 
 impl AppState {
@@ -229,6 +366,11 @@ impl AppState {
             choices.copy_unsynced_files = false;
         }
         let selected_drive = self.selected_migration_drive();
+        let explicit_selected_drive = self
+            .migration
+            .setup
+            .selected_drive
+            .and_then(|idx| self.migration.onedrive.as_ref()?.drives.get(idx).cloned());
         let takeover_drive = if choices.folder && choices.take_over_in_place {
             self.matching_takeover_drive()
         } else {
@@ -262,13 +404,12 @@ impl AppState {
             && !self.auth.library
             && self.migration.supports_profile_migration
             && found.as_ref().is_some_and(|f| !f.redirected.is_empty());
-        let account_email = self
-            .auth
-            .account
+        let initial_account = self.auth.account.clone();
+        let account_email = initial_account
             .as_ref()
             .map(|a| a.email.to_string())
             .filter(|e| !e.is_empty());
-        let account_personal = self.auth.account.as_ref().map(|a| a.personal);
+        let account_personal = initial_account.as_ref().map(|a| a.personal);
         let is_library = self.auth.library;
         let audit_and_copy_unsynced = takeover_drive.is_none()
             && choices.folder
@@ -433,41 +574,37 @@ impl AppState {
                     Err(error) => return Err(error),
                 };
                 // On parallel-domain hosts (macOS), audit 100% materialized OneDrive files
-                // by QuickXorHash against state.db and copy confirmed unsynced files into
-                // the mounted BetterDrive domain without altering source files.
-                let mut audited_counts: Vec<(std::path::PathBuf, u64)> = Vec::new();
-                if audit_and_copy_unsynced {
-                    if let Ok(account_data_dir) = host.data_dir() {
-                        if let Ok(audit_results) = host.audit_onedrive_unsynced(&account_data_dir) {
-                            let mut total_copied = 0u64;
-                            for (drive_folder, unsynced_paths) in audit_results {
-                                audited_counts.push((drive_folder.clone(), unsynced_paths.len() as u64));
-                                if !choices.copy_unsynced_files || unsynced_paths.is_empty() || is_library {
-                                    continue;
-                                }
-                                let matches_account = found
-                                    .as_ref()
-                                    .and_then(|f| f.drives.iter().find(|d| d.folder == drive_folder))
-                                    .is_some_and(|d| {
-                                        if d.kind == Some(crate::host::DetectedDriveKind::SharePointLibrary) {
-                                            return false;
-                                        }
-                                        match effective_personal {
-                                            Some(true) => d.kind == Some(crate::host::DetectedDriveKind::Personal),
-                                            Some(false) => d.kind == Some(crate::host::DetectedDriveKind::Business),
-                                            None => true,
-                                        }
-                                    });
-                                if matches_account {
-                                    if let Ok(copied) = host.copy_onedrive_unsynced(&drive_folder, &unsynced_paths) {
-                                        total_copied += copied;
-                                    }
-                                }
-                            }
-                            if total_copied > 0 && takeover_notice.is_none() {
-                                takeover_notice = Some(t!("status.unsynced_copied", count = total_copied).into_owned());
-                            }
-                        }
+                // by QuickXorHash against state.db for at most one resolved source folder
+                // and copy confirmed unsynced files into BetterDrive without altering sources.
+                let effective_account = loaded_account.as_ref().or(initial_account.as_ref());
+                let (audited_counts, unsynced_result) = if audit_and_copy_unsynced {
+                    run_unsynced_migration(
+                        host.as_ref(),
+                        found.as_ref(),
+                        explicit_selected_drive.as_ref(),
+                        effective_account,
+                        choices.copy_unsynced_files,
+                        is_library,
+                    )
+                } else {
+                    (Vec::new(), None)
+                };
+                if let Some(UnsyncedMigrationResult::Completed {
+                    copied,
+                    conflict_copies,
+                }) = &unsynced_result
+                {
+                    if *copied > 0 && takeover_notice.is_none() {
+                        takeover_notice = Some(if *conflict_copies > 0 {
+                            t!(
+                                "status.unsynced_copied_conflicts",
+                                count = *copied,
+                                conflicts = *conflict_copies
+                            )
+                            .into_owned()
+                        } else {
+                            t!("status.unsynced_copied", count = *copied).into_owned()
+                        });
                     }
                 }
                 // Migrate Windows profile folders AFTER the BetterDrive folder is ready
@@ -484,8 +621,9 @@ impl AppState {
                 };
                 // Stopping the official OneDrive app is best-effort: never abort initial
                 // sync or folder registration if the OS prevents terminating it, and never
-                // stop OneDrive if a requested profile-folder migration did not complete.
-                let stop_allowed = should_stop_onedrive(stop_onedrive, migrate_result.as_ref());
+                // stop OneDrive if a requested profile-folder or unsynced-file migration did not complete.
+                let stop_allowed =
+                    should_stop_onedrive(stop_onedrive, migrate_result.as_ref(), unsynced_result.as_ref());
                 let onedrive_kept_running = stop_onedrive && !stop_allowed;
                 let onedrive_err = if stop_allowed { host.stop_onedrive().err() } else { None };
                 let saved = call(bridge.as_ref(), "prefs", json!({}))?;
@@ -508,6 +646,7 @@ impl AppState {
                     migrated_folders,
                     takeover_notice,
                     migrate_result,
+                    unsynced_result,
                     onedrive_err,
                     onedrive_kept_running,
                     synced_items,
@@ -537,6 +676,7 @@ impl AppState {
                 migrated_folders,
                 takeover_notice,
                 migrate_result,
+                unsynced_result,
                 onedrive_err,
                 onedrive_kept_running,
                 synced_items,
@@ -554,8 +694,12 @@ impl AppState {
                 if !self.auth.secondary {
                     self.host.take_sync_links();
                 }
-                let outcome =
-                    format_migration_outcome(migrate_result.as_ref(), onedrive_err.as_deref(), onedrive_kept_running);
+                let outcome = format_migration_outcome(
+                    migrate_result.as_ref(),
+                    unsynced_result.as_ref(),
+                    onedrive_err.as_deref(),
+                    onedrive_kept_running,
+                );
                 if let Some(err) = outcome.error {
                     self.sync.notice = Some(Status::error(err));
                 } else if let Some(msg) = takeover_notice {

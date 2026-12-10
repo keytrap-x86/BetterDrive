@@ -44,6 +44,7 @@ status:
   folders_restored: "Dossiers rétablis dans leur emplacement précédent : %{folders}."
   takeover_done: "« %{folder} » repris sur place (%{size} conservés localement, %{pins} épinglés)."
   unsynced_copied: "%{count} fichier(s) local(aux) non synchronisé(s) copié(s) depuis OneDrive vers BetterDrive."
+  unsynced_copied_conflicts: "%{count} fichier(s) local(aux) non synchronisé(s) copié(s) depuis OneDrive vers BetterDrive (%{conflicts} enregistré(s) en copie de conflit)."
 error:
   account_twice: "%{account} est déjà ajouté sur cet ordinateur"
   folder_name_in_use: "retirez le dossier avant de changer son nom"
@@ -71,6 +72,11 @@ error:
   migration_files_failed_one: "1 fichier n’a pas pu être copié pendant la migration (%{files}). Fermez les applications ouvertes puis réessayez."
   migration_files_failed_many: "%{count} fichiers n’ont pas pu être copiés pendant la migration (%{files}). Fermez les applications ouvertes puis réessayez."
   migration_files_more: "%{files}, +%{more} autres"
+  unsynced_account_unknown: "Copie des fichiers locaux non synchronisés ignorée car le type de compte connecté n’a pas pu être vérifié"
+  unsynced_ambiguous_business: "Copie des fichiers locaux non synchronisés ignorée car plusieurs dossiers OneDrive professionnels ont été détectés sans correspondance unique"
+  unsynced_audit_failed: "Impossible de vérifier les fichiers locaux non synchronisés dans OneDrive (%{detail})"
+  unsynced_copy_failed_one: "1 fichier non synchronisé n’a pas pu être copié depuis OneDrive (%{files})"
+  unsynced_copy_failed_many: "%{count} fichiers non synchronisés n’ont pas pu être copiés depuis OneDrive (%{files})"
 header:
   connected: "Connecté"
 account:

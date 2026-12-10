@@ -115,6 +115,33 @@ pub struct MigrationReport {
     pub failed_files: Vec<(PathBuf, String)>,
 }
 
+/// Per-file failure reported while copying unsynced local OneDrive files.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+pub struct UnsyncedCopyFailure {
+    pub path: String,
+    pub reason: String,
+}
+
+/// Structured report returned after copying unsynced local files from OneDrive into BetterDrive.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+pub struct UnsyncedCopyReport {
+    #[serde(default)]
+    pub copied: u64,
+    #[serde(default)]
+    pub conflict_copies: u64,
+    #[serde(default)]
+    pub failed_files: Vec<UnsyncedCopyFailure>,
+    #[serde(default)]
+    pub fatal_error: Option<String>,
+}
+
+impl UnsyncedCopyReport {
+    /// Returns `true` when any fatal error or per-file copy failure occurred.
+    pub fn has_errors(&self) -> bool {
+        self.fatal_error.as_deref().is_some_and(|e| !e.is_empty()) || !self.failed_files.is_empty()
+    }
+}
+
 /// Kind of synced drive discovered in an existing OneDrive installation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DetectedDriveKind {
@@ -129,6 +156,8 @@ pub enum DetectedDriveKind {
 pub struct DetectedDrive {
     pub kind: Option<DetectedDriveKind>,
     pub label: String,
+    /// Organization/tenant suffix parsed from macOS `OneDrive-<Org>` or `OneDrive-SharedLibraries-<Org>` folders.
+    pub organization: Option<String>,
     pub email: Option<String>,
     pub tenant_id: Option<String>,
     pub cid: Option<String>,
@@ -449,18 +478,23 @@ pub trait Host: Send + Sync + 'static {
     fn request_onedrive_folder_access(&self) -> Result<Option<OneDriveFound>, String> {
         Ok(self.find_onedrive())
     }
-    /// Audits 100% locally materialized files inside granted OneDrive folders against `state.db`
-    /// using `QuickXorHash`, returning `(drive_folder, unsynced_relative_paths)` pairs.
+    /// Audits 100% locally materialized files inside the explicitly specified `target_folders`
+    /// against `state.db` using `QuickXorHash`, returning `(drive_folder, unsynced_relative_paths)` pairs.
     fn audit_onedrive_unsynced(
         &self,
         _account_data_dir: &std::path::Path,
+        _target_folders: &[PathBuf],
     ) -> Result<Vec<(PathBuf, Vec<String>)>, String> {
         Ok(Vec::new())
     }
     /// Copies confirmed unsynced files from `source_root` into this account's BetterDrive folder
     /// without altering or deleting source files.
-    fn copy_onedrive_unsynced(&self, _source_root: &std::path::Path, _rel_paths: &[String]) -> Result<u64, String> {
-        Ok(0)
+    fn copy_onedrive_unsynced(
+        &self,
+        _source_root: &std::path::Path,
+        _rel_paths: &[String],
+    ) -> Result<UnsyncedCopyReport, String> {
+        Ok(UnsyncedCopyReport::default())
     }
     /// Makes BetterDrive the app that the "Sync" button of a SharePoint
     /// library opens, where the system lets an app say so itself.

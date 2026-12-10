@@ -429,7 +429,7 @@ fn migration_outcome_formats_full_migration_with_and_without_copied_files() {
     });
     let expected_names = format_profile_folders(&["Desktop".into(), "Documents".into()]);
     assert_eq!(
-        format_migration_outcome(Some(&no_copies), None, false),
+        format_migration_outcome(Some(&no_copies), None, None, false),
         MigrationOutcome {
             status: Some(t!("status.folders_migrated", folders = expected_names.clone()).into_owned()),
             error: None,
@@ -443,7 +443,7 @@ fn migration_outcome_formats_full_migration_with_and_without_copied_files() {
         failed_files: Vec::new(),
     });
     assert_eq!(
-        format_migration_outcome(Some(&with_copies), None, false),
+        format_migration_outcome(Some(&with_copies), None, None, false),
         MigrationOutcome {
             status: Some(
                 t!(
@@ -474,7 +474,7 @@ fn migration_outcome_surfaces_all_skipped_reasons_and_kept_running_warning() {
         ],
         failed_files: Vec::new(),
     });
-    let outcome = format_migration_outcome(Some(&partial), None, true);
+    let outcome = format_migration_outcome(Some(&partial), None, None, true);
     let expected_names = format_profile_folders(&["Desktop".into()]);
     assert_eq!(
         outcome.status,
@@ -504,14 +504,14 @@ fn migration_outcome_warns_on_zero_folder_unmatched_report() {
 
     let empty = Ok(MigrationReport::default());
 
-    let settings_outcome = format_migration_outcome(Some(&empty), None, false);
+    let settings_outcome = format_migration_outcome(Some(&empty), None, None, false);
     assert_eq!(settings_outcome.status, None);
     assert_eq!(
         settings_outcome.error,
         Some(t!("error.migration_no_folders").into_owned())
     );
 
-    let setup_outcome = format_migration_outcome(Some(&empty), None, true);
+    let setup_outcome = format_migration_outcome(Some(&empty), None, None, true);
     assert_eq!(setup_outcome.status, None);
     assert_eq!(
         setup_outcome.error,
@@ -545,13 +545,13 @@ fn should_stop_onedrive_gates_on_complete_migration() {
     let empty = Ok(MigrationReport::default());
     let failed: Result<MigrationReport, String> = Err("folder unavailable".into());
 
-    assert!(!should_stop_onedrive(false, None));
-    assert!(!should_stop_onedrive(false, Some(&full)));
-    assert!(should_stop_onedrive(true, None));
-    assert!(should_stop_onedrive(true, Some(&full)));
-    assert!(!should_stop_onedrive(true, Some(&partial)));
-    assert!(!should_stop_onedrive(true, Some(&empty)));
-    assert!(!should_stop_onedrive(true, Some(&failed)));
+    assert!(!should_stop_onedrive(false, None, None));
+    assert!(!should_stop_onedrive(false, Some(&full), None));
+    assert!(should_stop_onedrive(true, None, None));
+    assert!(should_stop_onedrive(true, Some(&full), None));
+    assert!(!should_stop_onedrive(true, Some(&partial), None));
+    assert!(!should_stop_onedrive(true, Some(&empty), None));
+    assert!(!should_stop_onedrive(true, Some(&failed), None));
 }
 
 #[test]
@@ -562,7 +562,7 @@ fn migration_outcome_combines_migration_and_onedrive_errors() {
     use rust_i18n::t;
 
     let failed: Result<MigrationReport, String> = Err("migration failed".into());
-    let combined = format_migration_outcome(Some(&failed), Some("OneDrive is still running"), false);
+    let combined = format_migration_outcome(Some(&failed), None, Some("OneDrive is still running"), false);
     assert_eq!(combined.status, None);
     assert_eq!(
         combined.error,
@@ -575,7 +575,7 @@ fn migration_outcome_combines_migration_and_onedrive_errors() {
         skipped: Vec::new(),
         failed_files: Vec::new(),
     });
-    let full_with_od_err = format_migration_outcome(Some(&full), Some("OneDrive is still running"), false);
+    let full_with_od_err = format_migration_outcome(Some(&full), None, Some("OneDrive is still running"), false);
     assert_eq!(
         full_with_od_err.status,
         Some(
@@ -588,7 +588,7 @@ fn migration_outcome_combines_migration_and_onedrive_errors() {
     );
     assert_eq!(full_with_od_err.error, Some("OneDrive is still running".to_owned()));
 
-    let no_migration_od_err = format_migration_outcome(None, Some("OneDrive is still running"), false);
+    let no_migration_od_err = format_migration_outcome(None, None, Some("OneDrive is still running"), false);
     assert_eq!(no_migration_od_err.status, None);
     assert_eq!(no_migration_od_err.error, Some("OneDrive is still running".to_owned()));
 }

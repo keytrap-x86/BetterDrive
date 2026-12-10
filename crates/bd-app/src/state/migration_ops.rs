@@ -211,7 +211,7 @@ impl AppState {
                 this.migration.onedrive = onedrive;
                 this.migration.onedrive_stopped = stopped;
                 this.migration.migrated_folders = migrated;
-                let outcome = format_migration_outcome(Some(&Ok(report)), None, false);
+                let outcome = format_migration_outcome(Some(&Ok(report)), None, None, false);
                 if let Some(err) = outcome.error {
                     this.sync.notice = Some(Status::error(err));
                 }
