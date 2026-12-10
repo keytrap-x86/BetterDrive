@@ -2,6 +2,7 @@
 //! directly; system services go through [`Host`].
 
 mod accounts;
+pub(crate) mod diagnostics;
 #[cfg(windows)]
 mod explorer_win;
 mod host;

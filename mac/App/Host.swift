@@ -90,6 +90,10 @@ final class HostServices: NSObject, UNUserNotificationCenterDelegate {
 
     override init() {
         super.init()
+        if let dir = try? Engine.dataDirectory() {
+            let role = CommandLine.arguments.contains("--ui-window") ? "mac-ui" : "mac-host"
+            BDLog.initialize(sharedDataDir: dir.path, processRole: role)
+        }
         refreshDomainState()
     }
 
@@ -273,6 +277,9 @@ final class HostServices: NSObject, UNUserNotificationCenterDelegate {
     /// Adds or removes a domain's Finder folder and waits for macOS to answer. Never call from the main thread.
     func setFolder(domainID: String, displayName: String, enabled: Bool) -> String? {
         precondition(!Thread.isMainThread, "setFolder must not block the main thread")
+        let started = CFAbsoluteTimeGetCurrent()
+        let opId = BDLog.nextOpId("domain")
+        BDLog.info(target: "mac.host", domainId: domainID, opId: opId, "setFolder requested", fields: ["enabled": enabled])
         lock.lock()
         var entry = domains[domainID] ?? DomainEntry()
         entry.generation &+= 1
@@ -351,12 +358,16 @@ final class HostServices: NSObject, UNUserNotificationCenterDelegate {
             if let dom = activeDomain {
                 refreshFolderPath(domainID: domainID, domain: dom)
             }
+            BDLog.info(target: "mac.host", domainId: domainID, opId: opId, "setFolder complete", fields: ["enabled": enabled, "duration_ms": Int((CFAbsoluteTimeGetCurrent() - started) * 1000)])
+        } else {
+            BDLog.warn(target: "mac.host", domainId: domainID, opId: opId, "setFolder failed", fields: ["enabled": enabled, "duration_ms": Int((CFAbsoluteTimeGetCurrent() - started) * 1000), "err": failureMessage ?? ""])
         }
         return failureMessage
     }
 
     /// Tells Finder that something changed (no effect while the folder is not enabled).
     func signal(domainID: String) {
+        BDLog.debug(target: "mac.host", domainId: domainID, "signaling FileProvider workingSet")
         let dom = resolvedDomain(for: domainID)
         NSFileProviderManager(for: dom)?.signalEnumerator(for: .workingSet) { _ in }
     }
@@ -716,6 +727,7 @@ final class HostServices: NSObject, UNUserNotificationCenterDelegate {
     }
 
     @objc func checkUpdates() {
+        BDLog.info(target: "mac.host", "checkUpdates triggered", fields: ["is_ui_child": isUIChild])
         if isUIChild {
             emitIPC(["op": "check_updates"])
             return
@@ -1980,6 +1992,11 @@ final class HostServices: NSObject, UNUserNotificationCenterDelegate {
                 let host = HostServices.shared
                 switch String(cString: key) {
                 case "client_id": return strdup(host.clientID)
+                case "client_id_managed": return strdup(host.managedClientID)
+                case "tenant_id": return strdup(host.tenantID)
+                case "cloud": return strdup(host.cloud)
+                case "authority_url": return strdup(host.authorityURL)
+                case "graph_base_url": return strdup(host.graphBaseURL)
                 case "version": return strdup(host.version)
                 case "updates": return strdup(host.updatesAvailable ? "1" : "0")
                 default: return nil

@@ -219,6 +219,7 @@ impl AppState {
                 update_asked: false,
                 update_note: None,
                 manual_updates: false,
+                unseen_crash: None,
             },
             migration: MigrationState {
                 onedrive_refresh: OneDriveRefreshGate::default(),

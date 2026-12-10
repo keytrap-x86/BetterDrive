@@ -162,6 +162,8 @@ pub struct UpdateState {
     /// What the update check is doing or found, shown next to the version.
     pub update_note: Option<Status>,
     pub manual_updates: bool,
+    /// Unacknowledged crash report filename in `logs/` detected on startup.
+    pub unseen_crash: Option<SharedString>,
 }
 
 /// OneDrive detection, in-place takeover, profile folder migration, and setup choices.
@@ -212,7 +214,7 @@ impl AppState {
     pub(crate) fn new(host: Arc<dyn Host>, shared: SharedGlobalSnapshot, cx: &mut Context<Self>) -> Self {
         let data_dir = host.data_dir();
         let secondary = !host.is_primary();
-        let settings = data_dir
+        let mut settings = data_dir
             .as_deref()
             .map(if secondary {
                 Settings::load_for_account
@@ -223,8 +225,31 @@ impl AppState {
             .with_overrides();
         if !secondary {
             i18n::apply(settings.language);
+            if std::env::var_os("BETTERDRIVE_LOG").is_none() {
+                let now_unix = chrono::Utc::now().timestamp();
+                let effective = settings.effective_log_level(now_unix);
+                if effective != settings.log_level {
+                    settings.log_level = effective;
+                    settings.trace_expires_at = None;
+                    settings.save();
+                } else if effective != crate::settings::LogLevel::Info {
+                    let _ = bd_log::reload_filter(effective.filter_spec());
+                }
+            }
         }
         let shared_dir = data_dir.as_deref().ok().map(bd_ffi::profiles::shared_dir);
+        let unseen_crash = (!secondary)
+            .then(|| {
+                let logs_dir = bd_log::logs_dir().or_else(|| shared_dir.as_ref().map(|d| d.join("logs")))?;
+                let latest = bd_log::latest_crash_report(&logs_dir)?;
+                let file_name = latest.file_name().and_then(|n| n.to_str())?.to_owned();
+                if settings.last_seen_crash.as_deref() == Some(file_name.as_str()) {
+                    None
+                } else {
+                    Some(SharedString::from(file_name))
+                }
+            })
+            .flatten();
         let (bridge, data_path, open_error): (Option<Arc<dyn EngineClient>>, String, Option<String>) = match data_dir {
             Ok(dir) => match Bridge::open_with_policy(&dir, host.policy()) {
                 Ok(bridge) => (Some(Arc::new(Arc::new(bridge))), dir.display().to_string(), None),
@@ -301,6 +326,7 @@ impl AppState {
                 update_asked: false,
                 update_note: None,
                 manual_updates: host.manual_updates(),
+                unseen_crash,
             },
             migration: MigrationState {
                 onedrive: None,
@@ -388,6 +414,123 @@ impl AppState {
         if let Ok(dir) = self.host.data_dir() {
             cx.open_with_system(&dir);
         }
+    }
+
+    pub fn open_logs_folder(&self, cx: &mut Context<Self>) {
+        let dir = bd_log::logs_dir()
+            .or_else(|| self.auth.shared_dir.as_ref().map(|d| d.join("logs")))
+            .or_else(|| self.host.data_dir().ok().map(|d| d.join("logs")));
+        if let Some(dir) = dir {
+            let _ = bd_model::private_fs::create_private_dir_all(&dir);
+            cx.open_with_system(&dir);
+        }
+    }
+
+    pub fn set_log_level(&mut self, level: crate::settings::LogLevel, cx: &mut Context<Self>) {
+        self.settings.log_level = level;
+        self.settings.trace_expires_at =
+            (level == crate::settings::LogLevel::Trace).then(|| chrono::Utc::now().timestamp() + 3600);
+        self.settings.save();
+        if std::env::var_os("BETTERDRIVE_LOG").is_none() {
+            let _ = bd_log::reload_filter(level.filter_spec());
+        }
+        cx.notify();
+    }
+
+    pub fn set_diagnostics_redact(&mut self, redact: bool, cx: &mut Context<Self>) {
+        self.settings.diagnostics_redact = redact;
+        self.settings.save();
+        cx.notify();
+    }
+
+    pub fn dismiss_crash_banner(&mut self, cx: &mut Context<Self>) {
+        if let Some(name) = self.updates.unseen_crash.take() {
+            self.settings.last_seen_crash = Some(name.to_string());
+            self.settings.save();
+            cx.notify();
+        }
+    }
+
+    pub fn debug_snapshot(&self) -> crate::diagnostics::DebugAccountSnapshot {
+        let account_kind = if self.auth.library {
+            "sharepoint-library"
+        } else if let Some(a) = &self.auth.account {
+            if a.personal {
+                "personal"
+            } else {
+                "work"
+            }
+        } else {
+            "unknown"
+        }
+        .to_owned();
+        let (email, display_name) = self
+            .auth
+            .account
+            .as_ref()
+            .map(|a| (a.email.to_string(), a.name.to_string()))
+            .unwrap_or_default();
+        crate::diagnostics::DebugAccountSnapshot {
+            data_dir: self.auth.data_path.to_string(),
+            account_kind,
+            email,
+            display_name,
+            signed_in: self.auth.signed_in,
+            folder_enabled: self.sync.folder_enabled,
+            paused: self.transfers.prefs.paused,
+            exclusions: self.transfers.prefs.exclude.len(),
+            download_limit_kbps: self.transfers.prefs.download_limit_kbps,
+            upload_limit_kbps: self.transfers.prefs.upload_limit_kbps,
+            refusals: self.sync.refusals.len(),
+            last_sync: self.sync.last_sync.as_ref().map(|s| s.to_string()),
+            last_error: self.status.failed.then(|| self.status.text.to_string()),
+        }
+    }
+
+    pub fn export_debug_bundle(
+        &mut self,
+        accounts: Vec<crate::diagnostics::DebugAccountSnapshot>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(shared_dir) = self
+            .auth
+            .shared_dir
+            .clone()
+            .or_else(|| self.host.data_dir().ok().map(|d| bd_ffi::profiles::shared_dir(&d)))
+        else {
+            return;
+        };
+        let logs_dir = bd_log::logs_dir().unwrap_or_else(|| shared_dir.join("logs"));
+        let req = crate::diagnostics::DebugBundleRequest {
+            shared_dir,
+            logs_dir,
+            version: self.updates.version.to_string(),
+            redact_pii: self.settings.diagnostics_redact,
+            accounts,
+            output_dir: None,
+        };
+        self.tell(Status::info(t!("about.exporting_bundle")), cx);
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let result = cx
+                .background_spawn(async move { crate::diagnostics::export_debug_bundle(req) })
+                .await;
+            let _ = this.update(cx, |this, cx| match result {
+                Ok(zip_path) => {
+                    let file_name = zip_path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("betterdrive-debug.zip");
+                    if let Some(parent) = zip_path.parent() {
+                        cx.open_with_system(parent);
+                    }
+                    this.tell(Status::info(t!("about.bundle_exported", file = file_name)), cx);
+                }
+                Err(err) => {
+                    this.tell(Status::error(t!("about.bundle_failed", error = err)), cx);
+                }
+            });
+        })
+        .detach();
     }
 
     pub fn copy_data_path(&mut self, cx: &mut Context<Self>) {

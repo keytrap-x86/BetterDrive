@@ -19,6 +19,8 @@ use tracing_subscriber::util::SubscriberInitExt as _;
 use crate::layer::BdLogLayer;
 use crate::writer::{RotationLimits, WriterHandle};
 
+pub use crate::crash::{latest_crash_report, list_crash_reports};
+
 /// Configuration passed once at process startup to [`init`].
 #[derive(Clone, Debug)]
 pub struct LogConfig {

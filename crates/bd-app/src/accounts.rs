@@ -743,6 +743,13 @@ impl Accounts {
         .detach();
     }
 
+    pub fn debug_account_snapshots(&self, cx: &gpui_kit::App) -> Vec<crate::diagnostics::DebugAccountSnapshot> {
+        self.list
+            .iter()
+            .map(|entity| entity.read(cx).debug_snapshot())
+            .collect()
+    }
+
     /// Process-level telemetry heartbeat running every 60 seconds even when the window is closed.
     fn spawn_telemetry_heartbeat(cx: &mut Context<Self>) {
         cx.spawn(
@@ -755,11 +762,25 @@ impl Accounts {
                         let accounts = this.list.len();
                         let refusals: usize = this.list.iter().map(|acc| acc.read(cx).sync.refusals.len()).sum();
                         let activity = this.global.activity.recent.clone();
-                        (accounts, refusals, activity)
+                        let first = this.list.first().cloned();
+                        let trace_expired = first.as_ref().is_some_and(|e| {
+                            let s = &e.read(cx).settings;
+                            s.log_level == crate::settings::LogLevel::Trace
+                                && s.effective_log_level(chrono::Utc::now().timestamp())
+                                    == crate::settings::LogLevel::Info
+                        });
+                        (accounts, refusals, activity, first, trace_expired)
                     }) else {
                         break;
                     };
-                    let (accounts, refusals, recent) = info;
+                    let (accounts, refusals, recent, first, trace_expired) = info;
+                    if trace_expired && std::env::var_os("BETTERDRIVE_LOG").is_none() {
+                        if let Some(first_entity) = first {
+                            first_entity.update(cx, |state, cx| {
+                                state.set_log_level(crate::settings::LogLevel::Info, cx);
+                            });
+                        }
+                    }
                     sampler.sample(&recent);
                     let ram_mb = sampler.last_ram();
                     let cpu_pct = sampler.last_cpu();

@@ -18,6 +18,25 @@ pub enum Appearance {
     Dark,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LogLevel {
+    #[default]
+    Info,
+    Debug,
+    Trace,
+}
+
+impl LogLevel {
+    pub const fn filter_spec(self) -> &'static str {
+        match self {
+            Self::Info => "info",
+            Self::Debug => "debug",
+            Self::Trace => "trace",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SavedWindowBounds {
     pub x: f32,
@@ -149,6 +168,18 @@ pub struct Settings {
     /// Last saved main window geometry (position, size, maximized state).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub window_bounds: Option<SavedWindowBounds>,
+    /// Diagnostic file logging detail level (`info` | `debug` | `trace`).
+    #[serde(default)]
+    pub log_level: LogLevel,
+    /// Unix epoch seconds after which `trace` automatically reverts to `info`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trace_expires_at: Option<i64>,
+    /// Filename of the newest crash report that was already acknowledged by the user.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_seen_crash: Option<String>,
+    /// Whether Debug Bundle export defaults to redacting user names, emails, and home paths.
+    #[serde(default)]
+    pub diagnostics_redact: bool,
     /// Where the settings are saved. `None`: not saved (demo).
     #[serde(skip)]
     path: Option<PathBuf>,
@@ -165,12 +196,24 @@ impl Default for Settings {
             notify_sign_in: true,
             notify_paused: true,
             window_bounds: None,
+            log_level: LogLevel::default(),
+            trace_expires_at: None,
+            last_seen_crash: None,
+            diagnostics_redact: false,
             path: None,
         }
     }
 }
 
 impl Settings {
+    /// Returns the effective log level at `now_unix`, automatically reverting expired `Trace` back to `Info`.
+    pub fn effective_log_level(&self, now_unix: i64) -> LogLevel {
+        if self.log_level == LogLevel::Trace && self.trace_expires_at.is_some_and(|exp| now_unix >= exp) {
+            LogLevel::Info
+        } else {
+            self.log_level
+        }
+    }
     /// Reads the settings of a data folder. Missing or unreadable file: defaults.
     pub fn load(data_dir: &Path) -> Self {
         let path = data_dir.join("settings.json");
@@ -320,5 +363,21 @@ mod tests {
         assert_eq!(UiZoom::System.step_down(1.0), UiZoom::Percent(90));
         assert_eq!(UiZoom::Percent(90).step_down(1.0), UiZoom::Percent(85));
         assert_eq!(UiZoom::Percent(85).step_down(1.0), UiZoom::Percent(85));
+    }
+
+    #[test]
+    fn log_level_expires_trace_back_to_info() {
+        let mut s = Settings::default();
+        assert_eq!(s.log_level, LogLevel::Info);
+        assert_eq!(s.effective_log_level(1000), LogLevel::Info);
+
+        s.log_level = LogLevel::Trace;
+        s.trace_expires_at = Some(2000);
+        assert_eq!(s.effective_log_level(1999), LogLevel::Trace);
+        assert_eq!(s.effective_log_level(2000), LogLevel::Info);
+        assert_eq!(s.effective_log_level(2500), LogLevel::Info);
+
+        s.log_level = LogLevel::Debug;
+        assert_eq!(s.effective_log_level(2500), LogLevel::Debug);
     }
 }

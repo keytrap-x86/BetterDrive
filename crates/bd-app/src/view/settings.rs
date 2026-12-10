@@ -10,7 +10,7 @@ use rust_i18n::t;
 
 use crate::i18n::Language;
 use crate::scale::{MAX_ZOOM_PERCENT, MIN_ZOOM_PERCENT};
-use crate::settings::{Appearance, UiZoom};
+use crate::settings::{Appearance, LogLevel, UiZoom};
 use crate::theme::Tokens;
 use crate::ui::{
     actions, animated_switch, btn_ghost, btn_icon_compact, btn_primary, btn_secondary, card, detail, disclosure_header,
@@ -556,15 +556,113 @@ impl MainView {
                 },
             ));
 
+            let (log_level, redact_pii) = {
+                let app_s = &self.app.read(cx).settings;
+                (
+                    app_s.effective_log_level(chrono::Utc::now().timestamp()),
+                    app_s.diagnostics_redact,
+                )
+            };
+            let log_level_idx = match log_level {
+                LogLevel::Info => 0,
+                LogLevel::Debug => 1,
+                LogLevel::Trace => 2,
+            };
+            let view_log_level = cx.entity().clone();
+            let log_level_choice = segmented(
+                "diag-log-level",
+                vec![
+                    ("diag-log-info", text(t!("about.log_level_info"))),
+                    ("diag-log-debug", text(t!("about.log_level_debug"))),
+                    ("diag-log-trace", text(t!("about.log_level_trace"))),
+                ],
+                log_level_idx,
+                palette,
+                window,
+                cx,
+                move |index, _, cx| {
+                    let next = match index {
+                        0 => LogLevel::Info,
+                        1 => LogLevel::Debug,
+                        2 => LogLevel::Trace,
+                        _ => return,
+                    };
+                    view_log_level.update(cx, |this, cx| {
+                        this.app.update(cx, |s, cx| s.set_log_level(next, cx));
+                    });
+                },
+            );
+            let view_redact = cx.entity().clone();
+            let sw_redact = animated_switch(
+                "diag-redact-pii",
+                redact_pii,
+                false,
+                palette,
+                window,
+                cx,
+                move |next, _, cx| {
+                    view_redact.update(cx, |this, cx| {
+                        this.app.update(cx, |s, cx| s.set_diagnostics_redact(next, cx));
+                    });
+                },
+            );
+
             if let Some(panel) = animated_disclosure("panel-diag", open_diag, window, cx, |cx| {
                 let mut inner = v_flex()
                     .rounded_b(px(11.))
                     .bg(palette.canvas.opacity(if palette.dark { 0.40 } else { 0.50 }))
                     .border_t_1()
-                    .border_color(palette.border_subtle);
+                    .border_color(palette.border_subtle)
+                    .child(
+                        row(
+                            IconName::FileText,
+                            text(t!("about.log_level")),
+                            detail(text(t!("about.log_level_detail")), palette.muted),
+                            palette,
+                        )
+                        .child(log_level_choice),
+                    )
+                    .child(divider(palette))
+                    .child(
+                        row(
+                            IconName::ShieldCheck,
+                            text(t!("about.redact_pii")),
+                            detail(text(t!("about.redact_pii_detail")), palette.muted),
+                            palette,
+                        )
+                        .child(sw_redact),
+                    )
+                    .child(divider(palette))
+                    .child(
+                        row(
+                            IconName::FolderOpen,
+                            text(t!("about.debug_bundle")),
+                            detail(text(t!("about.debug_bundle_detail")), palette.muted),
+                            palette,
+                        )
+                        .child(
+                            actions()
+                                .gap_1p5()
+                                .child(
+                                    btn_ghost("open-logs-folder", palette, cx)
+                                        .label(text(t!("about.open_logs_folder")))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.app.update(cx, |a, cx| a.open_logs_folder(cx));
+                                        })),
+                                )
+                                .child(
+                                    btn_secondary("export-debug-bundle")
+                                        .label(text(t!("about.export_bundle")))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            let snapshots = this.accounts.read(cx).debug_account_snapshots(cx);
+                                            this.app.update(cx, |a, cx| a.export_debug_bundle(snapshots, cx));
+                                        })),
+                                ),
+                        ),
+                    );
 
                 if !data_path.is_empty() {
-                    inner = inner.child(
+                    inner = inner.child(divider(palette)).child(
                         h_flex()
                             .px_4()
                             .py_3()

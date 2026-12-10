@@ -4,7 +4,7 @@ use std::any::Any;
 use std::backtrace::Backtrace;
 use std::cell::Cell;
 use std::fmt::Write as _;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use bd_model::private_fs;
@@ -79,6 +79,31 @@ pub(crate) fn install_panic_hook(logs_dir: PathBuf, process: String, version: St
     }));
 }
 
+/// Returns existing `crash-*.log` files in `logs_dir`, ordered newest-first.
+pub fn list_crash_reports(logs_dir: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(logs_dir) else {
+        return Vec::new();
+    };
+    let mut reports: Vec<PathBuf> = entries
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.is_file()
+                && path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.starts_with("crash-") && name.ends_with(".log"))
+        })
+        .collect();
+    reports.sort_by(|a, b| b.file_name().cmp(&a.file_name()));
+    reports
+}
+
+/// Returns the newest `crash-*.log` report in `logs_dir`, if any.
+pub fn latest_crash_report(logs_dir: &Path) -> Option<PathBuf> {
+    list_crash_reports(logs_dir).into_iter().next()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -93,5 +118,26 @@ mod tests {
 
         let p_num: Box<dyn Any + Send> = Box::new(42u32);
         assert_eq!(format_panic_payload(&*p_num), "<non-string panic payload>");
+    }
+
+    #[test]
+    fn list_crash_reports_orders_newest_first_and_filters_non_crash_files() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("betterdrive.log"), b"ok").unwrap();
+        std::fs::write(dir.path().join("crash-20261209-100000-12.log"), b"old").unwrap();
+        std::fs::write(dir.path().join("crash-20261210-120000-99.log"), b"new").unwrap();
+        std::fs::write(dir.path().join("crash-note.txt"), b"ignore").unwrap();
+
+        let listed = list_crash_reports(dir.path());
+        assert_eq!(listed.len(), 2);
+        assert_eq!(
+            listed[0].file_name().and_then(|s| s.to_str()),
+            Some("crash-20261210-120000-99.log")
+        );
+        assert_eq!(
+            listed[1].file_name().and_then(|s| s.to_str()),
+            Some("crash-20261209-100000-12.log")
+        );
+        assert_eq!(latest_crash_report(dir.path()), Some(listed[0].clone()));
     }
 }
