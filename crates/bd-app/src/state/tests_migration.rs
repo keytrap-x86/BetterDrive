@@ -790,7 +790,7 @@ impl Host for UnsyncedMockHost {
     fn set_launch_at_login(&self, wanted: bool) -> Result<bool, String> {
         Ok(wanted)
     }
-    fn set_menu(&self, _summary: &str, _alert: bool) {}
+    fn set_menu(&self, _summary: &str, _alert: bool, _paused: bool) {}
     fn audit_onedrive_unsynced(
         &self,
         _account_data_dir: &Path,

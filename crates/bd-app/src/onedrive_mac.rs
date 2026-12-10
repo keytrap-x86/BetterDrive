@@ -690,6 +690,7 @@ mod tests {
                     modified_local_count: 1,
                     personal_vault: false,
                     office_locks: 0,
+                    shared_library: false,
                     materialized_files: vec!["a.txt".into()],
                 },
                 ScannedOneDriveFolder {
@@ -701,6 +702,7 @@ mod tests {
                     modified_local_count: 0,
                     personal_vault: false,
                     office_locks: 0,
+                    shared_library: false,
                     materialized_files: vec!["b.txt".into()],
                 },
             ],
