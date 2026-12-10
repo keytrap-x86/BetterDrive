@@ -207,6 +207,7 @@ fn delete_context_menu_keys(hkcu: &RegKey) -> bool {
 /// Removes BetterDrive's Explorer context submenu (and any legacy top-level verbs).
 /// Called during uninstall (`--release-links`).
 pub fn release_context_menu() {
+    crate::status_ui_win::unregister();
     let hkcu = RegKey::predef(HKEY_CURRENT_USER);
     if delete_context_menu_keys(&hkcu) {
         tracing::info!(target: "bd::explorer_win", "removed Explorer context menu entries");
@@ -238,6 +239,7 @@ fn accounts() -> Vec<(std::path::PathBuf, std::path::PathBuf)> {
 pub fn refresh() {
     let _guard = REFRESH_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     bd_ffi::office_integration::windows::cleanup_legacy_office_registries();
+    crate::status_ui_win::register();
     let folders: Vec<_> = accounts()
         .into_iter()
         .filter(|(data_dir, _)| bd_mount::is_registered(data_dir))

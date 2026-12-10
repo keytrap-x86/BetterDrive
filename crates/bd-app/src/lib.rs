@@ -31,6 +31,8 @@ pub(crate) mod scale;
 mod settings;
 pub(crate) mod sharepoint_discovery;
 mod state;
+#[cfg(windows)]
+mod status_ui_win;
 pub(crate) mod takeover_journal;
 pub(crate) mod telemetry;
 pub(crate) mod theme;
@@ -183,6 +185,9 @@ pub fn run_helper() -> bool {
         }
         bd_ffi::office_integration::windows::OFFICE_TAKEOVER_OFF_FLAG => {
             let _ = bd_ffi::office_integration::windows::disable_office_takeover();
+        }
+        status_ui_win::STATUS_UI_SERVER_FLAG => {
+            status_ui_win::run_out_of_proc_server();
         }
         explorer_win::OPEN_OFFICE_SMART_FLAG => {
             if let Some(item) = target {

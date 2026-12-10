@@ -282,9 +282,12 @@ impl WindowsHost {
     }
 
     pub fn new() -> Result<Arc<Self>, String> {
-        Ok(Arc::new(Self {
+        let host = Arc::new(Self {
             mounted: MountedHost::primary_default()?,
-        }))
+        });
+        crate::status_ui_win::register();
+        crate::status_ui_win::start_in_process_server();
+        Ok(host)
     }
 
     fn folder(&self) -> PathBuf {
@@ -899,6 +902,7 @@ impl Host for WindowsHost {
         if !self.mounted.is_primary() {
             return;
         }
+        crate::status_ui_win::update_live_state(summary, alert, paused);
         if !self.mounted.update_menu_if_changed(summary, alert, paused) {
             return;
         }
@@ -945,6 +949,7 @@ impl Host for WindowsHost {
     fn stop(&self) {
         self.mounted.stop_engine();
         if self.mounted.is_primary() {
+            crate::status_ui_win::shutdown_in_process_server();
             TRAY.set(None);
         }
     }

@@ -20,6 +20,7 @@ fn resolve_process_role(demo: bool) -> &'static str {
             | "--restore-on-uninstall"
             | "--office-com-server"
             | "--office-takeover-off"
+            | "--status-ui-server"
             | "--open-office-smart"
             | "--open-office"
             | "--hydrate-file"

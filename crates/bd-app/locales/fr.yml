@@ -620,6 +620,17 @@ accounts:
   cancel_add: "Annuler l’ajout de ce compte"
   item_count_one: "1 élément"
   item_count: "%{count} éléments"
+explorer_status:
+  up_to_date: "À jour"
+  syncing: "Synchronisation…"
+  paused: "Synchronisation en pause"
+  attention: "Action requise"
+  offline: "BetterDrive est fermé"
+  start_app: "Démarrer BetterDrive"
+  start_app_desc: "Lancer BetterDrive pour synchroniser ce dossier"
+  open_app: "Ouvrir BetterDrive"
+  open_app_desc: "Voir l’état de synchronisation et les réglages"
+  quota_label: "%{used} sur %{total} utilisés"
 library:
   add: "Ajouter une bibliothèque"
   cancel_add: "Annuler l’ajout de cette bibliothèque"

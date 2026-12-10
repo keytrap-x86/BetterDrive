@@ -620,6 +620,17 @@ accounts:
   cancel_add: "Cancel adding this account"
   item_count_one: "1 item"
   item_count: "%{count} items"
+explorer_status:
+  up_to_date: "Up to date"
+  syncing: "Syncing…"
+  paused: "Sync paused"
+  attention: "Needs attention"
+  offline: "BetterDrive is closed"
+  start_app: "Start BetterDrive"
+  start_app_desc: "Launch BetterDrive to resume syncing this folder"
+  open_app: "Open BetterDrive"
+  open_app_desc: "View sync status and settings"
+  quota_label: "%{used} of %{total} used"
 library:
   add: "Add a library"
   cancel_add: "Cancel adding this library"
