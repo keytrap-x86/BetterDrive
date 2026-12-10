@@ -340,7 +340,7 @@ pub(crate) fn execute_batch_phases_with_progress(
         if let Some(progress) = progress {
             let mut guard = progress.lock().unwrap_or_else(|p| p.into_inner());
             if let Some(d) = guard.drives.get_mut(idx) {
-                d.stage = MigrationDriveStage::TakingOver;
+                d.stage = MigrationDriveStage::TakingOver { progress: None };
             }
         }
         if config.do_in_place
@@ -350,8 +350,14 @@ pub(crate) fn execute_batch_phases_with_progress(
         {
             match target
                 .host
-                .take_over_onedrive_folder_without_stopping(&target.drive.folder, &target.data_dir)
-            {
+                .take_over_onedrive_folder_with_progress(&target.drive.folder, &target.data_dir, &|p| {
+                    if let Some(progress) = progress {
+                        let mut guard = progress.lock().unwrap_or_else(|e| e.into_inner());
+                        if let Some(d) = guard.drives.get_mut(idx) {
+                            d.stage = MigrationDriveStage::TakingOver { progress: Some(p) };
+                        }
+                    }
+                }) {
                 Ok(summary) => {
                     mounted_in_place.push((target.data_dir.clone(), target.host.clone()));
                     summaries.push(summary);
