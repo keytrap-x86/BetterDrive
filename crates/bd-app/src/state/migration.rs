@@ -11,8 +11,9 @@ use crate::host::{DetectedDrive, Host, MigrationReport, OneDriveFound, UnsyncedC
 
 use super::engine::{call, engine};
 use super::migration_match::{
-    apply_selective_sync_exclusions, apply_setup_folder, match_takeover_drive, resolve_unsynced_source_drive,
-    HostTakeoverSnapshot, SetupOutcome, UnsyncedMigrationResult, UnsyncedSourceResolution,
+    apply_selective_sync_exclusions, apply_setup_folder, drive_matches_account, match_takeover_drive,
+    resolve_unsynced_source_drive, HostTakeoverSnapshot, SetupOutcome, UnsyncedMigrationResult,
+    UnsyncedSourceResolution,
 };
 use super::types::{format_profile_folders, group_thousands, human_size, profile_folder_label};
 use super::{now, place_of, Account, AppState, SetupChoices, Status};
