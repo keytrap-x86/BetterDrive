@@ -91,7 +91,16 @@ impl<J: Send + 'static> DedupPool<J> {
                             st = cvar.wait(st).unwrap_or_else(|p| p.into_inner());
                         }
                     };
+                    let started = std::time::Instant::now();
                     let result = handler(job);
+                    let handler_ms = started.elapsed().as_millis() as u64;
+                    if handler_ms >= 500 {
+                        tracing::warn!(
+                            target: "bd::pool",
+                            duration_ms = handler_ms,
+                            "slow dedup pool job"
+                        );
+                    }
                     let (dirty_again, backpressured) = {
                         let mut st = lock.lock().unwrap_or_else(|p| p.into_inner());
                         let dirty_again = st.active.remove(&key).unwrap_or(false);
@@ -121,7 +130,16 @@ impl<J: Send + 'static> DedupPool<J> {
     /// Attempts to enqueue `job` under `key`.
     pub fn enqueue(&self, key: String, job: J) -> EnqueueResult {
         let (lock, cvar) = &*self.state;
+        let lock_started = std::time::Instant::now();
         let mut st = lock.lock().unwrap_or_else(|p| p.into_inner());
+        let lock_wait_ms = lock_started.elapsed().as_millis() as u64;
+        if lock_wait_ms >= 25 {
+            tracing::warn!(
+                target: "bd::pool",
+                lock_wait_ms,
+                "dedup pool enqueue lock contention"
+            );
+        }
         if st.closed {
             return EnqueueResult::Closed;
         }
@@ -131,6 +149,12 @@ impl<J: Send + 'static> DedupPool<J> {
         }
         if st.queue.len() >= st.max_queued {
             st.backpressured = true;
+            tracing::warn!(
+                target: "bd::pool",
+                queued = st.queue.len(),
+                max_queued = st.max_queued,
+                "dedup pool queue full (backpressure)"
+            );
             return EnqueueResult::Full;
         }
         st.active.insert(key.clone(), false);

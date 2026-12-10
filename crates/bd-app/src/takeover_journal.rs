@@ -90,7 +90,15 @@ pub fn set_batch_state(data_dir: &Path, state: Option<BatchTransactionState>) ->
     let mut journal = load_journal(data_dir);
     journal.version = JOURNAL_VERSION;
     journal.state = state;
-    save_journal(data_dir, &journal)
+    let roots = journal.roots.len();
+    let res = save_journal(data_dir, &journal);
+    match &res {
+        Ok(()) => tracing::info!(target: "bd::migration", state = ?state, roots, "takeover batch state updated"),
+        Err(err) => {
+            tracing::warn!(target: "bd::migration", state = ?state, err = %err, "takeover batch state update failed")
+        }
+    }
+    res
 }
 
 /// Returns true if the journal indicates an interrupted batch (`in_progress` or
@@ -107,6 +115,7 @@ pub fn has_interrupted_takeover(journal: &MultiRootTakeoverJournal) -> bool {
 pub fn upsert_root(data_dir: &Path, entry: TakenOverRoot) -> Result<(), String> {
     let mut journal = load_journal(data_dir);
     journal.version = JOURNAL_VERSION;
+    let phase = entry.phase.clone();
     if let Some(existing) = journal
         .roots
         .iter_mut()
@@ -116,7 +125,15 @@ pub fn upsert_root(data_dir: &Path, entry: TakenOverRoot) -> Result<(), String> 
     } else {
         journal.roots.push(entry);
     }
-    save_journal(data_dir, &journal)
+    let roots = journal.roots.len();
+    let res = save_journal(data_dir, &journal);
+    match &res {
+        Ok(()) => tracing::info!(target: "bd::migration", phase = %phase, roots, "takeover root journal updated"),
+        Err(err) => {
+            tracing::warn!(target: "bd::migration", phase = %phase, err = %err, "takeover root journal update failed")
+        }
+    }
+    res
 }
 
 /// Removes one account's entry from the shared multi-root journal.
@@ -127,6 +144,7 @@ pub fn remove_root(data_dir: &Path, account_data_dir: &Path) -> Result<(), Strin
     journal.roots.retain(|r| r.account_data_dir != account_data_dir);
     if journal.roots.len() != before {
         save_journal(data_dir, &journal)?;
+        tracing::info!(target: "bd::migration", remaining = journal.roots.len(), "takeover root removed from journal");
     }
     Ok(())
 }

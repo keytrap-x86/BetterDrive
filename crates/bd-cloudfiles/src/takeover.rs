@@ -931,15 +931,29 @@ mod win {
         opts: &TakeoverOptions,
         on_progress: impl Fn(TakeoverProgress) + Sync,
     ) -> Result<TakeoverReport, Error> {
+        let started = std::time::Instant::now();
         if !root.is_dir() {
+            tracing::warn!(
+                target: "bd_cloudfiles::takeover",
+                reason = "missing_root_dir",
+                "in-place takeover aborted"
+            );
             return Err(Error::System(format!("folder does not exist: {}", root.display())));
         }
         on_progress(TakeoverProgress::Scanning { scanned: 0 });
         let sync_root = sync_root_at(root);
+        let scan_started = std::time::Instant::now();
         let (pre_audit, plan) = walk_and_plan_with_progress(root, sync_root, true, &mut WinInspector, |scanned| {
             on_progress(TakeoverProgress::Scanning { scanned });
         });
+        let scan_ms = scan_started.elapsed().as_millis() as u64;
         if pre_audit.has_hard_blockers() {
+            tracing::warn!(
+                target: "bd_cloudfiles::takeover",
+                partial_modified = pre_audit.partial_modified_files.len(),
+                scan_ms,
+                "in-place takeover refused: partially hydrated files have unsynced edits"
+            );
             return Err(Error::System(format!(
                 "refusing in-place takeover: {} partially hydrated file(s) have unsynced local edits",
                 pre_audit.partial_modified_files.len()
@@ -959,10 +973,22 @@ mod win {
                 let raw = existing_id.to_os_string().to_string_lossy().into_owned();
                 let (provider, _) = SyncRootRecord::split_id(&raw);
                 if provider.eq_ignore_ascii_case("BetterDrive") {
+                    tracing::info!(
+                        target: "bd_cloudfiles::takeover",
+                        scan_ms,
+                        duration_ms = started.elapsed().as_millis() as u64,
+                        "sync root already owned by BetterDrive"
+                    );
                     // Already owned by BetterDrive — nothing foreign to unregister.
                     return Ok(report);
                 }
                 if !expected_provider.is_empty() && !provider.eq_ignore_ascii_case(expected_provider) {
+                    tracing::warn!(
+                        target: "bd_cloudfiles::takeover",
+                        provider = %provider,
+                        expected_provider,
+                        "in-place takeover refused: unexpected sync provider"
+                    );
                     return Err(Error::System(format!(
                         "folder is owned by unexpected sync provider '{provider}' (expected '{expected_provider}')"
                     )));
@@ -971,6 +997,11 @@ mod win {
             }
             Err(_) if opts.allow_unregistered => None,
             Err(e) => {
+                tracing::warn!(
+                    target: "bd_cloudfiles::takeover",
+                    err = %e,
+                    "in-place takeover refused: no active sync root"
+                );
                 return Err(Error::System(format!(
                     "no active sync root found at {} ({e})",
                     root.display()
@@ -981,22 +1012,52 @@ mod win {
         // 2. Read-only lock preflight check BEFORE unregistering OneDrive's sync root so
         //    open Office documents or locked hydrated placeholders abort cleanly without stranding OneDrive.
         on_progress(TakeoverProgress::Preflight);
-        check_preflight_locks(&report.pre_audit, opts, || probe_locked_in_plan(root, &plan)).map_err(Error::System)?;
+        let preflight_started = std::time::Instant::now();
+        check_preflight_locks(&report.pre_audit, opts, || probe_locked_in_plan(root, &plan)).map_err(|msg| {
+            tracing::warn!(target: "bd_cloudfiles::takeover", err = %msg, "in-place takeover preflight failed");
+            Error::System(msg)
+        })?;
+        let preflight_ms = preflight_started.elapsed().as_millis() as u64;
 
         // 3. Unregister the existing foreign sync root (if still registered).
         on_progress(TakeoverProgress::Unregistering);
+        let unreg_started = std::time::Instant::now();
         if let Some((existing_id, raw)) = existing_foreign {
-            existing_id
-                .unregister()
-                .map_err(|e| Error::System(format!("unregistering foreign sync root '{raw}': {e}")))?;
+            existing_id.unregister().map_err(|e| {
+                tracing::warn!(target: "bd_cloudfiles::takeover", sync_root_id = %raw, err = %e, "unregister foreign sync root failed");
+                Error::System(format!("unregistering foreign sync root '{raw}': {e}"))
+            })?;
             report.unregistered_sync_root_id = Some(raw);
         }
+        let unregister_ms = unreg_started.elapsed().as_millis() as u64;
 
         // 4. Scrub any surviving foreign placeholder reparse points bottom-up using the
         //    actions collected during the single walk above, parallelizing stub removal.
+        let scrub_started = std::time::Instant::now();
         apply_win_scrub_plan_parallel(root, plan, &mut report, &on_progress);
+        let scrub_ms = scrub_started.elapsed().as_millis() as u64;
+
+        tracing::info!(
+            target: "bd_cloudfiles::takeover",
+            op = "prepare_in_place_takeover",
+            scan_ms,
+            preflight_ms,
+            unregister_ms,
+            scrub_ms,
+            duration_ms = started.elapsed().as_millis() as u64,
+            removed_stubs = report.removed_dehydrated_stubs,
+            reverted = report.reverted_placeholders,
+            removed_dirs = report.removed_empty_cloud_dirs,
+            locked = report.locked_foreign_placeholders.len(),
+            "in-place takeover complete"
+        );
 
         if !report.locked_foreign_placeholders.is_empty() && !opts.ignore_locked {
+            tracing::warn!(
+                target: "bd_cloudfiles::takeover",
+                locked = report.locked_foreign_placeholders.len(),
+                "in-place takeover finished with locked foreign placeholders"
+            );
             return Err(Error::System(format!(
                 "{} file(s) still hold foreign cloud placeholders (likely open in another app); close them and retry",
                 report.locked_foreign_placeholders.len()

@@ -119,6 +119,7 @@ pub struct Mount {
 
 impl Drop for Mount {
     fn drop(&mut self) {
+        let started = Instant::now();
         // Stop watching first, close background worker queues, then disconnect CFAPI
         // (cancelling any in-flight placeholder hydrations), and finally close the
         // delete/move mutation queues and join all workers.
@@ -136,6 +137,11 @@ impl Drop for Mount {
         if let Some(worker) = self.move_worker.take() {
             let _ = worker.join();
         }
+        tracing::info!(
+            target: "bd::cloudfiles",
+            duration_ms = started.elapsed().as_millis() as u64,
+            "CloudFiles mount stopped"
+        );
     }
 }
 
@@ -156,6 +162,7 @@ impl Mount {
     /// changed files will be downloaded again. Folders never opened are not
     /// touched: Windows asks for them when they are opened.
     pub fn refresh(&self) -> Result<Refreshed, Error> {
+        let started = Instant::now();
         let filter = self.filter();
         filter.ctx.stale.store(false, Ordering::SeqCst);
         filter.refused_dirs.lock().unwrap_or_else(|p| p.into_inner()).clear();
@@ -167,15 +174,33 @@ impl Mount {
         reconcile(&self.path, true, &filter.root_id, filter, &mut done)?;
         filter.prune_missing_swap_bases();
         log_refresh_summary(filter, done);
+        let duration_ms = started.elapsed().as_millis() as u64;
+        if done != Refreshed::default() || duration_ms >= 200 {
+            tracing::info!(
+                target: "bd::cloudfiles",
+                mode = "full",
+                created = done.created,
+                updated = done.updated,
+                renamed = done.renamed,
+                removed = done.removed,
+                skipped = done.skipped,
+                duration_ms,
+                "CloudFiles refresh complete"
+            );
+        } else {
+            tracing::debug!(target: "bd::cloudfiles", mode = "full", duration_ms, "CloudFiles refresh complete (no-op)");
+        }
         Ok(done)
     }
 
     /// Reconciles only the listed directories in `folders` (each `(rel_path, folder_id)`)
     /// without walking unchanged subtrees. Unlisted or missing directories are skipped.
     pub fn refresh_folders(&self, folders: &[(PathBuf, String)]) -> Result<Refreshed, Error> {
+        let started = Instant::now();
         let filter = self.filter();
         filter.skipped_folders.lock().unwrap_or_else(|p| p.into_inner()).clear();
         let targets = deduplicate_refresh_folders(&self.path, folders);
+        let target_count = targets.len();
         let mut done = Refreshed::default();
         if targets.iter().any(|(dir, _)| same_path(dir, &self.path)) {
             if let Some(root_entry) = filter.source.root_entry() {
@@ -186,6 +211,29 @@ impl Mount {
             let _ = reconcile_dir(&dir, true, &folder_id, filter, &mut done)?;
         }
         log_refresh_summary(filter, done);
+        let duration_ms = started.elapsed().as_millis() as u64;
+        if done != Refreshed::default() || duration_ms >= 200 {
+            tracing::info!(
+                target: "bd::cloudfiles",
+                mode = "incremental",
+                targets = target_count,
+                created = done.created,
+                updated = done.updated,
+                renamed = done.renamed,
+                removed = done.removed,
+                skipped = done.skipped,
+                duration_ms,
+                "CloudFiles targeted refresh complete"
+            );
+        } else {
+            tracing::debug!(
+                target: "bd::cloudfiles",
+                mode = "incremental",
+                targets = target_count,
+                duration_ms,
+                "CloudFiles targeted refresh complete (no-op)"
+            );
+        }
         Ok(done)
     }
 
@@ -199,8 +247,10 @@ impl Mount {
     /// upload worker pool without blocking on active transfers, creating new
     /// local folders first to preserve parent-before-child ordering.
     pub fn dispatch_local_changes(&self) -> Sent {
+        let started = Instant::now();
         let filter = self.filter();
-        if filter.scan_dirty.swap(false, Ordering::SeqCst) {
+        let dirty_scan = filter.scan_dirty.swap(false, Ordering::SeqCst);
+        if dirty_scan {
             filter.enqueue_dirty_under(&self.path);
         }
         let mut touched: Vec<PathBuf> = {
@@ -211,6 +261,7 @@ impl Mount {
             }
             items
         };
+        let touched_count = touched.len();
         // A folder before what it contains.
         touched.sort_by_key(|path| path.components().count());
         let mut sent = filter.ctx.take_completed();
@@ -240,6 +291,19 @@ impl Mount {
                         .insert(path);
                 }
             }
+        }
+        let duration_ms = started.elapsed().as_millis() as u64;
+        if duration_ms >= 250 {
+            tracing::warn!(
+                target: "bd::cloudfiles",
+                dirty_scan,
+                touched_count,
+                created = sent.created,
+                waiting = sent.waiting,
+                refused = sent.refused,
+                duration_ms,
+                "slow dispatch_local_changes"
+            );
         }
         sent
     }
@@ -283,6 +347,7 @@ pub fn mount(
     source: Arc<dyn Source>,
     on_local_change: Option<Wakeup>,
 ) -> Result<Mount, Error> {
+    let mount_started = Instant::now();
     let id = identity(presentation)?;
     let registered = id.is_registered().map_err(system("reading the registration"))?;
     let wants_shared_prop = !presentation.shared_icon.is_empty();
@@ -328,7 +393,10 @@ pub fn mount(
             };
             let _ = info.add_item_property_definition(READONLY_PROP_ID, label);
         }
-        id.register(info).map_err(system("registering the folder"))?;
+        id.register(info).map_err(|e| {
+            tracing::warn!(target: "bd::cloudfiles", err = %e, "CloudFiles SyncRoot register failed");
+            system("registering the folder")(e)
+        })?;
     }
     if let Some(root_entry) = source.root_entry() {
         let _ = set_dir_readonly_acl(path, root_entry.read_only);
@@ -462,6 +530,12 @@ pub fn mount(
         } else {
             format!("Mounted folder {}", path.display())
         },
+    );
+    tracing::info!(
+        target: "bd::cloudfiles",
+        needs_register,
+        duration_ms = mount_started.elapsed().as_millis() as u64,
+        "CloudFiles mount ready"
     );
     Ok(Mount {
         watcher: Some(watcher),
@@ -1187,6 +1261,7 @@ pub fn disk_usage(root: &Path) -> (u64, u64) {
     };
 
     const FILE_ATTRIBUTE_OFFLINE: u32 = 0x0000_1000;
+    let started = Instant::now();
     if !listed(root) {
         return (0, 0);
     }
@@ -1278,6 +1353,12 @@ pub fn disk_usage(root: &Path) -> (u64, u64) {
                 offset += info.NextEntryOffset as usize;
             }
         }
+    }
+    let duration_ms = started.elapsed().as_millis() as u64;
+    if duration_ms >= 250 {
+        tracing::warn!(target: "bd::cloudfiles", files, bytes, duration_ms, "slow disk_usage walk");
+    } else {
+        tracing::debug!(target: "bd::cloudfiles", files, bytes, duration_ms, "disk_usage complete");
     }
     (files, bytes)
 }
@@ -1541,6 +1622,8 @@ fn reconcile_dir(
     if check_listed && !listed(dir) {
         return Ok(Vec::new());
     }
+    let dir_started = Instant::now();
+    let before = *done;
     let skipped_before = done.skipped;
     let mut subdirs: Vec<(PathBuf, String, bool)> = Vec::new();
     {
@@ -1897,6 +1980,20 @@ fn reconcile_dir(
         if skipped.len() < 256 && !skipped.iter().any(|(_, existing)| existing == folder_id) {
             skipped.push((rel, folder_id.to_owned()));
         }
+    }
+    let dir_ms = dir_started.elapsed().as_millis() as u64;
+    if dir_ms >= 50 {
+        tracing::warn!(
+            target: "bd::cloudfiles",
+            folder_id,
+            subdirs = subdirs.len(),
+            created = done.created.saturating_sub(before.created),
+            updated = done.updated.saturating_sub(before.updated),
+            removed = done.removed.saturating_sub(before.removed),
+            skipped = done.skipped.saturating_sub(before.skipped),
+            duration_ms = dir_ms,
+            "slow reconcile_dir"
+        );
     }
     Ok(subdirs)
 }
@@ -2429,6 +2526,12 @@ fn spawn_root_watcher(
                     if wait != WAIT_OBJECT_0 + 1 {
                         cancel_guard.cancel_and_drain();
                         scan_dirty.store(true, Ordering::SeqCst);
+                        tracing::warn!(
+                            target: "bd::cloudfiles",
+                            wait,
+                            backoff_ms,
+                            "RootWatcher wait failed; scheduling rescan"
+                        );
                         bd_activity::log_warn(
                             "folder",
                             &label_for_thread,
@@ -2458,8 +2561,19 @@ fn spawn_root_watcher(
                             wake();
                         }
                         if err == ERROR_NOTIFY_ENUM_DIR {
+                            tracing::warn!(
+                                target: "bd::cloudfiles",
+                                reason = "ERROR_NOTIFY_ENUM_DIR",
+                                "RootWatcher buffer overflow; falling back to dirty scan"
+                            );
                             continue;
                         }
+                        tracing::warn!(
+                            target: "bd::cloudfiles",
+                            win32 = err,
+                            backoff_ms,
+                            "RootWatcher GetOverlappedResult failed; scheduling rescan"
+                        );
                         bd_activity::log_warn(
                             "folder",
                             &label_for_thread,
@@ -2478,6 +2592,12 @@ fn spawn_root_watcher(
                     backoff_ms = WATCHER_BACKOFF_INITIAL_MS;
                     if bytes == 0 || bytes as usize > std::mem::size_of_val(&*buffer) {
                         // Kernel buffer overflow: let `enqueue_dirty_under` walk only `listed` dirs.
+                        tracing::warn!(
+                            target: "bd::cloudfiles",
+                            bytes,
+                            reason = "buffer_overflow",
+                            "RootWatcher notification overflow; falling back to dirty scan"
+                        );
                         scan_dirty.store(true, Ordering::SeqCst);
                         if let Some(wake) = &on_local_change {
                             wake();
@@ -2488,6 +2608,12 @@ fn spawn_root_watcher(
                     // `ReadDirectoryChangesW` initialized the first `bytes` bytes of `buffer`.
                     let slice = unsafe { std::slice::from_raw_parts(buffer.as_ptr().cast::<u8>(), bytes as usize) };
                     let Some(paths) = parse_notify_changes(&root, slice) else {
+                        tracing::warn!(
+                            target: "bd::cloudfiles",
+                            bytes,
+                            reason = "parse_notify_changes_failed",
+                            "RootWatcher parse failed; falling back to dirty scan"
+                        );
                         scan_dirty.store(true, Ordering::SeqCst);
                         if let Some(wake) = &on_local_change {
                             wake();
@@ -2500,6 +2626,13 @@ fn spawn_root_watcher(
                     {
                         let mut set = touched.lock().unwrap_or_else(|p| p.into_inner());
                         if set.len().saturating_add(paths.len()) > MAX_TOUCHED_PATHS {
+                            tracing::warn!(
+                                target: "bd::cloudfiles",
+                                pending = set.len(),
+                                incoming = paths.len(),
+                                max = MAX_TOUCHED_PATHS,
+                                "RootWatcher touched set saturated; falling back to dirty scan"
+                            );
                             set.clear();
                             set.shrink_to(128);
                             scan_dirty.store(true, Ordering::SeqCst);
@@ -4321,16 +4454,23 @@ impl SyncFilter for Filter {
         ticket: ticket::FetchPlaceholders,
         _info: info::FetchPlaceholders,
     ) -> CResult<()> {
+        let started = Instant::now();
         // Never let our own process (in particular `cloud-filter`'s internal overflow `Scan`)
         // populate unpopulated Cloud Files directory placeholders via `fs::read_dir`.
         if Self::ours(&request) {
             return Err(CloudErrorKind::NotSupported);
         }
         let id = self.id_of(&request)?;
-        let entries = self
-            .source
-            .children(&id)
-            .map_err(|_| CloudErrorKind::NetworkUnavailable)?;
+        let entries = self.source.children(&id).map_err(|err| {
+            tracing::warn!(
+                target: "bd::cloudfiles",
+                op = "fetch_placeholders",
+                folder_id = %id,
+                err = %err,
+                "CFAPI fetch_placeholders source lookup failed"
+            );
+            CloudErrorKind::NetworkUnavailable
+        })?;
         let mut safe_entries = Vec::with_capacity(entries.len());
         for entry in entries {
             if bd_model::names::is_safe_filename(&entry.name) {
@@ -4349,6 +4489,14 @@ impl SyncFilter for Filter {
                 .iter()
                 .any(|p| p.result().is_err_and(|e| !ALREADY_THERE.contains(&(e.code().0 as u32))));
             if real_failure {
+                tracing::warn!(
+                    target: "bd::cloudfiles",
+                    op = "fetch_placeholders",
+                    folder_id = %id,
+                    items = safe_entries.len(),
+                    duration_ms = started.elapsed().as_millis() as u64,
+                    "CFAPI fetch_placeholders pass_with_placeholders failed"
+                );
                 return Err(CloudErrorKind::Unsuccessful);
             }
         }
@@ -4371,11 +4519,32 @@ impl SyncFilter for Filter {
                 safe_entries.len()
             ),
         );
+        let duration_ms = started.elapsed().as_millis() as u64;
+        if duration_ms >= 200 {
+            tracing::warn!(
+                target: "bd::cloudfiles",
+                op = "fetch_placeholders",
+                folder_id = %id,
+                items = safe_entries.len(),
+                duration_ms,
+                "slow CFAPI fetch_placeholders"
+            );
+        } else {
+            tracing::debug!(
+                target: "bd::cloudfiles",
+                op = "fetch_placeholders",
+                folder_id = %id,
+                items = safe_entries.len(),
+                duration_ms,
+                "CFAPI fetch_placeholders complete"
+            );
+        }
         tell_shell(dir_path);
         Ok(())
     }
 
     fn fetch_data(&self, request: Request, ticket: ticket::FetchData, info: info::FetchData) -> CResult<()> {
+        let started = Instant::now();
         let id = self.id_of(&request)?;
         let range = info.required_file_range();
         let total = range.end.saturating_sub(range.start);
@@ -4404,8 +4573,40 @@ impl SyncFilter for Filter {
                 let _ = ticket.report_progress(total, (offset + expected).saturating_sub(range.start));
                 Ok(())
             });
-        if stream_res.is_err() {
+        let duration_ms = started.elapsed().as_millis() as u64;
+        if let Err(err) = stream_res {
+            tracing::warn!(
+                target: "bd::cloudfiles",
+                op = "fetch_data",
+                id = %id,
+                offset = range.start,
+                bytes = total,
+                duration_ms,
+                err = %err,
+                "CFAPI fetch_data failed"
+            );
             return Err(cloud_err.unwrap_or(CloudErrorKind::NetworkUnavailable));
+        }
+        if range.start == 0 || duration_ms >= 200 {
+            tracing::info!(
+                target: "bd::cloudfiles",
+                op = "fetch_data",
+                id = %id,
+                offset = range.start,
+                bytes = total,
+                duration_ms,
+                "CFAPI fetch_data complete"
+            );
+        } else {
+            tracing::debug!(
+                target: "bd::cloudfiles",
+                op = "fetch_data",
+                id = %id,
+                offset = range.start,
+                bytes = total,
+                duration_ms,
+                "CFAPI fetch_data complete"
+            );
         }
         let path = request.path();
         let blob = request.file_blob();
@@ -4476,6 +4677,13 @@ impl SyncFilter for Filter {
             }
         }
         if ticket.pass().is_err() {
+            tracing::warn!(
+                target: "bd::cloudfiles",
+                op = "delete",
+                id = %id,
+                undelete = info.is_undelete(),
+                "CFAPI delete ticket.pass() failed"
+            );
             if recorded {
                 self.pending.lock().unwrap_or_else(|p| p.into_inner()).remove(&id);
             }
@@ -4484,6 +4692,14 @@ impl SyncFilter for Filter {
             }
             return Err(CloudErrorKind::Unsuccessful);
         }
+        tracing::debug!(
+            target: "bd::cloudfiles",
+            op = "delete",
+            id = %id,
+            undelete = info.is_undelete(),
+            recorded,
+            "CFAPI delete passed"
+        );
         Ok(())
     }
 
@@ -4561,6 +4777,13 @@ impl SyncFilter for Filter {
             }
         }
         if ticket.pass().is_err() {
+            tracing::warn!(
+                target: "bd::cloudfiles",
+                op = "rename",
+                id = %id,
+                in_scope = info.target_in_scope(),
+                "CFAPI rename ticket.pass() failed"
+            );
             if recorded {
                 self.pending.lock().unwrap_or_else(|p| p.into_inner()).remove(&id);
             }
@@ -4569,6 +4792,15 @@ impl SyncFilter for Filter {
             }
             return Err(CloudErrorKind::Unsuccessful);
         }
+        tracing::debug!(
+            target: "bd::cloudfiles",
+            op = "rename",
+            id = %id,
+            in_scope = info.target_in_scope(),
+            is_dir = info.is_directory(),
+            recorded,
+            "CFAPI rename passed"
+        );
         Ok(())
     }
 

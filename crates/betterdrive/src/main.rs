@@ -214,9 +214,26 @@ async fn main() -> Result<()> {
         default_spec,
         stderr: std::env::var_os("BETTERDRIVE_LOG").is_some(),
     });
+    let cmd_name = match &cli.command {
+        Command::Login { .. } => "login",
+        Command::Logout => "logout",
+        Command::Scan { .. } => "scan",
+        Command::Preview { .. } => "preview",
+        Command::Inspect { .. } => "inspect",
+        Command::Mount { .. } => "mount",
+        Command::Unmount { .. } => "unmount",
+        Command::Status => "status",
+        Command::Bench { .. } => "bench",
+    };
+    let started = Instant::now();
+    tracing::info!(target: "bd::cli", command = cmd_name, "CLI command starting");
     let res = run_cli(&cli, &dir).await;
-    if let Err(ref err) = res {
-        tracing::error!(error = %err, "CLI command failed");
+    let duration_ms = started.elapsed().as_millis() as u64;
+    match &res {
+        Ok(()) => tracing::info!(target: "bd::cli", command = cmd_name, duration_ms, "CLI command completed"),
+        Err(err) => {
+            tracing::error!(target: "bd::cli", command = cmd_name, duration_ms, error = %err, "CLI command failed")
+        }
     }
     bd_log::flush();
     res

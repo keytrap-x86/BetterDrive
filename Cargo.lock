@@ -736,6 +736,9 @@ dependencies = [
 [[package]]
 name = "bd-adapter-core"
 version = "0.6.1"
+dependencies = [
+ "tracing",
+]
 
 [[package]]
 name = "bd-app"
@@ -847,6 +850,7 @@ dependencies = [
  "bd-model",
  "fuser",
  "libc",
+ "tracing",
 ]
 
 [[package]]

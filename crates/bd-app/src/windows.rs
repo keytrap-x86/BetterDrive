@@ -776,13 +776,17 @@ impl Host for WindowsHost {
         })
     }
     fn revert_takeover_root_only(&self) -> Result<(), String> {
+        let started = std::time::Instant::now();
         let data_dir = self.mounted.data_dir();
         let taken_folder = crate::onedrive_win::load_takeover_record(data_dir)
             .map(|r| r.folder)
             .unwrap_or_else(|| self.folder());
         // 1. Stop BetterDrive and unregister its Cloud Files sync root so hydrated files
         //    revert cleanly to plain NTFS files and BetterDrive stubs disappear.
-        self.set_folder(false)?;
+        if let Err(err) = self.set_folder(false) {
+            tracing::warn!(target: "bd::windows", err = %err, "revert_takeover_root_only set_folder(false) failed");
+            return Err(err);
+        }
         // Scrub any surviving BetterDrive placeholders, clear pins, reset folder location,
         // and remove takeover-state.json via the shared rollback cleanup helper.
         if let Some(default_folder) = crate::onedrive_win::cleanup_takeover_account(data_dir, &taken_folder) {
@@ -790,9 +794,15 @@ impl Host for WindowsHost {
         }
         crate::onedrive_win::clear_takeover_record(data_dir);
         let _ = crate::takeover_journal::remove_root(data_dir, data_dir);
+        tracing::info!(
+            target: "bd::windows",
+            duration_ms = started.elapsed().as_millis() as u64,
+            "reverted Windows takeover root"
+        );
         Ok(())
     }
     fn revert_onedrive_takeover(&self) -> Result<(), String> {
+        let started = std::time::Instant::now();
         self.revert_takeover_root_only()?;
         let data_dir = self.mounted.data_dir();
         // 2. Restore OneDrive's Sync links, NavPane CLSIDs, Providers\OneDrive, Run, tasks & launch it.
@@ -801,6 +811,11 @@ impl Host for WindowsHost {
             crate::onedrive_win::restore(data_dir)?;
         }
         crate::explorer_win::refresh();
+        tracing::info!(
+            target: "bd::windows",
+            duration_ms = started.elapsed().as_millis() as u64,
+            "reverted OneDrive takeover and restored OneDrive"
+        );
         Ok(())
     }
 

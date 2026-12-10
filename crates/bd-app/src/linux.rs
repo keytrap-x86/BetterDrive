@@ -713,6 +713,7 @@ impl Host for LinuxHost {
         })
     }
     fn revert_takeover_root_only(&self) -> Result<(), String> {
+        let started = std::time::Instant::now();
         let data_dir = self.mounted.data_dir();
         let rec = crate::onedrive_linux::load_takeover_record(data_dir);
         self.set_folder(false)?;
@@ -738,12 +739,14 @@ impl Host for LinuxHost {
                     }
                 }
                 if !removed {
+                    tracing::warn!(target: "bd::linux", "revert_takeover_root_only mount dir still busy");
                     return Err(format!(
                         "could not remove mount directory {} (still busy); close terminals/files using it and retry",
                         rec.folder.display()
                     ));
                 }
                 std::fs::rename(&rec.backup, &rec.folder).map_err(|e| {
+                    tracing::warn!(target: "bd::linux", err = %e, "revert_takeover_root_only restore rename failed");
                     format!(
                         "could not restore {} from backup {}: {e}",
                         rec.folder.display(),
@@ -758,14 +761,25 @@ impl Host for LinuxHost {
         }
         crate::onedrive_linux::clear_takeover_record(data_dir);
         let _ = crate::takeover_journal::remove_root(data_dir, data_dir);
+        tracing::info!(
+            target: "bd::linux",
+            duration_ms = started.elapsed().as_millis() as u64,
+            "reverted Linux takeover root"
+        );
         Ok(())
     }
     fn revert_onedrive_takeover(&self) -> Result<(), String> {
+        let started = std::time::Instant::now();
         self.revert_takeover_root_only()?;
         let data_dir = self.mounted.data_dir();
         if crate::onedrive_linux::stopped(data_dir) {
             crate::onedrive_linux::restore(data_dir)?;
         }
+        tracing::info!(
+            target: "bd::linux",
+            duration_ms = started.elapsed().as_millis() as u64,
+            "reverted Linux OneDrive takeover"
+        );
         Ok(())
     }
 

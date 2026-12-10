@@ -13,11 +13,14 @@ type Result<T> = std::result::Result<T, SyncError>;
 
 impl<R: RemoteDrive> Engine<R> {
     pub(crate) fn scan_local(&mut self) -> Result<()> {
+        let started = std::time::Instant::now();
         self.unreadable.clear();
         let scan = self.store.next_scan_id(self.drive)?;
         let root = self.store.local_root(self.drive)?;
         let mut stack = vec![(self.root.clone(), root)];
         let mut in_tx = 0u32;
+        let mut entries_seen = 0u64;
+        let mut renames = 0u64;
         self.store.begin()?;
         let result = (|| -> Result<()> {
             while let Some((dir, node)) = stack.pop() {
@@ -86,7 +89,10 @@ impl<R: RemoteDrive> Engine<R> {
                         continue;
                     }
                     let child = match self.renamed_from(node, &name, &st, scan)? {
-                        Some(moved) => moved,
+                        Some(moved) => {
+                            renames += 1;
+                            moved
+                        }
                         None => self.store.local_seen(
                             self.drive,
                             node,
@@ -98,6 +104,7 @@ impl<R: RemoteDrive> Engine<R> {
                             scan,
                         )?,
                     };
+                    entries_seen += 1;
                     if st.is_folder {
                         stack.push((entry_path, child));
                     }
@@ -115,10 +122,40 @@ impl<R: RemoteDrive> Engine<R> {
         match result {
             Ok(()) => {
                 self.store.commit()?;
+                let duration_ms = started.elapsed().as_millis() as u64;
+                if duration_ms >= 250 || !self.unreadable.is_empty() || renames > 0 {
+                    tracing::info!(
+                        target: "bd::sync",
+                        drive_id = self.drive,
+                        scan,
+                        entries_seen,
+                        renames,
+                        unreadable = self.unreadable.len(),
+                        duration_ms,
+                        "scan_local complete"
+                    );
+                } else {
+                    tracing::debug!(
+                        target: "bd::sync",
+                        drive_id = self.drive,
+                        scan,
+                        entries_seen,
+                        duration_ms,
+                        "scan_local complete"
+                    );
+                }
                 Ok(())
             }
             Err(e) => {
                 let _ = self.store.rollback();
+                tracing::warn!(
+                    target: "bd::sync",
+                    drive_id = self.drive,
+                    scan,
+                    duration_ms = started.elapsed().as_millis() as u64,
+                    err = %e,
+                    "scan_local failed"
+                );
                 Err(e)
             }
         }

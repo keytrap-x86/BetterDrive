@@ -440,6 +440,16 @@ pub(crate) fn run_migration_pipeline(
     config: MigrationRunConfig,
     specs: Vec<MigrationTargetSpec>,
 ) -> Result<MigrationRunOutcome, String> {
+    let started = std::time::Instant::now();
+    let target_count = specs.len();
+    tracing::info!(
+        target: "bd::migration",
+        targets = target_count,
+        do_in_place = config.do_in_place,
+        coordinated = config.coordinated_batch_takeover,
+        migrate_folders = config.migrate_folders,
+        "starting migration pipeline"
+    );
     let launch = if config.set_launch_at_login {
         config.primary_host.set_launch_at_login(true).unwrap_or(false)
     } else {
@@ -492,6 +502,11 @@ pub(crate) fn run_migration_pipeline(
             .iter()
             .any(|r| matches!(r, Err((code, _)) if code == "cancelled"))
     {
+        tracing::info!(
+            target: "bd::migration",
+            duration_ms = started.elapsed().as_millis() as u64,
+            "migration pipeline cancelled"
+        );
         return Ok(MigrationRunOutcome::Cancelled);
     }
 
@@ -499,7 +514,15 @@ pub(crate) fn run_migration_pipeline(
     for res in phase2_results {
         match res {
             Ok(target) => prepared.push(target),
-            Err((_, msg)) => return Err(msg),
+            Err((_, msg)) => {
+                tracing::warn!(
+                    target: "bd::migration",
+                    duration_ms = started.elapsed().as_millis() as u64,
+                    err = %msg,
+                    "migration pipeline prepare phase failed"
+                );
+                return Err(msg);
+            }
         }
     }
 
@@ -585,6 +608,12 @@ pub(crate) fn run_migration_pipeline(
                     }
                 };
                 if let Err(e) = step_res {
+                    tracing::warn!(
+                        target: "bd::migration",
+                        target_idx = idx,
+                        err = %e,
+                        "coordinated batch takeover step failed; rolling back"
+                    );
                     set_drive_stage(config.progress.as_ref(), idx, MigrationDriveStage::Failed(e.clone()));
                     // Roll back any earlier roots taken over in this batch in reverse order and
                     // restore OneDrive when a journal root is configured.
@@ -652,12 +681,26 @@ pub(crate) fn run_migration_pipeline(
                 ) {
                     Ok(notice) => target.takeover_notice = notice,
                     Err(error) if takeover_verified => {
+                        tracing::warn!(
+                            target: "bd::migration",
+                            duration_ms = started.elapsed().as_millis() as u64,
+                            err = %error,
+                            "single-drive takeover failed (TakeoverFailed)"
+                        );
                         return Ok(MigrationRunOutcome::TakeoverFailed {
                             error,
                             host_state: HostTakeoverSnapshot::capture(target.spec.host.as_ref()),
                         });
                     }
-                    Err(error) => return Err(error),
+                    Err(error) => {
+                        tracing::warn!(
+                            target: "bd::migration",
+                            duration_ms = started.elapsed().as_millis() as u64,
+                            err = %error,
+                            "single-drive setup failed"
+                        );
+                        return Err(error);
+                    }
                 }
             }
         }
@@ -801,6 +844,15 @@ pub(crate) fn run_migration_pipeline(
         });
     }
 
+    tracing::info!(
+        target: "bd::migration",
+        targets = targets_out.len(),
+        unsynced_copied = total_unsynced_copied,
+        onedrive_kept_running,
+        onedrive_err = onedrive_err.is_some(),
+        duration_ms = started.elapsed().as_millis() as u64,
+        "migration pipeline completed"
+    );
     Ok(MigrationRunOutcome::Completed {
         launch,
         targets: targets_out,

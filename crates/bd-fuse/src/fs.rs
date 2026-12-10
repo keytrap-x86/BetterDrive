@@ -2264,12 +2264,17 @@ pub struct Fs(pub Arc<Shared>);
 
 impl Filesystem for Fs {
     fn lookup(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEntry) {
+        let started = Instant::now();
         let s = &self.0;
         let found = s.folder(parent).and_then(|parent_id| {
             let name = name.to_str().ok_or(Errno::ENOENT)?;
             let found = s.find(&parent_id, name)?.ok_or(Errno::ENOENT)?;
             s.entry_of(&parent_id, name, found)
         });
+        let duration_ms = started.elapsed().as_millis() as u64;
+        if duration_ms >= 50 {
+            tracing::warn!(target: "bd::fuse", op = "lookup", parent = parent.0, duration_ms, ok = found.is_ok(), "slow FUSE op");
+        }
         match found {
             Ok(attr) => reply.entry(&TTL, &attr, Generation(0)),
             Err(e) => reply.error(e),
@@ -2283,7 +2288,13 @@ impl Filesystem for Fs {
     }
 
     fn getattr(&self, _req: &Request, ino: INodeNo, _fh: Option<FileHandle>, reply: ReplyAttr) {
-        match self.0.current_attr(ino) {
+        let started = Instant::now();
+        let res = self.0.current_attr(ino);
+        let duration_ms = started.elapsed().as_millis() as u64;
+        if duration_ms >= 50 {
+            tracing::warn!(target: "bd::fuse", op = "getattr", ino = ino.0, duration_ms, ok = res.is_ok(), "slow FUSE op");
+        }
+        match res {
             Ok(attr) => reply.attr(&TTL, &attr),
             Err(e) => reply.error(e),
         }
@@ -2373,21 +2384,50 @@ impl Filesystem for Fs {
         _owner: fuser::Owner,
         reply: ReplyEntry,
     ) {
-        match self.0.mkdir(parent, name) {
+        let started = Instant::now();
+        let res = self.0.mkdir(parent, name);
+        let duration_ms = started.elapsed().as_millis() as u64;
+        match &res {
+            Ok(attr) => {
+                tracing::debug!(target: "bd::fuse", op = "mkdir", parent = parent.0, ino = attr.ino.0, duration_ms, "FUSE mkdir");
+            }
+            Err(e) => {
+                tracing::warn!(target: "bd::fuse", op = "mkdir", parent = parent.0, errno = ?e, duration_ms, "FUSE mkdir failed");
+            }
+        }
+        match res {
             Ok(attr) => reply.entry(&TTL, &attr, Generation(0)),
             Err(e) => reply.error(e),
         }
     }
 
     fn unlink(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEmpty) {
-        match self.0.remove(parent, name, false) {
+        let started = Instant::now();
+        let res = self.0.remove(parent, name, false);
+        let duration_ms = started.elapsed().as_millis() as u64;
+        match &res {
+            Ok(()) => tracing::debug!(target: "bd::fuse", op = "unlink", parent = parent.0, duration_ms, "FUSE unlink"),
+            Err(e) => {
+                tracing::warn!(target: "bd::fuse", op = "unlink", parent = parent.0, errno = ?e, duration_ms, "FUSE unlink failed")
+            }
+        }
+        match res {
             Ok(()) => reply.ok(),
             Err(e) => reply.error(e),
         }
     }
 
     fn rmdir(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEmpty) {
-        match self.0.remove(parent, name, true) {
+        let started = Instant::now();
+        let res = self.0.remove(parent, name, true);
+        let duration_ms = started.elapsed().as_millis() as u64;
+        match &res {
+            Ok(()) => tracing::debug!(target: "bd::fuse", op = "rmdir", parent = parent.0, duration_ms, "FUSE rmdir"),
+            Err(e) => {
+                tracing::warn!(target: "bd::fuse", op = "rmdir", parent = parent.0, errno = ?e, duration_ms, "FUSE rmdir failed")
+            }
+        }
+        match res {
             Ok(()) => reply.ok(),
             Err(e) => reply.error(e),
         }
@@ -2404,7 +2444,18 @@ impl Filesystem for Fs {
         _owner: Option<fuser::Owner>,
         reply: ReplyEmpty,
     ) {
-        match self.0.rename(parent, name, newparent, newname, flags) {
+        let started = Instant::now();
+        let res = self.0.rename(parent, name, newparent, newname, flags);
+        let duration_ms = started.elapsed().as_millis() as u64;
+        match &res {
+            Ok(()) => {
+                tracing::debug!(target: "bd::fuse", op = "rename", parent = parent.0, newparent = newparent.0, duration_ms, "FUSE rename")
+            }
+            Err(e) => {
+                tracing::warn!(target: "bd::fuse", op = "rename", parent = parent.0, newparent = newparent.0, errno = ?e, duration_ms, "FUSE rename failed")
+            }
+        }
+        match res {
             Ok(()) => reply.ok(),
             Err(e) => reply.error(e),
         }
@@ -2428,6 +2479,7 @@ impl Filesystem for Fs {
         _lock_owner: Option<LockOwner>,
         reply: ReplyData,
     ) {
+        let started = Instant::now();
         let s = &self.0;
         let data = s.handle(fh).and_then(|handle| match &*handle {
             Handle::Remote { content, .. } => {
@@ -2448,6 +2500,12 @@ impl Filesystem for Fs {
             }
             Handle::Dir(_) => Err(Errno::EISDIR),
         });
+        let duration_ms = started.elapsed().as_millis() as u64;
+        if let Err(e) = &data {
+            tracing::warn!(target: "bd::fuse", op = "read", fh = fh.0, offset, size, errno = ?e, duration_ms, "FUSE read failed");
+        } else if duration_ms >= 50 {
+            tracing::warn!(target: "bd::fuse", op = "read", fh = fh.0, offset, size, duration_ms, "slow FUSE read");
+        }
         match data {
             Ok(data) => reply.data(&data),
             Err(e) => reply.error(e),

@@ -123,7 +123,17 @@ impl AppState {
             t!("status.stopping_onedrive").into_owned(),
             cx,
             |_, host| {
-                host.stop_onedrive_interactive()?;
+                let started = std::time::Instant::now();
+                host.stop_onedrive_interactive().map_err(|err| {
+                    tracing::warn!(target: "bd::migration", op = "stop_onedrive", err = %err, "stop OneDrive failed");
+                    err
+                })?;
+                tracing::info!(
+                    target: "bd::migration",
+                    op = "stop_onedrive",
+                    duration_ms = started.elapsed().as_millis() as u64,
+                    "stopped OneDrive"
+                );
                 Ok((
                     host.find_onedrive_status(),
                     host.onedrive_stopped(),
@@ -156,11 +166,31 @@ impl AppState {
             t!("status.restoring_onedrive").into_owned(),
             cx,
             move |_, host| {
-                if active_takeover {
-                    host.revert_onedrive_takeover()?;
+                let started = std::time::Instant::now();
+                let res = if active_takeover {
+                    host.revert_onedrive_takeover()
                 } else {
-                    host.restore_onedrive()?;
+                    host.restore_onedrive()
+                };
+                if let Err(ref err) = res {
+                    tracing::warn!(
+                        target: "bd::migration",
+                        op = "restore_onedrive",
+                        active_takeover,
+                        duration_ms = started.elapsed().as_millis() as u64,
+                        err = %err,
+                        "restore OneDrive failed"
+                    );
+                } else {
+                    tracing::info!(
+                        target: "bd::migration",
+                        op = "restore_onedrive",
+                        active_takeover,
+                        duration_ms = started.elapsed().as_millis() as u64,
+                        "restored OneDrive"
+                    );
                 }
+                res?;
                 Ok((
                     host.find_onedrive_status(),
                     host.onedrive_stopped(),
@@ -199,8 +229,19 @@ impl AppState {
             t!("status.migrating_folders").into_owned(),
             cx,
             move |_, host| {
+                let started = std::time::Instant::now();
                 let report =
-                    host.migrate_profile_folders(&account_data_dir, &target_folder, account_email.as_deref())?;
+                    host.migrate_profile_folders(&account_data_dir, &target_folder, account_email.as_deref())
+                        .map_err(|err| {
+                            tracing::warn!(target: "bd::migration", op = "migrate_profile_folders", err = %err, "Known Folder migration failed");
+                            err
+                        })?;
+                tracing::info!(
+                    target: "bd::migration",
+                    op = "migrate_profile_folders",
+                    duration_ms = started.elapsed().as_millis() as u64,
+                    "Known Folder migration complete"
+                );
                 Ok((
                     report,
                     host.find_onedrive_status(),
@@ -229,7 +270,18 @@ impl AppState {
             t!("status.restoring_folders").into_owned(),
             cx,
             |_, host| {
-                let restored = host.restore_profile_folders()?;
+                let started = std::time::Instant::now();
+                let restored = host.restore_profile_folders().map_err(|err| {
+                    tracing::warn!(target: "bd::migration", op = "restore_profile_folders", err = %err, "restore profile folders failed");
+                    err
+                })?;
+                tracing::info!(
+                    target: "bd::migration",
+                    op = "restore_profile_folders",
+                    restored = restored.len(),
+                    duration_ms = started.elapsed().as_millis() as u64,
+                    "restored profile folders"
+                );
                 Ok((
                     restored,
                     host.find_onedrive_status(),

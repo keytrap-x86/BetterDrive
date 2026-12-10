@@ -321,11 +321,44 @@ pub(crate) fn load_reconciled_anchor(
     folder: &std::path::Path,
     hidden_folders: &[String],
 ) -> Option<i64> {
-    let bytes = std::fs::read(data_dir.join(RECONCILED_ANCHOR_FILE)).ok()?;
-    let val: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
-    let saved_drive_id = val.get("drive_id")?.as_i64()?;
-    let saved_anchor = val.get("anchor")?.as_i64()?;
-    let saved_folder = val.get("folder")?.as_str()?;
+    let bytes = match std::fs::read(data_dir.join(RECONCILED_ANCHOR_FILE)) {
+        Ok(b) => b,
+        Err(err) => {
+            tracing::debug!(
+                target: "bd::mount",
+                drive_id,
+                reason = "anchor_file_unreadable",
+                err = %err,
+                "reconciled anchor miss"
+            );
+            return None;
+        }
+    };
+    let val: serde_json::Value = match serde_json::from_slice(&bytes) {
+        Ok(v) => v,
+        Err(err) => {
+            tracing::warn!(
+                target: "bd::mount",
+                drive_id,
+                reason = "anchor_json_invalid",
+                err = %err,
+                "reconciled anchor miss"
+            );
+            return None;
+        }
+    };
+    let Some(saved_drive_id) = val.get("drive_id").and_then(|v| v.as_i64()) else {
+        tracing::warn!(target: "bd::mount", drive_id, reason = "missing_drive_id", "reconciled anchor miss");
+        return None;
+    };
+    let Some(saved_anchor) = val.get("anchor").and_then(|v| v.as_i64()) else {
+        tracing::warn!(target: "bd::mount", drive_id, reason = "missing_anchor", "reconciled anchor miss");
+        return None;
+    };
+    let Some(saved_folder) = val.get("folder").and_then(|v| v.as_str()) else {
+        tracing::warn!(target: "bd::mount", drive_id, reason = "missing_folder", "reconciled anchor miss");
+        return None;
+    };
     let saved_hidden: Vec<String> = val
         .get("hidden_folders")
         .and_then(|v| v.as_array())
@@ -336,8 +369,18 @@ pub(crate) fn load_reconciled_anchor(
         || saved_folder != normalized_folder_key(folder)
         || saved_hidden != canonical_hidden_folders(hidden_folders)
     {
+        tracing::info!(
+            target: "bd::mount",
+            drive_id,
+            saved_drive_id,
+            saved_anchor,
+            folder_changed = saved_folder != normalized_folder_key(folder),
+            hidden_changed = saved_hidden != canonical_hidden_folders(hidden_folders),
+            "reconciled anchor invalidated"
+        );
         return None;
     }
+    tracing::debug!(target: "bd::mount", drive_id, anchor = saved_anchor, "reconciled anchor loaded");
     Some(saved_anchor)
 }
 

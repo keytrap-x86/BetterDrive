@@ -206,6 +206,7 @@ fn delete_context_menu_keys(hkcu: &RegKey) -> bool {
 pub fn release_context_menu() {
     let hkcu = RegKey::predef(HKEY_CURRENT_USER);
     if delete_context_menu_keys(&hkcu) {
+        tracing::info!(target: "bd::explorer_win", "removed Explorer context menu entries");
         notify_shell_assoc_changed();
     }
 }
@@ -250,10 +251,12 @@ pub fn refresh() {
     if folders.is_empty() {
         release_office_double_click();
         if removed_old {
+            tracing::debug!(target: "bd::explorer_win", "cleared Explorer context menu (no mounted folders)");
             notify_shell_assoc_changed();
         }
         return;
     }
+    tracing::debug!(target: "bd::explorer_win", folders = folders.len(), "refreshing Explorer context menu");
     let exe = exe.display().to_string();
     // Only inside the BetterDrive folders: "path starts with".
     let inside = folders

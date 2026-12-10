@@ -1912,6 +1912,8 @@ pub fn stop_interactive(data_dir: &Path) -> Result<(), String> {
 }
 
 fn stop_inner(data_dir: &Path, allow_uac_for_tasks: bool) -> Result<(), String> {
+    let started = std::time::Instant::now();
+    tracing::info!(target: "bd::onedrive_win", allow_uac_for_tasks, "stopping Windows OneDrive");
     let exe = exe().ok_or_else(|| rust_i18n::t!("error.not_on_this_system").into_owned())?;
     let previous_run = run_command();
 
@@ -2019,16 +2021,34 @@ fn stop_inner(data_dir: &Path, allow_uac_for_tasks: bool) -> Result<(), String> 
     }
 
     if running() {
+        tracing::warn!(
+            target: "bd::onedrive_win",
+            duration_ms = started.elapsed().as_millis() as u64,
+            "OneDrive still running after stop attempt"
+        );
         return Err(rust_i18n::t!("error.onedrive_running").into_owned());
     }
     if allow_uac_for_tasks && has_enabled_startup_task() {
+        tracing::warn!(
+            target: "bd::onedrive_win",
+            duration_ms = started.elapsed().as_millis() as u64,
+            "admin-owned OneDrive startup task still enabled"
+        );
         return Err(rust_i18n::t!("error.onedrive_task_admin").into_owned());
     }
+    tracing::info!(
+        target: "bd::onedrive_win",
+        disabled_tasks = undo.disabled_tasks.len(),
+        unpinned_nav_clsids = undo.unpinned_nav_clsids.len(),
+        duration_ms = started.elapsed().as_millis() as u64,
+        "stopped Windows OneDrive"
+    );
     Ok(())
 }
 
 /// Puts back what [`stop`] removed and starts OneDrive again.
 pub fn restore(data_dir: &Path) -> Result<(), String> {
+    let started = std::time::Instant::now();
     let undo_path = bd_ffi::profiles::shared_dir(data_dir).join(UNDO_FILE);
     let undo: Undo = std::fs::read(&undo_path)
         .map_err(|e| e.to_string())
@@ -2044,6 +2064,7 @@ pub fn restore(data_dir: &Path) -> Result<(), String> {
     restore_sync_engine_keys(&undo.removed_sync_engine_keys);
     enable_tasks(&undo.disabled_tasks);
     let exe = if undo.exe.is_file() { Some(undo.exe) } else { exe() };
+    let mut launched = false;
     if let Some(exe) = exe {
         if !running() {
             std::process::Command::new(exe)
@@ -2051,9 +2072,20 @@ pub fn restore(data_dir: &Path) -> Result<(), String> {
                 .creation_flags(CREATE_NO_WINDOW)
                 .spawn()
                 .map_err(|e| e.to_string())?;
+            launched = true;
         }
     }
-    std::fs::remove_file(&undo_path).map_err(|e| e.to_string())
+    let res = std::fs::remove_file(&undo_path).map_err(|e| e.to_string());
+    tracing::info!(
+        target: "bd::onedrive_win",
+        launched,
+        restored_tasks = undo.disabled_tasks.len(),
+        restored_nav_clsids = undo.unpinned_nav_clsids.len(),
+        restored_sync_keys = undo.removed_sync_engine_keys.len(),
+        duration_ms = started.elapsed().as_millis() as u64,
+        "restored Windows OneDrive"
+    );
+    res
 }
 
 // ---- Windows Known Folder migration -----------------------------------------

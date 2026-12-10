@@ -1256,7 +1256,9 @@ fn restore_on_uninstall_with(
 /// units), disables any XDG autostart entries, and terminates any lingering
 /// user `onedrive` monitor process.
 pub fn stop(data_dir: &Path) -> Result<(), String> {
+    let started = std::time::Instant::now();
     if let Some(sys_unit) = system_onedrive_unit() {
+        tracing::warn!(target: "bd::onedrive_linux", unit = %sys_unit, "system OneDrive unit active; cannot stop");
         return Err(rust_i18n::t!("wizard.err_linux_system_service_active", unit = sys_unit).into_owned());
     }
     let shared_root = bd_ffi::profiles::shared_dir(data_dir);
@@ -1298,14 +1300,32 @@ pub fn stop(data_dir: &Path) -> Result<(), String> {
         std::fs::write(&undo_file, note).map_err(|e| e.to_string())?;
     }
     if !stop_onedrive_processes() {
+        tracing::warn!(target: "bd::onedrive_linux", "Linux OneDrive process still running after stop");
         return Err(rust_i18n::t!("error.onedrive_running").into_owned());
     }
+    tracing::info!(
+        target: "bd::onedrive_linux",
+        units = undo.units.len(),
+        autostart = undo.disabled_autostart.len(),
+        duration_ms = started.elapsed().as_millis() as u64,
+        "stopped Linux OneDrive"
+    );
     Ok(())
 }
 
 /// Undoes [`stop`], restoring all recorded user systemd units and XDG autostart files.
 pub fn restore(data_dir: &Path) -> Result<(), String> {
-    restore_with(data_dir, systemctl)
+    let started = std::time::Instant::now();
+    let res = restore_with(data_dir, systemctl);
+    match &res {
+        Ok(()) => {
+            tracing::info!(target: "bd::onedrive_linux", duration_ms = started.elapsed().as_millis() as u64, "restored Linux OneDrive")
+        }
+        Err(err) => {
+            tracing::warn!(target: "bd::onedrive_linux", duration_ms = started.elapsed().as_millis() as u64, err = %err, "restore Linux OneDrive failed")
+        }
+    }
+    res
 }
 
 fn restore_with(

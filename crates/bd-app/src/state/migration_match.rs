@@ -316,6 +316,12 @@ pub(crate) fn match_takeover_drive(
             })
             .collect();
         if candidates.is_empty() {
+            tracing::debug!(
+                target: "bd::migration",
+                is_library = true,
+                drives = drives.len(),
+                "match_takeover_drive: no SharePointLibrary candidates"
+            );
             return None;
         }
         // 1. Match by Graph drive_id (e.g. Linux onedrive config / items.sqlite3).
@@ -327,6 +333,7 @@ pub(crate) fn match_takeover_drive(
                     .filter(|s| !s.is_empty())
                     .is_some_and(|id| id == target_drive_id)
             }) {
+                tracing::debug!(target: "bd::migration", tier = "drive_id", "matched SharePoint library takeover drive");
                 return Some((*exact).clone());
             }
         }
@@ -337,6 +344,7 @@ pub(crate) fn match_takeover_drive(
                     .as_deref()
                     .is_some_and(|id| id.eq_ignore_ascii_case(&lib.list_id))
             }) {
+                tracing::debug!(target: "bd::migration", tier = "list_id", "matched SharePoint library takeover drive");
                 return Some((*exact).clone());
             }
         }
@@ -351,6 +359,7 @@ pub(crate) fn match_takeover_drive(
                         u == target || u.starts_with(&format!("{target}/")) || target.starts_with(&format!("{u}/"))
                     })
             }) {
+                tracing::debug!(target: "bd::migration", tier = "web_url", "matched SharePoint library takeover drive");
                 return Some((*exact).clone());
             }
         }
@@ -360,14 +369,29 @@ pub(crate) fn match_takeover_drive(
                 d.label.eq_ignore_ascii_case(&lib.title)
                     && (lib.email.is_empty() || d.email.as_deref().is_none_or(|e| e.eq_ignore_ascii_case(&lib.email)))
             }) {
+                tracing::debug!(target: "bd::migration", tier = "title_email", "matched SharePoint library takeover drive");
                 return Some((*exact).clone());
             }
         }
+        tracing::info!(
+            target: "bd::migration",
+            candidates = candidates.len(),
+            "match_takeover_drive: no SharePoint library match"
+        );
         return None;
     }
 
     let account = account?;
-    drives.iter().find(|d| drive_matches_account(d, account)).cloned()
+    let found = drives.iter().find(|d| drive_matches_account(d, account)).cloned();
+    if found.is_none() {
+        tracing::debug!(
+            target: "bd::migration",
+            is_library = false,
+            drives = drives.len(),
+            "match_takeover_drive: no OneDrive match"
+        );
+    }
+    found
 }
 
 /// Selects the unique detected OneDrive root that passes strict Graph-to-local identity
@@ -482,6 +506,12 @@ pub(crate) fn resolve_unsynced_source_drive(
             }
         }
     }
+    tracing::warn!(
+        target: "bd::migration",
+        candidates = candidates.len(),
+        kind = ?wanted_kind,
+        "resolve_unsynced_source_drive: ambiguous source drive"
+    );
     UnsyncedSourceResolution::Ambiguous(t!("error.unsynced_ambiguous_business").into_owned())
 }
 

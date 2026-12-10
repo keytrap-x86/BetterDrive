@@ -205,6 +205,7 @@ pub fn audit_materialized_files_against_state_db(
     materialized_rel_paths: &[String],
     data_dir: &Path,
 ) -> Result<Vec<String>, String> {
+    let started = std::time::Instant::now();
     if materialized_rel_paths.is_empty() {
         return Ok(Vec::new());
     }
@@ -286,6 +287,13 @@ pub fn audit_materialized_files_against_state_db(
 
     unsynced.sort();
     unsynced.dedup();
+    tracing::info!(
+        target: "bd::onedrive_mac",
+        checked = materialized_rel_paths.len(),
+        unsynced_count = unsynced.len(),
+        duration_ms = started.elapsed().as_millis() as u64,
+        "audited materialized OneDrive files against state.db"
+    );
     Ok(unsynced)
 }
 
