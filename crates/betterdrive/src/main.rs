@@ -471,13 +471,7 @@ mod tests {
         ));
 
         let cli = Cli::try_parse_from(["betterdrive", "bench", "--items", "250", "--keep"]).unwrap();
-        assert!(matches!(
-            cli.command,
-            Command::Bench {
-                items: 250,
-                keep: true
-            }
-        ));
+        assert!(matches!(cli.command, Command::Bench { items: 250, keep: true }));
 
         let cli = Cli::try_parse_from(["betterdrive", "preview", "--folder", "/tmp/local"]).unwrap();
         match cli.command {
@@ -485,13 +479,9 @@ mod tests {
             _ => panic!("expected Preview"),
         }
 
-        let cli =
-            Cli::try_parse_from(["betterdrive", "login", "--client-id", "abc-123", "--device-code"]).unwrap();
+        let cli = Cli::try_parse_from(["betterdrive", "login", "--client-id", "abc-123", "--device-code"]).unwrap();
         match cli.command {
-            Command::Login {
-                client_id,
-                device_code,
-            } => {
+            Command::Login { client_id, device_code } => {
                 assert_eq!(client_id.as_deref(), Some("abc-123"));
                 assert!(device_code);
             }
@@ -499,12 +489,7 @@ mod tests {
         }
 
         let cli = Cli::try_parse_from(["betterdrive", "scan", "--page-size", "200"]).unwrap();
-        assert!(matches!(
-            cli.command,
-            Command::Scan {
-                page_size: Some(200)
-            }
-        ));
+        assert!(matches!(cli.command, Command::Scan { page_size: Some(200) }));
 
         let cli = Cli::try_parse_from(["betterdrive", "mount", "--read-only"]).unwrap();
         assert!(matches!(
@@ -536,9 +521,7 @@ mod tests {
     #[test]
     fn rejects_conflicting_and_invalid_cli_flags() {
         // --read-only conflicts with --write-folder
-        assert!(
-            Cli::try_parse_from(["betterdrive", "mount", "--read-only", "--write-folder", "Docs"]).is_err()
-        );
+        assert!(Cli::try_parse_from(["betterdrive", "mount", "--read-only", "--write-folder", "Docs"]).is_err());
         // preview requires --folder
         assert!(Cli::try_parse_from(["betterdrive", "preview"]).is_err());
         // inspect requires --path

@@ -350,13 +350,12 @@ mod tests {
 
     #[test]
     fn blank_ooxml_archives_have_valid_zip_structure() {
-        for (name, expected_entries) in [
-            ("Test.docx", 4u16),
-            ("Sheet.XLSX", 5u16),
-            ("Deck.pptx", 11u16),
-        ] {
+        for (name, expected_entries) in [("Test.docx", 4u16), ("Sheet.XLSX", 5u16), ("Deck.pptx", 11u16)] {
             let bytes = blank_ooxml_for_name(name).expect("supported OOXML extension");
-            assert!(bytes.starts_with(b"PK\x03\x04"), "{name} should start with ZIP local header");
+            assert!(
+                bytes.starts_with(b"PK\x03\x04"),
+                "{name} should start with ZIP local header"
+            );
             let eocd_start = bytes.len() - 22;
             assert_eq!(&bytes[eocd_start..eocd_start + 4], b"PK\x05\x06");
             let total = u16::from_le_bytes([bytes[eocd_start + 10], bytes[eocd_start + 11]]);

@@ -9,7 +9,7 @@
 use std::path::{Path, PathBuf};
 
 use bd_graph::{CancelToken, GraphClient, GraphError, RemoteDrive};
-use bd_model::names::{check_name, conflict_name, is_ignored, NameProblem};
+use bd_model::names::{check_name, conflict_name, is_local_only, NameProblem};
 use bd_model::RemoteItem;
 use bd_store::{RemoteRow, Store};
 
@@ -125,17 +125,14 @@ pub enum Op {
 /// files (.DS_Store, ._x, ~$x…) and the person's exclusions?
 pub fn stays_local(name: &str) -> bool {
     let prefs = crate::prefs::current();
-    is_ignored(name) || name.starts_with("._") || prefs.excludes(name) || prefs.excludes_path(name)
+    is_local_only(name) || prefs.excludes(name) || prefs.excludes_path(name)
 }
 
 /// Is this relative path (from the drive root) excluded from syncing by
 /// system/temp rules, basename exclusions, or relative-path exclusions?
 pub fn stays_local_path(rel_path: &str) -> bool {
-    let basename = rel_path
-        .rsplit(['/', '\\'])
-        .find(|s| !s.is_empty())
-        .unwrap_or(rel_path);
-    is_ignored(basename) || basename.starts_with("._") || crate::prefs::current().excludes_path(rel_path)
+    let basename = rel_path.rsplit(['/', '\\']).find(|s| !s.is_empty()).unwrap_or(rel_path);
+    is_local_only(basename) || crate::prefs::current().excludes_path(rel_path)
 }
 
 /// Cross-drive routing details for a write targeting a remote/mounted drive.
@@ -324,7 +321,11 @@ impl Plan {
                 }
                 Op::CreateFile { name, src, .. } => {
                     let parent = target.parent_id.as_deref().ok_or(WriteError::Changed)?;
-                    wrap(remote.upload_new_in_drive(&target.drive_id, parent, &name, &src).await?)
+                    wrap(
+                        remote
+                            .upload_new_in_drive(&target.drive_id, parent, &name, &src)
+                            .await?,
+                    )
                 }
                 Op::Replace { src, .. } => {
                     let etag = self.if_match.ok_or(WriteError::Changed)?;
@@ -370,10 +371,7 @@ impl Plan {
                 }
                 Op::Delete { id, recursive, .. } => {
                     let item_id = target.item_id.as_deref().ok_or(WriteError::Changed)?;
-                    if self.is_folder
-                        && !recursive
-                        && remote.has_children_in_drive(&target.drive_id, item_id).await?
-                    {
+                    if self.is_folder && !recursive && remote.has_children_in_drive(&target.drive_id, item_id).await? {
                         return Err(WriteError::NotEmpty);
                     }
                     match remote
@@ -606,10 +604,7 @@ impl Guard<'_> {
             return Ok(Some(mid));
         }
         if row.remote_drive_id.is_some() && row.is_folder {
-            return Ok(self
-                .store
-                .get_mount_by_anchor(self.drive, &row.id)?
-                .map(|m| m.mount_id));
+            return Ok(self.store.get_mount_by_anchor(self.drive, &row.id)?.map(|m| m.mount_id));
         }
         Ok(None)
     }
@@ -764,11 +759,9 @@ impl Guard<'_> {
                         "cannot move items across different drives".into(),
                     ));
                 }
-                if let (Some(rd), Some(ri), Some(dest_ri)) = (
-                    src_drive,
-                    row.remote_item_id.as_deref(),
-                    dest.remote_item_id.as_deref(),
-                ) {
+                if let (Some(rd), Some(ri), Some(dest_ri)) =
+                    (src_drive, row.remote_item_id.as_deref(), dest.remote_item_id.as_deref())
+                {
                     cross_drive = Some(CrossDriveTarget {
                         drive_id: rd.to_owned(),
                         item_id: Some(ri.to_owned()),
@@ -843,9 +836,7 @@ impl Guard<'_> {
         if !row.perms.can_edit() {
             return Err(WriteError::AccessDenied(row.name));
         }
-        let parent_id = row
-            .parent_id
-            .ok_or_else(|| WriteError::OutOfScope(row.name.clone()))?;
+        let parent_id = row.parent_id.ok_or_else(|| WriteError::OutOfScope(row.name.clone()))?;
         Ok(ReplaceContext {
             parent_id,
             name: row.name,
@@ -1511,11 +1502,7 @@ mod tests {
 
         // Replace an existing mounted file -> routed to DRV_OWNER.
         let v2 = w.file(b"v2 content");
-        let replaced = w
-            .full_writer()
-            .replace(&mounted_file_id, None, &v2)
-            .await
-            .unwrap();
+        let replaced = w.full_writer().replace(&mounted_file_id, None, &v2).await.unwrap();
         assert_eq!(replaced.id, mounted_file_id);
         assert_eq!(
             w.remote.remote_drive_mut("DRV_OWNER").unwrap().snapshot()["SharedProj/doc.txt"].as_deref(),
@@ -1530,8 +1517,7 @@ mod tests {
             .unwrap();
         assert_eq!(moved.id, mounted_file_id);
         assert_eq!(
-            w.remote.remote_drive_mut("DRV_OWNER").unwrap().snapshot()["SharedProj/Sub/doc-moved.txt"]
-                .as_deref(),
+            w.remote.remote_drive_mut("DRV_OWNER").unwrap().snapshot()["SharedProj/Sub/doc-moved.txt"].as_deref(),
             Some(&b"v2 content"[..])
         );
 
@@ -1720,7 +1706,10 @@ mod tests {
         assert_eq!(server.id, f.id);
         assert_eq!(conflict.name, "notes (conflict Laptop 2).txt");
         let snap = w.remote.snapshot();
-        assert_eq!(snap["BetterDrive-Test/notes.txt"].as_deref(), Some(&b"server newer"[..]));
+        assert_eq!(
+            snap["BetterDrive-Test/notes.txt"].as_deref(),
+            Some(&b"server newer"[..])
+        );
         assert_eq!(
             snap["BetterDrive-Test/notes (conflict Laptop 2).txt"].as_deref(),
             Some(&b"local conflicting bytes"[..])
@@ -1761,7 +1750,10 @@ mod tests {
         };
         assert_eq!(updated.id, f.id);
         let snap = w.remote.snapshot();
-        assert_eq!(snap["BetterDrive-Test/doc.docx"].as_deref(), Some(&b"updated bytes"[..]));
+        assert_eq!(
+            snap["BetterDrive-Test/doc.docx"].as_deref(),
+            Some(&b"updated bytes"[..])
+        );
         assert!(!snap.contains_key("BetterDrive-Test/doc (conflict PC).docx"));
     }
 
@@ -1898,11 +1890,7 @@ mod tests {
             .await,
             Err(WriteError::OutOfScope(_))
         ));
-        assert!(!w
-            .remote
-            .snapshot()
-            .keys()
-            .any(|k| k.contains("(conflict")));
+        assert!(!w.remote.snapshot().keys().any(|k| k.contains("(conflict")));
     }
 
     #[test]
@@ -1928,11 +1916,7 @@ mod tests {
         // macOS passes the cached eTag as `base`; Plan::run must compare the live
         // QuickXorHash against the cached SQLite hash, not `base`, and retry once.
         let src_v2 = w.file(b"updated content");
-        let updated = w
-            .writer()
-            .replace(&f.id, Some(&stale_etag), &src_v2)
-            .await
-            .unwrap();
+        let updated = w.writer().replace(&f.id, Some(&stale_etag), &src_v2).await.unwrap();
         assert_ne!(updated.etag.as_deref(), Some(bumped_etag.as_str()));
         assert_eq!(
             w.remote.snapshot()["BetterDrive-Test/doc.txt"].as_deref(),
@@ -1954,11 +1938,7 @@ mod tests {
         // Metadata-only eTag bump on a 0-byte file: retry succeeds.
         w.remote.bump_etag(&f.id).unwrap();
         let filled = w.file(b"now has bytes");
-        let updated = w
-            .writer()
-            .replace(&f.id, Some(&stale_etag), &filled)
-            .await
-            .unwrap();
+        let updated = w.writer().replace(&f.id, Some(&stale_etag), &filled).await.unwrap();
         assert_eq!(
             w.remote.snapshot()["BetterDrive-Test/empty.txt"].as_deref(),
             Some(&b"now has bytes"[..])
@@ -2170,7 +2150,10 @@ mod tests {
             .replace(&moved.id, moved.etag.as_deref(), &src_v2)
             .await
             .unwrap();
-        assert_eq!(w.remote.snapshot()["BetterDrive-Test/renamed.txt"].as_deref(), Some(&b"v2"[..]));
+        assert_eq!(
+            w.remote.snapshot()["BetterDrive-Test/renamed.txt"].as_deref(),
+            Some(&b"v2"[..])
+        );
 
         // Concurrent remote edit unseen by SQLite: move fails on MemoryDrive with Changed
         // before any coalesced replace can overwrite the remote content.

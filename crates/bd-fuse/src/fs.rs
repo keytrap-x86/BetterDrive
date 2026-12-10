@@ -15,8 +15,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use bd_cloudfiles::pool::{DedupPool, EnqueueResult};
-use bd_cloudfiles::{Entry, ReplaceOutcome, Sent, Source, SourceError, Wakeup};
+use bd_adapter_core::pool::{DedupPool, EnqueueResult};
+use bd_adapter_core::{Entry, ReplaceOutcome, Sent, Source, SourceError, Wakeup};
 use fuser::{
     Errno, FileAttr, FileHandle, FileType, Filesystem, FopenFlags, Generation, INodeNo, LockOwner, OpenAccMode,
     OpenFlags, RenameFlags, ReplyAttr, ReplyCreate, ReplyData, ReplyDirectory, ReplyEmpty, ReplyEntry, ReplyOpen,
@@ -164,11 +164,7 @@ impl MutationQueue {
     }
 
     fn is_failed(&self, id: &str) -> bool {
-        self.state
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .failed
-            .contains(id)
+        self.state.lock().unwrap_or_else(|p| p.into_inner()).failed.contains(id)
     }
 
     fn has_pending_dir(&self, folder_id: &str) -> bool {
@@ -191,11 +187,7 @@ impl MutationQueue {
     }
 
     fn clear_stale(&self) {
-        self.state
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .stale_dirs
-            .clear();
+        self.state.lock().unwrap_or_else(|p| p.into_inner()).stale_dirs.clear();
     }
 
     #[cfg(test)]
@@ -535,7 +527,7 @@ impl Shared {
         aside: PathBuf,
         on_local_change: Option<Wakeup>,
     ) -> Arc<Self> {
-        Self::new_with_settle(source, root_id, cache, aside, on_local_change, bd_cloudfiles::SETTLE)
+        Self::new_with_settle(source, root_id, cache, aside, on_local_change, bd_adapter_core::SETTLE)
     }
 
     pub fn new_with_settle(
@@ -976,12 +968,18 @@ impl Shared {
         let mut current_id = self.root_id.clone();
         let last_idx = names.len() - 1;
         for (i, name) in names.iter().enumerate() {
-            let Ok(local) = self.local_path(&current_id, name) else { return 0 };
+            let Ok(local) = self.local_path(&current_id, name) else {
+                return 0;
+            };
             if local.exists() {
                 return 0;
             }
-            let Ok(listing) = self.listing(&current_id) else { return 0 };
-            let Some(&idx) = listing.by_name.get(*name) else { return 0 };
+            let Ok(listing) = self.listing(&current_id) else {
+                return 0;
+            };
+            let Some(&idx) = listing.by_name.get(*name) else {
+                return 0;
+            };
             let entry = &listing.entries[idx];
             if i < last_idx {
                 if !entry.is_folder {
@@ -1007,7 +1005,9 @@ impl Shared {
             match comp {
                 std::path::Component::CurDir => continue,
                 std::path::Component::Normal(n) => {
-                    let Some(s) = n.to_str() else { return ItemStatus::Unknown };
+                    let Some(s) = n.to_str() else {
+                        return ItemStatus::Unknown;
+                    };
                     names.push(s);
                 }
                 _ => return ItemStatus::Unknown,
@@ -1158,7 +1158,10 @@ impl Shared {
             }
         }
         let listing = self.listing(parent_id)?;
-        Ok(listing.by_name.get(name).map(|&i| Found::Remote(listing.entries[i].clone())))
+        Ok(listing
+            .by_name
+            .get(name)
+            .map(|&i| Found::Remote(listing.entries[i].clone())))
     }
 
     fn cache_writable(&self, key: String, answer: bool) {
@@ -1507,7 +1510,11 @@ impl Shared {
             self.refuse(
                 "create_folder",
                 name,
-                &SourceError::new("ignored", "folders that are not synced cannot be created in this folder", false),
+                &SourceError::new(
+                    "ignored",
+                    "folders that are not synced cannot be created in this folder",
+                    false,
+                ),
             );
             return Err(Errno::EPERM);
         }
@@ -1605,7 +1612,14 @@ impl Shared {
         }
     }
 
-    fn rename(&self, parent: INodeNo, name: &OsStr, new_parent: INodeNo, new_name: &OsStr, flags: RenameFlags) -> Result<(), Errno> {
+    fn rename(
+        &self,
+        parent: INodeNo,
+        name: &OsStr,
+        new_parent: INodeNo,
+        new_name: &OsStr,
+        flags: RenameFlags,
+    ) -> Result<(), Errno> {
         let (from, to) = (self.folder(parent)?, self.folder(new_parent)?);
         let (name, new_name) = (Self::name(name)?, Self::name(new_name)?);
         if flags.intersects(RenameFlags::RENAME_EXCHANGE | RenameFlags::RENAME_WHITEOUT) {
@@ -1877,9 +1891,13 @@ impl Shared {
                 sent.waiting += 1;
                 continue;
             }
-            let Ok(files) = std::fs::read_dir(folder.path()) else { continue };
+            let Ok(files) = std::fs::read_dir(folder.path()) else {
+                continue;
+            };
             for file in files.flatten() {
-                let Ok(name) = file.file_name().into_string() else { continue };
+                let Ok(name) = file.file_name().into_string() else {
+                    continue;
+                };
                 if self.stays_aside(&resolved_parent, &name) {
                     continue;
                 }
@@ -1923,11 +1941,7 @@ impl Shared {
                     }
                 };
                 if let Some(modified) = modified {
-                    if self
-                        .refused_local
-                        .lock()
-                        .is_ok_and(|r| r.get(&path) == Some(&modified))
-                    {
+                    if self.refused_local.lock().is_ok_and(|r| r.get(&path) == Some(&modified)) {
                         continue;
                     }
                 }
@@ -2297,7 +2311,15 @@ impl Filesystem for Fs {
         let s = &self.0;
         let done = size.map_or(Ok(()), |size| s.resize(ino, size)).and_then(|()| {
             // Dates are kept for files that stay here; OneDrive sets its own.
-            if let (Some(mtime), Ok(Node { kind: Kind::Local { name }, parent_id, .. })) = (mtime, s.node(ino)) {
+            if let (
+                Some(mtime),
+                Ok(Node {
+                    kind: Kind::Local { name },
+                    parent_id,
+                    ..
+                }),
+            ) = (mtime, s.node(ino))
+            {
                 let when = match mtime {
                     TimeOrNow::SpecificTime(when) => when,
                     TimeOrNow::Now => SystemTime::now(),
@@ -2408,7 +2430,9 @@ impl Filesystem for Fs {
     ) {
         let s = &self.0;
         let data = s.handle(fh).and_then(|handle| match &*handle {
-            Handle::Remote { content, .. } => Content::read_locked(content, &*s.source, offset, size as u64).map_err(errno),
+            Handle::Remote { content, .. } => {
+                Content::read_locked(content, &*s.source, offset, size as u64).map_err(errno)
+            }
             Handle::Local { file, .. } => {
                 let mut data = vec![0; size as usize];
                 let mut filled = 0;
@@ -2500,19 +2524,27 @@ impl Filesystem for Fs {
             let listing = s.listing(&folder_id)?;
             let locals = s.locals(&folder_id);
             let nodes = lock(&s.nodes)?;
-            let up = nodes.by_ino.get(&ino.0).map_or(1, |node| {
-                nodes.known(&remote_key(&node.parent_id)).unwrap_or(1)
-            });
+            let up = nodes
+                .by_ino
+                .get(&ino.0)
+                .map_or(1, |node| nodes.known(&remote_key(&node.parent_id)).unwrap_or(1));
             let mut rows = vec![
                 (ino.0, FileType::Directory, OsString::from(".")),
                 (up, FileType::Directory, OsString::from("..")),
             ];
             for (name, _) in &locals {
                 let key = local_key(&folder_id, &name.to_string_lossy());
-                rows.push((nodes.known(&key).unwrap_or(UNKNOWN_INO), FileType::RegularFile, name.clone()));
+                rows.push((
+                    nodes.known(&key).unwrap_or(UNKNOWN_INO),
+                    FileType::RegularFile,
+                    name.clone(),
+                ));
             }
             for entry in &listing.entries {
-                if locals.iter().any(|(name, _)| name.to_str() == Some(entry.name.as_str())) {
+                if locals
+                    .iter()
+                    .any(|(name, _)| name.to_str() == Some(entry.name.as_str()))
+                {
                     continue;
                 }
                 let kind = if entry.is_folder {
@@ -2789,9 +2821,7 @@ mod tests {
                 RenameFlags::empty(),
             )
             .unwrap();
-        shared
-            .remove(dir_attr.ino, OsStr::new("moved.txt"), false)
-            .unwrap();
+        shared.remove(dir_attr.ino, OsStr::new("moved.txt"), false).unwrap();
 
         // None of the Graph calls have completed yet because `gate` is still held,
         // yet all FUSE callbacks already returned Ok.
@@ -2989,7 +3019,12 @@ mod tests {
     fn lookup_and_getattr_skip_write_probes_when_writable_is_precomputed() {
         let mut entries = Vec::with_capacity(1000);
         for i in 0..500 {
-            entries.push(make_entry(&format!("d-{i}"), &format!("dir-{i}"), true, Some(i % 2 == 0)));
+            entries.push(make_entry(
+                &format!("d-{i}"),
+                &format!("dir-{i}"),
+                true,
+                Some(i % 2 == 0),
+            ));
         }
         for i in 0..500 {
             entries.push(make_entry(
@@ -3167,8 +3202,20 @@ mod tests {
     #[test]
     fn nodes_rebind_switches_key_and_preserves_inode_and_lookups() {
         let mut nodes = new_nodes();
-        let ino = nodes.remember(Kind::Local { name: "draft.txt".into() }, "root", true);
-        nodes.remember(Kind::Local { name: "draft.txt".into() }, "root", true);
+        let ino = nodes.remember(
+            Kind::Local {
+                name: "draft.txt".into(),
+            },
+            "root",
+            true,
+        );
+        nodes.remember(
+            Kind::Local {
+                name: "draft.txt".into(),
+            },
+            "root",
+            true,
+        );
         assert_eq!(nodes.by_ino[&ino].lookups, 2);
 
         // After upload, local file is rebound to its remote Entry under the same inode.
@@ -3236,9 +3283,20 @@ mod tests {
         let cache = Cache::open(&base.join("cache")).unwrap();
         let shared = Shared::new(source, "root-id", cache, base.join("aside"), None);
 
-        for bad in ["", ".", "..", "../../canary.txt", "..\\canary.txt", "C:canary.txt", "a/b"] {
+        for bad in [
+            "",
+            ".",
+            "..",
+            "../../canary.txt",
+            "..\\canary.txt",
+            "C:canary.txt",
+            "a/b",
+        ] {
             assert_eq!(shared.local_path("root-id", bad), Err(Errno::EINVAL), "bad: {bad:?}");
-            assert!(matches!(shared.find("root-id", bad), Err(Errno::EINVAL)), "find bad: {bad:?}");
+            assert!(
+                matches!(shared.find("root-id", bad), Err(Errno::EINVAL)),
+                "find bad: {bad:?}"
+            );
         }
         let ok_path = shared.local_path("root-id", "safe.txt").unwrap();
         assert!(ok_path.starts_with(shared.aside_dir("root-id")));
@@ -3273,9 +3331,8 @@ mod tests {
             aside.clone(),
             None,
         );
-        let (_parent_id, staged_path, _file, _attr) = shared
-            .make_local(INodeNo::ROOT, OsStr::new("draft.txt"))
-            .unwrap();
+        let (_parent_id, staged_path, _file, _attr) =
+            shared.make_local(INodeNo::ROOT, OsStr::new("draft.txt")).unwrap();
 
         let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode(&parent), 0o755, "parent dir above data must not be modified");

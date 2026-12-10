@@ -177,10 +177,7 @@ mod tests {
             if self.fail_id.as_deref() == Some(id) {
                 return Err(SourceError::refused("name conflict"));
             }
-            self.log
-                .lock()
-                .unwrap()
-                .push(format!("{id}->{parent_id}/{name}"));
+            self.log.lock().unwrap().push(format!("{id}->{parent_id}/{name}"));
             Ok(())
         }
 

@@ -76,7 +76,7 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
         let currentEngine = engine
         stateLock.unlock()
         if let currentEngine {
-            _ = try? currentEngine.call("stop_push")
+            try? currentEngine.stopPush()
         }
         transfers.cancelAllOperations()
     }
@@ -175,30 +175,24 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
                 Thread.sleep(forTimeInterval: 10)
                 continue
             }
-            let waitReply = try? engine.call(
-                "wait_push",
-                ["connected_ms": 60_000, "fallback_ms": 10_000]
-            ) as? [String: Any]
+            let waitReply = try? engine.waitPush(connectedMs: 60_000, fallbackMs: 10_000)
             guard isWatching() else { break }
-            let reason = (waitReply?["reason"] as? String) ?? "poll"
+            let reason = waitReply?.reason ?? "poll"
             if reason == "stopped" {
                 break
             }
-            let minInterval = (reason == "push") ? 1 : 8
-            let reply: [String: Any]
+            let minInterval: UInt64 = (reason == "push") ? 1 : 8
+            let reply: EngineRefreshResponse
             do {
-                guard let dict = try engine.call("refresh", ["min_interval": minInterval]) as? [String: Any] else {
-                    continue
-                }
-                reply = dict
+                reply = try engine.refresh(minInterval: minInterval)
             } catch {
                 self.invalidateRootCache(ifNeeded: error)
                 continue
             }
-            let upserted = (reply["upserted"] as? NSNumber)?.intValue ?? 0
-            let deleted = (reply["deleted"] as? NSNumber)?.intValue ?? 0
-            let permsUpdated = (reply["permsUpdated"] as? NSNumber)?.intValue ?? 0
-            let anchor = (reply["anchor"] as? NSNumber)?.int64Value
+            let upserted = reply.upserted ?? 0
+            let deleted = reply.deleted ?? 0
+            let permsUpdated = reply.permsUpdated ?? 0
+            let anchor = reply.anchor
             stateLock.lock()
             var anchorAdvanced = false
             if let anchor {
@@ -262,21 +256,16 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
             throw EngineError(code: "internal", message: "could not open engine")
         }
 
-        let reply: Any
+        let root: EngineItem
         do {
-            reply = try opened.call("root")
+            root = try opened.root()
         } catch let error as EngineError where error.code == "not_signed_in" || error.code == "not_enumerated" {
             stateLock.lock()
             rootID = nil
             stateLock.unlock()
             throw error
         }
-        guard let root = reply as? [String: Any], let id = root["id"] as? String else {
-            stateLock.lock()
-            rootID = nil
-            stateLock.unlock()
-            throw EngineError(code: "not_enumerated", message: "The OneDrive has not been read yet.")
-        }
+        let id = root.id
 
         stateLock.lock()
         let previous = rootID
@@ -291,7 +280,7 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
         if let previous, previous != id {
             NSFileProviderManager(for: domain)?.signalEnumerator(for: .workingSet) { _ in }
         }
-        if needAnchor, let anchor = (try? opened.call("anchor") as? NSNumber)?.int64Value {
+        if needAnchor, let anchor = try? opened.anchor() {
             stateLock.lock()
             if lastSignaledAnchor == nil {
                 lastSignaledAnchor = anchor
@@ -333,11 +322,22 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
 
     /// Maps `name_taken` into `NSFileProviderError.filenameCollision` with the colliding
     /// item populated (required by `NSFileProviderReplicatedExtension`).
+    /// If the colliding item is missing from local SQLite (e.g. created on another device
+    /// since the last delta), runs one delta refresh and retries the lookup so macOS never
+    /// receives a bare `.filenameCollision` without `NSFileProviderErrorItemKey`.
     private func collisionAwareError(_ error: Error, engine: Engine, parentID: String, name: String, rootID: String) -> Error {
         if let e = error as? EngineError, e.code == "name_taken" {
-            if let existing = try? engine.call("child", ["parent": parentID, "name": name]),
-               let colliding = Item(json: existing, rootID: rootID) {
+            let normalizedName = name.precomposedStringWithCanonicalMapping
+            if let existing = try? engine.child(parent: parentID, name: normalizedName) {
+                let colliding = Item(engineItem: existing, rootID: rootID)
                 return NSError.fileProviderErrorForCollision(with: colliding)
+            }
+            if (try? engine.refresh()) != nil {
+                NSFileProviderManager(for: domain)?.signalEnumerator(for: .workingSet) { _ in }
+                if let existing = try? engine.child(parent: parentID, name: normalizedName) {
+                    let colliding = Item(engineItem: existing, rootID: rootID)
+                    return NSError.fileProviderErrorForCollision(with: colliding)
+                }
             }
         }
         return Enumerator.providerError(error)
@@ -348,7 +348,7 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
     /// logged and never mask the original conflict error.
     private func refreshAfterConflict(_ engine: Engine) {
         do {
-            _ = try engine.call("refresh")
+            _ = try engine.refresh()
         } catch {
             log.error("conflict refresh failed: \(error.localizedDescription, privacy: .public)")
         }
@@ -365,12 +365,12 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
             do {
                 let (engine, rootID) = try self.ready()
                 let id = self.engineID(identifier, rootID: rootID)
-                let json = try engine.call(id == rootID ? "root" : "item", id == rootID ? [:] : ["id": id])
-                guard let item = Item(json: json, rootID: rootID) else {
+                let engineItem: EngineItem? = id == rootID ? try engine.root() : try engine.item(id: id)
+                guard let engineItem else {
                     completionHandler(nil, NSFileProviderError(.noSuchItem))
                     return
                 }
-                completionHandler(item, nil)
+                completionHandler(Item(engineItem: engineItem, rootID: rootID), nil)
             } catch {
                 self.invalidateRootCache(ifNeeded: error)
                 self.log.error("item: \(error.localizedDescription, privacy: .public)")
@@ -394,19 +394,15 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
                 guard let manager = NSFileProviderManager(for: self.domain) else {
                     throw EngineError(code: "internal", message: "domain not found")
                 }
-                if let meta = try? engine.call("item", ["id": itemIdentifier.rawValue]) as? [String: Any],
-                   let size = (meta["size"] as? NSNumber)?.int64Value, size > 0 {
+                if let meta = try? engine.item(id: itemIdentifier.rawValue),
+                   let size = meta.size, size > 0 {
                     progress.totalUnitCount = size
                 }
                 // The file must be written in the domain's temporary folder: the
                 // system then moves it into place without copying it.
                 let target = try manager.temporaryDirectoryURL().appendingPathComponent(UUID().uuidString)
                 dest = target
-                try engine.callTransfer(
-                    "fetch",
-                    ["id": itemIdentifier.rawValue, "dest": target.path],
-                    cancel: cancel
-                ) { completed, total in
+                try engine.fetch(id: itemIdentifier.rawValue, dest: target.path, cancel: cancel) { completed, total in
                     Self.updateProgress(progress, completed: completed, total: total)
                 }
                 if progress.isCancelled || cancel.isCancelled {
@@ -414,9 +410,10 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
                     completionHandler(nil, nil, CocoaError(.userCancelled))
                     return
                 }
-                guard let item = Item(json: try engine.call("item", ["id": itemIdentifier.rawValue]), rootID: rootID) else {
+                guard let fetched = try engine.item(id: itemIdentifier.rawValue) else {
                     throw EngineError(code: "not_found", message: "item gone")
                 }
+                let item = Item(engineItem: fetched, rootID: rootID)
                 progress.completedUnitCount = progress.totalUnitCount
                 completionHandler(target, item, nil)
             } catch {
@@ -448,8 +445,8 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
             let existingEngine = self.engine
             stateLock.unlock()
             if let eng = existingEngine,
-               let status = try? eng.call("status") as? [String: Any],
-               status["signedIn"] as? Bool == true {
+               let status = try? eng.status(),
+               status.signedIn {
                 throw EngineError(code: "sync_pending", message: error.message)
             }
             throw error
@@ -479,7 +476,8 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
                     options: NSFileProviderCreateItemOptions = [], request: NSFileProviderRequest,
                     completionHandler: @escaping (NSFileProviderItem?, NSFileProviderItemFields, Bool, Error?) -> Void) -> Progress {
         let progress = Progress(totalUnitCount: 1)
-        let name = itemTemplate.filename
+        // Normalize macOS NFD filenames to NFC so lookups match OneDrive's precomposed names.
+        let name = itemTemplate.filename.precomposedStringWithCanonicalMapping
         let parent = itemTemplate.parentItemIdentifier
         let type = itemTemplate.contentType ?? .data
         enqueueTransfer(
@@ -503,18 +501,9 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
                 // only when its kind, size, and QuickXorHash match the local item; otherwise
                 // report a filename collision instead of silently discarding local content.
                 if options.contains(.mayAlreadyExist) {
-                    var matchParams: [String: Any] = [
-                        "parent": parentID,
-                        "name": name,
-                        "folder": isFolder,
-                    ]
-                    if let url {
-                        matchParams["src"] = url.path
-                    }
-                    if let matchReply = try engine.call("match_child", matchParams) as? [String: Any],
-                       let existingJSON = matchReply["item"],
-                       let item = Item(json: existingJSON, rootID: rootID) {
-                        if matchReply["matches"] as? Bool == true {
+                    if let match = try engine.matchChild(parent: parentID, name: name, folder: isFolder, src: url?.path) {
+                        let item = Item(engineItem: match.item, rootID: rootID)
+                        if match.matches {
                             progress.completedUnitCount = progress.totalUnitCount
                             completionHandler(item, [], false, nil)
                         } else {
@@ -523,10 +512,10 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
                         return
                     }
                 }
-                let reply: Any
+                let created: EngineItem
                 do {
                     if isFolder {
-                        reply = try engine.call("create_folder", ["parent": parentID, "name": name])
+                        created = try engine.createFolder(parent: parentID, name: name)
                     } else {
                         let source: URL
                         if let url {
@@ -544,9 +533,10 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
                             tempEmpty = empty
                             source = empty
                         }
-                        reply = try engine.callTransfer(
-                            "create_file",
-                            ["parent": parentID, "name": name, "src": source.path],
+                        created = try engine.createFile(
+                            parent: parentID,
+                            name: name,
+                            src: source.path,
                             cancel: cancel
                         ) { completed, total in
                             Self.updateProgress(progress, completed: completed, total: total)
@@ -562,9 +552,7 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
                     completionHandler(nil, [], false, self.collisionAwareError(error, engine: engine, parentID: parentID, name: name, rootID: rootID))
                     return
                 }
-                guard let item = Item(json: reply, rootID: rootID) else {
-                    throw EngineError(code: "internal", message: "item created but unreadable")
-                }
+                let item = Item(engineItem: created, rootID: rootID)
                 progress.completedUnitCount = progress.totalUnitCount
                 completionHandler(item, [], false, nil)
             } catch {
@@ -586,7 +574,8 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
                     completionHandler: @escaping (NSFileProviderItem?, NSFileProviderItemFields, Bool, Error?) -> Void) -> Progress {
         let progress = Progress(totalUnitCount: 1)
         let identifier = item.itemIdentifier
-        let name = item.filename
+        // Normalize macOS NFD filenames to NFC so renames and collision lookups match OneDrive.
+        let name = item.filename.precomposedStringWithCanonicalMapping
         let parent = item.parentItemIdentifier
         enqueueTransfer(
             progress: progress,
@@ -600,27 +589,22 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
                 let (engine, rootID) = try self.ready()
                 let id = self.engineID(identifier, rootID: rootID)
                 let targetParentID = self.engineID(parent, rootID: rootID)
-                var reply: Any?
+                var updated: EngineItem?
                 var currentBase = Item.engineVersion(of: version).flatMap { $0.isEmpty ? nil : $0 }
                 if changedFields.contains(.parentItemIdentifier) || changedFields.contains(.filename) {
                     if parent == .trashContainer {
                         completionHandler(nil, [], false, self.refused("BetterDrive has no local trash."))
                         return
                     }
-                    var moveParams: [String: Any] = ["id": id, "parent": targetParentID, "name": name]
-                    if let base = currentBase {
-                        moveParams["base"] = base
-                    }
                     do {
-                        reply = try engine.call("move", moveParams)
+                        updated = try engine.move(id: id, parent: targetParentID, name: name, base: currentBase)
                     } catch {
                         self.invalidateRootCache(ifNeeded: error)
                         self.log.error("modify \(name, privacy: .public): \(error.localizedDescription, privacy: .public)")
                         completionHandler(nil, [], false, self.collisionAwareError(error, engine: engine, parentID: targetParentID, name: name, rootID: rootID))
                         return
                     }
-                    if let movedDict = reply as? [String: Any],
-                       let movedVersion = movedDict["version"] as? String, !movedVersion.isEmpty {
+                    if let movedVersion = updated?.version, !movedVersion.isEmpty {
                         currentBase = movedVersion
                     }
                 }
@@ -642,13 +626,17 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
                         tempEmpty = empty
                         source = empty
                     }
-                    var params: [String: Any] = ["id": id, "src": source.path]
-                    if let base = currentBase { params["base"] = base }
                     do {
-                        reply = try engine.callTransfer("replace", params, cancel: cancel) { completed, total in
+                        let replaced = try engine.replace(
+                            id: id,
+                            src: source.path,
+                            base: currentBase,
+                            cancel: cancel
+                        ) { completed, total in
                             Self.updateProgress(progress, completed: completed, total: total)
                         }
-                        if let dict = reply as? [String: Any], dict["conflict"] != nil {
+                        updated = replaced.item
+                        if replaced.conflict != nil {
                             shouldFetchContent = true
                             NSFileProviderManager(for: self.domain)?.signalEnumerator(for: .workingSet) { _ in }
                         }
@@ -660,11 +648,12 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
                     }
                 }
                 // Other fields (tags, last opened date…) do not go to OneDrive.
-                let current = try reply ?? engine.call("item", ["id": id])
-                guard let result = Item(json: current, rootID: rootID) else {
+                let current = try updated ?? engine.item(id: id)
+                guard let current else {
                     completionHandler(nil, [], false, NSFileProviderError(.noSuchItem))
                     return
                 }
+                let result = Item(engineItem: current, rootID: rootID)
                 progress.completedUnitCount = progress.totalUnitCount
                 completionHandler(result, [], shouldFetchContent, nil)
             } catch {
@@ -690,15 +679,13 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
         ) { _ in
             do {
                 let (engine, rootID) = try self.ready()
-                var params: [String: Any] = [
-                    "id": self.engineID(identifier, rootID: rootID),
-                    "recursive": options.contains(.recursive),
-                ]
-                if let base = Item.engineVersion(of: version), !base.isEmpty {
-                    params["base"] = base
-                }
+                let base = Item.engineVersion(of: version).flatMap { $0.isEmpty ? nil : $0 }
                 do {
-                    try engine.call("delete", params)
+                    try engine.delete(
+                        id: self.engineID(identifier, rootID: rootID),
+                        base: base,
+                        recursive: options.contains(.recursive)
+                    )
                 } catch let error as EngineError where error.code == "changed" {
                     self.log.error("delete: \(error.localizedDescription, privacy: .public)")
                     self.refreshAfterConflict(engine)
@@ -756,8 +743,9 @@ extension FileProviderExtension: NSFileProviderCustomAction {
                     return
                 }
                 if rawAction == Self.actionCopyLink {
-                    let reply = try engine.call("share_link", ["id": id]) as? [String: Any]
-                    guard let urlString = reply?["url"] as? String, urlString.hasPrefix("https://") else {
+                    let reply = try engine.shareLink(id: id)
+                    let urlString = reply.url
+                    guard urlString.hasPrefix("https://") else {
                         throw EngineError(code: "network", message: "OneDrive returned no sharing link")
                     }
                     DispatchQueue.main.sync {
@@ -769,15 +757,15 @@ extension FileProviderExtension: NSFileProviderCustomAction {
                     completionHandler(nil)
                     return
                 }
-                let field: String
+                let actions = try engine.itemActions(id: id)
+                let chosenURL: String?
                 switch rawAction {
-                case Self.actionShare: field = "share"
-                case Self.actionManageAccess: field = "manageAccess"
-                case Self.actionVersionHistory: field = "versionHistory"
-                default: field = "viewOnline"
+                case Self.actionShare: chosenURL = actions.share
+                case Self.actionManageAccess: chosenURL = actions.manageAccess
+                case Self.actionVersionHistory: chosenURL = actions.versionHistory
+                default: chosenURL = actions.viewOnline
                 }
-                let reply = try engine.call("item_actions", ["id": id]) as? [String: Any]
-                guard let urlString = reply?[field] as? String,
+                guard let urlString = chosenURL,
                       urlString.hasPrefix("https://"),
                       let url = URL(string: urlString) else {
                     throw EngineError(code: "network", message: "OneDrive returned no link for action")
@@ -807,8 +795,8 @@ extension FileProviderExtension: NSFileProviderCustomAction {
         completionHandler: @escaping (Error?) -> Void
     ) {
         do {
-            let meta = try engine.call("item", ["id": itemID]) as? [String: Any]
-            let filename = meta?["name"] as? String ?? ""
+            let meta = try engine.item(id: itemID)
+            let filename = meta?.name ?? ""
             guard OfficeURI.scheme(forFilename: filename) != nil else {
                 throw EngineError(code: "bad_request", message: "This file type does not support Office AutoSave.")
             }
@@ -816,17 +804,16 @@ extension FileProviderExtension: NSFileProviderCustomAction {
             // 1. Try zero-network offline resolution via `bd_office_props_for_path`.
             var remoteURL: String?
             if let props = engine.officeProps(itemID: itemID),
-               let wopiSrc = props["wopiSrc"] as? String,
+               let wopiSrc = props.wopiSrc,
                wopiSrc.hasPrefix("https://") {
                 remoteURL = wopiSrc
             }
 
             // 2. Fall back to Microsoft Graph `web_url` if offline metadata is unavailable.
             if remoteURL == nil {
-                if let reply = try? engine.call("web_url", ["id": itemID]) as? [String: Any],
-                   let urlString = reply["url"] as? String,
-                   urlString.hasPrefix("https://") {
-                    remoteURL = urlString
+                if let reply = try? engine.webUrl(id: itemID),
+                   reply.url.hasPrefix("https://") {
+                    remoteURL = reply.url
                 }
             }
 

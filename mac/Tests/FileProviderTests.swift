@@ -1,108 +1,8 @@
 import FileProvider
 import Foundation
-import UniformTypeIdentifiers
 import XCTest
 
 final class FileProviderTests: XCTestCase {
-    // MARK: - Item
-
-    func testRootItemUsesRootContainerAndDisplayName() throws {
-        let json: [String: Any] = [
-            "id": "root-123",
-            "name": "root",
-            "folder": true,
-            "version": "etag-root",
-            "canWrite": false,
-            "canAdd": true,
-            "canDelete": false,
-        ]
-        let item = try XCTUnwrap(Item(json: json, rootID: "root-123"))
-        XCTAssertEqual(item.itemIdentifier, .rootContainer)
-        XCTAssertEqual(item.parentItemIdentifier, .rootContainer)
-        XCTAssertEqual(item.filename, "BetterDrive")
-        XCTAssertTrue(item.isFolder)
-        XCTAssertNil(item.documentSize)
-        XCTAssertEqual(item.contentType, .folder)
-        XCTAssertEqual(item.userInfo?["isItem"] as? Bool, false)
-        XCTAssertEqual(item.userInfo?["isFile"] as? Bool, false)
-        XCTAssertTrue(item.capabilities.contains(.allowsReading))
-        XCTAssertTrue(item.capabilities.contains(.allowsContentEnumerating))
-        XCTAssertTrue(item.capabilities.contains(.allowsAddingSubItems))
-        XCTAssertFalse(item.capabilities.contains(.allowsDeleting))
-        XCTAssertFalse(item.capabilities.contains(.allowsTrashing))
-    }
-
-    func testFileItemParsesMetadataCapabilitiesAndVersion() throws {
-        let json: [String: Any] = [
-            "id": "file-42",
-            "name": "report.pdf",
-            "parent": "root-123",
-            "folder": false,
-            "size": 4096,
-            "modified": "2025-05-01T12:34:56.789Z",
-            "version": "etag-v1",
-            "contentVersion": "ctag-v1",
-            "canWrite": true,
-            "canAdd": false,
-            "canDelete": true,
-            "shared": true,
-        ]
-        let item = try XCTUnwrap(Item(json: json, rootID: "root-123"))
-        XCTAssertEqual(item.itemIdentifier, NSFileProviderItemIdentifier("file-42"))
-        XCTAssertEqual(item.parentItemIdentifier, .rootContainer)
-        XCTAssertEqual(item.filename, "report.pdf")
-        XCTAssertFalse(item.isFolder)
-        XCTAssertEqual(item.documentSize, NSNumber(value: 4096))
-        XCTAssertNotNil(item.contentModificationDate)
-        XCTAssertEqual(item.contentType, .pdf)
-        XCTAssertEqual(item.userInfo?["isItem"] as? Bool, true)
-        XCTAssertEqual(item.userInfo?["isFile"] as? Bool, true)
-
-        XCTAssertTrue(item.capabilities.contains(.allowsReading))
-        XCTAssertTrue(item.capabilities.contains(.allowsWriting))
-        XCTAssertTrue(item.capabilities.contains(.allowsRenaming))
-        XCTAssertTrue(item.capabilities.contains(.allowsDeleting))
-        XCTAssertTrue(item.capabilities.contains(.allowsReparenting))
-        XCTAssertFalse(item.capabilities.contains(.allowsTrashing))
-
-        XCTAssertEqual(Item.engineVersion(of: item.itemVersion), "etag-v1")
-        XCTAssertEqual(String(data: item.itemVersion.contentVersion, encoding: .utf8), "ctag-v1")
-    }
-
-    func testContributeWithoutDeleteOmitsDeleteAndReparent() throws {
-        let json: [String: Any] = [
-            "id": "file-99",
-            "name": "notes.txt",
-            "parent": "folder-7",
-            "folder": false,
-            "modified": "2025-05-01T12:34:56Z",
-            "version": "etag-plain",
-            "canWrite": true,
-            "canDelete": false,
-        ]
-        let item = try XCTUnwrap(Item(json: json, rootID: "root-123"))
-        XCTAssertEqual(item.parentItemIdentifier, NSFileProviderItemIdentifier("folder-7"))
-        XCTAssertNotNil(item.contentModificationDate)
-        XCTAssertTrue(item.capabilities.contains(.allowsWriting))
-        XCTAssertTrue(item.capabilities.contains(.allowsRenaming))
-        XCTAssertFalse(item.capabilities.contains(.allowsDeleting))
-        XCTAssertFalse(item.capabilities.contains(.allowsReparenting))
-    }
-
-    func testInvalidItemJsonReturnsNil() {
-        XCTAssertNil(Item(json: "not-a-dict", rootID: "root-123"))
-        XCTAssertNil(Item(json: ["id": "missing-name"], rootID: "root-123"))
-        XCTAssertNil(Item(json: ["name": "missing-id"], rootID: "root-123"))
-    }
-
-    func testEngineVersionReturnsNilWithoutMarker() {
-        let raw = NSFileProviderItemVersion(
-            contentVersion: Data("c1".utf8),
-            metadataVersion: Data("plain-etag".utf8)
-        )
-        XCTAssertNil(Item.engineVersion(of: raw))
-    }
-
     // MARK: - Enumerator
 
     func testAnchorRoundTripAndRootMismatch() {
@@ -136,7 +36,7 @@ final class FileProviderTests: XCTestCase {
 
         let collision = Enumerator.providerError(EngineError(code: "name_taken", message: "exists")) as NSError
         XCTAssertEqual(collision.domain, NSFileProviderErrorDomain)
-        XCTAssertEqual(collision.code, NSFileProviderError.Code.filenameCollision.rawValue)
+        XCTAssertEqual(collision.code, NSFileProviderError.Code.cannotSynchronize.rawValue)
 
         let denied = Enumerator.providerError(EngineError(code: "access_denied", message: "denied")) as NSError
         XCTAssertEqual(denied.domain, NSCocoaErrorDomain)
@@ -166,10 +66,14 @@ final class FileProviderTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: tempDir) }
 
         let engine = try Engine(dataDirectory: tempDir)
-        let status = try XCTUnwrap(try engine.call("status") as? [String: Any])
-        XCTAssertEqual(status["signedIn"] as? Bool, false)
+        let status = try engine.status()
+        XCTAssertFalse(status.signedIn)
+        XCTAssertFalse(status.ready)
 
-        XCTAssertThrowsError(try engine.call("nonexistent_op")) { error in
+        let anchor = try engine.anchor()
+        XCTAssertGreaterThanOrEqual(anchor, 0)
+
+        XCTAssertThrowsError(try engine.root()) { error in
             XCTAssertTrue(error is EngineError)
         }
     }

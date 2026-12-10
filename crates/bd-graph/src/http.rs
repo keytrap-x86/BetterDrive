@@ -428,10 +428,7 @@ impl GraphClient {
             drop(permit);
             let resp = match sent {
                 Ok(r) => r,
-                Err(e)
-                    if attempt < MAX_ATTEMPTS
-                        && (e.is_timeout() || e.is_connect() || e.is_request()) =>
-                {
+                Err(e) if attempt < MAX_ATTEMPTS && (e.is_timeout() || e.is_connect() || e.is_request()) => {
                     tracing::warn!(attempt, error = %e, "network error, retrying");
                     bd_activity::waiting(bd_activity::Wait::Network, backoff);
                     run_cancellable(cancel, tokio::time::sleep(backoff)).await?;
@@ -669,10 +666,7 @@ impl GraphClient {
     }
 
     fn evict_download_url(&self, key: &DownloadUrlKey) {
-        self.download_urls
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .remove(key);
+        self.download_urls.lock().unwrap_or_else(|p| p.into_inner()).remove(key);
     }
 
     fn evict_download_url_if_matches(&self, key: &DownloadUrlKey, url: &str) {
@@ -1325,28 +1319,19 @@ impl GraphClient {
                 Err(e) => {
                     let recoverable = matches!(
                         e,
-                        GraphError::NameConflict
-                            | GraphError::Http(_)
-                            | GraphError::Status { status: 416, .. }
+                        GraphError::NameConflict | GraphError::Http(_) | GraphError::Status { status: 416, .. }
                     );
                     if recoverable && resyncs < 4 {
-                        if let Some(next_start) =
-                            run_cancellable(cancel, self.session_next_offset(&session.upload_url))
-                                .await
-                                .ok()
-                                .flatten()
+                        if let Some(next_start) = run_cancellable(cancel, self.session_next_offset(&session.upload_url))
+                            .await
+                            .ok()
+                            .flatten()
                         {
                             if next_start < size && (next_start != offset || matches!(e, GraphError::Http(_))) {
                                 resyncs += 1;
-                                if let Err(sync_err) = sync_hasher_to(
-                                    &mut file,
-                                    src,
-                                    initial,
-                                    &mut hasher,
-                                    &mut hashed_offset,
-                                    next_start,
-                                )
-                                .await
+                                if let Err(sync_err) =
+                                    sync_hasher_to(&mut file, src, initial, &mut hasher, &mut hashed_offset, next_start)
+                                        .await
                                 {
                                     let _ = self.http.delete(&session.upload_url).send().await;
                                     return Err(sync_err);
@@ -1730,7 +1715,13 @@ fn parse_graph_error(body: &str) -> (Option<String>, String) {
     if let Some(title) = extract_html_title(body) {
         return (None, title);
     }
-    let fallback: String = body.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(300).collect();
+    let fallback: String = body
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(300)
+        .collect();
     (None, fallback)
 }
 
@@ -1945,12 +1936,7 @@ fn validate_content_range(
 
 #[async_trait]
 impl RemoteDrive for GraphClient {
-    async fn download(
-        &mut self,
-        id: &str,
-        dest: &Path,
-        expected: &DownloadExpectation,
-    ) -> Result<DownloadReceipt> {
+    async fn download(&mut self, id: &str, dest: &Path, expected: &DownloadExpectation) -> Result<DownloadReceipt> {
         self.download_cancellable(id, dest, expected, None, None).await
     }
 
@@ -2185,9 +2171,7 @@ fn sharepoint_site_candidates(raw_url: &str) -> Option<Vec<(String, String, Opti
     }
     // If URL looks like /sites/<Site>/<Library...>, try /sites/<Site> first with <Library> as hint,
     // then the full path in case of a subsite, and finally root site.
-    if segments.len() >= 3
-        && (segments[0].eq_ignore_ascii_case("sites") || segments[0].eq_ignore_ascii_case("teams"))
-    {
+    if segments.len() >= 3 && (segments[0].eq_ignore_ascii_case("sites") || segments[0].eq_ignore_ascii_case("teams")) {
         let site_path = format!("{}/{}", segments[0], segments[1]);
         let lib_hint = segments[2].clone();
         out.push((host.clone(), site_path, Some(lib_hint)));
@@ -2240,7 +2224,11 @@ fn select_library_drive(
     let to_resolved = |d: &serde_json::Value| -> Option<ResolvedLibraryDrive> {
         let drive_id = d["id"].as_str()?.to_owned();
         let name = d["name"].as_str().unwrap_or_default();
-        let web_url = d["webUrl"].as_str().unwrap_or_default().trim_end_matches('/').to_owned();
+        let web_url = d["webUrl"]
+            .as_str()
+            .unwrap_or_default()
+            .trim_end_matches('/')
+            .to_owned();
         let list_id = d["sharePointIds"]["listId"]
             .as_str()
             .map(|s| s.trim_matches(|c| c == '{' || c == '}').to_lowercase())
@@ -2257,7 +2245,8 @@ fn select_library_drive(
     if let Some(target) = target_url.map(normalize_url).filter(|u| !u.is_empty()) {
         if let Some(matched) = drives.iter().find(|d| {
             d["webUrl"].as_str().map(normalize_url).is_some_and(|u| {
-                !u.is_empty() && (u == target || target.starts_with(&format!("{u}/")) || u.starts_with(&format!("{target}/")))
+                !u.is_empty()
+                    && (u == target || target.starts_with(&format!("{u}/")) || u.starts_with(&format!("{target}/")))
             })
         }) {
             return to_resolved(matched);
@@ -2281,8 +2270,7 @@ fn select_library_drive(
             name.eq_ignore_ascii_case(hint)
                 || last_seg.eq_ignore_ascii_case(hint)
                 || (is_default_docs
-                    && (last_seg.eq_ignore_ascii_case("Shared Documents")
-                        || name.eq_ignore_ascii_case("Documents")))
+                    && (last_seg.eq_ignore_ascii_case("Shared Documents") || name.eq_ignore_ascii_case("Documents")))
         }) {
             return to_resolved(matched);
         }
@@ -2333,7 +2321,9 @@ fn parse_item_web_actions(v: &serde_json::Value) -> Result<ItemWebActions> {
         .unwrap_or_default()
         .trim_matches(|c| c == '{' || c == '}');
     let item_id = sp["listItemId"].as_str().unwrap_or_default().trim();
-    let (share, manage_access, version_history) = if let Some(site) = site.filter(|_| !list.is_empty() && !item_id.is_empty()) {
+    let (share, manage_access, version_history) = if let Some(site) =
+        site.filter(|_| !list.is_empty() && !item_id.is_empty())
+    {
         let encoded_list = encode_query_value(list);
         let encoded_item_id = encode_query_value(item_id);
         (
@@ -2368,7 +2358,10 @@ mod tests {
             }
         });
         let a = parse_item_web_actions(&v).unwrap();
-        assert_eq!(a.view_online, "https://contoso.sharepoint.com/sites/Team/Documents/Plan.xlsx");
+        assert_eq!(
+            a.view_online,
+            "https://contoso.sharepoint.com/sites/Team/Documents/Plan.xlsx"
+        );
         assert_eq!(
             a.share,
             "https://contoso.sharepoint.com/sites/Team/_layouts/15/sharedialog.aspx?listId=11111111-2222-3333-4444-555555555555&listItemId=42&clientId=sharePoint&ma=0"
@@ -2476,7 +2469,10 @@ mod tests {
             .unwrap()
             .iter()
             .any(|r| r.headers.contains_key("authorization"));
-        assert!(!leaked, "Bearer token must never be sent to pre-authenticated storage URL");
+        assert!(
+            !leaked,
+            "Bearer token must never be sent to pre-authenticated storage URL"
+        );
     }
 
     #[tokio::test]
@@ -2531,8 +2527,16 @@ mod tests {
 
     #[test]
     fn sharepoint_site_candidates_splits_site_and_library() {
-        let cands = sharepoint_site_candidates("https://contoso.sharepoint.com/sites/Engineering/Shared%20Documents").unwrap();
-        assert_eq!(cands[0], ("contoso.sharepoint.com".into(), "sites/Engineering".into(), Some("Shared Documents".into())));
+        let cands =
+            sharepoint_site_candidates("https://contoso.sharepoint.com/sites/Engineering/Shared%20Documents").unwrap();
+        assert_eq!(
+            cands[0],
+            (
+                "contoso.sharepoint.com".into(),
+                "sites/Engineering".into(),
+                Some("Shared Documents".into())
+            )
+        );
     }
 
     #[test]

@@ -325,11 +325,7 @@ pub trait RemoteDrive: DeltaSource {
     }
 
     /// Fetches the current metadata for one item on another drive.
-    async fn get_item_in_drive(
-        &mut self,
-        remote_drive_id: &str,
-        remote_item_id: &str,
-    ) -> Result<bd_model::RemoteItem> {
+    async fn get_item_in_drive(&mut self, remote_drive_id: &str, remote_item_id: &str) -> Result<bd_model::RemoteItem> {
         let _ = (remote_drive_id, remote_item_id);
         Err(GraphError::NotFound)
     }

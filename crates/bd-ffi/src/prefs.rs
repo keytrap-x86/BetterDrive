@@ -62,10 +62,7 @@ impl Prefs {
     /// Returns `true` if `rel_path` (using `/` or `\`) matches either a basename
     /// rule in `exclude` or a relative-path / directory-name rule in `exclude_paths`.
     pub fn excludes_path(&self, rel_path: &str) -> bool {
-        let segments: Vec<&str> = rel_path
-            .split(['/', '\\'])
-            .filter(|s| !s.is_empty())
-            .collect();
+        let segments: Vec<&str> = rel_path.split(['/', '\\']).filter(|s| !s.is_empty()).collect();
         let Some(&basename) = segments.last() else {
             return false;
         };
@@ -107,10 +104,7 @@ pub fn normalize_path_pattern(typed: &str) -> Option<String> {
 /// - A multi-segment pattern (e.g. `Projects/Build`, `work/*/cache`) matches the path or any directory
 ///   prefix of the path anchored at the drive root (and supports `**` to match zero or more segments).
 fn matches_path_segments(pattern: &str, path_segments: &[&str]) -> bool {
-    let pat_segments: Vec<&str> = pattern
-        .split(['/', '\\'])
-        .filter(|s| !s.is_empty())
-        .collect();
+    let pat_segments: Vec<&str> = pattern.split(['/', '\\']).filter(|s| !s.is_empty()).collect();
     if pat_segments.is_empty() || path_segments.is_empty() {
         return false;
     }
@@ -384,7 +378,11 @@ mod tests {
 
         Prefs::default().save(&data_dir).unwrap();
         let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode(parent.path()), 0o755, "parent dir above data_dir must not be modified");
+        assert_eq!(
+            mode(parent.path()),
+            0o755,
+            "parent dir above data_dir must not be modified"
+        );
         assert_eq!(mode(&data_dir) & 0o077, 0);
         assert_eq!(mode(&data_dir.join(PREFS_FILE)) & 0o077, 0);
     }
@@ -393,8 +391,14 @@ mod tests {
     fn path_patterns_normalize_and_preserve_bare_directory_names() {
         assert_eq!(normalize_path_pattern("node_modules"), Some("node_modules".into()));
         assert_eq!(normalize_path_pattern(" .git/ "), Some(".git".into()));
-        assert_eq!(normalize_path_pattern("/Projects/Build/"), Some("Projects/Build".into()));
-        assert_eq!(normalize_path_pattern(r"\Work\\Temp\Cache\"), Some("Work/Temp/Cache".into()));
+        assert_eq!(
+            normalize_path_pattern("/Projects/Build/"),
+            Some("Projects/Build".into())
+        );
+        assert_eq!(
+            normalize_path_pattern(r"\Work\\Temp\Cache\"),
+            Some("Work/Temp/Cache".into())
+        );
         assert_eq!(normalize_path_pattern("work/*/cache"), Some("work/*/cache".into()));
         assert_eq!(normalize_path_pattern("*"), None);
         assert_eq!(normalize_path_pattern("**"), None);

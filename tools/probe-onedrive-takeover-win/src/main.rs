@@ -29,7 +29,9 @@ mod win_spike {
         restore_pin_states, same_path_ci, TakeoverOptions,
     };
     use cloud_filter::placeholder::PinState;
-    use cloud_filter::root::{HydrationPolicy, HydrationType, PopulationType, SecurityId, SyncRootIdBuilder, SyncRootInfo};
+    use cloud_filter::root::{
+        HydrationPolicy, HydrationType, PopulationType, SecurityId, SyncRootIdBuilder, SyncRootInfo,
+    };
     use winreg::enums::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ};
     use winreg::RegKey;
 
@@ -184,7 +186,11 @@ mod win_spike {
         }
     }
 
-    fn register_dummy_root(provider: &str, account: &str, path: &Path) -> Result<cloud_filter::root::SyncRootId, String> {
+    fn register_dummy_root(
+        provider: &str,
+        account: &str,
+        path: &Path,
+    ) -> Result<cloud_filter::root::SyncRootId, String> {
         let sid = SecurityId::current_user().map_err(|e| e.to_string())?;
         let id = SyncRootIdBuilder::new(provider)
             .user_security_id(sid)
@@ -213,7 +219,10 @@ mod win_spike {
         let _ = std::fs::remove_dir_all(&sandbox);
         std::fs::create_dir_all(sandbox.join("Docs")).map_err(|e| e.to_string())?;
 
-        println!("\nRunning Windows Cloud Files in-place takeover sandbox at {}...", sandbox.display());
+        println!(
+            "\nRunning Windows Cloud Files in-place takeover sandbox at {}...",
+            sandbox.display()
+        );
 
         let old_id = register_dummy_root("SimulatedOneDrive", "sandbox", &sandbox)?;
         let mut guard = CleanupGuard {
@@ -236,18 +245,40 @@ mod win_spike {
         std::fs::write(&unsynced_path, unsynced_bytes).map_err(|e| e.to_string())?;
 
         // Convert files into simulated OneDrive placeholders (foreign binary blobs).
-        convert_for_test(&hydrated_path, b"OD_FOREIGN_BLOB_1".to_vec(), false, PinState::Unspecified)?;
+        convert_for_test(
+            &hydrated_path,
+            b"OD_FOREIGN_BLOB_1".to_vec(),
+            false,
+            PinState::Unspecified,
+        )?;
         convert_for_test(&pinned_path, b"OD_FOREIGN_BLOB_2".to_vec(), false, PinState::Pinned)?;
-        convert_for_test(&dehydrated_path, b"OD_FOREIGN_BLOB_3".to_vec(), true, PinState::Unspecified)?;
+        convert_for_test(
+            &dehydrated_path,
+            b"OD_FOREIGN_BLOB_3".to_vec(),
+            true,
+            PinState::Unspecified,
+        )?;
 
         // 1. Pre-flight audit (strictly non-hydrating).
         let audit = audit_folder(&sandbox);
-        println!("  Pre-audit: hydrated={}, dehydrated={}, pinned={}", audit.hydrated_files, audit.dehydrated_files, audit.pinned_relative_paths.len());
+        println!(
+            "  Pre-audit: hydrated={}, dehydrated={}, pinned={}",
+            audit.hydrated_files,
+            audit.dehydrated_files,
+            audit.pinned_relative_paths.len()
+        );
         if audit.dehydrated_files != 1 {
             return Err(format!("expected 1 dehydrated file, got {}", audit.dehydrated_files));
         }
-        if !audit.pinned_relative_paths.iter().any(|p| same_path_ci(p, Path::new(r"Docs\offline-deck.txt"))) {
-            return Err(format!("pinned file missing from pre-audit snapshot: {:?}", audit.pinned_relative_paths));
+        if !audit
+            .pinned_relative_paths
+            .iter()
+            .any(|p| same_path_ci(p, Path::new(r"Docs\offline-deck.txt")))
+        {
+            return Err(format!(
+                "pinned file missing from pre-audit snapshot: {:?}",
+                audit.pinned_relative_paths
+            ));
         }
 
         // 2. Run in-place takeover preparation.
@@ -278,7 +309,12 @@ mod win_spike {
         // 3. Register BetterDrive at the EXACT same path and restore PinState.
         let bd_id = register_dummy_root("BetterDriveTest", "sandbox", &sandbox)?;
         guard.ids.push(bd_id);
-        convert_for_test(&pinned_path, b"BD_ITEM_ID\nHASH_V1".to_vec(), false, PinState::Unspecified)?;
+        convert_for_test(
+            &pinned_path,
+            b"BD_ITEM_ID\nHASH_V1".to_vec(),
+            false,
+            PinState::Unspecified,
+        )?;
         let (restored, skipped) = restore_pin_states(&sandbox, &report.pre_audit.pinned_relative_paths);
         println!("  Pin restoration: restored={restored}, skipped={skipped}");
         if restored != 1 || pin_state_of(&pinned_path) != Some(PinState::Pinned) {

@@ -4,14 +4,18 @@
 //! All data lookup happens synchronously against the shared App Group SQLite
 //! database and sidecar hash file via [`OfficeCore`], with zero network I/O.
 
+#[cfg(feature = "macos-office-xpc")]
 use std::ffi::{c_char, CStr};
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(feature = "macos-office-xpc")]
+use std::path::PathBuf;
 
 use base64::Engine as _;
 use serde_json::json;
 
 use crate::office_integration::core::{OfficeCore, OfficeError, OfficeFileProps, RootConfig};
 use crate::office_integration::OfficeIntegration;
+#[cfg(feature = "macos-office-xpc")]
 use crate::{to_c, BdHandle};
 
 pub struct MacosOfficeIntegration {
@@ -26,7 +30,9 @@ impl Default for MacosOfficeIntegration {
 
 impl MacosOfficeIntegration {
     pub fn new() -> Self {
-        Self { core: OfficeCore::new() }
+        Self {
+            core: OfficeCore::new(),
+        }
     }
 
     pub fn core(&self) -> &OfficeCore {
@@ -98,6 +104,7 @@ pub fn props_to_json(props: &OfficeFileProps) -> serde_json::Value {
 /// # Safety
 /// - `handle` must be a valid pointer returned by `bd_open`.
 /// - `mount_point`, `local_path`, and `item_id` must be valid NUL-terminated UTF-8 strings (or NULL).
+#[cfg(feature = "macos-office-xpc")]
 #[no_mangle]
 pub unsafe extern "C" fn bd_office_props_for_path(
     handle: *mut BdHandle,

@@ -1,7 +1,7 @@
 //! Linux adapter: shows a drive as an on-demand folder, through FUSE.
 //!
 //! The folder is a mount point: nothing in it takes disk space until it is
-//! read. A [`Source`](bd_cloudfiles::Source) says what each folder contains
+//! read. A [`Source`](bd_adapter_core::Source) says what each folder contains
 //! and gives the bytes of a file when a program reads them; what was read
 //! stays in a cache that can be emptied at any time.
 //!
@@ -26,22 +26,7 @@ pub use mount::{mount, release, Mount, Options};
 /// they edit (lock files, swap files, files written before a rename)? Such
 /// files stay on this computer.
 pub fn is_scratch(name: &str) -> bool {
-    name.starts_with(".goutputstream-")
-        || name.starts_with(".~lock.")
-        || name.starts_with(".#")
-        || name.starts_with(".nfs")
-        || name.starts_with(".fuse_hidden")
-        || name.starts_with(".Trash-")
-        || name.starts_with(".trash-")
-        || name.ends_with('~')
-        || name.ends_with(".swp")
-        || name.ends_with(".swx")
-        || name.ends_with(".swo")
-        || name.ends_with(".part")
-        || name.ends_with(".crdownload")
-        || name.ends_with(".betterdrive-move")
-        || name == "4913"
-        || name == ".directory"
+    bd_model::names::is_scratch_file(name)
 }
 
 /// Is this the name of a program that reads every file it finds to index it
@@ -83,7 +68,13 @@ mod tests {
 
     #[test]
     fn working_files_of_programs_are_recognised() {
-        for name in [".goutputstream-AB12CD", ".~lock.report.odt#", "notes.txt~", ".notes.txt.swp", "4913"] {
+        for name in [
+            ".goutputstream-AB12CD",
+            ".~lock.report.odt#",
+            "notes.txt~",
+            ".notes.txt.swp",
+            "4913",
+        ] {
             assert!(is_scratch(name), "{name}");
         }
         for name in ["report.odt", "swp", "part", "a~b.txt"] {

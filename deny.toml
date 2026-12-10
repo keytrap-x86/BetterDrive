@@ -14,15 +14,12 @@ no-default-features = false
 
 [advisories]
 version = 2
-# Warn on yanked crates (serde 1.0.229 is currently locked in Cargo.lock).
-yanked = "warn"
 ignore = [
-    # Pre-existing advisories tracked separately from workspace dependency centralization:
-    { id = "RUSTSEC-2026-0459", reason = "Transitive via rusqlite 0.32 / libsqlite3-sys 0.30.1; upgrading rusqlite is tracked separately" },
-    { id = "RUSTSEC-2026-0543", reason = "chrono 0.4 unmaintained notice; also pulled transitively by gpui-pre" },
-    { id = "RUSTSEC-2026-0649", reason = "serde_json 1.0.154 advisory; RawValue is not used in BetterDrive" },
-    { id = "RUSTSEC-2026-0650", reason = "serde_json 1.0.154 advisory; upgrading serde_json is tracked separately" },
-    { id = "RUSTSEC-2026-0659", reason = "serde_json 1.0.154 advisory; upgrading serde_json is tracked separately" },
+    # rusqlite 0.32 bundles SQLite < 3.54.0; BetterDrive only opens its own local state database,
+    # never untrusted external SQLite + WAL file pairs.
+    { id = "RUSTSEC-2026-0459", reason = "BetterDrive only opens its own local state database, not untrusted SQLite+WAL files" },
+    # chrono is pulled in transitively by gpui-pre with no drop-in upgrade.
+    { id = "RUSTSEC-2026-0543", reason = "chrono is a transitive dependency of gpui-pre with no drop-in replacement" },
 ]
 
 [licenses]
@@ -33,18 +30,23 @@ allow = [
     "MIT",
     "Apache-2.0",
     "Apache-2.0 WITH LLVM-exception",
+    "0BSD",
     "BSD-2-Clause",
     "BSD-3-Clause",
-    "ISC",
-    "Unicode-3.0",
-    "Zlib",
     "BSL-1.0",
     "CC0-1.0",
-    "0BSD",
-    "MPL-2.0",
     "CDLA-Permissive-2.0",
+    "ISC",
+    "MIT-0",
+    "MPL-2.0",
+    "Unicode-3.0",
     "Unlicense",
+    "Zlib",
 ]
+
+[licenses.private]
+# Allow internal publish = false helper tools under tools/.
+ignore = true
 
 [bans]
 multiple-versions = "deny"

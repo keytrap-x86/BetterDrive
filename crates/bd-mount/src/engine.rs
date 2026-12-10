@@ -2,10 +2,10 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use bd_adapter_core::{Entry, ReplaceOutcome, Source, SourceError};
 use bd_auth::Authenticator;
 #[cfg(windows)]
 use bd_cloudfiles::Presentation;
-use bd_cloudfiles::{Entry, ReplaceOutcome, Source, SourceError};
 use bd_ffi::write::{self, Guard, Op, Plan, WriteError};
 use bd_graph::GraphClient;
 use bd_provider::Provider;
@@ -138,7 +138,7 @@ pub enum Event {
         reason: String,
     },
     /// The folder was brought in line with OneDrive.
-    Refreshed(bd_cloudfiles::Refreshed),
+    Refreshed(bd_adapter_core::Refreshed),
     /// OneDrive could not be read or the folder could not be refreshed.
     Trouble(String),
 }
@@ -420,9 +420,7 @@ impl Drive {
 
     /// Checks a change against permissions and any configured write scope, without any network call.
     fn check(&self, op: Op) -> Result<Plan, SourceError> {
-        let provider = self
-            .locked()
-            .map_err(|m| SourceError::new("internal", m, true))?;
+        let provider = self.locked().map_err(|m| SourceError::new("internal", m, true))?;
         let guard = Guard {
             store: provider.store(),
             drive: self.drive_id,
@@ -527,10 +525,6 @@ impl Drive {
                 same_parent.then(|| (id.clone(), bd_model::ItemPermissions::EDIT))
             }
         };
-        let lock_target = match &op {
-            Op::Replace { id, .. } | Op::Delete { id, .. } | Op::Move { id, .. } => Some(id.clone()),
-            _ => None,
-        };
         let apply_reactive_error = |e: &WriteError| {
             if matches!(e, WriteError::AccessDenied(_)) {
                 if let (Some((target, bit)), Ok(provider)) = (&reactive_perm_target, self.locked()) {
@@ -538,38 +532,27 @@ impl Drive {
                     if let Ok(Some(row)) = provider.store().remote_get(self.drive_id, target) {
                         if let Some(mid) = row.mount_id {
                             let _ = provider.store().mark_mount_read_only(self.drive_id, mid);
-                        } else if let Ok(Some(m)) =
-                            provider.store().get_mount_by_anchor(self.drive_id, target)
-                        {
+                        } else if let Ok(Some(m)) = provider.store().get_mount_by_anchor(self.drive_id, target) {
                             let _ = provider.store().mark_mount_read_only(self.drive_id, m.mount_id);
                         }
                     }
                 }
-            } else if matches!(e, WriteError::Locked(_)) {
-                if let (Some(target), Ok(provider)) = (&lock_target, self.locked()) {
-                    let _ = provider.store().remote_set_perm_bit(
-                        self.drive_id,
-                        target,
-                        bd_model::ItemPermissions::CHECKED_OUT_OTHER,
-                    );
-                }
             }
+            // Note: do NOT persist transient HTTP 423 / `resourceLocked` errors into
+            // `CHECKED_OUT_OTHER` — open-file locks release on OneDrive without a delta
+            // unlock event, so caching them locally permanently blocks subsequent retries.
         };
         let recorded = if structural {
             let plan = self.check(op)?;
             let must_queue = if paused {
                 true
             } else {
-                let provider = self
-                    .locked()
-                    .map_err(|m| SourceError::new("internal", m, true))?;
+                let provider = self.locked().map_err(|m| SourceError::new("internal", m, true))?;
                 bd_ffi::outbox::must_queue_structural(provider.store(), self.drive_id, plan.op())
                     .map_err(|e| SourceError::new("internal", e.to_string(), true))?
             };
             if must_queue {
-                let provider = self
-                    .locked()
-                    .map_err(|m| SourceError::new("internal", m, true))?;
+                let provider = self.locked().map_err(|m| SourceError::new("internal", m, true))?;
                 let queued = bd_ffi::outbox::enqueue_structural(provider.store(), self.drive_id, &plan)
                     .map_err(|e| self.fail(e))?;
                 return match queued {
@@ -596,9 +579,7 @@ impl Drive {
                 }
                 Err(e) => {
                     if write::is_transient_write_error(&e) {
-                        let provider = self
-                            .locked()
-                            .map_err(|m| SourceError::new("internal", m, true))?;
+                        let provider = self.locked().map_err(|m| SourceError::new("internal", m, true))?;
                         let guard = Guard {
                             store: provider.store(),
                             drive: self.drive_id,
@@ -629,9 +610,7 @@ impl Drive {
                     return Err(err);
                 }
             };
-            let provider = self
-                .locked()
-                .map_err(|m| SourceError::new("internal", m, true))?;
+            let provider = self.locked().map_err(|m| SourceError::new("internal", m, true))?;
             let guard = Guard {
                 store: provider.store(),
                 drive: self.drive_id,
@@ -685,9 +664,7 @@ impl Drive {
             }
         };
         self.clear_downloading();
-        let provider = self
-            .locked()
-            .map_err(|m| SourceError::new("internal", m, true))?;
+        let provider = self.locked().map_err(|m| SourceError::new("internal", m, true))?;
         let make_entry = |item: bd_provider::Item| {
             let writable = Some(self.item_writable(provider.store(), &item));
             entry_of(item, writable)
@@ -833,11 +810,8 @@ impl Source for Drive {
         let provider = self.locked()?;
         let is_root = folder_id == self.root_id;
         let prefs = is_root.then(bd_ffi::prefs::current);
-        let is_hidden_root_folder = |item: &bd_provider::Item| {
-            prefs
-                .as_ref()
-                .is_some_and(|p| item.is_folder && p.hides(&item.id))
-        };
+        let is_hidden_root_folder =
+            |item: &bd_provider::Item| prefs.as_ref().is_some_and(|p| item.is_folder && p.hides(&item.id));
         if let Some(item) = provider.child(folder_id, name).map_err(|e| e.to_string())? {
             if is_hidden_root_folder(&item) {
                 return Ok(None);
@@ -879,8 +853,8 @@ impl Source for Drive {
             Some((rd, ri)) => (self.graph.clone().for_drive(rd.clone()), ri.as_str()),
             None => (self.graph.clone(), file_id),
         };
-        let (size, result) = if len > bd_cloudfiles::CHUNK {
-            let slices: Vec<(u64, u64)> = bd_cloudfiles::chunks(offset, offset.saturating_add(len)).collect();
+        let (size, result) = if len > bd_adapter_core::CHUNK {
+            let slices: Vec<(u64, u64)> = bd_adapter_core::chunks(offset, offset.saturating_add(len)).collect();
             let join_parts = |parts: Vec<Vec<u8>>| {
                 let mut out = Vec::with_capacity(parts.iter().map(Vec::len).sum());
                 for part in parts {
@@ -941,9 +915,10 @@ impl Source for Drive {
                             .map(|item| (item.size, item.etag))
                     },
                     |fresh_etag| match fresh_etag {
-                        Some(etag) => self
-                            .runtime
-                            .block_on(graph.download_range_matching(target_id, offset, len, Some(etag))),
+                        Some(etag) => {
+                            self.runtime
+                                .block_on(graph.download_range_matching(target_id, offset, len, Some(etag)))
+                        }
                         None => self.runtime.block_on(graph.download_range(target_id, offset, len)),
                     },
                 ),
@@ -977,7 +952,7 @@ impl Source for Drive {
         end: u64,
         on_chunk: &mut dyn FnMut(u64, Vec<u8>) -> Result<(), String>,
     ) -> Result<(), String> {
-        let mut iter = bd_cloudfiles::chunks(start, end);
+        let mut iter = bd_adapter_core::chunks(start, end);
         let Some((first_offset, first_len)) = iter.next() else {
             return Ok(());
         };
@@ -1454,7 +1429,7 @@ fn prepare(config: &Config, local_nudge: Arc<Notify>) -> Result<Prepared, String
         downloading: DownloadCache::default(),
         account: config.data_dir.to_string_lossy().into_owned(),
     });
-    let wakeup: bd_cloudfiles::Wakeup = Arc::new(move || local_nudge.notify_one());
+    let wakeup: bd_adapter_core::Wakeup = Arc::new(move || local_nudge.notify_one());
     #[cfg(windows)]
     let mounted = {
         let mounted = Arc::new(
@@ -1486,10 +1461,8 @@ fn prepare(config: &Config, local_nudge: Arc<Notify>) -> Result<Prepared, String
                 tokio::spawn(async move {
                     if let Ok(info) = graph_bg.drive_info().await {
                         bd_ffi::cache_drive_metadata(&office_dir, &info);
-                        let _ = bd_ffi::office_integration::windows::register_betterdrive_root(
-                            &office_dir,
-                            &office_folder,
-                        );
+                        let _ =
+                            bd_ffi::office_integration::windows::register_betterdrive_root(&office_dir, &office_folder);
                     }
                 });
             }
@@ -1543,7 +1516,7 @@ async fn run_local_loop<P, F, Fut>(
 ) where
     P: FnMut() -> bool,
     F: FnMut() -> Fut,
-    Fut: std::future::Future<Output = bd_cloudfiles::Sent>,
+    Fut: std::future::Future<Output = bd_adapter_core::Sent>,
 {
     let mut ticks = tokio::time::interval(fallback_tick);
     ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -1609,7 +1582,11 @@ async fn serve(
             return;
         }
     };
-    bd_activity::log_info("folder", &folder_label, format!("Folder engine started ({})", config.folder.display()));
+    bd_activity::log_info(
+        "folder",
+        &folder_label,
+        format!("Folder engine started ({})", config.folder.display()),
+    );
     #[cfg(windows)]
     let _ = ready.send(Ok(()));
     #[cfg(target_os = "linux")]
@@ -1755,9 +1732,7 @@ async fn serve(
                         drive.clear_downloading();
                         refresh = true;
                     }
-                    if let Ok(mount_scan) =
-                        bd_sync::observe_mounts(&mut delta, &mut updates, drive_id, |_| {}).await
-                    {
+                    if let Ok(mount_scan) = bd_sync::observe_mounts(&mut delta, &mut updates, drive_id, |_| {}).await {
                         if mount_scan.upserted + mount_scan.deleted > 0 {
                             drive.clear_downloading();
                             refresh = true;
@@ -1851,7 +1826,9 @@ async fn serve(
                         bd_activity::log_info(
                             "folder",
                             &remote_label,
-                            format!("Restored offline pin state on {restored} item(s) after takeover ({skipped} skipped)"),
+                            format!(
+                                "Restored offline pin state on {restored} item(s) after takeover ({skipped} skipped)"
+                            ),
                         );
                     }
                     if done.skipped > 0 {
@@ -1940,7 +1917,7 @@ mod tests {
     use std::sync::Arc;
     use std::time::{Duration, Instant};
 
-    use bd_cloudfiles::Sent;
+    use bd_adapter_core::Sent;
     use bd_ffi::write::WriteError;
     use bd_graph::GraphError;
     use bd_model::{AccountKind, ItemPermissions, RemoteChange, RemoteItem};
@@ -2265,7 +2242,10 @@ mod tests {
             loads.set(loads.get() + 1);
             ("docs/a.bin".into(), 2_000_000, Some("etag-v1".into()))
         });
-        assert_eq!((path.as_str(), size, etag.as_deref()), ("docs/a.bin", 2_000_000, Some("etag-v1")));
+        assert_eq!(
+            (path.as_str(), size, etag.as_deref()),
+            ("docs/a.bin", 2_000_000, Some("etag-v1"))
+        );
         assert_eq!(loads.get(), 1);
 
         // Chunk 1 (force_reload == false) reuses cached v1 metadata without reloading.
@@ -2273,7 +2253,10 @@ mod tests {
             loads.set(loads.get() + 1);
             ("docs/a.bin".into(), 3_000_000, Some("etag-v2".into()))
         });
-        assert_eq!((path.as_str(), size, etag.as_deref()), ("docs/a.bin", 2_000_000, Some("etag-v1")));
+        assert_eq!(
+            (path.as_str(), size, etag.as_deref()),
+            ("docs/a.bin", 2_000_000, Some("etag-v1"))
+        );
         assert_eq!(loads.get(), 1);
 
         // Fresh read at offset 0 (force_reload == true) reloads v2 metadata from state.db.
@@ -2281,7 +2264,10 @@ mod tests {
             loads.set(loads.get() + 1);
             ("docs/a.bin".into(), 3_000_000, Some("etag-v2".into()))
         });
-        assert_eq!((path.as_str(), size, etag.as_deref()), ("docs/a.bin", 3_000_000, Some("etag-v2")));
+        assert_eq!(
+            (path.as_str(), size, etag.as_deref()),
+            ("docs/a.bin", 3_000_000, Some("etag-v2"))
+        );
         assert_eq!(loads.get(), 2);
 
         // Subsequent chunk 1 now reuses v2 without reloading.
@@ -2312,7 +2298,10 @@ mod tests {
             loads.set(loads.get() + 1);
             ("docs/a.bin".into(), 2_097_152, Some("etag-v2".into()))
         });
-        assert_eq!((path.as_str(), size, etag.as_deref()), ("docs/a.bin", 2_097_152, Some("etag-v2")));
+        assert_eq!(
+            (path.as_str(), size, etag.as_deref()),
+            ("docs/a.bin", 2_097_152, Some("etag-v2"))
+        );
         assert_eq!(loads.get(), 2);
     }
 
@@ -2481,8 +2470,12 @@ mod tests {
         bd_ffi::prefs::store(dir.path(), bd_ffi::prefs::Prefs::default()).unwrap();
     }
 
-
-    fn build_drive(store: Store, drive_id: i64, write_folder: WriteFolder, fixed: Option<String>) -> (Drive, tokio::runtime::Runtime, tempfile::TempDir) {
+    fn build_drive(
+        store: Store,
+        drive_id: i64,
+        write_folder: WriteFolder,
+        fixed: Option<String>,
+    ) -> (Drive, tokio::runtime::Runtime, tempfile::TempDir) {
         let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
         let dir = tempfile::tempdir().unwrap();
         let auth = Arc::new(Authenticator::new(dir.path().join("token.json")));
@@ -2505,7 +2498,9 @@ mod tests {
 
     fn seed_permission_tree() -> (Store, i64) {
         let mut store = Store::open_in_memory().unwrap();
-        let acc = store.upsert_account(AccountKind::Business, None, "user@example.com").unwrap();
+        let acc = store
+            .upsert_account(AccountKind::Business, None, "user@example.com")
+            .unwrap();
         let drive_id = store.upsert_drive(acc, "drive-1").unwrap();
         let changes = vec![
             item("root", None, "root", true),
@@ -2526,7 +2521,9 @@ mod tests {
         ];
         store.apply_delta_page(drive_id, &changes, None, Some("delta")).unwrap();
 
-        store.remote_set_perms(drive_id, "inside_ro_file", ItemPermissions::READ_ONLY).unwrap();
+        store
+            .remote_set_perms(drive_id, "inside_ro_file", ItemPermissions::READ_ONLY)
+            .unwrap();
         store
             .remote_set_perms(
                 drive_id,
@@ -2542,7 +2539,11 @@ mod tests {
             )
             .unwrap();
         store
-            .remote_set_perms(drive_id, "inside_add_only_dir", ItemPermissions::from_bits(ItemPermissions::ADD))
+            .remote_set_perms(
+                drive_id,
+                "inside_add_only_dir",
+                ItemPermissions::from_bits(ItemPermissions::ADD),
+            )
             .unwrap();
         store
             .remote_set_perms(
@@ -2558,7 +2559,9 @@ mod tests {
                 ItemPermissions::FULL.with(ItemPermissions::REQUIRE_CHECKOUT),
             )
             .unwrap();
-        store.remote_set_perms(drive_id, "inside_ro_dir", ItemPermissions::READ_ONLY).unwrap();
+        store
+            .remote_set_perms(drive_id, "inside_ro_dir", ItemPermissions::READ_ONLY)
+            .unwrap();
 
         (store, drive_id)
     }
@@ -2655,7 +2658,9 @@ mod tests {
     fn depth5_listing_precomputed_writability_benchmark() {
         let build_depth5 = |write_folder: WriteFolder, fixed: Option<String>| {
             let mut store = Store::open_in_memory().unwrap();
-            let acc = store.upsert_account(AccountKind::Business, None, "bench@example.com").unwrap();
+            let acc = store
+                .upsert_account(AccountKind::Business, None, "bench@example.com")
+                .unwrap();
             let drive_id = store.upsert_drive(acc, "drive-bench").unwrap();
             let mut changes = Vec::with_capacity(506);
             changes.push(item("root", None, "root", true));
@@ -2721,7 +2726,6 @@ mod tests {
             after_all, before_probes_all, after_scoped, before_probes_scoped
         );
     }
-
 
     #[test]
     fn plan_incremental_refresh_resolves_updates_deletes_and_cross_parent_moves() {
@@ -2808,12 +2812,7 @@ mod tests {
         bd_ffi::prefs::store(dir.path(), prefs).unwrap();
 
         // Nested hidden folder `d_arch` under `d_work` is filtered out at non-root depth.
-        let work_children: Vec<String> = drive
-            .children("d_work")
-            .unwrap()
-            .into_iter()
-            .map(|e| e.name)
-            .collect();
+        let work_children: Vec<String> = drive.children("d_work").unwrap().into_iter().map(|e| e.name).collect();
         assert_eq!(work_children, vec!["Projects"]);
 
         // Hidden folder itself and its descendants return empty listings.
