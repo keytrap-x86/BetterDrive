@@ -296,7 +296,7 @@ mod planner {
 
     fn classify_file_scrub(path: PathBuf, file_len: u64, info: FilePlaceholderMeta) -> FileScrubAction {
         let dehydrated = info.dehydrated_flag || info.on_disk < file_len;
-        if dehydrated && info.modified == 0 && file_len > 0 {
+        if (info.dehydrated_flag || (dehydrated && file_len > 0)) && info.modified == 0 {
             FileScrubAction::RemoveDehydratedStub(path)
         } else {
             FileScrubAction::RevertPlaceholder(path)
@@ -530,12 +530,18 @@ mod win {
         FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS, FILE_ATTRIBUTE_RECALL_ON_OPEN, FILE_FLAG_BACKUP_SEMANTICS,
     };
 
+    const FILE_WRITE_DATA: u32 = 0x0000_0002;
     const FILE_READ_ATTRIBUTES: u32 = 0x0000_0080;
     const FILE_WRITE_ATTRIBUTES: u32 = 0x0000_0100;
     const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
     const DELETE_ACCESS: u32 = 0x0001_0000;
+    const WRITE_DAC: u32 = 0x0004_0000;
+    const GENERIC_READ_WRITE: u32 = 0xC000_0000;
     const ERROR_SHARING_VIOLATION: i32 = 32;
     const ERROR_LOCK_VIOLATION: i32 = 33;
+    const HRESULT_NOT_A_CLOUD_FILE: u32 = 0x8007_0178;
+    const HRESULT_FILE_NOT_FOUND: u32 = 0x8007_0002;
+    const HRESULT_PATH_NOT_FOUND: u32 = 0x8007_0003;
 
     struct WinInspector;
 
@@ -593,7 +599,26 @@ mod win {
         }
     }
 
-    struct WinApplier;
+    struct WinApplier {
+        logged_errors: usize,
+    }
+
+    impl WinApplier {
+        fn new() -> Self {
+            Self { logged_errors: 0 }
+        }
+
+        fn log_failure(&mut self, op: &str, path: &Path, err: &str) {
+            if self.logged_errors < 5 {
+                self.logged_errors += 1;
+                bd_activity::log_warn(
+                    "folder",
+                    "takeover",
+                    format!("{op} failed for {}: {err}", path.display()),
+                );
+            }
+        }
+    }
 
     impl ScrubApplier for WinApplier {
         fn remove_stub(&mut self, path: &Path) -> Result<(), ()> {
@@ -603,56 +628,109 @@ mod win {
                     ro.disarm();
                     Ok(())
                 }
-                Err(_) => Err(()),
+                // `SyncRootId::unregister()` automatically deletes most dehydrated stubs;
+                // a missing file here means Windows already scrubbed it cleanly.
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    ro.disarm();
+                    Ok(())
+                }
+                Err(e) => {
+                    self.log_failure("remove_stub", path, &e.to_string());
+                    Err(())
+                }
             }
         }
 
         fn revert_file(&mut self, path: &Path) -> Result<(), ()> {
-            revert_placeholder_path(path, false).map_err(|_| ())
+            // `SyncRootId::unregister()` automatically reverts most hydrated placeholders
+            // back to plain NTFS files; skip anything already plain or removed.
+            if !path.exists() || placeholder_info(path).is_none() {
+                return Ok(());
+            }
+            match revert_placeholder_path(path, false) {
+                Ok(()) => Ok(()),
+                Err(e) => {
+                    self.log_failure("revert_file", path, &e);
+                    Err(())
+                }
+            }
         }
 
         fn remove_empty_dir(&mut self, path: &Path) -> Result<(), ()> {
-            std::fs::remove_dir(path).map_err(|_| ())
+            match std::fs::remove_dir(path) {
+                Ok(()) => Ok(()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(_) => Err(()),
+            }
         }
 
         fn is_dir_placeholder(&mut self, path: &Path) -> bool {
-            placeholder_info(path).is_some()
+            path.exists() && placeholder_info(path).is_some()
         }
 
         fn revert_dir(&mut self, path: &Path) -> Result<(), ()> {
-            revert_placeholder_path(path, true).map_err(|_| ())
+            if !path.exists() || placeholder_info(path).is_none() {
+                return Ok(());
+            }
+            match revert_placeholder_path(path, true) {
+                Ok(()) => Ok(()),
+                Err(e) => {
+                    self.log_failure("revert_dir", path, &e);
+                    Err(())
+                }
+            }
         }
     }
 
     /// Calls `CfRevertPlaceholder` on an open handle, turning a hydrated cloud placeholder
     /// back into an ordinary NTFS file/directory while preserving 100% of its on-disk bytes.
+    ///
+    /// Per Microsoft Learn (`cfapi.h`), `CfRevertPlaceholder` requires `FILE_WRITE_DATA`
+    /// (`FILE_ADD_FILE` on directories) or `WRITE_DAC` — `FILE_WRITE_ATTRIBUTES` alone fails
+    /// with `STATUS_CLOUD_FILE_ACCESS_DENIED` (`0x8007017A`).
     fn revert_placeholder_path(path: &Path, is_dir: bool) -> Result<(), String> {
         let _ro = (!is_dir).then(|| WritableFileGuard::acquire(path));
-        let try_open = |access: u32, share: u32| -> std::io::Result<std::fs::File> {
+        let access_masks = [
+            FILE_WRITE_DATA | FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES,
+            WRITE_DAC | FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES,
+            GENERIC_READ_WRITE,
+        ];
+        let mut last_err = String::new();
+        for access in access_masks {
             let mut opts = std::fs::OpenOptions::new();
-            opts.access_mode(access).share_mode(share);
+            opts.access_mode(access).share_mode(0x7);
             if is_dir {
                 opts.custom_flags(FILE_FLAG_BACKUP_SEMANTICS);
             }
-            opts.open(path)
-        };
-        // `CfRevertPlaceholder` requires WRITE_DATA or WRITE_ATTRIBUTES; for directories
-        // `FILE_FLAG_BACKUP_SEMANTICS` + attribute write avoids requiring exclusive data locks.
-        let file = try_open(FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES, 0x7)
-            .or_else(|_| try_open(0xC000_0000 /* GENERIC_READ|WRITE */, 0x7))
-            .map_err(|e| e.to_string())?;
-        // SAFETY: `file` owns a valid open Win32 file/directory handle for the duration of the call.
-        let hr = unsafe {
-            CfRevertPlaceholder(
-                file.as_raw_handle() as HANDLE,
-                CF_REVERT_FLAG_NONE,
-                std::ptr::null_mut(),
-            )
-        };
-        if hr < 0 {
-            return Err(format!("CfRevertPlaceholder failed (0x{:08X})", hr as u32));
+            let file = match opts.open(path) {
+                Ok(f) => f,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+                Err(e) => {
+                    last_err = e.to_string();
+                    continue;
+                }
+            };
+            // SAFETY: `file` owns a valid open Win32 file/directory handle for the duration of the call.
+            let hr = unsafe {
+                CfRevertPlaceholder(
+                    file.as_raw_handle() as HANDLE,
+                    CF_REVERT_FLAG_NONE,
+                    std::ptr::null_mut(),
+                )
+            };
+            if hr >= 0 {
+                return Ok(());
+            }
+            let code = hr as u32;
+            if matches!(
+                code,
+                HRESULT_NOT_A_CLOUD_FILE | HRESULT_FILE_NOT_FOUND | HRESULT_PATH_NOT_FOUND
+            ) {
+                return Ok(());
+            }
+            last_err = format!("CfRevertPlaceholder failed (0x{code:08X})");
         }
-        Ok(())
+        Err(last_err)
     }
 
     /// Lists all Windows Cloud Filter sync roots registered for the current user.
@@ -775,7 +853,7 @@ mod win {
 
         // 4. Scrub any surviving foreign placeholder reparse points bottom-up using the
         //    actions collected during the single walk above, without re-traversing disk.
-        apply_scrub_plan(root, plan, &mut report, &mut WinApplier);
+        apply_scrub_plan(root, plan, &mut report, &mut WinApplier::new());
 
         if !report.locked_foreign_placeholders.is_empty() && !opts.ignore_locked {
             return Err(Error::System(format!(
@@ -830,7 +908,7 @@ mod win {
         };
         if root.is_dir() {
             let (_, plan) = walk_and_plan(root, None, true, &mut WinInspector);
-            apply_scrub_plan(root, plan, &mut report, &mut WinApplier);
+            apply_scrub_plan(root, plan, &mut report, &mut WinApplier::new());
         }
         report
     }

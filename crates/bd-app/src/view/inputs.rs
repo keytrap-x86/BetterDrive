@@ -397,7 +397,10 @@ impl MainView {
         self.inputs.exclusion = None;
         self.inputs.download_limit = None;
         self.inputs.upload_limit = None;
-        if matches!(self.motion.page, Page::Sync | Page::Settings) {
+        if matches!(self.motion.page, Page::Sync | Page::Settings)
+            && self.app.read(cx).settings.onboarded
+            && !self.accounts.read(cx).migration.running
+        {
             self.app.update(cx, |s, cx| s.refresh_onedrive(cx));
         }
     }
@@ -465,7 +468,10 @@ impl MainView {
         self.sync_ui.confirming_remove = false;
         self.sync_ui.confirming_download_all = false;
         self.sync_ui.confirming_free_space = false;
-        if matches!(page, Page::Sync | Page::Settings) {
+        if matches!(page, Page::Sync | Page::Settings)
+            && self.app.read(cx).settings.onboarded
+            && !self.accounts.read(cx).migration.running
+        {
             self.app.update(cx, |s, cx| s.refresh_onedrive(cx));
         }
         cx.notify();

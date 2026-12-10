@@ -542,8 +542,17 @@ impl Host for WindowsHost {
         //    COM-revive FileCoAuth.exe / OneDrive.exe (OneDrive itself was already stopped in Phase 3).
         crate::onedrive_win::detach_sync_engine_for_root(data_dir, onedrive_folder);
 
+        // Track whether OneDrive's Cloud Files sync root was registered before takeover begins.
+        // Once `SyncRootId::unregister()` succeeds, Windows deletes OneDrive's dehydrated cloud
+        // stubs on disk; automatically relaunching OneDrive afterwards would make OneDrive treat
+        // those missing stubs as mass local deletions!
+        let had_foreign_sync_root =
+            bd_cloudfiles::takeover::sync_root_at(onedrive_folder).is_some_and(|r| r.is_onedrive());
+
         // Rollback helper invoked if any subsequent step fails so OneDrive is not left
-        // stopped/detached while BetterDrive remains unmounted.
+        // stopped/detached while BetterDrive remains unmounted — EXCEPT after `unregister()`
+        // has already removed dehydrated stubs, in which case OneDrive MUST stay stopped to
+        // prevent it from treating removed stubs as cloud deletions.
         let rollback = |err: String| -> String {
             self.mounted.stop_engine();
             if bd_mount::is_registered(data_dir) {
@@ -553,16 +562,27 @@ impl Host for WindowsHost {
             bd_mount::save_pending_pins(data_dir, &[]);
             folder_snapshot.restore(data_dir, self.mounted.folder_lock());
 
-            let out = match crate::onedrive_win::restore(data_dir) {
-                Ok(()) => {
-                    crate::onedrive_win::clear_takeover_record(data_dir);
-                    let _ = crate::takeover_journal::remove_root(data_dir, data_dir);
-                    err
-                }
-                Err(restore_err) => {
-                    // Keep `takeover-state.json` on disk so Settings still exposes manual
-                    // recovery controls when OneDrive could not be restored automatically.
-                    format!("{err} (failed to restore OneDrive: {restore_err})")
+            let foreign_already_unregistered = had_foreign_sync_root
+                && !bd_cloudfiles::takeover::sync_root_at(onedrive_folder).is_some_and(|r| r.is_onedrive());
+            let out = if foreign_already_unregistered {
+                // Keep OneDrive stopped and keep `takeover-state.json` on disk so retrying
+                // migration resumes safely (`allow_unregistered: true`) without OneDrive ever
+                // prompting to delete removed dehydrated stubs from the cloud.
+                format!(
+                    "{err} (OneDrive was kept stopped to protect your cloud files — retry migration to complete switching to BetterDrive)"
+                )
+            } else {
+                match crate::onedrive_win::restore(data_dir) {
+                    Ok(()) => {
+                        crate::onedrive_win::clear_takeover_record(data_dir);
+                        let _ = crate::takeover_journal::remove_root(data_dir, data_dir);
+                        err
+                    }
+                    Err(restore_err) => {
+                        // Keep `takeover-state.json` on disk so Settings still exposes manual
+                        // recovery controls when OneDrive could not be restored automatically.
+                        format!("{err} (failed to restore OneDrive: {restore_err})")
+                    }
                 }
             };
             crate::explorer_win::refresh();

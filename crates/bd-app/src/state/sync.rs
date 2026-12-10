@@ -423,11 +423,14 @@ impl AppState {
                     p
                 ))
             });
-            let sidebar_label: SharedString = match pct {
-                Some(p) => t!("sync.sidebar_reading_pct", pct = format!("{p:.0}%"))
+            let sidebar_label: SharedString = match (pct, read_items > 0) {
+                (Some(p), _) => t!("sync.sidebar_reading_pct", pct = format!("{p:.0}%"))
                     .into_owned()
                     .into(),
-                None => t!("sync.sidebar_reading").into_owned().into(),
+                (None, true) => t!("sync.sidebar_reading_items", items = group_thousands(read_items))
+                    .into_owned()
+                    .into(),
+                (None, false) => t!("sync.sidebar_reading").into_owned().into(),
             };
             return Some(SyncOverview {
                 title,
