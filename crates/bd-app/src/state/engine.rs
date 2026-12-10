@@ -80,9 +80,32 @@ impl EngineClient for Arc<Bridge> {
 
 /// Calls the engine and returns the value of `ok`, or `(code, message)` on failure.
 pub(crate) fn call_detailed(bridge: &dyn EngineClient, op: &str, mut params: Value) -> Result<Value, (String, String)> {
+    let started = std::time::Instant::now();
+    let op_id = params
+        .get("op_id")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .unwrap_or_else(|| bd_log::next_op_id("rpc"));
     params["op"] = json!(op);
-    let reply: Value = serde_json::from_str(&bridge.call_raw(&params.to_string()))
-        .map_err(|e| ("internal".to_owned(), e.to_string()))?;
+    params["op_id"] = json!(op_id);
+    let reply: Value = match serde_json::from_str(&bridge.call_raw(&params.to_string())) {
+        Ok(v) => v,
+        Err(e) => {
+            let err_msg = e.to_string();
+            tracing::warn!(
+                target: "bd_app::rpc",
+                op,
+                op_id = %op_id,
+                duration_ms = started.elapsed().as_millis() as u64,
+                err_kind = "internal",
+                err_code = "internal",
+                err_msg = %err_msg,
+                "invalid JSON reply from engine"
+            );
+            return Err(("internal".to_owned(), err_msg));
+        }
+    };
+    let duration_ms = started.elapsed().as_millis() as u64;
     match reply.get("error").and_then(Value::as_str) {
         Some(message) => {
             let code = reply
@@ -90,9 +113,66 @@ pub(crate) fn call_detailed(bridge: &dyn EngineClient, op: &str, mut params: Val
                 .and_then(Value::as_str)
                 .unwrap_or("internal")
                 .to_owned();
+            if matches!(code.as_str(), "not_signed_in" | "cancelled") {
+                tracing::debug!(
+                    target: "bd_app::rpc",
+                    op,
+                    op_id = %op_id,
+                    duration_ms,
+                    err_kind = "ffi",
+                    err_code = %code,
+                    err_msg = %message,
+                    "engine RPC returned non-fatal status"
+                );
+            } else {
+                tracing::warn!(
+                    target: "bd_app::rpc",
+                    op,
+                    op_id = %op_id,
+                    duration_ms,
+                    err_kind = "ffi",
+                    err_code = %code,
+                    err_msg = %message,
+                    "engine RPC failed"
+                );
+            }
             Err((code, message.to_string()))
         }
-        None => Ok(reply.get("ok").cloned().unwrap_or(Value::Null)),
+        None => {
+            let is_long_op = matches!(
+                op,
+                "login_finish" | "consent_scope_finish" | "fetch" | "create_file" | "replace" | "refresh"
+            );
+            if duration_ms >= 250 && !is_long_op {
+                tracing::warn!(
+                    target: "bd_app::rpc",
+                    op,
+                    op_id = %op_id,
+                    duration_ms,
+                    outcome = "ok",
+                    "slow engine RPC"
+                );
+            } else if matches!(op, "status" | "progress" | "refusals" | "anchor") {
+                tracing::trace!(
+                    target: "bd_app::rpc",
+                    op,
+                    op_id = %op_id,
+                    duration_ms,
+                    outcome = "ok",
+                    "engine RPC ok"
+                );
+            } else {
+                tracing::debug!(
+                    target: "bd_app::rpc",
+                    op,
+                    op_id = %op_id,
+                    duration_ms,
+                    outcome = "ok",
+                    "engine RPC ok"
+                );
+            }
+            Ok(reply.get("ok").cloned().unwrap_or(Value::Null))
+        }
     }
 }
 

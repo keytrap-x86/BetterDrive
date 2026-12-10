@@ -410,8 +410,11 @@ impl GraphClient {
         cancel: Option<&CancelToken>,
         build: impl Fn() -> reqwest::RequestBuilder,
     ) -> Result<reqwest::Response> {
+        let started = tokio::time::Instant::now();
         let mut refreshed = false;
         let mut backoff = Duration::from_secs(2);
+        let mut throttle_wait_ms = 0u64;
+        let mut sem_wait_ms = 0u64;
         for attempt in 1..=MAX_ATTEMPTS {
             if cancel.is_some_and(CancelToken::is_cancelled) {
                 return Err(GraphError::Cancelled);
@@ -423,13 +426,17 @@ impl GraphClient {
                 .unwrap_or_else(|p| p.into_inner())
                 .and_then(|until| until.checked_duration_since(tokio::time::Instant::now()));
             if let Some(d) = shared_wait {
+                throttle_wait_ms = throttle_wait_ms.saturating_add(d.as_millis() as u64);
                 run_cancellable(cancel, tokio::time::sleep(d)).await?;
             }
             // Only cap authenticated Microsoft Graph API calls; pre-authenticated
             // CDN/storage URLs (range downloads, upload session chunks) do not count
             // against Graph API concurrency limits.
             let permit = if auth {
-                run_cancellable(cancel, self.limiter.acquire()).await?.ok()
+                let sem_start = tokio::time::Instant::now();
+                let p = run_cancellable(cancel, self.limiter.acquire()).await?.ok();
+                sem_wait_ms = sem_wait_ms.saturating_add(sem_start.elapsed().as_millis() as u64);
+                p
             } else {
                 None
             };
@@ -443,25 +450,119 @@ impl GraphClient {
             let resp = match sent {
                 Ok(r) => r,
                 Err(e) if attempt < MAX_ATTEMPTS && (e.is_timeout() || e.is_connect() || e.is_request()) => {
-                    tracing::warn!(attempt, error = %sanitize_reqwest_err(&e), "network error, retrying");
+                    tracing::warn!(
+                        target: "bd_graph::http",
+                        attempt,
+                        backoff_ms = backoff.as_millis() as u64,
+                        err_msg = %sanitize_reqwest_err(&e),
+                        "network error, retrying"
+                    );
                     bd_activity::waiting(bd_activity::Wait::Network, backoff);
                     run_cancellable(cancel, tokio::time::sleep(backoff)).await?;
                     backoff = (backoff * 2).min(MAX_BACKOFF);
                     continue;
                 }
-                Err(e) => return Err(e.into()),
+                Err(e) => {
+                    tracing::warn!(
+                        target: "bd_graph::http",
+                        attempt,
+                        duration_ms = started.elapsed().as_millis() as u64,
+                        err_msg = %sanitize_reqwest_err(&e),
+                        "HTTP request failed"
+                    );
+                    return Err(e.into());
+                }
             };
             let status = resp.status();
+            let req_url = bd_log::redact::sanitize_url(resp.url().as_str());
+            let request_id = resp
+                .headers()
+                .get("request-id")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .to_owned();
+            let duration_ms = started.elapsed().as_millis() as u64;
             if status.is_success() {
+                if duration_ms >= 2_000 {
+                    tracing::warn!(
+                        target: "bd_graph::http",
+                        http_status = status.as_u16(),
+                        request_id = %request_id,
+                        sem_wait_ms,
+                        throttle_wait_ms,
+                        duration_ms,
+                        url = %req_url,
+                        "slow Graph HTTP response"
+                    );
+                } else {
+                    tracing::debug!(
+                        target: "bd_graph::http",
+                        http_status = status.as_u16(),
+                        request_id = %request_id,
+                        sem_wait_ms,
+                        throttle_wait_ms,
+                        duration_ms,
+                        url = %req_url,
+                        "Graph HTTP response ok"
+                    );
+                }
                 return Ok(resp);
             }
             match status {
-                StatusCode::GONE => return Err(GraphError::DeltaTokenExpired),
-                StatusCode::NOT_FOUND => return Err(GraphError::NotFound),
-                StatusCode::CONFLICT => return Err(GraphError::NameConflict),
-                StatusCode::PRECONDITION_FAILED => return Err(GraphError::PreconditionFailed),
+                StatusCode::GONE => {
+                    tracing::warn!(
+                        target: "bd_graph::http",
+                        http_status = 410u16,
+                        request_id = %request_id,
+                        duration_ms,
+                        url = %req_url,
+                        "delta token expired (410 Gone)"
+                    );
+                    return Err(GraphError::DeltaTokenExpired);
+                }
+                StatusCode::NOT_FOUND => {
+                    tracing::debug!(
+                        target: "bd_graph::http",
+                        http_status = 404u16,
+                        request_id = %request_id,
+                        duration_ms,
+                        url = %req_url,
+                        "Graph resource not found"
+                    );
+                    return Err(GraphError::NotFound);
+                }
+                StatusCode::CONFLICT => {
+                    tracing::debug!(
+                        target: "bd_graph::http",
+                        http_status = 409u16,
+                        request_id = %request_id,
+                        duration_ms,
+                        url = %req_url,
+                        "Graph name conflict"
+                    );
+                    return Err(GraphError::NameConflict);
+                }
+                StatusCode::PRECONDITION_FAILED => {
+                    tracing::debug!(
+                        target: "bd_graph::http",
+                        http_status = 412u16,
+                        request_id = %request_id,
+                        duration_ms,
+                        url = %req_url,
+                        "Graph precondition failed (412)"
+                    );
+                    return Err(GraphError::PreconditionFailed);
+                }
                 StatusCode::UNAUTHORIZED if auth && !refreshed => {
                     refreshed = true;
+                    tracing::warn!(
+                        target: "bd_graph::http",
+                        attempt,
+                        http_status = 401u16,
+                        request_id = %request_id,
+                        url = %req_url,
+                        "Graph returned 401; invalidating token and retrying"
+                    );
                     run_cancellable(cancel, self.tokens.invalidate()).await?;
                     if attempt < MAX_ATTEMPTS {
                         continue;
@@ -469,6 +570,15 @@ impl GraphClient {
                 }
                 StatusCode::UNAUTHORIZED if auth => {
                     let body = run_cancellable(cancel, resp.text()).await?.unwrap_or_default();
+                    tracing::warn!(
+                        target: "bd_graph::http",
+                        attempt,
+                        http_status = 401u16,
+                        request_id = %request_id,
+                        duration_ms,
+                        url = %req_url,
+                        "Graph rejected refreshed token (401)"
+                    );
                     return Err(GraphError::Auth(bd_auth::AuthError::Rejected {
                         code: "unauthorized".into(),
                         description: body.chars().take(300).collect(),
@@ -495,9 +605,12 @@ impl GraphClient {
                     .map(|d| d.min(MAX_BACKOFF))
                     .unwrap_or_else(|| jittered(backoff));
                 tracing::warn!(
+                    target: "bd_graph::http",
                     attempt,
-                    status = status.as_u16(),
-                    wait_s = wait.as_secs(),
+                    http_status = status.as_u16(),
+                    request_id = %request_id,
+                    retry_after_ms = wait.as_millis() as u64,
+                    url = %req_url,
                     "Graph requested backoff"
                 );
                 // Share the Retry-After deadline so other in-flight/queued calls wait too.
@@ -515,10 +628,29 @@ impl GraphClient {
                 continue;
             }
             if retryable {
+                tracing::warn!(
+                    target: "bd_graph::http",
+                    attempt,
+                    http_status = status.as_u16(),
+                    request_id = %request_id,
+                    duration_ms,
+                    url = %req_url,
+                    "Graph retries exhausted"
+                );
                 return Err(GraphError::Throttled { attempts: MAX_ATTEMPTS });
             }
             let body = run_cancellable(cancel, resp.text()).await?.unwrap_or_default();
             let (code, message) = parse_graph_error(&body);
+            tracing::warn!(
+                target: "bd_graph::http",
+                http_status = status.as_u16(),
+                graph_code = code.as_deref().unwrap_or(""),
+                request_id = %request_id,
+                duration_ms,
+                url = %req_url,
+                err_msg = %bd_log::redact::sanitize_text(&message),
+                "Graph API returned error"
+            );
             match status {
                 StatusCode::FORBIDDEN => {
                     if matches!(code.as_deref(), Some("itemLocked" | "resourceLocked" | "locked")) {

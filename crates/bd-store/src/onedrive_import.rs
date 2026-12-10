@@ -20,7 +20,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use bd_model::{extract_etag_guid, normalize_guid, ItemPermissions, RemoteItem};
@@ -383,12 +383,53 @@ impl Store {
         cancel: Option<&AtomicBool>,
         on_progress: impl FnMut(u64, u64),
     ) -> Result<Option<OneDriveDbImportReport>> {
+        let started = Instant::now();
         let _ = self.conn.pragma_update(None, "cache_size", -32_768_i64);
         let res =
             self.import_from_onedrive_db_inner(drive_id, root, delta_link, od_db_path, criteria, cancel, on_progress);
         restore_compact_cache(&self.conn);
         if matches!(res, Ok(Some(_))) {
             self.checkpoint_wal();
+        }
+        let duration_ms = started.elapsed().as_millis() as u64;
+        match &res {
+            Ok(Some(rep)) => {
+                tracing::info!(
+                    target: "bd::store",
+                    drive_id,
+                    scope_id = %rep.scope_id,
+                    folders = rep.folders,
+                    files = rep.files,
+                    total = rep.total,
+                    duration_ms,
+                    "imported items from OneDrive SyncEngineDatabase"
+                );
+            }
+            Ok(None) => {
+                tracing::debug!(
+                    target: "bd::store",
+                    drive_id,
+                    duration_ms,
+                    "OneDrive SyncEngineDatabase import skipped; falling back to Graph"
+                );
+            }
+            Err(StoreError::Cancelled) => {
+                tracing::debug!(
+                    target: "bd::store",
+                    drive_id,
+                    duration_ms,
+                    "OneDrive SyncEngineDatabase import cancelled"
+                );
+            }
+            Err(err) => {
+                tracing::warn!(
+                    target: "bd::store",
+                    drive_id,
+                    duration_ms,
+                    err = %err,
+                    "OneDrive SyncEngineDatabase import failed"
+                );
+            }
         }
         res
     }
@@ -410,19 +451,41 @@ impl Store {
         }
 
         let Some(prefix4) = extract_spo_drive_prefix4(&root.id) else {
+            tracing::debug!(
+                target: "bd::store",
+                drive_id,
+                reason = "no_spo_prefix4",
+                "skipping OneDrive DB import"
+            );
             return Ok(None);
         };
         if !od_db_path.is_file() {
+            tracing::debug!(
+                target: "bd::store",
+                drive_id,
+                reason = "db_not_found",
+                "skipping OneDrive DB import"
+            );
             return Ok(None);
         }
 
         // Open OneDrive's SQLite database strictly read-only (safe even while OneDrive.exe
         // is actively writing in WAL mode). Any open/schema failure degrades to Ok(None).
-        let Ok(od_conn) = Connection::open_with_flags(
+        let od_conn = match Connection::open_with_flags(
             od_db_path,
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        ) else {
-            return Ok(None);
+        ) {
+            Ok(c) => c,
+            Err(err) => {
+                tracing::warn!(
+                    target: "bd::store",
+                    drive_id,
+                    reason = "open_failed",
+                    err = %err,
+                    "skipping OneDrive DB import"
+                );
+                return Ok(None);
+            }
         };
         let _ = od_conn.busy_timeout(Duration::from_secs(5));
         let _ = od_conn.pragma_update(None, "query_only", true);
@@ -430,13 +493,23 @@ impl Store {
 
         // 1. Load scopes and find the matching scope.
         let scopes: Vec<ScopeRow> = {
-            let Ok(mut stmt) = od_conn.prepare(
+            let mut stmt = match od_conn.prepare(
                 "SELECT scopeID, listID, webURL, lastKnownFolderPath, syncTokenData
                  FROM od_ScopeInfo_Records",
-            ) else {
-                return Ok(None);
+            ) {
+                Ok(s) => s,
+                Err(err) => {
+                    tracing::warn!(
+                        target: "bd::store",
+                        drive_id,
+                        reason = "scope_prepare_failed",
+                        err = %err,
+                        "skipping OneDrive DB import"
+                    );
+                    return Ok(None);
+                }
             };
-            let Ok(rows) = stmt.query_map([], |r| {
+            let rows = match stmt.query_map([], |r| {
                 let token: Option<String> = r.get(4)?;
                 Ok(ScopeRow {
                     scope_id: r.get(0)?,
@@ -445,16 +518,42 @@ impl Store {
                     last_known_folder_path: r.get(3)?,
                     has_sync_token: token.as_deref().is_some_and(|t| !t.trim().is_empty()),
                 })
-            }) else {
-                return Ok(None);
+            }) {
+                Ok(r) => r,
+                Err(err) => {
+                    tracing::warn!(
+                        target: "bd::store",
+                        drive_id,
+                        reason = "scope_query_failed",
+                        err = %err,
+                        "skipping OneDrive DB import"
+                    );
+                    return Ok(None);
+                }
             };
-            let Ok(collected) = rows.collect::<rusqlite::Result<Vec<_>>>() else {
-                return Ok(None);
-            };
-            collected
+            match rows.collect::<rusqlite::Result<Vec<_>>>() {
+                Ok(c) => c,
+                Err(err) => {
+                    tracing::warn!(
+                        target: "bd::store",
+                        drive_id,
+                        reason = "scope_collect_failed",
+                        err = %err,
+                        "skipping OneDrive DB import"
+                    );
+                    return Ok(None);
+                }
+            }
         };
 
         let Some(matched_scope) = select_matching_scope(&scopes, criteria) else {
+            tracing::debug!(
+                target: "bd::store",
+                drive_id,
+                reason = "no_matching_scope",
+                scopes_checked = scopes.len(),
+                "skipping OneDrive DB import"
+            );
             return Ok(None);
         };
         let scope_id = matched_scope.scope_id.clone();
@@ -462,16 +561,26 @@ impl Store {
         // 2. Read all live folders belonging to this scope and topologically order them
         //    from `scope_id` so every folder has a verified live ancestor and parents precede children.
         let raw_folders: Vec<RawFolder> = {
-            let Ok(mut stmt) = od_conn.prepare(
+            let mut stmt = match od_conn.prepare(
                 "SELECT resourceID, parentResourceID, eTag, folderName, sharedItem
                  FROM od_ClientFolder_Records
                  WHERE parentScopeID = ?1
                    AND COALESCE(serverDeleted, 0) = 0
                    AND COALESCE(locallyDeleted, 0) = 0",
-            ) else {
-                return Ok(None);
+            ) {
+                Ok(s) => s,
+                Err(err) => {
+                    tracing::warn!(
+                        target: "bd::store",
+                        drive_id,
+                        reason = "folder_prepare_failed",
+                        err = %err,
+                        "skipping OneDrive DB import"
+                    );
+                    return Ok(None);
+                }
             };
-            let Ok(rows) = stmt.query_map([scope_id.as_str()], |r| {
+            let rows = match stmt.query_map([scope_id.as_str()], |r| {
                 let shared: Option<i64> = r.get(4)?;
                 Ok(RawFolder {
                     resource_id: r.get(0)?,
@@ -480,13 +589,32 @@ impl Store {
                     name: r.get(3)?,
                     shared: shared.unwrap_or(0) != 0,
                 })
-            }) else {
-                return Ok(None);
+            }) {
+                Ok(r) => r,
+                Err(err) => {
+                    tracing::warn!(
+                        target: "bd::store",
+                        drive_id,
+                        reason = "folder_query_failed",
+                        err = %err,
+                        "skipping OneDrive DB import"
+                    );
+                    return Ok(None);
+                }
             };
-            let Ok(collected) = rows.collect::<rusqlite::Result<Vec<_>>>() else {
-                return Ok(None);
-            };
-            collected
+            match rows.collect::<rusqlite::Result<Vec<_>>>() {
+                Ok(c) => c,
+                Err(err) => {
+                    tracing::warn!(
+                        target: "bd::store",
+                        drive_id,
+                        reason = "folder_collect_failed",
+                        err = %err,
+                        "skipping OneDrive DB import"
+                    );
+                    return Ok(None);
+                }
+            }
         };
 
         if is_cancelled() {
@@ -532,6 +660,12 @@ impl Store {
 
         // 3. Optional O(1) cross-check against `od_GraphMetadata_Records.spoCompositeID`.
         if !verify_graph_metadata_prefix(&od_conn, prefix4, &valid_parents) {
+            tracing::warn!(
+                target: "bd::store",
+                drive_id,
+                reason = "graph_metadata_prefix_mismatch",
+                "skipping OneDrive DB import"
+            );
             return Ok(None);
         }
 
@@ -647,7 +781,19 @@ impl Store {
                 "UPDATE drives SET change_seq = ?2 WHERE drive_id = ?1",
                 params![drive_id, seq],
             )?;
+            let commit_started = Instant::now();
             tx.commit()?;
+            let commit_ms = commit_started.elapsed().as_millis() as u64;
+            if commit_ms >= 500 {
+                tracing::warn!(
+                    target: "bd::store",
+                    drive_id,
+                    phase = "folders",
+                    batch = chunk.len(),
+                    duration_ms = commit_ms,
+                    "slow OneDrive DB import commit"
+                );
+            }
             on_progress(folders_written, estimated_total);
         }
 
@@ -762,7 +908,19 @@ impl Store {
                     "UPDATE drives SET change_seq = ?2 WHERE drive_id = ?1",
                     params![drive_id, seq],
                 )?;
+                let commit_started = Instant::now();
                 tx.commit()?;
+                let commit_ms = commit_started.elapsed().as_millis() as u64;
+                if commit_ms >= 500 {
+                    tracing::warn!(
+                        target: "bd::store",
+                        drive_id,
+                        phase = "files",
+                        batch = in_batch,
+                        duration_ms = commit_ms,
+                        "slow OneDrive DB import commit"
+                    );
+                }
                 in_batch = 0;
                 on_progress(folders_written + files_written, estimated_total);
                 if is_cancelled() {

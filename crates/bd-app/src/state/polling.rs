@@ -152,6 +152,12 @@ pub(super) fn spawn_initial_loops(state: &mut AppState, cx: &mut Context<AppStat
                 wait_bridge.wait_push(bd_ffi::SAFETY_POLL_INTERVAL, bd_ffi::FALLBACK_POLL_INTERVAL)
             })
             .await;
+        tracing::debug!(
+            target: "bd_app::poll",
+            op = "wait_push",
+            outcome = ?outcome,
+            "push wait woke"
+        );
         if outcome == bd_ffi::WaitOutcome::Stopped {
             cx.background_executor().timer(Duration::from_secs(5)).await;
             continue;
@@ -169,16 +175,30 @@ pub(super) fn spawn_initial_loops(state: &mut AppState, cx: &mut Context<AppStat
                         if reply["skipped"].as_bool() == Some(true) {
                             return None;
                         }
-                        let changed = reply["upserted"].as_u64().unwrap_or(0)
-                            + reply["deleted"].as_u64().unwrap_or(0)
-                            + reply["permsUpdated"].as_u64().unwrap_or(0)
-                            > 0;
+                        let upserted = reply["upserted"].as_u64().unwrap_or(0);
+                        let deleted = reply["deleted"].as_u64().unwrap_or(0);
+                        let perms_updated = reply["permsUpdated"].as_u64().unwrap_or(0);
+                        let changed = upserted + deleted + perms_updated > 0;
                         if changed {
+                            tracing::info!(
+                                target: "bd_app::poll",
+                                op = "auto_refresh",
+                                upserted,
+                                deleted,
+                                perms_updated,
+                                "background refresh applied changes"
+                            );
                             host.signal();
                         }
                         Some(true)
                     }
-                    Err(_) => {
+                    Err(err) => {
+                        tracing::warn!(
+                            target: "bd_app::poll",
+                            op = "auto_refresh",
+                            err_msg = %err,
+                            "background auto-refresh failed"
+                        );
                         let status = call(bridge.as_ref(), "status", json!({})).ok()?;
                         (status["signedIn"].as_bool() == Some(false)).then_some(false)
                     }

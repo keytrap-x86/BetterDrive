@@ -148,10 +148,21 @@ impl ReaderPool {
                     }
                 }
             }
+            let wait_started = std::time::Instant::now();
             state = self
                 .available
                 .wait(state)
                 .map_err(|_| Failure::new("internal", "poisoned reader pool lock"))?;
+            let wait_ms = wait_started.elapsed().as_millis() as u64;
+            if wait_ms >= 25 {
+                tracing::warn!(
+                    target: "bd_ffi::pool",
+                    op = "reader_pool_wait",
+                    drive_id = drive,
+                    lock_wait_ms = wait_ms,
+                    "SQLite reader pool contention"
+                );
+            }
         }
     }
 
@@ -805,13 +816,68 @@ impl Bridge {
         cancel: Option<&CancelToken>,
         on_progress: Option<TransferProgress<'_>>,
     ) -> String {
+        let started = std::time::Instant::now();
+        let (peek_op, peek_op_id) = serde_json::from_str::<Value>(request)
+            .ok()
+            .map(|v| {
+                (
+                    v.get("op").and_then(Value::as_str).unwrap_or("unknown").to_owned(),
+                    v.get("op_id").and_then(Value::as_str).map(str::to_owned),
+                )
+            })
+            .unwrap_or_else(|| ("invalid_json".to_owned(), None));
+        let op_id = peek_op_id.unwrap_or_else(|| bd_log::next_op_id("ffi"));
+        let profile = profiles::number(&self.data_dir);
+        let drive_id = self.active_drive.load(Ordering::Relaxed);
+        let span = tracing::info_span!(
+            "ffi.call",
+            op = %peek_op,
+            op_id = %op_id,
+            profile,
+            drive_id
+        );
+        let _entered = span.enter();
+
         let reply = match serde_json::from_str::<Request>(request) {
             Ok(req) => self.dispatch_with_control(req, cancel, on_progress),
             Err(e) => Err(Failure::new("bad_request", e)),
         };
+        let duration_ms = started.elapsed().as_millis() as u64;
         match reply {
-            Ok(v) => json!({ "ok": v }),
-            Err(f) => json!({ "error": f.message, "code": f.code }),
+            Ok(v) => {
+                let is_long_op = matches!(
+                    peek_op.as_str(),
+                    "login_finish" | "consent_scope_finish" | "fetch" | "create_file" | "replace" | "refresh"
+                );
+                if duration_ms >= 200 && !is_long_op {
+                    tracing::warn!(target: "bd_ffi::rpc", duration_ms, outcome = "ok", "slow FFI call");
+                }
+                json!({ "ok": v })
+            }
+            Err(f) => {
+                if matches!(f.code, "not_signed_in" | "cancelled") {
+                    tracing::debug!(
+                        target: "bd_ffi::rpc",
+                        duration_ms,
+                        outcome = "error",
+                        err_kind = "ffi",
+                        err_code = f.code,
+                        err_msg = %f.message,
+                        "FFI call returned non-fatal status"
+                    );
+                } else {
+                    tracing::warn!(
+                        target: "bd_ffi::rpc",
+                        duration_ms,
+                        outcome = "error",
+                        err_kind = "ffi",
+                        err_code = f.code,
+                        err_msg = %f.message,
+                        "FFI call failed"
+                    );
+                }
+                json!({ "error": f.message, "code": f.code })
+            }
         }
         .to_string()
     }
@@ -1719,6 +1785,7 @@ impl Bridge {
         onedrive_db_hint: Option<RefreshOneDriveDb<'_>>,
     ) -> Reply {
         const LAZY_BOOTSTRAP_THRESHOLD: u64 = 10_000;
+        let refresh_started = std::time::Instant::now();
         self.refresh_cancel.store(false, Ordering::Relaxed);
         prefs::invalidate();
         self.invalidate_account_cache();
@@ -1787,7 +1854,7 @@ impl Bridge {
         let (_, scan_provider) = cached_provider.as_mut().expect("initialized above");
         let account = self.data_dir.to_string_lossy().into_owned();
         if !prefs::current().paused {
-            let _replay = self.runtime.block_on(outbox::replay_due(
+            let replay = self.runtime.block_on(outbox::replay_due(
                 scan_provider.store(),
                 drive,
                 &mut graph,
@@ -1796,6 +1863,19 @@ impl Bridge {
                     account: Some(&account),
                 },
             ));
+            if replay.changed() || replay.deferred > 0 {
+                tracing::info!(
+                    target: "bd_ffi::outbox",
+                    op = "outbox_replay",
+                    replayed = replay.replayed,
+                    remapped = replay.remapped,
+                    coalesced = replay.coalesced,
+                    refused = replay.refused,
+                    deferred = replay.deferred,
+                    skipped_locked = replay.skipped_locked,
+                    "outbox replay pass finished"
+                );
+            }
         }
         let is_initial_sync = !scan_provider.store().has_completed_initial_sync(drive).unwrap_or(false);
         let is_sharepoint = library::load(&self.data_dir).is_some();
@@ -1958,15 +2038,25 @@ impl Bridge {
         };
         if let Ok(primary_scan) = &mut scan {
             if !self.refresh_cancel.load(Ordering::Relaxed) {
-                if let Ok(mount_scan) = self.runtime.block_on(bd_sync::observe_mounts(
+                match self.runtime.block_on(bd_sync::observe_mounts(
                     &mut graph,
                     scan_provider.store_mut(),
                     drive,
                     |_| {},
                 )) {
-                    primary_scan.pages += mount_scan.pages;
-                    primary_scan.upserted += mount_scan.upserted;
-                    primary_scan.deleted += mount_scan.deleted;
+                    Ok(mount_scan) => {
+                        primary_scan.pages += mount_scan.pages;
+                        primary_scan.upserted += mount_scan.upserted;
+                        primary_scan.deleted += mount_scan.deleted;
+                    }
+                    Err(e) => {
+                        tracing::warn!(
+                            target: "bd_ffi::refresh",
+                            op = "observe_mounts",
+                            err_msg = %bd_log::redact::sanitize_text(&e.to_string()),
+                            "mounted shared-folder refresh failed"
+                        );
+                    }
                 }
                 // On macOS (no `bd-mount` daemon), warm only top-level unloaded folders (depth 1)
                 // during periodic refreshes so top-level folders open instantly while deeper
@@ -2010,17 +2100,25 @@ impl Bridge {
                     self.auth.clear_scope_cooldowns();
                 }
                 let force_perms = min_interval.is_none();
-                let outcome = self
-                    .runtime
-                    .block_on(library::sync_permissions_or_schedule(
-                        &self.data_dir,
-                        &self.auth,
-                        scan_provider.store(),
-                        drive,
-                        force_perms,
-                        None,
-                    ))
-                    .unwrap_or(library::PermsSyncOutcome::Completed { changed: 0 });
+                let outcome = match self.runtime.block_on(library::sync_permissions_or_schedule(
+                    &self.data_dir,
+                    &self.auth,
+                    scan_provider.store(),
+                    drive,
+                    force_perms,
+                    None,
+                )) {
+                    Ok(outcome) => outcome,
+                    Err(err) => {
+                        tracing::warn!(
+                            target: "bd_ffi::perms",
+                            op = "sync_permissions",
+                            err_msg = %bd_log::redact::sanitize_text(&err),
+                            "SharePoint permission sync failed"
+                        );
+                        library::PermsSyncOutcome::Completed { changed: 0 }
+                    }
+                };
                 if let library::PermsSyncOutcome::Completed { changed } = outcome {
                     perms_updated = changed;
                     // If SharePoint REST permissions have never succeeded (e.g. tenant lacks AllSites.Read),
@@ -2049,6 +2147,40 @@ impl Bridge {
             Failure::new("network", e)
         })?;
         let anchor = scan_provider.anchor().map_err(provider_failure)?;
+        let refresh_ms = refresh_started.elapsed().as_millis() as u64;
+        if scan.upserted > 0
+            || scan.deleted > 0
+            || perms_updated > 0
+            || scan.resynced
+            || use_lazy
+            || imported_from_onedrive_db
+            || refresh_ms >= 500
+        {
+            tracing::info!(
+                target: "bd_ffi::refresh",
+                op = "refresh",
+                pages = scan.pages,
+                upserted = scan.upserted,
+                deleted = scan.deleted,
+                perms_updated,
+                resynced = scan.resynced,
+                lazy = use_lazy,
+                imported_from_onedrive_db,
+                unloaded_folders = remaining_unloaded,
+                anchor,
+                duration_ms = refresh_ms,
+                "refresh completed"
+            );
+        } else {
+            tracing::debug!(
+                target: "bd_ffi::refresh",
+                op = "refresh",
+                pages = scan.pages,
+                anchor,
+                duration_ms = refresh_ms,
+                "refresh completed with no changes"
+            );
+        }
         Ok(json!({
             "lazy": use_lazy,
             "importedFromOneDriveDb": imported_from_onedrive_db,

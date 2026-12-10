@@ -174,6 +174,8 @@ impl SharePointClient {
     }
 
     async fn get_json(&self, url: &str) -> Result<Value> {
+        let started = tokio::time::Instant::now();
+        let safe_url = bd_log::redact::sanitize_url(url);
         let mut refreshed = false;
         let mut backoff = Duration::from_secs(2);
         for attempt in 1..=MAX_ATTEMPTS {
@@ -188,25 +190,93 @@ impl SharePointClient {
             let resp = match sent {
                 Ok(r) => r,
                 Err(e) if attempt < MAX_ATTEMPTS && (e.is_timeout() || e.is_connect() || e.is_request()) => {
+                    tracing::warn!(
+                        target: "bd_graph::sharepoint",
+                        http_method = "GET",
+                        attempt,
+                        backoff_ms = backoff.as_millis() as u64,
+                        url = %safe_url,
+                        err_msg = %bd_log::redact::sanitize_http_error(&e.to_string(), e.url().map(|u| u.as_str())),
+                        "SharePoint GET failed, retrying"
+                    );
                     tokio::time::sleep(backoff).await;
                     backoff = (backoff * 2).min(MAX_BACKOFF);
                     continue;
                 }
-                Err(e) => return Err(e.into()),
+                Err(e) => {
+                    tracing::warn!(
+                        target: "bd_graph::sharepoint",
+                        http_method = "GET",
+                        attempt,
+                        duration_ms = started.elapsed().as_millis() as u64,
+                        url = %safe_url,
+                        err_msg = %bd_log::redact::sanitize_http_error(&e.to_string(), e.url().map(|u| u.as_str())),
+                        "SharePoint GET failed"
+                    );
+                    return Err(e.into());
+                }
             };
             let status = resp.status();
+            let sp_guid = resp
+                .headers()
+                .get("sprequestguid")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .to_owned();
+            let duration_ms = started.elapsed().as_millis() as u64;
             if status.is_success() {
                 let bytes = resp.bytes().await?;
+                if duration_ms >= 2_000 {
+                    tracing::warn!(
+                        target: "bd_graph::sharepoint",
+                        http_method = "GET",
+                        http_status = status.as_u16(),
+                        sp_request_guid = %sp_guid,
+                        resp_bytes = bytes.len(),
+                        duration_ms,
+                        url = %safe_url,
+                        "slow SharePoint GET response"
+                    );
+                } else {
+                    tracing::debug!(
+                        target: "bd_graph::sharepoint",
+                        http_method = "GET",
+                        http_status = status.as_u16(),
+                        sp_request_guid = %sp_guid,
+                        resp_bytes = bytes.len(),
+                        duration_ms,
+                        url = %safe_url,
+                        "SharePoint GET ok"
+                    );
+                }
                 return Ok(serde_json::from_slice(&bytes)?);
             }
             match status {
                 StatusCode::UNAUTHORIZED if !refreshed && attempt < MAX_ATTEMPTS => {
                     refreshed = true;
+                    tracing::warn!(
+                        target: "bd_graph::sharepoint",
+                        http_method = "GET",
+                        attempt,
+                        http_status = 401u16,
+                        sp_request_guid = %sp_guid,
+                        url = %safe_url,
+                        "SharePoint GET returned 401; invalidating token"
+                    );
                     self.tokens.invalidate().await;
                     continue;
                 }
                 StatusCode::UNAUTHORIZED => {
                     let body = resp.text().await.unwrap_or_default();
+                    tracing::warn!(
+                        target: "bd_graph::sharepoint",
+                        http_method = "GET",
+                        http_status = 401u16,
+                        sp_request_guid = %sp_guid,
+                        duration_ms,
+                        url = %safe_url,
+                        "SharePoint GET unauthorized"
+                    );
                     return Err(GraphError::Auth(bd_auth::AuthError::Rejected {
                         code: "unauthorized".into(),
                         description: body.chars().take(300).collect(),
@@ -214,6 +284,15 @@ impl SharePointClient {
                 }
                 StatusCode::FORBIDDEN => {
                     let body = resp.text().await.unwrap_or_default();
+                    tracing::warn!(
+                        target: "bd_graph::sharepoint",
+                        http_method = "GET",
+                        http_status = 403u16,
+                        sp_request_guid = %sp_guid,
+                        duration_ms,
+                        url = %safe_url,
+                        "SharePoint GET access denied"
+                    );
                     return Err(GraphError::AccessDenied(body.chars().take(300).collect()));
                 }
                 StatusCode::NOT_FOUND => return Err(GraphError::NotFound),
@@ -230,12 +309,31 @@ impl SharePointClient {
                         .and_then(|s| s.trim().parse::<u64>().ok())
                         .map(|s| Duration::from_secs(s).min(MAX_BACKOFF))
                         .unwrap_or(backoff);
+                    tracing::warn!(
+                        target: "bd_graph::sharepoint",
+                        http_method = "GET",
+                        attempt,
+                        http_status = status.as_u16(),
+                        sp_request_guid = %sp_guid,
+                        retry_after_ms = wait.as_millis() as u64,
+                        url = %safe_url,
+                        "SharePoint GET throttled, retrying"
+                    );
                     tokio::time::sleep(wait).await;
                     backoff = (backoff * 2).min(MAX_BACKOFF);
                     continue;
                 }
                 _ => {
                     let body = resp.text().await.unwrap_or_default();
+                    tracing::warn!(
+                        target: "bd_graph::sharepoint",
+                        http_method = "GET",
+                        http_status = status.as_u16(),
+                        sp_request_guid = %sp_guid,
+                        duration_ms,
+                        url = %safe_url,
+                        "SharePoint GET error status"
+                    );
                     return Err(GraphError::Status {
                         status: status.as_u16(),
                         body: body.chars().take(300).collect(),
@@ -247,6 +345,8 @@ impl SharePointClient {
     }
 
     async fn post_json(&self, url: &str, payload: &Value, accept: &str) -> Result<Value> {
+        let started = tokio::time::Instant::now();
+        let safe_url = bd_log::redact::sanitize_url(url);
         let mut refreshed = false;
         let mut backoff = Duration::from_secs(2);
         for attempt in 1..=MAX_ATTEMPTS {
@@ -263,25 +363,93 @@ impl SharePointClient {
             let resp = match sent {
                 Ok(r) => r,
                 Err(e) if attempt < MAX_ATTEMPTS && (e.is_timeout() || e.is_connect() || e.is_request()) => {
+                    tracing::warn!(
+                        target: "bd_graph::sharepoint",
+                        http_method = "POST",
+                        attempt,
+                        backoff_ms = backoff.as_millis() as u64,
+                        url = %safe_url,
+                        err_msg = %bd_log::redact::sanitize_http_error(&e.to_string(), e.url().map(|u| u.as_str())),
+                        "SharePoint POST failed, retrying"
+                    );
                     tokio::time::sleep(backoff).await;
                     backoff = (backoff * 2).min(MAX_BACKOFF);
                     continue;
                 }
-                Err(e) => return Err(e.into()),
+                Err(e) => {
+                    tracing::warn!(
+                        target: "bd_graph::sharepoint",
+                        http_method = "POST",
+                        attempt,
+                        duration_ms = started.elapsed().as_millis() as u64,
+                        url = %safe_url,
+                        err_msg = %bd_log::redact::sanitize_http_error(&e.to_string(), e.url().map(|u| u.as_str())),
+                        "SharePoint POST failed"
+                    );
+                    return Err(e.into());
+                }
             };
             let status = resp.status();
+            let sp_guid = resp
+                .headers()
+                .get("sprequestguid")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .to_owned();
+            let duration_ms = started.elapsed().as_millis() as u64;
             if status.is_success() {
                 let bytes = resp.bytes().await?;
+                if duration_ms >= 2_000 {
+                    tracing::warn!(
+                        target: "bd_graph::sharepoint",
+                        http_method = "POST",
+                        http_status = status.as_u16(),
+                        sp_request_guid = %sp_guid,
+                        resp_bytes = bytes.len(),
+                        duration_ms,
+                        url = %safe_url,
+                        "slow SharePoint POST response"
+                    );
+                } else {
+                    tracing::debug!(
+                        target: "bd_graph::sharepoint",
+                        http_method = "POST",
+                        http_status = status.as_u16(),
+                        sp_request_guid = %sp_guid,
+                        resp_bytes = bytes.len(),
+                        duration_ms,
+                        url = %safe_url,
+                        "SharePoint POST ok"
+                    );
+                }
                 return Ok(serde_json::from_slice(&bytes)?);
             }
             match status {
                 StatusCode::UNAUTHORIZED if !refreshed && attempt < MAX_ATTEMPTS => {
                     refreshed = true;
+                    tracing::warn!(
+                        target: "bd_graph::sharepoint",
+                        http_method = "POST",
+                        attempt,
+                        http_status = 401u16,
+                        sp_request_guid = %sp_guid,
+                        url = %safe_url,
+                        "SharePoint POST returned 401; invalidating token"
+                    );
                     self.tokens.invalidate().await;
                     continue;
                 }
                 StatusCode::UNAUTHORIZED => {
                     let body = resp.text().await.unwrap_or_default();
+                    tracing::warn!(
+                        target: "bd_graph::sharepoint",
+                        http_method = "POST",
+                        http_status = 401u16,
+                        sp_request_guid = %sp_guid,
+                        duration_ms,
+                        url = %safe_url,
+                        "SharePoint POST unauthorized"
+                    );
                     return Err(GraphError::Auth(bd_auth::AuthError::Rejected {
                         code: "unauthorized".into(),
                         description: body.chars().take(300).collect(),
@@ -289,10 +457,29 @@ impl SharePointClient {
                 }
                 StatusCode::FORBIDDEN => {
                     let body = resp.text().await.unwrap_or_default();
+                    tracing::warn!(
+                        target: "bd_graph::sharepoint",
+                        http_method = "POST",
+                        http_status = 403u16,
+                        sp_request_guid = %sp_guid,
+                        duration_ms,
+                        url = %safe_url,
+                        "SharePoint POST access denied"
+                    );
                     return Err(GraphError::AccessDenied(body.chars().take(300).collect()));
                 }
                 StatusCode::NOT_FOUND => return Err(GraphError::NotFound),
-                StatusCode::GONE => return Err(GraphError::ChangeTokenExpired),
+                StatusCode::GONE => {
+                    tracing::warn!(
+                        target: "bd_graph::sharepoint",
+                        http_method = "POST",
+                        http_status = 410u16,
+                        sp_request_guid = %sp_guid,
+                        url = %safe_url,
+                        "SharePoint change token expired (410)"
+                    );
+                    return Err(GraphError::ChangeTokenExpired);
+                }
                 StatusCode::TOO_MANY_REQUESTS
                 | StatusCode::SERVICE_UNAVAILABLE
                 | StatusCode::BAD_GATEWAY
@@ -306,6 +493,16 @@ impl SharePointClient {
                         .and_then(|s| s.trim().parse::<u64>().ok())
                         .map(|s| Duration::from_secs(s).min(MAX_BACKOFF))
                         .unwrap_or(backoff);
+                    tracing::warn!(
+                        target: "bd_graph::sharepoint",
+                        http_method = "POST",
+                        attempt,
+                        http_status = status.as_u16(),
+                        sp_request_guid = %sp_guid,
+                        retry_after_ms = wait.as_millis() as u64,
+                        url = %safe_url,
+                        "SharePoint POST throttled, retrying"
+                    );
                     tokio::time::sleep(wait).await;
                     backoff = (backoff * 2).min(MAX_BACKOFF);
                     continue;
@@ -313,8 +510,25 @@ impl SharePointClient {
                 _ => {
                     let body = resp.text().await.unwrap_or_default();
                     if is_expired_change_token_response(status, &body) {
+                        tracing::warn!(
+                            target: "bd_graph::sharepoint",
+                            http_method = "POST",
+                            http_status = status.as_u16(),
+                            sp_request_guid = %sp_guid,
+                            url = %safe_url,
+                            "SharePoint change token expired"
+                        );
                         return Err(GraphError::ChangeTokenExpired);
                     }
+                    tracing::warn!(
+                        target: "bd_graph::sharepoint",
+                        http_method = "POST",
+                        http_status = status.as_u16(),
+                        sp_request_guid = %sp_guid,
+                        duration_ms,
+                        url = %safe_url,
+                        "SharePoint POST error status"
+                    );
                     return Err(GraphError::Status {
                         status: status.as_u16(),
                         body: body.chars().take(300).collect(),

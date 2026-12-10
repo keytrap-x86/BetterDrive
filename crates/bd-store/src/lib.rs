@@ -3,6 +3,7 @@
 
 use std::collections::HashMap;
 use std::path::Path;
+use std::time::Instant;
 
 use bd_model::{extract_etag_guid, AccountKind, ItemPermissions, RemoteChange};
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension, TransactionBehavior};
@@ -198,6 +199,7 @@ pub struct DriveSummary {
 
 impl Store {
     pub fn open(path: &Path) -> Result<Self> {
+        let started = Instant::now();
         let is_file = !path.as_os_str().is_empty() && path != Path::new(":memory:");
         if is_file {
             // Pre-create with 0600 or tighten an existing DB file before SQLite opens it.
@@ -211,6 +213,13 @@ impl Store {
                 sidecar.push(suffix);
                 bd_model::private_fs::tighten_file_if_exists(Path::new(&sidecar))?;
             }
+            tracing::info!(
+                target: "bd::store",
+                db = %path.file_name().and_then(|n| n.to_str()).unwrap_or("state.db"),
+                schema_version = SCHEMA_VERSION,
+                duration_ms = started.elapsed().as_millis() as u64,
+                "store opened"
+            );
         }
         Ok(store)
     }
@@ -265,12 +274,25 @@ impl Store {
             trees::SCHEMA_V17,
         ];
         if !(0..=SCHEMA_VERSION).contains(&version) {
+            tracing::warn!(
+                target: "bd::store",
+                version,
+                supported = SCHEMA_VERSION,
+                "database schema newer than binary"
+            );
             return Err(StoreError::SchemaTooNew(version));
         }
         if version < SCHEMA_VERSION {
+            let migrate_started = Instant::now();
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let current: i64 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
             if !(0..=SCHEMA_VERSION).contains(&current) {
+                tracing::warn!(
+                    target: "bd::store",
+                    version = current,
+                    supported = SCHEMA_VERSION,
+                    "database schema newer than binary"
+                );
                 return Err(StoreError::SchemaTooNew(current));
             }
             if current < SCHEMA_VERSION {
@@ -278,6 +300,15 @@ impl Store {
                 tx.execute_batch(&format!("{pending}\nPRAGMA user_version = {SCHEMA_VERSION};"))?;
             }
             tx.commit()?;
+            if current < SCHEMA_VERSION {
+                tracing::info!(
+                    target: "bd::store",
+                    from = current,
+                    to = SCHEMA_VERSION,
+                    duration_ms = migrate_started.elapsed().as_millis() as u64,
+                    "schema migrated"
+                );
+            }
         }
         Ok(Self { conn })
     }
@@ -307,7 +338,41 @@ impl Store {
 
     /// Best-effort passive WAL checkpoint so long-running syncs never leave a giant WAL file.
     pub fn checkpoint_wal(&self) {
-        let _ = self.conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
+        let started = Instant::now();
+        match self.conn.query_row("PRAGMA wal_checkpoint(PASSIVE);", [], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?))
+        }) {
+            Ok((busy, log, checkpointed)) => {
+                let duration_ms = started.elapsed().as_millis() as u64;
+                if busy != 0 || duration_ms >= 200 {
+                    tracing::warn!(
+                        target: "bd::store",
+                        busy,
+                        log_frames = log,
+                        checkpointed_frames = checkpointed,
+                        duration_ms,
+                        "wal checkpoint slow or busy"
+                    );
+                } else if log > 0 {
+                    tracing::debug!(
+                        target: "bd::store",
+                        busy,
+                        log_frames = log,
+                        checkpointed_frames = checkpointed,
+                        duration_ms,
+                        "wal checkpoint complete"
+                    );
+                }
+            }
+            Err(err) => {
+                tracing::debug!(
+                    target: "bd::store",
+                    duration_ms = started.elapsed().as_millis() as u64,
+                    err = %err,
+                    "wal checkpoint failed"
+                );
+            }
+        }
     }
 
     /// Asks SQLite to release non-essential cached pages and scratch buffers back to the allocator.
@@ -377,6 +442,7 @@ impl Store {
         next_link: Option<&str>,
         delta_link: Option<&str>,
     ) -> Result<ApplyStats> {
+        let started = Instant::now();
         let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mut stats = ApplyStats::default();
         let (mut seq, mut remote_epoch, mut active_epoch, prev_delta, prev_resume, force_checkout, account_username): (
@@ -627,6 +693,32 @@ impl Store {
         if delta_link.is_some() {
             self.checkpoint_wal();
             self.shrink_memory();
+        }
+        let duration_ms = started.elapsed().as_millis() as u64;
+        if duration_ms >= 250 {
+            tracing::warn!(
+                target: "bd::store",
+                drive_id,
+                changes = changes.len(),
+                upserted = stats.upserted,
+                deleted = stats.deleted,
+                has_next = next_link.is_some(),
+                has_delta = delta_link.is_some(),
+                duration_ms,
+                "slow apply_delta_page"
+            );
+        } else {
+            tracing::debug!(
+                target: "bd::store",
+                drive_id,
+                changes = changes.len(),
+                upserted = stats.upserted,
+                deleted = stats.deleted,
+                has_next = next_link.is_some(),
+                has_delta = delta_link.is_some(),
+                duration_ms,
+                "applied delta page"
+            );
         }
         Ok(stats)
     }
@@ -971,7 +1063,9 @@ impl Store {
 
     fn sweep_stale_epoch_chunked(&self, drive_id: i64, epoch: i64) -> Result<u64> {
         const CHUNK: i64 = 2000;
+        let started = Instant::now();
         let mut total = 0u64;
+        let mut chunks = 0u64;
         loop {
             let chunk_deleted = self.immediate_tx(|conn| {
                 let stale_ids: Vec<i64> = {
@@ -1012,6 +1106,29 @@ impl Store {
             if chunk_deleted == 0 {
                 break;
             }
+            chunks += 1;
+        }
+        let duration_ms = started.elapsed().as_millis() as u64;
+        if total > 0 || duration_ms >= 100 {
+            tracing::info!(
+                target: "bd::store",
+                drive_id,
+                epoch,
+                chunks,
+                deleted = total,
+                duration_ms,
+                "swept stale epoch"
+            );
+        } else {
+            tracing::debug!(
+                target: "bd::store",
+                drive_id,
+                epoch,
+                chunks,
+                deleted = total,
+                duration_ms,
+                "swept stale epoch"
+            );
         }
         Ok(total)
     }

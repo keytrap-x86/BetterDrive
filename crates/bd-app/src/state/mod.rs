@@ -488,8 +488,11 @@ impl AppState {
         done: impl FnOnce(&mut Self, T) -> Status + 'static,
     ) {
         if self.busy {
+            tracing::debug!(target: "bd_app::action", op = "run_status", action = %label, outcome = "dropped_busy", "dropped UI action because state is busy");
             return;
         }
+        let started = std::time::Instant::now();
+        let action_label = label.clone();
         self.busy = true;
         self.status = Status::info(label);
         self.update_menu();
@@ -498,12 +501,34 @@ impl AppState {
         let host = self.host.clone();
         cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
             let result = cx.background_spawn(async move { work(bridge, host) }).await;
+            let duration_ms = started.elapsed().as_millis() as u64;
             let _ = this.update(cx, |this, cx| {
                 let prev_notice = this.sync.notice.as_ref().map(|n| n.text.clone());
                 this.busy = false;
                 this.status = match result {
-                    Ok(value) => done(this, value),
-                    Err(e) => Status::error(e),
+                    Ok(value) => {
+                        tracing::debug!(
+                            target: "bd_app::action",
+                            op = "run_status",
+                            action = %action_label,
+                            duration_ms,
+                            outcome = "ok",
+                            "UI background action completed"
+                        );
+                        done(this, value)
+                    }
+                    Err(e) => {
+                        tracing::warn!(
+                            target: "bd_app::action",
+                            op = "run_status",
+                            action = %action_label,
+                            duration_ms,
+                            outcome = "error",
+                            err_msg = %e,
+                            "UI background action failed"
+                        );
+                        Status::error(e)
+                    }
                 };
                 if let Some(notice) = this.sync.notice.clone() {
                     if prev_notice.as_deref() != Some(notice.text.as_ref()) {

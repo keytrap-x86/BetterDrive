@@ -616,6 +616,7 @@ impl Accounts {
         accounts.check_startup_takeover_journal(cx);
         accounts.sync_tray(cx);
         Self::spawn_global_poller(cx);
+        Self::spawn_telemetry_heartbeat(cx);
         accounts
     }
 
@@ -735,6 +736,70 @@ impl Accounts {
                     });
                     if seen.is_err() {
                         break;
+                    }
+                }
+            },
+        )
+        .detach();
+    }
+
+    /// Process-level telemetry heartbeat running every 60 seconds even when the window is closed.
+    fn spawn_telemetry_heartbeat(cx: &mut Context<Self>) {
+        cx.spawn(
+            async move |this: gpui_kit::WeakEntity<Self>, cx: &mut gpui_kit::AsyncApp| {
+                let mut sampler = crate::telemetry::TelemetrySampler::new();
+                let mut prev_ram_mb = sampler.last_ram();
+                loop {
+                    cx.background_executor().timer(Duration::from_secs(60)).await;
+                    let Ok(info) = this.read_with(cx, |this, cx| {
+                        let accounts = this.list.len();
+                        let refusals: usize = this.list.iter().map(|acc| acc.read(cx).sync.refusals.len()).sum();
+                        let activity = this.global.activity.recent.clone();
+                        (accounts, refusals, activity)
+                    }) else {
+                        break;
+                    };
+                    let (accounts, refusals, recent) = info;
+                    sampler.sample(&recent);
+                    let ram_mb = sampler.last_ram();
+                    let cpu_pct = sampler.last_cpu();
+                    let net_kbps = sampler.last_net();
+                    let window_open = crate::is_window_open();
+                    let live = bd_activity::live_snapshot();
+                    let running_tasks = live.running.len();
+                    let waiting = live.waiting.map(|(w, secs)| format!("{w:?}:{secs}s"));
+                    let ram_delta_mb = ram_mb - prev_ram_mb;
+                    prev_ram_mb = ram_mb;
+
+                    if cpu_pct >= 25.0 || ram_delta_mb >= 50.0 {
+                        tracing::warn!(
+                            target: "bd::telemetry",
+                            op = "heartbeat",
+                            ram_mb = format_args!("{ram_mb:.1}"),
+                            ram_delta_mb = format_args!("{ram_delta_mb:+.1}"),
+                            cpu_pct = format_args!("{cpu_pct:.1}"),
+                            net_kbps = format_args!("{net_kbps:.1}"),
+                            window_open,
+                            accounts,
+                            running_tasks,
+                            waiting = ?waiting,
+                            refusals,
+                            "process telemetry anomaly spike"
+                        );
+                    } else {
+                        tracing::info!(
+                            target: "bd::telemetry",
+                            op = "heartbeat",
+                            ram_mb = format_args!("{ram_mb:.1}"),
+                            cpu_pct = format_args!("{cpu_pct:.1}"),
+                            net_kbps = format_args!("{net_kbps:.1}"),
+                            window_open,
+                            accounts,
+                            running_tasks,
+                            waiting = ?waiting,
+                            refusals,
+                            "process telemetry heartbeat"
+                        );
                     }
                 }
             },
