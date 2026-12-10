@@ -557,9 +557,10 @@ impl GraphClient {
     }
 
     /// Fetches the current `deltaLink` in a single O(1) request (`{drive_path}/root/delta?token=latest`)
-    /// without enumerating any items, used to anchor lazy on-demand bootstrap + parallel fill.
+    /// without enumerating any items, preserving `DELTA_SELECT` so all subsequent incremental deltas
+    /// return full item metadata.
     pub async fn delta_latest_link(&self) -> Result<String> {
-        let url = format!("{}/root/delta?token=latest&$select=id", self.drive_path());
+        let url = format!("{}/root/delta?token=latest&$select={DELTA_SELECT}", self.drive_path());
         let body = self.get(&url).await?;
         let page = parse_delta_page(&body)?;
         page.delta_link.ok_or_else(|| GraphError::Status {
@@ -2147,11 +2148,28 @@ impl RemoteDrive for GraphClient {
     }
 }
 
+/// Self-heals legacy v0.5.0–v0.5.2 `delta?token=latest&$select=id` links stored in SQLite
+/// by upgrading the bare `$select=id` parameter to `$select={DELTA_SELECT}` so incremental
+/// delta polls return full item metadata without forcing a full re-enumeration.
+fn upgrade_minimal_delta_select(link: &str) -> std::borrow::Cow<'_, str> {
+    if let Some(prefix) = link.strip_suffix("$select=id") {
+        return std::borrow::Cow::Owned(format!("{prefix}$select={DELTA_SELECT}"));
+    }
+    if let Some(pos) = link.find("$select=id&") {
+        let mut upgraded = String::with_capacity(link.len() + DELTA_SELECT.len());
+        upgraded.push_str(&link[..pos]);
+        upgraded.push_str("$select=");
+        upgraded.push_str(DELTA_SELECT);
+        upgraded.push_str(&link[pos + "$select=id".len()..]);
+        return std::borrow::Cow::Owned(upgraded);
+    }
+    std::borrow::Cow::Borrowed(link)
+}
+
 #[async_trait]
 impl DeltaSource for GraphClient {
     async fn delta_page(&mut self, link: Option<&str>) -> Result<DeltaPage> {
-        let mut first;
-        let url = match link {
+        let url: std::borrow::Cow<'_, str> = match link {
             Some(l) => {
                 if !same_origin(&self.base, l) {
                     return Err(GraphError::Status {
@@ -2159,17 +2177,17 @@ impl DeltaSource for GraphClient {
                         body: "refusing to send credentials to delta link with unexpected origin".into(),
                     });
                 }
-                l
+                upgrade_minimal_delta_select(l)
             }
             None => {
-                first = format!("{}/root/delta?$select={}", self.drive_path(), DELTA_SELECT);
+                let mut first = format!("{}/root/delta?$select={}", self.drive_path(), DELTA_SELECT);
                 if let Some(top) = self.delta_top {
                     first.push_str(&format!("&$top={top}"));
                 }
-                &first
+                std::borrow::Cow::Owned(first)
             }
         };
-        let body = self.get(url).await?;
+        let body = self.get(url.as_ref()).await?;
         Ok(parse_delta_page(&body)?)
     }
 
@@ -2813,5 +2831,23 @@ mod tests {
             a.version_history,
             "https://contoso.sharepoint.com/sites/Team/_layouts/15/Versions.aspx?list=%7B1111%26injected%3D1%7D&ID=42%23frag%26x%3D1"
         );
+    }
+
+    #[test]
+    fn upgrade_minimal_delta_select_heals_bare_id_select_and_preserves_full_select() {
+        let trailing = "https://graph.microsoft.com/v1.0/me/drive/root/delta?token=abc&$select=id";
+        assert_eq!(
+            upgrade_minimal_delta_select(trailing),
+            format!("https://graph.microsoft.com/v1.0/me/drive/root/delta?token=abc&$select={DELTA_SELECT}")
+        );
+
+        let middle = "https://graph.microsoft.com/v1.0/me/drive/root/delta?$select=id&token=abc";
+        assert_eq!(
+            upgrade_minimal_delta_select(middle),
+            format!("https://graph.microsoft.com/v1.0/me/drive/root/delta?$select={DELTA_SELECT}&token=abc")
+        );
+
+        let full = format!("https://graph.microsoft.com/v1.0/me/drive/root/delta?token=abc&$select={DELTA_SELECT}");
+        assert_eq!(upgrade_minimal_delta_select(&full), full);
     }
 }

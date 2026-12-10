@@ -123,7 +123,7 @@ impl AppState {
             t!("status.stopping_onedrive").into_owned(),
             cx,
             |_, host| {
-                host.stop_onedrive()?;
+                host.stop_onedrive_interactive()?;
                 Ok((
                     host.find_onedrive_status(),
                     host.onedrive_stopped(),

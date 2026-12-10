@@ -258,6 +258,10 @@ pub(crate) fn execute_batch_phases_with_progress(
                             "skip_perms": true,
                             "lazy": prefer_lazy,
                             "preload_dirs": preload_dirs,
+                            "onedrive_db": drive.onedrive_db,
+                            "onedrive_folder": drive.folder,
+                            "onedrive_list_id": drive.list_id,
+                            "onedrive_web_url": drive.web_url,
                         }),
                     );
                     if let Some(progress) = progress {

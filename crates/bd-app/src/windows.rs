@@ -468,6 +468,9 @@ impl Host for WindowsHost {
     fn stop_onedrive(&self) -> Result<(), String> {
         crate::onedrive_win::stop(self.mounted.data_dir())
     }
+    fn stop_onedrive_interactive(&self) -> Result<(), String> {
+        crate::onedrive_win::stop_interactive(self.mounted.data_dir())
+    }
     fn restore_onedrive(&self) -> Result<(), String> {
         // OneDrive is back: its "Sync" links are its own again, while keeping BetterDrive's
         // Explorer submenu & Office hooks intact for any still-mounted BetterDrive folders.

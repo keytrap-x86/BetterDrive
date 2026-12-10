@@ -246,9 +246,14 @@ impl MainView {
                                         )
                                     })
                                     .when(active, |bar| {
+                                        let label = if !running && onedrive_stopped {
+                                            t!("onedrive.disable_autostart")
+                                        } else {
+                                            t!("onedrive.stop")
+                                        };
                                         bar.child(
                                             btn_secondary("stop-onedrive")
-                                                .label(text(t!("onedrive.stop")))
+                                                .label(text(label))
                                                 .disabled_cursor(busy)
                                                 .on_click(cx.listener(|this, _, _, cx| {
                                                     this.app.update(cx, |s, cx| s.stop_onedrive(cx));
