@@ -70,11 +70,18 @@ final class FileProviderTests: XCTestCase {
         XCTAssertFalse(status.signedIn)
         XCTAssertFalse(status.ready)
 
-        let anchor = try engine.anchor()
-        XCTAssertGreaterThanOrEqual(anchor, 0)
+        XCTAssertThrowsError(try engine.anchor()) { error in
+            guard let engineError = error as? EngineError else {
+                return XCTFail("Expected EngineError, got \(error)")
+            }
+            XCTAssertEqual(engineError.code, "not_signed_in")
+        }
 
         XCTAssertThrowsError(try engine.root()) { error in
-            XCTAssertTrue(error is EngineError)
+            guard let engineError = error as? EngineError else {
+                return XCTFail("Expected EngineError, got \(error)")
+            }
+            XCTAssertEqual(engineError.code, "not_signed_in")
         }
     }
 }
