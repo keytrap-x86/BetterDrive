@@ -57,6 +57,20 @@ pub struct OneDriveDbImportReport {
     pub total: u64,
 }
 
+/// Metadata describing a single synced OneDrive or SharePoint scope recorded
+/// inside Microsoft OneDrive's `od_ScopeInfo_Records` table.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OneDriveDbScope {
+    pub scope_id: String,
+    pub site_id: Option<String>,
+    pub web_id: Option<String>,
+    pub list_id: Option<String>,
+    pub web_url: Option<String>,
+    pub last_known_folder_path: Option<String>,
+    pub has_sync_token: bool,
+    pub is_sharepoint_library: bool,
+}
+
 struct ScopeRow {
     scope_id: String,
     list_id: Option<String>,
@@ -206,6 +220,125 @@ fn normalize_path_key(raw: &str) -> String {
 
 fn normalize_url_key(raw: &str) -> String {
     raw.trim().trim_end_matches('/').to_ascii_lowercase()
+}
+
+fn leaf_name_ci(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_end_matches(['/', '\\']);
+    let leaf = trimmed.rsplit(['/', '\\']).next()?.trim();
+    (!leaf.is_empty()).then(|| leaf.to_lowercase())
+}
+
+fn normalize_optional_id(raw: Option<String>) -> Option<String> {
+    raw.map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .map(|s| normalize_guid(&s).unwrap_or(s))
+}
+
+fn infer_is_sharepoint_library(web_url: Option<&str>, last_known_folder_path: Option<&str>) -> bool {
+    if let Some(url) = web_url.map(str::trim).filter(|u| !u.is_empty()) {
+        let lower = url.to_ascii_lowercase();
+        if lower.contains("-my.sharepoint.com/personal/")
+            || lower.contains("/personal/")
+            || lower.contains("onedrive.live.com")
+        {
+            return false;
+        }
+        if lower.contains(".sharepoint.com") {
+            return true;
+        }
+    }
+    last_known_folder_path
+        .and_then(leaf_name_ci)
+        .is_some_and(|leaf| !leaf.starts_with("onedrive"))
+}
+
+/// Lists every scope recorded in Microsoft OneDrive's local `SyncEngineDatabase.db`
+/// (`od_ScopeInfo_Records`), opening the database strictly read-only.
+pub fn inspect_onedrive_db_scopes(od_db_path: &Path) -> Result<Vec<OneDriveDbScope>> {
+    if !od_db_path.is_file() {
+        return Ok(Vec::new());
+    }
+    let od_conn = Connection::open_with_flags(
+        od_db_path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    let _ = od_conn.busy_timeout(Duration::from_secs(5));
+    let _ = od_conn.pragma_update(None, "query_only", true);
+
+    let mut stmt = od_conn.prepare(
+        "SELECT scopeID, siteID, webID, listID, webURL, lastKnownFolderPath, syncTokenData
+         FROM od_ScopeInfo_Records",
+    )?;
+    let rows = stmt.query_map([], |r| {
+        let scope_id: String = r.get(0)?;
+        let site_id = normalize_optional_id(r.get(1)?);
+        let web_id = normalize_optional_id(r.get(2)?);
+        let list_id = normalize_optional_id(r.get(3)?);
+        let web_url: Option<String> = r
+            .get::<_, Option<String>>(4)?
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        let last_known_folder_path: Option<String> = r
+            .get::<_, Option<String>>(5)?
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        let token: Option<String> = r.get(6)?;
+        let has_sync_token = token.as_deref().is_some_and(|t| !t.trim().is_empty());
+        let is_sharepoint_library = infer_is_sharepoint_library(web_url.as_deref(), last_known_folder_path.as_deref());
+        Ok(OneDriveDbScope {
+            scope_id,
+            site_id,
+            web_id,
+            list_id,
+            web_url,
+            last_known_folder_path,
+            has_sync_token,
+            is_sharepoint_library,
+        })
+    })?;
+    rows.collect::<rusqlite::Result<Vec<_>>>().map_err(Into::into)
+}
+
+/// Finds the scope in `SyncEngineDatabase.db` matching `folder` by exact
+/// `lastKnownFolderPath` first, or by unique folder leaf name when moved/renamed.
+pub fn find_scope_for_folder(od_db_path: &Path, folder: &Path) -> Result<Option<OneDriveDbScope>> {
+    let scopes = inspect_onedrive_db_scopes(od_db_path)?;
+    if scopes.is_empty() {
+        return Ok(None);
+    }
+
+    let wanted_path = normalize_path_key(&folder.to_string_lossy());
+    if !wanted_path.is_empty() {
+        let exact: Vec<&OneDriveDbScope> = scopes
+            .iter()
+            .filter(|s| {
+                s.last_known_folder_path.as_deref().map(normalize_path_key).as_deref() == Some(wanted_path.as_str())
+            })
+            .collect();
+        if let Some(preferred) = exact.iter().find(|s| s.has_sync_token).or_else(|| exact.first()) {
+            return Ok(Some((*preferred).clone()));
+        }
+    }
+
+    if let Some(wanted_leaf) = leaf_name_ci(&folder.to_string_lossy()) {
+        let leaf_matches: Vec<&OneDriveDbScope> = scopes
+            .iter()
+            .filter(|s| {
+                s.last_known_folder_path.as_deref().and_then(leaf_name_ci).as_deref() == Some(wanted_leaf.as_str())
+            })
+            .collect();
+        if leaf_matches.len() == 1 {
+            return Ok(Some(leaf_matches[0].clone()));
+        }
+        if leaf_matches.len() > 1 {
+            let synced: Vec<&OneDriveDbScope> = leaf_matches.into_iter().filter(|s| s.has_sync_token).collect();
+            if synced.len() == 1 {
+                return Ok(Some(synced[0].clone()));
+            }
+        }
+    }
+
+    Ok(None)
 }
 
 fn select_matching_scope<'a>(scopes: &'a [ScopeRow], criteria: &OneDriveDbMatch<'_>) -> Option<&'a ScopeRow> {
@@ -1385,5 +1518,87 @@ mod tests {
         let graph_id = compute_spo_drive_item_id(sp_prefix, file_id).unwrap();
         let row = store.remote_get(drive, &graph_id).unwrap().unwrap();
         assert_eq!(row.hash.as_deref(), Some(expected_server.as_str()));
+    }
+
+    #[test]
+    fn inspect_onedrive_db_scopes_distinguishes_sharepoint_and_business() {
+        let dir = tempfile::tempdir().unwrap();
+        let od_db = dir.path().join("SyncEngineDatabase.db");
+        create_sample_od_db(&od_db);
+        {
+            let conn = Connection::open(&od_db).unwrap();
+            conn.execute(
+                "INSERT INTO od_ScopeInfo_Records VALUES ('s_sp+1', '{11111111-2222-3333-4444-555555555555}', '{AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE}', 'ce0610eba18c4b68a283c393fe477748', 'https://contoso.sharepoint.com/sites/CodexCloud/Documents partages', 'C:\\Users\\Alice\\CODEXTIME\\Codex Cloud - Documents', '1;3;tok')",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO od_ScopeInfo_Records VALUES ('s_biz', '22222222-3333-4444-5555-666666666666', 'bbbbbbbb-cccc-dddd-eeee-ffffffffffff', '5e040453f2094b33a1d855d46940ca96', 'https://contoso-my.sharepoint.com/personal/alice_contoso_com/Documents', 'C:\\Users\\Alice\\OneDrive - CODEXTIME', '1;3;tok2')",
+                [],
+            )
+            .unwrap();
+        }
+
+        let scopes = inspect_onedrive_db_scopes(&od_db).unwrap();
+        assert_eq!(scopes.len(), 2);
+
+        let sp = scopes.iter().find(|s| s.scope_id == "s_sp+1").unwrap();
+        assert!(sp.is_sharepoint_library);
+        assert!(sp.has_sync_token);
+        assert_eq!(sp.site_id.as_deref(), Some("11111111222233334444555555555555"));
+        assert_eq!(sp.list_id.as_deref(), Some("ce0610eba18c4b68a283c393fe477748"));
+
+        let biz = scopes.iter().find(|s| s.scope_id == "s_biz").unwrap();
+        assert!(!biz.is_sharepoint_library);
+        assert!(biz.has_sync_token);
+    }
+
+    #[test]
+    fn find_scope_for_folder_matches_exact_path_and_moved_leaf_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let od_db = dir.path().join("SyncEngineDatabase.db");
+        create_sample_od_db(&od_db);
+        {
+            let conn = Connection::open(&od_db).unwrap();
+            conn.execute(
+                "INSERT INTO od_ScopeInfo_Records VALUES ('sp1+1', 's1', 'w1', 'list1', 'https://contoso.sharepoint.com/sites/Alpha/Documents', 'C:\\OldUser\\CODEXTIME\\Alpha - Documents', 'tok1')",
+                [],
+            )
+            .unwrap();
+            // Two synced scopes sharing the same leaf name "Shared" -> ambiguous.
+            conn.execute(
+                "INSERT INTO od_ScopeInfo_Records VALUES ('dup1+1', 's2', 'w2', 'list2', 'https://contoso.sharepoint.com/sites/Beta/Shared', 'C:\\OldUser\\Contoso\\Beta\\Shared', 'tok2')",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO od_ScopeInfo_Records VALUES ('dup2+1', 's3', 'w3', 'list3', 'https://contoso.sharepoint.com/sites/Gamma/Shared', 'C:\\OldUser\\Contoso\\Gamma\\Shared', 'tok3')",
+                [],
+            )
+            .unwrap();
+        }
+
+        // Exact match (case-insensitive / slash-insensitive).
+        let exact = find_scope_for_folder(&od_db, Path::new(r"c:/olduser/codextime/alpha - documents/"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(exact.scope_id, "sp1+1");
+
+        // Moved parent directory falls back to unique leaf match.
+        let moved = find_scope_for_folder(&od_db, Path::new(r"D:\Archived\Alpha - Documents"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(moved.scope_id, "sp1+1");
+
+        // Exact match on duplicate leaf resolves the specific path.
+        let dup_exact = find_scope_for_folder(&od_db, Path::new(r"C:\OldUser\Contoso\Gamma\Shared"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(dup_exact.scope_id, "dup2+1");
+
+        // Moved duplicate leaf rejects ambiguity cleanly.
+        assert!(find_scope_for_folder(&od_db, Path::new(r"D:\Archived\Shared"))
+            .unwrap()
+            .is_none());
     }
 }

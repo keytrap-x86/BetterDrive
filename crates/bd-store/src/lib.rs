@@ -30,7 +30,8 @@ pub mod outbox;
 mod trees;
 pub use mounts::{mount_item_id, MountSourceKind, MountSyncMode, SharedMountRow, SHARED_WITH_ME_ROOT_ID};
 pub use onedrive_import::{
-    compute_spo_drive_item_id, extract_spo_drive_prefix4, unix_secs_to_rfc3339, OneDriveDbImportReport, OneDriveDbMatch,
+    compute_spo_drive_item_id, extract_spo_drive_prefix4, find_scope_for_folder, inspect_onedrive_db_scopes,
+    unix_secs_to_rfc3339, OneDriveDbImportReport, OneDriveDbMatch, OneDriveDbScope,
 };
 pub use outbox::{
     is_provisional_id, provisional_seq, IdRemap, PendingOp, PendingOpKind, PendingOverlay, PROVISIONAL_PREFIX,

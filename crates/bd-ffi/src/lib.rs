@@ -53,6 +53,7 @@ use bd_auth::{Authenticator, BrowserLogin, DeviceCode, DEFAULT_SCOPES};
 use bd_graph::{CancelToken, GraphClient};
 use bd_provider::{Item, Provider, ProviderError};
 use bd_store::Store;
+pub use bd_store::{find_scope_for_folder, inspect_onedrive_db_scopes, OneDriveDbScope};
 pub use bd_sync::push::{PushConfig, WaitOutcome, FALLBACK_POLL_INTERVAL, SAFETY_POLL_INTERVAL};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
