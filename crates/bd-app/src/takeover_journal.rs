@@ -9,6 +9,20 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 pub const JOURNAL_FILE: &str = "takeover-journal.json";
+pub const JOURNAL_VERSION: u32 = 2;
+
+fn default_version() -> u32 {
+    1
+}
+
+/// Batch transaction lifecycle state persisted in `takeover-journal.json`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BatchTransactionState {
+    InProgress,
+    Committed,
+    RollingBack,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -30,7 +44,11 @@ pub struct TakenOverRoot {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MultiRootTakeoverJournal {
+    #[serde(default = "default_version")]
     pub version: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<BatchTransactionState>,
+    #[serde(default)]
     pub roots: Vec<TakenOverRoot>,
 }
 
@@ -43,7 +61,8 @@ pub fn load_journal(data_dir: &Path) -> MultiRootTakeoverJournal {
         .ok()
         .and_then(|bytes| serde_json::from_slice(&bytes).ok())
         .unwrap_or(MultiRootTakeoverJournal {
-            version: 1,
+            version: JOURNAL_VERSION,
+            state: None,
             roots: Vec::new(),
         })
 }
@@ -51,7 +70,8 @@ pub fn load_journal(data_dir: &Path) -> MultiRootTakeoverJournal {
 #[cfg_attr(target_os = "macos", allow(dead_code))]
 pub fn save_journal(data_dir: &Path, journal: &MultiRootTakeoverJournal) -> Result<(), String> {
     let path = journal_path(data_dir);
-    if journal.roots.is_empty() {
+    let keep_empty = matches!(journal.state, Some(BatchTransactionState::InProgress));
+    if journal.roots.is_empty() && !keep_empty {
         match std::fs::remove_file(&path) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.to_string()),
             _ => return Ok(()),
@@ -61,14 +81,32 @@ pub fn save_journal(data_dir: &Path, journal: &MultiRootTakeoverJournal) -> Resu
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
     let bytes = serde_json::to_vec_pretty(journal).map_err(|e| e.to_string())?;
-    std::fs::write(&path, bytes).map_err(|e| e.to_string())
+    bd_model::private_fs::write_private_atomic_synced(&path, &bytes).map_err(|e| e.to_string())
+}
+
+/// Persists the batch transaction state while preserving existing root entries.
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+pub fn set_batch_state(data_dir: &Path, state: Option<BatchTransactionState>) -> Result<(), String> {
+    let mut journal = load_journal(data_dir);
+    journal.version = JOURNAL_VERSION;
+    journal.state = state;
+    save_journal(data_dir, &journal)
+}
+
+/// Returns true if the journal indicates an interrupted batch (`in_progress` or
+/// `rolling_back`) or any root stuck in a non-mounted phase (`preparing`, `adopted`, …).
+pub fn has_interrupted_takeover(journal: &MultiRootTakeoverJournal) -> bool {
+    matches!(
+        journal.state,
+        Some(BatchTransactionState::InProgress | BatchTransactionState::RollingBack)
+    ) || journal.roots.iter().any(|r| r.phase != "mounted")
 }
 
 /// Inserts or updates a taken-over root entry keyed by `account_data_dir`.
 #[cfg_attr(target_os = "macos", allow(dead_code))]
 pub fn upsert_root(data_dir: &Path, entry: TakenOverRoot) -> Result<(), String> {
     let mut journal = load_journal(data_dir);
-    journal.version = 1;
+    journal.version = JOURNAL_VERSION;
     if let Some(existing) = journal
         .roots
         .iter_mut()
@@ -176,6 +214,81 @@ mod tests {
         clear_journal(&root);
         assert!(!has_active_takeover(&root));
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn loads_legacy_v1_journal_without_state_and_round_trips_batch_states() {
+        let root = std::env::temp_dir().join(format!("bd-journal-v1-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        // Simulate a v0.3.36 version-1 journal file without the `state` field.
+        let v1_json = serde_json::json!({
+            "version": 1,
+            "roots": [
+                {
+                    "accountDataDir": root,
+                    "folder": "/tmp/OneDrive-Personal",
+                    "kind": "personal",
+                    "phase": "mounted"
+                }
+            ]
+        });
+        std::fs::write(journal_path(&root), serde_json::to_vec_pretty(&v1_json).unwrap()).unwrap();
+
+        let loaded = load_journal(&root);
+        assert_eq!(loaded.version, 1);
+        assert_eq!(loaded.state, None);
+        assert_eq!(loaded.roots.len(), 1);
+        assert_eq!(loaded.roots[0].phase, "mounted");
+        assert!(!has_interrupted_takeover(&loaded));
+
+        // Transition through in_progress -> committed -> rolling_back using atomic writes.
+        set_batch_state(&root, Some(BatchTransactionState::InProgress)).unwrap();
+        let in_prog = load_journal(&root);
+        assert_eq!(in_prog.version, JOURNAL_VERSION);
+        assert_eq!(in_prog.state, Some(BatchTransactionState::InProgress));
+        assert!(has_interrupted_takeover(&in_prog));
+
+        set_batch_state(&root, Some(BatchTransactionState::Committed)).unwrap();
+        let committed = load_journal(&root);
+        assert_eq!(committed.state, Some(BatchTransactionState::Committed));
+        assert!(!has_interrupted_takeover(&committed));
+
+        set_batch_state(&root, Some(BatchTransactionState::RollingBack)).unwrap();
+        let rolling = load_journal(&root);
+        assert_eq!(rolling.state, Some(BatchTransactionState::RollingBack));
+        assert!(has_interrupted_takeover(&rolling));
+
+        // A root stuck in `preparing` or `adopted` is flagged even if state is None.
+        let preparing = MultiRootTakeoverJournal {
+            version: 1,
+            state: None,
+            roots: vec![TakenOverRoot {
+                account_data_dir: root.clone(),
+                folder: PathBuf::from("/tmp/OneDrive-Personal"),
+                backup: None,
+                kind: Some("personal".into()),
+                phase: "preparing".into(),
+            }],
+        };
+        assert!(has_interrupted_takeover(&preparing));
+
+        let adopted = MultiRootTakeoverJournal {
+            version: 1,
+            state: Some(BatchTransactionState::Committed),
+            roots: vec![TakenOverRoot {
+                account_data_dir: root.clone(),
+                folder: PathBuf::from("/tmp/OneDrive-Personal"),
+                backup: None,
+                kind: Some("personal".into()),
+                phase: "adopted".into(),
+            }],
+        };
+        assert!(has_interrupted_takeover(&adopted));
+
+        clear_journal(&root);
         let _ = std::fs::remove_dir_all(&root);
     }
 }

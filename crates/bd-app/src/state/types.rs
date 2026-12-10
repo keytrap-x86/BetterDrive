@@ -121,7 +121,7 @@ impl Status {
             failed: false,
         }
     }
-    pub(super) fn error(message: impl std::fmt::Display) -> Self {
+    pub(crate) fn error(message: impl std::fmt::Display) -> Self {
         Self {
             text: t!("error.prefix", message = message.to_string()).into_owned().into(),
             failed: true,

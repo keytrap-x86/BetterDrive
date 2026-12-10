@@ -194,6 +194,83 @@ fn finish_setup_takeover_failure_syncs_host_state_and_keeps_unboarded() {
 }
 
 #[test]
+fn finish_setup_guardrail_never_stops_onedrive_or_takes_over_on_unconfirmed_partial_selection() {
+    use crate::host::DetectedDrive;
+    use crate::migration_tx::plan_single_drive_delegation;
+    use crate::state::Account;
+
+    let d1 = DetectedDrive {
+        kind: Some(DetectedDriveKind::Personal),
+        label: "OneDrive - Personal".into(),
+        email: Some("alice@outlook.com".into()),
+        cid: Some("0123456789abcdef".into()),
+        folder: PathBuf::from("/home/alice/OneDrive"),
+        can_take_over_in_place: true,
+        ..DetectedDrive::default()
+    };
+    let d2 = DetectedDrive {
+        kind: Some(DetectedDriveKind::Business),
+        label: "OneDrive - Contoso".into(),
+        email: Some("alice@contoso.com".into()),
+        tenant_id: Some("11111111-1111-1111-1111-111111111111".into()),
+        folder: PathBuf::from("/home/alice/OneDrive - Contoso"),
+        can_take_over_in_place: true,
+        ..DetectedDrive::default()
+    };
+
+    let host: Arc<dyn Host> = Arc::new(MockTakeoverHost {
+        folder_enabled: Some(false),
+        folder_name: Some("BetterDrive".into()),
+        folder_path: Some(PathBuf::from("/home/alice/BetterDrive")),
+        onedrive: Some(OneDriveFound {
+            running: true,
+            autostart: true,
+            drives: vec![d1.clone(), d2],
+            ..OneDriveFound::default()
+        }),
+        onedrive_stopped: false,
+        takeover_active: false,
+    });
+    let mut state = test_app_state(host);
+    state.auth.account = Some(Account {
+        email: "alice@outlook.com".into(),
+        personal: true,
+        drive_id: Some("0123456789abcdef".into()),
+        ..Account::default()
+    });
+    state.migration.onedrive = state.host.find_onedrive();
+    let choices = SetupChoices {
+        folder: true,
+        take_over_in_place: true,
+        stop_onedrive: true,
+        ..SetupChoices::default()
+    };
+
+    // 1 of 2 selected without confirm_stop_with_unselected: neither takeover nor stop_onedrive.
+    let g_one_partial = plan_single_drive_delegation(std::slice::from_ref(&d1), false, false).unwrap();
+    let (takeover_1, stop_1) = state.resolve_single_drive_setup_decisions(choices, Some(&g_one_partial));
+    assert!(
+        takeover_1.is_none(),
+        "partial 1-of-2 must not trigger in-place takeover"
+    );
+    assert!(!stop_1, "partial 1-of-2 must not stop OneDrive");
+
+    // 0 of 2 selected without confirm_stop_with_unselected: neither takeover nor stop_onedrive.
+    let g_zero_partial = plan_single_drive_delegation(&[], false, false).unwrap();
+    let (takeover_0, stop_0) = state.resolve_single_drive_setup_decisions(choices, Some(&g_zero_partial));
+    assert!(
+        takeover_0.is_none(),
+        "partial 0-of-2 must not trigger in-place takeover"
+    );
+    assert!(!stop_0, "partial 0-of-2 must not stop OneDrive");
+
+    // 1 of 2 selected WITH confirm_stop_with_unselected: in-place takeover is allowed.
+    let g_confirmed = plan_single_drive_delegation(std::slice::from_ref(&d1), false, true).unwrap();
+    let (takeover_ok, _stop_ok) = state.resolve_single_drive_setup_decisions(choices, Some(&g_confirmed));
+    assert_eq!(takeover_ok, Some(d1));
+}
+
+#[test]
 fn onedrive_refresh_gate_deduplicates_and_discards_stale_results() {
     let mut gate = OneDriveRefreshGate::default();
     let t1 = gate.try_begin().expect("first refresh should start");

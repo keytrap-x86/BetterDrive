@@ -518,6 +518,13 @@ wizard:
   review_selected_drives: "Espaces à migrer"
   review_drives_count: "%{count} sélectionnés"
   review_od_keep_running: "Maintenu actif (espaces non sélectionnés)"
+  batch_identity_unverified: "Impossible de vérifier le compte connecté pour « %{folder} ». Connectez-vous au compte correspondant et réessayez."
+  batch_identity_ambiguous: "Plusieurs comptes connectés correspondent à « %{folder} ». Résolvez les connexions en double avant de migrer."
+  batch_data_dir_collision: "Deux espaces sélectionnés pointent vers le même profil BetterDrive (« %{folder} »). Décochez les doublons et réessayez."
+  batch_revert_partial: "Certains dossiers n’ont pas pu être rétablis (%{folders}). Fermez les applications ou terminaux qui les utilisent et relancez « Revenir à OneDrive »."
+  startup_recovery_in_progress: "Récupération d’une reprise OneDrive interrompue…"
+  startup_recovery_done: "Reprise OneDrive interrompue annulée proprement (%{count} dossier(s) rétabli(s))."
+  startup_recovery_manual: "La récupération d’une reprise OneDrive interrompue est incomplète (%{folders}). Fermez les applications qui les utilisent et cliquez sur « Revenir à OneDrive » dans les réglages."
 unit:
   b: "o"
   kb: "Ko"

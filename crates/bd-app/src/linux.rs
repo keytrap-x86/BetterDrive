@@ -552,7 +552,10 @@ impl Host for LinuxHost {
         let data_dir = self.mounted.data_dir();
         crate::onedrive_linux::stop(data_dir)?;
         let res = self.take_over_onedrive_folder_without_stopping(onedrive_folder, account_data_dir);
-        if res.is_err() {
+        if res.is_err()
+            && !crate::takeover_journal::has_active_takeover(data_dir)
+            && !crate::onedrive_linux::takeover_active(data_dir)
+        {
             let _ = crate::onedrive_linux::restore(data_dir);
         }
         res
@@ -632,11 +635,17 @@ impl Host for LinuxHost {
         }
 
         let rollback = |data_dir: &std::path::Path, od: &std::path::Path, bk: &std::path::Path| {
-            let _ = std::fs::remove_dir(od);
-            let _ = std::fs::rename(bk, od);
-            crate::onedrive_linux::clear_takeover_record(data_dir);
-            let _ = crate::takeover_journal::remove_root(data_dir, data_dir);
+            let removed = match std::fs::remove_dir(od) {
+                Ok(()) => true,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+                Err(_) => false,
+            };
+            let restored = removed && std::fs::rename(bk, od).is_ok();
             restore_folder_config();
+            if restored {
+                crate::onedrive_linux::clear_takeover_record(data_dir);
+                let _ = crate::takeover_journal::remove_root(data_dir, data_dir);
+            }
         };
 
         let record = crate::onedrive_linux::LinuxTakeoverRecord {
