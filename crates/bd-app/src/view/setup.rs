@@ -51,7 +51,11 @@ impl MainView {
                 -1.0
             };
             self.motion.wizard_step = next;
-            self.motion.wizard_enter_at = Instant::now();
+            let now = Instant::now();
+            self.motion.wizard_enter_at = now;
+            if next == WizardStep::Welcome {
+                self.motion.wizard_bg_started_at = now;
+            }
             cx.notify();
         }
     }
