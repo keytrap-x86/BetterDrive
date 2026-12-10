@@ -146,6 +146,8 @@ pub struct DetectedDrive {
     pub library_title: Option<String>,
     pub folder: PathBuf,
     pub sync_root_id: Option<String>,
+    /// Local Microsoft OneDrive `SyncEngineDatabase.db` for fast read-only offline import during migration.
+    pub onedrive_db: Option<PathBuf>,
     /// Files already completely resident on disk (adopted with zero re-download).
     pub hydrated_files: u64,
     pub hydrated_bytes: u64,
@@ -487,6 +489,11 @@ pub trait Host: Send + Sync + 'static {
     /// installed, and what is needed to undo this is kept.
     fn stop_onedrive(&self) -> Result<(), String> {
         Err(rust_i18n::t!("error.not_on_this_system").into_owned())
+    }
+    /// Interactive version triggered by a user click (may request OS elevation on Windows
+    /// to disable administrator-owned OneDrive startup scheduled tasks).
+    fn stop_onedrive_interactive(&self) -> Result<(), String> {
+        self.stop_onedrive()
     }
     /// Undoes [`Host::stop_onedrive`].
     fn restore_onedrive(&self) -> Result<(), String> {

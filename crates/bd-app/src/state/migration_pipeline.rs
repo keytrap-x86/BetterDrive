@@ -357,11 +357,19 @@ fn prepare_target(
             "skip_perms": true,
             "lazy": prefer_lazy,
             "preload_dirs": preload_dirs,
+            "onedrive_db": drive_for_lazy.and_then(|d| d.onedrive_db.as_ref()),
+            "onedrive_folder": drive_for_lazy.map(|d| &d.folder),
+            "onedrive_list_id": drive_for_lazy.and_then(|d| d.list_id.as_deref()),
+            "onedrive_web_url": drive_for_lazy.and_then(|d| d.web_url.as_deref()),
         })
     } else {
         json!({
             "lazy": prefer_lazy,
             "preload_dirs": preload_dirs,
+            "onedrive_db": drive_for_lazy.and_then(|d| d.onedrive_db.as_ref()),
+            "onedrive_folder": drive_for_lazy.map(|d| &d.folder),
+            "onedrive_list_id": drive_for_lazy.and_then(|d| d.list_id.as_deref()),
+            "onedrive_web_url": drive_for_lazy.and_then(|d| d.web_url.as_deref()),
         })
     };
     let refresh_res = call_detailed(spec.bridge.as_ref(), "refresh", refresh_params);

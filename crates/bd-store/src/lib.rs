@@ -15,6 +15,8 @@ pub enum StoreError {
     Io(#[from] std::io::Error),
     #[error("unknown database schema (version {0}), newer than this binary")]
     SchemaTooNew(i64),
+    #[error("operation cancelled")]
+    Cancelled,
 }
 
 pub type Result<T> = std::result::Result<T, StoreError>;
@@ -22,9 +24,13 @@ pub type Result<T> = std::result::Result<T, StoreError>;
 const SCHEMA_VERSION: i64 = 17;
 
 mod mounts;
+pub mod onedrive_import;
 pub mod outbox;
 mod trees;
 pub use mounts::{mount_item_id, MountSourceKind, MountSyncMode, SharedMountRow, SHARED_WITH_ME_ROOT_ID};
+pub use onedrive_import::{
+    compute_spo_drive_item_id, extract_spo_drive_prefix4, unix_secs_to_rfc3339, OneDriveDbImportReport, OneDriveDbMatch,
+};
 pub use outbox::{
     is_provisional_id, provisional_seq, IdRemap, PendingOp, PendingOpKind, PendingOverlay, PROVISIONAL_PREFIX,
 };
@@ -933,6 +939,31 @@ impl Store {
             "SELECT COUNT(*) FROM items
              WHERE drive_id = ?1 AND is_folder = 1 AND remote_deleted = 0 AND children_loaded = 0",
             [drive_id],
+            |r| r.get(0),
+        )?;
+        Ok(count.max(0) as u64)
+    }
+
+    /// Returns up to `limit` direct child folder IDs of `parent_id` whose children have not
+    /// been loaded yet (`children_loaded = 0`), used for shallow top-level warm-up.
+    pub fn next_unloaded_child_folders(&self, drive_id: i64, parent_id: &str, limit: usize) -> Result<Vec<String>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT remote_id FROM items
+             WHERE drive_id = ?1 AND remote_parent_id = ?2
+               AND is_folder = 1 AND remote_deleted = 0 AND children_loaded = 0
+             LIMIT ?3",
+        )?;
+        let rows = stmt.query_map(params![drive_id, parent_id, limit as i64], |r| r.get::<_, String>(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Count of direct child folders of `parent_id` still awaiting child enumeration.
+    pub fn unloaded_child_folder_count(&self, drive_id: i64, parent_id: &str) -> Result<u64> {
+        let count: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM items
+             WHERE drive_id = ?1 AND remote_parent_id = ?2
+               AND is_folder = 1 AND remote_deleted = 0 AND children_loaded = 0",
+            params![drive_id, parent_id],
             |r| r.get(0),
         )?;
         Ok(count.max(0) as u64)
@@ -3216,11 +3247,30 @@ mod tests {
         assert_eq!(s.unloaded_folder_count(d).unwrap(), 1);
         assert_eq!(s.next_unloaded_folders(d, 10).unwrap(), vec!["dir_full"]);
 
-        // Load dir_full, then re-apply root children: dir_full MUST stay loaded (MAX preserves 1).
-        s.apply_folder_children(d, "dir_full", &[(mk("f2", "dir_full", "plan.pdf", false), false)], true)
-            .unwrap();
+        // Load dir_full with a nested unloaded subfolder, verify child-scoped queries stay at depth 1.
+        s.apply_folder_children(
+            d,
+            "dir_full",
+            &[
+                (mk("f2", "dir_full", "plan.pdf", false), false),
+                (mk("dir_deep", "dir_full", "Deep", true), false),
+            ],
+            true,
+        )
+        .unwrap();
         assert!(s.is_folder_loaded(d, "dir_full").unwrap());
-        assert_eq!(s.unloaded_folder_count(d).unwrap(), 0);
+        assert!(!s.is_folder_loaded(d, "dir_deep").unwrap());
+        assert_eq!(
+            s.unloaded_child_folder_count(d, "root").unwrap(),
+            0,
+            "depth-2 unloaded folder must not appear in depth-1 root warm-up"
+        );
+        assert_eq!(s.unloaded_child_folder_count(d, "dir_full").unwrap(), 1);
+        assert_eq!(
+            s.next_unloaded_child_folders(d, "dir_full", 10).unwrap(),
+            vec!["dir_deep"]
+        );
+        assert_eq!(s.unloaded_folder_count(d).unwrap(), 1);
 
         s.apply_folder_children(d, "root", &[(mk("dir_full", "root", "Projects", true), false)], true)
             .unwrap();
