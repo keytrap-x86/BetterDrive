@@ -145,5 +145,10 @@ pub unsafe extern "C" fn bd_office_props_for_path(
             Err(e) => to_c(json!({ "error": e.to_string(), "code": "internal" }).to_string()),
         }
     }))
-    .unwrap_or_else(|_| to_c(r#"{"error":"panic in bd_office_props_for_path","code":"internal"}"#.to_owned()))
+    .unwrap_or_else(|payload| {
+        let msg = bd_log::crash::format_panic_payload(&*payload);
+        tracing::error!(target: "bd_ffi::panic", fn_name = "bd_office_props_for_path", panic = %msg, "panic caught at FFI boundary");
+        bd_log::flush();
+        to_c(r#"{"error":"panic in bd_office_props_for_path","code":"internal"}"#.to_owned())
+    })
 }

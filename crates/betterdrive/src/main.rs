@@ -202,22 +202,27 @@ async fn run_scan(
     Ok(())
 }
 
-fn log_level() -> tracing::Level {
-    match std::env::var("BETTERDRIVE_LOG").as_deref() {
-        Ok("debug") => tracing::Level::DEBUG,
-        Ok("info") => tracing::Level::INFO,
-        _ => tracing::Level::WARN,
-    }
-}
-
 #[tokio::main]
 async fn main() -> Result<()> {
-    tracing_subscriber::fmt()
-        .with_writer(std::io::stderr)
-        .with_max_level(log_level())
-        .init();
     let cli = Cli::parse();
     let dir = data_dir(&cli)?;
+    let default_spec = std::env::var("BETTERDRIVE_LOG").unwrap_or_else(|_| "info".to_owned());
+    bd_log::init(bd_log::LogConfig {
+        logs_dir: dir.join("logs"),
+        process: "cli",
+        version: env!("CARGO_PKG_VERSION"),
+        default_spec,
+        stderr: std::env::var_os("BETTERDRIVE_LOG").is_some(),
+    });
+    let res = run_cli(&cli, &dir).await;
+    if let Err(ref err) = res {
+        tracing::error!(error = %err, "CLI command failed");
+    }
+    bd_log::flush();
+    res
+}
+
+async fn run_cli(cli: &Cli, dir: &std::path::Path) -> Result<()> {
     let token_path = dir.join("token.json");
     let db_path = dir.join("state.db");
     let cli_layer = PolicyLayer {

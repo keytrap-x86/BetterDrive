@@ -22,6 +22,7 @@ bd-activity.workspace = true
 bd-auth.workspace = true
 bd-ffi.workspace = true
 bd-hash.workspace = true
+bd-log.workspace = true
 bd-model.workspace = true
 gpui-kit = { version = "0.12", default-features = false, features = ["gpui-pre", "component", "assets"] }
 serde_json.workspace = true

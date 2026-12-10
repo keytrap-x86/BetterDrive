@@ -503,6 +503,7 @@ mod planner {
         (audit, plan)
     }
 
+    #[cfg(test)]
     pub(crate) fn apply_scrub_plan(
         root: &Path,
         plan: ScrubPlan,
@@ -512,6 +513,7 @@ mod planner {
         apply_scrub_plan_with_progress(root, plan, report, applier, |_, _| {});
     }
 
+    #[cfg(test)]
     pub(crate) fn apply_scrub_plan_with_progress(
         root: &Path,
         plan: ScrubPlan,
@@ -564,8 +566,11 @@ mod planner {
         }
 
         // Finally, revert the root directory itself if it still carries placeholder metadata.
-        if plan.root_is_placeholder && applier.is_dir_placeholder(root) && applier.revert_dir(root).is_ok() {
-            report.reverted_placeholders += 1;
+        if plan.root_is_placeholder && applier.is_dir_placeholder(root) {
+            match applier.revert_dir(root) {
+                Ok(()) => report.reverted_placeholders += 1,
+                Err(()) => report.locked_foreign_placeholders.push(root.to_owned()),
+            }
         }
         if total > 0 {
             on_progress(total, total);
@@ -576,8 +581,8 @@ mod planner {
 #[cfg(windows)]
 mod win {
     use super::planner::{
-        apply_scrub_plan, walk_and_plan, walk_and_plan_with_progress, EntryAttrs, FilePlaceholderMeta, FileScrubAction,
-        ScrubApplier, ScrubPlan, TreeInspector,
+        walk_and_plan, walk_and_plan_with_progress, EntryAttrs, FilePlaceholderMeta, FileScrubAction, ScrubApplier,
+        ScrubPlan, TreeInspector,
     };
     use super::*;
 
@@ -1115,8 +1120,11 @@ mod win {
         }
 
         // Finally, revert the root directory itself if it still carries placeholder metadata.
-        if plan.root_is_placeholder && applier.is_dir_placeholder(root) && applier.revert_dir(root).is_ok() {
-            report.reverted_placeholders += 1;
+        if plan.root_is_placeholder && applier.is_dir_placeholder(root) {
+            match applier.revert_dir(root) {
+                Ok(()) => report.reverted_placeholders += 1,
+                Err(()) => report.locked_foreign_placeholders.push(root.to_owned()),
+            }
         }
         if total > 0 {
             on_progress(TakeoverProgress::Scrubbing { done: total, total });
@@ -1163,14 +1171,29 @@ mod win {
     /// Scrubs any surviving placeholder reparse points under `root` (e.g. after unregistering
     /// BetterDrive during a rollback to OneDrive so OneDrive sees plain NTFS files).
     pub fn scrub_remaining_placeholders(root: &Path) -> TakeoverReport {
+        let started = std::time::Instant::now();
         let mut report = TakeoverReport {
             root: root.to_owned(),
             ..TakeoverReport::default()
         };
+        let mut scan_ms = 0u64;
         if root.is_dir() {
+            let scan_started = std::time::Instant::now();
             let (_, plan) = walk_and_plan(root, None, true, &mut WinInspector);
-            apply_scrub_plan(root, plan, &mut report, &mut WinApplier::new());
+            scan_ms = scan_started.elapsed().as_millis() as u64;
+            apply_win_scrub_plan_parallel(root, plan, &mut report, &|_| {});
         }
+        tracing::info!(
+            target: "bd_cloudfiles::takeover",
+            op = "scrub_remaining_placeholders",
+            scan_ms,
+            duration_ms = started.elapsed().as_millis() as u64,
+            removed_stubs = report.removed_dehydrated_stubs,
+            reverted = report.reverted_placeholders,
+            removed_dirs = report.removed_empty_cloud_dirs,
+            locked = report.locked_foreign_placeholders.len(),
+            "scrubbed remaining placeholders"
+        );
         report
     }
 

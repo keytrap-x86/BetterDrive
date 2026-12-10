@@ -206,7 +206,7 @@ pub struct BrowserLogin {
 impl fmt::Debug for BrowserLogin {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("BrowserLogin")
-            .field("authorize_url", &self.authorize_url)
+            .field("authorize_url", &bd_log::redact::sanitize_url(&self.authorize_url))
             .field("redirect_uri", &self.redirect_uri)
             .field("expires_in", &self.expires_in)
             .field("code_verifier", &"<redacted>")

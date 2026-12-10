@@ -677,8 +677,22 @@ impl Bridge {
             },
             None => Inner::NoAccount(store),
         };
-        // One journal for the app, whatever the number of accounts.
-        bd_activity::open(&profiles::shared_dir(data_dir));
+        // One journal and shared diagnostic log folder for the app, whatever the number of accounts.
+        let shared_dir = profiles::shared_dir(data_dir);
+        bd_activity::open(&shared_dir);
+        let default_spec = std::env::var("BETTERDRIVE_LOG").unwrap_or_else(|_| "info".to_owned());
+        let process_role = if cfg!(target_os = "macos") {
+            "fileprovider"
+        } else {
+            "engine"
+        };
+        bd_log::init(bd_log::LogConfig {
+            logs_dir: shared_dir.join("logs"),
+            process: process_role,
+            version: env!("CARGO_PKG_VERSION"),
+            default_spec,
+            stderr: false,
+        });
         // Clean up any legacy write-scope file left over from earlier read-only-by-default versions.
         let _ = std::fs::remove_file(data_dir.join(WRITE_SCOPE_FILE));
         let mut auth = Authenticator::from_policy(token_path, &policy);
@@ -3529,7 +3543,10 @@ pub unsafe extern "C" fn bd_open(data_dir: *const c_char) -> *mut BdHandle {
             }
         }
     }))
-    .unwrap_or_else(|_| {
+    .unwrap_or_else(|payload| {
+        let msg = bd_log::crash::format_panic_payload(&*payload);
+        tracing::error!(target: "bd_ffi::panic", fn_name = "bd_open", panic = %msg, "panic caught at FFI boundary");
+        bd_log::flush();
         set_last_error(Some("panic in bd_open".into()));
         std::ptr::null_mut()
     })
@@ -3539,11 +3556,15 @@ pub unsafe extern "C" fn bd_open(data_dir: *const c_char) -> *mut BdHandle {
 /// `handle` must come from `bd_open` and not be used afterwards.
 #[no_mangle]
 pub unsafe extern "C" fn bd_close(handle: *mut BdHandle) {
-    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+    if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         if !handle.is_null() {
             drop(Box::from_raw(handle));
         }
-    }));
+    })) {
+        let msg = bd_log::crash::format_panic_payload(&*payload);
+        tracing::error!(target: "bd_ffi::panic", fn_name = "bd_close", panic = %msg, "panic caught at FFI boundary");
+        bd_log::flush();
+    }
 }
 
 /// # Safety
@@ -3560,15 +3581,24 @@ pub unsafe extern "C" fn bd_call(handle: *mut BdHandle, request_json: *const c_c
         let bridge = &(*handle).0;
         to_c(bridge.call(request))
     }))
-    .unwrap_or_else(|_| to_c(r#"{"error":"panic in the engine","code":"internal"}"#.to_owned()))
+    .unwrap_or_else(|payload| {
+        let msg = bd_log::crash::format_panic_payload(&*payload);
+        tracing::error!(target: "bd_ffi::panic", fn_name = "bd_call", panic = %msg, "panic caught at FFI boundary");
+        bd_log::flush();
+        to_c(r#"{"error":"panic in the engine","code":"internal"}"#.to_owned())
+    })
 }
 
 /// Creates a thread-safe cancellation token for [`bd_call_transfer`].
 /// Must be freed with [`bd_cancel_token_free`].
 #[no_mangle]
 pub extern "C" fn bd_cancel_token_new() -> *mut BdCancelToken {
-    std::panic::catch_unwind(|| Box::into_raw(Box::new(BdCancelToken(CancelToken::new()))))
-        .unwrap_or(std::ptr::null_mut())
+    std::panic::catch_unwind(|| Box::into_raw(Box::new(BdCancelToken(CancelToken::new())))).unwrap_or_else(|payload| {
+        let msg = bd_log::crash::format_panic_payload(&*payload);
+        tracing::error!(target: "bd_ffi::panic", fn_name = "bd_cancel_token_new", panic = %msg, "panic caught at FFI boundary");
+        bd_log::flush();
+        std::ptr::null_mut()
+    })
 }
 
 /// Signals cancellation on `token`. Safe to call from any thread.
@@ -3577,11 +3607,15 @@ pub extern "C" fn bd_cancel_token_new() -> *mut BdCancelToken {
 /// `token` must be null or a valid pointer returned by [`bd_cancel_token_new`] that has not been freed.
 #[no_mangle]
 pub unsafe extern "C" fn bd_cancel(token: *mut BdCancelToken) {
-    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+    if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         if !token.is_null() {
             (*token).0.cancel();
         }
-    }));
+    })) {
+        let msg = bd_log::crash::format_panic_payload(&*payload);
+        tracing::error!(target: "bd_ffi::panic", fn_name = "bd_cancel", panic = %msg, "panic caught at FFI boundary");
+        bd_log::flush();
+    }
 }
 
 /// Releases a cancellation token created by [`bd_cancel_token_new`].
@@ -3591,11 +3625,15 @@ pub unsafe extern "C" fn bd_cancel(token: *mut BdCancelToken) {
 /// after all calls to [`bd_cancel`] on it have completed.
 #[no_mangle]
 pub unsafe extern "C" fn bd_cancel_token_free(token: *mut BdCancelToken) {
-    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+    if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         if !token.is_null() {
             drop(Box::from_raw(token));
         }
-    }));
+    })) {
+        let msg = bd_log::crash::format_panic_payload(&*payload);
+        tracing::error!(target: "bd_ffi::panic", fn_name = "bd_cancel_token_free", panic = %msg, "panic caught at FFI boundary");
+        bd_log::flush();
+    }
 }
 
 /// Runs a transfer operation (`fetch`, `create_file`, `replace`, or any other op)
@@ -3639,18 +3677,27 @@ pub unsafe extern "C" fn bd_call_transfer(
         let progress_ref = cb_closure.as_ref().map(|f| f as TransferProgress<'_>);
         to_c(bridge.call_transfer(request, cancel.as_ref(), progress_ref))
     }))
-    .unwrap_or_else(|_| to_c(r#"{"error":"panic in the engine","code":"internal"}"#.to_owned()))
+    .unwrap_or_else(|payload| {
+        let msg = bd_log::crash::format_panic_payload(&*payload);
+        tracing::error!(target: "bd_ffi::panic", fn_name = "bd_call_transfer", panic = %msg, "panic caught at FFI boundary");
+        bd_log::flush();
+        to_c(r#"{"error":"panic in the engine","code":"internal"}"#.to_owned())
+    })
 }
 
 /// # Safety
 /// `s` must come from `bd_call` or `bd_last_error`, and be released only once.
 #[no_mangle]
 pub unsafe extern "C" fn bd_string_free(s: *mut c_char) {
-    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+    if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         if !s.is_null() {
             drop(CString::from_raw(s));
         }
-    }));
+    })) {
+        let msg = bd_log::crash::format_panic_payload(&*payload);
+        tracing::error!(target: "bd_ffi::panic", fn_name = "bd_string_free", panic = %msg, "panic caught at FFI boundary");
+        bd_log::flush();
+    }
 }
 
 #[no_mangle]
@@ -3663,13 +3710,23 @@ pub extern "C" fn bd_last_error() -> *mut c_char {
             .unwrap_or_default();
         to_c(msg)
     })
-    .unwrap_or(std::ptr::null_mut())
+    .unwrap_or_else(|payload| {
+        let msg = bd_log::crash::format_panic_payload(&*payload);
+        tracing::error!(target: "bd_ffi::panic", fn_name = "bd_last_error", panic = %msg, "panic caught at FFI boundary");
+        bd_log::flush();
+        std::ptr::null_mut()
+    })
 }
 
 /// Returns the primary File Provider domain ID (`"onedrive"`). Must be freed with `bd_string_free`.
 #[no_mangle]
 pub extern "C" fn bd_primary_domain_id() -> *mut c_char {
-    std::panic::catch_unwind(|| to_c(profiles::PRIMARY_DOMAIN_ID.to_owned())).unwrap_or(std::ptr::null_mut())
+    std::panic::catch_unwind(|| to_c(profiles::PRIMARY_DOMAIN_ID.to_owned())).unwrap_or_else(|payload| {
+        let msg = bd_log::crash::format_panic_payload(&*payload);
+        tracing::error!(target: "bd_ffi::panic", fn_name = "bd_primary_domain_id", panic = %msg, "panic caught at FFI boundary");
+        bd_log::flush();
+        std::ptr::null_mut()
+    })
 }
 
 /// # Safety
@@ -3683,7 +3740,12 @@ pub unsafe extern "C" fn bd_domain_id_for_profile(data_dir: *const c_char) -> *m
         let dir = CStr::from_ptr(data_dir).to_string_lossy();
         to_c(profiles::domain_id(Path::new(dir.as_ref())))
     }))
-    .unwrap_or(std::ptr::null_mut())
+    .unwrap_or_else(|payload| {
+        let msg = bd_log::crash::format_panic_payload(&*payload);
+        tracing::error!(target: "bd_ffi::panic", fn_name = "bd_domain_id_for_profile", panic = %msg, "panic caught at FFI boundary");
+        bd_log::flush();
+        std::ptr::null_mut()
+    })
 }
 
 /// # Safety
@@ -3703,7 +3765,12 @@ pub unsafe extern "C" fn bd_profile_dir_for_domain(root_dir: *const c_char, doma
         let path = profiles::dir_for_domain(Path::new(root.as_ref()), domain.as_ref());
         to_c(path.to_string_lossy().into_owned())
     }))
-    .unwrap_or(std::ptr::null_mut())
+    .unwrap_or_else(|payload| {
+        let msg = bd_log::crash::format_panic_payload(&*payload);
+        tracing::error!(target: "bd_ffi::panic", fn_name = "bd_profile_dir_for_domain", panic = %msg, "panic caught at FFI boundary");
+        bd_log::flush();
+        std::ptr::null_mut()
+    })
 }
 
 /// # Safety
@@ -3718,7 +3785,92 @@ pub unsafe extern "C" fn bd_domain_default_display_name(domain_id: *const c_char
         };
         to_c(profiles::default_domain_display_name(domain.as_ref()))
     }))
-    .unwrap_or(std::ptr::null_mut())
+    .unwrap_or_else(|payload| {
+        let msg = bd_log::crash::format_panic_payload(&*payload);
+        tracing::error!(target: "bd_ffi::panic", fn_name = "bd_domain_default_display_name", panic = %msg, "panic caught at FFI boundary");
+        bd_log::flush();
+        std::ptr::null_mut()
+    })
+}
+
+/// Initializes unified diagnostic logging for external runtimes (such as Swift on macOS).
+/// Idempotent: subsequent calls in the same process are no-ops.
+///
+/// # Safety
+/// `shared_data_dir` and `process_role` must be valid NUL-terminated UTF-8 C strings (or NULL).
+#[no_mangle]
+pub unsafe extern "C" fn bd_log_init(shared_data_dir: *const c_char, process_role: *const c_char) {
+    if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if shared_data_dir.is_null() {
+            return;
+        }
+        // SAFETY: Caller guarantees non-null pointers are valid NUL-terminated UTF-8 strings.
+        let Ok(dir) = unsafe { CStr::from_ptr(shared_data_dir) }.to_str() else {
+            return;
+        };
+        let role = if process_role.is_null() {
+            "external"
+        } else {
+            // SAFETY: Caller guarantees non-null pointers are valid NUL-terminated UTF-8 strings.
+            match unsafe { CStr::from_ptr(process_role) }.to_str() {
+                Ok("app_daemon") => "app_daemon",
+                Ok("app_ui") => "app_ui",
+                Ok("fileprovider") => "fileprovider",
+                Ok("engine") => "engine",
+                Ok("helper") => "helper",
+                Ok("cli") => "cli",
+                _ => "external",
+            }
+        };
+        let default_spec = std::env::var("BETTERDRIVE_LOG").unwrap_or_else(|_| "info".to_owned());
+        bd_log::init(bd_log::LogConfig {
+            logs_dir: profiles::shared_dir(Path::new(dir)).join("logs"),
+            process: role,
+            version: env!("CARGO_PKG_VERSION"),
+            default_spec,
+            stderr: false,
+        });
+    })) {
+        let msg = bd_log::crash::format_panic_payload(&*payload);
+        eprintln!("BetterDrive: panic in bd_log_init: {msg}");
+    }
+}
+
+/// Emits one structured diagnostic event from an external runtime into BetterDrive's
+/// rotating JSONL and human `.log` files.
+///
+/// `level`: `0 = trace`, `1 = debug`, `2 = info`, `3 = warn`, `4 = error`.
+///
+/// # Safety
+/// All non-null string pointers must be valid NUL-terminated UTF-8 C strings.
+#[no_mangle]
+pub unsafe extern "C" fn bd_log_event(
+    level: u8,
+    target: *const c_char,
+    domain_id: *const c_char,
+    op_id: *const c_char,
+    message: *const c_char,
+    fields_json: *const c_char,
+) {
+    if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let opt_str = |ptr: *const c_char| -> Option<&str> {
+            if ptr.is_null() {
+                None
+            } else {
+                // SAFETY: Caller guarantees non-null pointers are valid NUL-terminated UTF-8 strings.
+                unsafe { CStr::from_ptr(ptr) }.to_str().ok()
+            }
+        };
+        let target = opt_str(target).unwrap_or("external");
+        let domain = opt_str(domain_id);
+        let op_id = opt_str(op_id);
+        let msg = opt_str(message).unwrap_or("");
+        let fields = opt_str(fields_json);
+        bd_log::emit_external(level, target, domain, op_id, msg, fields);
+    })) {
+        let msg = bd_log::crash::format_panic_payload(&*payload);
+        eprintln!("BetterDrive: panic in bd_log_event: {msg}");
+    }
 }
 
 #[cfg(test)]

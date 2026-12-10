@@ -87,7 +87,10 @@ pub fn system_host() -> Result<Arc<dyn Host>, bool> {
     }
     match windows::WindowsHost::new() {
         Ok(host) => Ok(host),
-        Err(_) => Err(false),
+        Err(err) => {
+            tracing::error!(error = %err, "failed to initialize WindowsHost");
+            Err(false)
+        }
     }
 }
 
@@ -99,7 +102,10 @@ pub fn system_host() -> Result<Arc<dyn Host>, bool> {
     }
     match linux::LinuxHost::new() {
         Ok(host) => Ok(host),
-        Err(_) => Err(false),
+        Err(err) => {
+            tracing::error!(error = %err, "failed to initialize LinuxHost");
+            Err(false)
+        }
     }
 }
 

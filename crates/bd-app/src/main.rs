@@ -10,22 +10,58 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-fn log_level() -> tracing::Level {
-    match std::env::var("BETTERDRIVE_LOG").as_deref() {
-        Ok("debug") => tracing::Level::DEBUG,
-        Ok("info") => tracing::Level::INFO,
-        _ => tracing::Level::WARN,
+fn resolve_process_role(demo: bool) -> &'static str {
+    let first_arg = std::env::args().nth(1).unwrap_or_default();
+    if matches!(
+        first_arg.as_str(),
+        "--download-all"
+            | "--apply-update"
+            | "--release-links"
+            | "--restore-on-uninstall"
+            | "--office-com-server"
+            | "--office-takeover-off"
+            | "--open-office-smart"
+            | "--open-office"
+            | "--share"
+            | "--copy-link"
+            | "--manage-access"
+            | "--view-online"
+            | "--version-history"
+            | "--free-file"
+            | "--status"
+    ) {
+        "helper"
+    } else if demo {
+        "demo"
+    } else {
+        "app"
     }
 }
 
+fn resolve_logs_dir() -> PathBuf {
+    if let Some(bd_data) = std::env::var_os("BD_DATA") {
+        return PathBuf::from(bd_data).join("logs");
+    }
+    #[cfg(any(windows, target_os = "linux"))]
+    if let Some(local) = dirs::data_local_dir() {
+        return local.join("BetterDrive").join("logs");
+    }
+    PathBuf::from(".bd-data").join("logs")
+}
+
 fn main() {
-    tracing_subscriber::fmt()
-        .with_writer(std::io::stderr)
-        .with_max_level(log_level())
-        .init();
     let demo = std::env::args().any(|a| a == "--demo");
+    let default_spec = std::env::var("BETTERDRIVE_LOG").unwrap_or_else(|_| "info".to_owned());
+    bd_log::init(bd_log::LogConfig {
+        logs_dir: resolve_logs_dir(),
+        process: resolve_process_role(demo),
+        version: env!("CARGO_PKG_VERSION"),
+        default_spec,
+        stderr: cfg!(debug_assertions),
+    });
     #[cfg(any(windows, target_os = "linux"))]
     if bd_app::run_helper() {
+        bd_log::flush();
         return;
     }
     #[cfg(any(windows, target_os = "linux"))]
@@ -36,10 +72,12 @@ fn main() {
             Err(true) => {}
             Err(false) => eprintln!("BetterDrive: the user's data folder was not found"),
         }
+        bd_log::flush();
         return;
     }
     let data_dir = std::env::var_os("BD_DATA")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(".bd-data"));
     bd_app::run(Arc::new(bd_app::StubHost { data_dir }), demo);
+    bd_log::flush();
 }

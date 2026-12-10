@@ -67,8 +67,8 @@ pub(crate) const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
 const FILE_ATTRIBUTE_READONLY: u32 = 0x0000_0001;
 const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0000_0010;
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
-const IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xA000_0003;
-const IO_REPARSE_TAG_SYMLINK: u32 = 0xA000_000C;
+pub(crate) const IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xA000_0003;
+pub(crate) const IO_REPARSE_TAG_SYMLINK: u32 = 0xA000_000C;
 /// Set on a folder whose content Windows has not asked for yet.
 pub(crate) const FILE_ATTRIBUTE_RECALL_ON_OPEN: u32 = 0x0004_0000;
 /// Set on a file the user marked "Always keep on this device".
@@ -809,7 +809,7 @@ fn placeholder_is_cloud_in_sync(attrs: u32, reparse_tag: u32) -> bool {
 /// Checks via attributes and reparse tag (zero file handles) whether a directory
 /// is already populated (`Some(true)`), unpopulated (`Some(false)`), or needs an
 /// explicit `listed()` check (`None`).
-fn dir_is_populated_from_attr_tag(attrs: u32, reparse_tag: u32) -> Option<bool> {
+pub(crate) fn dir_is_populated_from_attr_tag(attrs: u32, reparse_tag: u32) -> Option<bool> {
     if attrs & FILE_ATTRIBUTE_RECALL_ON_OPEN != 0 {
         return Some(false);
     }
@@ -881,7 +881,7 @@ fn extended_find_pattern(dir: &Path) -> std::io::Result<Vec<u16>> {
 
 /// Lists direct children of `dir` using `FindFirstFileW`/`FindNextFileW`, returning
 /// `(name, dwFileAttributes, dwReserved0, file_size)` with zero per-child metadata syscalls.
-fn find_dir_entries_with_size(dir: &Path) -> std::io::Result<Vec<(String, u32, u32, u64)>> {
+pub(crate) fn find_dir_entries_with_size(dir: &Path) -> std::io::Result<Vec<(String, u32, u32, u64)>> {
     use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_NO_MORE_FILES, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::Storage::FileSystem::{FindClose, FindFirstFileW, FindNextFileW, WIN32_FIND_DATAW};
 

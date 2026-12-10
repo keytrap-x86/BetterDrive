@@ -24,6 +24,31 @@ fn host_vtable() -> Option<&'static BdHostVTable> {
     HOST_VTABLE.get()
 }
 
+fn init_mac_logging(process: &'static str) {
+    // SAFETY: `host.data_dir` takes no arguments and returns an owned C string freed by `take`.
+    let Some(root) = host_vtable()
+        .and_then(|host| take(unsafe { (host.data_dir)() }))
+        .map(PathBuf::from)
+    else {
+        return;
+    };
+    let default_spec = std::env::var("BETTERDRIVE_LOG").unwrap_or_else(|_| "info".to_owned());
+    bd_log::init(bd_log::LogConfig {
+        logs_dir: bd_ffi::profiles::shared_dir(&root).join("logs"),
+        process,
+        version: env!("CARGO_PKG_VERSION"),
+        default_spec,
+        stderr: false,
+    });
+}
+
+fn log_ffi_panic(fn_name: &'static str, payload: Box<dyn std::any::Any + Send>) {
+    let msg = bd_log::crash::format_panic_payload(&*payload);
+    tracing::error!(target: "bd_app::panic", fn_name, panic = %msg, "panic caught at macOS FFI boundary");
+    bd_log::flush();
+    eprintln!("BetterDrive: panic in {fn_name}: {msg}");
+}
+
 /// Registers the macOS host callback vtable. Must be called once at process startup
 /// before `bd_app_daemon_start`, `bd_app_daemon_leave_link`, `bd_app_open_link`, or `bd_app_main`.
 ///
@@ -31,17 +56,15 @@ fn host_vtable() -> Option<&'static BdHostVTable> {
 /// `vtable` must be a valid non-NULL pointer to a fully initialized `BdHostVTable`.
 #[no_mangle]
 pub unsafe extern "C" fn bd_app_register_host(vtable: *const BdHostVTable) {
-    if catch_unwind(AssertUnwindSafe(|| {
+    if let Err(payload) = catch_unwind(AssertUnwindSafe(|| {
         if vtable.is_null() {
             eprintln!("BetterDrive: bd_app_register_host called with null vtable");
             return;
         }
         // SAFETY: Caller guarantees `vtable` points to a valid, initialized `BdHostVTable`.
         let _ = HOST_VTABLE.set(unsafe { *vtable });
-    }))
-    .is_err()
-    {
-        eprintln!("BetterDrive: panic in bd_app_register_host");
+    })) {
+        log_ffi_panic("bd_app_register_host", payload);
     }
 }
 
@@ -97,7 +120,7 @@ unsafe extern "C" fn on_progress(
     total_bytes: u64,
     name: *const c_char,
 ) {
-    if catch_unwind(AssertUnwindSafe(|| {
+    if let Err(payload) = catch_unwind(AssertUnwindSafe(|| {
         if ctx.is_null() {
             return;
         }
@@ -111,10 +134,8 @@ unsafe extern "C" fn on_progress(
             CStr::from_ptr(name).to_string_lossy()
         };
         progress.update(files, bytes, &name_str);
-    }))
-    .is_err()
-    {
-        eprintln!("BetterDrive: panic in on_progress");
+    })) {
+        log_ffi_panic("on_progress", payload);
     }
 }
 
@@ -128,8 +149,8 @@ unsafe extern "C" fn is_cancelled(ctx: *mut c_void) -> i32 {
         let cancel = &*(ctx as *const AtomicBool);
         i32::from(cancel.load(Ordering::Relaxed))
     }))
-    .unwrap_or_else(|_| {
-        eprintln!("BetterDrive: panic in is_cancelled");
+    .unwrap_or_else(|payload| {
+        log_ffi_panic("is_cancelled", payload);
         0
     })
 }
@@ -509,8 +530,8 @@ impl Host for MacHost {
                 audit.result = Ok(out);
                 0
             }))
-            .unwrap_or_else(|_| {
-                eprintln!("BetterDrive: panic in run_audit");
+            .unwrap_or_else(|payload| {
+                log_ffi_panic("run_audit", payload);
                 -1
             })
         }
@@ -706,29 +727,27 @@ impl Host for MacHost {
 /// Runs the app; returns only when it quits. Call from the main thread.
 #[no_mangle]
 pub extern "C" fn bd_app_main() {
-    if catch_unwind(AssertUnwindSafe(|| {
+    if let Err(payload) = catch_unwind(AssertUnwindSafe(|| {
+        init_mac_logging("app_ui");
         crate::run(Arc::new(MacHost::primary()), false);
-    }))
-    .is_err()
-    {
-        eprintln!("BetterDrive: panic in bd_app_main");
+        bd_log::flush();
+    })) {
+        log_ffi_panic("bd_app_main", payload);
     }
 }
 
 /// Sends a menu bar or parent host command to the running GPUI window process.
 #[no_mangle]
 pub extern "C" fn bd_app_command(command: BdAppCommand) {
-    if catch_unwind(AssertUnwindSafe(|| match command {
+    if let Err(payload) = catch_unwind(AssertUnwindSafe(|| match command {
         BdAppCommand::ShowWindow => crate::send(crate::Command::ShowWindow),
         BdAppCommand::Refresh => crate::send(crate::Command::Refresh),
         BdAppCommand::OpenFolder => crate::send(crate::Command::OpenFolder),
         BdAppCommand::TogglePause => crate::send(crate::Command::TogglePause),
         BdAppCommand::CheckUpdates => crate::send(crate::Command::CheckUpdates),
         BdAppCommand::Quit => crate::send(crate::Command::Quit),
-    }))
-    .is_err()
-    {
-        eprintln!("BetterDrive: panic in bd_app_command");
+    })) {
+        log_ffi_panic("bd_app_command", payload);
     }
 }
 
@@ -786,6 +805,7 @@ fn daemon_loop(control: Arc<(Mutex<DaemonState>, Condvar)>) {
     else {
         return;
     };
+    init_mac_logging("app_daemon");
     bd_activity::open(&root);
 
     let mut bridges: Vec<(PathBuf, String, bd_ffi::Bridge, usize)> = Vec::new();
@@ -983,7 +1003,8 @@ fn daemon_loop(control: Arc<(Mutex<DaemonState>, Condvar)>) {
 /// Starts the lightweight zero-GPUI background sync daemon for the resident macOS host.
 #[no_mangle]
 pub extern "C" fn bd_app_daemon_start() {
-    if catch_unwind(AssertUnwindSafe(|| {
+    if let Err(payload) = catch_unwind(AssertUnwindSafe(|| {
+        init_mac_logging("app_daemon");
         let handle = DAEMON.get_or_init(|| DaemonHandle {
             control: Arc::new((
                 Mutex::new(DaemonState {
@@ -1007,10 +1028,8 @@ pub extern "C" fn bd_app_daemon_start() {
         {
             *slot = Some(join);
         }
-    }))
-    .is_err()
-    {
-        eprintln!("BetterDrive: panic in bd_app_daemon_start");
+    })) {
+        log_ffi_panic("bd_app_daemon_start", payload);
     }
 }
 
@@ -1018,48 +1037,42 @@ pub extern "C" fn bd_app_daemon_start() {
 /// while the on-demand GPUI window process is running.
 #[no_mangle]
 pub extern "C" fn bd_app_daemon_set_ui_open(open: bool) {
-    if catch_unwind(AssertUnwindSafe(|| {
+    if let Err(payload) = catch_unwind(AssertUnwindSafe(|| {
         let Some(handle) = DAEMON.get() else { return };
         let (lock, cv) = &*handle.control;
         let mut st = lock.lock().unwrap_or_else(|p| p.into_inner());
         st.ui_open = open;
         cv.notify_all();
-    }))
-    .is_err()
-    {
-        eprintln!("BetterDrive: panic in bd_app_daemon_set_ui_open");
+    })) {
+        log_ffi_panic("bd_app_daemon_set_ui_open", payload);
     }
 }
 
 /// Triggers an immediate background refresh across all accounts from the menu bar.
 #[no_mangle]
 pub extern "C" fn bd_app_daemon_refresh() {
-    if catch_unwind(AssertUnwindSafe(|| {
+    if let Err(payload) = catch_unwind(AssertUnwindSafe(|| {
         let Some(handle) = DAEMON.get() else { return };
         let (lock, cv) = &*handle.control;
         let mut st = lock.lock().unwrap_or_else(|p| p.into_inner());
         st.force_refresh = true;
         cv.notify_all();
-    }))
-    .is_err()
-    {
-        eprintln!("BetterDrive: panic in bd_app_daemon_refresh");
+    })) {
+        log_ffi_panic("bd_app_daemon_refresh", payload);
     }
 }
 
 /// Toggles pause/resume across all configured accounts when the headless macOS daemon runs alone.
 #[no_mangle]
 pub extern "C" fn bd_app_daemon_toggle_pause() {
-    if catch_unwind(AssertUnwindSafe(|| {
+    if let Err(payload) = catch_unwind(AssertUnwindSafe(|| {
         let Some(handle) = DAEMON.get() else { return };
         let (lock, cv) = &*handle.control;
         let mut st = lock.lock().unwrap_or_else(|p| p.into_inner());
         st.toggle_pause = true;
         cv.notify_all();
-    }))
-    .is_err()
-    {
-        eprintln!("BetterDrive: panic in bd_app_daemon_toggle_pause");
+    })) {
+        log_ffi_panic("bd_app_daemon_toggle_pause", payload);
     }
 }
 
@@ -1093,8 +1106,8 @@ pub unsafe extern "C" fn bd_app_open_link(link: *const c_char) -> i32 {
         crate::send(crate::Command::ShowWindow);
         1
     }))
-    .unwrap_or_else(|_| {
-        eprintln!("BetterDrive: panic in bd_app_open_link");
+    .unwrap_or_else(|payload| {
+        log_ffi_panic("bd_app_open_link", payload);
         0
     })
 }
@@ -1105,20 +1118,18 @@ pub unsafe extern "C" fn bd_app_open_link(link: *const c_char) -> i32 {
 /// `link` must be NULL or a valid NUL-terminated UTF-8 C string.
 #[no_mangle]
 pub unsafe extern "C" fn bd_app_daemon_leave_link(link: *const c_char) {
-    if catch_unwind(AssertUnwindSafe(|| {
+    if let Err(payload) = catch_unwind(AssertUnwindSafe(|| {
         // SAFETY: Caller guarantees `link` is NULL or a valid NUL-terminated UTF-8 C string.
         let _ = unsafe { bd_app_open_link(link) };
-    }))
-    .is_err()
-    {
-        eprintln!("BetterDrive: panic in bd_app_daemon_leave_link");
+    })) {
+        log_ffi_panic("bd_app_daemon_leave_link", payload);
     }
 }
 
 /// Stops the background daemon thread cleanly before the macOS host exits.
 #[no_mangle]
 pub extern "C" fn bd_app_daemon_stop() {
-    if catch_unwind(AssertUnwindSafe(|| {
+    if let Err(payload) = catch_unwind(AssertUnwindSafe(|| {
         let Some(handle) = DAEMON.get() else { return };
         {
             let (lock, cv) = &*handle.control;
@@ -1129,9 +1140,8 @@ pub extern "C" fn bd_app_daemon_stop() {
         if let Some(join) = handle.thread.lock().unwrap_or_else(|p| p.into_inner()).take() {
             let _ = join.join();
         }
-    }))
-    .is_err()
-    {
-        eprintln!("BetterDrive: panic in bd_app_daemon_stop");
+        bd_log::flush();
+    })) {
+        log_ffi_panic("bd_app_daemon_stop", payload);
     }
 }

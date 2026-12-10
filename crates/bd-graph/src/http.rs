@@ -64,11 +64,25 @@ struct DownloadUrlKey {
     if_match: Option<String>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 struct CachedDownloadUrl {
     url: String,
     expires_at: tokio::time::Instant,
     seq: u64,
+}
+
+impl std::fmt::Debug for CachedDownloadUrl {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CachedDownloadUrl")
+            .field("url", &bd_log::redact::sanitize_url(&self.url))
+            .field("expires_at", &self.expires_at)
+            .field("seq", &self.seq)
+            .finish()
+    }
+}
+
+fn sanitize_reqwest_err(e: &reqwest::Error) -> String {
+    bd_log::redact::sanitize_http_error(&e.to_string(), e.url().map(|u| u.as_str()))
 }
 
 #[derive(Default)]
@@ -371,7 +385,7 @@ impl GraphClient {
             match resp.bytes().await {
                 Ok(bytes) => return Ok(bytes.to_vec()),
                 Err(e) if attempt < MAX_ATTEMPTS && (e.is_body() || e.is_decode() || e.is_timeout()) => {
-                    tracing::warn!(attempt, error = %e, "body read interrupted, retrying");
+                    tracing::warn!(attempt, error = %sanitize_reqwest_err(&e), "body read interrupted, retrying");
                     bd_activity::waiting(bd_activity::Wait::Network, backoff);
                     tokio::time::sleep(backoff).await;
                     backoff = (backoff * 2).min(MAX_BACKOFF);
@@ -429,7 +443,7 @@ impl GraphClient {
             let resp = match sent {
                 Ok(r) => r,
                 Err(e) if attempt < MAX_ATTEMPTS && (e.is_timeout() || e.is_connect() || e.is_request()) => {
-                    tracing::warn!(attempt, error = %e, "network error, retrying");
+                    tracing::warn!(attempt, error = %sanitize_reqwest_err(&e), "network error, retrying");
                     bd_activity::waiting(bd_activity::Wait::Network, backoff);
                     run_cancellable(cancel, tokio::time::sleep(backoff)).await?;
                     backoff = (backoff * 2).min(MAX_BACKOFF);
@@ -855,7 +869,11 @@ impl GraphClient {
                 }
                 if let Some(e) = stream_err {
                     if attempt < MAX_ATTEMPTS && (e.is_body() || e.is_decode() || e.is_timeout()) {
-                        tracing::warn!(attempt, error = %e, "range download stream interrupted, retrying");
+                        tracing::warn!(
+                            attempt,
+                            error = %sanitize_reqwest_err(&e),
+                            "range download stream interrupted, retrying"
+                        );
                         bd_activity::waiting(bd_activity::Wait::Network, backoff);
                         tokio::time::sleep(backoff).await;
                         backoff = (backoff * 2).min(MAX_BACKOFF);
@@ -923,7 +941,11 @@ impl GraphClient {
                     return Ok(bytes.to_vec());
                 }
                 Err(e) if attempt < MAX_ATTEMPTS && (e.is_body() || e.is_decode() || e.is_timeout()) => {
-                    tracing::warn!(attempt, error = %e, "206 body read interrupted, retrying");
+                    tracing::warn!(
+                        attempt,
+                        error = %sanitize_reqwest_err(&e),
+                        "206 body read interrupted, retrying"
+                    );
                     bd_activity::waiting(bd_activity::Wait::Network, backoff);
                     tokio::time::sleep(backoff).await;
                     backoff = (backoff * 2).min(MAX_BACKOFF);
@@ -1575,7 +1597,11 @@ impl GraphClient {
                                     .is_some_and(is_transient)
                         });
                     if retryable && attempt < MAX_ATTEMPTS {
-                        tracing::warn!(attempt, error = %e, "download interrupted or failed integrity check, retrying");
+                        tracing::warn!(
+                            attempt,
+                            error = %bd_log::redact::sanitize_text(&e.to_string()),
+                            "download interrupted or failed integrity check, retrying"
+                        );
                         bd_activity::waiting(bd_activity::Wait::Network, backoff);
                         run_cancellable(cancel, tokio::time::sleep(backoff)).await?;
                         backoff = (backoff * 2).min(MAX_BACKOFF);
