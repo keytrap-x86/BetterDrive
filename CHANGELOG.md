@@ -3,6 +3,18 @@
 What changed in each version of BetterDrive. The release notes on GitHub are
 taken from this file.
 
+## [0.5.3]
+
+### Improved
+- **Truly instant large-drive readiness (< 10 s instead of a 20-minute background crawl)**:
+  - Limits post-mount background warm-up (`bd-mount` on Windows/Linux and periodic macOS refreshes) strictly to top-level unloaded folders (depth 1, capped at 200 folders) so every top-level folder opens immediately and BetterDrive turns **"Up to date"** in a few seconds instead of crawling 800,000+ items in the background.
+  - Deeper subfolders load transparently on demand in ~200 ms the first time you open them in Explorer, Finder, or Linux FUSE, and stay cached locally in SQLite afterwards.
+
+### Fixed
+- **Full metadata on incremental deltas after lazy bootstrap (`DELTA_SELECT`)**:
+  - Fixes `delta_latest_link()` sending `$select=id` instead of `$select={DELTA_SELECT}`, ensuring incremental deltas after lazy bootstrap return full item metadata (`name`, `size`, `eTag`, `file`, `folder`, `parentReference`, hashes, etc.).
+  - Automatically self-heals any legacy `v0.5.0`–`v0.5.2` saved `deltaLink` containing bare `$select=id` on the next poll with zero re-enumeration.
+
 ## [0.5.2]
 
 ### Fixed

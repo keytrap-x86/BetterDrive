@@ -1659,32 +1659,38 @@ async fn run_local_loop<P, F, Fut>(
     }
 }
 
-/// Parallel background filler for lazily-bootstrapped drives.
+/// Shallow parallel top-level warm-up for lazily-bootstrapped drives.
 ///
-/// Opens its own SQLite WAL connection so Explorer/FUSE callbacks and incremental delta
-/// polling stay responsive while remaining `children_loaded = 0` folders are indexed
-/// across 6 concurrent HTTP/2 streams. Exits immediately when all folders are loaded.
+/// Opens its own SQLite WAL connection and warms up to `MAX_WARMUP_FOLDERS` unloaded
+/// direct children of `root_id` (depth 1) across 6 concurrent HTTP/2 streams in a few
+/// seconds so opening any top-level folder is instantaneous, then stops immediately.
+/// Deeper subfolders load on demand in ~200 ms when opened and stay cached forever,
+/// avoiding 20-minute full-tree crawls on 800k+ item SharePoint libraries.
 async fn run_background_fill_loop(
     db_path: PathBuf,
     data_dir: PathBuf,
     folder_label: String,
     graph: GraphClient,
-    auth: Arc<Authenticator>,
     drive_id: i64,
+    root_id: String,
     mut stop_rx: watch::Receiver<bool>,
 ) {
+    const FILL_BATCH_SIZE: usize = 32;
+    const FILL_CONCURRENCY: usize = 6;
+    const MAX_WARMUP_FOLDERS: u64 = 200;
+
     let mut store = match Store::open(&db_path) {
         Ok(s) => s,
         Err(e) => {
             bd_activity::log_warn(
                 "sync",
                 &folder_label,
-                format!("Background folder fill skipped (database open failed): {e}"),
+                format!("Background top-level warm-up skipped (database open failed): {e}"),
             );
             return;
         }
     };
-    let initial_unloaded = store.unloaded_folder_count(drive_id).unwrap_or(0);
+    let initial_unloaded = store.unloaded_child_folder_count(drive_id, &root_id).unwrap_or(0);
     if initial_unloaded == 0 {
         return;
     }
@@ -1701,23 +1707,16 @@ async fn run_background_fill_loop(
         stop_flag_watch.store(true, Ordering::Relaxed);
     });
 
+    let target_folders = initial_unloaded.min(MAX_WARMUP_FOLDERS);
     let account = data_dir.to_string_lossy().into_owned();
-    let mut expected_total = bd_ffi::library::fetch_remote_item_count(&data_dir, &auth)
-        .await
-        .unwrap_or(0);
-    let doing = bd_activity::begin(&account, bd_activity::Kind::Read, "", expected_total);
-    if let Ok(counts) = store.counts(drive_id) {
-        doing.at(counts.files.saturating_add(counts.folders));
-    }
+    let doing = bd_activity::begin(&account, bd_activity::Kind::Read, "", target_folders);
     bd_activity::log_info(
         "sync",
         &folder_label,
-        format!("Background indexing started ({initial_unloaded} folder(s) remaining)"),
+        format!("Shallow top-level warm-up started ({target_folders} folder(s))"),
     );
 
-    const FILL_BATCH_SIZE: usize = 32;
-    const FILL_CONCURRENCY: usize = 6;
-    let mut batches_done = 0u64;
+    let mut warmed_folders = 0u64;
     let mut backoff = Duration::from_secs(10);
     let mut completed = false;
 
@@ -1732,11 +1731,17 @@ async fn run_background_fill_loop(
             }
             continue;
         }
-        match bd_sync::fill_unloaded_batch(
+        let budget = (target_folders.saturating_sub(warmed_folders) as usize).min(FILL_BATCH_SIZE);
+        if budget == 0 {
+            completed = true;
+            break;
+        }
+        match bd_sync::fill_unloaded_children_of_batch(
             &graph,
             &mut store,
             drive_id,
-            FILL_BATCH_SIZE,
+            &root_id,
+            budget,
             FILL_CONCURRENCY,
             Some(&stop_flag),
         )
@@ -1744,17 +1749,9 @@ async fn run_background_fill_loop(
         {
             Ok(report) => {
                 backoff = Duration::from_secs(10);
-                batches_done = batches_done.saturating_add(1);
-                if expected_total == 0 && batches_done.is_multiple_of(25) {
-                    if let Some(total) = bd_ffi::library::fetch_remote_item_count(&data_dir, &auth).await {
-                        expected_total = total;
-                        doing.set_total(total);
-                    }
-                }
-                if let Ok(counts) = store.counts(drive_id) {
-                    doing.at(counts.files.saturating_add(counts.folders));
-                }
-                if report.remaining_unloaded_folders == 0 {
+                warmed_folders = warmed_folders.saturating_add(report.folders_filled);
+                doing.at(warmed_folders.min(target_folders));
+                if report.remaining_unloaded_folders == 0 || warmed_folders >= target_folders {
                     completed = true;
                     break;
                 }
@@ -1770,7 +1767,7 @@ async fn run_background_fill_loop(
                     "sync",
                     &folder_label,
                     format!(
-                        "Background indexing paused after error (retrying in {}s): {e}",
+                        "Top-level warm-up paused after error (retrying in {}s): {e}",
                         backoff.as_secs()
                     ),
                 );
@@ -1785,15 +1782,11 @@ async fn run_background_fill_loop(
 
     stop_watcher.abort();
     if completed {
-        let total_items = store
-            .counts(drive_id)
-            .map(|c| c.files.saturating_add(c.folders))
-            .unwrap_or(0);
         doing.done();
         bd_activity::log_info(
             "sync",
             &folder_label,
-            format!("Background indexing complete ({total_items} items)"),
+            format!("Top-level warm-up complete ({warmed_folders} folder(s); deeper folders load on demand)"),
         );
     }
     store.shrink_memory();
@@ -1863,8 +1856,8 @@ async fn serve(
         config.data_dir.clone(),
         folder_label.clone(),
         delta.clone(),
-        auth.clone(),
         drive_id,
+        drive.root_id.clone(),
         stop_rx.clone(),
     ));
 

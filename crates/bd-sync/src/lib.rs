@@ -192,13 +192,54 @@ pub async fn fill_unloaded_batch(
     concurrency: usize,
     cancel: Option<&std::sync::atomic::AtomicBool>,
 ) -> Result<FillBatchReport, SyncError> {
+    let folder_ids = store.next_unloaded_folders(drive_id, batch_size)?;
+    let (folders_filled, items_upserted) =
+        fill_folder_ids_parallel(graph, store, drive_id, folder_ids, concurrency, cancel).await?;
+    let remaining_unloaded_folders = store.unloaded_folder_count(drive_id)?;
+    Ok(FillBatchReport {
+        folders_filled,
+        items_upserted,
+        remaining_unloaded_folders,
+    })
+}
+
+/// Fetches up to `batch_size` unloaded direct child folders of `parent_id` in parallel
+/// (used for fast shallow depth-1 warm-up after lazy bootstrap so top-level folders open
+/// instantaneously while deep subfolders load on demand in ~200 ms).
+pub async fn fill_unloaded_children_of_batch(
+    graph: &bd_graph::GraphClient,
+    store: &mut Store,
+    drive_id: i64,
+    parent_id: &str,
+    batch_size: usize,
+    concurrency: usize,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<FillBatchReport, SyncError> {
+    let folder_ids = store.next_unloaded_child_folders(drive_id, parent_id, batch_size)?;
+    let (folders_filled, items_upserted) =
+        fill_folder_ids_parallel(graph, store, drive_id, folder_ids, concurrency, cancel).await?;
+    let remaining_unloaded_folders = store.unloaded_child_folder_count(drive_id, parent_id)?;
+    Ok(FillBatchReport {
+        folders_filled,
+        items_upserted,
+        remaining_unloaded_folders,
+    })
+}
+
+async fn fill_folder_ids_parallel(
+    graph: &bd_graph::GraphClient,
+    store: &mut Store,
+    drive_id: i64,
+    folder_ids: Vec<String>,
+    concurrency: usize,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<(u64, u64), SyncError> {
     let is_cancelled = || cancel.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed));
     if is_cancelled() {
         return Err(SyncError::Cancelled);
     }
-    let folder_ids = store.next_unloaded_folders(drive_id, batch_size)?;
     if folder_ids.is_empty() {
-        return Ok(FillBatchReport::default());
+        return Ok((0, 0));
     }
     let concurrency = concurrency.max(1);
     let mut join_set = tokio::task::JoinSet::new();
@@ -241,12 +282,7 @@ pub async fn fill_unloaded_batch(
             });
         }
     }
-    let remaining_unloaded_folders = store.unloaded_folder_count(drive_id)?;
-    Ok(FillBatchReport {
-        folders_filled,
-        items_upserted,
-        remaining_unloaded_folders,
-    })
+    Ok((folders_filled, items_upserted))
 }
 
 /// Replays a drive's delta feed up to the next `deltaLink`.
@@ -827,8 +863,10 @@ mod tests {
             "lazy folder not fetched yet"
         );
 
-        // 2. Parallel background fill loads LAZY and cleanly marks 404 GONE as loaded.
-        let fill = fill_unloaded_batch(&graph, &mut store, d, 10, 4, None).await.unwrap();
+        // 2. Shallow depth-1 warm-up loads LAZY and cleanly marks 404 GONE as loaded.
+        let fill = fill_unloaded_children_of_batch(&graph, &mut store, d, "ROOT", 10, 4, None)
+            .await
+            .unwrap();
         assert_eq!(fill.folders_filled, 2);
         assert_eq!(fill.items_upserted, 1);
         assert_eq!(fill.remaining_unloaded_folders, 0);

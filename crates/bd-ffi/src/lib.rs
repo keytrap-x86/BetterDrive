@@ -1823,24 +1823,32 @@ impl Bridge {
                     primary_scan.upserted += mount_scan.upserted;
                     primary_scan.deleted += mount_scan.deleted;
                 }
-                // On macOS (no `bd-mount` daemon), advance lazy background indexing in fast
-                // parallel batches during periodic refreshes so unloaded folders still fill in.
+                // On macOS (no `bd-mount` daemon), warm only top-level unloaded folders (depth 1)
+                // during periodic refreshes so top-level folders open instantly while deeper
+                // subfolders load on demand in ~200 ms without crawling 800k+ item trees.
                 #[cfg(target_os = "macos")]
-                if !is_initial_sync
-                    && !prefs::current().paused
-                    && scan_provider.store().unloaded_folder_count(drive).unwrap_or(0) > 0
-                {
-                    if let Ok(batch) = self.runtime.block_on(bd_sync::fill_unloaded_batch(
-                        &graph,
-                        scan_provider.store_mut(),
-                        drive,
-                        32,
-                        6,
-                        Some(&self.refresh_cancel),
-                    )) {
-                        primary_scan.pages += batch.folders_filled;
-                        primary_scan.upserted += batch.items_upserted;
-                        remaining_unloaded = batch.remaining_unloaded_folders;
+                if !is_initial_sync && !prefs::current().paused {
+                    if let Ok(root) = scan_provider.root() {
+                        if scan_provider
+                            .store()
+                            .unloaded_child_folder_count(drive, &root.id)
+                            .unwrap_or(0)
+                            > 0
+                        {
+                            if let Ok(batch) = self.runtime.block_on(bd_sync::fill_unloaded_children_of_batch(
+                                &graph,
+                                scan_provider.store_mut(),
+                                drive,
+                                &root.id,
+                                32,
+                                6,
+                                Some(&self.refresh_cancel),
+                            )) {
+                                primary_scan.pages += batch.folders_filled;
+                                primary_scan.upserted += batch.items_upserted;
+                                remaining_unloaded = batch.remaining_unloaded_folders;
+                            }
+                        }
                     }
                 }
             }
