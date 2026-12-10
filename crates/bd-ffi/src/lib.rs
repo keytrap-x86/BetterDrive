@@ -448,6 +448,10 @@ enum Request {
     /// already-committed SQLite pages and `resume_link` for instant resume.
     #[serde(rename = "cancel_refresh")]
     CancelRefresh,
+    /// Re-queries SharePoint `ItemCount` while an initial `refresh()` is in flight (e.g.
+    /// right after dynamic `AllSites.Read` consent completes) so UI progress turns determinate.
+    #[serde(rename = "refresh_reading_total")]
+    RefreshReadingTotal,
     /// Blocks until a push notification arrives or the adaptive safety/fallback poll timer elapses.
     #[serde(rename = "wait_push")]
     WaitPush {
@@ -812,6 +816,18 @@ impl Bridge {
             Request::CancelRefresh => {
                 self.refresh_cancel.store(true, Ordering::Relaxed);
                 return Ok(Value::Null);
+            }
+            Request::RefreshReadingTotal => {
+                if self.reading_total.load(Ordering::Relaxed) == 0 {
+                    if let Some(total) = self
+                        .runtime
+                        .block_on(library::fetch_remote_item_count(&self.data_dir, &self.auth))
+                    {
+                        self.reading_total.store(total, Ordering::Relaxed);
+                        return Ok(json!({ "total": total }));
+                    }
+                }
+                return Ok(json!({ "total": self.reading_total.load(Ordering::Relaxed) }));
             }
             Request::Fetch { id, dest } => return self.fetch(&id, &dest, cancel, on_progress),
             Request::WaitPush {
@@ -1217,6 +1233,7 @@ impl Bridge {
             | Request::LoginFinish
             | Request::LoginCancel
             | Request::CancelRefresh
+            | Request::RefreshReadingTotal
             | Request::ConsentScopeBegin { .. }
             | Request::ConsentScopeFinish
             | Request::Refusals
@@ -1614,11 +1631,19 @@ impl Bridge {
             drive,
             Some(&self.refresh_cancel),
             |scan| {
-                if scan.resynced && expected_total == 0 && base_items > 0 {
-                    expected_total = base_items;
-                    self.reading_total.store(expected_total, Ordering::Relaxed);
-                    if let Some(task) = doing.as_ref() {
-                        task.set_total(expected_total);
+                if expected_total == 0 {
+                    let live_total = self.reading_total.load(Ordering::Relaxed);
+                    if live_total > 0 {
+                        expected_total = live_total;
+                        if let Some(task) = doing.as_ref() {
+                            task.set_total(expected_total);
+                        }
+                    } else if scan.resynced && base_items > 0 {
+                        expected_total = base_items;
+                        self.reading_total.store(expected_total, Ordering::Relaxed);
+                        if let Some(task) = doing.as_ref() {
+                            task.set_total(expected_total);
+                        }
                     }
                 }
                 let page_items = scan.upserted + scan.deleted;
