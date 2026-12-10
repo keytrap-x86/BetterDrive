@@ -72,7 +72,7 @@ final class ItemTests: XCTestCase {
         {
             "id": "file-43",
             "parent": "folder-7",
-            "name": "notes.unknownext",
+            "name": "README",
             "folder": false,
             "modified": "2026-05-10T14:30:00Z"
         }
@@ -112,7 +112,8 @@ final class ItemTests: XCTestCase {
         XCTAssertFalse(contribFile.capabilities.contains(.allowsDeleting))
         XCTAssertFalse(contribFile.capabilities.contains(.allowsReparenting))
 
-        // Full-access folder: enumerating, renaming, reparenting, deleting, adding sub-items (no .allowsWriting on folders).
+        // Full-access folder: enumerating, renaming, reparenting, deleting, adding sub-items.
+        // Note: on macOS FileProvider, `.allowsAddingSubItems` and `.allowsWriting` share the same bitmask.
         let rwFolder = Item(engineItem: try decodeItem(#"""
         {
             "id": "d-rw",
@@ -129,7 +130,21 @@ final class ItemTests: XCTestCase {
         XCTAssertTrue(rwFolder.capabilities.contains(.allowsReparenting))
         XCTAssertTrue(rwFolder.capabilities.contains(.allowsDeleting))
         XCTAssertTrue(rwFolder.capabilities.contains(.allowsAddingSubItems))
-        XCTAssertFalse(rwFolder.capabilities.contains(.allowsWriting))
+
+        // Writable folder without `canAdd` must not advertise `.allowsAddingSubItems` / `.allowsWriting`.
+        let noAddFolder = Item(engineItem: try decodeItem(#"""
+        {
+            "id": "d-noadd",
+            "name": "LockedInbox",
+            "folder": true,
+            "canWrite": true,
+            "canAdd": false,
+            "canDelete": false
+        }
+        """#), rootID: "root")
+        XCTAssertTrue(noAddFolder.capabilities.contains(.allowsRenaming))
+        XCTAssertFalse(noAddFolder.capabilities.contains(.allowsAddingSubItems))
+        XCTAssertFalse(noAddFolder.capabilities.contains(.allowsWriting))
     }
 
     func testEngineVersionReturnsNilWithoutRightsMarker() {
