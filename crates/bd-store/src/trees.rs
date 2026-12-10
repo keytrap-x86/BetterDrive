@@ -1,10 +1,12 @@
 //! The engine's three trees: remote (`items`), local (`local_nodes`) and
 //! synced (`synced`, the last state both sides agreed on).
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 use bd_model::{extract_etag_guid, ItemPermissions, RemoteItem};
 use rusqlite::{params, Connection, OptionalExtension, Row};
+use unicode_normalization::UnicodeNormalization;
 
 use crate::{Result, Store};
 
@@ -143,6 +145,32 @@ ALTER TABLE local_nodes ADD COLUMN parked INTEGER NOT NULL DEFAULT 0;
 CREATE INDEX local_nodes_file ON local_nodes (drive_id, file_id) WHERE file_id <> 0;
 "#;
 
+pub(crate) const SCHEMA_V16: &str = r#"
+-- Heal stranded CHECKED_OUT_OTHER (bit 8) flags left behind by earlier reactive
+-- 423 Locked responses on drives without authoritative SharePoint REST sync, and
+-- bump change_seq so mounts refresh stale read-only/lock attributes on disk.
+UPDATE drives
+SET change_seq = change_seq + 1
+WHERE perms_synced_at = 0
+  AND EXISTS (
+      SELECT 1 FROM items
+      WHERE items.drive_id = drives.drive_id
+        AND (items.perms & 8) != 0
+        AND items.checked_out_by IS NULL
+  );
+
+UPDATE items
+SET perms = (perms & ~8),
+    read_only = CASE
+        WHEN is_folder != 0 THEN ((perms & 1) = 0 OR (perms & 16) != 0)
+        ELSE ((perms & 2) = 0 OR ((perms & ~8) & 24) != 0)
+    END,
+    change_seq = (SELECT change_seq FROM drives WHERE drives.drive_id = items.drive_id)
+WHERE (perms & 8) != 0
+  AND checked_out_by IS NULL
+  AND drive_id IN (SELECT drive_id FROM drives WHERE perms_synced_at = 0);
+"#;
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DrivePermsState {
     pub synced_at: i64,
@@ -220,6 +248,16 @@ pub fn clean_name(name: &str) -> &str {
     name.split('/').next().unwrap_or(name)
 }
 
+/// Normalizes a filename to Unicode NFC (OneDrive's canonical form), borrowing
+/// without allocation when already NFC (including all ASCII names).
+pub(crate) fn to_nfc(name: &str) -> Cow<'_, str> {
+    if unicode_normalization::is_nfc(name) {
+        Cow::Borrowed(name)
+    } else {
+        Cow::Owned(name.nfc().collect())
+    }
+}
+
 /// Resolves the inherited permissions from a live parent folder (stripping
 /// `CHECKED_OUT_OTHER`, bit 8), falling back to `default_perms` when `parent_id`
 /// is `None` or no live parent row exists.
@@ -233,9 +271,7 @@ pub(crate) fn resolve_parent_perms(
         return Ok(default_perms);
     };
     let bits: Option<i64> = conn
-        .prepare_cached(
-            "SELECT perms & ~8 FROM items WHERE drive_id = ?1 AND remote_id = ?2 AND remote_deleted = 0",
-        )?
+        .prepare_cached("SELECT perms & ~8 FROM items WHERE drive_id = ?1 AND remote_id = ?2 AND remote_deleted = 0")?
         .query_row(params![drive_id, parent_id], |r| r.get(0))
         .optional()?;
     Ok(match bits {
@@ -404,17 +440,26 @@ impl Store {
     }
 
     /// Public scoped transaction helper with automatic rollback on error.
-    pub fn in_transaction<T, E: From<crate::StoreError>>(&self, f: impl FnOnce() -> std::result::Result<T, E>) -> std::result::Result<T, E> {
+    pub fn in_transaction<T, E: From<crate::StoreError>>(
+        &self,
+        f: impl FnOnce() -> std::result::Result<T, E>,
+    ) -> std::result::Result<T, E> {
         let nested = !self.conn.is_autocommit();
         if nested {
-            self.conn.execute_batch("SAVEPOINT bd_tx").map_err(crate::StoreError::from)?;
+            self.conn
+                .execute_batch("SAVEPOINT bd_tx")
+                .map_err(crate::StoreError::from)?;
         } else {
-            self.conn.execute_batch("BEGIN IMMEDIATE").map_err(crate::StoreError::from)?;
+            self.conn
+                .execute_batch("BEGIN IMMEDIATE")
+                .map_err(crate::StoreError::from)?;
         }
         match f() {
             Ok(v) => {
                 if nested {
-                    self.conn.execute_batch("RELEASE SAVEPOINT bd_tx").map_err(crate::StoreError::from)?;
+                    self.conn
+                        .execute_batch("RELEASE SAVEPOINT bd_tx")
+                        .map_err(crate::StoreError::from)?;
                 } else {
                     self.conn.execute_batch("COMMIT").map_err(crate::StoreError::from)?;
                 }
@@ -593,14 +638,24 @@ impl Store {
         Ok(st.query_row(params![drive, id], remote_row).optional()?)
     }
 
-    /// Live child of a remote folder, by name (ASCII case-insensitive, like OneDrive).
+    /// Live child of a remote folder, by name (NFC-normalized and ASCII case-insensitive, like OneDrive).
     pub fn remote_child(&self, drive: i64, parent_id: &str, name: &str) -> Result<Option<RemoteRow>> {
         let mut st = self.conn.prepare_cached(&format!(
             "SELECT {REMOTE_COLS} FROM items
              WHERE drive_id = ?1 AND remote_parent_id = ?2 AND name = ?3 COLLATE NOCASE
                AND remote_deleted = 0 LIMIT 1"
         ))?;
-        Ok(st.query_row(params![drive, parent_id, name], remote_row).optional()?)
+        let nfc = to_nfc(name);
+        if let Some(row) = st
+            .query_row(params![drive, parent_id, nfc.as_ref()], remote_row)
+            .optional()?
+        {
+            return Ok(Some(row));
+        }
+        if matches!(nfc, Cow::Owned(_)) {
+            return Ok(st.query_row(params![drive, parent_id, name], remote_row).optional()?);
+        }
+        Ok(None)
     }
 
     pub fn remote_has_live_children(&self, drive: i64, parent_id: &str) -> Result<bool> {
@@ -627,8 +682,9 @@ impl Store {
             if ids.is_empty() {
                 return Ok(0);
             }
-            let mut seq: i64 =
-                conn.query_row("SELECT change_seq FROM drives WHERE drive_id = ?1", [drive], |r| r.get(0))?;
+            let mut seq: i64 = conn.query_row("SELECT change_seq FROM drives WHERE drive_id = ?1", [drive], |r| {
+                r.get(0)
+            })?;
             let mut upd = conn.prepare_cached(
                 "UPDATE items SET remote_deleted = 1, dirty = 1, change_seq = ?2 WHERE local_id = ?1",
             )?;
@@ -652,9 +708,42 @@ impl Store {
         let unique_id = it.etag.as_deref().and_then(extract_etag_guid);
         let perms = resolve_parent_perms(&self.conn, drive, it.parent_id.as_deref(), ItemPermissions::FULL)?;
         let read_only = perms.is_read_only(it.is_folder);
-        self.conn
-            .prepare_cached(REMOTE_PUT_SQL)?
-            .execute(params![
+        self.conn.prepare_cached(REMOTE_PUT_SQL)?.execute(params![
+            drive,
+            it.id,
+            it.parent_id,
+            it.name,
+            it.is_folder,
+            it.size as i64,
+            it.etag,
+            it.ctag,
+            it.quick_xor_hash,
+            it.modified,
+            it.package,
+            it.shared,
+            it.checked_out_by,
+            unique_id,
+            perms.bits() as i64,
+            read_only,
+            it.remote_drive_id,
+            it.remote_item_id,
+        ])?;
+        Ok(())
+    }
+
+    /// Like `remote_put`, and also lists it among the changes: system
+    /// integrations (Finder) will see it at the next “what is new?”.
+    pub fn remote_record_write(&self, drive: i64, it: &RemoteItem) -> Result<()> {
+        let unique_id = it.etag.as_deref().and_then(extract_etag_guid);
+        self.immediate_tx(|conn| {
+            let (seq, remote_epoch): (i64, i64) = conn.query_row(
+                "UPDATE drives SET change_seq = change_seq + 1 WHERE drive_id = ?1 RETURNING change_seq, remote_epoch",
+                [drive],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            let perms = resolve_parent_perms(conn, drive, it.parent_id.as_deref(), ItemPermissions::FULL)?;
+            let read_only = perms.is_read_only(it.is_folder);
+            conn.prepare_cached(REMOTE_RECORD_WRITE_SQL)?.execute(params![
                 drive,
                 it.id,
                 it.parent_id,
@@ -671,47 +760,11 @@ impl Store {
                 unique_id,
                 perms.bits() as i64,
                 read_only,
+                seq,
+                remote_epoch,
                 it.remote_drive_id,
                 it.remote_item_id,
             ])?;
-        Ok(())
-    }
-
-    /// Like `remote_put`, and also lists it among the changes: system
-    /// integrations (Finder) will see it at the next “what is new?”.
-    pub fn remote_record_write(&self, drive: i64, it: &RemoteItem) -> Result<()> {
-        let unique_id = it.etag.as_deref().and_then(extract_etag_guid);
-        self.immediate_tx(|conn| {
-            let (seq, remote_epoch): (i64, i64) = conn.query_row(
-                "UPDATE drives SET change_seq = change_seq + 1 WHERE drive_id = ?1 RETURNING change_seq, remote_epoch",
-                [drive],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )?;
-            let perms = resolve_parent_perms(conn, drive, it.parent_id.as_deref(), ItemPermissions::FULL)?;
-            let read_only = perms.is_read_only(it.is_folder);
-            conn.prepare_cached(REMOTE_RECORD_WRITE_SQL)?
-                .execute(params![
-                    drive,
-                    it.id,
-                    it.parent_id,
-                    it.name,
-                    it.is_folder,
-                    it.size as i64,
-                    it.etag,
-                    it.ctag,
-                    it.quick_xor_hash,
-                    it.modified,
-                    it.package,
-                    it.shared,
-                    it.checked_out_by,
-                    unique_id,
-                    perms.bits() as i64,
-                    read_only,
-                    seq,
-                    remote_epoch,
-                    it.remote_drive_id,
-                    it.remote_item_id,
-                ])?;
             Ok(())
         })
     }
@@ -741,7 +794,9 @@ impl Store {
         for chunk in ids.chunks(2000) {
             self.immediate_tx(|conn| {
                 let mut seq: i64 =
-                    conn.query_row("SELECT change_seq FROM drives WHERE drive_id = ?1", [drive], |r| r.get(0))?;
+                    conn.query_row("SELECT change_seq FROM drives WHERE drive_id = ?1", [drive], |r| {
+                        r.get(0)
+                    })?;
                 let mut upd = conn.prepare_cached(
                     "UPDATE items SET remote_deleted = 1, dirty = 0, change_seq = ?2 WHERE local_id = ?1",
                 )?;
@@ -784,7 +839,9 @@ impl Store {
         for chunk in ids.chunks(2000) {
             self.immediate_tx(|conn| {
                 let mut seq: i64 =
-                    conn.query_row("SELECT change_seq FROM drives WHERE drive_id = ?1", [drive], |r| r.get(0))?;
+                    conn.query_row("SELECT change_seq FROM drives WHERE drive_id = ?1", [drive], |r| {
+                        r.get(0)
+                    })?;
                 let mut upd = conn.prepare_cached("UPDATE items SET change_seq = ?2 WHERE local_id = ?1")?;
                 for lid in chunk {
                     seq += 1;
@@ -846,10 +903,9 @@ impl Store {
             if old_bits == new_bits && old_read_only == read_only {
                 return Ok(false);
             }
-            let seq: i64 =
-                conn.query_row("SELECT change_seq FROM drives WHERE drive_id = ?1", [drive], |r| {
-                    r.get::<_, i64>(0)
-                })? + 1;
+            let seq: i64 = conn.query_row("SELECT change_seq FROM drives WHERE drive_id = ?1", [drive], |r| {
+                r.get::<_, i64>(0)
+            })? + 1;
             conn.execute(
                 "UPDATE items SET perms = ?3, read_only = ?4, change_seq = ?5
                  WHERE drive_id = ?1 AND remote_id = ?2",
@@ -875,11 +931,11 @@ impl Store {
 
     /// Unix timestamp (seconds) when SharePoint REST permissions were last synced for this drive.
     pub fn drive_perms_synced_at(&self, drive: i64) -> Result<i64> {
-        Ok(self.conn.query_row(
-            "SELECT perms_synced_at FROM drives WHERE drive_id = ?1",
-            [drive],
-            |r| r.get(0),
-        )?)
+        Ok(self
+            .conn
+            .query_row("SELECT perms_synced_at FROM drives WHERE drive_id = ?1", [drive], |r| {
+                r.get(0)
+            })?)
     }
 
     /// Loads the persisted SharePoint permission sync state (last sync time, `ForceCheckout`,
@@ -930,7 +986,14 @@ impl Store {
                  current_user_id = ?5,
                  root_perms = ?6
              WHERE drive_id = ?1",
-            params![drive, synced_at, force_checkout, change_token, current_user_id, root_bits],
+            params![
+                drive,
+                synced_at,
+                force_checkout,
+                change_token,
+                current_user_id,
+                root_bits
+            ],
         )?;
         Ok(())
     }
@@ -1055,12 +1118,12 @@ impl Store {
 
         // Phase 2: open an IMMEDIATE write transaction only when at least one row changed.
         let changed = self.immediate_tx(|conn| {
-            let mut seq: i64 =
-                conn.query_row("SELECT change_seq FROM drives WHERE drive_id = ?1", [drive], |r| r.get(0))?;
+            let mut seq: i64 = conn.query_row("SELECT change_seq FROM drives WHERE drive_id = ?1", [drive], |r| {
+                r.get(0)
+            })?;
             let start_seq = seq;
-            let mut upd = conn.prepare_cached(
-                "UPDATE items SET perms = ?2, read_only = ?3, change_seq = ?4 WHERE local_id = ?1",
-            )?;
+            let mut upd = conn
+                .prepare_cached("UPDATE items SET perms = ?2, read_only = ?3, change_seq = ?4 WHERE local_id = ?1")?;
             let mut changed = 0usize;
             for &(lid, new_bits, read_only) in &pending {
                 seq += 1;
@@ -1097,7 +1160,9 @@ impl Store {
         for chunk in targets.chunks(2000) {
             self.immediate_tx(|conn| {
                 let mut seq: i64 =
-                    conn.query_row("SELECT change_seq FROM drives WHERE drive_id = ?1", [drive], |r| r.get(0))?;
+                    conn.query_row("SELECT change_seq FROM drives WHERE drive_id = ?1", [drive], |r| {
+                        r.get(0)
+                    })?;
                 let mut upd = conn.prepare_cached(
                     "UPDATE items SET perms = ?2, read_only = ?3, change_seq = ?4 WHERE local_id = ?1",
                 )?;
@@ -1117,16 +1182,25 @@ impl Store {
 
     /// Clears cached reactive read-only flags on a drive (e.g. on an explicit user refresh
     /// for drives without authoritative SharePoint REST permission sync) so newly granted
-    /// permissions take effect immediately, while preserving checkout lock bits.
+    /// permissions take effect immediately. Preserves `REQUIRE_CHECKOUT` and authoritative
+    /// SharePoint checkout locks (`checked_out_by IS NOT NULL`), while clearing any stranded
+    /// `CHECKED_OUT_OTHER` bit whose `checked_out_by` is NULL.
     pub fn remote_clear_read_only(&self, drive: i64) -> Result<usize> {
         let full = ItemPermissions::FULL.bits() as i64;
-        let targets: Vec<(i64, bool, i64, bool)> = {
+        let targets: Vec<(i64, bool, i64, bool, bool)> = {
             let mut sel = self.conn.prepare_cached(
-                "SELECT local_id, is_folder, perms, read_only FROM items
-                 WHERE drive_id = ?1 AND remote_deleted = 0 AND ((perms & ?2) != ?2 OR (read_only = 1 AND (perms & 24) = 0))
+                "SELECT local_id, is_folder, perms, read_only, checked_out_by IS NOT NULL FROM items
+                 WHERE drive_id = ?1 AND remote_deleted = 0
+                   AND (
+                       (perms & ?2) != ?2
+                       OR (read_only = 1 AND (perms & 24) = 0)
+                       OR ((perms & 8) != 0 AND checked_out_by IS NULL)
+                   )
                  ORDER BY local_id",
             )?;
-            let rows = sel.query_map(params![drive, full], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
+            let rows = sel.query_map(params![drive, full], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+            })?;
             rows.collect::<rusqlite::Result<_>>()?
         };
         if targets.is_empty() {
@@ -1136,15 +1210,21 @@ impl Store {
         for chunk in targets.chunks(2000) {
             self.immediate_tx(|conn| {
                 let mut seq: i64 =
-                    conn.query_row("SELECT change_seq FROM drives WHERE drive_id = ?1", [drive], |r| r.get(0))?;
+                    conn.query_row("SELECT change_seq FROM drives WHERE drive_id = ?1", [drive], |r| {
+                        r.get(0)
+                    })?;
                 let start_seq = seq;
                 let mut upd = conn.prepare_cached(
                     "UPDATE items SET perms = ?2, read_only = ?3, change_seq = ?4 WHERE local_id = ?1",
                 )?;
-                for &(lid, is_folder, old_bits, old_ro) in chunk {
+                for &(lid, is_folder, old_bits, old_ro, has_checkout_owner) in chunk {
+                    let preserved_mask = if has_checkout_owner {
+                        ItemPermissions::CHECKED_OUT_OTHER | ItemPermissions::REQUIRE_CHECKOUT
+                    } else {
+                        ItemPermissions::REQUIRE_CHECKOUT
+                    };
                     let restored = ItemPermissions::from_bits(
-                        (u8::try_from(old_bits).unwrap_or(0) & (ItemPermissions::CHECKED_OUT_OTHER | ItemPermissions::REQUIRE_CHECKOUT))
-                            | ItemPermissions::FULL.bits(),
+                        (u8::try_from(old_bits).unwrap_or(0) & preserved_mask) | ItemPermissions::FULL.bits(),
                     );
                     let new_bits = restored.bits() as i64;
                     let new_ro = restored.is_read_only(is_folder);
@@ -1611,22 +1691,29 @@ mod tests {
     #[test]
     fn remote_tree_crud_queries_pagination_and_cascade_delete() {
         let (store, drive) = setup();
-        store.remote_put(drive, &remote_item("root", None, "root", true)).unwrap();
+        store
+            .remote_put(drive, &remote_item("root", None, "root", true))
+            .unwrap();
         assert_eq!(store.remote_root(drive).unwrap().as_deref(), Some("root"));
 
         let mut pkg = remote_item("onenote", Some("root"), "Notebook", true);
         pkg.package = true;
-        store.remote_record_write(drive, &remote_item("dir_b", Some("root"), "beta", true)).unwrap();
-        store.remote_record_write(drive, &remote_item("dir_a", Some("root"), "Alpha", true)).unwrap();
+        store
+            .remote_record_write(drive, &remote_item("dir_b", Some("root"), "beta", true))
+            .unwrap();
+        store
+            .remote_record_write(drive, &remote_item("dir_a", Some("root"), "Alpha", true))
+            .unwrap();
         store.remote_record_write(drive, &pkg).unwrap();
-        store.remote_record_write(drive, &remote_item("f1", Some("dir_a"), "Doc.txt", false)).unwrap();
-        store.remote_record_write(drive, &remote_item("f2", Some("dir_a"), "Notes.txt", false)).unwrap();
+        store
+            .remote_record_write(drive, &remote_item("f1", Some("dir_a"), "Doc.txt", false))
+            .unwrap();
+        store
+            .remote_record_write(drive, &remote_item("f2", Some("dir_a"), "Notes.txt", false))
+            .unwrap();
 
         // Case-insensitive lookup and child folder listing (excludes packages and files, sorted NOCASE).
-        assert_eq!(
-            store.remote_child(drive, "dir_a", "doc.TXT").unwrap().unwrap().id,
-            "f1"
-        );
+        assert_eq!(store.remote_child(drive, "dir_a", "doc.TXT").unwrap().unwrap().id, "f1");
         let folders: Vec<String> = store
             .remote_child_folders(drive, "root")
             .unwrap()
@@ -1661,8 +1748,12 @@ mod tests {
         assert!(!store.remote_has_live_children(drive, "dir_a").unwrap());
 
         // Recursive remote_record_delete deletes folder + descendants cleanly (dirty = 0).
-        store.remote_record_write(drive, &remote_item("sub", Some("dir_b"), "Sub", true)).unwrap();
-        store.remote_record_write(drive, &remote_item("leaf", Some("sub"), "leaf.txt", false)).unwrap();
+        store
+            .remote_record_write(drive, &remote_item("sub", Some("dir_b"), "Sub", true))
+            .unwrap();
+        store
+            .remote_record_write(drive, &remote_item("leaf", Some("sub"), "leaf.txt", false))
+            .unwrap();
         let before_seq = store.change_anchor(drive).unwrap();
         let deleted_count = store.remote_record_delete(drive, "dir_b").unwrap();
         assert_eq!(deleted_count, 3);
@@ -1678,40 +1769,76 @@ mod tests {
     #[test]
     fn remote_permissions_backfill_and_drive_perms_meta() {
         let (store, drive) = setup();
-        store.remote_put(drive, &remote_item("root", None, "root", true)).unwrap();
-        store.remote_put(drive, &remote_item("f1", Some("root"), "a.txt", false)).unwrap();
-        store.remote_put(drive, &remote_item("f2", Some("root"), "b.txt", false)).unwrap();
+        store
+            .remote_put(drive, &remote_item("root", None, "root", true))
+            .unwrap();
+        store
+            .remote_put(drive, &remote_item("f1", Some("root"), "a.txt", false))
+            .unwrap();
+        store
+            .remote_put(drive, &remote_item("f2", Some("root"), "b.txt", false))
+            .unwrap();
 
         // Clear/set individual bits and read-only toggle.
-        assert!(store.remote_clear_perm_bit(drive, "f1", ItemPermissions::DELETE).unwrap());
-        assert!(!store.remote_clear_perm_bit(drive, "f1", ItemPermissions::DELETE).unwrap());
+        assert!(store
+            .remote_clear_perm_bit(drive, "f1", ItemPermissions::DELETE)
+            .unwrap());
+        assert!(!store
+            .remote_clear_perm_bit(drive, "f1", ItemPermissions::DELETE)
+            .unwrap());
         let f1 = store.remote_get(drive, "f1").unwrap().unwrap();
         assert!(!f1.perms.can_delete());
         assert!(f1.perms.can_edit());
 
-        assert!(store.remote_set_perm_bit(drive, "f1", ItemPermissions::CHECKED_OUT_OTHER).unwrap());
+        assert!(store
+            .remote_set_perm_bit(drive, "f1", ItemPermissions::CHECKED_OUT_OTHER)
+            .unwrap());
         assert!(store.remote_get(drive, "f1").unwrap().unwrap().read_only);
+        // Mark f1 with an authoritative SharePoint checkout owner so remote_clear_read_only preserves it.
+        store
+            .conn
+            .execute(
+                "UPDATE items SET checked_out_by = 'colleague@example.com' WHERE drive_id = ?1 AND remote_id = 'f1'",
+                [drive],
+            )
+            .unwrap();
+
+        // Add f3 with an orphaned CHECKED_OUT_OTHER bit (no checked_out_by, e.g. legacy reactive 423).
+        store
+            .remote_put(drive, &remote_item("f3", Some("root"), "c.txt", false))
+            .unwrap();
+        assert!(store
+            .remote_set_perm_bit(drive, "f3", ItemPermissions::CHECKED_OUT_OTHER)
+            .unwrap());
+        assert!(store.remote_get(drive, "f3").unwrap().unwrap().read_only);
 
         store.remote_set_read_only(drive, "f2", true).unwrap();
         assert!(store.remote_get(drive, "f2").unwrap().unwrap().read_only);
 
-        // remote_clear_read_only restores FULL bits while preserving CHECKED_OUT_OTHER lock.
+        // remote_clear_read_only restores FULL bits, preserves authoritative checkouts (f1),
+        // and clears orphaned reactive locks without a checkout owner (f3).
         let cleared = store.remote_clear_read_only(drive).unwrap();
-        assert_eq!(cleared, 2);
+        assert_eq!(cleared, 3);
         let f1_after = store.remote_get(drive, "f1").unwrap().unwrap();
         assert_ne!(f1_after.perms.bits() & ItemPermissions::DELETE, 0);
         assert!(f1_after.perms.is_checked_out_other());
         assert!(!f1_after.perms.can_delete()); // still locked by another user's checkout
         let f2_after = store.remote_get(drive, "f2").unwrap().unwrap();
         assert!(!f2_after.read_only);
+        let f3_after = store.remote_get(drive, "f3").unwrap().unwrap();
+        assert!(!f3_after.perms.is_checked_out_other());
+        assert!(f3_after.perms.can_delete());
+        assert!(!f3_after.read_only);
 
         // Drive-wide default perms fallback.
         let applied = store
             .remote_apply_drive_default_perms(drive, ItemPermissions::READ_ONLY)
             .unwrap();
-        assert_eq!(applied, 3);
+        assert_eq!(applied, 4);
         assert_eq!(
-            store.remote_apply_drive_default_perms(drive, ItemPermissions::READ_ONLY).unwrap(),
+            store
+                .remote_apply_drive_default_perms(drive, ItemPermissions::READ_ONLY)
+                .unwrap(),
             0
         );
 
@@ -1726,7 +1853,7 @@ mod tests {
             .execute("UPDATE items SET unique_id = NULL WHERE drive_id = ?1", [drive])
             .unwrap();
         let backfilled = store.backfill_unique_ids(drive).unwrap();
-        assert_eq!(backfilled, 3);
+        assert_eq!(backfilled, 4);
         assert_eq!(store.backfill_unique_ids(drive).unwrap(), 0);
     }
 
@@ -1740,7 +1867,9 @@ mod tests {
         assert_eq!(scan1, 1);
 
         let dir = store.local_seen(drive, root, "Docs", true, 0, 100, 10, scan1).unwrap();
-        let file = store.local_seen(drive, dir, "a.txt", false, 50, 200, 20, scan1).unwrap();
+        let file = store
+            .local_seen(drive, dir, "a.txt", false, 50, 200, 20, scan1)
+            .unwrap();
         store.local_set_hash(file, "h1").unwrap();
         store.local_set_dirty(file, false).unwrap();
         assert_eq!(store.local_path(file).unwrap(), vec!["Docs", "a.txt"]);
@@ -1749,18 +1878,36 @@ mod tests {
 
         // Rescanning identical file preserves hash and clean state.
         let scan2 = store.next_scan_id(drive).unwrap();
-        assert_eq!(store.local_seen(drive, root, "Docs", true, 0, 100, 10, scan2).unwrap(), dir);
-        assert_eq!(store.local_seen(drive, dir, "a.txt", false, 50, 200, 20, scan2).unwrap(), file);
+        assert_eq!(
+            store.local_seen(drive, root, "Docs", true, 0, 100, 10, scan2).unwrap(),
+            dir
+        );
+        assert_eq!(
+            store
+                .local_seen(drive, dir, "a.txt", false, 50, 200, 20, scan2)
+                .unwrap(),
+            file
+        );
         let row = store.local_get(file).unwrap().unwrap();
         assert_eq!(row.hash.as_deref(), Some("h1"));
-        assert!(store.dirty_local(drive, 0, 10).unwrap().iter().all(|r| r.node_id != file));
+        assert!(store
+            .dirty_local(drive, 0, 10)
+            .unwrap()
+            .iter()
+            .all(|r| r.node_id != file));
 
         // Modifying size/mtime clears hash and marks dirty.
-        store.local_seen(drive, dir, "a.txt", false, 60, 250, 20, scan2).unwrap();
+        store
+            .local_seen(drive, dir, "a.txt", false, 60, 250, 20, scan2)
+            .unwrap();
         let row = store.local_get(file).unwrap().unwrap();
         assert!(row.hash.is_none());
         assert_eq!(row.size, 60);
-        assert!(store.dirty_local(drive, 0, 10).unwrap().iter().any(|r| r.node_id == file));
+        assert!(store
+            .dirty_local(drive, 0, 10)
+            .unwrap()
+            .iter()
+            .any(|r| r.node_id == file));
 
         // Replacing a file with a folder of the same name tombstones the old file.
         let dir_replacing = store.local_seen(drive, dir, "a.txt", true, 0, 300, 30, scan2).unwrap();
@@ -1850,5 +1997,129 @@ mod tests {
         store.synced_forget(drive, "rem-1").unwrap();
         assert_eq!(store.synced_count(drive).unwrap(), 0);
         assert!(store.synced_by_node(node).unwrap().is_none());
+    }
+
+    #[test]
+    fn remote_child_and_effective_child_match_nfd_against_nfc() {
+        let (store, drive) = setup();
+        store
+            .remote_put(drive, &remote_item("root", None, "root", true))
+            .unwrap();
+        store
+            .remote_put(drive, &remote_item("vid", Some("root"), "Vid\u{00E9}os", true))
+            .unwrap();
+        store
+            .remote_put(drive, &remote_item("pj", Some("root"), "Pi\u{00E8}ces jointes", true))
+            .unwrap();
+
+        // NFD decomposed names must match NFC rows in both remote_child and effective_child.
+        assert_eq!(
+            store.remote_child(drive, "root", "Vide\u{0301}os").unwrap().unwrap().id,
+            "vid"
+        );
+        assert_eq!(
+            store
+                .remote_child(drive, "root", "Pie\u{0300}ces jointes")
+                .unwrap()
+                .unwrap()
+                .id,
+            "pj"
+        );
+        assert_eq!(
+            store
+                .effective_child(drive, "root", "Vide\u{0301}os")
+                .unwrap()
+                .unwrap()
+                .id,
+            "vid"
+        );
+        assert_eq!(
+            store
+                .effective_child(drive, "root", "Pie\u{0300}ces jointes")
+                .unwrap()
+                .unwrap()
+                .id,
+            "pj"
+        );
+    }
+
+    #[test]
+    fn schema_v16_heals_stranded_reactive_423_locks_while_preserving_real_checkouts() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("state.db");
+        {
+            let store = Store::open(&db_path).unwrap();
+            let acc = store
+                .upsert_account(AccountKind::Personal, None, "user@example.com")
+                .unwrap();
+            let personal_drive = store.upsert_drive(acc, "personal-drive").unwrap();
+            let sp_drive = store.upsert_drive(acc, "sp-drive").unwrap();
+
+            store
+                .remote_put(personal_drive, &remote_item("root", None, "root", true))
+                .unwrap();
+            store
+                .remote_put(personal_drive, &remote_item("stuck", Some("root"), "deck.pptx", false))
+                .unwrap();
+            store
+                .remote_put(
+                    personal_drive,
+                    &remote_item("checked_out", Some("root"), "co.docx", false),
+                )
+                .unwrap();
+            store
+                .remote_put(sp_drive, &remote_item("sp_root", None, "root", true))
+                .unwrap();
+            store
+                .remote_put(sp_drive, &remote_item("sp_file", Some("sp_root"), "sp.docx", false))
+                .unwrap();
+
+            // Simulate pre-v16 stranded reactive 423 lock (bit 8, checked_out_by IS NULL, perms_synced_at = 0).
+            store
+                .remote_set_perm_bit(personal_drive, "stuck", ItemPermissions::CHECKED_OUT_OTHER)
+                .unwrap();
+            // Simulate genuine checkout (checked_out_by IS NOT NULL).
+            store
+                .remote_set_perm_bit(personal_drive, "checked_out", ItemPermissions::CHECKED_OUT_OTHER)
+                .unwrap();
+            store
+                .conn
+                .execute(
+                    "UPDATE items SET checked_out_by = 'alice@example.com' WHERE drive_id = ?1 AND remote_id = 'checked_out'",
+                    [personal_drive],
+                )
+                .unwrap();
+            // Simulate SharePoint drive with REST perms sync (perms_synced_at > 0).
+            store.drive_set_perms_meta(sp_drive, 1_700_000_000, false).unwrap();
+            store
+                .remote_set_perm_bit(sp_drive, "sp_file", ItemPermissions::CHECKED_OUT_OTHER)
+                .unwrap();
+
+            // Rewind user_version to 15 so reopening runs SCHEMA_V16.
+            store.conn.pragma_update(None, "user_version", 15_i64).unwrap();
+        }
+
+        let reopened = Store::open(&db_path).unwrap();
+        let drives = reopened.list_drives().unwrap();
+        let personal_drive = drives.iter().find(|d| d.kind == "personal").unwrap().drive_id;
+        let sp_drive = drives.iter().find(|d| d.drive_id != personal_drive).unwrap().drive_id;
+
+        let stuck = reopened.remote_get(personal_drive, "stuck").unwrap().unwrap();
+        assert!(!stuck.perms.is_checked_out_other(), "stranded 423 lock must be healed");
+        assert!(stuck.perms.can_delete());
+        assert!(!stuck.read_only);
+
+        let checked_out = reopened.remote_get(personal_drive, "checked_out").unwrap().unwrap();
+        assert!(
+            checked_out.perms.is_checked_out_other(),
+            "real checkout must stay locked"
+        );
+        assert!(checked_out.read_only);
+
+        let sp_file = reopened.remote_get(sp_drive, "sp_file").unwrap().unwrap();
+        assert!(
+            sp_file.perms.is_checked_out_other(),
+            "SharePoint REST checkout must stay locked"
+        );
     }
 }

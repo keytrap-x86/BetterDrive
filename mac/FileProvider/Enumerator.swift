@@ -33,15 +33,12 @@ final class Enumerator: NSObject, NSFileProviderEnumerator, @unchecked Sendable 
                 return
             }
             do {
-                var params: [String: Any] = ["parent": container, "limit": 500]
-                if let cursor = Enumerator.cursor(from: page) { params["cursor"] = cursor }
-                guard let reply = try self.engine.call("children", params) as? [String: Any] else {
-                    throw EngineError(code: "internal", message: "unexpected response")
-                }
-                let items = (reply["items"] as? [Any] ?? []).compactMap { Item(json: $0, rootID: self.rootID) }
+                let cursor = Enumerator.cursor(from: page)
+                let reply = try self.engine.children(parent: container, cursor: cursor, limit: 500)
+                let items = reply.items.map { Item(engineItem: $0, rootID: self.rootID) }
                 observer.didEnumerate(items)
-                if let next = reply["next"] as? NSNumber {
-                    observer.finishEnumerating(upTo: Enumerator.page(for: next.int64Value))
+                if let next = reply.next {
+                    observer.finishEnumerating(upTo: Enumerator.page(for: next))
                 } else {
                     observer.finishEnumerating(upTo: nil)
                 }
@@ -61,26 +58,18 @@ final class Enumerator: NSObject, NSFileProviderEnumerator, @unchecked Sendable 
                     return
                 }
                 // Detect change_seq reset (e.g. sign-out + re-sign-in to the same account).
-                if let current = (try? self.engine.call("anchor")) as? NSNumber, from > current.int64Value {
+                if let current = try? self.engine.anchor(), from > current {
                     observer.finishEnumeratingWithError(NSFileProviderError(.syncAnchorExpired))
                     return
                 }
-                var params: [String: Any] = ["anchor": from, "limit": 500]
-                if let container = self.containerID {
-                    params["parent"] = container
-                }
-                guard let reply = try self.engine.call("changes", params) as? [String: Any] else {
-                    throw EngineError(code: "internal", message: "unexpected response")
-                }
-                let updated = (reply["updated"] as? [Any] ?? []).compactMap { Item(json: $0, rootID: self.rootID) }
-                let deleted = (reply["deleted"] as? [String] ?? []).map { NSFileProviderItemIdentifier($0) }
+                let reply = try self.engine.changes(anchor: from, parent: self.containerID, limit: 500)
+                let updated = reply.updated.map { Item(engineItem: $0, rootID: self.rootID) }
+                let deleted = reply.deleted.map { NSFileProviderItemIdentifier($0) }
                 if !updated.isEmpty { observer.didUpdate(updated) }
                 if !deleted.isEmpty { observer.didDeleteItems(withIdentifiers: deleted) }
-                let newAnchor = (reply["anchor"] as? NSNumber)?.int64Value ?? from
-                let more = reply["more"] as? Bool ?? false
                 observer.finishEnumeratingChanges(
-                    upTo: Enumerator.anchor(for: newAnchor, rootID: self.rootID),
-                    moreComing: more
+                    upTo: Enumerator.anchor(for: reply.anchor, rootID: self.rootID),
+                    moreComing: reply.more
                 )
             } catch {
                 self.onError?(error)
@@ -91,8 +80,8 @@ final class Enumerator: NSObject, NSFileProviderEnumerator, @unchecked Sendable 
 
     func currentSyncAnchor(completionHandler: @escaping (NSFileProviderSyncAnchor?) -> Void) {
         queue.async {
-            let value = (try? self.engine.call("anchor")) as? NSNumber
-            completionHandler(value.map { Enumerator.anchor(for: $0.int64Value, rootID: self.rootID) })
+            let value = try? self.engine.anchor()
+            completionHandler(value.map { Enumerator.anchor(for: $0, rootID: self.rootID) })
         }
     }
 
@@ -133,7 +122,11 @@ final class Enumerator: NSObject, NSFileProviderEnumerator, @unchecked Sendable 
             return NSFileProviderError(.serverUnreachable)
         case "ignored": return NSFileProviderError(.excludedFromSync)
         case "name_taken":
-            return NSError(domain: NSFileProviderErrorDomain, code: NSFileProviderError.Code.filenameCollision.rawValue,
+            // `NSFileProviderReplicatedExtension` rejects `.filenameCollision` without
+            // `NSFileProviderErrorItemKey`; valid collisions are mapped via
+            // `FileProviderExtension.collisionAwareError`. Fall back to `.cannotSynchronize`
+            // so `fileproviderd` never enters an internal-error retry loop.
+            return NSError(domain: NSFileProviderErrorDomain, code: NSFileProviderError.Code.cannotSynchronize.rawValue,
                            userInfo: [NSLocalizedDescriptionKey: e.message])
         case "not_empty":
             return NSError(domain: NSFileProviderErrorDomain, code: NSFileProviderError.Code.directoryNotEmpty.rawValue,

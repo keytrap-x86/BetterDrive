@@ -20,4 +20,5 @@ dirs.workspace = true
 memory-stats = "1"
 
 [target.'cfg(any(windows, target_os = "linux"))'.dependencies]
+bd-ffi.workspace = true
 bd-mount.workspace = true

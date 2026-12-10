@@ -540,7 +540,11 @@ impl SharePointClient {
     }
 }
 
-fn parse_perm_item(row: &Value, force_checkout: bool, current_user_id: Option<i64>) -> Option<(String, ItemPermissions)> {
+fn parse_perm_item(
+    row: &Value,
+    force_checkout: bool,
+    current_user_id: Option<i64>,
+) -> Option<(String, ItemPermissions)> {
     let guid = row.get("UniqueId").and_then(Value::as_str).and_then(normalize_guid)?;
     let low = row.get("EffectiveBasePermissions").and_then(parse_low_mask)?;
     let is_folder = row.get("FSObjType").and_then(parse_i64) == Some(1);
@@ -758,7 +762,10 @@ mod tests {
             sharepoint_scope_for_url("https://contoso.sharepoint.com/sites/Team").as_deref(),
             Some("https://contoso.sharepoint.com/AllSites.Read")
         );
-        assert_eq!(sharepoint_scope_for_url("http://insecure.sharepoint.com/sites/Team"), None);
+        assert_eq!(
+            sharepoint_scope_for_url("http://insecure.sharepoint.com/sites/Team"),
+            None
+        );
         assert_eq!(sharepoint_scope_for_url("https://evil.example.com/sites/Team"), None);
         assert_eq!(
             sharepoint_scope_for_url("https://CONTOSO.SHAREPOINT.COM:443/sites/Team").as_deref(),
@@ -871,7 +878,10 @@ mod tests {
         assert!(meta.root_perms.is_read_only(true));
         assert_eq!(meta.current_user_id, Some(7));
 
-        let p1 = client.perms_page(None, meta.force_checkout, meta.current_user_id).await.unwrap();
+        let p1 = client
+            .perms_page(None, meta.force_checkout, meta.current_user_id)
+            .await
+            .unwrap();
         assert_eq!(p1.items["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"], ItemPermissions::FULL);
         assert!(p1.next_link.is_some());
 
@@ -1004,10 +1014,7 @@ mod tests {
 
         let perms = client.perms_for_item_ids(&[10, 12], false, Some(42)).await.unwrap();
         assert_eq!(perms.len(), 1);
-        assert_eq!(
-            perms["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"],
-            ItemPermissions::READ_ONLY
-        );
+        assert_eq!(perms["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"], ItemPermissions::READ_ONLY);
 
         let err = client.get_changes("expired-tok").await.unwrap_err();
         assert!(matches!(err, GraphError::ChangeTokenExpired));

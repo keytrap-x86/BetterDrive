@@ -107,11 +107,7 @@ pub fn parse(link: &str) -> Option<SyncLink> {
             .unwrap_or_default()
     };
     let web = url::Url::parse(&value("webUrl")).ok()?;
-    if web.scheme() != "https"
-        || !web.username().is_empty()
-        || web.password().is_some()
-        || web.port().is_some()
-    {
+    if web.scheme() != "https" || !web.username().is_empty() || web.password().is_some() || web.port().is_some() {
         return None;
     }
     let url::Host::Domain(domain) = web.host()? else {
@@ -308,7 +304,9 @@ fn perms_backoff_map() -> &'static Mutex<HashMap<String, (u32, Instant)>> {
 
 fn perms_backoff_active(list_id: &str) -> bool {
     let guard = perms_backoff_map().lock().unwrap_or_else(|p| p.into_inner());
-    guard.get(list_id).is_some_and(|(_, retry_at)| Instant::now() < *retry_at)
+    guard
+        .get(list_id)
+        .is_some_and(|(_, retry_at)| Instant::now() < *retry_at)
 }
 
 fn record_perms_failure(list_id: &str) -> Duration {
@@ -378,7 +376,10 @@ impl PermsSweepCoordinator {
         self.slots
             .lock()
             .ok()
-            .and_then(|map| map.get(&(data_dir.to_path_buf(), drive_id)).map(|s| s.full_sweep_in_flight))
+            .and_then(|map| {
+                map.get(&(data_dir.to_path_buf(), drive_id))
+                    .map(|s| s.full_sweep_in_flight)
+            })
             .unwrap_or(false)
     }
 
@@ -509,10 +510,7 @@ fn unix_now() -> i64 {
 
 enum IncrementalStep {
     Done(usize),
-    NeedsFullSweep {
-        meta: SharePointListMeta,
-        save_token: bool,
-    },
+    NeedsFullSweep { meta: SharePointListMeta, save_token: bool },
 }
 
 async fn try_incremental_sync(
@@ -523,10 +521,7 @@ async fn try_incremental_sync(
     drive_id: i64,
     force: bool,
 ) -> Result<IncrementalStep, String> {
-    let item_count = store
-        .counts(drive_id)
-        .map(|c| c.files + c.folders)
-        .unwrap_or(0);
+    let item_count = store.counts(drive_id).map(|c| c.files + c.folders).unwrap_or(0);
     let refresh_interval = effective_perms_interval_secs(item_count);
     let now = unix_now();
     let state = store.drive_perms_state(drive_id).unwrap_or_default();
@@ -537,9 +532,7 @@ async fn try_incremental_sync(
         }
         // When no change token exists (e.g. GetChanges denied with 403), gate routine
         // full sweeps by the adaptive refresh interval unless forced.
-        if state.change_token.is_none()
-            && state.synced_at > 0
-            && now.saturating_sub(state.synced_at) < refresh_interval
+        if state.change_token.is_none() && state.synced_at > 0 && now.saturating_sub(state.synced_at) < refresh_interval
         {
             return Ok(IncrementalStep::Done(0));
         }
@@ -851,7 +844,9 @@ async fn run_full_perms_sweep<S: PermsStore>(
                 bd_activity::log_warn(
                     "sync",
                     title,
-                    format!("SharePoint REST item permissions access denied; applying library-level permissions: {msg}"),
+                    format!(
+                        "SharePoint REST item permissions access denied; applying library-level permissions: {msg}"
+                    ),
                 );
                 first_page_denied = true;
                 break;
@@ -914,7 +909,11 @@ async fn run_full_perms_sweep<S: PermsStore>(
             title,
             format!(
                 "Updated SharePoint permissions on {total_changed} item(s){}",
-                if meta.force_checkout { " (Require Check-Out)" } else { "" }
+                if meta.force_checkout {
+                    " (Require Check-Out)"
+                } else {
+                    ""
+                }
             ),
         );
     }
@@ -1210,7 +1209,10 @@ mod tests {
             "https://tenant.sharepoint-mil.us/sites/dod",
             "https://tenant.sharepoint.microsoftonline.us/sites/us",
         ] {
-            assert!(parse(&with_web_url(valid)).is_some(), "expected valid SharePoint URL: {valid}");
+            assert!(
+                parse(&with_web_url(valid)).is_some(),
+                "expected valid SharePoint URL: {valid}"
+            );
         }
 
         // Untrusted domains, suffix tricks, bare hosts, IP literals, non-default ports, and userinfo.
@@ -1234,7 +1236,10 @@ mod tests {
             "https://:pass@contoso.sharepoint.com/sites/team",
             "https://contoso.sharepoint.com:8443/sites/team",
         ] {
-            assert!(parse(&with_web_url(invalid)).is_none(), "expected rejected URL: {invalid}");
+            assert!(
+                parse(&with_web_url(invalid)).is_none(),
+                "expected rejected URL: {invalid}"
+            );
         }
     }
 
@@ -1414,12 +1419,8 @@ mod tests {
             }
         });
 
-        let client = SharePointClient::new_for_test(
-            Arc::new(bd_auth::StaticToken("tok".into())),
-            &base,
-            list_guid,
-        )
-        .unwrap();
+        let client =
+            SharePointClient::new_for_test(Arc::new(bd_auth::StaticToken("tok".into())), &base, list_guid).unwrap();
 
         // Initial sync: no saved token -> runs full sweep once, caches current_user_id and tok-initial.
         let changed = sync_permissions_with_client("Team - Docs", &client, &store, drive_id, false)
@@ -1441,8 +1442,16 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(changed2, 0);
-        assert_eq!(perms_page_hits.load(Ordering::SeqCst), 1, "must perform 0 additional perms_page requests");
-        assert_eq!(currentuser_hits.load(Ordering::SeqCst), 1, "must reuse cached current_user_id");
+        assert_eq!(
+            perms_page_hits.load(Ordering::SeqCst),
+            1,
+            "must perform 0 additional perms_page requests"
+        );
+        assert_eq!(
+            currentuser_hits.load(Ordering::SeqCst),
+            1,
+            "must reuse cached current_user_id"
+        );
         assert_eq!(get_changes_hits.load(Ordering::SeqCst), 1);
         assert_eq!(store.change_anchor(drive_id).unwrap(), seq_before);
         assert_eq!(
@@ -1529,12 +1538,8 @@ mod tests {
             }
         });
 
-        let client = SharePointClient::new_for_test(
-            Arc::new(bd_auth::StaticToken("tok".into())),
-            &base,
-            list_guid,
-        )
-        .unwrap();
+        let client =
+            SharePointClient::new_for_test(Arc::new(bd_auth::StaticToken("tok".into())), &base, list_guid).unwrap();
 
         let seq_before = store.change_anchor(drive_id).unwrap();
         let changed = sync_permissions_with_client("Team - Docs", &client, &store, drive_id, false)
@@ -1644,12 +1649,8 @@ mod tests {
             }
         });
 
-        let client = SharePointClient::new_for_test(
-            Arc::new(bd_auth::StaticToken("tok".into())),
-            &base,
-            list_guid,
-        )
-        .unwrap();
+        let client =
+            SharePointClient::new_for_test(Arc::new(bd_auth::StaticToken("tok".into())), &base, list_guid).unwrap();
 
         // Case 1: Expired change token triggers full sweep and saves tok-fresh-1.
         let changed = sync_permissions_with_client("Team - Docs", &client, &store, drive_id, false)
@@ -1756,12 +1757,8 @@ mod tests {
             }
         });
 
-        let client = SharePointClient::new_for_test(
-            Arc::new(bd_auth::StaticToken("tok".into())),
-            &base,
-            list_guid,
-        )
-        .unwrap();
+        let client =
+            SharePointClient::new_for_test(Arc::new(bd_auth::StaticToken("tok".into())), &base, list_guid).unwrap();
         let coord = Arc::new(PermsSweepCoordinator::new());
         let nudge = Arc::new(tokio::sync::Notify::new());
 
@@ -1861,12 +1858,8 @@ mod tests {
             }
         });
 
-        let client = SharePointClient::new_for_test(
-            Arc::new(bd_auth::StaticToken("tok".into())),
-            &base,
-            list_guid,
-        )
-        .unwrap();
+        let client =
+            SharePointClient::new_for_test(Arc::new(bd_auth::StaticToken("tok".into())), &base, list_guid).unwrap();
 
         // Within cooldown and not forced: 403 on GetChanges clears token and returns Ok(0) without full sweep.
         let changed = sync_permissions_with_client("Team - Docs", &client, &store, drive_id, false)
@@ -1896,8 +1889,14 @@ mod tests {
 
         assert_eq!(effective_perms_interval_secs(1_000), PERMS_REFRESH_INTERVAL_SECS);
         assert_eq!(effective_perms_interval_secs(10_000), PERMS_REFRESH_INTERVAL_SECS);
-        assert_eq!(effective_perms_interval_secs(10_001), MEDIUM_PERMS_REFRESH_INTERVAL_SECS);
-        assert_eq!(effective_perms_interval_secs(50_000), MEDIUM_PERMS_REFRESH_INTERVAL_SECS);
+        assert_eq!(
+            effective_perms_interval_secs(10_001),
+            MEDIUM_PERMS_REFRESH_INTERVAL_SECS
+        );
+        assert_eq!(
+            effective_perms_interval_secs(50_000),
+            MEDIUM_PERMS_REFRESH_INTERVAL_SECS
+        );
         assert_eq!(effective_perms_interval_secs(834_692), PERMS_REFRESH_INTERVAL_SECS);
 
         let key = "test-backoff-list-id";
@@ -1937,7 +1936,11 @@ mod tests {
         crate::append_refusal(&refusal_journal, "upload", "secret.docx", "read_only", "locked");
 
         let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode(parent.path()), 0o755, "parent dir above data_dir must not be modified");
+        assert_eq!(
+            mode(parent.path()),
+            0o755,
+            "parent dir above data_dir must not be modified"
+        );
         assert_eq!(mode(&dir) & 0o077, 0);
         assert_eq!(mode(&dir.join(FILE)) & 0o077, 0);
         assert_eq!(mode(&dir.join(crate::ACCOUNT_FILE)) & 0o077, 0);

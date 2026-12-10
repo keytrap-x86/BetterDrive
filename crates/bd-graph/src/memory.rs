@@ -439,7 +439,11 @@ impl MemoryDrive {
         })
     }
 
-    fn list_children_local(&self, parent_id: &str, next_link: Option<&str>) -> Result<(Vec<RemoteItem>, Option<String>)> {
+    fn list_children_local(
+        &self,
+        parent_id: &str,
+        next_link: Option<&str>,
+    ) -> Result<(Vec<RemoteItem>, Option<String>)> {
         if self.revoked {
             return Err(GraphError::AccessDenied("share revoked".into()));
         }
@@ -543,10 +547,7 @@ impl DeltaSource for MemoryDrive {
         remote_item_id: &str,
         link: Option<&str>,
     ) -> Result<DeltaPage> {
-        let drive = self
-            .remote_drives
-            .get(remote_drive_id)
-            .ok_or(GraphError::NotFound)?;
+        let drive = self.remote_drives.get(remote_drive_id).ok_or(GraphError::NotFound)?;
         drive.item_delta_local(remote_item_id, link)
     }
 
@@ -556,10 +557,7 @@ impl DeltaSource for MemoryDrive {
         remote_item_id: &str,
         next_link: Option<&str>,
     ) -> Result<(Vec<RemoteItem>, Option<String>)> {
-        let drive = self
-            .remote_drives
-            .get(remote_drive_id)
-            .ok_or(GraphError::NotFound)?;
+        let drive = self.remote_drives.get(remote_drive_id).ok_or(GraphError::NotFound)?;
         drive.list_children_local(remote_item_id, next_link)
     }
 
@@ -570,12 +568,7 @@ impl DeltaSource for MemoryDrive {
 
 #[async_trait]
 impl RemoteDrive for MemoryDrive {
-    async fn download(
-        &mut self,
-        id: &str,
-        dest: &Path,
-        expected: &DownloadExpectation,
-    ) -> Result<DownloadReceipt> {
+    async fn download(&mut self, id: &str, dest: &Path, expected: &DownloadExpectation) -> Result<DownloadReceipt> {
         if self.revoked {
             return Err(GraphError::AccessDenied("share revoked".into()));
         }

@@ -50,11 +50,7 @@ enum Transport {
 }
 
 impl AsyncRead for Transport {
-    fn poll_read(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
+    fn poll_read(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
         match self.get_mut() {
             Transport::Plain(s) => Pin::new(s).poll_read(cx, buf),
             Transport::Tls(s) => Pin::new(s.as_mut()).poll_read(cx, buf),
@@ -129,9 +125,7 @@ impl WsStream {
             .host_str()
             .ok_or_else(|| WsError::InvalidUrl("missing host".into()))?
             .to_owned();
-        let port = url
-            .port_or_known_default()
-            .unwrap_or(if use_tls { 443 } else { 80 });
+        let port = url.port_or_known_default().unwrap_or(if use_tls { 443 } else { 80 });
         let addr = format!("{host}:{port}");
 
         let tcp = tokio::time::timeout(connect_timeout, TcpStream::connect(&addr))
@@ -141,8 +135,7 @@ impl WsStream {
 
         let mut transport = if use_tls {
             let cfg = shared_tls_config()?;
-            let server_name = ServerName::try_from(host.clone())
-                .map_err(|e| WsError::InvalidUrl(e.to_string()))?;
+            let server_name = ServerName::try_from(host.clone()).map_err(|e| WsError::InvalidUrl(e.to_string()))?;
             let connector = TlsConnector::from(cfg);
             let tls = tokio::time::timeout(connect_timeout, connector.connect(server_name, tcp))
                 .await
@@ -271,8 +264,7 @@ impl WsStream {
                     let mut b = [0u8; 8];
                     self.read_exact(&mut b).await?;
                     let n = u64::from_be_bytes(b);
-                    usize::try_from(n)
-                        .map_err(|_| WsError::Protocol("frame length overflow".into()))?
+                    usize::try_from(n).map_err(|_| WsError::Protocol("frame length overflow".into()))?
                 }
                 _ => unreachable!(),
             };
@@ -387,9 +379,7 @@ fn validate_upgrade_response(headers: &str, ws_key: &str) -> Result<(), WsError>
     let mut accept_ok = false;
     for line in lines {
         if let Some((name, value)) = line.split_once(':') {
-            if name.trim().eq_ignore_ascii_case("sec-websocket-accept")
-                && value.trim() == expected
-            {
+            if name.trim().eq_ignore_ascii_case("sec-websocket-accept") && value.trim() == expected {
                 accept_ok = true;
             }
         }

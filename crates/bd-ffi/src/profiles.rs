@@ -11,6 +11,65 @@ use std::path::{Path, PathBuf};
 /// Sub-folder of the app's data folder that holds the further accounts.
 pub const ACCOUNTS_DIR: &str = "accounts";
 
+/// File Provider domain identifier of the first (primary) account.
+pub const PRIMARY_DOMAIN_ID: &str = "onedrive";
+
+/// Prefix of File Provider domain identifiers for additional accounts (`"onedrive-<N>"`).
+pub const DOMAIN_ID_PREFIX: &str = "onedrive-";
+
+/// Data folder for account `num` under `root`: `<root>` for account 1,
+/// `<root>/accounts/<num>` for any further account.
+pub fn dir_for_number(root: &Path, num: u32) -> PathBuf {
+    if num <= 1 {
+        root.to_path_buf()
+    } else {
+        root.join(ACCOUNTS_DIR).join(num.to_string())
+    }
+}
+
+/// Canonical File Provider domain identifier for account `num`:
+/// `"onedrive"` for account 1, `"onedrive-<num>"` for further accounts.
+pub fn domain_id_for_number(num: u32) -> String {
+    if num <= 1 {
+        PRIMARY_DOMAIN_ID.to_owned()
+    } else {
+        format!("{DOMAIN_ID_PREFIX}{num}")
+    }
+}
+
+/// Canonical File Provider domain identifier for an account's data folder.
+pub fn domain_id(data_dir: &Path) -> String {
+    domain_id_for_number(number(data_dir))
+}
+
+/// Account number encoded by a File Provider domain identifier:
+/// `"onedrive"` → `1`, `"onedrive-<N>"` (for `N > 1`) → `N`, anything else → `1`.
+pub fn number_from_domain_id(domain_id: &str) -> u32 {
+    if domain_id == PRIMARY_DOMAIN_ID {
+        return 1;
+    }
+    domain_id
+        .strip_prefix(DOMAIN_ID_PREFIX)
+        .and_then(|rest| rest.parse::<u32>().ok())
+        .filter(|&n| n > 1)
+        .unwrap_or(1)
+}
+
+/// Data folder for a File Provider domain identifier under `root`:
+/// `"onedrive"` → `<root>`, `"onedrive-<N>"` → `<root>/accounts/<N>`.
+pub fn dir_for_domain(root: &Path, domain_id: &str) -> PathBuf {
+    dir_for_number(root, number_from_domain_id(domain_id))
+}
+
+/// Default Finder display name for a File Provider domain identifier:
+/// `"onedrive"` → `"OneDrive"`, `"onedrive-<N>"` → `"OneDrive <N>"`.
+pub fn default_domain_display_name(domain_id: &str) -> String {
+    match number_from_domain_id(domain_id) {
+        1 => "OneDrive".to_owned(),
+        n => format!("OneDrive {n}"),
+    }
+}
+
 /// The app's data folder, from the data folder of any account.
 pub fn shared_dir(data_dir: &Path) -> PathBuf {
     match data_dir.parent() {
@@ -107,6 +166,37 @@ mod tests {
         assert_eq!(all(root).len(), 3);
     }
 
+    #[test]
+    fn domain_ids_and_profile_dirs_round_trip() {
+        let root = Path::new("/tmp/BetterDrive");
+        assert_eq!(dir_for_number(root, 0), root);
+        assert_eq!(dir_for_number(root, 1), root);
+        assert_eq!(dir_for_number(root, 2), root.join("accounts").join("2"));
+        assert_eq!(dir_for_number(root, 12), root.join("accounts").join("12"));
+
+        assert_eq!(domain_id(root), "onedrive");
+        assert_eq!(domain_id(&root.join("accounts").join("2")), "onedrive-2");
+        assert_eq!(domain_id(&root.join("accounts").join("7")), "onedrive-7");
+
+        assert_eq!(number_from_domain_id("onedrive"), 1);
+        assert_eq!(number_from_domain_id("onedrive-2"), 2);
+        assert_eq!(number_from_domain_id("onedrive-15"), 15);
+        assert_eq!(number_from_domain_id("onedrive-1"), 1);
+        assert_eq!(number_from_domain_id("onedrive-0"), 1);
+        assert_eq!(number_from_domain_id("onedrive-abc"), 1);
+        assert_eq!(number_from_domain_id("other"), 1);
+
+        assert_eq!(dir_for_domain(root, "onedrive"), root);
+        assert_eq!(dir_for_domain(root, "onedrive-2"), root.join("accounts").join("2"));
+        assert_eq!(dir_for_domain(root, "onedrive-1"), root);
+        assert_eq!(dir_for_domain(root, "unknown"), root);
+
+        assert_eq!(default_domain_display_name("onedrive"), "OneDrive");
+        assert_eq!(default_domain_display_name("onedrive-2"), "OneDrive 2");
+        assert_eq!(default_domain_display_name("onedrive-10"), "OneDrive 10");
+        assert_eq!(default_domain_display_name("other"), "OneDrive");
+    }
+
     #[cfg(unix)]
     #[test]
     fn added_profile_dirs_are_0700_without_touching_parent() {
@@ -121,7 +211,11 @@ mod tests {
         let accounts_dir = data_dir.join(ACCOUNTS_DIR);
 
         let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode(parent.path()), 0o755, "parent dir above data_dir must not be modified");
+        assert_eq!(
+            mode(parent.path()),
+            0o755,
+            "parent dir above data_dir must not be modified"
+        );
         assert_eq!(mode(&data_dir) & 0o077, 0);
         assert_eq!(mode(&accounts_dir) & 0o077, 0);
         assert_eq!(mode(&second) & 0o077, 0);

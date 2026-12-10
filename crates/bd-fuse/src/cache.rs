@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use bd_cloudfiles::{Entry, Source, CHUNK};
+use bd_adapter_core::{Entry, Source, CHUNK};
 
 /// Non-hydrating local sync/cache state of an item inside a BetterDrive mount.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -78,8 +78,9 @@ fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
 
 /// Stable across versions of the program: the cache outlives upgrades.
 fn fnv(text: &str) -> u64 {
-    text.bytes()
-        .fold(0xcbf2_9ce4_8422_2325, |h, b| (h ^ b as u64).wrapping_mul(0x0000_0100_0000_01b3))
+    text.bytes().fold(0xcbf2_9ce4_8422_2325, |h, b| {
+        (h ^ b as u64).wrapping_mul(0x0000_0100_0000_01b3)
+    })
 }
 
 fn key(id: &str) -> String {
@@ -262,9 +263,7 @@ impl Content {
 
     /// Downloads every piece that is not on disk yet, releasing `cell` during network reads.
     pub fn hydrate_locked(cell: &Mutex<Content>, source: &dyn Source) -> Result<(), i32> {
-        Self::fetch_pieces(cell, source, |c| {
-            (0..c.have.len()).filter(|&p| !c.have[p]).collect()
-        })
+        Self::fetch_pieces(cell, source, |c| (0..c.have.len()).filter(|&p| !c.have[p]).collect())
     }
 
     /// Reads `[offset, offset + len)` without holding `cell`'s mutex during network fetches.
@@ -489,7 +488,9 @@ impl Cache {
             if note.extension().is_none_or(|e| e != "dirty") {
                 continue;
             }
-            let Ok(text) = std::fs::read_to_string(&note) else { continue };
+            let Ok(text) = std::fs::read_to_string(&note) else {
+                continue;
+            };
             let mut lines = text.lines();
             let (Some(id), Some(base), Some(parent_id), Some(name)) =
                 (lines.next(), lines.next(), lines.next(), lines.next())
@@ -634,10 +635,7 @@ impl Cache {
         if idle {
             let Ok(mut live) = self.live.lock() else { return };
             let still_idle = live.get(id).is_some_and(|cur| {
-                Arc::ptr_eq(cur, &entry)
-                    && cur
-                        .try_lock()
-                        .is_ok_and(|c| c.opens == 0 && c.dirty.is_none())
+                Arc::ptr_eq(cur, &entry) && cur.try_lock().is_ok_and(|c| c.opens == 0 && c.dirty.is_none())
             });
             if still_idle {
                 live.remove(id);
@@ -720,7 +718,9 @@ impl Cache {
     /// to be sent. Returns files and bytes freed.
     pub fn free(&self) -> (u64, u64) {
         let mut freed = (0, 0);
-        let Ok(files) = std::fs::read_dir(&self.dir) else { return freed };
+        let Ok(files) = std::fs::read_dir(&self.dir) else {
+            return freed;
+        };
         let paths: Vec<PathBuf> = files.flatten().map(|f| f.path()).collect();
         // Hold `live` while checking and unlinking idle files so `Cache::get()`
         // cannot open a file concurrently with its removal.
@@ -1073,7 +1073,10 @@ mod tests {
         // Corrupted source bytes must fail hydration with EIO and clear cached pieces.
         let entry_bad = make_entry("BAD", &good_data, Some(expected_hash.clone()));
         let content_bad = cache.get(&entry_bad).unwrap();
-        assert_eq!(Content::hydrate_locked(&content_bad, &StaticSource(bad_data)), Err(libc::EIO));
+        assert_eq!(
+            Content::hydrate_locked(&content_bad, &StaticSource(bad_data)),
+            Err(libc::EIO)
+        );
         assert!(
             !content_bad.lock().unwrap().is_complete(),
             "corrupted file must not stay marked complete"
@@ -1134,10 +1137,7 @@ mod tests {
         assert_eq!(reads, vec![(0, CHUNK), (2 * CHUNK, CHUNK)]);
 
         // Verify all three chunks have the expected bytes.
-        assert_eq!(
-            Content::read_locked(&content, &source, 0, 16).unwrap(),
-            &data[..16]
-        );
+        assert_eq!(Content::read_locked(&content, &source, 0, 16).unwrap(), &data[..16]);
         assert_eq!(
             Content::read_locked(&content, &source, CHUNK, 16).unwrap(),
             &[0xAAu8; 16]
@@ -1206,7 +1206,10 @@ mod tests {
         assert_eq!(cache.dirty().len(), 1);
         let recovered = cache.get(&e).unwrap();
         assert_eq!(recovered.lock().unwrap().dirty.as_ref(), Some(&how));
-        assert_eq!(Content::read_locked(&recovered, &source, 0, 11).unwrap(), b"hello rust!");
+        assert_eq!(
+            Content::read_locked(&recovered, &source, 0, 11).unwrap(),
+            b"hello rust!"
+        );
 
         // Rebase updates version and dirty.base without clearing dirty state.
         {

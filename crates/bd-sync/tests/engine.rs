@@ -1076,6 +1076,249 @@ async fn big_flat_folder_preview_timing() {
     eprintln!("synchro (adoption) : {:.2} s", t.elapsed().as_secs_f64());
 }
 
+// ----- Preview / sync_once parity regression tests -----
+
+#[tokio::test]
+async fn preview_and_sync_agree_on_unsafe_remote_filenames() {
+    use bd_sync::Kind;
+    let mut h = Harness::new();
+    h.sync().await;
+
+    h.remote().put_file(ROOT, "../evil.txt", b"escape").unwrap();
+    h.remote().put_folder(ROOT, "a/b").unwrap();
+    h.remote().put_file(ROOT, "good.txt", b"safe").unwrap();
+
+    let local_before = h.local_tree();
+    let remote_before = h.engine.remote.snapshot();
+    h.remote().log.clear();
+
+    let plan = h.engine.preview().await.unwrap();
+    assert_eq!(h.local_tree(), local_before);
+    assert_eq!(h.engine.remote.snapshot(), remote_before);
+    assert!(h.remote().log.is_empty());
+    assert_eq!(plan.count(Kind::Download), 1, "{:?}", plan.samples);
+    assert_eq!(plan.samples[&Kind::Download], vec!["good.txt"]);
+    assert_eq!(plan.count(Kind::FolderLocal), 0, "{:?}", plan.samples);
+
+    let r = h.sync_once().await;
+    assert_eq!((r.downloaded, r.folders_created_local), (1, 0));
+    assert!(h.root.join("good.txt").exists());
+    assert!(!h.root.parent().unwrap().join("evil.txt").exists());
+}
+
+#[tokio::test]
+async fn preview_and_sync_agree_on_type_replacement_after_remote_delete() {
+    use bd_sync::Kind;
+    let mut h = Harness::new();
+    let file_id = h.remote().put_file(ROOT, "x", b"old file").unwrap();
+    let dir_id = h.remote().put_folder(ROOT, "d").unwrap();
+    h.sync().await;
+
+    // Delete both on the server, and replace each locally with the opposite type.
+    h.remote().remove(&file_id).unwrap();
+    h.remote().remove(&dir_id).unwrap();
+    std::fs::remove_file(h.root.join("x")).unwrap();
+    std::fs::create_dir(h.root.join("x")).unwrap();
+    std::fs::remove_dir(h.root.join("d")).unwrap();
+    h.write_local("d", b"new file");
+
+    let local_before = h.local_tree();
+    let remote_before = h.engine.remote.snapshot();
+    h.remote().log.clear();
+
+    let plan = h.engine.preview().await.unwrap();
+    assert_eq!(h.local_tree(), local_before);
+    assert_eq!(h.engine.remote.snapshot(), remote_before);
+    assert!(h.remote().log.is_empty());
+    assert_eq!(plan.count(Kind::FolderRemote), 1, "{:?}", plan.samples);
+    assert_eq!(plan.count(Kind::Upload), 1, "{:?}", plan.samples);
+    assert_eq!(plan.count(Kind::TrashLocal), 0, "{:?}", plan.samples);
+
+    let r = h.sync().await;
+    assert_eq!((r.folders_created_remote, r.uploaded, r.deleted_local), (1, 1, 0));
+    h.assert_same();
+}
+
+#[tokio::test]
+async fn preview_and_sync_agree_on_local_delete_with_remote_deleted_or_modified() {
+    use bd_sync::Kind;
+    let mut h = Harness::new();
+    let both_del = h.remote().put_file(ROOT, "both_deleted.txt", b"v1").unwrap();
+    let edited_rem = h.remote().put_file(ROOT, "edited_remote.txt", b"v1").unwrap();
+    h.sync().await;
+
+    // Observe remote changes first, then clear remote dirty flags so the
+    // dirty_local path is exercised directly.
+    h.remote().remove(&both_del).unwrap();
+    h.remote().write(&edited_rem, b"v2 remote").unwrap();
+    let drive = h.drive;
+    bd_sync::observe_remote(&mut h.engine.remote, &mut h.engine.store, drive, |_| {})
+        .await
+        .unwrap();
+    h.engine.store.remote_set_dirty(drive, &both_del, false).unwrap();
+    h.engine.store.remote_set_dirty(drive, &edited_rem, false).unwrap();
+
+    // Delete both locally.
+    std::fs::remove_file(h.root.join("both_deleted.txt")).unwrap();
+    std::fs::remove_file(h.root.join("edited_remote.txt")).unwrap();
+
+    let local_before = h.local_tree();
+    let remote_before = h.engine.remote.snapshot();
+    h.remote().log.clear();
+
+    let plan = h.engine.preview().await.unwrap();
+    assert_eq!(h.local_tree(), local_before);
+    assert_eq!(h.engine.remote.snapshot(), remote_before);
+    assert!(h.remote().log.is_empty());
+    assert_eq!(plan.count(Kind::DeleteRemote), 0, "{:?}", plan.samples);
+    assert_eq!(plan.count(Kind::Download), 1, "{:?}", plan.samples);
+
+    let r = h.sync().await;
+    assert_eq!((r.deleted_remote, r.downloaded), (0, 1));
+    h.assert_same();
+    let tree = h.local_tree();
+    assert!(!tree.contains_key("both_deleted.txt"));
+    assert_eq!(tree["edited_remote.txt"].as_deref(), Some(&b"v2 remote"[..]));
+}
+
+#[tokio::test]
+async fn preview_and_sync_agree_on_move_cycle_and_parked_node() {
+    use bd_sync::Kind;
+
+    // Part A: move cycle (remote moves B into A; local moves A into B).
+    let mut h = Harness::new();
+    let a = h.remote().put_folder(ROOT, "A").unwrap();
+    let b = h.remote().put_folder(ROOT, "B").unwrap();
+    h.sync().await;
+
+    h.remote().rename(&b, &a, "B").unwrap();
+    std::fs::rename(h.root.join("A"), h.root.join("B/A")).unwrap();
+
+    let plan = h.engine.preview().await.unwrap();
+    assert_eq!(plan.count(Kind::MoveRemote), 0, "{:?}", plan.samples);
+    assert!(plan.count(Kind::MoveLocal) >= 1, "{:?}", plan.samples);
+
+    let r = h.sync().await;
+    assert_eq!(r.moved_remote, 0);
+    assert!(r.moved_local >= 1);
+    h.assert_same();
+    assert!(h.root.join("A/B").is_dir());
+
+    // Part B: parked local node (temporary move-in-progress name).
+    let mut h = Harness::new();
+    let p_id = h.remote().put_file(ROOT, "p.txt", b"parked").unwrap();
+    h.sync().await;
+
+    let drive = h.drive;
+    let root_node = h.engine.store.local_root(drive).unwrap();
+    let s = h.engine.store.synced_by_remote(drive, &p_id).unwrap().unwrap();
+    let parked_name = "p.txt (move in progress 1)";
+    std::fs::rename(h.root.join("p.txt"), h.root.join(parked_name)).unwrap();
+    h.engine
+        .store
+        .local_move(s.node_id, root_node, parked_name, true)
+        .unwrap();
+    h.engine.store.local_set_dirty(s.node_id, true).unwrap();
+
+    let plan = h.engine.preview().await.unwrap();
+    assert_eq!(plan.count(Kind::MoveRemote), 0, "{:?}", plan.samples);
+    assert_eq!(plan.count(Kind::MoveLocal), 1, "{:?}", plan.samples);
+
+    let r = h.sync().await;
+    assert_eq!((r.moved_remote, r.moved_local), (0, 1));
+    h.assert_same();
+    assert!(h.root.join("p.txt").exists());
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn preview_and_sync_agree_on_case_collision_twin_presence() {
+    use bd_model::names::NameProblem;
+    use bd_sync::Kind;
+
+    // Part A: real case collision (twin present in same folder).
+    let mut h = Harness::new();
+    h.remote().put_file(ROOT, "rapport.txt", b"lower").unwrap();
+    h.sync().await;
+    std::fs::write(h.root.join("Rapport.txt"), b"upper").unwrap();
+
+    let plan = h.engine.preview().await.unwrap();
+    assert_eq!(plan.blocked.get("Rapport.txt"), Some(&NameProblem::CaseCollision));
+    assert_eq!(plan.count(Kind::Upload), 0);
+
+    let r = h.sync_once().await;
+    assert_eq!((r.blocked, r.uploaded), (1, 0));
+    assert_eq!(h.engine.blocked().get("Rapport.txt"), Some(&NameProblem::CaseCollision));
+
+    // Part B: twin deleted locally, new file with different case created -> NOT a case collision.
+    let mut h = Harness::new();
+    h.remote().put_file(ROOT, "alpha.txt", b"old").unwrap();
+    h.sync().await;
+    std::fs::remove_file(h.root.join("alpha.txt")).unwrap();
+    h.write_local("Alpha.txt", b"brand new content");
+
+    let plan = h.engine.preview().await.unwrap();
+    assert!(plan.blocked.is_empty(), "unexpected blocked: {:?}", plan.blocked);
+
+    let r = h.sync().await;
+    assert_eq!(r.blocked, 0);
+    assert_eq!((r.deleted_remote, r.uploaded), (1, 1));
+    h.assert_same();
+
+    // Part C: twin moved to another folder, new file with different case created -> NOT a case collision.
+    let mut h = Harness::new();
+    h.remote().put_folder(ROOT, "Sub").unwrap();
+    h.remote().put_file(ROOT, "beta.txt", b"moved").unwrap();
+    h.sync().await;
+    std::fs::rename(h.root.join("beta.txt"), h.root.join("Sub/beta.txt")).unwrap();
+    h.write_local("Beta.txt", b"fresh in root");
+
+    let plan = h.engine.preview().await.unwrap();
+    assert!(plan.blocked.is_empty(), "unexpected blocked: {:?}", plan.blocked);
+
+    let r = h.sync().await;
+    assert_eq!(r.blocked, 0);
+    assert_eq!((r.moved_remote, r.uploaded), (1, 1));
+    h.assert_same();
+}
+
+#[tokio::test]
+async fn preview_and_sync_agree_on_touched_files_and_identical_concurrent_edits() {
+    use bd_sync::Kind;
+    let mut h = Harness::new();
+    h.remote().put_file(ROOT, "touched.txt", b"same").unwrap();
+    let both_same = h.remote().put_file(ROOT, "both_same.txt", b"base").unwrap();
+    let touched_del = h.remote().put_file(ROOT, "touched_deleted.txt", b"gone").unwrap();
+    h.sync().await;
+
+    // Touch without changing content.
+    h.write_local("touched.txt", b"same");
+    // Identical concurrent edit on both sides.
+    h.remote().write(&both_same, b"identical new content").unwrap();
+    h.write_local("both_same.txt", b"identical new content");
+    // Deleted remotely, touched locally with unchanged content.
+    h.remote().remove(&touched_del).unwrap();
+    h.write_local("touched_deleted.txt", b"gone");
+
+    let local_before = h.local_tree();
+    let remote_before = h.engine.remote.snapshot();
+    h.remote().log.clear();
+
+    let plan = h.engine.preview().await.unwrap();
+    assert_eq!(h.local_tree(), local_before);
+    assert_eq!(h.engine.remote.snapshot(), remote_before);
+    assert!(h.remote().log.is_empty());
+    assert_eq!(plan.count(Kind::Upload), 0, "{:?}", plan.samples);
+    assert_eq!(plan.count(Kind::Conflict), 0, "{:?}", plan.samples);
+    assert_eq!(plan.count(Kind::Download), 0, "{:?}", plan.samples);
+    assert_eq!(plan.count(Kind::TrashLocal), 1, "{:?}", plan.samples);
+    assert_eq!(plan.samples[&Kind::TrashLocal], vec!["touched_deleted.txt"]);
+
+    let r = h.sync().await;
+    assert_eq!((r.uploaded, r.conflicts, r.downloaded, r.deleted_local), (0, 0, 0, 1));
+    h.assert_same();
+}
+
 // ----- Accounts where Microsoft Graph omits quickXorHash (SharePoint / OneDrive for Business) -----
 
 #[tokio::test]
@@ -1114,7 +1357,11 @@ async fn hashless_remote_deletion_trashes_local_file_without_resurrection() {
 
     assert_eq!(r.deleted_local, 1);
     assert_eq!(r.uploaded, 0);
-    assert!(h.remote().log.is_empty(), "unexpected remote writes: {:?}", h.remote().log);
+    assert!(
+        h.remote().log.is_empty(),
+        "unexpected remote writes: {:?}",
+        h.remote().log
+    );
     h.assert_same();
     assert!(
         h.trash_contents().contains(b"v1".as_slice()),
@@ -1133,7 +1380,11 @@ async fn hashless_remote_edit_updates_in_place_without_conflict_copies() {
     let r = h.sync().await;
 
     assert_eq!((r.downloaded, r.uploaded, r.conflicts), (1, 0, 0));
-    assert!(h.remote().log.is_empty(), "unexpected remote writes: {:?}", h.remote().log);
+    assert!(
+        h.remote().log.is_empty(),
+        "unexpected remote writes: {:?}",
+        h.remote().log
+    );
     h.assert_same();
     let tree = h.local_tree();
     assert_eq!(tree.len(), 1, "no conflict copy should be created: {:?}", keys(&tree));
@@ -1209,7 +1460,13 @@ async fn hashless_legacy_null_baseline_recovers_and_backfills_without_false_edit
     }
 
     // 1. Untouched file forced through reconciliation backfills synced.hash and local_nodes.hash.
-    let keep_node = h.engine.store.synced_by_remote(h.drive, &keep).unwrap().unwrap().node_id;
+    let keep_node = h
+        .engine
+        .store
+        .synced_by_remote(h.drive, &keep)
+        .unwrap()
+        .unwrap()
+        .node_id;
     h.engine.store.local_set_dirty(keep_node, true).unwrap();
     // 2. Remote delete of untouched legacy file trashes locally instead of resurrecting.
     h.remote().remove(&del).unwrap();
@@ -1276,7 +1533,11 @@ async fn fault_injection_push_new_rolls_back_deleted_parent_unlink() {
         "synced_forget must have rolled back"
     );
     assert!(
-        h.engine.store.remote_get(h.drive, &docs_sync.remote_id).unwrap().is_some(),
+        h.engine
+            .store
+            .remote_get(h.drive, &docs_sync.remote_id)
+            .unwrap()
+            .is_some(),
         "remote_forget must have rolled back"
     );
 
@@ -1330,7 +1591,11 @@ async fn fault_injection_push_move_rolls_back_deleted_parent_unlink() {
         "synced_forget must have rolled back"
     );
     assert!(
-        h.engine.store.remote_get(h.drive, &dest_sync.remote_id).unwrap().is_some(),
+        h.engine
+            .store
+            .remote_get(h.drive, &dest_sync.remote_id)
+            .unwrap()
+            .is_some(),
         "remote_forget must have rolled back"
     );
 
@@ -1449,11 +1714,7 @@ async fn fault_injection_materialize_rolls_back_local_insert_and_link() {
         "local_insert must have rolled back"
     );
     assert!(
-        h.engine
-            .store
-            .synced_by_remote(h.drive, &remote_dir)
-            .unwrap()
-            .is_none(),
+        h.engine.store.synced_by_remote(h.drive, &remote_dir).unwrap().is_none(),
         "synced_put must have rolled back"
     );
     assert!(
@@ -1518,7 +1779,11 @@ async fn pre_stranded_folder_recovers_automatically_on_next_sync() {
         "Stranded child should be re-synced"
     );
     assert_eq!(
-        h.engine.remote.snapshot().get("Stranded/child.txt").and_then(|v| v.as_deref()),
+        h.engine
+            .remote
+            .snapshot()
+            .get("Stranded/child.txt")
+            .and_then(|v| v.as_deref()),
         Some(b"must not be stranded".as_slice())
     );
 }
@@ -1567,12 +1832,7 @@ impl bd_graph::RemoteDrive for FaultyUploadDrive {
         Ok(item)
     }
 
-    async fn upload_replace(
-        &mut self,
-        id: &str,
-        if_match: &str,
-        src: &Path,
-    ) -> bd_graph::Result<bd_model::RemoteItem> {
+    async fn upload_replace(&mut self, id: &str, if_match: &str, src: &Path) -> bd_graph::Result<bd_model::RemoteItem> {
         if self.fail_upload_changed {
             return Err(bd_graph::GraphError::LocalFileChanged);
         }
@@ -1713,7 +1973,12 @@ async fn local_file_changed_during_upload_defers_and_uploads_next_pass() {
     assert_eq!(r2.uploaded, 1);
     assert_eq!(r2.deferred, 0);
     assert_eq!(
-        engine.remote.inner.snapshot().get("draft.txt").and_then(|v| v.as_deref()),
+        engine
+            .remote
+            .inner
+            .snapshot()
+            .get("draft.txt")
+            .and_then(|v| v.as_deref()),
         Some(&b"settled content"[..])
     );
 }
@@ -1779,12 +2044,7 @@ impl bd_graph::RemoteDrive for FaultyDrive {
         self.inner.upload_new(parent_id, name, src).await
     }
 
-    async fn upload_replace(
-        &mut self,
-        id: &str,
-        if_match: &str,
-        src: &Path,
-    ) -> bd_graph::Result<bd_model::RemoteItem> {
+    async fn upload_replace(&mut self, id: &str, if_match: &str, src: &Path) -> bd_graph::Result<bd_model::RemoteItem> {
         self.inner.upload_replace(id, if_match, src).await
     }
 
@@ -1832,23 +2092,36 @@ fn faulty_engine() -> (tempfile::TempDir, PathBuf, i64, Engine<FaultyDrive>) {
 #[tokio::test]
 async fn corrupted_download_never_commits_file_or_stamps_remote_hash() {
     let (_tmp, root, drive, mut engine) = faulty_engine();
-    let id = engine.remote.inner.put_file(ROOT, "report.txt", b"v1 authentic").unwrap();
+    let id = engine
+        .remote
+        .inner
+        .put_file(ROOT, "report.txt", b"v1 authentic")
+        .unwrap();
 
     // 1. Materialize path: corrupted download fails without creating dest or synced row.
     engine.remote.fault = DownloadFault::IntegrityMismatch;
     let err = engine.sync_once().await.unwrap_err();
     assert!(
-        matches!(err, bd_sync::SyncError::Graph(bd_graph::GraphError::IntegrityMismatch(_))),
+        matches!(
+            err,
+            bd_sync::SyncError::Graph(bd_graph::GraphError::IntegrityMismatch(_))
+        ),
         "unexpected error: {err}"
     );
-    assert!(!root.join("report.txt").exists(), "corrupted file must not be placed on disk");
+    assert!(
+        !root.join("report.txt").exists(),
+        "corrupted file must not be placed on disk"
+    );
     assert!(
         engine.store.synced_by_remote(drive, &id).unwrap().is_none(),
         "corrupted download must not create a synced record"
     );
     let exp = engine.remote.last_expectation.clone().unwrap();
     assert_eq!(exp.size, Some(b"v1 authentic".len() as u64));
-    assert_eq!(exp.quick_xor_hash.as_deref(), Some(bd_hash::hash_bytes(b"v1 authentic").as_str()));
+    assert_eq!(
+        exp.quick_xor_hash.as_deref(),
+        Some(bd_hash::hash_bytes(b"v1 authentic").as_str())
+    );
     assert!(exp.if_match.is_some());
 
     // Recover and sync v1 cleanly.
@@ -1862,7 +2135,10 @@ async fn corrupted_download_never_commits_file_or_stamps_remote_hash() {
     engine.remote.fault = DownloadFault::IntegrityMismatch;
     let err = engine.sync_once().await.unwrap_err();
     assert!(
-        matches!(err, bd_sync::SyncError::Graph(bd_graph::GraphError::IntegrityMismatch(_))),
+        matches!(
+            err,
+            bd_sync::SyncError::Graph(bd_graph::GraphError::IntegrityMismatch(_))
+        ),
         "unexpected error: {err}"
     );
     assert_eq!(
