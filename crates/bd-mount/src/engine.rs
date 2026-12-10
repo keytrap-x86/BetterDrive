@@ -1,4 +1,6 @@
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -394,6 +396,8 @@ struct Drive {
     on_event: Arc<dyn Fn(Event) + Send + Sync>,
     /// The file whose content was last asked for: identifier, path, size, etag, target.
     downloading: DownloadCache,
+    /// In-flight on-demand folder fetches deduplicated by `folder_id`.
+    loading_folders: Arc<Mutex<HashMap<String, watch::Receiver<bool>>>>,
     /// The account's data folder, as the activity list names accounts.
     account: String,
 }
@@ -431,6 +435,103 @@ impl Drive {
 
     fn clear_downloading(&self) {
         self.downloading.clear();
+    }
+
+    /// Ensures a lazily-indexed folder's direct children have been fetched from Graph
+    /// and committed into SQLite before serving `children()` or `child()`.
+    ///
+    /// Concurrent opens of the same unloaded folder share a single Graph request without
+    /// holding `self.provider` across network I/O.
+    fn ensure_folder_loaded(&self, folder_id: &str) -> Result<(), String> {
+        if bd_store::is_provisional_id(folder_id) {
+            return Ok(());
+        }
+        {
+            let provider = self.locked()?;
+            if provider
+                .store()
+                .is_folder_loaded(self.drive_id, folder_id)
+                .unwrap_or(true)
+            {
+                return Ok(());
+            }
+            if let Ok(Some(row)) = provider.store().remote_get(self.drive_id, folder_id) {
+                if row.remote_drive_id.is_some() {
+                    return Ok(());
+                }
+            }
+        }
+
+        struct LoadGuard {
+            map: Arc<Mutex<HashMap<String, watch::Receiver<bool>>>>,
+            key: String,
+            tx: Option<watch::Sender<bool>>,
+        }
+        impl Drop for LoadGuard {
+            fn drop(&mut self) {
+                if let Ok(mut map) = self.map.lock() {
+                    map.remove(&self.key);
+                }
+                if let Some(tx) = self.tx.take() {
+                    let _ = tx.send(true);
+                }
+            }
+        }
+
+        loop {
+            let existing_rx = {
+                let mut map = self
+                    .loading_folders
+                    .lock()
+                    .map_err(|_| "engine unavailable".to_string())?;
+                if let Some(rx) = map.get(folder_id) {
+                    Some(rx.clone())
+                } else {
+                    let (tx, rx) = watch::channel(false);
+                    map.insert(folder_id.to_owned(), rx);
+                    let _guard = LoadGuard {
+                        map: self.loading_folders.clone(),
+                        key: folder_id.to_owned(),
+                        tx: Some(tx),
+                    };
+                    drop(map);
+                    match self.runtime.block_on(self.graph.list_all_children(folder_id)) {
+                        Ok(children) => {
+                            let mut provider = self.locked()?;
+                            provider
+                                .store_mut()
+                                .apply_folder_children(self.drive_id, folder_id, &children, true)
+                                .map_err(|e| e.to_string())?;
+                            return Ok(());
+                        }
+                        Err(bd_graph::GraphError::NotFound) => {
+                            if let Ok(provider) = self.locked() {
+                                let _ = provider.store().mark_folder_loaded(self.drive_id, folder_id);
+                            }
+                            return Ok(());
+                        }
+                        Err(e) => return Err(e.to_string()),
+                    }
+                }
+            };
+            if let Some(mut rx) = existing_rx {
+                self.runtime.block_on(async {
+                    while !*rx.borrow() {
+                        if rx.changed().await.is_err() {
+                            break;
+                        }
+                    }
+                });
+                let provider = self.locked()?;
+                if provider
+                    .store()
+                    .is_folder_loaded(self.drive_id, folder_id)
+                    .unwrap_or(true)
+                {
+                    return Ok(());
+                }
+            }
+        }
     }
 
     /// Path, size, eTag, and optional cross-drive target of a file being downloaded.
@@ -761,6 +862,7 @@ impl Source for Drive {
     }
 
     fn children(&self, folder_id: &str) -> Result<Vec<Entry>, String> {
+        self.ensure_folder_loaded(folder_id)?;
         let provider = self.locked()?;
         let scope = self.scope();
         let parent_in_scope = match scope {
@@ -807,6 +909,7 @@ impl Source for Drive {
     }
 
     fn child(&self, folder_id: &str, name: &str) -> Result<Option<Entry>, String> {
+        self.ensure_folder_loaded(folder_id)?;
         let provider = self.locked()?;
         let is_root = folder_id == self.root_id;
         let prefs = is_root.then(bd_ffi::prefs::current);
@@ -1427,6 +1530,7 @@ fn prepare(config: &Config, local_nudge: Arc<Notify>) -> Result<Prepared, String
         data_dir: config.data_dir.clone(),
         on_event: config.on_event.clone(),
         downloading: DownloadCache::default(),
+        loading_folders: Arc::new(Mutex::new(HashMap::new())),
         account: config.data_dir.to_string_lossy().into_owned(),
     });
     let wakeup: bd_adapter_core::Wakeup = Arc::new(move || local_nudge.notify_one());
@@ -1555,6 +1659,146 @@ async fn run_local_loop<P, F, Fut>(
     }
 }
 
+/// Parallel background filler for lazily-bootstrapped drives.
+///
+/// Opens its own SQLite WAL connection so Explorer/FUSE callbacks and incremental delta
+/// polling stay responsive while remaining `children_loaded = 0` folders are indexed
+/// across 6 concurrent HTTP/2 streams. Exits immediately when all folders are loaded.
+async fn run_background_fill_loop(
+    db_path: PathBuf,
+    data_dir: PathBuf,
+    folder_label: String,
+    graph: GraphClient,
+    auth: Arc<Authenticator>,
+    drive_id: i64,
+    mut stop_rx: watch::Receiver<bool>,
+) {
+    let mut store = match Store::open(&db_path) {
+        Ok(s) => s,
+        Err(e) => {
+            bd_activity::log_warn(
+                "sync",
+                &folder_label,
+                format!("Background folder fill skipped (database open failed): {e}"),
+            );
+            return;
+        }
+    };
+    let initial_unloaded = store.unloaded_folder_count(drive_id).unwrap_or(0);
+    if initial_unloaded == 0 {
+        return;
+    }
+
+    let stop_flag = Arc::new(AtomicBool::new(*stop_rx.borrow()));
+    let stop_flag_watch = stop_flag.clone();
+    let mut stop_rx_watch = stop_rx.clone();
+    let stop_watcher = tokio::spawn(async move {
+        while !*stop_rx_watch.borrow() {
+            if stop_rx_watch.changed().await.is_err() {
+                break;
+            }
+        }
+        stop_flag_watch.store(true, Ordering::Relaxed);
+    });
+
+    let account = data_dir.to_string_lossy().into_owned();
+    let mut expected_total = bd_ffi::library::fetch_remote_item_count(&data_dir, &auth)
+        .await
+        .unwrap_or(0);
+    let doing = bd_activity::begin(&account, bd_activity::Kind::Read, "", expected_total);
+    if let Ok(counts) = store.counts(drive_id) {
+        doing.at(counts.files.saturating_add(counts.folders));
+    }
+    bd_activity::log_info(
+        "sync",
+        &folder_label,
+        format!("Background indexing started ({initial_unloaded} folder(s) remaining)"),
+    );
+
+    const FILL_BATCH_SIZE: usize = 32;
+    const FILL_CONCURRENCY: usize = 6;
+    let mut batches_done = 0u64;
+    let mut backoff = Duration::from_secs(10);
+    let mut completed = false;
+
+    loop {
+        if *stop_rx.borrow() {
+            break;
+        }
+        if bd_ffi::prefs::sync(&data_dir).paused {
+            tokio::select! {
+                _ = stop_rx.changed() => {}
+                _ = tokio::time::sleep(Duration::from_secs(2)) => {}
+            }
+            continue;
+        }
+        match bd_sync::fill_unloaded_batch(
+            &graph,
+            &mut store,
+            drive_id,
+            FILL_BATCH_SIZE,
+            FILL_CONCURRENCY,
+            Some(&stop_flag),
+        )
+        .await
+        {
+            Ok(report) => {
+                backoff = Duration::from_secs(10);
+                batches_done = batches_done.saturating_add(1);
+                if expected_total == 0 && batches_done.is_multiple_of(25) {
+                    if let Some(total) = bd_ffi::library::fetch_remote_item_count(&data_dir, &auth).await {
+                        expected_total = total;
+                        doing.set_total(total);
+                    }
+                }
+                if let Ok(counts) = store.counts(drive_id) {
+                    doing.at(counts.files.saturating_add(counts.folders));
+                }
+                if report.remaining_unloaded_folders == 0 {
+                    completed = true;
+                    break;
+                }
+                // Brief yield so interactive on-demand Explorer opens keep priority.
+                tokio::select! {
+                    _ = stop_rx.changed() => {}
+                    _ = tokio::time::sleep(Duration::from_millis(40)) => {}
+                }
+            }
+            Err(bd_sync::SyncError::Cancelled) => break,
+            Err(e) => {
+                bd_activity::log_warn(
+                    "sync",
+                    &folder_label,
+                    format!(
+                        "Background indexing paused after error (retrying in {}s): {e}",
+                        backoff.as_secs()
+                    ),
+                );
+                tokio::select! {
+                    _ = stop_rx.changed() => {}
+                    _ = tokio::time::sleep(backoff) => {}
+                }
+                backoff = (backoff * 2).min(Duration::from_secs(60));
+            }
+        }
+    }
+
+    stop_watcher.abort();
+    if completed {
+        let total_items = store
+            .counts(drive_id)
+            .map(|c| c.files.saturating_add(c.folders))
+            .unwrap_or(0);
+        doing.done();
+        bd_activity::log_info(
+            "sync",
+            &folder_label,
+            format!("Background indexing complete ({total_items} items)"),
+        );
+    }
+    store.shrink_memory();
+}
+
 async fn serve(
     config: Config,
     ready: std::sync::mpsc::Sender<Result<Started, String>>,
@@ -1613,6 +1857,16 @@ async fn serve(
         )
         .await;
     });
+
+    let fill_task = tokio::spawn(run_background_fill_loop(
+        config.data_dir.join("state.db"),
+        config.data_dir.clone(),
+        folder_label.clone(),
+        delta.clone(),
+        auth.clone(),
+        drive_id,
+        stop_rx.clone(),
+    ));
 
     let remote_mounted = mounted.clone();
     let remote_data_dir = config.data_dir.clone();
@@ -1860,6 +2114,7 @@ async fn serve(
         handle.stop();
     }
     let _ = local_task.await;
+    let _ = fill_task.await;
     bd_activity::log_info("folder", &folder_label, "Folder engine stopped");
     drop(remote_mounted);
     drop(mounted);
@@ -1976,6 +2231,7 @@ mod tests {
             data_dir: dir.path().to_path_buf(),
             on_event: Arc::new(|_| {}),
             downloading: DownloadCache::default(),
+            loading_folders: Arc::new(Mutex::new(HashMap::new())),
             account: "test".into(),
         };
         (dir, rt, drive)
@@ -2027,6 +2283,7 @@ mod tests {
             data_dir: dir.to_owned(),
             on_event: Arc::new(|_| {}),
             downloading: DownloadCache::default(),
+            loading_folders: Arc::new(Mutex::new(HashMap::new())),
             account: "user@example.com".into(),
         };
         (drive, drive_id)
@@ -2491,6 +2748,7 @@ mod tests {
             data_dir: dir.path().to_path_buf(),
             on_event: Arc::new(|_| {}),
             downloading: DownloadCache::default(),
+            loading_folders: Arc::new(Mutex::new(HashMap::new())),
             account: "test".into(),
         };
         (drive, rt, dir)

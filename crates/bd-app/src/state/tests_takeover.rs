@@ -413,3 +413,18 @@ fn selective_sync_matching_is_account_scoped() {
     let other = found.selective_sync_exclusions_for(Some("bob@other.com"), Some(false));
     assert!(other.is_empty());
 }
+
+#[test]
+fn onedrive_refresh_gate_supports_two_phase_progressive_updates() {
+    let mut gate = OneDriveRefreshGate::default();
+    let token = gate.try_begin().expect("first probe starts");
+    assert!(gate.is_current(token), "Phase 1 sees active token");
+    assert!(gate.try_begin().is_none(), "still in flight until Phase 2 calls finish");
+    assert!(gate.finish(token), "Phase 2 completes the same token");
+    assert!(!gate.is_current(token), "completed token is no longer current");
+
+    let token2 = gate.try_begin().expect("second probe starts");
+    gate.supersede();
+    assert!(!gate.is_current(token2), "superseded Phase 1 must be ignored");
+    assert!(!gate.finish(token2), "superseded Phase 2 must be ignored");
+}
