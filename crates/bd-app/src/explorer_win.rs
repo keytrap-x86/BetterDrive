@@ -44,6 +44,9 @@ pub const VIEW_ONLINE_FLAG: &str = "--view-online";
 /// Passed to a helper copy of the app with the path of an item: open its
 /// version history on SharePoint / OneDrive.
 pub const VERSION_HISTORY_FLAG: &str = "--version-history";
+/// Passed to a detached helper copy of the app after launching an Office cloud URI:
+/// waits briefly so Office loads first, then hydrates the local placeholder on disk.
+pub const HYDRATE_FILE_FLAG: &str = "--hydrate-file";
 
 /// Files, then folders.
 const CLASSES: [&str; 2] = ["*", "Directory"];
@@ -749,10 +752,56 @@ fn seed_and_upload_new_office_file(data_dir: &Path, rel: &Path, item: &Path) -> 
 }
 
 fn hydrate_after_office_open(item: &Path) {
+    use std::os::windows::fs::MetadataExt as _;
+    use std::os::windows::process::CommandExt as _;
+    use std::process::{Command, Stdio};
+
+    const FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS: u32 = 0x0040_0000;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    const DETACHED_PROCESS: u32 = 0x0000_0008;
+
+    let Ok(meta) = std::fs::symlink_metadata(item) else {
+        return;
+    };
+    if !meta.is_file() || meta.file_attributes() & FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS == 0 {
+        return;
+    }
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let _ = Command::new(exe)
+        .args([HYDRATE_FILE_FLAG])
+        .arg(item)
+        .creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
+}
+
+/// Deferred hydration entry point (`--hydrate-file <path>`): waits briefly so desktop
+/// Office opens from SharePoint at full speed before downloading the local copy.
+pub fn hydrate_file_deferred(item: &Path) {
+    std::thread::sleep(std::time::Duration::from_secs(2));
     match bd_mount::hydrate_placeholder(item) {
-        Ok(true) => log_office_open(&format!("HYDRATED \"{}\"", item.display())),
+        Ok(true) => {
+            tracing::info!(
+                target: "bd::office",
+                path = %item.display(),
+                "hydrated Office placeholder after cloud open"
+            );
+            log_office_open(&format!("HYDRATED \"{}\"", item.display()));
+        }
         Ok(false) => {}
-        Err(e) => log_office_open(&format!("HYDRATE_ERR \"{}\" ({e})", item.display())),
+        Err(err) => {
+            tracing::warn!(
+                target: "bd::office",
+                path = %item.display(),
+                err = %err,
+                "failed to hydrate Office placeholder after cloud open"
+            );
+            log_office_open(&format!("HYDRATE_ERR \"{}\" ({err})", item.display()));
+        }
     }
 }
 
@@ -793,6 +842,12 @@ pub fn open_office_smart(item: &Path) {
         match decision {
             bd_ffi::office_integration::windows::OfficeOpenDecision::OpenCloudUri(uri) => match open_url_shell(&uri) {
                 Ok(()) => {
+                    tracing::info!(
+                        target: "bd::office",
+                        mode = "cloud",
+                        path = %item.display(),
+                        "opened Office document via SharePoint URI"
+                    );
                     log_office_open(&format!("CLOUD \"{}\" => \"{uri}\"", item.display()));
                     hydrate_after_office_open(item);
                     return;
@@ -802,6 +857,13 @@ pub fn open_office_smart(item: &Path) {
                 }
             },
             bd_ffi::office_integration::windows::OfficeOpenDecision::OpenLocal(reason) => {
+                tracing::info!(
+                    target: "bd::office",
+                    mode = "local",
+                    reason,
+                    path = %item.display(),
+                    "falling back to local Office open"
+                );
                 log_office_open(&format!("LOCAL({reason}) \"{}\"", item.display()));
             }
         }

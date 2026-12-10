@@ -22,6 +22,7 @@ fn resolve_process_role(demo: bool) -> &'static str {
             | "--office-takeover-off"
             | "--open-office-smart"
             | "--open-office"
+            | "--hydrate-file"
             | "--share"
             | "--copy-link"
             | "--manage-access"

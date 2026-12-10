@@ -189,6 +189,11 @@ pub fn run_helper() -> bool {
                 explorer_win::open_office_smart(&item);
             }
         }
+        explorer_win::HYDRATE_FILE_FLAG => {
+            if let Some(item) = target {
+                explorer_win::hydrate_file_deferred(&item);
+            }
+        }
         explorer_win::OPEN_OFFICE_FLAG
         | explorer_win::SHARE_FLAG
         | explorer_win::COPY_LINK_FLAG
