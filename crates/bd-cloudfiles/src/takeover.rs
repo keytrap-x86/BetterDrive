@@ -1206,23 +1206,11 @@ mod win {
     }
 
     /// Re-applies `PinState::Pinned` ("Always keep on this device") to paths snapshotted
-    /// before an in-place takeover, returning `(restored_count, skipped_count)`.
-    pub fn restore_pin_states(root: &Path, pinned_relative_paths: &[PathBuf]) -> (usize, usize) {
-        let mut restored = 0usize;
-        let mut skipped = 0usize;
-        for rel in pinned_relative_paths {
-            let full = root.join(rel);
-            if !full.exists() {
-                skipped += 1;
-                continue;
-            }
-            if set_pin_state(&full, PinState::Pinned).is_ok() {
-                restored += 1;
-            } else {
-                skipped += 1;
-            }
-        }
-        (restored, skipped)
+    /// before an in-place takeover, returning `(restored_count, remaining_relative_paths)`.
+    pub fn restore_pin_states(root: &Path, pinned_relative_paths: &[PathBuf]) -> (usize, Vec<PathBuf>) {
+        super::restore_pin_states_with(root, pinned_relative_paths, |full| {
+            full.exists() && set_pin_state(full, PinState::Pinned).is_ok()
+        })
     }
 
     /// Re-export for sandbox verification: checks whether `path` currently carries
@@ -1265,6 +1253,24 @@ pub use win::{
     is_placeholder, list_sync_roots, pin_state_of, prepare_in_place_takeover, prepare_in_place_takeover_with_progress,
     restore_pin_states, scrub_remaining_placeholders, sync_root_at,
 };
+
+#[cfg(any(windows, test))]
+fn restore_pin_states_with<F>(root: &Path, pinned_relative_paths: &[PathBuf], mut apply_pin: F) -> (usize, Vec<PathBuf>)
+where
+    F: FnMut(&Path) -> bool,
+{
+    let mut restored = 0usize;
+    let mut remaining = Vec::new();
+    for rel in pinned_relative_paths {
+        let full = root.join(rel);
+        if apply_pin(&full) {
+            restored += 1;
+        } else {
+            remaining.push(rel.clone());
+        }
+    }
+    (restored, remaining)
+}
 
 #[cfg(test)]
 mod tests {
@@ -1652,6 +1658,32 @@ mod tests {
         assert_eq!(audit.partial_files, 1);
         assert_eq!(audit.partial_modified_files, vec![PathBuf::from("draft.docx")]);
         // Because `walk_and_plan` is strictly read-only, no applier runs when `has_hard_blockers()` is true.
+    }
+
+    #[test]
+    fn restore_pin_states_returns_restored_count_and_remaining_paths() {
+        let root = Path::new("/od");
+        let queued = vec![
+            PathBuf::from("Docs/present.docx"),
+            PathBuf::from("Archive/unpopulated.pdf"),
+            PathBuf::from("Docs/locked.xlsx"),
+            PathBuf::from("Notes.txt"),
+        ];
+        let mut applied = Vec::new();
+        let (restored, remaining) = restore_pin_states_with(root, &queued, |full| {
+            applied.push(full.to_path_buf());
+            full == root.join("Docs/present.docx") || full == root.join("Notes.txt")
+        });
+
+        assert_eq!(restored, 2);
+        assert_eq!(
+            remaining,
+            vec![
+                PathBuf::from("Archive/unpopulated.pdf"),
+                PathBuf::from("Docs/locked.xlsx")
+            ]
+        );
+        assert_eq!(applied.len(), 4);
     }
 
     #[test]

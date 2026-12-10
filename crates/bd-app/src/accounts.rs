@@ -1926,7 +1926,7 @@ impl Accounts {
                             let onedrive = onedrive.map(|b| *b);
                             let total_migrated = targets.len();
                             let total_kept_bytes: u64 = summaries.iter().map(|s| s.hydrated_kept_bytes).sum();
-                            let total_pins: usize = summaries.iter().map(|s| s.pins_restored).sum();
+                            let total_pins: usize = summaries.iter().map(|s| s.pins_queued).sum();
                             let notice_msg = if !summaries.is_empty() {
                                 t!(
                                     "wizard.batch_takeover_done",

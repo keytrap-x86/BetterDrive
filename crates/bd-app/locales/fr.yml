@@ -44,7 +44,7 @@ status:
   folders_migrated_copied: "Dossiers migrés vers BetterDrive : %{folders} (%{copied} fichiers locaux copiés)."
   restoring_folders: "Rétablissement des dossiers du profil…"
   folders_restored: "Dossiers rétablis dans leur emplacement précédent : %{folders}."
-  takeover_done: "« %{folder} » repris sur place (%{size} conservés localement, %{pins} épinglés)."
+  takeover_done: "« %{folder} » repris sur place (%{size} conservés localement, %{pins} élément(s) épinglé(s) en attente de restauration)."
   unsynced_copied: "%{count} fichier(s) local(aux) non synchronisé(s) copié(s) depuis OneDrive vers BetterDrive."
   unsynced_copied_conflicts: "%{count} fichier(s) local(aux) non synchronisé(s) copié(s) depuis OneDrive vers BetterDrive (%{conflicts} enregistré(s) en copie de conflit)."
 error:
@@ -476,7 +476,7 @@ wizard:
   err_linux_system_service_active: "Le service système %{unit} est actif — arrêtez-le d’abord avec sudo systemctl disable --now %{unit}."
   tag_backup_safe: "Sauvegarde l’ancien dossier"
   batch_done: "%{count} espace(s) migré(s) vers BetterDrive."
-  batch_takeover_done: "%{count} espace(s) repris sur place (%{size} conservés localement, %{pins} épinglés)."
+  batch_takeover_done: "%{count} espace(s) repris sur place (%{size} conservés localement, %{pins} élément(s) épinglé(s) en attente de restauration)."
   batch_sign_in_required: "Connectez-vous à %{email} pour continuer la migration des espaces sélectionnés."
   batch_resolving: "Résolution des bibliothèques SharePoint sélectionnées…"
   batch_indexing: "Indexation des espaces sélectionnés avant l’arrêt de OneDrive…"

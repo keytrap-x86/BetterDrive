@@ -759,7 +759,7 @@ impl Host for WindowsHost {
             folder: adopted,
             hydrated_kept_files: report.pre_audit.hydrated_files,
             hydrated_kept_bytes: report.pre_audit.hydrated_bytes,
-            pins_restored: pins_queued,
+            pins_queued,
             stubs_replaced: report.removed_dehydrated_stubs,
             unsynced_copied: 0,
         })

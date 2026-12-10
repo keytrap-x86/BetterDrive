@@ -1862,6 +1862,11 @@ fn restore_on_uninstall_with(
         restored_anything = true;
     }
 
+    if crate::takeover_journal::has_active_takeover(shared_root) {
+        restored_anything = true;
+    }
+    crate::takeover_journal::clear_journal(shared_root);
+
     if migrated_path(shared_root).is_file() {
         match restore_folders(shared_root) {
             Ok(restored) => {
@@ -2581,6 +2586,22 @@ pub fn migrate_profile_folders(
 /// Restores Windows profile folders previously migrated by [`migrate_profile_folders`]
 /// back to their recorded previous paths.
 pub fn restore_profile_folders(data_dir: &Path) -> Result<Vec<String>, String> {
+    restore_profile_folders_with(
+        data_dir,
+        |src, dst| copy_unsynced_files(src, dst, None, None, 0),
+        set_known_folder_path,
+        notify_folder_changed,
+        notify_shell_refresh,
+    )
+}
+
+fn restore_profile_folders_with(
+    data_dir: &Path,
+    mut copy_unsynced: impl FnMut(&Path, &Path) -> (u64, Vec<(PathBuf, String)>),
+    mut set_path: impl FnMut(&GUID, &Path) -> Result<(), String>,
+    mut notify_changed: impl FnMut(&Path, &Path),
+    mut notify_refresh: impl FnMut(),
+) -> Result<Vec<String>, String> {
     let records = load_migrated(data_dir);
     if records.is_empty() {
         return Ok(Vec::new());
@@ -2600,9 +2621,27 @@ pub fn restore_profile_folders(data_dir: &Path) -> Result<Vec<String>, String> {
                 continue;
             }
         }
-        match set_known_folder_path(&kf.guid, &rec.previous) {
+        if rec.current.is_dir() && !same_path(&rec.current, &rec.previous) {
+            let (_copied, failed) = copy_unsynced(&rec.current, &rec.previous);
+            if !failed.is_empty() {
+                let count = failed.len();
+                eprintln!(
+                    "BetterDrive restore: skipping Known Folder restoration for {} because {} file(s) failed to copy",
+                    rec.id, count
+                );
+                let reason = if count == 1 {
+                    rust_i18n::t!("error.migration_copy_failed_one").into_owned()
+                } else {
+                    rust_i18n::t!("error.migration_copy_failed_many", count = count).into_owned()
+                };
+                last_err = Some(reason);
+                remaining.push(rec);
+                continue;
+            }
+        }
+        match set_path(&kf.guid, &rec.previous) {
             Ok(()) => {
-                notify_folder_changed(&rec.current, &rec.previous);
+                notify_changed(&rec.current, &rec.previous);
                 restored.push(rec.id);
             }
             Err(e) => {
@@ -2614,7 +2653,7 @@ pub fn restore_profile_folders(data_dir: &Path) -> Result<Vec<String>, String> {
 
     save_migrated(data_dir, &remaining)?;
     if !restored.is_empty() {
-        notify_shell_refresh();
+        notify_refresh();
     }
     if restored.is_empty() {
         if let Some(err) = last_err {
@@ -3355,5 +3394,127 @@ unselectedFolder =
             scan_onedrive_settings_dir(&dir.path().join("does-not-exist"), &accounts);
         assert_eq!(empty_limits, BandwidthLimits::default());
         assert!(empty_exclusions.is_empty());
+    }
+
+    #[test]
+    fn restore_profile_folders_copies_unsynced_files_and_handles_missing_current() {
+        let root = TestDir::new("restore-copy-preserve");
+        let prev_docs = root.path().join("prev-docs");
+        let cur_docs = root.path().join("cur-docs");
+        let prev_desk = root.path().join("prev-desk");
+        let missing_cur_desk = root.path().join("missing-cur-desk");
+        std::fs::create_dir_all(&prev_docs).unwrap();
+        std::fs::create_dir_all(&cur_docs).unwrap();
+
+        // A local-only file created while redirected to BetterDrive.
+        std::fs::write(cur_docs.join("draft.txt"), b"important local edit").unwrap();
+
+        save_migrated(
+            root.path(),
+            &[
+                MigratedRecord {
+                    id: "Documents".into(),
+                    previous: prev_docs.clone(),
+                    current: cur_docs.clone(),
+                },
+                MigratedRecord {
+                    id: "Desktop".into(),
+                    previous: prev_desk.clone(),
+                    current: missing_cur_desk.clone(),
+                },
+            ],
+        )
+        .unwrap();
+
+        let mut redirected = Vec::new();
+        let mut refreshed = false;
+        let restored = restore_profile_folders_with(
+            root.path(),
+            |src, dst| copy_unsynced_files(src, dst, None, None, 0),
+            |_guid, path| {
+                redirected.push(path.to_path_buf());
+                Ok(())
+            },
+            |_, _| {},
+            || refreshed = true,
+        )
+        .unwrap();
+
+        assert_eq!(restored, vec!["Documents", "Desktop"]);
+        assert_eq!(redirected, vec![prev_docs.clone(), prev_desk.clone()]);
+        assert!(refreshed);
+        assert_eq!(
+            std::fs::read(prev_docs.join("draft.txt")).unwrap(),
+            b"important local edit"
+        );
+        assert!(prev_desk.is_dir());
+        assert!(load_migrated(root.path()).is_empty());
+    }
+
+    #[test]
+    fn restore_profile_folders_defers_redirection_when_copy_fails() {
+        let root = TestDir::new("restore-copy-fail");
+        let prev_docs = root.path().join("prev-docs");
+        let cur_docs = root.path().join("cur-docs");
+        std::fs::create_dir_all(&prev_docs).unwrap();
+        std::fs::create_dir_all(&cur_docs).unwrap();
+
+        let rec = MigratedRecord {
+            id: "Documents".into(),
+            previous: prev_docs.clone(),
+            current: cur_docs.clone(),
+        };
+        save_migrated(root.path(), std::slice::from_ref(&rec)).unwrap();
+
+        let mut set_called = false;
+        let mut refreshed = false;
+        let err = restore_profile_folders_with(
+            root.path(),
+            |_, _| (0, vec![(cur_docs.join("locked.docx"), "sharing violation".into())]),
+            |_, _| {
+                set_called = true;
+                Ok(())
+            },
+            |_, _| {},
+            || refreshed = true,
+        )
+        .unwrap_err();
+
+        assert!(!err.is_empty());
+        assert!(!set_called, "must not redirect Known Folder when copy fails");
+        assert!(!refreshed);
+        assert_eq!(load_migrated(root.path()), vec![rec]);
+    }
+
+    #[test]
+    fn restore_on_uninstall_clears_takeover_journal_even_without_account_records() {
+        let root = TestDir::new("uninstall-journal-only");
+        crate::takeover_journal::upsert_root(
+            root.path(),
+            crate::takeover_journal::TakenOverRoot {
+                account_data_dir: root.path().to_path_buf(),
+                folder: root.path().join("OneDrive"),
+                backup: None,
+                kind: Some("personal".into()),
+                phase: "mounted".into(),
+            },
+        )
+        .unwrap();
+        assert!(crate::takeover_journal::has_active_takeover(root.path()));
+
+        let mut refreshed = false;
+        let changed = restore_on_uninstall_with(
+            root.path(),
+            |_| Ok(()),
+            |_, _| {},
+            |_| Ok(Vec::new()),
+            |_| Ok(()),
+            || refreshed = true,
+        );
+
+        assert!(changed);
+        assert!(refreshed);
+        assert!(!crate::takeover_journal::has_active_takeover(root.path()));
+        assert!(!crate::takeover_journal::journal_path(root.path()).exists());
     }
 }

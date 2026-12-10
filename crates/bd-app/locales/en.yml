@@ -44,7 +44,7 @@ status:
   folders_migrated_copied: "Migrated to BetterDrive: %{folders} (%{copied} local files copied)."
   restoring_folders: "Restoring profile folders…"
   folders_restored: "Restored to their previous location: %{folders}."
-  takeover_done: "Took over “%{folder}” in place (%{size} kept locally, %{pins} pinned)."
+  takeover_done: "Took over “%{folder}” in place (%{size} kept locally, %{pins} pin(s) queued to restore)."
   unsynced_copied: "Copied %{count} unsynced local file(s) from OneDrive into BetterDrive."
   unsynced_copied_conflicts: "Copied %{count} unsynced local file(s) from OneDrive into BetterDrive (%{conflicts} saved as conflict copy)."
 error:
@@ -476,7 +476,7 @@ wizard:
   err_linux_system_service_active: "System-level %{unit} is running — stop it first with sudo systemctl disable --now %{unit}."
   tag_backup_safe: "Backs up old folder safely"
   batch_done: "Migrated %{count} drive(s) to BetterDrive."
-  batch_takeover_done: "Took over %{count} drive(s) in place (%{size} kept locally, %{pins} pinned)."
+  batch_takeover_done: "Took over %{count} drive(s) in place (%{size} kept locally, %{pins} pin(s) queued to restore)."
   batch_sign_in_required: "Sign in to %{email} to continue migrating all selected drives."
   batch_resolving: "Resolving selected SharePoint libraries…"
   batch_indexing: "Indexing selected drives before stopping OneDrive…"

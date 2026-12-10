@@ -413,7 +413,7 @@ pub(super) fn apply_setup_folder(
                 "status.takeover_done",
                 folder = drive.label,
                 size = human_size(summary.hydrated_kept_bytes),
-                pins = summary.pins_restored
+                pins = summary.pins_queued
             )
             .into_owned(),
         ))
