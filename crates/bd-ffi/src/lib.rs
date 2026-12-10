@@ -295,6 +295,8 @@ pub struct Bridge {
     /// Expected total items for the read in progress (from SharePoint `ItemCount`
     /// or previous drive count on full resync); 0 when unknown or incremental.
     reading_total: AtomicU64,
+    /// Cooperative cancellation flag for an in-flight `refresh()` (e.g. cancelling migration Phase 2).
+    refresh_cancel: AtomicBool,
     /// Optional Socket.IO push-notification watcher for near-instant remote wake-ups.
     push: Mutex<Option<bd_sync::push::PushHandle>>,
 }
@@ -437,7 +439,15 @@ enum Request {
     Refresh {
         /// Do nothing if a read (by this process or another) happened less than this many seconds ago.
         min_interval: Option<u64>,
+        /// Skip inline SharePoint REST permission sync (used during migration pre-indexing;
+        /// `bd-mount` runs permission sync asynchronously once mounted).
+        #[serde(default)]
+        skip_perms: bool,
     },
+    /// Cooperatively cancels any in-flight `refresh()` between delta pages, preserving
+    /// already-committed SQLite pages and `resume_link` for instant resume.
+    #[serde(rename = "cancel_refresh")]
+    CancelRefresh,
     /// Blocks until a push notification arrives or the adaptive safety/fallback poll timer elapses.
     #[serde(rename = "wait_push")]
     WaitPush {
@@ -665,6 +675,7 @@ impl Bridge {
             failed_token_fp: Mutex::new(None),
             reading: AtomicU64::new(0),
             reading_total: AtomicU64::new(0),
+            refresh_cancel: AtomicBool::new(false),
             push: Mutex::new(None),
         })
     }
@@ -794,7 +805,14 @@ impl Bridge {
             Request::Delete { id, base, recursive } => {
                 return self.write_with_control(write::Op::Delete { id, base, recursive }, cancel, on_progress)
             }
-            Request::Refresh { min_interval } => return self.refresh(min_interval),
+            Request::Refresh {
+                min_interval,
+                skip_perms,
+            } => return self.refresh(min_interval, skip_perms),
+            Request::CancelRefresh => {
+                self.refresh_cancel.store(true, Ordering::Relaxed);
+                return Ok(Value::Null);
+            }
             Request::Fetch { id, dest } => return self.fetch(&id, &dest, cancel, on_progress),
             Request::WaitPush {
                 connected_ms,
@@ -1198,6 +1216,7 @@ impl Bridge {
             | Request::StopPush
             | Request::LoginFinish
             | Request::LoginCancel
+            | Request::CancelRefresh
             | Request::ConsentScopeBegin { .. }
             | Request::ConsentScopeFinish
             | Request::Refusals
@@ -1486,7 +1505,8 @@ impl Bridge {
     /// Runs a delta refresh on a dedicated SQLite WAL connection so `self.inner`
     /// is never held across network I/O (concurrent Finder/Explorer queries stay responsive).
     /// Serialized across processes with `refresh.lock` to prevent concurrent delta stampedes.
-    fn refresh(&self, min_interval: Option<u64>) -> Reply {
+    fn refresh(&self, min_interval: Option<u64>, skip_perms: bool) -> Reply {
+        self.refresh_cancel.store(false, Ordering::Relaxed);
         prefs::invalidate();
         self.invalidate_account_cache();
         prefs::sync(&self.data_dir);
@@ -1588,10 +1608,11 @@ impl Bridge {
             }
             task
         });
-        let mut scan = self.runtime.block_on(bd_sync::observe_remote(
+        let mut scan = self.runtime.block_on(bd_sync::observe_remote_cancellable(
             &mut graph,
             scan_provider.store_mut(),
             drive,
+            Some(&self.refresh_cancel),
             |scan| {
                 if scan.resynced && expected_total == 0 && base_items > 0 {
                     expected_total = base_items;
@@ -1617,15 +1638,17 @@ impl Bridge {
             },
         ));
         if let Ok(primary_scan) = &mut scan {
-            if let Ok(mount_scan) = self.runtime.block_on(bd_sync::observe_mounts(
-                &mut graph,
-                scan_provider.store_mut(),
-                drive,
-                |_| {},
-            )) {
-                primary_scan.pages += mount_scan.pages;
-                primary_scan.upserted += mount_scan.upserted;
-                primary_scan.deleted += mount_scan.deleted;
+            if !self.refresh_cancel.load(Ordering::Relaxed) {
+                if let Ok(mount_scan) = self.runtime.block_on(bd_sync::observe_mounts(
+                    &mut graph,
+                    scan_provider.store_mut(),
+                    drive,
+                    |_| {},
+                )) {
+                    primary_scan.pages += mount_scan.pages;
+                    primary_scan.upserted += mount_scan.upserted;
+                    primary_scan.deleted += mount_scan.deleted;
+                }
             }
         }
         drop(doing);
@@ -1635,7 +1658,7 @@ impl Bridge {
         let mut perms_updated = 0usize;
         if let Ok(scan) = &scan {
             self.clear_needs_sign_in();
-            if library::load(&self.data_dir).is_some() {
+            if !skip_perms && library::load(&self.data_dir).is_some() {
                 if min_interval.is_none() {
                     self.auth.clear_scope_cooldowns();
                 }
@@ -1667,6 +1690,9 @@ impl Bridge {
         }
         scan_provider.store().shrink_memory();
         let scan = scan.map_err(|e| {
+            if matches!(e, bd_sync::SyncError::Cancelled) {
+                return Failure::new("cancelled", "cancelled");
+            }
             if let bd_sync::SyncError::Graph(bd_graph::GraphError::Auth(auth_err)) = &e {
                 if auth_err.is_permanent_rejection() {
                     self.mark_needs_sign_in();

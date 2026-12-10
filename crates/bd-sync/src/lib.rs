@@ -29,6 +29,8 @@ pub enum SyncError {
     Unreadable { path: String, why: String, count: usize },
     #[error("reconciliation does not converge after {0} passes")]
     NoConvergence(u32),
+    #[error("sync cancelled")]
+    Cancelled,
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -49,11 +51,26 @@ pub async fn observe_remote(
     source: &mut dyn DeltaSource,
     store: &mut Store,
     drive_id: i64,
+    on_page: impl FnMut(&RemoteScan),
+) -> Result<RemoteScan, SyncError> {
+    observe_remote_cancellable(source, store, drive_id, None, on_page).await
+}
+
+/// Like [`observe_remote`], checking `cancel` before each delta page fetch so an
+/// in-flight initial enumeration can abort cleanly without losing already-committed pages.
+pub async fn observe_remote_cancellable(
+    source: &mut dyn DeltaSource,
+    store: &mut Store,
+    drive_id: i64,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
     mut on_page: impl FnMut(&RemoteScan),
 ) -> Result<RemoteScan, SyncError> {
     let mut scan = RemoteScan::default();
     let mut link = store.next_delta_request(drive_id)?;
     loop {
+        if cancel.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed)) {
+            return Err(SyncError::Cancelled);
+        }
         let page = match source.delta_page(link.as_deref()).await {
             Ok(p) => p,
             Err(GraphError::DeltaTokenExpired) if !scan.resynced => {
@@ -452,5 +469,27 @@ mod tests {
         );
         let c = store.counts(d).unwrap();
         assert_eq!(c.files + c.folders, 500, "no duplicate after re-enumeration");
+    }
+
+    #[tokio::test]
+    async fn cancellable_enumeration_preserves_cursor_for_instant_resume() {
+        let (mut store, d) = setup();
+        let mut fake = FakeDrive::new(1_000).page_size(100);
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let res = observe_remote_cancellable(&mut fake, &mut store, d, Some(&cancel), |scan| {
+            if scan.pages >= 3 {
+                cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+        })
+        .await;
+        assert!(matches!(res, Err(SyncError::Cancelled)));
+        assert_eq!(fake.requests, 3, "should stop immediately after page 3");
+        assert_eq!(store.next_delta_request(d).unwrap().as_deref(), Some("fake:next:300"));
+
+        // Resuming picks up from page 4 with zero lost work.
+        let scan = observe_remote(&mut fake, &mut store, d, |_| {}).await.unwrap();
+        assert_eq!(scan.pages, 7);
+        let c = store.counts(d).unwrap();
+        assert_eq!(c.files + c.folders, 1_000);
     }
 }

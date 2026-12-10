@@ -978,6 +978,10 @@ mod pipeline_tests {
                 migrate_folders: false,
                 coordinated_batch_takeover: true,
                 take_sync_links: false,
+                skip_perms_on_refresh: false,
+                parallel_phase2: false,
+                progress: None,
+                cancel_flag: None,
             },
             vec![
                 MigrationTargetSpec {
@@ -1112,6 +1116,10 @@ mod pipeline_tests {
                 migrate_folders: false,
                 coordinated_batch_takeover: true,
                 take_sync_links: false,
+                skip_perms_on_refresh: false,
+                parallel_phase2: false,
+                progress: None,
+                cancel_flag: None,
             },
             vec![
                 MigrationTargetSpec {
@@ -1229,6 +1237,10 @@ mod pipeline_tests {
                     migrate_folders: true,
                     coordinated_batch_takeover: true,
                     take_sync_links: false,
+                    skip_perms_on_refresh: false,
+                    parallel_phase2: false,
+                    progress: None,
+                    cancel_flag: None,
                 },
                 vec![
                     MigrationTargetSpec {
@@ -1359,6 +1371,10 @@ mod pipeline_tests {
                 migrate_folders: false,
                 coordinated_batch_takeover: true,
                 take_sync_links: false,
+                skip_perms_on_refresh: false,
+                parallel_phase2: false,
+                progress: None,
+                cancel_flag: None,
             },
             vec![
                 MigrationTargetSpec {
@@ -1478,6 +1494,10 @@ mod pipeline_tests {
                 migrate_folders: false,
                 coordinated_batch_takeover: true,
                 take_sync_links: false,
+                skip_perms_on_refresh: false,
+                parallel_phase2: false,
+                progress: None,
+                cancel_flag: None,
             },
             vec![
                 MigrationTargetSpec {

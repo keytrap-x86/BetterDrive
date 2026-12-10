@@ -2,17 +2,19 @@
 //! (`AppState::finish_setup`) and multi-drive/SharePoint (`Accounts::finish_batch_migration`).
 
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use bd_ffi::prefs::Prefs;
 use rust_i18n::t;
 use serde_json::json;
 
+use crate::accounts::{MigrationDriveStage, MigrationOverallPhase, MigrationProgress};
 use crate::host::{
     DetectedDrive, DetectedDriveKind, Host, MigrationReport, OneDriveFound, ProfileFolder, TakeoverSummary,
 };
 
-use super::engine::{call, EngineClient};
+use super::engine::{call, call_detailed, EngineClient};
 use super::migration::should_stop_onedrive;
 use super::migration_match::{
     apply_selective_sync_exclusions, apply_setup_folder, drive_matches_account, HostTakeoverSnapshot,
@@ -52,6 +54,15 @@ pub(crate) struct MigrationRunConfig {
     pub coordinated_batch_takeover: bool,
     /// Whether to claim `odopen://` sync links on `primary_host` at the end of the run.
     pub take_sync_links: bool,
+    /// Whether to pass `skip_perms: true` to `refresh` during Phase 2 indexing
+    /// (avoids blocking batch migration on inline SharePoint REST permission checks).
+    pub skip_perms_on_refresh: bool,
+    /// Whether to run Phase 2 indexing in parallel across targets using `std::thread::scope`.
+    pub parallel_phase2: bool,
+    /// Optional shared live progress snapshot updated as each phase and drive advances.
+    pub progress: Option<Arc<Mutex<MigrationProgress>>>,
+    /// Optional cooperative cancel signal checked during Phases 1 & 2 (before OneDrive stops).
+    pub cancel_flag: Option<Arc<AtomicBool>>,
 }
 
 /// Per-target results captured after migration finishes so each `AppState` matches disk state.
@@ -82,6 +93,7 @@ pub(crate) enum MigrationRunOutcome {
         error: String,
         host_state: HostTakeoverSnapshot,
     },
+    Cancelled,
 }
 
 /// Applies imported OneDrive settings to `prefs` for a single target.
@@ -279,6 +291,140 @@ struct PreparedTarget {
     takeover_notice: Option<String>,
 }
 
+fn set_progress_phase(
+    progress: Option<&Arc<Mutex<MigrationProgress>>>,
+    phase: MigrationOverallPhase,
+    cancellable: bool,
+) {
+    if let Some(progress) = progress {
+        let mut guard = progress.lock().unwrap_or_else(|p| p.into_inner());
+        guard.phase = phase;
+        guard.cancellable = cancellable;
+    }
+}
+
+fn set_drive_stage(progress: Option<&Arc<Mutex<MigrationProgress>>>, idx: usize, stage: MigrationDriveStage) {
+    if let Some(progress) = progress {
+        let mut guard = progress.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(d) = guard.drives.get_mut(idx) {
+            d.stage = stage;
+        }
+    }
+}
+
+fn prepare_target(
+    idx: usize,
+    spec: MigrationTargetSpec,
+    found: Option<&OneDriveFound>,
+    skip_perms_on_refresh: bool,
+    progress: Option<&Arc<Mutex<MigrationProgress>>>,
+    cancel_flag: Option<&Arc<AtomicBool>>,
+) -> Result<PreparedTarget, (String, String)> {
+    if cancel_flag.is_some_and(|c| c.load(Ordering::Relaxed)) {
+        return Err(("cancelled".to_owned(), "cancelled".to_owned()));
+    }
+
+    let mut prefs = spec.initial_prefs.clone();
+    if spec.import_settings {
+        if let Some(found) = found {
+            apply_imported_settings_to_prefs(&mut prefs, found, spec.selected_drive.as_ref());
+            call_detailed(spec.bridge.as_ref(), "set_prefs", json!({ "prefs": prefs }))?;
+        }
+    }
+
+    if cancel_flag.is_some_and(|c| c.load(Ordering::Relaxed)) {
+        return Err(("cancelled".to_owned(), "cancelled".to_owned()));
+    }
+
+    let refresh_params = if skip_perms_on_refresh {
+        json!({ "skip_perms": true })
+    } else {
+        json!({})
+    };
+    let refresh_res = call_detailed(spec.bridge.as_ref(), "refresh", refresh_params);
+    if let Some(progress) = progress {
+        let mut guard = progress.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(d) = guard.drives.get_mut(idx) {
+            match &refresh_res {
+                Ok(_) => d.stage = MigrationDriveStage::Indexed,
+                Err((code, _)) if code == "cancelled" => {}
+                Err((_, msg)) => d.stage = MigrationDriveStage::Failed(msg.clone()),
+            }
+        }
+    }
+    let first_read = refresh_res?;
+
+    let mut synced_items = first_read["upserted"].as_u64().unwrap_or(0);
+    if synced_items == 0 {
+        if let Ok(stats) = call(spec.bridge.as_ref(), "drive_stats", json!({})) {
+            synced_items = stats["files"].as_u64().unwrap_or(0) + stats["folders"].as_u64().unwrap_or(0);
+        }
+    }
+
+    let loaded_account = call(spec.bridge.as_ref(), "account", json!({}))
+        .ok()
+        .and_then(|v| Account::from_json(&v));
+    let effective_email = loaded_account
+        .as_ref()
+        .map(|a| a.email.to_string())
+        .filter(|e| !e.is_empty())
+        .or_else(|| spec.account_email.clone());
+    let effective_personal = loaded_account.as_ref().map(|a| a.personal).or(spec.account_personal);
+    let is_sharepoint = spec.is_library
+        || spec
+            .selected_drive
+            .as_ref()
+            .is_some_and(|d| d.kind == Some(DetectedDriveKind::SharePointLibrary));
+
+    if cancel_flag.is_some_and(|c| c.load(Ordering::Relaxed)) {
+        return Err(("cancelled".to_owned(), "cancelled".to_owned()));
+    }
+
+    if spec.import_settings && !is_sharepoint {
+        #[cfg(target_os = "linux")]
+        if let (Some(sync_list_path), Some(raw_bridge)) = (
+            spec.selected_drive.as_ref().and_then(|d| d.sync_list.as_ref()),
+            spec.bridge.as_bridge(),
+        ) {
+            let account_label = effective_email.as_deref().unwrap_or("linux");
+            let hidden_ids =
+                crate::onedrive_linux::resolve_sync_list_from_file(raw_bridge, sync_list_path, account_label);
+            let mut changed = false;
+            for id in hidden_ids {
+                if !prefs.hidden_folders.contains(&id) {
+                    prefs.hidden_folders.push(id);
+                    changed = true;
+                }
+            }
+            if changed {
+                call_detailed(spec.bridge.as_ref(), "set_prefs", json!({ "prefs": prefs }))?;
+            }
+        }
+
+        if let Some(found) = found {
+            apply_selective_sync_exclusions(
+                spec.bridge.as_ref(),
+                &mut prefs,
+                found,
+                effective_email.as_deref(),
+                effective_personal,
+            );
+        }
+    }
+
+    Ok(PreparedTarget {
+        spec,
+        prefs,
+        loaded_account,
+        effective_email,
+        effective_personal,
+        is_sharepoint,
+        synced_items,
+        takeover_summary: None,
+        takeover_notice: None,
+    })
+}
+
 /// Runs the shared migration pipeline across one target (single-drive `finish_setup`)
 /// or multiple targets (batch / SharePoint `finish_batch_migration`).
 pub(crate) fn run_migration_pipeline(
@@ -294,82 +440,58 @@ pub(crate) fn run_migration_pipeline(
     // Phase 1 & 2: Import per-target settings, index each remote tree into SQLite while
     // OneDrive stays untouched, re-fetch account identity, and apply Linux sync_list +
     // selective sync exclusions before any folder registration or takeover.
-    let mut prepared = Vec::with_capacity(specs.len());
-    for spec in specs {
-        let mut prefs = spec.initial_prefs.clone();
-        if spec.import_settings {
-            if let Some(found) = config.found.as_ref() {
-                apply_imported_settings_to_prefs(&mut prefs, found, spec.selected_drive.as_ref());
-                call(spec.bridge.as_ref(), "set_prefs", json!({ "prefs": prefs }))?;
-            }
+    let phase2_results: Vec<Result<PreparedTarget, (String, String)>> = if config.parallel_phase2 && specs.len() > 1 {
+        let found_ref = config.found.as_ref();
+        let skip_perms = config.skip_perms_on_refresh;
+        let progress_ref = config.progress.as_ref();
+        let cancel_ref = config.cancel_flag.as_ref();
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = specs
+                .into_iter()
+                .enumerate()
+                .map(|(idx, spec)| {
+                    scope.spawn(move || prepare_target(idx, spec, found_ref, skip_perms, progress_ref, cancel_ref))
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| {
+                    h.join()
+                        .unwrap_or_else(|_| Err(("internal".to_owned(), "indexing thread panicked".to_owned())))
+                })
+                .collect()
+        })
+    } else {
+        specs
+            .into_iter()
+            .enumerate()
+            .map(|(idx, spec)| {
+                prepare_target(
+                    idx,
+                    spec,
+                    config.found.as_ref(),
+                    config.skip_perms_on_refresh,
+                    config.progress.as_ref(),
+                    config.cancel_flag.as_ref(),
+                )
+            })
+            .collect()
+    };
+
+    if config.cancel_flag.as_ref().is_some_and(|c| c.load(Ordering::Relaxed))
+        || phase2_results
+            .iter()
+            .any(|r| matches!(r, Err((code, _)) if code == "cancelled"))
+    {
+        return Ok(MigrationRunOutcome::Cancelled);
+    }
+
+    let mut prepared = Vec::with_capacity(phase2_results.len());
+    for res in phase2_results {
+        match res {
+            Ok(target) => prepared.push(target),
+            Err((_, msg)) => return Err(msg),
         }
-
-        let first_read = call(spec.bridge.as_ref(), "refresh", json!({}))?;
-        let mut synced_items = first_read["upserted"].as_u64().unwrap_or(0);
-        if synced_items == 0 {
-            if let Ok(stats) = call(spec.bridge.as_ref(), "drive_stats", json!({})) {
-                synced_items = stats["files"].as_u64().unwrap_or(0) + stats["folders"].as_u64().unwrap_or(0);
-            }
-        }
-
-        let loaded_account = call(spec.bridge.as_ref(), "account", json!({}))
-            .ok()
-            .and_then(|v| Account::from_json(&v));
-        let effective_email = loaded_account
-            .as_ref()
-            .map(|a| a.email.to_string())
-            .filter(|e| !e.is_empty())
-            .or_else(|| spec.account_email.clone());
-        let effective_personal = loaded_account.as_ref().map(|a| a.personal).or(spec.account_personal);
-        let is_sharepoint = spec.is_library
-            || spec
-                .selected_drive
-                .as_ref()
-                .is_some_and(|d| d.kind == Some(DetectedDriveKind::SharePointLibrary));
-
-        if spec.import_settings && !is_sharepoint {
-            #[cfg(target_os = "linux")]
-            if let (Some(sync_list_path), Some(raw_bridge)) = (
-                spec.selected_drive.as_ref().and_then(|d| d.sync_list.as_ref()),
-                spec.bridge.as_bridge(),
-            ) {
-                let account_label = effective_email.as_deref().unwrap_or("linux");
-                let hidden_ids =
-                    crate::onedrive_linux::resolve_sync_list_from_file(raw_bridge, sync_list_path, account_label);
-                let mut changed = false;
-                for id in hidden_ids {
-                    if !prefs.hidden_folders.contains(&id) {
-                        prefs.hidden_folders.push(id);
-                        changed = true;
-                    }
-                }
-                if changed {
-                    call(spec.bridge.as_ref(), "set_prefs", json!({ "prefs": prefs }))?;
-                }
-            }
-
-            if let Some(found) = config.found.as_ref() {
-                apply_selective_sync_exclusions(
-                    spec.bridge.as_ref(),
-                    &mut prefs,
-                    found,
-                    effective_email.as_deref(),
-                    effective_personal,
-                );
-            }
-        }
-
-        prepared.push(PreparedTarget {
-            spec,
-            prefs,
-            loaded_account,
-            effective_email,
-            effective_personal,
-            is_sharepoint,
-            synced_items,
-            takeover_summary: None,
-            takeover_notice: None,
-        });
     }
 
     // Phase 3 & 4: Mode-specific ordering.
@@ -382,30 +504,54 @@ pub(crate) fn run_migration_pipeline(
     if config.do_in_place {
         if config.coordinated_batch_takeover {
             // Batch in-place takeover: stop OneDrive ONCE in Phase 3 before taking over any root.
+            set_progress_phase(config.progress.as_ref(), MigrationOverallPhase::StoppingOneDrive, false);
             let mut stopped_onedrive = false;
             if config.allow_stop_onedrive {
                 config.primary_host.stop_onedrive()?;
                 stopped_onedrive = true;
             }
-            for target in &mut prepared {
-                if stopped_onedrive
-                    && target.spec.host.supports_in_place_takeover()
-                    && target
-                        .spec
-                        .takeover_drive
-                        .as_ref()
-                        .is_some_and(|d| d.can_take_over_in_place)
-                {
-                    let drive = target.spec.takeover_drive.as_ref().expect("checked above");
-                    let data_dir = target.spec.host.data_dir()?;
-                    let summary = target
-                        .spec
-                        .host
-                        .take_over_onedrive_folder_without_stopping(&drive.folder, &data_dir)?;
-                    target.takeover_summary = Some(summary);
-                } else if target.spec.enable_folder {
-                    target.spec.host.set_folder(true)?;
+            set_progress_phase(config.progress.as_ref(), MigrationOverallPhase::TakingOver, false);
+            for idx in 0..prepared.len() {
+                set_drive_stage(config.progress.as_ref(), idx, MigrationDriveStage::TakingOver);
+                let step_res: Result<(), String> = {
+                    let target = &mut prepared[idx];
+                    if stopped_onedrive
+                        && target.spec.host.supports_in_place_takeover()
+                        && target
+                            .spec
+                            .takeover_drive
+                            .as_ref()
+                            .is_some_and(|d| d.can_take_over_in_place)
+                    {
+                        let drive = target.spec.takeover_drive.as_ref().expect("checked above");
+                        match target.spec.host.data_dir().and_then(|data_dir| {
+                            target
+                                .spec
+                                .host
+                                .take_over_onedrive_folder_without_stopping(&drive.folder, &data_dir)
+                        }) {
+                            Ok(summary) => {
+                                target.takeover_summary = Some(summary);
+                                Ok(())
+                            }
+                            Err(e) => Err(e),
+                        }
+                    } else if target.spec.enable_folder {
+                        target.spec.host.set_folder(true)
+                    } else {
+                        Ok(())
+                    }
+                };
+                if let Err(e) = step_res {
+                    // Roll back any earlier roots taken over in this batch so BetterDrive
+                    // never stays mounted on root #1 while OneDrive is restored after root #2 fails.
+                    for prev in &prepared[..idx] {
+                        let _ = prev.spec.host.revert_takeover_root_only();
+                    }
+                    set_drive_stage(config.progress.as_ref(), idx, MigrationDriveStage::Failed(e.clone()));
+                    return Err(e);
                 }
+                set_drive_stage(config.progress.as_ref(), idx, MigrationDriveStage::Done);
             }
         } else {
             // Single-drive in-place takeover: preserve strict Graph identity verification
@@ -437,10 +583,16 @@ pub(crate) fn run_migration_pipeline(
     } else {
         // Side-by-side / parallel-domain mode:
         // 1. Mount targets first.
-        for target in &prepared {
+        set_progress_phase(config.progress.as_ref(), MigrationOverallPhase::TakingOver, false);
+        for (idx, target) in prepared.iter().enumerate() {
+            set_drive_stage(config.progress.as_ref(), idx, MigrationDriveStage::TakingOver);
             if target.spec.enable_folder {
-                target.spec.host.set_folder(true)?;
+                if let Err(e) = target.spec.host.set_folder(true) {
+                    set_drive_stage(config.progress.as_ref(), idx, MigrationDriveStage::Failed(e.clone()));
+                    return Err(e);
+                }
             }
+            set_drive_stage(config.progress.as_ref(), idx, MigrationDriveStage::Done);
         }
 
         // 2. macOS parallel-domain unsynced file audit and copy (non-library targets only).
@@ -493,6 +645,7 @@ pub(crate) fn run_migration_pipeline(
         let stop_allowed = should_stop_onedrive(config.allow_stop_onedrive, migrate_result.as_ref());
         onedrive_kept_running = config.allow_stop_onedrive && !stop_allowed;
         if stop_allowed {
+            set_progress_phase(config.progress.as_ref(), MigrationOverallPhase::StoppingOneDrive, false);
             onedrive_err = config.primary_host.stop_onedrive().err();
         }
     }

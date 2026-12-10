@@ -330,6 +330,10 @@ impl AppState {
                     migrate_folders,
                     coordinated_batch_takeover: false,
                     take_sync_links: false,
+                    skip_perms_on_refresh: false,
+                    parallel_phase2: false,
+                    progress: None,
+                    cancel_flag: None,
                 };
                 match run_migration_pipeline(config, vec![spec])? {
                     MigrationRunOutcome::Completed {
@@ -359,6 +363,7 @@ impl AppState {
                     MigrationRunOutcome::TakeoverFailed { error, host_state } => {
                         Ok(SetupOutcome::TakeoverFailed { error, host_state })
                     }
+                    MigrationRunOutcome::Cancelled => Err(t!("wizard.batch_cancelled").into_owned()),
                 }
             },
             |this, outcome| this.apply_setup_outcome(outcome),
