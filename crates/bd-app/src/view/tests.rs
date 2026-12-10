@@ -1,9 +1,11 @@
+use std::path::PathBuf;
 use std::sync::Arc;
 
-use crate::host::StubHost;
+use crate::host::{DetectedDrive, DetectedDriveKind, StubHost};
 use crate::state::AppState;
 
 use super::components::{localize_log_message, login_prompt, refusal_hint, typed_limit};
+use super::setup::compute_takeover_eligible_drives;
 use super::LoginPrompt;
 
 #[test]
@@ -80,4 +82,62 @@ fn login_prompt_prefers_device_code_then_browser_then_none() {
 
     state.auth.login_code = Some("ABCD-1234".into());
     assert_eq!(login_prompt(&state), Some(LoginPrompt::DeviceCode("ABCD-1234".into())));
+}
+
+#[test]
+fn compute_takeover_eligible_drives_detects_non_primary_and_deduplicates() {
+    let primary = DetectedDrive {
+        kind: Some(DetectedDriveKind::Personal),
+        label: "OneDrive - Personal".into(),
+        email: Some("me@outlook.com".into()),
+        folder: PathBuf::from("/tmp/OneDrive"),
+        hydrated_bytes: 1_000,
+        can_take_over_in_place: true,
+        ..DetectedDrive::default()
+    };
+    let secondary_eligible = DetectedDrive {
+        kind: Some(DetectedDriveKind::Business),
+        label: "OneDrive - Contoso".into(),
+        email: Some("alice@contoso.com".into()),
+        folder: PathBuf::from("/tmp/OneDrive - Contoso"),
+        hydrated_bytes: 2_500,
+        can_take_over_in_place: true,
+        ..DetectedDrive::default()
+    };
+    let secondary_ineligible = DetectedDrive {
+        kind: Some(DetectedDriveKind::SharePointLibrary),
+        label: "Contoso - Docs".into(),
+        email: Some("alice@contoso.com".into()),
+        folder: PathBuf::from("/tmp/Contoso/Docs"),
+        hydrated_bytes: 500,
+        can_take_over_in_place: false,
+        ..DetectedDrive::default()
+    };
+
+    // Only a non-primary selected drive qualifies when primary takeover_drive is None.
+    let only_non_primary =
+        compute_takeover_eligible_drives(true, None, &[secondary_ineligible.clone(), secondary_eligible.clone()]);
+    assert_eq!(only_non_primary.len(), 1);
+    assert_eq!(only_non_primary[0].folder, PathBuf::from("/tmp/OneDrive - Contoso"));
+    assert_eq!(only_non_primary[0].hydrated_bytes, 2_500);
+
+    // Primary + selected drives are deduplicated by folder path, preserving total hydrated bytes.
+    let combined = compute_takeover_eligible_drives(
+        true,
+        Some(&primary),
+        &[
+            primary.clone(),
+            secondary_eligible.clone(),
+            secondary_ineligible.clone(),
+        ],
+    );
+    assert_eq!(combined.len(), 2);
+    assert_eq!(combined[0].folder, PathBuf::from("/tmp/OneDrive"));
+    assert_eq!(combined[1].folder, PathBuf::from("/tmp/OneDrive - Contoso"));
+    let total_bytes: u64 = combined.iter().map(|d| d.hydrated_bytes).sum();
+    assert_eq!(total_bytes, 3_500);
+
+    // Unsupported takeover hosts (e.g. macOS) always return an empty list.
+    let unsupported = compute_takeover_eligible_drives(false, Some(&primary), &[primary.clone(), secondary_eligible]);
+    assert!(unsupported.is_empty());
 }

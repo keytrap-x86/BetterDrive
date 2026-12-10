@@ -40,7 +40,17 @@ impl MainView {
         );
         let place = w.place.clone();
         let found = w.found.clone();
-        let takeover_drive = w.takeover_drive.clone();
+        let has_takeover_eligible = !w.takeover_eligible_drives.is_empty();
+        let primary_takeover_drive = w
+            .takeover_drive
+            .as_ref()
+            .or_else(|| w.takeover_eligible_drives.first())
+            .cloned();
+        let total_hydrated_bytes: u64 = w
+            .takeover_eligible_drives
+            .iter()
+            .map(|d| d.hydrated_bytes)
+            .fold(0u64, u64::saturating_add);
         let radio_dot = |selected: bool| {
             div()
                 .size(px(18.))
@@ -144,7 +154,7 @@ impl MainView {
             box_col.into_any_element()
         };
 
-        let mode_cards: AnyElement = if let Some(ref drive) = takeover_drive {
+        let mode_cards: AnyElement = if let Some(ref drive) = primary_takeover_drive.filter(|_| has_takeover_eligible) {
             let inplace_selected = choices.take_over_in_place;
             let new_selected = !inplace_selected;
             let has_extra_new_controls = nameable || can_migrate_setup;
@@ -156,9 +166,9 @@ impl MainView {
                     palette.active_text,
                     palette.primary_soft,
                 ));
-            } else if drive.hydrated_bytes > 0 {
+            } else if total_hydrated_bytes > 0 {
                 inplace_tags = inplace_tags.child(pill(
-                    text(t!("wizard.tag_keep_local", size = human_size(drive.hydrated_bytes))),
+                    text(t!("wizard.tag_keep_local", size = human_size(total_hydrated_bytes))),
                     palette.active_text,
                     palette.primary_soft,
                 ));
@@ -321,12 +331,12 @@ impl MainView {
                 .into_any_element()
         };
 
-        let intro_title = if takeover_drive.is_some() {
+        let intro_title = if has_takeover_eligible {
             text(t!("wizard.mode_title"))
         } else {
             text(t!("wizard.mode_title_simple"))
         };
-        let intro_sub = if takeover_drive.is_some() {
+        let intro_sub = if has_takeover_eligible {
             text(t!("wizard.mode_subtitle"))
         } else {
             text(t!("wizard.mode_subtitle_simple"))
