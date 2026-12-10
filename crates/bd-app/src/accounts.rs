@@ -1623,7 +1623,13 @@ impl Accounts {
                                     .unwrap_or_else(|| drive_id.clone());
                                 let title = reply["title"]
                                     .as_str()
-                                    .filter(|s| !s.is_empty())
+                                    .map(str::trim)
+                                    .filter(|s| {
+                                        !s.is_empty()
+                                            && (!s.eq_ignore_ascii_case("SharePoint")
+                                                || resolve_cand.label.trim().is_empty()
+                                                || resolve_cand.label.trim().eq_ignore_ascii_case("SharePoint"))
+                                    })
                                     .map(str::to_owned)
                                     .unwrap_or_else(|| resolve_cand.label.clone());
                                 let web_url = reply["webUrl"]

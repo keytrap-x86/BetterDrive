@@ -1249,6 +1249,28 @@ impl Bridge {
                     return Err(Failure::new("network", e));
                 }
                 let clean = |opt: Option<String>| opt.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
+                let canonicalize_guid = |opt: Option<String>| -> Option<String> {
+                    opt.map(|s| {
+                        let trimmed = s
+                            .trim()
+                            .trim_start_matches('{')
+                            .trim_end_matches('}')
+                            .to_ascii_lowercase();
+                        if trimmed.len() == 32 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+                            format!(
+                                "{}-{}-{}-{}-{}",
+                                &trimmed[0..8],
+                                &trimmed[8..12],
+                                &trimmed[12..16],
+                                &trimmed[16..20],
+                                &trimmed[20..32]
+                            )
+                        } else {
+                            trimmed
+                        }
+                    })
+                    .filter(|s| !s.is_empty())
+                };
                 let drive_id_input = clean(drive_id);
                 let host = clean(host).or_else(|| {
                     web_url
@@ -1258,7 +1280,7 @@ impl Bridge {
                 });
                 let site_id = clean(site_id);
                 let web_id = clean(web_id);
-                let list_id = clean(list_id);
+                let list_id = canonicalize_guid(clean(list_id));
                 let web_url = clean(web_url);
                 let site_title = clean(site_title);
                 let library_title = clean(library_title);
@@ -1360,7 +1382,7 @@ impl Bridge {
                 };
                 return Ok(json!({
                     "driveId": drive_id,
-                    "listId": resolved_list_id.unwrap_or_else(|| drive_id.clone()),
+                    "listId": canonicalize_guid(resolved_list_id).unwrap_or_else(|| drive_id.clone()),
                     "title": resolved_title.unwrap_or_else(|| "SharePoint".to_owned()),
                     "webUrl": final_url,
                     "sharepointScope": sp_scope,

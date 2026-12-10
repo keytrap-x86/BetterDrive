@@ -588,6 +588,7 @@ mod win {
 
     use std::os::windows::fs::{MetadataExt as _, OpenOptionsExt as _};
     use std::os::windows::io::AsRawHandle as _;
+    use std::os::windows::process::CommandExt as _;
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::Mutex;
 
@@ -615,6 +616,109 @@ mod win {
     const HRESULT_NOT_A_CLOUD_FILE: u32 = 0x8007_0178;
     const HRESULT_FILE_NOT_FOUND: u32 = 0x8007_0002;
     const HRESULT_PATH_NOT_FOUND: u32 = 0x8007_0003;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    /// Navigates any open Windows File Explorer window/tab currently viewing any path
+    /// inside `paths` away to `shell:MyComputerFolder` before Cloud Files sync root
+    /// or Shell namespace unregistration, preventing Explorer's
+    /// `ERROR_NO_ASSOCIATION` ("Ce fichier ne contient pas d'application associee...")
+    /// dialog on orphaned virtual PIDLs.
+    pub fn redirect_explorer_away_from_paths(paths: &[&Path]) -> usize {
+        let mut norm_roots: Vec<String> = Vec::new();
+        for p in paths {
+            let trimmed = p
+                .to_string_lossy()
+                .trim()
+                .trim_end_matches(['\\', '/'])
+                .to_ascii_lowercase();
+            if !trimmed.is_empty() && !norm_roots.contains(&trimmed) {
+                norm_roots.push(trimmed);
+            }
+        }
+        if norm_roots.is_empty() {
+            return 0;
+        }
+        let started = std::time::Instant::now();
+        let joined = norm_roots.join("|");
+        let script = concat!(
+            "$roots = @($env:BD_REDIRECT_ROOTS -split '\\|' | Where-Object { $_ }); ",
+            "if (-not $roots) { Write-Output 0; exit 0 }; ",
+            "$shell = New-Object -ComObject Shell.Application; ",
+            "$n = 0; ",
+            "foreach ($w in @($shell.Windows())) { ",
+            "try { ",
+            "$p = $null; ",
+            "try { $p = $w.Document.Folder.Self.Path } catch {}; ",
+            "if (-not $p -and $w.LocationURL -and $w.LocationURL.StartsWith('file:', [System.StringComparison]::OrdinalIgnoreCase)) { ",
+            "try { $p = ([System.Uri]$w.LocationURL).LocalPath } catch {} ",
+            "}; ",
+            "if ($p) { ",
+            "$norm = $p.TrimEnd('\\','/').ToLowerInvariant(); ",
+            "foreach ($r in $roots) { ",
+            "if ($norm -eq $r -or $norm.StartsWith($r + '\\')) { ",
+            "$w.Navigate2('shell:MyComputerFolder'); ",
+            "$n++; ",
+            "break ",
+            "} ",
+            "} ",
+            "} ",
+            "} catch {} ",
+            "}; ",
+            "Write-Output $n"
+        );
+        let Ok(mut child) = std::process::Command::new("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-WindowStyle",
+                "Hidden",
+                "-Command",
+                script,
+            ])
+            .env("BD_REDIRECT_ROOTS", &joined)
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+        else {
+            return 0;
+        };
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            match child.try_wait() {
+                Ok(Some(_)) => break,
+                Ok(None) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+                _ => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    tracing::warn!(
+                        target: "bd_cloudfiles::takeover",
+                        duration_ms = started.elapsed().as_millis() as u64,
+                        "Explorer redirect timed out"
+                    );
+                    return 0;
+                }
+            }
+        }
+        let redirected = child
+            .wait_with_output()
+            .ok()
+            .and_then(|out| String::from_utf8_lossy(&out.stdout).trim().parse::<usize>().ok())
+            .unwrap_or(0);
+        if redirected > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(250));
+            tracing::info!(
+                target: "bd_cloudfiles::takeover",
+                redirected,
+                duration_ms = started.elapsed().as_millis() as u64,
+                "redirected Explorer tabs away from sync root"
+            );
+        }
+        redirected
+    }
 
     struct WinInspector;
 
@@ -1019,10 +1123,11 @@ mod win {
         })?;
         let preflight_ms = preflight_started.elapsed().as_millis() as u64;
 
-        // 3. Unregister the existing foreign sync root (if still registered).
+        // 3. Navigate any open Explorer tabs out of the sync root, then unregister.
         on_progress(TakeoverProgress::Unregistering);
         let unreg_started = std::time::Instant::now();
         if let Some((existing_id, raw)) = existing_foreign {
+            redirect_explorer_away_from_paths(&[root]);
             existing_id.unregister().map_err(|e| {
                 tracing::warn!(target: "bd_cloudfiles::takeover", sync_root_id = %raw, err = %e, "unregister foreign sync root failed");
                 Error::System(format!("unregistering foreign sync root '{raw}': {e}"))
@@ -1335,7 +1440,7 @@ mod win {
 pub use win::{
     audit_folder, audit_folder_with_sync_roots, convert_for_test, is_dir_unpopulated_path, is_fully_hydrated_on_disk,
     is_placeholder, list_sync_roots, pin_state_of, prepare_in_place_takeover, prepare_in_place_takeover_with_progress,
-    restore_pin_states, scrub_remaining_placeholders, sync_root_at,
+    redirect_explorer_away_from_paths, restore_pin_states, scrub_remaining_placeholders, sync_root_at,
 };
 
 #[cfg(any(windows, test))]

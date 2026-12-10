@@ -804,7 +804,9 @@ pub fn unregister(presentation: &Presentation) -> Result<(), Error> {
     let id = identity(presentation)?;
     if id.is_registered().map_err(system("reading the registration"))? {
         if let Ok(info) = id.info() {
-            clear_all_readonly_state(&info.path());
+            let root_path = info.path();
+            crate::takeover::redirect_explorer_away_from_paths(&[root_path.as_path()]);
+            clear_all_readonly_state(&root_path);
         }
         id.unregister().map_err(system("removing the registration"))?;
     }

@@ -98,6 +98,28 @@ fn is_valid_guid(s: &str) -> bool {
             .all(|(i, c)| matches!(i, 8 | 13 | 18 | 23) || c.is_ascii_hexdigit())
 }
 
+fn canonical_guid(raw: &str) -> Option<String> {
+    let clean = raw
+        .trim()
+        .trim_start_matches('{')
+        .trim_end_matches('}')
+        .to_ascii_lowercase();
+    if is_valid_guid(&clean) {
+        return Some(clean);
+    }
+    if clean.len() == 32 && clean.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Some(format!(
+            "{}-{}-{}-{}-{}",
+            &clean[0..8],
+            &clean[8..12],
+            &clean[12..16],
+            &clean[16..20],
+            &clean[20..32]
+        ));
+    }
+    None
+}
+
 /// Client for reading effective permissions from a SharePoint document library.
 #[derive(Clone)]
 pub struct SharePointClient {
@@ -142,17 +164,12 @@ impl SharePointClient {
         allow_http_loopback: bool,
     ) -> Result<Self> {
         let http = shared_sharepoint_http()?;
-        let clean_list = list_id
-            .trim()
-            .trim_start_matches('{')
-            .trim_end_matches('}')
-            .to_lowercase();
-        if !is_valid_guid(&clean_list) {
+        let Some(clean_list) = canonical_guid(list_id) else {
             return Err(GraphError::Status {
                 status: 400,
                 body: "invalid SharePoint list GUID".into(),
             });
-        }
+        };
         let parsed_site = reqwest::Url::parse(site_url.trim()).map_err(|_| GraphError::Status {
             status: 400,
             body: "invalid SharePoint site URL".into(),
@@ -1306,5 +1323,16 @@ mod tests {
         );
 
         server.await.unwrap();
+    }
+
+    #[test]
+    fn sharepoint_client_accepts_unhyphenated_list_guid() {
+        let client = SharePointClient::new(
+            Arc::new(StaticToken("tok".into())),
+            "https://contoso.sharepoint.com/sites/Team",
+            "ce0610eba18c4b68a283c393fe477748",
+        )
+        .unwrap();
+        assert_eq!(client.list_id, "ce0610eb-a18c-4b68-a283-c393fe477748");
     }
 }

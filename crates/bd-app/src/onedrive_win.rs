@@ -2140,6 +2140,11 @@ fn stop_inner(data_dir: &Path, allow_uac_for_tasks: bool) -> Result<(), String> 
             .open_subkey_with_flags(RUN_KEY, KEY_SET_VALUE)
             .and_then(|key| key.delete_value(RUN_NAME));
     }
+    let od_mounts: Vec<PathBuf> = sync_engine_mount_info().into_iter().map(|m| m.mount_point).collect();
+    if !od_mounts.is_empty() {
+        let refs: Vec<&Path> = od_mounts.iter().map(PathBuf::as_path).collect();
+        bd_cloudfiles::takeover::redirect_explorer_away_from_paths(&refs);
+    }
     let unpinned_nav = unpin_onedrive_nav_clsids();
 
     // Persist the undo snapshot IMMEDIATELY after mutating autostart/tasks/NavPane so
