@@ -252,6 +252,18 @@ fn infer_is_sharepoint_library(web_url: Option<&str>, last_known_folder_path: Op
         .is_some_and(|leaf| !leaf.starts_with("onedrive"))
 }
 
+fn value_ref_has_nonempty_token(val: rusqlite::types::ValueRef<'_>) -> bool {
+    match val {
+        rusqlite::types::ValueRef::Null => false,
+        rusqlite::types::ValueRef::Text(bytes) => {
+            std::str::from_utf8(bytes).map_or(!bytes.is_empty(), |s| !s.trim().is_empty())
+        }
+        rusqlite::types::ValueRef::Blob(bytes) => !bytes.is_empty(),
+        rusqlite::types::ValueRef::Integer(n) => n != 0,
+        rusqlite::types::ValueRef::Real(f) => f != 0.0,
+    }
+}
+
 /// Lists every scope recorded in Microsoft OneDrive's local `SyncEngineDatabase.db`
 /// (`od_ScopeInfo_Records`), opening the database strictly read-only.
 pub fn inspect_onedrive_db_scopes(od_db_path: &Path) -> Result<Vec<OneDriveDbScope>> {
@@ -282,8 +294,7 @@ pub fn inspect_onedrive_db_scopes(od_db_path: &Path) -> Result<Vec<OneDriveDbSco
             .get::<_, Option<String>>(5)?
             .map(|s| s.trim().to_owned())
             .filter(|s| !s.is_empty());
-        let token: Option<String> = r.get(6)?;
-        let has_sync_token = token.as_deref().is_some_and(|t| !t.trim().is_empty());
+        let has_sync_token = value_ref_has_nonempty_token(r.get_ref(6)?);
         let is_sharepoint_library = infer_is_sharepoint_library(web_url.as_deref(), last_known_folder_path.as_deref());
         Ok(OneDriveDbScope {
             scope_id,
@@ -643,13 +654,12 @@ impl Store {
                 }
             };
             let rows = match stmt.query_map([], |r| {
-                let token: Option<String> = r.get(4)?;
                 Ok(ScopeRow {
                     scope_id: r.get(0)?,
                     list_id: r.get(1)?,
                     web_url: r.get(2)?,
                     last_known_folder_path: r.get(3)?,
-                    has_sync_token: token.as_deref().is_some_and(|t| !t.trim().is_empty()),
+                    has_sync_token: value_ref_has_nonempty_token(r.get_ref(4)?),
                 })
             }) {
                 Ok(r) => r,
@@ -1600,5 +1610,76 @@ mod tests {
         assert!(find_scope_for_folder(&od_db, Path::new(r"D:\Archived\Shared"))
             .unwrap()
             .is_none());
+    }
+
+    #[test]
+    fn handles_blob_sync_token_data_for_inspect_and_import() {
+        let dir = tempfile::tempdir().unwrap();
+        let od_db = dir.path().join("SyncEngineDatabase.db");
+        create_sample_od_db(&od_db);
+
+        let sp_root_id = "01KEQ7SAN6Y2GOVW7725BZO354PWSELRRZ";
+        let sp_prefix = extract_spo_drive_prefix4(sp_root_id).unwrap();
+        let scope_id = "51b0289903a444af88c8274d0c519e6b+1";
+        let folder_id = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa+1";
+        let file_id = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb+1";
+        let blob_token: &[u8] = &[0x01u8, 0x02, 0x80, 0xff];
+
+        {
+            let conn = Connection::open(&od_db).unwrap();
+            conn.execute(
+                "INSERT INTO od_ScopeInfo_Records VALUES (?1, '2d65029ea8e24d31b2e58eb37d312047', '3d41072b82f2431db09fa28e449bd790', 'ce0610eba18c4b68a283c393fe477748', 'https://visionic76.sharepoint.com/sites/CodexCloud', 'C:\\Users\\Keytrap\\CODEXTIME\\Codex Cloud - Documents', ?2)",
+                params![scope_id, blob_token],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO od_ClientFolder_Records VALUES (?1, ?2, ?2, NULL, 'Docs', 0, 0, NULL)",
+                params![folder_id, scope_id],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO od_ClientFile_Records VALUES (?1, ?2, NULL, 'plan.pdf', 42, 1700000000, 0, 0, NULL, NULL, NULL, NULL, NULL, NULL)",
+                params![file_id, folder_id],
+            )
+            .unwrap();
+        }
+
+        let scopes = inspect_onedrive_db_scopes(&od_db).unwrap();
+        assert_eq!(scopes.len(), 1);
+        assert!(scopes[0].has_sync_token);
+        assert!(scopes[0].is_sharepoint_library);
+
+        let found = find_scope_for_folder(&od_db, Path::new(r"C:\Users\Keytrap\CODEXTIME\Codex Cloud - Documents"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(found.scope_id, scope_id);
+        assert!(found.has_sync_token);
+
+        let mut store = Store::open_in_memory().unwrap();
+        let acc = store.upsert_account(AccountKind::Business, None, "a@b.com").unwrap();
+        let drive = store.upsert_drive(acc, "drive-hash").unwrap();
+        let criteria = OneDriveDbMatch {
+            list_id: found.list_id.as_deref(),
+            web_url: found.web_url.as_deref(),
+            ..Default::default()
+        };
+        let report = store
+            .import_from_onedrive_db(
+                drive,
+                &dummy_root(sp_root_id),
+                "delta",
+                &od_db,
+                &criteria,
+                None,
+                |_, _| {},
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(report.scope_id, scope_id);
+        assert_eq!(report.folders, 1);
+        assert_eq!(report.files, 1);
+
+        let graph_file_id = compute_spo_drive_item_id(sp_prefix, file_id).unwrap();
+        assert!(store.remote_get(drive, &graph_file_id).unwrap().is_some());
     }
 }

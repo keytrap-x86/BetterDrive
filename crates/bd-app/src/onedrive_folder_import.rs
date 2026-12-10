@@ -129,10 +129,32 @@ fn discover_candidate_dbs_in(settings_dir: &Path) -> Vec<PathBuf> {
 }
 
 fn match_scope_in_explicit_db(db: &Path, folder: &Path) -> Option<bd_ffi::OneDriveDbScope> {
-    if let Ok(Some(exact)) = bd_ffi::find_scope_for_folder(db, folder) {
-        return Some(exact);
+    match bd_ffi::find_scope_for_folder(db, folder) {
+        Ok(Some(exact)) => return Some(exact),
+        Ok(None) => {}
+        Err(err) => {
+            tracing::warn!(
+                target: "bd::app",
+                db = %db.display(),
+                folder = %folder.display(),
+                err = %err,
+                "failed to match OneDrive DB scope for folder"
+            );
+            return None;
+        }
     }
-    let scopes = bd_ffi::inspect_onedrive_db_scopes(db).ok()?;
+    let scopes = match bd_ffi::inspect_onedrive_db_scopes(db) {
+        Ok(scopes) => scopes,
+        Err(err) => {
+            tracing::warn!(
+                target: "bd::app",
+                db = %db.display(),
+                err = %err,
+                "failed to inspect OneDrive DB scopes"
+            );
+            return None;
+        }
+    };
     let sp_synced: Vec<bd_ffi::OneDriveDbScope> = scopes
         .iter()
         .filter(|s| s.is_sharepoint_library && s.has_sync_token)
@@ -221,7 +243,17 @@ pub fn inspect_folder_for_import(
             .iter()
             .find_map(|db| match bd_ffi::find_scope_for_folder(db, folder) {
                 Ok(Some(scope)) => Some((db.clone(), scope)),
-                _ => None,
+                Ok(None) => None,
+                Err(err) => {
+                    tracing::warn!(
+                        target: "bd::app",
+                        db = %db.display(),
+                        folder = %folder.display(),
+                        err = %err,
+                        "failed to match OneDrive DB scope for folder"
+                    );
+                    None
+                }
             })
     };
 
@@ -339,8 +371,17 @@ pub fn discover_importable_folders(
     // 2. Scan candidate SyncEngineDatabase.db files for SharePoint scopes whose local
     //    folder exists on disk even if OneDrive is stopped/unlinked or registry keys are absent.
     for db in candidate_dbs {
-        let Ok(scopes) = bd_ffi::inspect_onedrive_db_scopes(db) else {
-            continue;
+        let scopes = match bd_ffi::inspect_onedrive_db_scopes(db) {
+            Ok(scopes) => scopes,
+            Err(err) => {
+                tracing::warn!(
+                    target: "bd::app",
+                    db = %db.display(),
+                    err = %err,
+                    "failed to inspect candidate OneDrive DB scopes"
+                );
+                continue;
+            }
         };
         for scope in scopes {
             if !scope.is_sharepoint_library {
