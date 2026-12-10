@@ -4,7 +4,9 @@ use std::time::Duration;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::base::motion::transition;
-use gpui_kit::component::{h_flex, progress::Progress, v_flex, ActiveTheme, Icon, Sizable as _};
+use gpui_kit::component::{
+    h_flex, progress::Progress, scroll::ScrollableElement as _, v_flex, ActiveTheme, Icon, Sizable as _,
+};
 use gpui_kit::{
     canvas, div, linear_color_stop, linear_gradient, prelude::FluentBuilder as _, px, Context, Div, Entity, FontWeight,
     InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString, StatefulInteractiveElement as _,
@@ -73,10 +75,10 @@ impl TelemetryFooter {
 impl Render for TelemetryFooter {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let tokens = Tokens::from_theme(cx.theme());
+        let layout = Layout::from_window(window);
+        let short = layout.short;
+        let compact = layout.compact;
         let paused = self.accounts.read(cx).shown().read(cx).transfers.prefs.paused;
-        let ram: Vec<f32> = self.telemetry.ram_mb.iter().copied().collect();
-        let cpu: Vec<f32> = self.telemetry.cpu_pct.iter().copied().collect();
-        let net: Vec<f32> = self.telemetry.net_kbps.iter().copied().collect();
         let last_ram = self.telemetry.last_ram();
         let last_cpu = self.telemetry.last_cpu();
         let last_net = self.telemetry.last_net();
@@ -85,6 +87,87 @@ impl Render for TelemetryFooter {
         let ram_color = tokens.primary;
         let cpu_color = if paused { tokens.warning } else { tokens.orchid };
         let net_color = tokens.apricot;
+
+        let footer = cx.entity().clone();
+        let make_toggle = |idx: u8| {
+            let footer = footer.clone();
+            move |_: &mut Window, cx: &mut gpui_kit::App| {
+                footer.update(cx, |this, cx| {
+                    this.focused_metric = if this.focused_metric == Some(idx) {
+                        None
+                    } else {
+                        Some(idx)
+                    };
+                    cx.notify();
+                });
+            }
+        };
+        let ram_chip = telemetry_chip(
+            "m-ram",
+            ram_color,
+            format!("{:.0}M", last_ram),
+            focused == Some(0),
+            focused.is_some() && focused != Some(0),
+            compact,
+            tokens,
+            window,
+            cx,
+            make_toggle(0),
+        );
+        let cpu_chip = telemetry_chip(
+            "m-cpu",
+            cpu_color,
+            format!("{:.1}%", last_cpu),
+            focused == Some(1),
+            focused.is_some() && focused != Some(1),
+            compact,
+            tokens,
+            window,
+            cx,
+            make_toggle(1),
+        );
+        let net_label = if compact {
+            format_net_rate_compact(last_net)
+        } else {
+            format_net_rate(last_net)
+        };
+        let net_chip = telemetry_chip(
+            "m-net",
+            net_color,
+            net_label,
+            focused == Some(2),
+            focused.is_some() && focused != Some(2),
+            compact,
+            tokens,
+            window,
+            cx,
+            make_toggle(2),
+        );
+
+        if short {
+            return v_flex()
+                .flex_none()
+                .mx(px(-12.))
+                .mb(px(-12.))
+                .border_t_1()
+                .border_color(tokens.border_subtle)
+                .child(
+                    h_flex()
+                        .px(px(if compact { 8. } else { 12. }))
+                        .py_2()
+                        .items_center()
+                        .justify_between()
+                        .flex_wrap()
+                        .gap_0p5()
+                        .child(ram_chip)
+                        .child(cpu_chip)
+                        .child(net_chip),
+                );
+        }
+
+        let ram: Vec<f32> = self.telemetry.ram_mb.iter().copied().collect();
+        let cpu: Vec<f32> = self.telemetry.cpu_pct.iter().copied().collect();
+        let net: Vec<f32> = self.telemetry.net_kbps.iter().copied().collect();
         let base_fill = if tokens.dark { 0.20 } else { 0.14 };
 
         let ram_min = (ram.iter().copied().fold(f32::INFINITY, f32::min).min(last_ram) - 8.0).max(0.0);
@@ -141,64 +224,8 @@ impl Render for TelemetryFooter {
                 linear_color_stop(tokens.sidebar.opacity(0.0), 1.0),
             ));
 
-        let footer = cx.entity().clone();
-        let make_toggle = |idx: u8| {
-            let footer = footer.clone();
-            move |_: &mut Window, cx: &mut gpui_kit::App| {
-                footer.update(cx, |this, cx| {
-                    this.focused_metric = if this.focused_metric == Some(idx) {
-                        None
-                    } else {
-                        Some(idx)
-                    };
-                    cx.notify();
-                });
-            }
-        };
-        let compact = Layout::from_window(window).compact;
-        let ram_chip = telemetry_chip(
-            "m-ram",
-            ram_color,
-            format!("{:.0}M", last_ram),
-            focused == Some(0),
-            focused.is_some() && focused != Some(0),
-            compact,
-            tokens,
-            window,
-            cx,
-            make_toggle(0),
-        );
-        let cpu_chip = telemetry_chip(
-            "m-cpu",
-            cpu_color,
-            format!("{:.1}%", last_cpu),
-            focused == Some(1),
-            focused.is_some() && focused != Some(1),
-            compact,
-            tokens,
-            window,
-            cx,
-            make_toggle(1),
-        );
-        let net_label = if compact {
-            format_net_rate_compact(last_net)
-        } else {
-            format_net_rate(last_net)
-        };
-        let net_chip = telemetry_chip(
-            "m-net",
-            net_color,
-            net_label,
-            focused == Some(2),
-            focused.is_some() && focused != Some(2),
-            compact,
-            tokens,
-            window,
-            cx,
-            make_toggle(2),
-        );
-
         v_flex()
+            .flex_none()
             .mx(px(-12.))
             .mb(px(-12.))
             .pt_1()
@@ -499,13 +526,21 @@ impl MainView {
 
         Some(
             v_flex()
+                .flex_shrink(1.0)
+                .min_h_0()
                 .gap_1()
                 .pb_3()
                 .mb_2()
                 .border_b_1()
                 .border_color(tokens.border_subtle)
-                .child(header)
-                .child(div().relative().child(sliding_bg).child(drive_rows)),
+                .child(header.flex_none())
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_h_0()
+                        .overflow_y_scrollbar()
+                        .child(div().relative().child(sliding_bg).child(drive_rows)),
+                ),
         )
     }
 
@@ -621,7 +656,7 @@ impl MainView {
             SemanticTone::Warning,
         );
 
-        let nav_group = div().relative().child(nav_sliding_bg).child(
+        let nav_group = div().flex_none().relative().child(nav_sliding_bg).child(
             v_flex()
                 .relative()
                 .gap(px(NAV_GAP))
@@ -634,6 +669,7 @@ impl MainView {
             .w(px(layout.sidebar_w))
             .flex_none()
             .h_full()
+            .min_h_0()
             .p_3()
             .gap_0p5()
             .bg(tokens.sidebar)
@@ -641,7 +677,7 @@ impl MainView {
             .border_color(tokens.border)
             .children(switcher)
             .child(nav_group)
-            .child(div().flex_1())
+            .child(div().flex_1().min_h_0())
             .child(self.telemetry_footer.clone())
     }
 }

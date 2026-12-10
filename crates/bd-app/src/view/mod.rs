@@ -31,14 +31,15 @@ use gpui_kit::component::{
     h_flex, input::InputState, scroll::ScrollableElement as _, v_flex, ActiveTheme, TitleBar, VirtualListScrollHandle,
 };
 use gpui_kit::{
-    div, image_cache, prelude::FluentBuilder as _, px, AppContext as _, Context, Entity, FocusHandle, Focusable,
-    FontWeight, InteractiveElement as _, IntoElement, ParentElement as _, Render, RetainAllImageCache, SharedString,
-    Styled as _, Subscription, Window,
+    div, image_cache, prelude::FluentBuilder as _, px, AppContext as _, AsyncApp, Context, Entity, FocusHandle,
+    Focusable, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _, Render, RetainAllImageCache,
+    SharedString, Styled as _, Subscription, WeakEntity, Window, WindowBounds,
 };
 use rust_i18n::t;
 
 use crate::accounts::Accounts;
 use crate::i18n::Language;
+use crate::settings::SavedWindowBounds;
 use crate::state::{AppState, Status};
 use crate::theme::Tokens;
 use crate::ui::{sample_entrance, segmented};
@@ -46,26 +47,35 @@ use crate::ui::{sample_entrance, segmented};
 use components::{login_prompt, logo, text, titlebar_wordmark};
 use sidebar::TelemetryFooter;
 
-/// Responsive layout metrics derived from the current window width.
-#[derive(Clone, Copy)]
+pub(super) const SHORT_VIEWPORT_HEIGHT: f32 = 560.0;
+
+/// Responsive layout metrics derived from the current window dimensions.
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct Layout {
     /// Narrow desktop / half-screen split (< 860 px).
     pub(super) compact: bool,
     /// Wide enough for a single-line status hero with 3 trailing actions (>= 980 px).
     pub(super) wide_hero: bool,
+    /// Short viewport (< 560 px height) where vertical chrome compacts.
+    pub(super) short: bool,
     /// Sidebar rail width.
     pub(super) sidebar_w: f32,
 }
 
 impl Layout {
-    pub(super) fn from_window(window: &Window) -> Self {
-        let w: f32 = window.viewport_size().width.into();
+    pub(super) fn from_size(w: f32, h: f32) -> Self {
         let compact = w < 860.;
         Self {
             compact,
             wide_hero: w >= 980.,
+            short: h < SHORT_VIEWPORT_HEIGHT,
             sidebar_w: if compact { 212. } else { 248. },
         }
+    }
+
+    pub(super) fn from_window(window: &Window) -> Self {
+        let viewport = window.viewport_size();
+        Self::from_size(viewport.width.into(), viewport.height.into())
     }
 }
 
@@ -231,6 +241,7 @@ pub struct MainView {
     activity_ui: ActivityPageUi,
     logs_ui: LogsPageUi,
     motion: MotionState,
+    bounds_save_gen: u64,
     subscriptions: ViewSubscriptions,
 }
 
@@ -280,6 +291,9 @@ impl MainView {
                 gpui_kit::base::apply_system_reduce_motion(cx);
                 cx.notify();
             }
+        }));
+        subscriptions.push(cx.observe_window_bounds(window, |this, window, cx| {
+            this.on_window_bounds_changed(window, cx);
         }));
 
         let settings = app.read(cx).settings.clone();
@@ -388,11 +402,63 @@ impl MainView {
                 last_notice: initial_notice,
                 last_login_prompt: initial_login_prompt,
             },
+            bounds_save_gen: 0,
             subscriptions: ViewSubscriptions {
                 shown,
                 _all: subscriptions,
             },
         }
+    }
+
+    fn on_window_bounds_changed(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let wb = window.window_bounds();
+        let (bounds, maximized) = match wb {
+            WindowBounds::Windowed(b) => (b, false),
+            WindowBounds::Maximized(b) => (b, true),
+            WindowBounds::Fullscreen(b) => (b, false),
+        };
+        let saved = SavedWindowBounds {
+            x: bounds.origin.x.into(),
+            y: bounds.origin.y.into(),
+            width: bounds.size.width.into(),
+            height: bounds.size.height.into(),
+            maximized,
+        };
+        // Ignore transient minimized/degenerate OS geometry reports.
+        if !saved.is_valid() || saved.width < 100.0 || saved.height < 100.0 {
+            return;
+        }
+        if self.app.read(cx).settings.window_bounds == Some(saved) {
+            return;
+        }
+        self.app.update(cx, |app, _| {
+            app.settings.window_bounds = Some(saved);
+        });
+        crate::mark_window_bounds_dirty(true, cx);
+
+        self.bounds_save_gen = self.bounds_save_gen.wrapping_add(1);
+        let gen = self.bounds_save_gen;
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            cx.background_executor().timer(Duration::from_millis(400)).await;
+            let settings_to_save = this
+                .update(cx, |this, cx| {
+                    if this.bounds_save_gen == gen {
+                        crate::mark_window_bounds_dirty(false, cx);
+                        Some(this.app.read(cx).settings.clone())
+                    } else {
+                        None
+                    }
+                })
+                .ok()
+                .flatten();
+            if let Some(settings) = settings_to_save {
+                cx.background_spawn(async move {
+                    settings.save();
+                })
+                .await;
+            }
+        })
+        .detach();
     }
 }
 
@@ -461,6 +527,7 @@ impl Render for MainView {
                             .w(px(layout.sidebar_w))
                             .flex_none()
                             .h_full()
+                            .min_h_0()
                             .p_3()
                             .bg(palette.sidebar)
                             .border_r_1()
@@ -551,6 +618,7 @@ impl Render for MainView {
                     .flex_1()
                     .min_w_0()
                     .h_full()
+                    .items_center()
                     .overflow_hidden()
                     .child(
                         v_flex()
@@ -584,6 +652,7 @@ impl Render for MainView {
                     .flex_1()
                     .min_w_0()
                     .h_full()
+                    .items_center()
                     .overflow_y_scrollbar()
                     .child(
                         v_flex()
