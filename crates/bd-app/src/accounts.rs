@@ -1214,9 +1214,16 @@ impl Accounts {
         cx.spawn(
             async move |this: gpui_kit::WeakEntity<Self>, cx: &mut gpui_kit::AsyncApp| {
                 // Step 1: Resolve all selected SharePoint libraries via Microsoft Graph.
+                struct ResolvedSpLib {
+                    drive: DetectedDrive,
+                    lib: bd_ffi::library::Library,
+                    owner_dir: PathBuf,
+                    owner_bridge: Arc<dyn EngineClient>,
+                    sp_rest_consent_scope: Option<String>,
+                }
                 enum ResolveStep {
                     NeedsConsent { owner_email: String },
-                    Resolved(Vec<(DetectedDrive, bd_ffi::library::Library, PathBuf)>),
+                    Resolved(Vec<ResolvedSpLib>),
                     Cancelled,
                     Err(String),
                 }
@@ -1282,6 +1289,15 @@ impl Accounts {
                                         .map(str::to_owned)
                                         .or_else(|| drive.web_url.clone())
                                         .unwrap_or_default();
+                                    let sp_rest_consent_scope = (reply["needsSharepointRestConsent"].as_bool()
+                                        == Some(true))
+                                    .then(|| {
+                                        reply["sharepointScope"]
+                                            .as_str()
+                                            .filter(|s| !s.is_empty())
+                                            .map(str::to_owned)
+                                    })
+                                    .flatten();
                                     let lib = bd_ffi::library::Library {
                                         drive_id,
                                         list_id,
@@ -1290,7 +1306,13 @@ impl Accounts {
                                         email: owner_email.clone(),
                                         account_profile: None,
                                     };
-                                    out.push((drive, lib, owner_dir.clone()));
+                                    out.push(ResolvedSpLib {
+                                        drive,
+                                        lib,
+                                        owner_dir: owner_dir.clone(),
+                                        owner_bridge: bridge.clone(),
+                                        sp_rest_consent_scope,
+                                    });
                                 }
                                 Err((code, _)) if code == "needs_sharepoint_consent" => {
                                     return ResolveStep::NeedsConsent {
@@ -1394,7 +1416,23 @@ impl Accounts {
                         }
 
                         // Create or reuse SharePoint library data dirs & bridges off-list until mounted.
-                        for (drive, lib, owner_dir) in resolved_libs {
+                        let mut pending_sp_consents: Vec<(Arc<dyn EngineClient>, String, String)> = Vec::new();
+                        for resolved in resolved_libs {
+                            let ResolvedSpLib {
+                                drive,
+                                lib,
+                                owner_dir,
+                                owner_bridge,
+                                sp_rest_consent_scope,
+                            } = resolved;
+                            if let Some(scope) = sp_rest_consent_scope {
+                                if !pending_sp_consents
+                                    .iter()
+                                    .any(|(_, _, existing)| existing.eq_ignore_ascii_case(&scope))
+                                {
+                                    pending_sp_consents.push((owner_bridge, lib.email.clone(), scope));
+                                }
+                            }
                             let existing_dir = bd_ffi::library::find(&root, &lib.list_id);
                             if let Some(dir) = existing_dir {
                                 if let Some((_, entity, bridge, host)) =
@@ -1510,6 +1548,70 @@ impl Accounts {
                             cancelling: cancel_flag.load(std::sync::atomic::Ordering::Relaxed),
                         });
                         this.migration.cancel_bridges = targets.iter().map(|t| t.bridge.clone()).collect();
+                        // If SharePoint REST (`AllSites.Read`) has not been consented yet, trigger
+                        // the non-blocking one-time browser consent (same as "Add SharePoint") so
+                        // `ItemCount` turns the progress bar determinate as soon as consent completes.
+                        if !pending_sp_consents.is_empty() {
+                            let client_id = this.host.client_id();
+                            if !client_id.is_empty() {
+                                let sp_bridges: Vec<Arc<dyn EngineClient>> = targets
+                                    .iter()
+                                    .filter(|t| t.drive.kind == Some(DetectedDriveKind::SharePointLibrary))
+                                    .map(|t| t.bridge.clone())
+                                    .collect();
+                                for (owner_bridge, login_hint, scope) in pending_sp_consents {
+                                    let cid = client_id.clone();
+                                    let refresh_bridges = sp_bridges.clone();
+                                    cx.spawn(async move |_, cx: &mut gpui_kit::AsyncApp| {
+                                        let begin_bridge = owner_bridge.clone();
+                                        let begin = cx
+                                            .background_spawn(async move {
+                                                crate::state::call(
+                                                    begin_bridge.as_ref(),
+                                                    "consent_scope_begin",
+                                                    serde_json::json!({
+                                                        "client_id": cid,
+                                                        "scope": scope,
+                                                        "login_hint": login_hint,
+                                                    }),
+                                                )
+                                            })
+                                            .await;
+                                        let Ok(reply) = begin else {
+                                            return;
+                                        };
+                                        let uri = reply["uri"].as_str().unwrap_or("").to_owned();
+                                        if uri.is_empty() {
+                                            return;
+                                        }
+                                        cx.update(|cx| cx.open_url(&uri));
+                                        let finish = cx
+                                            .background_spawn(async move {
+                                                crate::state::call(
+                                                    owner_bridge.as_ref(),
+                                                    "consent_scope_finish",
+                                                    serde_json::json!({}),
+                                                )
+                                            })
+                                            .await;
+                                        if finish.is_ok() {
+                                            let _ = cx
+                                                .background_spawn(async move {
+                                                    for b in refresh_bridges {
+                                                        let _ = crate::state::call(
+                                                            b.as_ref(),
+                                                            "refresh_reading_total",
+                                                            serde_json::json!({}),
+                                                        );
+                                                    }
+                                                })
+                                                .await;
+                                        }
+                                    })
+                                    .detach();
+                                }
+                            }
+                        }
                         this.shown().update(cx, |s, cx| {
                             s.status = Status::info(t!("wizard.batch_indexing"));
                             cx.notify();

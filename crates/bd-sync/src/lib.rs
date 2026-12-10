@@ -42,6 +42,213 @@ pub struct RemoteScan {
     pub resynced: bool,
 }
 
+/// Summary of an instant lazy drive bootstrap (`delta?token=latest` + root children +
+/// optional pre-loading of folder chains containing already-hydrated local files).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct LazyBootstrapReport {
+    pub upserted: u64,
+    pub preloaded_folders: u64,
+    pub remaining_unloaded_folders: u64,
+}
+
+/// Summary of one parallel background folder-fill batch.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct FillBatchReport {
+    pub folders_filled: u64,
+    pub items_upserted: u64,
+    pub remaining_unloaded_folders: u64,
+}
+
+/// Bootstraps a large drive in seconds without downloading all 100k–1M+ metadata items:
+/// 1. Captures the current `deltaLink` via `delta?token=latest` (1 HTTP call).
+/// 2. Fetches root metadata + root direct children (2 HTTP calls).
+/// 3. Optionally resolves and pre-loads ONLY the folder chains in `preload_relative_dirs`
+///    (folders containing already-hydrated local files during in-place OneDrive takeover)
+///    in parallel level-by-level so every hydrated local file has its `QuickXorHash` ready
+///    before `reconcile()` runs.
+/// 4. Commits `deltaLink` so real-time push notifications, incremental delta, on-demand
+///    folder opening, and parallel background fill work immediately.
+pub async fn bootstrap_lazy_drive(
+    graph: &bd_graph::GraphClient,
+    store: &mut Store,
+    drive_id: i64,
+    preload_relative_dirs: &[Vec<String>],
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+    mut on_progress: impl FnMut(u64),
+) -> Result<LazyBootstrapReport, SyncError> {
+    let is_cancelled = || cancel.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed));
+    if is_cancelled() {
+        return Err(SyncError::Cancelled);
+    }
+
+    let delta_link = graph.delta_latest_link().await?;
+    if is_cancelled() {
+        return Err(SyncError::Cancelled);
+    }
+
+    let root = graph.root_item().await?;
+    store.upsert_lazy_root(drive_id, &root)?;
+    let root_children = graph.list_all_children(&root.id).await?;
+    let mut upserted = store.apply_folder_children(drive_id, &root.id, &root_children, true)?;
+    let mut preloaded_folders = 1u64;
+    on_progress(upserted);
+
+    // Pre-load folder chains containing locally hydrated files level-by-level in parallel
+    // (capped at 6 concurrent HTTP/2 calls matching `GraphClient`'s concurrency cap).
+    let max_depth = preload_relative_dirs.iter().map(Vec::len).max().unwrap_or(0);
+    for depth in 0..max_depth {
+        if is_cancelled() {
+            return Err(SyncError::Cancelled);
+        }
+        let mut unique_prefixes: Vec<&[String]> = Vec::new();
+        let mut seen_keys: HashSet<String> = HashSet::new();
+        for chain in preload_relative_dirs {
+            if chain.len() > depth {
+                let prefix = &chain[..=depth];
+                let key = prefix.iter().map(|s| s.to_lowercase()).collect::<Vec<_>>().join("/");
+                if seen_keys.insert(key) {
+                    unique_prefixes.push(prefix);
+                }
+            }
+        }
+        let mut to_fetch: Vec<String> = Vec::new();
+        let mut seen_ids: HashSet<String> = HashSet::new();
+        for prefix in unique_prefixes {
+            let mut cur_id = root.id.clone();
+            let mut found = true;
+            for seg in prefix {
+                match store.effective_child(drive_id, &cur_id, seg)? {
+                    Some(row) if row.is_folder && !row.deleted => cur_id = row.id,
+                    _ => {
+                        found = false;
+                        break;
+                    }
+                }
+            }
+            if found && !store.is_folder_loaded(drive_id, &cur_id)? && seen_ids.insert(cur_id.clone()) {
+                to_fetch.push(cur_id);
+            }
+        }
+        if to_fetch.is_empty() {
+            continue;
+        }
+        let mut join_set = tokio::task::JoinSet::new();
+        let mut iter = to_fetch.into_iter();
+        const PRELOAD_CONCURRENCY: usize = 6;
+        for fid in iter.by_ref().take(PRELOAD_CONCURRENCY) {
+            let g = graph.clone();
+            join_set.spawn(async move {
+                let res = g.list_all_children(&fid).await;
+                (fid, res)
+            });
+        }
+        while let Some(joined) = join_set.join_next().await {
+            if let Ok((fid, res)) = joined {
+                match res {
+                    Ok(children) => {
+                        upserted += store.apply_folder_children(drive_id, &fid, &children, true)?;
+                        preloaded_folders += 1;
+                        on_progress(upserted);
+                    }
+                    Err(GraphError::NotFound) => {
+                        let _ = store.mark_folder_loaded(drive_id, &fid);
+                    }
+                    Err(e) => {
+                        join_set.abort_all();
+                        return Err(e.into());
+                    }
+                }
+            }
+            if is_cancelled() {
+                join_set.abort_all();
+                return Err(SyncError::Cancelled);
+            }
+            if let Some(next_fid) = iter.next() {
+                let g = graph.clone();
+                join_set.spawn(async move {
+                    let res = g.list_all_children(&next_fid).await;
+                    (next_fid, res)
+                });
+            }
+        }
+    }
+
+    store.set_delta_link(drive_id, &delta_link)?;
+    let remaining_unloaded_folders = store.unloaded_folder_count(drive_id)?;
+    Ok(LazyBootstrapReport {
+        upserted,
+        preloaded_folders,
+        remaining_unloaded_folders,
+    })
+}
+
+/// Fetches up to `batch_size` unloaded folders in parallel (up to `concurrency` concurrent
+/// HTTP/2 streams) and commits their children into SQLite, marking each folder loaded.
+pub async fn fill_unloaded_batch(
+    graph: &bd_graph::GraphClient,
+    store: &mut Store,
+    drive_id: i64,
+    batch_size: usize,
+    concurrency: usize,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<FillBatchReport, SyncError> {
+    let is_cancelled = || cancel.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed));
+    if is_cancelled() {
+        return Err(SyncError::Cancelled);
+    }
+    let folder_ids = store.next_unloaded_folders(drive_id, batch_size)?;
+    if folder_ids.is_empty() {
+        return Ok(FillBatchReport::default());
+    }
+    let concurrency = concurrency.max(1);
+    let mut join_set = tokio::task::JoinSet::new();
+    let mut iter = folder_ids.into_iter();
+    for fid in iter.by_ref().take(concurrency) {
+        let g = graph.clone();
+        join_set.spawn(async move {
+            let res = g.list_all_children(&fid).await;
+            (fid, res)
+        });
+    }
+    let mut folders_filled = 0u64;
+    let mut items_upserted = 0u64;
+    while let Some(joined) = join_set.join_next().await {
+        if let Ok((fid, res)) = joined {
+            match res {
+                Ok(children) => {
+                    items_upserted += store.apply_folder_children(drive_id, &fid, &children, true)?;
+                    folders_filled += 1;
+                }
+                Err(GraphError::NotFound) => {
+                    let _ = store.mark_folder_loaded(drive_id, &fid);
+                    folders_filled += 1;
+                }
+                Err(e) => {
+                    join_set.abort_all();
+                    return Err(e.into());
+                }
+            }
+        }
+        if is_cancelled() {
+            join_set.abort_all();
+            return Err(SyncError::Cancelled);
+        }
+        if let Some(next_fid) = iter.next() {
+            let g = graph.clone();
+            join_set.spawn(async move {
+                let res = g.list_all_children(&next_fid).await;
+                (next_fid, res)
+            });
+        }
+    }
+    let remaining_unloaded_folders = store.unloaded_folder_count(drive_id)?;
+    Ok(FillBatchReport {
+        folders_filled,
+        items_upserted,
+        remaining_unloaded_folders,
+    })
+}
+
 /// Replays a drive's delta feed up to the next `deltaLink`.
 ///
 /// Each page is written with its cursor in one transaction, then released:
@@ -491,5 +698,144 @@ mod tests {
         assert_eq!(scan.pages, 7);
         let c = store.counts(d).unwrap();
         assert_eq!(c.files + c.folders, 1_000);
+    }
+
+    #[tokio::test]
+    async fn lazy_bootstrap_and_parallel_background_fill_end_to_end() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // Tiny local HTTP/1.1 mock for Microsoft Graph lazy bootstrap + parallel fill.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base_url = format!("http://{addr}");
+        let base_for_srv = base_url.clone();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let base = base_for_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("/");
+
+                    let (status, body) = if path.contains("/root/delta") && path.contains("token=latest") {
+                        (
+                            "200 OK",
+                            format!(r#"{{"value":[],"@odata.deltaLink":"{base}/me/drive/root/delta?token=anchor42"}}"#),
+                        )
+                    } else if path.starts_with("/me/drive/root/children") || path.contains("/items/ROOT/children") {
+                        (
+                            "200 OK",
+                            r#"{"value":[
+                                {"id":"HYD","name":"Hydrated","folder":{"childCount":1},"parentReference":{"id":"ROOT"}},
+                                {"id":"LAZY","name":"Lazy","folder":{"childCount":1},"parentReference":{"id":"ROOT"}},
+                                {"id":"GONE","name":"DeletedOnWeb","folder":{"childCount":1},"parentReference":{"id":"ROOT"}},
+                                {"id":"EMPTY","name":"Empty","folder":{"childCount":0},"parentReference":{"id":"ROOT"}},
+                                {"id":"F_ROOT","name":"readme.txt","size":10,"file":{"hashes":{"quickXorHash":"QR"}},"parentReference":{"id":"ROOT"}}
+                            ]}"#
+                            .to_owned(),
+                        )
+                    } else if path.starts_with("/me/drive/root") {
+                        (
+                            "200 OK",
+                            r#"{"id":"ROOT","name":"root","folder":{"childCount":5}}"#.to_owned(),
+                        )
+                    } else if path.contains("/items/HYD/children") {
+                        (
+                            "200 OK",
+                            r#"{"value":[
+                                {"id":"HYDSUB","name":"2026","folder":{"childCount":1},"parentReference":{"id":"HYD"}}
+                            ]}"#
+                            .to_owned(),
+                        )
+                    } else if path.contains("/items/HYDSUB/children") {
+                        (
+                            "200 OK",
+                            r#"{"value":[
+                                {"id":"FHYD","name":"budget.xlsx","size":999,"file":{"hashes":{"quickXorHash":"QHYD"}},"parentReference":{"id":"HYDSUB"}}
+                            ]}"#
+                            .to_owned(),
+                        )
+                    } else if path.contains("/items/LAZY/children") {
+                        (
+                            "200 OK",
+                            r#"{"value":[
+                                {"id":"FLAZY","name":"archive.pdf","size":500,"file":{"hashes":{"quickXorHash":"QLAZY"}},"parentReference":{"id":"LAZY"}}
+                            ]}"#
+                            .to_owned(),
+                        )
+                    } else if path.contains("/items/GONE/children") {
+                        ("404 Not Found", r#"{"error":{"code":"itemNotFound"}}"#.to_owned())
+                    } else {
+                        ("404 Not Found", r#"{"error":{"code":"notFound"}}"#.to_owned())
+                    };
+
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        struct StaticToken;
+        #[async_trait::async_trait]
+        impl bd_auth::TokenSource for StaticToken {
+            async fn access_token(&self) -> Result<String, bd_auth::AuthError> {
+                Ok("test-token".into())
+            }
+            async fn invalidate(&self) {}
+        }
+
+        let graph = bd_graph::GraphClient::with_base(std::sync::Arc::new(StaticToken), &base_url).unwrap();
+        let (mut store, d) = setup();
+
+        // 1. Instant lazy bootstrap with hydrated chain ["Hydrated", "2026"].
+        let preload = vec![vec!["Hydrated".to_owned(), "2026".to_owned()]];
+        let mut progress_hits = 0u64;
+        let report = bootstrap_lazy_drive(&graph, &mut store, d, &preload, None, |_| progress_hits += 1)
+            .await
+            .unwrap();
+        assert!(
+            progress_hits >= 3,
+            "expected >= 3 progress hits, got {progress_hits}, report={report:?}"
+        );
+        assert_eq!(report.preloaded_folders, 3, "ROOT + HYD + HYD_SUB preloaded");
+        assert_eq!(
+            report.remaining_unloaded_folders, 2,
+            "LAZY + GONE stay unloaded; EMPTY is already loaded"
+        );
+        assert!(store.has_completed_initial_sync(d).unwrap());
+        assert!(store.is_folder_loaded(d, "ROOT").unwrap());
+        assert!(store.is_folder_loaded(d, "EMPTY").unwrap());
+        assert!(store.is_folder_loaded(d, "HYD").unwrap());
+        assert!(store.is_folder_loaded(d, "HYDSUB").unwrap());
+        assert!(!store.is_folder_loaded(d, "LAZY").unwrap());
+        // Hydrated file hash is immediately available before takeover!
+        let hyd_file = store.remote_get(d, "FHYD").unwrap().expect("hydrated file preloaded");
+        assert_eq!(hyd_file.hash.as_deref(), Some("QHYD"));
+        assert!(
+            store.remote_get(d, "FLAZY").unwrap().is_none(),
+            "lazy folder not fetched yet"
+        );
+
+        // 2. Parallel background fill loads LAZY and cleanly marks 404 GONE as loaded.
+        let fill = fill_unloaded_batch(&graph, &mut store, d, 10, 4, None).await.unwrap();
+        assert_eq!(fill.folders_filled, 2);
+        assert_eq!(fill.items_upserted, 1);
+        assert_eq!(fill.remaining_unloaded_folders, 0);
+        assert!(store.is_folder_loaded(d, "LAZY").unwrap());
+        assert!(store.is_folder_loaded(d, "GONE").unwrap());
+        assert!(store.remote_get(d, "FLAZY").unwrap().is_some());
+
+        server.abort();
     }
 }

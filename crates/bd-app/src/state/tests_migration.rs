@@ -1560,3 +1560,29 @@ mod pipeline_tests {
         assert!(stop_positions[0] < t1 && stop_positions[0] < t2, "events: {log:?}");
     }
 }
+
+#[test]
+fn collect_hydrated_parent_dirs_deduplicates_nested_chains_and_skips_root_and_empty_dirs() {
+    let dir = tempfile::tempdir().unwrap();
+    // Root-level file: root children are always fetched so root does not need a chain.
+    std::fs::write(dir.path().join("root.txt"), b"hi").unwrap();
+    // Empty folder: no hydrated files inside.
+    std::fs::create_dir_all(dir.path().join("Empty")).unwrap();
+    // Two hydrated files in the same nested folder: deduplicated to one chain.
+    std::fs::create_dir_all(dir.path().join("Projects/2026")).unwrap();
+    std::fs::write(dir.path().join("Projects/2026/a.docx"), b"a").unwrap();
+    std::fs::write(dir.path().join("Projects/2026/b.docx"), b"b").unwrap();
+    // Another branch.
+    std::fs::create_dir_all(dir.path().join("Finance")).unwrap();
+    std::fs::write(dir.path().join("Finance/q1.xlsx"), b"x").unwrap();
+
+    let mut chains = crate::state::collect_hydrated_parent_dirs(dir.path());
+    chains.sort();
+    assert_eq!(
+        chains,
+        vec![
+            vec!["Finance".to_owned()],
+            vec!["Projects".to_owned(), "2026".to_owned()],
+        ]
+    );
+}

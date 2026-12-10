@@ -297,6 +297,8 @@ pub struct Bridge {
     reading_total: AtomicU64,
     /// Cooperative cancellation flag for an in-flight `refresh()` (e.g. cancelling migration Phase 2).
     refresh_cancel: AtomicBool,
+    /// In-flight on-demand folder fetches deduplicated by `folder_id`.
+    loading_folders: Mutex<HashMap<String, tokio::sync::watch::Receiver<bool>>>,
     /// Optional Socket.IO push-notification watcher for near-instant remote wake-ups.
     push: Mutex<Option<bd_sync::push::PushHandle>>,
 }
@@ -443,11 +445,23 @@ enum Request {
         /// `bd-mount` runs permission sync asynchronously once mounted).
         #[serde(default)]
         skip_perms: bool,
+        /// Use instant lazy bootstrap (`delta?token=latest` + root children + hydrated chains)
+        /// on initial sync instead of blocking on a full `/delta` enumeration.
+        #[serde(default)]
+        lazy: bool,
+        /// Relative directory chains (e.g. `[["Projects", "2026"]]`) containing locally
+        /// hydrated files whose parent folders must be pre-loaded during lazy bootstrap.
+        #[serde(default)]
+        preload_dirs: Vec<Vec<String>>,
     },
     /// Cooperatively cancels any in-flight `refresh()` between delta pages, preserving
     /// already-committed SQLite pages and `resume_link` for instant resume.
     #[serde(rename = "cancel_refresh")]
     CancelRefresh,
+    /// Re-queries SharePoint `ItemCount` while an initial `refresh()` is in flight (e.g.
+    /// right after dynamic `AllSites.Read` consent completes) so UI progress turns determinate.
+    #[serde(rename = "refresh_reading_total")]
+    RefreshReadingTotal,
     /// Blocks until a push notification arrives or the adaptive safety/fallback poll timer elapses.
     #[serde(rename = "wait_push")]
     WaitPush {
@@ -676,6 +690,7 @@ impl Bridge {
             reading: AtomicU64::new(0),
             reading_total: AtomicU64::new(0),
             refresh_cancel: AtomicBool::new(false),
+            loading_folders: Mutex::new(HashMap::new()),
             push: Mutex::new(None),
         })
     }
@@ -808,10 +823,24 @@ impl Bridge {
             Request::Refresh {
                 min_interval,
                 skip_perms,
-            } => return self.refresh(min_interval, skip_perms),
+                lazy,
+                preload_dirs,
+            } => return self.refresh(min_interval, skip_perms, lazy, &preload_dirs),
             Request::CancelRefresh => {
                 self.refresh_cancel.store(true, Ordering::Relaxed);
                 return Ok(Value::Null);
+            }
+            Request::RefreshReadingTotal => {
+                if self.reading_total.load(Ordering::Relaxed) == 0 {
+                    if let Some(total) = self
+                        .runtime
+                        .block_on(library::fetch_remote_item_count(&self.data_dir, &self.auth))
+                    {
+                        self.reading_total.store(total, Ordering::Relaxed);
+                        return Ok(json!({ "total": total }));
+                    }
+                }
+                return Ok(json!({ "total": self.reading_total.load(Ordering::Relaxed) }));
             }
             Request::Fetch { id, dest } => return self.fetch(&id, &dest, cancel, on_progress),
             Request::WaitPush {
@@ -867,6 +896,13 @@ impl Bridge {
                 let name = normalize_nfc(name);
                 prefs::sync(&self.data_dir);
                 let drive = self.current_drive()?;
+                let needs_load = {
+                    let reader = self.readers.checkout(drive)?;
+                    !reader.store().is_folder_loaded(drive, &parent).unwrap_or(true)
+                };
+                if needs_load {
+                    self.ensure_folder_loaded(drive, &parent)?;
+                }
                 let reader = self.readers.checkout(drive)?;
                 let mut cache = HashMap::new();
                 let found = reader
@@ -882,6 +918,17 @@ impl Bridge {
             Request::Children { parent, cursor, limit } => {
                 prefs::sync(&self.data_dir);
                 let drive = self.current_drive()?;
+                let needs_load = {
+                    let reader = self.readers.checkout(drive)?;
+                    let mut cache = HashMap::new();
+                    if hidden_cached(&reader, drive, &parent, &mut cache) {
+                        return Ok(json!({ "items": [], "next": Value::Null }));
+                    }
+                    !reader.store().is_folder_loaded(drive, &parent).unwrap_or(true)
+                };
+                if needs_load {
+                    self.ensure_folder_loaded(drive, &parent)?;
+                }
                 let reader = self.readers.checkout(drive)?;
                 let mut cache = HashMap::new();
                 if hidden_cached(&reader, drive, &parent, &mut cache) {
@@ -1217,6 +1264,7 @@ impl Bridge {
             | Request::LoginFinish
             | Request::LoginCancel
             | Request::CancelRefresh
+            | Request::RefreshReadingTotal
             | Request::ConsentScopeBegin { .. }
             | Request::ConsentScopeFinish
             | Request::Refusals
@@ -1502,10 +1550,97 @@ impl Bridge {
         }
     }
 
+    /// Ensures a lazily-indexed folder's direct children have been fetched from Graph
+    /// and committed into SQLite before serving `children` / `child` (e.g. macOS Finder).
+    fn ensure_folder_loaded(&self, drive: i64, folder_id: &str) -> Result<(), Failure> {
+        if bd_store::is_provisional_id(folder_id) {
+            return Ok(());
+        }
+        {
+            let reader = self.readers.checkout(drive)?;
+            if reader.store().is_folder_loaded(drive, folder_id).unwrap_or(true) {
+                return Ok(());
+            }
+            if let Ok(Some(row)) = reader.store().remote_get(drive, folder_id) {
+                if row.remote_drive_id.is_some() {
+                    return Ok(());
+                }
+            }
+        }
+
+        struct BridgeLoadGuard<'a> {
+            map: &'a Mutex<HashMap<String, tokio::sync::watch::Receiver<bool>>>,
+            key: String,
+            tx: Option<tokio::sync::watch::Sender<bool>>,
+        }
+        impl Drop for BridgeLoadGuard<'_> {
+            fn drop(&mut self) {
+                if let Ok(mut map) = self.map.lock() {
+                    map.remove(&self.key);
+                }
+                if let Some(tx) = self.tx.take() {
+                    let _ = tx.send(true);
+                }
+            }
+        }
+
+        loop {
+            let existing_rx = {
+                let mut map = self
+                    .loading_folders
+                    .lock()
+                    .map_err(|_| Failure::new("internal", "poisoned lock"))?;
+                if let Some(rx) = map.get(folder_id) {
+                    Some(rx.clone())
+                } else {
+                    let (tx, rx) = tokio::sync::watch::channel(false);
+                    map.insert(folder_id.to_owned(), rx);
+                    let _guard = BridgeLoadGuard {
+                        map: &self.loading_folders,
+                        key: folder_id.to_owned(),
+                        tx: Some(tx),
+                    };
+                    drop(map);
+                    let graph = self.graph()?;
+                    match self.runtime.block_on(graph.list_all_children(folder_id)) {
+                        Ok(children) => {
+                            let mut store = Store::open(&self.data_dir.join("state.db")).map_err(internal)?;
+                            store
+                                .apply_folder_children(drive, folder_id, &children, true)
+                                .map_err(internal)?;
+                            return Ok(());
+                        }
+                        Err(bd_graph::GraphError::NotFound) => {
+                            if let Ok(store) = Store::open(&self.data_dir.join("state.db")) {
+                                let _ = store.mark_folder_loaded(drive, folder_id);
+                            }
+                            return Ok(());
+                        }
+                        Err(e) => return Err(self.graph_failure(e)),
+                    }
+                }
+            };
+            if let Some(mut rx) = existing_rx {
+                self.runtime.block_on(async {
+                    while !*rx.borrow() {
+                        if rx.changed().await.is_err() {
+                            break;
+                        }
+                    }
+                });
+                let reader = self.readers.checkout(drive)?;
+                if reader.store().is_folder_loaded(drive, folder_id).unwrap_or(true) {
+                    return Ok(());
+                }
+            }
+        }
+    }
+
     /// Runs a delta refresh on a dedicated SQLite WAL connection so `self.inner`
     /// is never held across network I/O (concurrent Finder/Explorer queries stay responsive).
     /// Serialized across processes with `refresh.lock` to prevent concurrent delta stampedes.
-    fn refresh(&self, min_interval: Option<u64>, skip_perms: bool) -> Reply {
+    fn refresh(&self, min_interval: Option<u64>, skip_perms: bool, lazy: bool, preload_dirs: &[Vec<String>]) -> Reply {
+        const LAZY_BOOTSTRAP_THRESHOLD: u64 = 10_000;
         self.refresh_cancel.store(false, Ordering::Relaxed);
         prefs::invalidate();
         self.invalidate_account_cache();
@@ -1585,6 +1720,7 @@ impl Bridge {
             ));
         }
         let is_initial_sync = !scan_provider.store().has_completed_initial_sync(drive).unwrap_or(false);
+        let is_sharepoint = library::load(&self.data_dir).is_some();
         let base_items = scan_provider
             .store()
             .counts(drive)
@@ -1597,6 +1733,8 @@ impl Bridge {
         } else {
             0
         };
+        let use_lazy = is_initial_sync
+            && (expected_total >= LAZY_BOOTSTRAP_THRESHOLD || ((lazy || is_sharepoint) && expected_total == 0));
         self.reading_total.store(expected_total, Ordering::Relaxed);
         if is_initial_sync && base_items > 0 {
             self.reading.store(base_items, Ordering::Relaxed);
@@ -1608,35 +1746,71 @@ impl Bridge {
             }
             task
         });
-        let mut scan = self.runtime.block_on(bd_sync::observe_remote_cancellable(
-            &mut graph,
-            scan_provider.store_mut(),
-            drive,
-            Some(&self.refresh_cancel),
-            |scan| {
-                if scan.resynced && expected_total == 0 && base_items > 0 {
-                    expected_total = base_items;
-                    self.reading_total.store(expected_total, Ordering::Relaxed);
-                    if let Some(task) = doing.as_ref() {
-                        task.set_total(expected_total);
+        let mut remaining_unloaded = 0u64;
+        let mut scan = if use_lazy {
+            self.runtime
+                .block_on(bd_sync::bootstrap_lazy_drive(
+                    &graph,
+                    scan_provider.store_mut(),
+                    drive,
+                    preload_dirs,
+                    Some(&self.refresh_cancel),
+                    |upserted| {
+                        self.reading.store(upserted, Ordering::Relaxed);
+                        let _ = bd_model::private_fs::write_private_atomic(&stamp, b"");
+                        if let Some(task) = doing.as_ref() {
+                            task.at(upserted);
+                        }
+                    },
+                ))
+                .map(|report| {
+                    remaining_unloaded = report.remaining_unloaded_folders;
+                    bd_sync::RemoteScan {
+                        pages: report.preloaded_folders,
+                        upserted: report.upserted,
+                        deleted: 0,
+                        resynced: false,
                     }
-                }
-                let page_items = scan.upserted + scan.deleted;
-                let display_items = if is_initial_sync && !scan.resynced {
-                    base_items.saturating_add(page_items)
-                } else {
-                    page_items
-                };
-                self.reading.store(display_items, Ordering::Relaxed);
-                let _ = bd_model::private_fs::write_private_atomic(&stamp, b"");
-                if display_items > 0 {
-                    let task = doing.get_or_insert_with(|| {
-                        bd_activity::begin(&account, bd_activity::Kind::Read, "", expected_total)
-                    });
-                    task.at(display_items);
-                }
-            },
-        ));
+                })
+        } else {
+            self.runtime.block_on(bd_sync::observe_remote_cancellable(
+                &mut graph,
+                scan_provider.store_mut(),
+                drive,
+                Some(&self.refresh_cancel),
+                |scan| {
+                    if expected_total == 0 {
+                        let live_total = self.reading_total.load(Ordering::Relaxed);
+                        if live_total > 0 {
+                            expected_total = live_total;
+                            if let Some(task) = doing.as_ref() {
+                                task.set_total(expected_total);
+                            }
+                        } else if scan.resynced && base_items > 0 {
+                            expected_total = base_items;
+                            self.reading_total.store(expected_total, Ordering::Relaxed);
+                            if let Some(task) = doing.as_ref() {
+                                task.set_total(expected_total);
+                            }
+                        }
+                    }
+                    let page_items = scan.upserted + scan.deleted;
+                    let display_items = if is_initial_sync && !scan.resynced {
+                        base_items.saturating_add(page_items)
+                    } else {
+                        page_items
+                    };
+                    self.reading.store(display_items, Ordering::Relaxed);
+                    let _ = bd_model::private_fs::write_private_atomic(&stamp, b"");
+                    if display_items > 0 {
+                        let task = doing.get_or_insert_with(|| {
+                            bd_activity::begin(&account, bd_activity::Kind::Read, "", expected_total)
+                        });
+                        task.at(display_items);
+                    }
+                },
+            ))
+        };
         if let Ok(primary_scan) = &mut scan {
             if !self.refresh_cancel.load(Ordering::Relaxed) {
                 if let Ok(mount_scan) = self.runtime.block_on(bd_sync::observe_mounts(
@@ -1649,6 +1823,26 @@ impl Bridge {
                     primary_scan.upserted += mount_scan.upserted;
                     primary_scan.deleted += mount_scan.deleted;
                 }
+                // On macOS (no `bd-mount` daemon), advance lazy background indexing in fast
+                // parallel batches during periodic refreshes so unloaded folders still fill in.
+                #[cfg(target_os = "macos")]
+                if !is_initial_sync
+                    && !prefs::current().paused
+                    && scan_provider.store().unloaded_folder_count(drive).unwrap_or(0) > 0
+                {
+                    if let Ok(batch) = self.runtime.block_on(bd_sync::fill_unloaded_batch(
+                        &graph,
+                        scan_provider.store_mut(),
+                        drive,
+                        32,
+                        6,
+                        Some(&self.refresh_cancel),
+                    )) {
+                        primary_scan.pages += batch.folders_filled;
+                        primary_scan.upserted += batch.items_upserted;
+                        remaining_unloaded = batch.remaining_unloaded_folders;
+                    }
+                }
             }
         }
         drop(doing);
@@ -1658,7 +1852,7 @@ impl Bridge {
         let mut perms_updated = 0usize;
         if let Ok(scan) = &scan {
             self.clear_needs_sign_in();
-            if !skip_perms && library::load(&self.data_dir).is_some() {
+            if !skip_perms && is_sharepoint {
                 if min_interval.is_none() {
                     self.auth.clear_scope_cooldowns();
                 }
@@ -1703,6 +1897,8 @@ impl Bridge {
         })?;
         let anchor = scan_provider.anchor().map_err(provider_failure)?;
         Ok(json!({
+            "lazy": use_lazy,
+            "unloadedFolders": remaining_unloaded,
             "pages": scan.pages,
             "upserted": scan.upserted,
             "deleted": scan.deleted,

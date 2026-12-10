@@ -15,7 +15,7 @@ use crate::host::{
 };
 
 use super::engine::{call, call_detailed, EngineClient};
-use super::migration::should_stop_onedrive;
+use super::migration::{collect_hydrated_parent_dirs, should_stop_onedrive};
 use super::migration_match::{
     apply_selective_sync_exclusions, apply_setup_folder, drive_matches_account, HostTakeoverSnapshot,
 };
@@ -336,10 +336,33 @@ fn prepare_target(
         return Err(("cancelled".to_owned(), "cancelled".to_owned()));
     }
 
+    // Phase 2: enumerate the remote tree into SQLite while OneDrive is still untouched.
+    // SharePoint libraries and Business/large drives use instant lazy bootstrap
+    // (capturing `delta?token=latest` + root + hydrated parent chains) while bd-mount
+    // finishes indexing remaining folders in parallel right after mount.
+    let drive_for_lazy = spec.takeover_drive.as_ref().or(spec.selected_drive.as_ref());
+    let preload_dirs = drive_for_lazy
+        .filter(|d| d.folder.is_dir())
+        .map(|d| collect_hydrated_parent_dirs(&d.folder))
+        .unwrap_or_default();
+    let prefer_lazy = spec.is_library
+        || drive_for_lazy.is_some_and(|d| {
+            matches!(
+                d.kind,
+                Some(DetectedDriveKind::SharePointLibrary | DetectedDriveKind::Business)
+            )
+        });
     let refresh_params = if skip_perms_on_refresh {
-        json!({ "skip_perms": true })
+        json!({
+            "skip_perms": true,
+            "lazy": prefer_lazy,
+            "preload_dirs": preload_dirs,
+        })
     } else {
-        json!({})
+        json!({
+            "lazy": prefer_lazy,
+            "preload_dirs": preload_dirs,
+        })
     };
     let refresh_res = call_detailed(spec.bridge.as_ref(), "refresh", refresh_params);
     if let Some(progress) = progress {
@@ -500,12 +523,12 @@ pub(crate) fn run_migration_pipeline(
     let mut migrate_result: Option<Result<MigrationReport, String>> = None;
     let mut onedrive_err: Option<String> = None;
     let mut onedrive_kept_running = false;
+    let mut stopped_onedrive = false;
 
     if config.do_in_place {
         if config.coordinated_batch_takeover {
             // Batch in-place takeover: stop OneDrive ONCE in Phase 3 before taking over any root.
             set_progress_phase(config.progress.as_ref(), MigrationOverallPhase::StoppingOneDrive, false);
-            let mut stopped_onedrive = false;
             if config.allow_stop_onedrive {
                 config.primary_host.stop_onedrive()?;
                 stopped_onedrive = true;
@@ -652,6 +675,18 @@ pub(crate) fn run_migration_pipeline(
 
     if config.take_sync_links {
         config.primary_host.take_sync_links();
+    }
+
+    // If Windows COM-activated OneDrive during Phase 4 while unregistering sync
+    // roots or refreshing Explorer, sweep it once now that all OneDrive sync roots
+    // and SyncEngines keys have been detached.
+    if stopped_onedrive
+        && config
+            .primary_host
+            .find_onedrive_status()
+            .is_some_and(|f| f.running || f.autostart)
+    {
+        let _ = config.primary_host.stop_onedrive();
     }
 
     // Post-migration snapshot capture for every target and the primary host.

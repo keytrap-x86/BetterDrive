@@ -37,6 +37,8 @@ use crate::i18n::{self, Language};
 use crate::settings::{Appearance, Settings};
 
 pub(crate) use engine::{call, call_detailed, EngineClient};
+#[cfg(test)]
+pub(crate) use migration::collect_hydrated_parent_dirs;
 pub(crate) use migration::format_migration_outcome;
 #[cfg(all(test, target_os = "linux"))]
 pub(crate) use migration_match::select_matching_takeover_drive;
